@@ -16,8 +16,8 @@ pub use items::{
 
 mod cube;
 pub use cube::{
-    DailyFilter, DailyKey, DailyRows, GatewayCalls, Measures, Setting, StatsSettings, TurnFact,
-    TurnFacts, UsageFact, UsageFacts,
+    DailyFilter, DailyKey, DailyRows, GatewayCalls, Measures, Setting, StatRebuilds, StatsSettings,
+    TurnFact, TurnFacts, UsageFact, UsageFacts,
 };
 
 mod coverage;

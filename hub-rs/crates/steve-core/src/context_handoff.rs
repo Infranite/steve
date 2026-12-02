@@ -449,7 +449,7 @@ impl Tx<'_> {
         let zone = self
             .db()
             .store()
-            .read(|r| steve_modules::zone::workspace_tz(r, &item.workspace_id))
+            .read(|r| steve_modules::zone::Zone::for_owner(r, &item.workspace_id))
             .ok()
             .and_then(|z| steve_runtime::tz::Zone::parse(z.name()).ok())
             .unwrap_or_else(steve_runtime::tz::Zone::system);
@@ -793,7 +793,7 @@ impl Tx<'_> {
         let zone = self
             .db()
             .store()
-            .read(|r| steve_modules::zone::workspace_tz(r, &item.workspace_id))
+            .read(|r| steve_modules::zone::Zone::for_owner(r, &item.workspace_id))
             .ok()
             .and_then(|z| steve_runtime::tz::Zone::parse(z.name()).ok())
             .unwrap_or_else(steve_runtime::tz::Zone::system);

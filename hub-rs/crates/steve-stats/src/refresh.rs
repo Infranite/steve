@@ -6,9 +6,9 @@ use std::time::Duration;
 use chrono_tz::Tz;
 use steve_store::statistics::{
     DailyKey, DailyRows, DecisionReads, GatewayCalls, ItemHistory, ItemStats, Measures,
-    StatsSettings, TurnFact, TurnFacts, UsageFact, UsageFacts,
+    StatRebuilds, TurnFact, TurnFacts, UsageFact, UsageFacts,
 };
-use steve_store::{Read, Result, Store, W, now};
+use steve_store::{Read, Result, Store, TimezoneSettings, W, now};
 
 use crate::items;
 
@@ -16,9 +16,11 @@ use crate::items;
 pub const BATCH: usize = 200;
 const EVERY: Duration = Duration::from_secs(2);
 
-/// The workspace's `stats.tz`, with the Hub's own zone as the default.
+/// The resolved clock used to cut days for `ws` (workspace owner's `users.timezone` > Hub machine zone).
 pub fn timezone(c: &mut impl Read, ws: &str) -> Result<Option<Tz>> {
-    Ok(crate::day::tz(StatsSettings(c).timezone(ws)?.as_deref()))
+    let explicit = TimezoneSettings(c).owner_of(ws)?;
+    let resolved = steve_runtime::tz::resolve_user_zone(explicit.as_deref());
+    Ok(resolved.name().parse().ok())
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +36,30 @@ impl Refresher {
     pub fn tick(&mut self, store: &Store, limit: usize) -> Result<usize> {
         let t = now();
         let since = self.since;
+        // Drain any durable full-workspace rebuild markers (e.g. from migration 159) before
+        // refreshing dirty items. Read-pool check keeps idle polls completely off the writer queue.
+        let pending_rebuilds =
+            store.read::<_, steve_store::StoreError>(|r| StatRebuilds(r).pending())?;
+        for ws in pending_rebuilds {
+            match store.write::<_, steve_store::StoreError>(|w| {
+                if !StatRebuilds(w).is_pending(&ws)? {
+                    return Ok(false);
+                }
+                let rows = rebuild_in(w, &ws)?;
+                w.emit(steve_store::stats_changed(&ws, None));
+                tracing::info!(
+                    ws = %ws,
+                    rows,
+                    "rebuilt workspace stats from durable pending marker"
+                );
+                Ok(true)
+            }) {
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(ws = %ws, "pending stats rebuild failed (will retry): {e}");
+                }
+            }
+        }
         // Stay off the single-writer queue during idle polls; recheck under the write lock.
         if !store.read::<_, steve_store::StoreError>(|r| {
             Ok(ItemStats(r).has_dirty()?
@@ -204,6 +230,7 @@ pub fn rebuild_in(w: &mut W<'_>, ws: &str) -> Result<usize> {
         GatewayCalls(w).recut(ws, &call, &crate::day::day(started, tz))?;
     }
     let n = DailyRows(w).replace(ws, cells)?;
+    StatRebuilds(w).clear(ws)?;
     flag_workspace(w, ws)?;
     Ok(n)
 }

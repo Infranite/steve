@@ -20,6 +20,7 @@ import { useMinute, useTodos } from "@/todos/data"
 import { dueDay, isOverdue, type Todo } from "@/todos/model"
 import { Empty, go, Loading, Page, Segmented } from "@/ui"
 import { knownTz, loadSources, useAgenda, useSources } from "./data"
+import { ME_TIMEZONE_HREF } from "@/timezone"
 import { EventBody } from "./event"
 import { daysLabel } from "./format"
 import { browserTz, colorOf, dayIn, sameClock, daysOf, isDay, nextMeeting, onDay, step, summarize, todoDay, type CalEvent, type View } from "./model"
@@ -104,7 +105,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     <span className="flex flex-wrap gap-x-2" data-cal-fresh>
       <span>{synced.length ? t("calendar:fresh.asOf", { ago: ago(Math.min(...synced), { now }) }) : t("calendar:fresh.notYet")}</span>
       {failed > 0 && <span className="text-destructive" data-cal-fresh-failed>{t("calendar:fresh.failed", { count: failed })}</span>}
-      {!sameClock(now, zone, browserTz()) && <span data-cal-zone>{t("calendar:fresh.zone", { tz: zone })}</span>}
+      {!sameClock(now, zone, browserTz()) && <a href={ME_TIMEZONE_HREF} className="steve-link" data-cal-zone>{t("calendar:fresh.zone", { tz: zone })}</a>}
     </span>
   ) : t("calendar:sub")
 

@@ -393,10 +393,13 @@ pub fn notification_policy(
     quiet: Option<(u16, u16)>,
 ) -> Result<()> {
     store.write_locked(|c| {
-        c.execute("INSERT INTO notification_policies (workspace_id, user_id, enabled, mode, timezone, quiet_start, quiet_end, consented_at, consent_since_seq, updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 1)
-            ON CONFLICT(workspace_id, user_id) DO UPDATE SET timezone=excluded.timezone,quiet_start=excluded.quiet_start,quiet_end=excluded.quiet_end",
-            params![ws,user,enabled,if enabled {"now"} else {"log"},tz,quiet.map(|q|q.0),quiet.map(|q|q.1)])?;
+        c.execute("UPDATE users SET timezone = ?2 WHERE id = ?1", params![user, tz])?;
+        c.execute(
+            "INSERT INTO notification_policies (workspace_id, user_id, enabled, mode, quiet_start, quiet_end, consented_at, consent_since_seq, updated)
+             VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1)
+             ON CONFLICT(workspace_id, user_id) DO UPDATE SET quiet_start=excluded.quiet_start,quiet_end=excluded.quiet_end",
+            params![ws, user, enabled, if enabled { "now" } else { "log" }, quiet.map(|q| q.0), quiet.map(|q| q.1)],
+        )?;
         Ok(())
     })
 }

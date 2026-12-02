@@ -5,7 +5,7 @@
 //! The file is only read (opened read-only, `query_only`). One with an older schema than this build is
 //! first copied (SQLite's online backup) into a scratch directory (`--scratch`, else the system's
 //! temporary directory) and the copy migrated, so it reads the same as an upgraded Hub's; the copy is
-//! removed afterwards. Days are the workspace's (`stats.tz`); the default range is its last 30 days.
+//! removed afterwards. Days are cut in the workspace owner's time zone; the default range is its last 30 days.
 
 use std::path::PathBuf;
 

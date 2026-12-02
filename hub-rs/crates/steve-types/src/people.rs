@@ -56,6 +56,31 @@ pub struct MemberIdentity {
     pub subtitle: Option<String>,
 }
 
+/// Provenance of a user's effective time zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum TimezoneSource {
+    /// Explicitly chosen by the user (`users.timezone`).
+    User,
+    /// Inherited from the Hub host machine.
+    Hub,
+}
+
+/// Single canonical view of the signed-in user's time zone preference and resolved clock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UserTimezone {
+    /// Explicit IANA time zone saved on the user (`None` = follow Hub machine time zone).
+    pub explicit: Option<String>,
+    /// Effective canonical IANA time zone used across Calendar, Quiet Hours, Briefs, Stats, and Automations.
+    pub effective: String,
+    /// Hub host machine's detected IANA time zone.
+    pub hub: String,
+    /// Whether `effective` comes from `user` (explicit) or `hub` (machine default).
+    pub source: TimezoneSource,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, strum::EnumCount)]
 #[serde(tag = "type")]
 #[cfg_attr(test, derive(ts_rs::TS))]

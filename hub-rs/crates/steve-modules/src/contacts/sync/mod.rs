@@ -466,7 +466,7 @@ impl DirectorySync {
         let committed = self
             .m
             .store
-            .commit_wake(&["connections", "workspaces", "settings"]);
+            .commit_wake(&["connections", "workspaces", "users"]);
         async move {
             loop {
                 committed.notified().await;

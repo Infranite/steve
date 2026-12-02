@@ -94,6 +94,66 @@ impl Zone {
             .ok_or(TimeError)
     }
 }
+/// Where a resolved user time zone came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneSource {
+    /// Explicitly chosen by the user (`users.timezone`).
+    User,
+    /// Inherited from the Hub host machine (`Zone::system()`).
+    Hub,
+}
+
+/// A resolved user time zone together with its provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedZone {
+    pub zone: Zone,
+    pub source: ZoneSource,
+}
+
+impl ResolvedZone {
+    pub fn name(&self) -> &'static str {
+        self.zone.name()
+    }
+}
+
+/// Validates a user-supplied time zone and returns its canonical IANA name.
+/// Rejects empty values and legacy `"system"` sentinels (callers clear explicit preference via `None`).
+pub fn canonical_iana(name: &str) -> Result<&'static str, TzError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        // Delegate to chrono-tz's ParseError via an invalid sentinel string.
+        let _: Tz = "".parse()?;
+    }
+    Ok(Zone::parse(trimmed)?.name())
+}
+
+/// Single canonical user time zone resolver: explicit IANA preference > Hub machine time zone.
+/// Never defaults to UTC unless the Hub machine itself reports UTC (or OS detection fails).
+pub fn resolve_user_zone(explicit: Option<&str>) -> ResolvedZone {
+    resolve_user_zone_with(explicit, Zone::system)
+}
+
+/// Testable core of [`resolve_user_zone`] with an injected Hub machine zone.
+pub fn resolve_user_zone_with(
+    explicit: Option<&str>,
+    hub_zone: impl FnOnce() -> Zone,
+) -> ResolvedZone {
+    if let Some(zone) = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("system"))
+        .and_then(|s| Zone::parse(s).ok())
+    {
+        return ResolvedZone {
+            zone,
+            source: ZoneSource::User,
+        };
+    }
+    ResolvedZone {
+        zone: hub_zone(),
+        source: ZoneSource::Hub,
+    }
+}
+
 /// Local [start,end), crossing midnight; equal endpoints disable quiet hours.
 #[derive(Debug, Clone, Copy)]
 pub struct Quiet {
@@ -153,5 +213,36 @@ mod tests {
         }
         assert!(!Zone::detected(Some("UTC")).is_fallback());
         assert_eq!(Zone::detected(Some("Asia/Tokyo")).name(), "Asia/Tokyo");
+    }
+
+    #[test]
+    fn resolve_user_zone_prefers_explicit_then_hub_and_never_defaults_to_utc() {
+        let shanghai = Zone::parse("Asia/Shanghai").unwrap();
+        // New user (no explicit zone) inherits Hub machine zone, never UTC.
+        for unset in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("system"),
+            Some("Mars/Base"),
+        ] {
+            let r = resolve_user_zone_with(unset, || shanghai);
+            assert_eq!(r.name(), "Asia/Shanghai");
+            assert_eq!(r.source, ZoneSource::Hub);
+        }
+        // Explicit UTC is respected and marked as user-selected.
+        let explicit_utc = resolve_user_zone_with(Some("UTC"), || shanghai);
+        assert_eq!(explicit_utc.name(), "UTC");
+        assert_eq!(explicit_utc.source, ZoneSource::User);
+        // Explicit non-UTC overrides Hub machine zone.
+        let explicit_ny = resolve_user_zone_with(Some("America/New_York"), || shanghai);
+        assert_eq!(explicit_ny.name(), "America/New_York");
+        assert_eq!(explicit_ny.source, ZoneSource::User);
+        // Canonical validation rejects empty, "system", and unknown zones.
+        assert_eq!(canonical_iana("Asia/Shanghai").unwrap(), "Asia/Shanghai");
+        assert_eq!(canonical_iana("UTC").unwrap(), "UTC");
+        assert!(canonical_iana("").is_err());
+        assert!(canonical_iana("system").is_err());
+        assert!(canonical_iana("Mars/Olympus").is_err());
     }
 }

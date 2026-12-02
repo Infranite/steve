@@ -50,13 +50,8 @@ struct Env {
 fn env() -> Env {
     let e = TestEnv::new(|_| {});
     e.clock.set(now());
-    e.store()
-        .settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("tz".into(), "Asia/Taipei".into())]),
-            ME,
-        )
+    steve_store::testkit::modules::set_user_timezone(e.store(), ME, Some("Asia/Taipei")).unwrap();
+    steve_store::testkit::modules::set_user_timezone(e.store(), OTHER, Some("Asia/Taipei"))
         .unwrap();
     let mut sources = AlarmSources::default();
     sources.add(Arc::new(BriefAlarms));

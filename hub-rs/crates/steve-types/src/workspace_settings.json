@@ -26,25 +26,6 @@
         "4": "4 小时",
         "8": "8 小时"
       }
-    },
-    {
-      "key": "tz",
-      "label": "时区",
-      "values": [
-        "system",
-        "Asia/Taipei",
-        "Asia/Shanghai",
-        "Asia/Tokyo",
-        "UTC",
-        "Europe/London",
-        "America/Los_Angeles",
-        "America/New_York"
-      ],
-      "def": "system",
-      "live": true,
-      "labels": {
-        "system": "跟随系统"
-      }
     }
   ],
   "items": [

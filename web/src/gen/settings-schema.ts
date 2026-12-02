@@ -4,7 +4,6 @@ export const WORKSPACE_SETTINGS_SCHEMA = {
     { key: "lang", values: ["简体中文","English"], def: "简体中文", live: false },
     { key: "home", values: ["对话","待处理","事项"], def: "对话", live: true },
     { key: "awayH", values: ["2","4","8","0"], def: "4", live: true },
-    { key: "tz", values: ["system","Asia/Taipei","Asia/Shanghai","Asia/Tokyo","UTC","Europe/London","America/Los_Angeles","America/New_York"], def: "system", live: true },
   ],
   "items": [
     { key: "noExecutor", values: ["ask","steve"], def: "ask", live: true },
@@ -31,7 +30,6 @@ export const WORKSPACE_SETTING_DEFAULTS = {
   "lang": "简体中文",
   "home": "对话",
   "awayH": "4",
-  "tz": "system",
   "noExecutor": "ask",
   "accDefault": "auto",
   "depsAfter": "自动开始",
@@ -49,7 +47,6 @@ export const WORKSPACE_SETTING_VALUES = {
   "lang": ["简体中文","English"],
   "home": ["对话","待处理","事项"],
   "awayH": ["2","4","8","0"],
-  "tz": ["system","Asia/Taipei","Asia/Shanghai","Asia/Tokyo","UTC","Europe/London","America/Los_Angeles","America/New_York"],
   "noExecutor": ["ask","steve"],
   "accDefault": ["manual","auto"],
   "depsAfter": ["自动开始","提醒我开始"],

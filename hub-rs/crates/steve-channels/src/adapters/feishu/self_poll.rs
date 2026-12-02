@@ -151,7 +151,7 @@ impl Quiet {
     }
 }
 
-/// The workspace's quiet hours (`quiet`, a JSON string) in its `tz`; is `now` inside them?
+/// The workspace's quiet hours (`quiet`, a JSON string) in its owner's resolved time zone.
 fn in_quiet_hours(r: &mut impl Read, ws: &str, now: i64) -> ChannelResult<bool> {
     let mut settings = Settings::new(r);
     let quiet = settings
@@ -160,11 +160,8 @@ fn in_quiet_hours(r: &mut impl Read, ws: &str, now: i64) -> ChannelResult<bool> 
     let Some(q) = Quiet::parse(&quiet) else {
         return Ok(false);
     };
-    let tz = settings
-        .timezone(ws)?
-        .and_then(|t| steve_runtime::tz::Zone::parse(&t).ok())
-        .unwrap_or_else(steve_runtime::tz::Zone::system);
-    let Ok(local) = tz.local(now) else {
+    let tz = steve_modules::zone::Zone::for_owner(r, ws)?;
+    let Some(local) = tz.local(now) else {
         return Ok(false);
     };
     Ok(q.contains(local.hour() * 60 + local.minute()))

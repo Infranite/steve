@@ -152,6 +152,7 @@ pub struct User {
     pub email: Option<String>,
     pub role: String,
     pub created: i64,
+    pub timezone: Option<String>,
 }
 
 impl User {
@@ -164,6 +165,7 @@ impl User {
             email: r.get("email")?,
             role: r.get("role")?,
             created: r.get("created")?,
+            timezone: r.get("timezone")?,
         })
     }
 }

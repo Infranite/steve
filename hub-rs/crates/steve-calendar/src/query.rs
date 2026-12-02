@@ -12,22 +12,11 @@ use steve_modules::{ApiError, ApiResult};
 
 use crate::{CalendarScope, Settings, ics};
 use steve_store::calendar::{CalRow, CalendarRepo, EventRow};
-use steve_store::{
-    Read,
-    parties::Parties,
-    settings::{NotificationPolicies, Settings as WorkspaceSettings},
-};
+use steve_store::{Read, parties::Parties};
 
-/// The reader's zone: their personal notification setting, else the workspace's.
+/// The reader's resolved time zone (`users.timezone` > Hub machine time zone).
 pub fn user_tz(c: &mut impl Read, ws: &str, user: &str) -> steve_store::Result<Tz> {
-    let own = NotificationPolicies::new(c).timezone(ws, user)?;
-    if let Some(z) = own.as_deref().and_then(ics::zone) {
-        return Ok(z);
-    }
-    Ok(WorkspaceSettings::new(c)
-        .timezone(ws)?
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or_else(steve_modules::zone::default_tz))
+    Ok(steve_modules::zone::Zone::for_user(c, ws, Some(user))?.tz)
 }
 
 /// `ms` as local `YYYY-MM-DD HH:MM` in `tz`.

@@ -23,7 +23,7 @@ import type { Cite } from "./api/knowledge"
 import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, ViewKind } from "./gen"
+import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, updateChat } from "./data/live"
 import { itemDisplayStatusOf, itemState } from "./item-state"
@@ -193,6 +193,7 @@ export const st = {
   down: false, version: "", webVersion: "", update: null as StateUpdate | null,
   modules: null as Shell["modules"] | null,
   me: null as MemberIdentity | null, members: [] as MemberIdentity[],
+  timezone: null as UserTimezone | null,
   workspace: null as Shell["workspace"] | null, workspaces: [] as Shell["workspaces"],
   bots: {} as Record<string, Bot>, allBots: [] as Shell["allBots"], projects: [] as Project[],
   tags: [] as Tag[],
@@ -264,6 +265,15 @@ export function useStoreSelector<T>(read: () => T) { return useSyncExternalStore
 export function useStore() { return useStoreSelector(() => st.ver) }
 export function useShellSelector<T>(read: () => T) { return useSyncExternalStore(onShell, read) }
 export function useShellStore() { return useShellSelector(() => shellVersion) }
+export function useUserTimezone() { return useShellSelector(() => st.timezone) }
+export async function setUserTimezone(timezone: string | null): Promise<UserTimezone> {
+  const next = await api.setMeTimezone(timezone)
+  st.timezone = next
+  emit()
+  toast(t("people:me.timezone.saved", { tz: next.effective }))
+  void refresh()
+  return next
+}
 export function toast(t: string, opts?: ToastOptions) { notify(t, opts) }
 /** Tell the instance manager once per version (per browser) that a newer Steve can be installed from Settings · 关于. */
 export function announceUpdate(update: StateUpdate | null) {
@@ -691,6 +701,7 @@ function applyShell(s: Shell) {
   st.version = s.version; st.webVersion = s.web_version ?? ""; st.update = s.update ?? null; announceUpdate(st.update); st.workspace = s.workspace; st.workspaces = s.workspaces; st.prefix = s.workspace.item_prefix; st.projects = s.projects
   st.me = s.me ?? null
   st.members = s.members ?? []
+  st.timezone = s.timezone ?? null
   waitsByView = new WeakMap(); orphansByView = new WeakMap()
   st.bots = Object.fromEntries(s.bots.map((b) => [b.id, botOf(b)])); st.allBots = s.allBots
   st.tags = s.tags.map((t) => ({ id: t.id, name: t.name, cat: t.cat, desc: t.description, by: t.created_by === "Steve" ? "Steve" : "user", created: tm(t.created) }))

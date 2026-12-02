@@ -12,7 +12,7 @@ runInNewContext(code, { exports, Intl, require: (id) => {
   assert.equal(id, "@/api")
   return { modReq: async (...args) => { calls.push(args); return { ok: true } } }
 } })
-const { minuteTime, timeMinute, validQuiet, validTimezone, notificationsApi } = exports
+const { minuteTime, timeMinute, validQuiet, notificationsApi } = exports
 
 test("quiet hours round-trip local minutes, including midnight and overnight intervals", () => {
   for (let minute = 0; minute < 1440; minute++) assert.equal(timeMinute(minuteTime(minute)), minute)
@@ -21,15 +21,11 @@ test("quiet hours round-trip local minutes, including midnight and overnight int
   for (const invalid of ["24:00", "12:60", "-1:00", "12", "oops"]) assert.equal(timeMinute(invalid), null)
   for (const [start, end, expected] of [[1320, 420, true], [0, 1, true], [null, null, true], [null, 20, false], [20, null, false], [0, 0, false], [-1, 1, false], [0, 1440, false], [0.5, 1, false]]) assert.equal(validQuiet(start, end), expected)
 })
-test("time zones accept IANA zones, not offsets or an empty/unknown zone", () => {
-  for (const zone of ["UTC", "Asia/Shanghai", "Europe/London", "America/New_York"]) assert.equal(validTimezone(zone), true)
-  for (const zone of ["", " ", "Mars/Olympus", "+08:00"]) assert.equal(validTimezone(zone), false)
-})
 test("personal notification API uses caller-scoped routes and the complete PUT body", async () => {
   calls.length = 0
   const api = notificationsApi.forWorkspace("workspace-a")
   hub = "https://second.example"
-  const policy = { enabled: true, mode: "now", party_id: "self-party", space_id: "bot-dm", timezone: "Asia/Shanghai", quiet_start: 1320, quiet_end: 420 }
+  const policy = { enabled: true, mode: "now", party_id: "self-party", space_id: "bot-dm", quiet_start: 1320, quiet_end: 420, starred_in_quiet: false }
   await api.me(); await api.policy(); await api.targets(); await api.inbox(); await api.save(policy); await api.seen("id/with space")
   assert.deepEqual(JSON.parse(JSON.stringify(calls.map(([method, path, body]) => body === undefined ? [method, path] : [method, path, body]))), [["GET", "/me/contact"], ["GET", "/me/notification-policy"], ["GET", "/me/notification-targets"], ["GET", "/me/notifications"], ["PUT", "/me/notification-policy", policy], ["POST", "/me/notifications/id%2Fwith%20space/seen", {}]])
   for (const call of calls) assert.deepEqual(JSON.parse(JSON.stringify(call[4])), { workspace: "workspace-a", hub: "https://first.example" })

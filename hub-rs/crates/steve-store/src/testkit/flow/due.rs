@@ -154,13 +154,17 @@ pub fn change_alarm_policy_or_timezone(
     policy: bool,
 ) -> Result<()> {
     store.write(|tx| {
-            if policy {
-                tx.conn.execute("INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated) VALUES(?1,?2,0,'now','UTC',1,0,?3)", params![ws,user,now])?;
-            } else {
-                tx.conn.execute("INSERT INTO settings(workspace_id,key,value,updated) VALUES(?1,'tz','\"UTC\"',?2) ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated", params![ws,now])?;
-            }
-            Ok(())
-        })
+        if policy {
+            tx.conn.execute(
+                "INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,consented_at,consent_since_seq,updated) VALUES(?1,?2,0,'now',1,0,?3)",
+                params![ws, user, now],
+            )?;
+        } else {
+            tx.conn
+                .execute("UPDATE users SET timezone='UTC' WHERE id=?1", params![user])?;
+        }
+        Ok(())
+    })
 }
 
 pub fn reschedule_due_alarm(store: &Store, id: &str, at: i64) -> Result<()> {
@@ -175,7 +179,9 @@ pub fn reschedule_due_alarm(store: &Store, id: &str, at: i64) -> Result<()> {
 
 pub fn seed_quiet_alarm(store: &Store, ws: &str, user: &str, now: i64) -> Result<()> {
     store.write(|tx| {
-        tx.conn.execute("INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,timezone,quiet_start,quiet_end,consented_at,consent_since_seq,updated) VALUES(?1,?2,1,'now','UTC',0,120,1,0,?3)",params![ws,user,now])?;
+        tx.conn
+            .execute("UPDATE users SET timezone='UTC' WHERE id=?1", params![user])?;
+        tx.conn.execute("INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,quiet_start,quiet_end,consented_at,consent_since_seq,updated) VALUES(?1,?2,1,'now',0,120,1,0,?3)",params![ws,user,now])?;
         tx.conn.execute("INSERT INTO time_alarms(id,workspace_id,owner_user,kind,subject,planned_for,fire_at,created,updated) VALUES('held',?1,?2,'todo','contract:held',?3,?3,?3,?3)", params![ws,user,now])?;
         Ok(())
     })
@@ -213,7 +219,7 @@ pub fn disable_notifications_outside_store(
     now: i64,
 ) -> Result<()> {
     let conn = rusqlite::Connection::open(store.path())?;
-    conn.execute("INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated) VALUES(?1,?2,0,'now','UTC',1,0,?3)", params![ws,user,now])?;
+    conn.execute("INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,consented_at,consent_since_seq,updated) VALUES(?1,?2,0,'now',1,0,?3)", params![ws,user,now])?;
     Ok(())
 }
 

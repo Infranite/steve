@@ -91,7 +91,7 @@ export type Prices = {
   prices: Price[]; custom: boolean; defaults: Price[]; unpriced: { model: string; tokens: number }[]
   models: { model: string; tokens: number; match: string | null; via: string | null; price?: Quote | null }[]
   catalog?: SyncState & { source: string; url: string; enabled: boolean }
-  tz: string | null; hub_tz: string | null
+  tz: string | null; hub_tz: string | null; tz_follows_me?: boolean
 }
 
 const f = (x: Filter) => qs({ range: x.range, from: x.range === "custom" ? x.from : undefined, to: x.range === "custom" ? x.to : undefined, project: x.project, bot: x.bot, model: x.model, source: x.source, node: x.node, hour: x.hour })
@@ -133,6 +133,5 @@ export const stats = {
   prices: () => req<Prices>("GET", "/stats/prices"),
   setPrices: (prices: Price[] | null) => req<{ ok: true; prices: Price[] }>("PUT", "/stats/prices", { prices }),
   syncPrices: () => req<{ ok: true; models?: number; changed?: number; unchanged?: boolean }>("POST", "/stats/prices/sync", {}),
-  setTz: (tz: string | null) => req<{ ok: true; tz: string | null }>("PUT", "/stats/tz", { tz }),
   rebuild: () => req<{ ok: true }>("POST", "/stats/rebuild", {}),
 }

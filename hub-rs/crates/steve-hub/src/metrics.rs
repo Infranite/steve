@@ -2330,6 +2330,28 @@ mod tests {
     }
 
     #[test]
+    fn user_timezone_updates_metric_is_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for source in ["user", "hub"] {
+                metrics::counter!("steve_user_timezone_updates_total", "source" => source)
+                    .increment(1);
+            }
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_user_timezone_updates_total ",
+            "# TYPE steve_user_timezone_updates_total counter",
+            "steve_user_timezone_updates_total{source=\"user\"} 1",
+            "steve_user_timezone_updates_total{source=\"hub\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
     fn local_node_drain_and_switch_metrics_are_described_and_recorded() {
         let recorder = recorder();
         let handle = recorder.handle();

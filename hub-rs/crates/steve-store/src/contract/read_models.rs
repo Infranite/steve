@@ -1,6 +1,5 @@
 use sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query};
 
-use crate::contract::WorkspaceSettings;
 use crate::{Read, Result};
 
 pub struct ItemReads<'a, C>(pub &'a mut C);
@@ -212,24 +211,102 @@ impl TimelineRows<'_, crate::W<'_>> {
 }
 
 impl<C: Read> TimezoneSettings<'_, C> {
-    pub fn workspace(&mut self, ws: &str) -> Result<Option<String>> {
-        Ok(WorkspaceSettings(self.0)
-            .get(ws, "tz")?
-            .and_then(|value| serde_json::from_str(&value).ok()))
-    }
-
-    pub fn person(&mut self, ws: &str, user: &str) -> Result<Option<String>> {
+    /// Explicit IANA time zone set on a user (`users.timezone`), or `None` to follow Hub machine time zone.
+    pub fn user(&mut self, user: &str) -> Result<Option<String>> {
         Ok(self
             .0
             .one(
                 Query::select()
                     .column("timezone")
-                    .from("notification_policies")
-                    .and_where(Expr::col("workspace_id").eq(ws))
-                    .and_where(Expr::col("user_id").eq(user)),
+                    .from("users")
+                    .and_where(Expr::col("id").eq(user)),
                 |r| r.get::<Option<String>>(0),
             )?
             .flatten())
+    }
+
+    /// Explicit IANA time zone of the workspace's primary owner (`workspace_members.role = 'owner'`).
+    pub fn owner_of(&mut self, ws: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .one(
+                Query::select()
+                    .column(("u", "timezone"))
+                    .from_as("workspace_members", "wm")
+                    .join_as(
+                        JoinType::InnerJoin,
+                        "users",
+                        "u",
+                        Expr::col(("u", "id")).equals(("wm", "user_id")),
+                    )
+                    .and_where(Expr::col(("wm", "workspace_id")).eq(ws))
+                    .and_where(Expr::col(("wm", "role")).eq("owner"))
+                    .order_by(("wm", "created"), Order::Asc)
+                    .limit(1),
+                |r| r.get::<Option<String>>(0),
+            )?
+            .flatten())
+    }
+
+    /// Primary owner user ID of `ws` (`workspace_members.role = 'owner'`, earliest created).
+    pub fn owner_user_id(&mut self, ws: &str) -> Result<Option<String>> {
+        self.0.one(
+            Query::select()
+                .column("user_id")
+                .from("workspace_members")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("role").eq("owner"))
+                .order_by("created", Order::Asc)
+                .limit(1),
+            |r| r.get(0),
+        )
+    }
+
+    /// Explicit IANA time zone for `user` when given, otherwise for the workspace owner.
+    pub fn for_user_or_owner(&mut self, ws: &str, user: Option<&str>) -> Result<Option<String>> {
+        match user {
+            Some(user) => self.user(user),
+            None => self.owner_of(ws),
+        }
+    }
+
+    /// Workspaces where `user` holds the `owner` role (used to rebuild stats cubes on timezone change).
+    pub fn owned_workspaces(&mut self, user: &str) -> Result<Vec<String>> {
+        self.0.all(
+            Query::select()
+                .column("workspace_id")
+                .from("workspace_members")
+                .and_where(Expr::col("user_id").eq(user))
+                .and_where(Expr::col("role").eq("owner"))
+                .order_by("created", Order::Asc),
+            |r| r.get(0),
+        )
+    }
+
+    /// All workspaces where `user` is a member (any role), used to fan out user-scoped invalidation
+    /// events (`Settings`, `Calendar`) when `users.timezone` changes.
+    pub fn member_workspaces(&mut self, user: &str) -> Result<Vec<String>> {
+        self.0.all(
+            Query::select()
+                .column("workspace_id")
+                .from("workspace_members")
+                .and_where(Expr::col("user_id").eq(user))
+                .order_by("created", Order::Asc),
+            |r| r.get(0),
+        )
+    }
+}
+
+impl TimezoneSettings<'_, crate::W<'_>> {
+    /// Writes `users.timezone` (`None` clears the override to follow Hub machine time zone).
+    pub fn set_user(&mut self, user: &str, tz: Option<&str>) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("users")
+                .value("timezone", tz)
+                .and_where(Expr::col("id").eq(user)),
+        )?;
+        Ok(())
     }
 }
 

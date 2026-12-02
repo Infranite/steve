@@ -5,10 +5,10 @@ import { useEffect, useState } from "react"
 import { ChartNoAxesColumnIcon, PlusIcon, RefreshCwIcon, TrashIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { TextField } from "@/components/ui/input"
-import { SetSelect } from "@/settings-controls"
 import { Spinner } from "@/components/ui/spinner"
 import { stats, type Price, type Prices, type Quote } from "@/api/stats"
-import { toast } from "@/store"
+import { TimezoneFollowInline } from "@/timezone"
+import { st, toast } from "@/store"
 import { Group, Notice, Row, SectionLabel } from "@/ui"
 import { t, useT } from "@/i18n"
 import { num } from "@/i18n/format"
@@ -25,7 +25,6 @@ export const STATS_CAT = Object.defineProperties(["stats", "", ChartNoAxesColumn
 const COLS = (): [keyof Price, string][] => [["input", t("stats:col.input")], ["output", t("stats:col.output")], ["cache_read", t("stats:col.cacheRead")], ["cache_write", t("stats:col.cacheWrite")]]
 type Draft = { match: string; input: string; output: string; cache_read: string; cache_write: string; note: string }
 const toDraft = (p: Price): Draft => ({ match: p.match, input: String(p.input), output: String(p.output), cache_read: String(p.cache_read), cache_write: String(p.cache_write), note: p.note ?? "" })
-const ZONES = ["Asia/Shanghai", "Asia/Tokyo", "Asia/Singapore", "Europe/London", "Europe/Berlin", "America/New_York", "America/Los_Angeles", "UTC"]
 
 const money = (n: number) => String(Number(n.toFixed(4)))
 
@@ -162,9 +161,14 @@ export function StatsSettingsPane() {
       <section>
         <SectionLabel>{t("stats:prices.tzSection")}</SectionLabel>
         <Group>
-          <Row title={t("stats:prices.tz")} sub={v.hub_tz ? t("stats:prices.tzSubHub", { tz: v.hub_tz }) : t("stats:prices.tzSub")}>
-            <SetSelect value={v.tz ?? ""} testId="stats-tz" label={t("stats:prices.tz")} className="w-56" onChange={(z) => { void stats.setTz(z || null).then(() => { toast(t("stats:prices.tzChanged")); reload() }, (e) => toast(e instanceof Error ? e.message : String(e))) }}
-              options={[{ v: "", l: v.hub_tz ? t("stats:prices.followHubTz", { tz: v.hub_tz }) : t("stats:prices.followHub") }, ...[...new Set([...(v.tz ? [v.tz] : []), ...ZONES])].map((z) => ({ v: z, l: z }))]} />
+          <Row title={t("stats:prices.tz")} sub={t((v.tz_follows_me ?? st.owner) ? "stats:prices.tzSub" : "stats:prices.tzSubMember")}>
+            {(v.tz_follows_me ?? st.owner) ? (
+              <TimezoneFollowInline tzOverride={v.tz} className="type-callout text-muted-foreground" />
+            ) : (
+              <span className="type-callout text-muted-foreground" data-tz-owner>
+                {t("stats:prices.tzFollowsOwner", { tz: v.tz || v.hub_tz || "UTC" })}
+              </span>
+            )}
           </Row>
           <Row title={t("stats:prices.rebuild")} sub={t("stats:prices.rebuildSub")}>
             <Button size="sm" variant="outline" onClick={() => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e)))} data-stats-rebuild>{t("stats:prices.rebuildButton")}</Button>

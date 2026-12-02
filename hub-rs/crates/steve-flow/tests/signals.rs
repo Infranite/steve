@@ -431,7 +431,7 @@ async fn list_filters_and_stats() {
 }
 
 #[tokio::test]
-async fn list_day_boundary_prefers_personal_zone_then_workspace_then_system() {
+async fn list_day_boundary_prefers_user_timezone_then_hub_zone() {
     use chrono::DateTime;
 
     let (e, _) = polling();
@@ -454,11 +454,11 @@ async fn list_day_boundary_prefers_personal_zone_then_workspace_then_system() {
     let (st, v) = get(&e, ME, path).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["stats"]["total"], 0);
-    fixtures::clear_notification_policies(e.env.store()).unwrap();
+    fixtures::set_user_timezone(e.env.store(), ME, Some("Europe/London")).unwrap();
     let (st, v) = get(&e, ME, path).await;
     assert_eq!(st, 200, "{v}");
-    assert_eq!(v["stats"]["total"], 1, "workspace London includes Nov 18");
-    fixtures::clear_workspace_timezones(e.env.store()).unwrap();
+    assert_eq!(v["stats"]["total"], 1, "user London includes Nov 18");
+    fixtures::set_user_timezone(e.env.store(), ME, None).unwrap();
     let since = signals::Range::Today.since(now, steve_runtime::tz::Zone::system().name());
     let (st, v) = get(&e, ME, path).await;
     assert_eq!(st, 200, "{v}");

@@ -3,9 +3,7 @@ use crate::{Result, Store};
 use rusqlite::params;
 
 pub fn seed_active(s: &Store) -> Result<()> {
-    s.write_locked(|c| {
-        Ok(c.execute_batch("INSERT INTO settings (workspace_id, key, value, updated) VALUES ('default', 'stats.tz', '\"Asia/Shanghai\"', 0);")?)
-    })
+    super::modules::set_owner_timezone(s, "default", Some("Asia/Shanghai"))
 }
 
 pub fn seed_events(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
@@ -43,9 +41,9 @@ pub fn seed_events(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
 pub type Card<'a> = (&'a str, Option<&'a str>, &'a str, i64, Option<i64>, bool);
 
 pub fn seed_time(s: &Store, cards: &[Card<'_>]) -> Result<()> {
+    super::modules::set_owner_timezone(s, "default", Some("Asia/Shanghai"))?;
     let mut sql = String::from(
-        "INSERT INTO settings (workspace_id, key, value, updated) VALUES ('default', 'stats.tz', '\"Asia/Shanghai\"', 0);
-         INSERT INTO sessions (id, workspace_id, harness, cwd, status, created, updated) VALUES ('s1', 'default', 'claude-code', '/tmp', 'idle', 0, 0);
+        "INSERT INTO sessions (id, workspace_id, harness, cwd, status, created, updated) VALUES ('s1', 'default', 'claude-code', '/tmp', 'idle', 0, 0);
          INSERT INTO items(id, workspace_id, no, title, phase, created, updated) VALUES ('ST-1', 'default', 1, 't1', 'active', 0, 0);
          INSERT INTO items(id, workspace_id, no, title, phase, created, updated) VALUES ('ST-2', 'default', 2, 't2', 'active', 0, 0);\n",
     );
@@ -71,10 +69,8 @@ pub fn seed_time(s: &Store, cards: &[Card<'_>]) -> Result<()> {
 }
 
 pub fn seed_delivery(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
-    let mut sql = String::from(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO settings (workspace_id, key, value, updated) VALUES ('default', 'stats.tz', '\"UTC\"', 0);\n",
-    );
+    super::modules::set_owner_timezone(s, "default", Some("UTC"))?;
+    let mut sql = String::from("PRAGMA foreign_keys = OFF;\n");
     for no in [1, 5] {
         sql.push_str(&format!(
             "INSERT INTO items(id, workspace_id, no, title, phase, bot_id, source, created, updated, outcome) VALUES ('ST-{no}', 'default', {no}, 't', 'closed', 'dev', '[\"对话\",\"chat\"]', {t}, {t}, 'completed');\n",
@@ -121,9 +117,9 @@ pub fn seed_delivery(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
 }
 
 pub fn seed_hourly(s: &Store, items: [(i64, i64, Option<i64>); 5]) -> Result<()> {
+    super::modules::set_owner_timezone(s, "default", Some("Asia/Shanghai"))?;
     let mut sql = String::from(
-        "INSERT INTO settings (workspace_id, key, value, updated) VALUES ('default', 'stats.tz', '\"Asia/Shanghai\"', 0);
-         INSERT INTO sessions (id, workspace_id, bot_id, harness, cwd, status, created, updated) VALUES ('s1', 'default', 'dev', 'claude-code', '/tmp', 'idle', 0, 0);\n",
+        "INSERT INTO sessions (id, workspace_id, bot_id, harness, cwd, status, created, updated) VALUES ('s1', 'default', 'dev', 'claude-code', '/tmp', 'idle', 0, 0);\n",
     );
     for (no, created, done) in items {
         let (phase, outcome) = if done.is_some() {
@@ -219,9 +215,8 @@ INSERT INTO item_marks (workspace_id, item_id, ts, kind, from_v, to_v, actor, re
 "#;
 
 pub fn seed_fixture(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
-    let mut sql = String::from(
-        "INSERT INTO settings (workspace_id, key, value, updated) VALUES ('default', 'stats.tz', '\"UTC\"', 0);\n",
-    );
+    super::modules::set_owner_timezone(s, "default", Some("UTC"))?;
+    let mut sql = String::new();
     let item = |sql: &mut String, no: i64, outcome: Option<&str>, created: i64, updated: i64| {
         let phase = if outcome.is_some() {
             "closed"

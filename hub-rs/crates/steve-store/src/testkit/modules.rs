@@ -44,9 +44,46 @@ pub mod accounts;
 
 pub mod directory;
 
-pub fn notification_timezone(store: &Store, ws: &str, user: &str, zone: &str) -> Result<()> {
+pub fn set_user_timezone(store: &Store, user: &str, zone: Option<&str>) -> Result<()> {
     store.write_locked(|c| {
-        c.execute("INSERT INTO notification_policies (workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated) VALUES (?,?,1,'now',?,1,0,1) ON CONFLICT(workspace_id,user_id) DO UPDATE SET timezone=excluded.timezone", rusqlite::params![ws,user,zone])?;
+        c.execute(
+            "UPDATE users SET timezone = ?2 WHERE id = ?1",
+            rusqlite::params![user, zone],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_owner_timezone(store: &Store, ws: &str, zone: Option<&str>) -> Result<()> {
+    store.write_locked(|c| {
+        let existing: Option<String> = c
+            .query_row(
+                "SELECT user_id FROM workspace_members WHERE workspace_id = ?1 AND role = 'owner' ORDER BY created ASC LIMIT 1",
+                [ws],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(uid) = existing {
+            c.execute(
+                "UPDATE users SET timezone = ?2 WHERE id = ?1",
+                rusqlite::params![uid, zone],
+            )?;
+        } else {
+            let uid = format!("usr_owner_{ws}");
+            let sub = format!("sub_owner_{ws}");
+            c.execute(
+                "INSERT OR IGNORE INTO users (id, workspace_id, subject, name, role, created, timezone) VALUES (?1, ?2, ?3, 'Owner', 'owner', 0, ?4)",
+                rusqlite::params![uid, ws, sub, zone],
+            )?;
+            c.execute(
+                "UPDATE users SET timezone = ?2 WHERE id = ?1",
+                rusqlite::params![uid, zone],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created) VALUES (?1, ?2, 'owner', 0)",
+                rusqlite::params![ws, uid],
+            )?;
+        }
         Ok(())
     })
 }

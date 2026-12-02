@@ -12,6 +12,7 @@ steve-store-sqlite = { path = "../steve-store-sqlite" }
 steve-types = { path = "../steve-types" }
 steve-node-api = { path = "../steve-node-api" }
 # In-memory metrics (lock wait and hold per call site); the Hub installs the recorder.
+chrono-tz = "=0.10.4"
 metrics = "=0.24.6"
 r2d2 = "=0.8.10"
 r2d2_sqlite = "=0.35.0"

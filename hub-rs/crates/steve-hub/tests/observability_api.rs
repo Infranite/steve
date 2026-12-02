@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, header};
-use serde_json::{Value, json};
+use serde_json::Value;
 use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
@@ -172,13 +172,7 @@ async fn stats_node_session_vitals_and_session_views_contract() {
     let now_ms = steve_store::now();
     let today = utc_day(now_ms);
 
-    s.settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("stats.tz".into(), json!("UTC"))]),
-            "test",
-        )
-        .unwrap();
+    steve_store::testkit::modules::set_owner_timezone(s, WS, Some("UTC")).unwrap();
     s.bots()
         .seed(
             "dev",

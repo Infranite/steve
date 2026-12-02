@@ -519,27 +519,19 @@ pub fn seed_signal_needs_reply(store: &Store) -> Result<()> {
         })
 }
 
-pub fn signal_timezone_boundary(store: &Store, ws: &str, user: &str, now: i64) -> Result<()> {
+pub fn signal_timezone_boundary(store: &Store, _ws: &str, user: &str, now: i64) -> Result<()> {
     store.write_locked(|c| {
         c.execute("UPDATE ext_events SET received = ?", [now - 12 * 3_600_000])?;
-        c.execute("INSERT INTO settings (workspace_id,key,value,updated) VALUES (?, 'tz', '\"Europe/London\"',1)", [ws])?;
-        c.execute("INSERT INTO notification_policies (workspace_id,user_id,timezone,enabled,mode,consented_at,consent_since_seq,updated) VALUES (?,?,'Asia/Tokyo',1,'now',1,0,1)", params![ws, user])?;
+        c.execute(
+            "UPDATE users SET timezone = 'Asia/Tokyo' WHERE id = ?",
+            [user],
+        )?;
         Ok(())
     })
 }
 
-pub fn clear_notification_policies(store: &Store) -> Result<()> {
-    store.write_locked(|c| {
-        c.execute("DELETE FROM notification_policies", [])?;
-        Ok(())
-    })
-}
-
-pub fn clear_workspace_timezones(store: &Store) -> Result<()> {
-    store.write_locked(|c| {
-        c.execute("DELETE FROM settings WHERE key = 'tz'", [])?;
-        Ok(())
-    })
+pub fn set_user_timezone(store: &Store, user: &str, tz: Option<&str>) -> Result<()> {
+    super::modules::set_user_timezone(store, user, tz)
 }
 
 pub fn seed_mail_trigger(

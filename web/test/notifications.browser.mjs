@@ -7,11 +7,11 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5211", shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
-const defaultPolicy = { enabled: false, mode: "log", party_id: null, space_id: null, timezone: "UTC", quiet_start: null, quiet_end: null }
+const defaultPolicy = { enabled: false, mode: "log", party_id: null, space_id: null, quiet_start: null, quiet_end: null, starred_in_quiet: false }
 const me = { id: "self-party", name: "Morgan", is_me: true, status: "active", kind: "real", aliases: [], rels: ["me"], tags: [], org: null, avatar: null, note: "", visibility: "private", jobs: [], attrs: [], teams: [], merges: [], reports_to: [] }
 const target = { party_id: me.id, space_id: "self-bot-dm", party_name: me.name, space_name: "Morgan · Helper bot", channel: "ext_ws" }
 const entry = (id, extra = {}) => ({ id, event_id: "event-" + id, mode: "log", body: "Work item completed: Portable notification UI\nProject: Release checks", state: "held", delivery_id: null, seen_at: null, created: 1794646200000, ...extra })
-const state = { version: "fixture", web_version: "fixture", owner: false, workspace: { id: "ws_1", name: "Steve", description: "", item_prefix: "ST", sort: 0, created: 0 }, workspaces: [{ id: "ws_1", name: "Steve", description: "", item_prefix: "ST", sort: 0, created: 0 }], items: [], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: { theme: "light" }, sessions: [], devices: [], runtimes: [], notifications: [{ id: "workspace-notice", kind: "system", level: "info", text: "Workspace notice stays separate", item_id: null, created: 1794646200000 }], notifySeen: 0 }
+const state = { version: "fixture", web_version: "fixture", owner: false, timezone: { explicit: null, effective: "Asia/Shanghai", hub: "Asia/Shanghai", source: "hub" }, workspace: { id: "ws_1", name: "Steve", description: "", item_prefix: "ST", sort: 0, created: 0 }, workspaces: [{ id: "ws_1", name: "Steve", description: "", item_prefix: "ST", sort: 0, created: 0 }], items: [], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: { theme: "light" }, sessions: [], devices: [], runtimes: [], notifications: [{ id: "workspace-notice", kind: "system", level: "info", text: "Workspace notice stays separate", item_id: null, created: 1794646200000 }], notifySeen: 0 }
 const errors = []
 async function open(options = {}) {
   const model = { policy: { ...defaultPolicy }, targets: [target], inbox: [entry("n1")], policyFail: false, putFail: false, targetsFail: false, meFail: false, inboxFail: false, seenFail: false, ...options }
@@ -88,7 +88,8 @@ try {
     await choose(page, "[data-notify-mode]", "即时 · Bot 私聊")
     assert.ok(await page.locator("[data-notify-save]").isDisabled(), "no automatic target")
     await choose(page, "[data-notify-target]", target.space_name)
-    await page.locator("[data-notify-timezone]").fill("Asia/Shanghai")
+    await page.locator("[data-notify-timezone-follow]").waitFor()
+    assert.equal(await page.locator("[data-tz-follow-link]").getAttribute("href"), "#/contacts/me?focus=timezone")
     await page.locator("[data-notify-quiet]").click()
     await page.getByLabel("开始 · 当地时间", { exact: true }).fill("23:15"); await page.keyboard.press("Tab")
     await page.getByLabel("结束 · 当地时间", { exact: true }).fill("06:45"); await page.keyboard.press("Tab")
@@ -98,7 +99,7 @@ try {
     assert.match(await saved(page).innerText(), /已关闭/)
     assert.equal(model.policy.enabled, false)
     assert.equal(await page.locator("[data-notify-enabled]").isChecked(), true, "failed save keeps edits")
-    const payload = { enabled: true, mode: "now", party_id: me.id, space_id: target.space_id, timezone: "Asia/Shanghai", quiet_start: 1395, quiet_end: 405 }
+    const payload = { enabled: true, mode: "now", party_id: me.id, space_id: target.space_id, quiet_start: 1395, quiet_end: 405, starred_in_quiet: false }
     assert.deepEqual(calls.filter((c) => c.method === "PUT").at(-1).body, payload)
     model.putFail = false
     await page.locator("[data-notify-save]").click()
@@ -107,9 +108,6 @@ try {
     assert.equal(await page.locator("[data-notify-consent]").count(), 0)
     await page.getByLabel("结束 · 当地时间", { exact: true }).fill("23:15"); await page.keyboard.press("Tab")
     assert.ok(await page.locator("[data-notify-save]").isDisabled(), "equal boundaries invalid")
-    await page.getByLabel("结束 · 当地时间", { exact: true }).fill("06:45"); await page.keyboard.press("Tab")
-    await page.locator("[data-notify-timezone]").fill("Mars/Olympus")
-    assert.ok(await page.locator("[data-notify-save]").isDisabled())
     await page.close()
   }
   // Digest: the conversation is chosen for starred contacts' messages only; none chosen keeps them in the inbox

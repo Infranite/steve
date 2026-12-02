@@ -750,12 +750,7 @@ async fn a_calendar_zone_change_reloads_cached_all_day_events() {
     h.env.clock.set(at("2026-03-07T12:00:00Z"));
     h.env
         .store()
-        .settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("tz".into(), "America/New_York".into())]),
-            ME,
-        )
+        .write(|w| steve_store::TimezoneSettings(w).set_user(ME, Some("America/New_York")))
         .unwrap();
     *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
         id: "work".into(),
@@ -1377,4 +1372,57 @@ async fn whole_day_timed_events_normalize_to_all_day_without_blocking_busy_or_co
         .await;
     assert_eq!(s, 200, "{fb}");
     assert_eq!(fb["busy"].as_array().unwrap().len(), 1, "{fb}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_agenda_follows_user_timezone_or_hub_never_hardcoded_utc() {
+    let h = setup().await;
+    h.env.clock.set(at("2026-11-19T02:00:00Z"));
+    let _conn = h.connect("cal_demo", &[("tz", "Asia/Shanghai")]).await;
+
+    // 1) New/unset user (even with a notification_policies row): follows Hub machine timezone.
+    h.env
+        .store()
+        .write(|w| steve_store::TimezoneSettings(w).set_user(ME, None))
+        .unwrap();
+    let hub_tz = steve_runtime::tz::Zone::system().name();
+    let (st, v) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["range"]["tz"], hub_tz);
+
+    // 2) Explicit "UTC" is preserved when the user chose it.
+    h.env
+        .store()
+        .write(|w| steve_store::TimezoneSettings(w).set_user(ME, Some("UTC")))
+        .unwrap();
+    let (st, v) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["range"]["tz"], "UTC");
+
+    // 3) Explicit non-UTC zone immediately controls calendar range display.
+    h.env
+        .store()
+        .write(|w| steve_store::TimezoneSettings(w).set_user(ME, Some("America/Los_Angeles")))
+        .unwrap();
+    let (st, v) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["range"]["tz"], "America/Los_Angeles");
 }

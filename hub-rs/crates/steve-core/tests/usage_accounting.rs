@@ -35,13 +35,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
             WS,
         )
         .unwrap();
-    s.settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("stats.tz".into(), json!("UTC"))]),
-            "test",
-        )
-        .unwrap();
+    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
     let item = s
         .items()
         .create(
@@ -97,8 +91,8 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
 // Fixture statistics use UTC. Query that workspace day, including when the machine has crossed
 // local midnight while UTC has not; amounts/coverage must not depend on the test host's timezone.
 fn gateway_day(s: &Store) -> String {
-    let zone: Option<String> = s.settings().get(WS, "stats.tz", None).unwrap();
-    steve_stats::day(steve_store::now(), steve_stats::tz(zone.as_deref()))
+    let zone = s.read(|c| steve_stats::refresh::timezone(c, WS)).unwrap();
+    steve_stats::day(steve_store::now(), zone)
 }
 fn coverage(s: &Store, item: &str, session: &str) -> Coverage {
     s.read::<_, steve_store::StoreError>(|c| {

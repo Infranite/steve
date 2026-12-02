@@ -178,14 +178,9 @@ pub fn me() -> Caller {
 
 pub async fn setup() -> H {
     let env = TestEnv::new(|r| steve_modules::accounts::connections::register(r));
-    // the tests' wall times are UTC+8: the workspace says so, not the host's zone (CI runs in UTC)
+    // the tests' wall times are UTC+8: the user says so, not the host's zone (CI runs in UTC)
     env.store()
-        .settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("tz".into(), "Asia/Shanghai".into())]),
-            ME,
-        )
+        .write(|w| steve_store::TimezoneSettings(w).set_user(ME, Some("Asia/Shanghai")))
         .unwrap();
     env.store()
         .write(|w| {

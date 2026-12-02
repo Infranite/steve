@@ -57,7 +57,6 @@ impl Notifications {
                         mode: "now".into(),
                         party: None,
                         space: None,
-                        timezone: "UTC".into(),
                         quiet_start: None,
                         quiet_end: None,
                         starred_in_quiet: false,

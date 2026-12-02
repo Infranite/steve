@@ -206,6 +206,8 @@ fn bindings_match() {
         PeopleEvent,
         AvatarRef,
         MemberIdentity,
+        TimezoneSource,
+        UserTimezone,
         VaultEvent,
         AutomationEvent,
         AutonomyEvent,

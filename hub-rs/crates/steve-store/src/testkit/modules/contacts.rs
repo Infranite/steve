@@ -117,9 +117,10 @@ pub fn seed_contact_tag(store: &Store) -> Result<()> {
 }
 
 pub fn seed_clock_precedence(store: &Store) -> Result<()> {
-    execute(store, "INSERT INTO settings(workspace_id,key,value,updated) VALUES ('default','tz','\"Europe/London\"',1);
-        INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated)
-        VALUES ('default','usr_dev',1,'now','Asia/Tokyo',1,0,1)")
+    execute(
+        store,
+        "UPDATE users SET timezone = 'Asia/Tokyo' WHERE id = 'usr_dev'",
+    )
 }
 
 pub fn scrubbed_org_count(store: &Store, arg1: &str) -> Result<i64> {

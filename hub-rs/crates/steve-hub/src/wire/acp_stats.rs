@@ -1,6 +1,6 @@
 //! Agent turns into the statistics tables (stats.md §2.2): `agent_turns`, `usage_records`
 //! and the `stat_daily` cube, through `steve_store::Stats`. Token figures are brought to one convention
-//! with `steve_stats::normalize`; days are cut in the workspace's `stats.tz`.
+//! with `steve_stats::normalize`; days are cut in the workspace owner's time zone.
 
 #[cfg(test)]
 use serde_json::json;
@@ -54,11 +54,11 @@ impl Owner {
 }
 
 fn day(store: &Store, ws: &str, ts: i64) -> String {
-    let tz: String = store
-        .settings()
-        .get(ws, "stats.tz", String::new())
-        .unwrap_or_default();
-    steve_stats::day(ts, steve_stats::tz(Some(&tz)))
+    let tz = store
+        .read(|r| steve_stats::refresh::timezone(r, ws))
+        .ok()
+        .flatten();
+    steve_stats::day(ts, tz)
 }
 
 /// Boot: turns still open were cut by the restart (`stop_reason = interrupted`).

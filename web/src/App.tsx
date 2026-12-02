@@ -296,13 +296,13 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     a === "accounts" || a.startsWith("accounts?") ? <AccountsRoute route={a} id={b} sub={c} /> :
     a === "vault" ? <VaultRoute id={b} /> :
     a === "stats" ? <StatsRoute b={b} c={c} /> :
-    a === "contacts" ? (b === "me" ? <MeView /> : b ? <ContactView key={b} id={b} /> : <ContactsView />) : a === "orgs" ? (b ? <OrgView key={b} id={b} /> : <ContactsView />) : a === "teams" ? (b ? <TeamView key={b} id={b} /> : <ContactsView />) :
+    a === "contacts" ? (b?.split("?")[0] === "me" ? <MeView /> : b ? <ContactView key={b.split("?")[0]} id={b.split("?")[0]} /> : <ContactsView />) : a === "orgs" ? (b ? <OrgView key={b} id={b} /> : <ContactsView />) : a === "teams" ? (b ? <TeamView key={b} id={b} /> : <ContactsView />) :
     a === "publications" ? <MyDeliveriesView /> :
     a === "more" ? <MoreView /> :
     (a === "c" && b) || a === "im"
       ? <ImPage space={a === "c" && b ? decodeURIComponent(b) : undefined} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
       : <ChatView />
-  const insetRoute = (a === "c" && b) || a === "im" ? "im" : `${a}/${b ?? ""}/${c ?? ""}`
+  const insetRoute = (a === "c" && b) || a === "im" ? "im" : `${a}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
       <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">

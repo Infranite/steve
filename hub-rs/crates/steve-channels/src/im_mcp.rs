@@ -64,9 +64,18 @@ pub async fn call(ch: &Channels, cx: &McpCx, name: &str, args: &Value) -> Result
     r
 }
 
-/// The workspace's time zone.
+/// The workspace owner's resolved time zone (`users.timezone` > Hub machine time zone).
 pub(crate) fn tz_of(r: &mut impl steve_store::Read, ws: &str) -> chrono_tz::Tz {
-    steve_modules::zone::workspace_tz(r, ws).unwrap_or_else(|_| steve_modules::zone::default_tz())
+    steve_modules::zone::Zone::for_owner(r, ws)
+        .map(|z| z.tz)
+        .unwrap_or_else(|_| steve_modules::zone::default_tz())
+}
+
+/// The viewer's resolved time zone (`users.timezone` > Hub machine time zone).
+fn tz_for_user(r: &mut impl steve_store::Read, ws: &str, user: &str) -> chrono_tz::Tz {
+    steve_modules::zone::Zone::for_user(r, ws, Some(user))
+        .map(|z| z.tz)
+        .unwrap_or_else(|_| steve_modules::zone::default_tz())
 }
 
 /// A time argument: unix ms (or seconds), RFC 3339, or `YYYY-MM-DD[ HH:MM[:SS]]` in the
@@ -182,7 +191,10 @@ async fn read(ch: &Channels, cx: &McpCx, args: &Value) -> ChannelResult<String> 
     let viewer = steve_knowledge::tools::session_viewer(ch.modules(), cx)?;
     let now = ch.now();
     let (space, tz) = ch.store().read(|r| -> ChannelResult<_> {
-        Ok((resolve(r, &viewer, &space_q)?, tz_of(r, &viewer.ws)))
+        Ok((
+            resolve(r, &viewer, &space_q)?,
+            tz_for_user(r, &viewer.ws, &viewer.user),
+        ))
     })?;
     let time = |k: &str| -> ChannelResult<Option<i64>> {
         match args.get(k) {

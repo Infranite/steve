@@ -24,18 +24,11 @@ fn monday_8am() -> i64 {
         .timestamp_millis()
 }
 
-/// The tests' times are Taipei wall times: the workspace says so, not the host's zone (CI runs in UTC).
+/// The tests' times are Taipei wall times: the user says so, not the host's zone (CI runs in UTC).
 fn env() -> FlowEnv {
     let e = FlowEnv::new();
     e.env.clock.set(monday_8am());
-    e.env
-        .store()
-        .settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("tz".into(), "Asia/Taipei".into())]),
-            ME,
-        )
+    steve_store::testkit::modules::set_user_timezone(e.env.store(), ME, Some("Asia/Taipei"))
         .unwrap();
     e
 }
@@ -1719,14 +1712,7 @@ async fn schedule_guard_skips_scheduled_runs_and_allows_manual_runs() {
     let allow = Arc::new(AtomicBool::new(false));
     let e = FlowEnv::with_schedule_guard(Arc::new(ToggleGuard(allow.clone())));
     e.env.clock.set(monday_8am());
-    e.env
-        .store()
-        .settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("tz".into(), "Asia/Taipei".into())]),
-            ME,
-        )
+    steve_store::testkit::modules::set_user_timezone(e.env.store(), ME, Some("Asia/Taipei"))
         .unwrap();
     let mut spec = daily("item_auto");
     spec["overlap"] = json!("run");
@@ -1834,4 +1820,50 @@ async fn report_skips_model_when_nothing_changed_and_runs_only_on_changes() {
     assert_eq!(ids.len(), 1);
     assert_eq!(drive(&e.flow, &ids[0]).await.unwrap(), RunStatus::Done);
     assert_eq!(e.env.gateway.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn schedule_api_allows_clearing_timezone_override_to_follow_caller() {
+    let e = env();
+    let r = e.router();
+    let me = caller(WS, ME);
+
+    // Creating with an explicit override stores that zone.
+    let mut body = daily("report");
+    body["tz"] = json!("America/New_York");
+    let (st, created) = call(&r, Some(&me), "POST", "/schedules", Some(&body)).await;
+    assert_eq!(st, 200, "{created}");
+    assert_eq!(created["tz"], "America/New_York");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Clearing the override (`tz: ""`) returns 200 and resets to the caller's resolved timezone (Asia/Taipei).
+    let (st, patched) = call(
+        &r,
+        Some(&me),
+        "PATCH",
+        &format!("/schedules/{id}"),
+        Some(&json!({ "tz": "" })),
+    )
+    .await;
+    assert_eq!(st, 200, "clearing tz override must succeed: {patched}");
+    assert_eq!(patched["tz"], "Asia/Taipei");
+
+    // Creating with `tz: ""` also follows the caller's timezone.
+    let mut empty_tz = daily("report");
+    empty_tz["name"] = json!("跟随默认时区");
+    empty_tz["tz"] = json!("");
+    let (st, created_empty) = call(&r, Some(&me), "POST", "/schedules", Some(&empty_tz)).await;
+    assert_eq!(st, 200, "{created_empty}");
+    assert_eq!(created_empty["tz"], "Asia/Taipei");
+
+    // Non-empty invalid IANA names are still rejected with 400.
+    let (st, bad) = call(
+        &r,
+        Some(&me),
+        "PATCH",
+        &format!("/schedules/{id}"),
+        Some(&json!({ "tz": "Mars/Base" })),
+    )
+    .await;
+    assert_eq!(st, 400, "invalid tz must be rejected: {bad}");
 }

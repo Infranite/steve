@@ -2,7 +2,7 @@
 //!
 //! Every write also updates the `stat_daily` cube and flags the item's `item_stats` row dirty in the same
 //! transaction, so the summary never disagrees with the detail rows. The store knows nothing about time
-//! zones: callers pass the local `day` (`steve_stats::day`), computed with the workspace's `stats.tz`.
+//! zones: callers pass the local `day` (`steve_stats::day`), computed in the workspace owner's time zone.
 //! Costs are never stored, only tokens and the adapters' own dollar figures (`cost_reported`).
 
 use std::collections::BTreeMap;
