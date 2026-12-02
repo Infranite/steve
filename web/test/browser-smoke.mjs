@@ -17,17 +17,21 @@ import { createWebServerSupervisor, runBrowserSuite, TEST_LIMIT_MS } from "./sup
 
 /**
  * CI-measured per-test duration ceiling (seconds) for SMOKE.
- * Basis: GitHub Actions `ubuntu-22.04` (4 vCPU, jobs=4) run 45466409731
- * (web job 138702386318, browser-extended job 138702522180).
- * Tests <= 30 s on CI stay in SMOKE (59 tests, ~228 s browser step / ~6.1 min total `web` job);
- * tests > 30 s on CI move to EXTENDED (26 tests, split across EXTENDED_SHARDS parallel runners so
- * each shard completes in ~4.3-4.8 min, keeping both jobs well within the 8 min CI target).
+ * Basis: GitHub Actions `ubuntu-22.04` (4 vCPU, jobs=4) run 46972381735 (every EXTENDED test measured
+ * directly on CI; SMOKE promotion thresholds from run 46863113868).
+ * Tests < 30 s on CI stay in SMOKE (73 tests, run in CI's `web` job);
+ * tests >= 30 s on CI move to EXTENDED (33 tests, packed across EXTENDED_SHARDS parallel runners using
+ * deterministic LPT weighted bin-packing so shard totals stay within MAX_SHARD_IMBALANCE_S).
  */
 export const CI_SMOKE_THRESHOLD_S = 30
 export const EXTENDED_SHARDS = 2
+/** Maximum allowed weighted duration difference (seconds) between the heaviest and lightest EXTENDED shard. */
+export const MAX_SHARD_IMBALANCE_S = 30
+/** Conservative fallback duration weight (seconds) when sharding tests without an entry in EXTENDED_WEIGHT_S. */
+export const DEFAULT_SHARD_WEIGHT_S = 35
 
-/* Fast browser tests (<= CI_SMOKE_THRESHOLD_S on CI): run in CI's `web` job. */
-export const SMOKE = [
+/* Fast browser tests (< CI_SMOKE_THRESHOLD_S on CI): run in CI's `web` job (keep alphabetically sorted). */
+export const SMOKE = Object.freeze([
   "appearance",
   "attention-read",
   "audit-channels",
@@ -36,7 +40,6 @@ export const SMOKE = [
   "bots",
   "capabilities",
   "channel-record",
-  "channel-reply-refresh",
   "channel-states",
   "cleanup",
   "comm-pages",
@@ -44,10 +47,8 @@ export const SMOKE = [
   "composer-run",
   "config-cards",
   "connections-by-domain",
-  "conversations",
   "debug",
   "decision-ask-markdown",
-  "decision-source",
   "delivery-isolation",
   "delivery-offers",
   "devices",
@@ -66,8 +67,6 @@ export const SMOKE = [
   "item-card",
   "item-feed",
   "item-rename",
-  "item-rows",
-  "item-session-ux",
   "item-state",
   "knowledge",
   "local-harness-unify",
@@ -104,41 +103,53 @@ export const SMOKE = [
   "stream-resume",
   "tool-approval",
   "tool-pins",
-  "type-sizes",
   "usage-ledger",
   "work-trail",
-]
+])
 
-/* Slow browser tests (> CI_SMOKE_THRESHOLD_S on CI): run in CI's sharded `browser-extended` job when web files change. */
-export const EXTENDED = [
-  "a2ui",
-  "auto",
-  "calendar",
-  "channel-reply",
-  "chat-history",
-  "chat-layout",
-  "chat-panel",
-  "delivery",
-  "devices-look",
-  "feed",
-  "handoff-card",
-  "hub-management",
-  "model-recovery",
-  "nav-ia",
-  "native-shell",
-  "notifications",
-  "outputs",
-  "page-followup",
-  "reply-preview",
-  "run-progress",
-  "runtime-scope",
-  "runtime-setup",
-  "send-authorization",
-  "stats",
-  "thinking-state",
-  "todos",
-  "updates",
-]
+/**
+ * Slow browser tests (>= CI_SMOKE_THRESHOLD_S on CI) and their CI-measured duration weights in seconds
+ * (single source of truth for EXTENDED membership and LPT shard packing; keep keys alphabetically sorted).
+ * Every weight comes directly from GitHub Actions `ubuntu-22.04` (4 vCPU, jobs=4) run 46972381735.
+ */
+export const EXTENDED_WEIGHT_S = Object.freeze({
+  "a2ui": 68.2,
+  "auto": 23.0,
+  "calendar": 39.1,
+  "channel-reply": 52.4,
+  "channel-reply-refresh": 29.2,
+  "chat-history": 62.5,
+  "chat-layout": 50.1,
+  "chat-panel": 137.9,
+  "conversations": 43.3,
+  "decision-source": 35.8,
+  "delivery": 28.6,
+  "devices-look": 68.5,
+  "feed": 37.0,
+  "handoff-card": 71.6,
+  "hub-management": 48.9,
+  "item-rows": 24.8,
+  "item-session-ux": 81.6,
+  "model-recovery": 29.0,
+  "native-shell": 44.6,
+  "nav-ia": 18.0,
+  "notifications": 42.9,
+  "outputs": 30.2,
+  "page-followup": 26.2,
+  "reply-preview": 14.1,
+  "run-progress": 19.2,
+  "runtime-scope": 51.1,
+  "runtime-setup": 44.0,
+  "send-authorization": 36.1,
+  "stats": 42.2,
+  "thinking-state": 45.8,
+  "todos": 27.1,
+  "type-sizes": 64.0,
+  "updates": 115.8,
+})
+
+/* Slow browser tests: run in CI's sharded `browser-extended` job when web files change. */
+export const EXTENDED = Object.freeze(Object.keys(EXTENDED_WEIGHT_S))
 
 export function parseShard(spec) {
   const m = /^(\d+)\/(\d+)$/.exec(spec)
@@ -150,9 +161,38 @@ export function parseShard(spec) {
   return { index, total }
 }
 
-/** Deterministic test-count sharding: interleaves sorted test names so every shard differs in count by at most 1. */
-export function selectShard(names, index, total) {
-  return names.filter((_, i) => i % total === index - 1)
+export function weightOf(name, weights = EXTENDED_WEIGHT_S) {
+  const w = Object.hasOwn(weights, name) ? weights[name] : DEFAULT_SHARD_WEIGHT_S
+  if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) {
+    throw new Error(`invalid shard weight for "${name}": ${w}`)
+  }
+  return w
+}
+
+/**
+ * Deterministic Longest-Processing-Time-first (LPT) greedy bin-packing by measured duration weight.
+ * Sorts tests heaviest-first (tie-breaking by UTF-16 code-unit name order for locale independence) and
+ * assigns each test to the shard with the lowest accumulated weight (tie-breaking by lowest shard index).
+ * Each shard retains descending weight order so its parallel worker pool launches the slowest tests first.
+ */
+export function selectShard(names, index, total, weights = EXTENDED_WEIGHT_S) {
+  if (!Number.isInteger(total) || total < 1 || !Number.isInteger(index) || index < 1 || index > total) {
+    throw new Error(`invalid shard range "${index}/${total}" (expected 1 <= k <= N)`)
+  }
+  const ranked = names
+    .map((name) => ({ name, weight: weightOf(name, weights) }))
+    .sort((a, b) => b.weight - a.weight || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  const loads = Array.from({ length: total }, () => 0)
+  const buckets = Array.from({ length: total }, () => [])
+  for (const item of ranked) {
+    let target = 0
+    for (let s = 1; s < total; s++) {
+      if (loads[s] < loads[target]) target = s
+    }
+    buckets[target].push(item.name)
+    loads[target] += item.weight
+  }
+  return buckets[index - 1]
 }
 
 function parseArgs(argv) {
@@ -190,6 +230,8 @@ function parseArgs(argv) {
   if (shard) {
     names = selectShard(names, shard.index, shard.total)
     label += ` (shard ${shard.index}/${shard.total})`
+  } else if (mode === "--extended") {
+    names = selectShard(names, 1, 1)
   }
   return { label, names }
 }
