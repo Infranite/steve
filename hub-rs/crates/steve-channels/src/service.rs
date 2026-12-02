@@ -2,8 +2,8 @@
 //! S1 entry point, the registered channel adapters), and [`MessageSink`], the inbound entry point as
 //! a trait object for other modules.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use steve_flow::{EventSink, FlowCx};
@@ -45,6 +45,70 @@ impl WeakChannels {
     }
 }
 
+/// Handle returned by [`Channels::cancel_in_flight_handoffs`] so a stop caller can wait on
+/// the handoff's enqueue barrier before re-checking durable thread tasks.
+pub struct CancelledHandoff {
+    pub message_id: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CancelledHandoff {
+    /// Acquires and immediately releases the handoff's enqueue barrier, guaranteeing any
+    /// `converse`/`thread.say` that had already passed the cancellation pre-check has committed
+    /// its durable task row before the caller re-runs `stop_space`.
+    pub async fn wait_handoff_barrier(&self) {
+        let _g = self.gate.lock().await;
+    }
+}
+
+#[derive(Clone)]
+struct HandoffEntry {
+    ws: String,
+    space_id: String,
+    message_id: String,
+    cancel: tokio_util::sync::CancellationToken,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct Handoffs(Mutex<HashMap<String, HandoffEntry>>);
+
+pub(crate) struct HandoffGuard {
+    inner: Arc<Inner>,
+    entry: HandoffEntry,
+}
+
+impl HandoffGuard {
+    pub(crate) fn gate(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.entry.gate
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.entry.cancel.is_cancelled()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.entry.cancel.cancelled().await;
+    }
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .inner
+            .handoffs
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.entry.message_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur.gate, &self.entry.gate))
+        {
+            map.remove(&self.entry.message_id);
+        }
+    }
+}
+
 struct Inner {
     closed: tokio_util::sync::CancellationToken,
     modules: Modules,
@@ -57,6 +121,7 @@ struct Inner {
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
     locks: Locks,
+    handoffs: Handoffs,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
     media: BTreeMap<String, Arc<dyn MediaFetch>>,
     history: BTreeMap<String, Arc<dyn crate::history::HistoryRead>>,
@@ -237,6 +302,7 @@ impl ChannelsBuilder {
             reactor: self.reactor,
             thread: self.thread,
             locks: Locks::default(),
+            handoffs: Handoffs::default(),
             profiles: self.profiles,
             media: self.media,
             history: self.history,
@@ -349,6 +415,60 @@ impl Channels {
 
     pub(crate) fn reaction_locks(&self) -> &Locks {
         &self.0.locks
+    }
+
+    pub(crate) fn begin_handoff(&self, ws: &str, space_id: &str, message_id: &str) -> HandoffGuard {
+        let entry = HandoffEntry {
+            ws: ws.to_string(),
+            space_id: space_id.to_string(),
+            message_id: message_id.to_string(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let mut map = self.0.handoffs.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(message_id.to_string(), entry.clone());
+        HandoffGuard {
+            inner: self.0.clone(),
+            entry,
+        }
+    }
+
+    pub(crate) fn is_handoff_cancelled(&self, message_id: &str) -> bool {
+        let map = self.0.handoffs.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(message_id).is_some_and(|e| e.cancel.is_cancelled())
+    }
+
+    pub(crate) fn has_live_handoff(&self, message_id: &str) -> bool {
+        let map = self.0.handoffs.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(message_id)
+            .is_some_and(|e| !e.cancel.is_cancelled())
+    }
+
+    /// Signals cancellation to any in-flight `react_ack -> converse/responder` handoff matching
+    /// `(ws, space_id)` (and `message_id`, when supplied). Returns barrier handles so the caller
+    /// can synchronize with any handoff currently inside `thread.say` before re-checking durable
+    /// thread tasks.
+    pub fn cancel_in_flight_handoffs(
+        &self,
+        ws: &str,
+        space_id: &str,
+        message_id: Option<&str>,
+    ) -> Vec<CancelledHandoff> {
+        let map = self.0.handoffs.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter(|e| {
+                e.ws == ws
+                    && e.space_id == space_id
+                    && message_id.is_none_or(|mid| e.message_id == mid)
+            })
+            .map(|e| {
+                e.cancel.cancel();
+                CancelledHandoff {
+                    message_id: e.message_id.clone(),
+                    gate: e.gate.clone(),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn thread(&self) -> Option<&Arc<dyn Thread>> {

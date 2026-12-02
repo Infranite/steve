@@ -1545,6 +1545,9 @@ impl Core {
                     space: space.to_string(),
                 });
             }
+            if thread::has_claimed_task_in_space(w, ws, space)? {
+                return Ok(StopTaskOutcome::AlreadyStopped);
+            }
             if space != MAIN
                 && let Some(task_id) = thread::first_queued_task_in_space(w, ws, space)?
             {

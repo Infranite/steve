@@ -443,6 +443,31 @@ pub fn route_matches(
     .is_some())
 }
 
+/// Returns `Some(source_chan_message_id)` when `turn` is an origin (`author='me'`) message in
+/// `(ws, space)`, or `None` if no such turn exists in that space.
+pub fn turn_source_message(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    turn: &str,
+) -> Result<Option<Option<String>>> {
+    let channel = r
+        .db()
+        .dialect()
+        .json_path(Expr::col("meta"), "$.chan.message");
+    r.one(
+        Query::select()
+            .expr(channel)
+            .from("messages")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("id").eq(turn))
+            .and_where(Expr::col("author").eq("me"))
+            .limit(1),
+        |row| row.get::<Option<String>>(0),
+    )
+}
+
 pub fn has_turn(r: &mut impl Read, ws: &str, space: &str, message: &str) -> Result<bool> {
     let channel = r
         .db()

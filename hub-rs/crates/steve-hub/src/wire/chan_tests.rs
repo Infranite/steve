@@ -1212,7 +1212,13 @@ async fn channel_stop_cancels_active_research_and_clears_processing_reaction() {
     );
     let after = record_of(&h, &conv, &inbound.message_id);
     assert_eq!(after["handling"]["state"], "skipped");
-    assert_eq!(after["handling"]["label"], "已停止回答");
+    assert_eq!(after["handling"]["skip"]["code"], "research_ineligible");
+    assert!(
+        after["handling"]["reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "stopped research must retain its skip reason: {after}"
+    );
 
     // Repeating stop once settled is idempotent and reports idle.
     let (status2, body2) = post_stop(
@@ -1425,4 +1431,680 @@ async fn channel_stop_clears_orphaned_ack_reaction_and_enforces_access_and_scope
     assert_eq!(st_idle, axum::http::StatusCode::OK);
     assert_eq!(body_idle["stopped"], false);
     assert_eq!(body_idle["outcome"], "idle");
+}
+
+struct GatedBlockingResearcher {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+    release_first: Arc<tokio::sync::Notify>,
+    saw_stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl steve_core::thread::Researcher for GatedBlockingResearcher {
+    async fn research(
+        &self,
+        req: steve_core::thread::ResearchRequest,
+        _: &dyn steve_core::thread::ResearchSink,
+    ) -> steve_core::thread::ResearchOutcome {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_waiters();
+        if n == 0 {
+            while !req.stop.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.saw_stop
+                .store(true, std::sync::atomic::Ordering::Release);
+            // Keep task #1 `claimed` with `cancel_requested_at IS NOT NULL` until released so the
+            // test can issue a second space-wide stop while task #2 is queued behind it.
+            self.release_first.notified().await;
+            return steve_core::thread::ResearchOutcome {
+                text: RESEARCH_TEXT.into(),
+                end: steve_core::thread::RunEnd::Stopped,
+                model: Some("scripted-research".into()),
+                ..Default::default()
+            };
+        }
+        while !req.stop.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        steve_core::thread::ResearchOutcome {
+            text: RESEARCH_TEXT.into(),
+            end: steve_core::thread::RunEnd::Stopped,
+            model: Some("scripted-research".into()),
+            ..Default::default()
+        }
+    }
+}
+
+struct PausedThread {
+    inner: CoreThread,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl steve_channels::conversations::Thread for PausedThread {
+    fn say(&self, ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::Release);
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(self.release.notified());
+        self.inner.say(ws, turn)
+    }
+}
+
+struct BlockingComposeGateway {
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl steve_core::OneModel for BlockingComposeGateway {
+    async fn once(
+        &self,
+        call: &OneCall<'_>,
+        _model: &str,
+        _effort: Option<steve_types::ReasoningEffort>,
+        _on_text: Option<OnText<'_>>,
+    ) -> Tried {
+        if call.prompt.starts_with(H_SAFETY) {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.release.notified().await;
+            return Tried {
+                reply: Ok((REPLY.to_string(), None)),
+                usage: vec![],
+                reported_model: None,
+            };
+        }
+        Tried {
+            reply: Ok((r#"{"verdict":"pass","spans":[]}"#.to_string(), None)),
+            usage: vec![],
+            reported_model: None,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_stop_rework_regressions_owner_only_cancelling_guard_scope_and_handoff_races() {
+    use steve_store::testkit::channels::seed;
+
+    // 1. Blocker 1 (non-owner member -> 403) + SF1 (second space-wide stop while claimed task is
+    //    already cancelling must NOT kill queued task #2) + SF3 (turn/message_id mismatch -> 400,
+    //    unknown/cross-space turn -> 404).
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let saw_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(h.core.set_researcher(Arc::new(GatedBlockingResearcher {
+        calls: calls.clone(),
+        entered: entered.clone(),
+        release_first: release_first.clone(),
+        saw_stop: saw_stop.clone(),
+    })));
+    let (bot, _) =
+        FakeChannel::seed_bot_connection(&h.store, &caller(WS, ME), "uoncall", "值班小运").unwrap();
+    h.fake.space(
+        "C_BOT_STOP",
+        "共享协作群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("ulilei", "李雷")],
+    );
+    h.fake.space(
+        "C_BOT_OTHER",
+        "另一个共享群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.store
+        .write(|tx| {
+            let now = h.channels.now();
+            steve_channels::spaces::set_account_rules(
+                tx,
+                &steve_store::base::Viewer::bare(WS, ME),
+                &bot,
+                &json!([{"when": {"kind": "mention_or_dm"}, "act": "reply"}]),
+                now,
+            )?;
+            for (ext, name) in [
+                ("C_BOT_STOP", "共享协作群"),
+                ("C_BOT_OTHER", "另一个共享群"),
+            ] {
+                steve_channels::spaces::locate_or_create(
+                    tx,
+                    &steve_channels::spaces::NewSpace {
+                        ws: WS,
+                        system_id: FakeChannel::SYSTEM,
+                        connection_id: &bot,
+                        kind: SpaceKind::Group,
+                        external_id: ext,
+                        name,
+                        member_count: 2,
+                        has_external: false,
+                        muted: false,
+                        now,
+                        platform: Some(FakeChannel::SYSTEM),
+                    },
+                )?;
+            }
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    // Seed non-owner workspace member `u_li` (`role = "member"`) who CAN view the bot group.
+    seed::people::seed_user_u_li(&h.store, WS).unwrap();
+    seed::people::seed_workspace_member(&h.store, WS).unwrap();
+
+    let mut msg1 = FakeChannel::message("C_BOT_STOP", "b-1", "upx", "先查第一条");
+    msg1.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in1 = h.channels.on_message(WS, &bot, msg1).await.unwrap();
+    let conv = steve_channels::conversations::conv_space(&in1.space_id);
+    eventually_sync("bot turn 1 active in researcher", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+            && !h.fake.reactions.lock().unwrap().is_empty()
+            && record_of(&h, &conv, &in1.message_id)["turn"].is_string()
+    })
+    .await;
+    let turn1 = record_of(&h, &conv, &in1.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Queue turn 2 behind active turn 1.
+    let mut msg2 = FakeChannel::message("C_BOT_STOP", "b-2", "upx", "再查第二条");
+    msg2.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in2 = h.channels.on_message(WS, &bot, msg2).await.unwrap();
+    eventually_sync("bot turn 2 queued", || {
+        record_of(&h, &conv, &in2.message_id)["turn"].is_string()
+    })
+    .await;
+    let turn2 = record_of(&h, &conv, &in2.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Also create a turn in another bot group to test cross-space turn rejection.
+    let mut msg_other = FakeChannel::message("C_BOT_OTHER", "bo-1", "upx", "别的群");
+    msg_other.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in_other = h.channels.on_message(WS, &bot, msg_other).await.unwrap();
+    let conv_other = steve_channels::conversations::conv_space(&in_other.space_id);
+    eventually_sync("other space turn created", || {
+        record_of(&h, &conv_other, &in_other.message_id)["turn"].is_string()
+    })
+    .await;
+    let turn_other = record_of(&h, &conv_other, &in_other.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Blocker 1: non-owner workspace member `u_li` can view the bot group, yet MUST get 403 on stop!
+    assert!(
+        steve_channels::conversations::messages_of(
+            &h.channels,
+            WS,
+            &steve_store::base::Viewer::bare(WS, "u_li"),
+            &conv,
+        )
+        .is_ok(),
+        "test setup: u_li must be able to view the shared bot group"
+    );
+    let (st_mem_empty, _) = post_stop(&h, caller(WS, "u_li"), &conv, None).await;
+    assert_eq!(st_mem_empty, axum::http::StatusCode::FORBIDDEN);
+    let (st_mem_mid, _) = post_stop(
+        &h,
+        caller(WS, "u_li"),
+        &conv,
+        Some(&json!({"message_id": in1.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(st_mem_mid, axum::http::StatusCode::FORBIDDEN);
+    assert!(
+        !saw_stop.load(std::sync::atomic::Ordering::Acquire),
+        "non-owner 403 must not cancel owner's active reply"
+    );
+
+    // SF3: mismatched `(turn, message_id)` -> 400; nonexistent / cross-space `turn` -> 404.
+    let (st_mismatch, _) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv,
+        Some(&json!({"turn": turn1, "message_id": in2.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(st_mismatch, axum::http::StatusCode::BAD_REQUEST);
+    let (st_missing_turn, _) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv,
+        Some(&json!({"turn": "msg_does_not_exist"}).to_string()),
+    )
+    .await;
+    assert_eq!(st_missing_turn, axum::http::StatusCode::NOT_FOUND);
+    let (st_cross_turn, _) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv,
+        Some(&json!({"turn": turn_other}).to_string()),
+    )
+    .await;
+    assert_eq!(st_cross_turn, axum::http::StatusCode::NOT_FOUND);
+
+    // SF1: first space-wide stop marks claimed turn 1 cancelling; a SECOND space-wide stop while
+    // turn 1 is still winding down MUST return `idle` and NOT kill queued turn 2!
+    let (st_s1, b_s1) = post_stop(&h, caller(WS, ME), &conv, None).await;
+    assert_eq!(st_s1, axum::http::StatusCode::OK);
+    assert_eq!(b_s1["outcome"], "cancelling_active");
+    eventually_sync("researcher observed cancel on turn 1", || {
+        saw_stop.load(std::sync::atomic::Ordering::Acquire)
+    })
+    .await;
+    let (st_s2, b_s2) = post_stop(&h, caller(WS, ME), &conv, None).await;
+    assert_eq!(st_s2, axum::http::StatusCode::OK);
+    assert_eq!(b_s2["stopped"], false);
+    assert_eq!(
+        b_s2["outcome"], "idle",
+        "SF1: repeat space-wide stop while claimed task is cancelling must NOT fall through to queued turn 2: {b_s2}"
+    );
+    // Verify turn 2 is STILL queued in thread_reply_tasks.
+    assert!(
+        h.store
+            .read(|r| steve_store::thread::active_or_queued_task_for_origin(r, WS, &conv, &turn2))
+            .unwrap()
+            .is_some(),
+        "SF1: queued turn 2 must remain alive"
+    );
+    // Release turn 1 -> turn 2 now gets claimed and starts research (`calls` reaches 2).
+    release_first.notify_waiters();
+    eventually_sync("queued turn 2 started after turn 1 unwound", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 2
+    })
+    .await;
+    // Clean up turn 2 and other-space turn.
+    let _ = post_stop(&h, caller(WS, ME), &conv, None).await;
+    let _ = post_stop(&h, caller(WS, ME), &conv_other, None).await;
+
+    // 2a. Blocker 2a: handoff race window inside `react_ack -> converse/thread.say`!
+    //     `PausedThread` pauses inside `Thread::say` AFTER `react_ack` wrote `ack` to DB and
+    //     BEFORE `Core::say_in_as` commits `thread_reply_tasks`.
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = CoreConfig::for_home(dir2.path());
+    for d in [&cfg2.worktrees, &cfg2.scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let store2 =
+        steve_store::Store::open(dir2.path().join("steve.sqlite3"), steve_store::NoPublisher)
+            .unwrap();
+    store2.ensure_workspace().unwrap();
+    fixtures::seed_channel_owner(&store2, WS, ME).unwrap();
+    let gw2: Arc<dyn steve_core::ModelGateway> = Arc::new(SingleModelGateway {
+        one: One(Arc::new(Models {
+            research: true,
+            reply: Some(RESEARCH_REPLY),
+            ..Default::default()
+        })),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    });
+    let core2 = Core::new(
+        steve_core::repo::Db::new(store2.clone()),
+        Arc::new(NoSessions),
+        gw2.clone(),
+        cfg2,
+    );
+    core2.seed().unwrap();
+    let calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    assert!(core2.set_researcher(Arc::new(BlockingResearcher {
+        calls: calls2.clone(),
+    })));
+    let flow_setup2 = FlowSetup::new(Arc::new(FakeCore::default()));
+    let disc2 = Disclosure::new();
+    let link2 = OutLink::new();
+    let mut reg2 = Registry::new();
+    flow_setup2.register(&mut reg2);
+    connections::register(&mut reg2);
+    reg2.outbound_check(Box::new(disc2.clone()));
+    reg2.decision(SUBJECT_MESSAGE, link2.handler());
+    let shared2: Arc<dyn steve_modules::Gateway> = Arc::new(steve_core::SharedGateway(gw2));
+    let modules2 = Modules::new(store2.clone(), shared2.clone(), reg2);
+    disc2.bind(store2.clone(), shared2);
+    let keys2 = tempfile::tempdir().unwrap();
+    let vault2 = Vault::new(
+        store2.clone(),
+        Arc::new(FileKeyStore::open(keys2.path()).unwrap()),
+    );
+    let fake2 = Arc::new(FakeChannel::new());
+    let conns2 = Connections::builder(
+        modules2.clone(),
+        vault2,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake2.clone())
+    .build();
+    let outbox2 = Arc::new(Outbox::new(link2));
+    let replies2 = Arc::new(Replies::new().outbound(outbox2.clone()));
+    let flow2 = flow_setup2
+        .connections(conns2.clone())
+        .build(modules2.clone(), Arc::new(LinearExecutor));
+    let thread_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_release = Arc::new(tokio::sync::Notify::new());
+    let channels2 = Channels::builder(modules2.clone(), conns2, Arc::new(flow2.clone()))
+        .adapter(fake2.clone())
+        .responder(replies2)
+        .flow(flow2)
+        .reactor(outbox2.clone())
+        .thread(Arc::new(PausedThread {
+            inner: CoreThread(core2.clone()),
+            entered: thread_entered.clone(),
+            release: thread_release.clone(),
+        }))
+        .build();
+    assert!(core2.set_conv_host(Arc::new(ChanConvHost(channels2.downgrade()))));
+    let (me2, _) = FakeChannel::seed_connection(&store2, &caller(WS, ME), Some("upx")).unwrap();
+    fake2.space(
+        "C_RACE",
+        "竞态群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    store2
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &me2,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &me2,
+                &json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true}),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    let (bus2, _) = tokio::sync::broadcast::channel(16);
+    let h2 = ChannelFixture {
+        _dir: dir2,
+        _keys: keys2,
+        store: store2,
+        bus: bus2,
+        core: core2,
+        modules: modules2,
+        outbox: outbox2,
+        channels: channels2,
+        fake: fake2,
+        me: me2,
+    };
+    let ch2 = h2.channels.clone();
+    let me2_id = h2.me.clone();
+    let in_task = tokio::spawn(async move {
+        ch2.on_message(
+            WS,
+            &me2_id,
+            FakeChannel::message("C_RACE", "race-1", "upx", "/ai 竞态窗口停止"),
+        )
+        .await
+        .unwrap()
+    });
+    // Wait until `react_ack` wrote `ack` AND `PausedThread::say` is holding `enqueue_gate` before commit.
+    eventually_sync(
+        "handoff paused between react_ack and thread.say commit",
+        || {
+            thread_entered.load(std::sync::atomic::Ordering::Acquire)
+                && !h2.fake.reactions.lock().unwrap().is_empty()
+        },
+    )
+    .await;
+    let race_space_id = h2
+        .store
+        .read(|r| steve_store::channel_spaces::rows::by_chat(r, WS, "C_RACE"))
+        .unwrap()
+        .pop()
+        .expect("space")
+        .id;
+    let race_conv = steve_channels::conversations::conv_space(&race_space_id);
+    let race_msg_id = steve_channels::conv_record::record(
+        &h2.store,
+        WS,
+        &steve_store::base::Viewer::bare(WS, ME),
+        &race_conv,
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap()["records"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Issue stop concurrently during the handoff window, then release `PausedThread`!
+    let race_stop_body = json!({"message_id": race_msg_id}).to_string();
+    let stop_fut = post_stop(&h2, caller(WS, ME), &race_conv, Some(&race_stop_body));
+    let release_fut = async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        thread_release.notify_waiters();
+    };
+    let ((st_race, b_race), _) = tokio::join!(stop_fut, release_fut);
+    let _ = in_task.await.unwrap();
+    assert_eq!(st_race, axum::http::StatusCode::OK);
+    assert_eq!(b_race["stopped"], true, "{b_race}");
+    eventually_sync("raced handoff settled and reaction cleared", || {
+        h2.fake.reactions.lock().unwrap().is_empty()
+            && h2
+                .store
+                .read(|r| steve_store::channel_message_repo::reactions::get(r, &race_msg_id))
+                .unwrap()
+                .is_some_and(|r| r.state == "cleared")
+    })
+    .await;
+    assert!(
+        h2.fake.sent.lock().unwrap().is_empty(),
+        "Blocker 2a: stop during react_ack -> thread.say handoff window must NEVER send a reply"
+    );
+
+    // 2b. Blocker 2b: handoff race window inside `apply_responder` (no thread port, awaiting LLM).
+    let dir3 = tempfile::tempdir().unwrap();
+    let cfg3 = CoreConfig::for_home(dir3.path());
+    for d in [&cfg3.worktrees, &cfg3.scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let store3 =
+        steve_store::Store::open(dir3.path().join("steve.sqlite3"), steve_store::NoPublisher)
+            .unwrap();
+    store3.ensure_workspace().unwrap();
+    fixtures::seed_channel_owner(&store3, WS, ME).unwrap();
+    let gw_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gw_release = Arc::new(tokio::sync::Notify::new());
+    let gw3: Arc<dyn steve_core::ModelGateway> = Arc::new(SingleModelGateway {
+        one: BlockingComposeGateway {
+            entered: gw_entered.clone(),
+            release: gw_release.clone(),
+        },
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    });
+    let core3 = Core::new(
+        steve_core::repo::Db::new(store3.clone()),
+        Arc::new(NoSessions),
+        gw3.clone(),
+        cfg3,
+    );
+    core3.seed().unwrap();
+    let flow_setup3 = FlowSetup::new(Arc::new(FakeCore::default()));
+    let disc3 = Disclosure::new();
+    let link3 = OutLink::new();
+    let mut reg3 = Registry::new();
+    flow_setup3.register(&mut reg3);
+    connections::register(&mut reg3);
+    reg3.outbound_check(Box::new(disc3.clone()));
+    reg3.decision(SUBJECT_MESSAGE, link3.handler());
+    let shared3: Arc<dyn steve_modules::Gateway> = Arc::new(steve_core::SharedGateway(gw3));
+    let modules3 = Modules::new(store3.clone(), shared3.clone(), reg3);
+    disc3.bind(store3.clone(), shared3);
+    let keys3 = tempfile::tempdir().unwrap();
+    let vault3 = Vault::new(
+        store3.clone(),
+        Arc::new(FileKeyStore::open(keys3.path()).unwrap()),
+    );
+    let fake3 = Arc::new(FakeChannel::new());
+    let conns3 = Connections::builder(
+        modules3.clone(),
+        vault3,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake3.clone())
+    .build();
+    let outbox3 = Arc::new(Outbox::new(link3));
+    let replies3 = Arc::new(Replies::new().outbound(outbox3.clone()));
+    let flow3 = flow_setup3
+        .connections(conns3.clone())
+        .build(modules3.clone(), Arc::new(LinearExecutor));
+    // Note: NO `.thread(...)` wired so `converse` returns `Ok(None)` and `apply_responder` runs!
+    let channels3 = Channels::builder(modules3.clone(), conns3, Arc::new(flow3.clone()))
+        .adapter(fake3.clone())
+        .responder(replies3)
+        .flow(flow3)
+        .reactor(outbox3.clone())
+        .build();
+    let (bot3, _) =
+        FakeChannel::seed_bot_connection(&store3, &caller(WS, ME), "uoncall3", "值班三号").unwrap();
+    fake3.space(
+        "C_DIRECT",
+        "直连群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    store3
+        .write(|tx| {
+            let now = channels3.now();
+            steve_channels::spaces::set_account_rules(
+                tx,
+                &steve_store::base::Viewer::bare(WS, ME),
+                &bot3,
+                &json!([{"when": {"kind": "mention_or_dm"}, "act": "reply"}]),
+                now,
+            )?;
+            steve_channels::spaces::locate_or_create(
+                tx,
+                &steve_channels::spaces::NewSpace {
+                    ws: WS,
+                    system_id: FakeChannel::SYSTEM,
+                    connection_id: &bot3,
+                    kind: SpaceKind::Group,
+                    external_id: "C_DIRECT",
+                    name: "直连群",
+                    member_count: 2,
+                    has_external: false,
+                    muted: false,
+                    now,
+                    platform: Some(FakeChannel::SYSTEM),
+                },
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    let (bus3, _) = tokio::sync::broadcast::channel(16);
+    let h3 = ChannelFixture {
+        _dir: dir3,
+        _keys: keys3,
+        store: store3,
+        bus: bus3,
+        core: core3,
+        modules: modules3,
+        outbox: outbox3,
+        channels: channels3,
+        fake: fake3,
+        me: bot3.clone(),
+    };
+    let ch3 = h3.channels.clone();
+    let direct_task = tokio::spawn(async move {
+        let mut m = FakeChannel::message("C_DIRECT", "dir-1", "ulilei", "帮我看下");
+        m.mentions.push(steve_channels::Mention {
+            handle: None,
+            name: "值班三号".into(),
+            is_connection: true,
+        });
+        ch3.on_message(WS, &bot3, m).await.unwrap()
+    });
+    eventually_sync(
+        "direct responder paused in composer with ack placed",
+        || {
+            gw_entered.load(std::sync::atomic::Ordering::Acquire)
+                && !h3.fake.reactions.lock().unwrap().is_empty()
+        },
+    )
+    .await;
+    let dir_space_id = h3
+        .store
+        .read(|r| steve_store::channel_spaces::rows::by_chat(r, WS, "C_DIRECT"))
+        .unwrap()
+        .pop()
+        .expect("space")
+        .id;
+    let dir_conv = steve_channels::conversations::conv_space(&dir_space_id);
+    let dir_msg_id = steve_channels::conv_record::record(
+        &h3.store,
+        WS,
+        &steve_store::base::Viewer::bare(WS, ME),
+        &dir_conv,
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap()["records"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_dir, b_dir) = post_stop(
+        &h3,
+        caller(WS, ME),
+        &dir_conv,
+        Some(&json!({"message_id": dir_msg_id}).to_string()),
+    )
+    .await;
+    gw_release.notify_waiters();
+    let direct_in = direct_task.await.unwrap();
+    assert_eq!(st_dir, axum::http::StatusCode::OK);
+    assert_eq!(b_dir["stopped"], true, "{b_dir}");
+    assert!(
+        direct_in.response.unwrap().out_message_id.is_none(),
+        "Blocker 2b: cancelled direct responder must not deliver any reply"
+    );
+    assert!(
+        h3.fake.sent.lock().unwrap().is_empty(),
+        "Blocker 2b: cancelled direct responder must NEVER send"
+    );
+    eventually_sync("direct responder ack reaction cleared", || {
+        h3.fake.reactions.lock().unwrap().is_empty()
+            && h3
+                .store
+                .read(|r| steve_store::channel_message_repo::reactions::get(r, &dir_msg_id))
+                .unwrap()
+                .is_some_and(|r| r.state == "cleared")
+    })
+    .await;
 }

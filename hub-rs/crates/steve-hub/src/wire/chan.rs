@@ -379,19 +379,23 @@ async fn conversation_stop(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (c2, core2, ws, ws_clear, space2, turn2, mid2) = (
+    let (c2, core2, ws, ws_clear, space2, space_retry, turn2, mid2) = (
         ch.clone(),
         core.clone(),
         who.ws.clone(),
         who.ws.clone(),
         space.clone(),
+        space.clone(),
         turn.clone(),
         message_id.clone(),
     );
-    let (space_id, outcome) = ch
+    let (auth, outcome) = ch
         .modules()
         .blocking(
-            move |_| -> ApiResult<(String, steve_core::thread::StopSpaceOutcome)> {
+            move |_| -> ApiResult<(
+                steve_channels::conversations::AuthorizedStop,
+                steve_core::thread::StopSpaceOutcome,
+            )> {
                 let viewer = c2.modules().viewer(&who)?;
                 let auth = c2.store().read(|r| {
                     steve_channels::conversations::authorize_stop(
@@ -410,7 +414,7 @@ async fn conversation_stop(
                         .stop_space(&ws, &space2, auth.target_turn.as_deref())
                         .map_err(|e| ApiError::Internal(e.to_string()))?
                 };
-                Ok((auth.space_id, outcome))
+                Ok((auth, outcome))
             },
         )
         .await?;
@@ -419,9 +423,71 @@ async fn conversation_stop(
         steve_core::thread::StopSpaceOutcome::CancellingActive => (true, "cancelling_active"),
         steve_core::thread::StopSpaceOutcome::StoppedQueued => (true, "stopped_queued"),
         steve_core::thread::StopSpaceOutcome::Idle => {
-            if let Some(mid) = message_id.as_deref()
+            // Close the `react_ack -> converse/responder` handoff window: signal cancellation to
+            // any matching in-flight handoff, wait on its enqueue barrier so any committed
+            // `thread.say` is visible, and re-run `stop_space` before falling back to reaction cleanup.
+            let cancelled = ch.cancel_in_flight_handoffs(
+                &ws_clear,
+                &auth.space_id,
+                auth.resolved_message_id.as_deref(),
+            );
+            if !cancelled.is_empty() {
+                for h in &cancelled {
+                    h.wait_handoff_barrier().await;
+                }
+                let (c3, core3, ws3, mid3, turn3) = (
+                    ch.clone(),
+                    core.clone(),
+                    ws_clear.clone(),
+                    auth.resolved_message_id.clone(),
+                    auth.target_turn.clone(),
+                );
+                let retry_outcome = ch
+                    .modules()
+                    .blocking(
+                        move |_| -> ApiResult<steve_core::thread::StopSpaceOutcome> {
+                            let target = if let Some(t) = turn3 {
+                                Some(t)
+                            } else if let Some(ref mid) = mid3 {
+                                match c3.store().read(|r| {
+                                steve_store::channel_message_repo::records::first_turn_for_message(
+                                    r, &ws3, mid,
+                                )
+                            })? {
+                                Some((tid, tspace)) if tspace == space_retry => Some(tid),
+                                _ => None,
+                            }
+                            } else {
+                                None
+                            };
+                            if mid3.is_some() && target.is_none() {
+                                return Ok(steve_core::thread::StopSpaceOutcome::Idle);
+                            }
+                            core3
+                                .stop_space(&ws3, &space_retry, target.as_deref())
+                                .map_err(|e| ApiError::Internal(e.to_string()))
+                        },
+                    )
+                    .await?;
+                match retry_outcome {
+                    steve_core::thread::StopSpaceOutcome::CancellingActive => {
+                        (true, "cancelling_active")
+                    }
+                    steve_core::thread::StopSpaceOutcome::StoppedQueued => (true, "stopped_queued"),
+                    steve_core::thread::StopSpaceOutcome::Idle => {
+                        for h in &cancelled {
+                            ch.react_finish(
+                                &h.message_id,
+                                steve_channels::reactions::Finish::Clear,
+                            )
+                            .await;
+                        }
+                        (true, "cancelling_active")
+                    }
+                }
+            } else if let Some(mid) = auth.resolved_message_id.as_deref()
                 && ch
-                    .clear_stale_ack_reaction(&ws_clear, &space_id, mid)
+                    .clear_stale_ack_reaction(&ws_clear, &auth.space_id, mid)
                     .await?
             {
                 (true, "cleared_reaction")
