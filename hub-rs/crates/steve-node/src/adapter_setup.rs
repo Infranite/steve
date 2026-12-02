@@ -261,6 +261,8 @@ fn components(cfg: &AcpConfig, id: &str) -> Vec<HarnessComponent> {
                 ComponentStatus::Unknown
             };
             let version = metadata.and_then(|v| v["version"].as_str().map(String::from));
+            let minimum = c.minimum.map(String::from);
+            let requirement_met = steve_node_api::requirement_met(version.as_deref(), c.minimum);
             let detected = cfg.detected_component(id, c).map(|p| {
                 let version = p.canonicalize().ok().and_then(|real| {
                     let package = real.ancestors().find(|a| a.ends_with(c.package))?;
@@ -281,6 +283,8 @@ fn components(cfg: &AcpConfig, id: &str) -> Vec<HarnessComponent> {
                 status,
                 detected,
                 version,
+                minimum,
+                requirement_met,
                 path: path.map(|p| p.to_string_lossy().into_owned()),
             }
         })

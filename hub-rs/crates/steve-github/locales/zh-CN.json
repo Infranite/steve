@@ -104,5 +104,12 @@
   "github.automation.stage_recheck_issue": "复核 Issue 状态",
   "github.automation.stage_recheck_linked_pr": "复核关联 PR",
   "github.automation.stage_link_issue_item": "关联 Issue 到已有事项",
-  "github.automation.report_updated": "Bot 已针对新提交 %{sha} 更新内部分析报告；没有写回 GitHub。"
+  "github.automation.report_updated": "Bot 已针对新提交 %{sha} 更新内部分析报告；没有写回 GitHub。",
+  "github.analysis.local_node_updating": "本机 Node 正在更新，稍后重试分析",
+  "github.analysis.blocked_cli_too_old": "环境受阻：%{harness} 版本（%{detected}）低于要求（%{minimum}），请到「设备」页更新",
+  "github.analysis.blocked_version_too_old": "环境受阻：%{harness} 版本低于要求（%{minimum}），请到「设备」页更新",
+  "github.analysis.blocked_auth": "环境受阻：%{harness} 需要登录，请到「设备」页完成登录",
+  "github.analysis.blocked_missing": "环境受阻：%{harness} 未安装或找不到适配器，请到「设备」页安装",
+  "github.analysis.blocked_installing": "环境受阻：%{harness} 正在安装或更新，完成后将恢复",
+  "github.analysis.blocked_unavailable": "环境受阻：%{harness} 会话未就绪，请到「设备」页检查"
 }

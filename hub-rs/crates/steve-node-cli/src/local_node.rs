@@ -141,9 +141,222 @@ fn discovery_config(
     }
 }
 
-/// Offline harness/adapter preflight run by `steve-node harness-probe` (invoked by
-/// `steve-hub --check-config` and boot warnings), delegating all harness rules to `steve-acp`.
-pub fn probe_harnesses(var: impl Fn(&str) -> Option<String>) -> HarnessPreflight {
+/// Timeout for active ACP `initialize` + scratch `session/new` probe during `harness-probe --verify`.
+const HARNESS_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Timeout for `<cli> --version` during `harness-probe --verify`.
+const CLI_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Per-stream output cap for `<cli> --version` (64 KiB leaves ample room for version banners).
+const CLI_VERSION_PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Inspect installed managed/npm component `package.json` versions against declared `minimum`
+/// requirements without spawning any subprocesses.
+fn static_incompatible_components(
+    acp: &steve_acp::AcpConfig,
+) -> Vec<steve_node_api::IncompatibleHarness> {
+    let mut out = Vec::new();
+    let mut ids: Vec<&String> = acp.adapters.keys().collect();
+    ids.sort();
+    for id in ids {
+        if acp.declared.contains_key(id) {
+            continue;
+        }
+        let Some(root) = acp.component_root(id) else {
+            continue;
+        };
+        for c in steve_harness_spec::components(id) {
+            let Some(min) = c.minimum else { continue };
+            let path = acp.component_command(id, c);
+            let matching_root = path.as_ref().is_some_and(|p| {
+                c.id == "adapter"
+                    || *p == root.join(c.entry)
+                    || p.canonicalize()
+                        .is_ok_and(|real| real.starts_with(root.join(c.package)))
+            });
+            if !matching_root {
+                continue;
+            }
+            let installed = std::fs::read(root.join(c.package).join("package.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|v| v["version"].as_str().map(String::from));
+            if steve_node_api::requirement_met(installed.as_deref(), Some(min)) == Some(false) {
+                out.push(steve_node_api::IncompatibleHarness {
+                    harness: id.clone(),
+                    component: c.id.to_string(),
+                    installed,
+                    minimum: min.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+async fn probe_cli_version(acp: &steve_acp::AcpConfig, id: &str) -> Option<String> {
+    let comp = steve_acp::adapters::update_components(acp, id)
+        .into_iter()
+        .find(|c| c.is_cli)?;
+    let path = comp.command?;
+    if !path.is_file() {
+        return None;
+    }
+    let mut cmd = if steve_acp::is_node_script(&path) && !steve_acp::is_executable_file(&path) {
+        let mut c = std::process::Command::new(&acp.node);
+        c.arg(&path);
+        c
+    } else {
+        std::process::Command::new(&path)
+    };
+    cmd.arg("--version");
+    let out = steve_runtime::process::run_bounded_async(
+        cmd,
+        path.to_string_lossy().into_owned(),
+        steve_runtime::process::BoundedOptions {
+            max_output_bytes: CLI_VERSION_PROBE_MAX_OUTPUT_BYTES,
+            ..steve_runtime::process::BoundedOptions::capture(
+                "harness_cli_version_probe",
+                CLI_VERSION_PROBE_TIMEOUT,
+            )
+        },
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    steve_node_api::parse_version_in_text(&String::from_utf8_lossy(&out.stdout))
+}
+
+async fn verify_one_harness(
+    acp: &steve_acp::AcpConfig,
+    id: &str,
+    static_incompat: &[steve_node_api::IncompatibleHarness],
+    probe_dir: &Path,
+) -> (
+    steve_node_api::VerifiedHarness,
+    Option<steve_node_api::IncompatibleHarness>,
+) {
+    if let Some(incompat) = static_incompat.iter().find(|i| id == i.harness) {
+        let cli_version = if incompat.component == "cli" {
+            incompat.installed.clone()
+        } else {
+            probe_cli_version(acp, id).await
+        };
+        let adapter_version = (incompat.component == "adapter")
+            .then(|| incompat.installed.clone())
+            .flatten();
+        return (
+            steve_node_api::VerifiedHarness {
+                harness: id.to_string(),
+                status: steve_node_api::HarnessVerifyStatus::VersionTooOld,
+                cli_version,
+                adapter_version,
+                minimum_version: Some(incompat.minimum.clone()),
+                error: Some(format!(
+                    "{} {} is below minimum {}",
+                    incompat.component,
+                    incompat.installed.as_deref().unwrap_or("unknown"),
+                    incompat.minimum
+                )),
+            },
+            None,
+        );
+    }
+    let (cli_version, probed) = tokio::join!(
+        probe_cli_version(acp, id),
+        steve_acp::adapters::probe(acp, id, probe_dir, HARNESS_VERIFY_TIMEOUT),
+    );
+    match probed.status {
+        steve_acp::adapters::ProbeStatus::AdapterMissing => (
+            steve_node_api::VerifiedHarness {
+                harness: id.to_string(),
+                status: steve_node_api::HarnessVerifyStatus::AdapterMissing,
+                cli_version,
+                adapter_version: probed.version,
+                minimum_version: None,
+                error: probed.error,
+            },
+            None,
+        ),
+        steve_acp::adapters::ProbeStatus::InitializeFailed => (
+            steve_node_api::VerifiedHarness {
+                harness: id.to_string(),
+                status: steve_node_api::HarnessVerifyStatus::InitializeFailed,
+                cli_version,
+                adapter_version: probed.version,
+                minimum_version: None,
+                error: probed.error,
+            },
+            None,
+        ),
+        steve_acp::adapters::ProbeStatus::Ready => {
+            if probed.session_auth_required {
+                return (
+                    steve_node_api::VerifiedHarness {
+                        harness: id.to_string(),
+                        status: steve_node_api::HarnessVerifyStatus::AuthRequired,
+                        cli_version,
+                        adapter_version: probed.version,
+                        minimum_version: None,
+                        error: probed.session_error,
+                    },
+                    None,
+                );
+            }
+            if let Some(min) = probed.minimum_cli_version {
+                let incompat = steve_node_api::IncompatibleHarness {
+                    harness: id.to_string(),
+                    component: "cli".to_string(),
+                    installed: cli_version.clone(),
+                    minimum: min.clone(),
+                };
+                return (
+                    steve_node_api::VerifiedHarness {
+                        harness: id.to_string(),
+                        status: steve_node_api::HarnessVerifyStatus::VersionTooOld,
+                        cli_version,
+                        adapter_version: probed.version,
+                        minimum_version: Some(min),
+                        error: probed.session_error,
+                    },
+                    Some(incompat),
+                );
+            }
+            if probed.session.is_none() && probed.session_error.is_some() {
+                return (
+                    steve_node_api::VerifiedHarness {
+                        harness: id.to_string(),
+                        status: steve_node_api::HarnessVerifyStatus::SessionFailed,
+                        cli_version,
+                        adapter_version: probed.version,
+                        minimum_version: None,
+                        error: probed.session_error,
+                    },
+                    None,
+                );
+            }
+            (
+                steve_node_api::VerifiedHarness {
+                    harness: id.to_string(),
+                    status: steve_node_api::HarnessVerifyStatus::Ready,
+                    cli_version,
+                    adapter_version: probed.version,
+                    minimum_version: None,
+                    error: None,
+                },
+                None,
+            )
+        }
+    }
+}
+
+/// Offline + optional active scratch-session harness preflight run by `steve-node harness-probe`
+/// (invoked by `steve-hub --check-config` and upgrade preflight), delegating all harness rules
+/// to `steve-acp`.
+pub async fn probe_harnesses_with_verify(
+    var: impl Fn(&str) -> Option<String>,
+    verify: &[String],
+) -> HarnessPreflight {
     let user_home = var("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -157,7 +370,103 @@ pub fn probe_harnesses(var: impl Fn(&str) -> Option<String>) -> HarnessPreflight
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| steve_home.join("harness.json"));
-    steve_acp::probe_harnesses(&steve_home, &manifest_path, var)
+    let mut out = steve_acp::probe_harnesses(&steve_home, &manifest_path, &var);
+    let path_str = var("PATH").unwrap_or_default();
+    let acp = Home(steve_home.clone())
+        .acp_from_vars(
+            |k| var(k).filter(|v| !v.is_empty()).map(PathBuf::from),
+            Some(std::ffi::OsStr::new(&path_str)),
+            user_home,
+            || None,
+        )
+        .ok();
+    if let Some(ref acp) = acp {
+        out.incompatible_harnesses = static_incompatible_components(acp);
+        if !verify.is_empty() {
+            let isolated_dir = tempfile::Builder::new()
+                .prefix("steve-harness-probe-")
+                .tempdir()
+                .ok();
+            let probe_dir = isolated_dir
+                .as_ref()
+                .map(|d| d.path().to_path_buf())
+                .unwrap_or_else(std::env::temp_dir);
+            for id in verify {
+                if out.missing_adapters.iter().any(|m| id == &m.harness) {
+                    out.verified_harnesses
+                        .push(steve_node_api::VerifiedHarness {
+                            harness: id.clone(),
+                            status: steve_node_api::HarnessVerifyStatus::AdapterMissing,
+                            cli_version: None,
+                            adapter_version: None,
+                            minimum_version: None,
+                            error: Some("adapter command is missing".into()),
+                        });
+                    continue;
+                }
+                let (verified, extra_incompat) =
+                    verify_one_harness(acp, id, &out.incompatible_harnesses, &probe_dir).await;
+                if let Some(incompat) = extra_incompat
+                    && !out.incompatible_harnesses.iter().any(|i| {
+                        i.harness.as_str().eq(&incompat.harness)
+                            && i.component == incompat.component
+                    })
+                {
+                    out.incompatible_harnesses.push(incompat);
+                }
+                out.verified_harnesses.push(verified);
+            }
+        }
+    }
+    out
+}
+
+/// Synchronous wrapper for offline/in-process callers (`steve-hub` unit tests and non-async checks).
+pub fn probe_harnesses_sync(
+    var: impl Fn(&str) -> Option<String>,
+    verify: &[String],
+) -> HarnessPreflight {
+    if verify.is_empty() {
+        let user_home = var("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let steve_home = var("STEVE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_home.join(".steve"));
+        let steve_home = std::path::absolute(&steve_home).unwrap_or(steve_home);
+        let manifest_path = var("STEVE_HARNESS_MANIFEST")
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| steve_home.join("harness.json"));
+        let mut out = steve_acp::probe_harnesses(&steve_home, &manifest_path, &var);
+        let path_str = var("PATH").unwrap_or_default();
+        if let Ok(acp) = Home(steve_home).acp_from_vars(
+            |k| var(k).filter(|v| !v.is_empty()).map(PathBuf::from),
+            Some(std::ffi::OsStr::new(&path_str)),
+            user_home,
+            || None,
+        ) {
+            out.incompatible_harnesses = static_incompatible_components(&acp);
+        }
+        return out;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(probe_harnesses_with_verify(var, verify)))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread tokio runtime for harness probe")
+            .block_on(probe_harnesses_with_verify(var, verify))
+    }
+}
+
+/// Offline harness/adapter preflight run by `steve-node harness-probe` (invoked by
+/// `steve-hub --check-config` and boot warnings), delegating all harness rules to `steve-acp`.
+pub fn probe_harnesses(var: impl Fn(&str) -> Option<String>) -> HarnessPreflight {
+    probe_harnesses_sync(var, &[])
 }
 
 /// Run the Hub's colocated local Node until stopped by signal or installation retirement.

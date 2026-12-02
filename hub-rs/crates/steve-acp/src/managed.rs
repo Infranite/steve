@@ -433,55 +433,7 @@ pub fn status(home: &Path, npm: Option<&Path>) -> Vec<Status> {
 /// Whether version `a` is after `b` (`major.minor.patch`, SemVer 2.0 §11 pre-release ordering,
 /// `+build` metadata ignored).
 pub fn newer(a: &str, b: &str) -> bool {
-    fn parts(v: &str) -> (Vec<u64>, Option<&str>) {
-        let no_build = v
-            .trim()
-            .trim_start_matches('v')
-            .split('+')
-            .next()
-            .unwrap_or("");
-        let (core, pre) = match no_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p)),
-            Some((c, _)) => (c, None),
-            None => (no_build, None),
-        };
-        (
-            core.split('.').map(|n| n.parse().unwrap_or(0)).collect(),
-            pre,
-        )
-    }
-    fn cmp_pre(a: &str, b: &str) -> std::cmp::Ordering {
-        let mut ai = a.split('.');
-        let mut bi = b.split('.');
-        loop {
-            match (ai.next(), bi.next()) {
-                (None, None) => return std::cmp::Ordering::Equal,
-                (None, Some(_)) => return std::cmp::Ordering::Less,
-                (Some(_), None) => return std::cmp::Ordering::Greater,
-                (Some(x), Some(y)) => {
-                    let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-                        (Ok(nx), Ok(ny)) => nx.cmp(&ny),
-                        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                        (Err(_), Err(_)) => x.cmp(y),
-                    };
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                }
-            }
-        }
-    }
-    let ((a, a_pre), (b, b_pre)) = (parts(a), parts(b));
-    match a.cmp(&b) {
-        std::cmp::Ordering::Equal => match (a_pre, b_pre) {
-            (None, None) => false,
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
-            (Some(ap), Some(bp)) => cmp_pre(ap, bp) == std::cmp::Ordering::Greater,
-        },
-        o => o == std::cmp::Ordering::Greater,
-    }
+    steve_node_api::version_newer(a, b)
 }
 
 /// `steve-hub --adapters …` and `steve-node adapters …` (what `steve setup` and `steve adapters`

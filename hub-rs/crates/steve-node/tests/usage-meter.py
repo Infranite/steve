@@ -62,6 +62,8 @@ def prompt(msg):
                 heartbeat = time.monotonic()
             time.sleep(0.002)
         action = control.read_text()
+        if action == 'idle':
+            path.with_suffix('.armed').write_text(action)
         if action in ('output', 'turns'):
             # output: one message past the test's 256 KiB budget, under the 1 MiB frame limit
             chunks = [('one', 2000), ('two', 2000)] if action == 'turns' else [('one', 270000)]

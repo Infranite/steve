@@ -129,22 +129,7 @@ impl UpgradePlan {
 }
 
 fn version(raw: &str) -> Option<String> {
-    let v = raw
-        .trim()
-        .split(',')
-        .next()?
-        .trim()
-        .trim_start_matches('v')
-        .trim_end_matches(|c: char| matches!(c, ')' | ',' | ';'));
-    let core = v.split(['-', '+']).next()?;
-    (v.len() < 128
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-        && core.split('.').count() == 3
-        && core
-            .split('.')
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-    .then(|| v.to_string())
+    steve_node_api::parse_version(raw)
 }
 
 fn command(c: &UpdateComponent) -> Option<PathBuf> {
@@ -528,6 +513,8 @@ impl Updates {
         // Read the flag before the snapshot so a finishing check never labels an older map complete.
         let checking = self.state.lock().unwrap().checking;
         let checks = self.checks.lock().unwrap().clone();
+        let adapter_probes = inner.adapter_probes.cached().await.adapters;
+        let cli_probes = inner.probes.cached().await;
         let maintenance = inner.adapter_maintenance.lock().unwrap().clone();
         let (active_sessions, receipts) = inner.j.read(|t| {
             let receipts = cfg
@@ -581,13 +568,32 @@ impl Updates {
                 }
             });
 
+            let adapter_probe = adapter_probes.get(id);
+            let cli_probe_version = cli_probes
+                .get(id)
+                .and_then(|p| steve_node_api::parse_version_in_text(&p.version));
             let mut components = Vec::with_capacity(resolved_list.len());
             for (c, r) in &resolved_list {
                 let check = checks.get(&(id.clone(), c.id.into()));
-                let installed = installed_npm_version(c).or_else(|| {
-                    r.present
-                        .then(|| check.and_then(|v| v.installed.clone()))
-                        .flatten()
+                let installed = installed_npm_version(c)
+                    .or_else(|| {
+                        r.present
+                            .then(|| check.and_then(|v| v.installed.clone()))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (r.present && c.is_cli)
+                            .then(|| cli_probe_version.clone())
+                            .flatten()
+                    });
+                let probe_min = c
+                    .is_cli
+                    .then(|| adapter_probe.and_then(|p| p.minimum_cli_version.as_deref()))
+                    .flatten();
+                let minimum = steve_node_api::max_version(c.minimum, probe_min).map(str::to_owned);
+                let requirement_met = minimum.as_deref().and_then(|min| {
+                    steve_node_api::requirement_met(installed.as_deref(), Some(min))
+                        .or_else(|| (c.is_cli && probe_min.is_some()).then_some(false))
                 });
                 let latest = check.and_then(|v| v.latest.clone());
                 let action_tool_reason = match &r.action {
@@ -660,11 +666,21 @@ impl Updates {
                     can_upgrade: comp_can_upgrade,
                     state,
                     installed,
+                    minimum,
+                    requirement_met,
                     latest,
                     checked: check.map(|v| Timestamp(v.at)),
                     reason,
                 });
             }
+            let harness_requirement_met =
+                if components.iter().any(|c| c.requirement_met == Some(false)) {
+                    Some(false)
+                } else if components.iter().any(|c| c.requirement_met == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                };
             let has_upgradable_target = components.iter().any(|c| {
                 c.can_upgrade
                     && matches!(
@@ -687,6 +703,7 @@ impl Updates {
                 name: cfg.adapter_spec(id).name,
                 components,
                 can_upgrade: has_upgradable_target && hard_blocked.is_none() && !op_in_flight,
+                requirement_met: harness_requirement_met,
                 active_sessions: harness_sessions,
                 blocked_reason,
                 operation: op,

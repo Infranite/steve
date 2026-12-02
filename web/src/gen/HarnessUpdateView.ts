@@ -7,4 +7,8 @@ import type { HarnessUpgradeReceipt } from "./HarnessUpgradeReceipt";
 /**
  * HTTP view of one harness's update state on a Node.
  */
-export type HarnessUpdateView = { harness: string, name: string, components: Array<HarnessComponentUpdateView>, can_upgrade: boolean, active_sessions: number, blocked_reason?: HarnessUpgradeBlockReason, operation?: HarnessUpgradeReceipt, };
+export type HarnessUpdateView = { harness: string, name: string, components: Array<HarnessComponentUpdateView>, can_upgrade: boolean, 
+/**
+ * Whether all components with a known minimum version satisfy it (`None` when none applies).
+ */
+requirement_met?: boolean, active_sessions: number, blocked_reason?: HarnessUpgradeBlockReason, operation?: HarnessUpgradeReceipt, };

@@ -32,6 +32,7 @@ steve-node = { path = "../steve-node" }
 steve-node-api = { path = "../steve-node-api" }
 steve-node-wire = { path = "../steve-node-wire" }
 steve-runtime = { path = "../steve-runtime", default-features = false, features = ["process"] }
+tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "io-std", "io-util", "process"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
@@ -40,4 +41,3 @@ tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
 steve-confine = { path = "../steve-confine" }
 steve-node-api = { path = "../steve-node-api", features = ["testkit"] }
 steve-runtime = { path = "../steve-runtime", default-features = false, features = ["testkit"] }
-tempfile = "=3.27.0"

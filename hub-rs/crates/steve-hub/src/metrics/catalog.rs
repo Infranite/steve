@@ -1596,6 +1596,16 @@ pub(super) fn describe() {
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing)."
     );
     describe_counter!(
+        "steve_github_analysis_blocked_total",
+        Count,
+        "GitHub PR review / issue triage analyses blocked by an unavailable or outdated harness. Labels: reason (cli_too_old, component_too_old, auth_required, adapter_missing, not_installed, installing, initialize_failed, session_probe_failed, setup_unavailable)."
+    );
+    describe_counter!(
+        "steve_hub_check_config_harness_verify_total",
+        Count,
+        "Core harness verification outcomes during `steve-hub --check-config` upgrade preflight. Labels: status (ready, adapter_missing, initialize_failed, version_too_old, auth_required, session_failed, probe_failed, missing_result)."
+    );
+    describe_counter!(
         "steve_github_pr_link_total",
         Count,
         "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed)."

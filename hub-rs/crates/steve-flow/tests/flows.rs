@@ -1713,3 +1713,90 @@ async fn ci_failure_proposal_preserves_configured_goal_and_strips_embedded_fence
     assert!(!draft.contains(UNTRUSTED_OPEN), "{draft}");
     assert!(!draft.contains(UNTRUSTED_CLOSE), "{draft}");
 }
+
+#[tokio::test]
+async fn node_outcome_stop_halts_downstream_nodes() {
+    struct BlockedAction;
+
+    #[async_trait::async_trait]
+    impl steve_flow::Action for BlockedAction {
+        fn name(&self) -> &'static str {
+            "test.blocked"
+        }
+        fn validate(&self, _cfg: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        async fn run(
+            &self,
+            cx: &mut steve_flow::nodes::RunCx<'_>,
+            _cfg: &Value,
+            _input: &Value,
+        ) -> steve_flow::nodes::NodeOutcome {
+            cx.effects.outcome = Some("ignored".into());
+            cx.effects.reason = Some("harness_cli_too_old".into());
+            cx.effects.label = Some("blocked".into());
+            cx.effects.skipped = true;
+            steve_flow::nodes::NodeOutcome::stop(json!({"blocked": true}))
+        }
+    }
+
+    let core = Arc::new(steve_flow::testkit::FakeCore::default());
+    let setup = steve_flow::FlowSetup::new(core.clone()).action(Arc::new(BlockedAction));
+    let test_env = steve_modules::testkit::TestEnv::new(|r| setup.register(r));
+    *core.store.lock().expect("lock") = Some(test_env.store().clone());
+    steve_store::testkit::flow::seed_workspace(test_env.store()).expect("seed");
+    let flow = setup.build(test_env.modules.clone(), Arc::new(steve_flow::GraphEngine));
+    let router = steve_flow::routes(flow.clone()).with_state(test_env.modules.clone());
+    let graph = json!({
+        "nodes": [
+            {"id": "t", "kind": "trigger", "config": {"source": "manual"}},
+            {"id": "b", "kind": "action", "config": {"action": "test.blocked"}},
+            {"id": "c", "kind": "action", "config": {"action": "item.create", "title": "must never run", "goal": "downstream"}}
+        ],
+        "edges": [
+            {"from": "t", "to": "b"},
+            {"from": "b", "to": "c"}
+        ]
+    });
+    let (st, v) = call(
+        &router,
+        Some(&caller(WS, ME)),
+        "POST",
+        "/flows",
+        Some(&json!({"name": "blocked-stop", "graph": graph})),
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (st, v) = call(
+        &router,
+        Some(&caller(WS, ME)),
+        "POST",
+        &format!("/flows/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+    eventually_sync("The flow run stops at the blocked node.", || {
+        let row = test_env
+            .store()
+            .read(|r| steve_store::RunRows(r).get(&run_id))
+            .unwrap()
+            .unwrap();
+        row.status == "skipped"
+    })
+    .await;
+    let row = test_env
+        .store()
+        .read(|r| steve_store::RunRows(r).get(&run_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "skipped");
+    assert_eq!(row.outcome.as_deref(), Some("ignored"));
+    assert_eq!(row.context["reason"], json!("harness_cli_too_old"));
+    assert!(
+        core.created().is_empty(),
+        "downstream item.create node must never execute after NodeOutcome::Stop"
+    );
+}

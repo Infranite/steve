@@ -78,6 +78,9 @@ pub enum NodeOutcome {
         output: Value,
         branch: Option<String>,
     },
+    /// Stop the run cleanly at this node without advancing along any outgoing edge (e.g. skipped
+    /// or environment-blocked actions whose output must not feed downstream nodes).
+    Stop(Value),
     Wait(Box<WaitSpec>),
     /// External environment precondition is unmet; stops the run cleanly as `blocked` (never `failed`).
     Blocked(Box<BlockedOutcome>),
@@ -92,6 +95,10 @@ impl NodeOutcome {
             output,
             branch: None,
         }
+    }
+
+    pub fn stop(output: Value) -> Self {
+        Self::Stop(output)
     }
 
     pub fn branch(output: Value, label: impl Into<String>) -> Self {

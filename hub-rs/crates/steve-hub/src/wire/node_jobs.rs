@@ -847,6 +847,111 @@ fn think_reply(
     }
 }
 
+/// Deterministic readiness and minimum-version evaluation of one harness on a Node, shared by
+/// [`NodePrint::preflight`] and `/healthz`'s `router_harness_ready` probe.
+pub(crate) fn check_harness_capability(
+    node_id: &str,
+    harness_id: &str,
+    cap: Option<&HarnessCapability>,
+    allow_missing: bool,
+) -> Result<(), GatewayError> {
+    use steve_core::gateway::{HarnessUnavailable, HarnessUnavailableReason};
+    let make_err = |reason, detected_version, minimum_version| {
+        Err(GatewayError::HarnessUnavailable(Box::new(
+            HarnessUnavailable {
+                harness: harness_id.to_string(),
+                node: node_id.to_string(),
+                reason,
+                detected_version,
+                minimum_version,
+            },
+        )))
+    };
+    let Some(cap) = cap else {
+        if allow_missing {
+            return Ok(());
+        }
+        return make_err(HarnessUnavailableReason::NotInstalled, None, None);
+    };
+    let cli_detected = steve_node_api::parse_version_in_text(&cap.version);
+    if let Some(setup) = &cap.setup {
+        match setup.state {
+            SetupState::Installing => {
+                return make_err(HarnessUnavailableReason::Installing, cli_detected, None);
+            }
+            SetupState::NotInstalled => {
+                return make_err(HarnessUnavailableReason::NotInstalled, cli_detected, None);
+            }
+            _ => {}
+        }
+        if let Some(comp) = setup
+            .components
+            .iter()
+            .find(|c| c.requirement_met == Some(false))
+        {
+            return make_err(
+                HarnessUnavailableReason::ComponentTooOld,
+                comp.version.clone(),
+                comp.minimum.clone(),
+            );
+        }
+    }
+    if let Some(adapter) = &cap.adapter {
+        match adapter.status {
+            AdapterStatus::AdapterMissing => {
+                return make_err(HarnessUnavailableReason::AdapterMissing, cli_detected, None);
+            }
+            AdapterStatus::InitializeFailed => {
+                return make_err(
+                    HarnessUnavailableReason::InitializeFailed,
+                    cli_detected,
+                    None,
+                );
+            }
+            AdapterStatus::Ready => {}
+        }
+        if adapter.session_auth_required == Some(true) {
+            return make_err(HarnessUnavailableReason::AuthRequired, cli_detected, None);
+        }
+        if adapter.cli_requirement_met == Some(false) {
+            return make_err(
+                HarnessUnavailableReason::CliTooOld,
+                cli_detected,
+                adapter.minimum_cli_version.clone(),
+            );
+        }
+        if adapter.session.is_none()
+            && let Some(err) = adapter.session_error.as_deref()
+        {
+            if let Some(min) = adapter
+                .minimum_cli_version
+                .clone()
+                .or_else(|| steve_node_api::parse_minimum_version_from_error(err))
+            {
+                return make_err(HarnessUnavailableReason::CliTooOld, cli_detected, Some(min));
+            }
+            return make_err(
+                HarnessUnavailableReason::SessionProbeFailed,
+                cli_detected,
+                None,
+            );
+        }
+    }
+    if cap
+        .setup
+        .as_ref()
+        .is_some_and(|s| s.state == SetupState::Unavailable)
+        || !cap.jobs
+    {
+        return make_err(
+            HarnessUnavailableReason::SetupUnavailable,
+            cli_detected,
+            None,
+        );
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl OneModel for NodePrint {
     async fn preflight(&self, call: &OneCall<'_>) -> steve_core::Result<()> {
@@ -899,16 +1004,26 @@ impl OneModel for NodePrint {
         if needs_dispatch && !probe.supports_think_steve_tools() {
             return Err(GatewayError::LocalNodeUpdating.into());
         }
-        if !needs_tools && !needs_images {
+        let harness = probe.harnesses.iter().find(|h| h.name == call.harness);
+        if let Some(cap) = harness {
+            check_harness_capability(probe.node.as_str(), call.harness, Some(cap), false)?;
+        } else if needs_read || needs_dispatch {
+            return Err(GatewayError::MissingCapability.into());
+        } else if needs_images {
+            return Err(GatewayError::UnsupportedMultimodal(steve_i18n::t!(
+                "hub.gateway.unsupported_multimodal",
+                harness = call.harness
+            ))
+            .into());
+        } else {
+            check_harness_capability(
+                probe.node.as_str(),
+                call.harness,
+                None,
+                probe.harnesses.is_empty(),
+            )?;
             return Ok(());
         }
-        let harness = probe.harnesses.iter().find(|h| {
-            h.name == call.harness
-                && h.jobs
-                && h.adapter
-                    .as_ref()
-                    .is_none_or(|a| a.status == AdapterStatus::Ready)
-        });
         if needs_read && !harness.is_some_and(|h| h.read_attached) {
             return Err(GatewayError::MissingCapability.into());
         }
@@ -917,9 +1032,9 @@ impl OneModel for NodePrint {
             return Err(GatewayError::MissingCapability.into());
         }
         if needs_images && !harness.is_some_and(|h| h.images) {
-            return Err(GatewayError::UnsupportedMultimodal(format!(
-                "运行环境 `{}` 不支持读取图片",
-                call.harness
+            return Err(GatewayError::UnsupportedMultimodal(steve_i18n::t!(
+                "hub.gateway.unsupported_multimodal",
+                harness = call.harness
             ))
             .into());
         }
@@ -937,12 +1052,10 @@ impl OneModel for NodePrint {
             .iter()
             .find(|h| {
                 h.name != call.harness
-                    && h.jobs
                     && h.images
                     && (!needs_tools || h.read_attached)
-                    && h.adapter
-                        .as_ref()
-                        .is_none_or(|a| a.status == AdapterStatus::Ready)
+                    && check_harness_capability(probe.node.as_str(), &h.name, Some(h), false)
+                        .is_ok()
             })
             .map(|h| h.name.clone())
     }
@@ -1073,10 +1186,35 @@ impl OneModel for NodePrint {
         let reported = steve_core::gateway::reported_model(&usage);
         let usage = normalized_usage(usage, model);
         let reply = think_reply(&end, phase, &usage);
-        Tried {
+        let cli_min_override = match &reply {
+            Err(OneShotError::Failed(detail)) => {
+                steve_node_api::parse_minimum_version_from_error(detail)
+            }
+            _ => None,
+        };
+        let mut tried = Tried {
             reported_model: reported,
             ..Tried::of(reply, usage)
+        };
+        if let Some(min) = cli_min_override {
+            let detected = self
+                .runtime
+                .node
+                .cached_capabilities()
+                .and_then(|p| p.harnesses.into_iter().find(|h| h.name == call.harness))
+                .and_then(|h| steve_node_api::parse_version_in_text(&h.version));
+            tried.reply = Err(GatewayError::HarnessUnavailable(Box::new(
+                steve_core::gateway::HarnessUnavailable {
+                    harness: call.harness.to_string(),
+                    node: self.runtime.node_id.as_str().to_string(),
+                    reason: steve_core::gateway::HarnessUnavailableReason::CliTooOld,
+                    detected_version: detected,
+                    minimum_version: Some(min),
+                },
+            ))
+            .into());
         }
+        tried
     }
 }
 
@@ -1540,6 +1678,8 @@ mod tests {
                 fork_command: None,
                 capabilities: None,
                 missing_command: None,
+                minimum_cli_version: None,
+                cli_requirement_met: None,
             }),
             setup: None,
         };
@@ -1587,6 +1727,162 @@ mod tests {
 
         // 3. Node with feature + ready harness with mcp_http succeeds.
         node.set_harnesses(vec![make_harness(true)]);
+        print.preflight(&call).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_free_preflight_blocks_outdated_unauthenticated_and_missing_harnesses() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use steve_core::gateway::{
+            CallSpec, GatewayError, HarnessUnavailableReason, OneCall, OneModel, ThinkTools,
+        };
+        use steve_node_api::testkit::FakeNode;
+        use steve_node_api::{
+            AdapterInfo, AdapterStatus, ComponentStatus, HarnessCapability, HarnessComponent,
+            HarnessSetup, SetupState,
+        };
+        use steve_store::Store;
+
+        struct NoopDomain;
+        impl NodeDomain for NoopDomain {
+            fn turn_ended(&self, _: &str, _: Option<&str>, _: &str, _: Option<String>) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), steve_store::NoPublisher).unwrap();
+        let node = FakeNode::new("local");
+        let rt = NodeRuntime::new(store, node.clone(), Arc::new(NoopDomain));
+        let print = NodePrint {
+            runtime: rt,
+            data_dir: dir.path().to_path_buf(),
+        };
+        let tools = ThinkTools::None;
+        let call = OneCall {
+            prompt: "route this message",
+            spec: CallSpec {
+                purpose: "route",
+                required_tools: &tools,
+                auth_scope: &tools,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            },
+            harness: "claude-code",
+            images: &[],
+        };
+
+        let base_adapter = || AdapterInfo {
+            title: "Claude Code".into(),
+            builtin: true,
+            status: AdapterStatus::Ready,
+            error: None,
+            version: Some("0.112.0".into()),
+            load_session: true,
+            list_sessions: false,
+            mcp_http: true,
+            embedded_context: false,
+            auth: vec![],
+            install_hint: None,
+            system_prompt: true,
+            session: None,
+            session_error: None,
+            session_auth_required: None,
+            execution_modes: None,
+            resume_command: None,
+            fork_command: None,
+            capabilities: None,
+            missing_command: None,
+            minimum_cli_version: None,
+            cli_requirement_met: None,
+        };
+        let base_cap = |adapter: AdapterInfo, setup: Option<HarnessSetup>| HarnessCapability {
+            name: "claude-code".into(),
+            version: "2.1.326 (Claude Code)".into(),
+            sessions: true,
+            jobs: true,
+            models: vec![],
+            resume: true,
+            cancel: true,
+            permissions: true,
+            images: true,
+            read_attached: true,
+            enforcement: vec![],
+            adapter: Some(adapter),
+            setup,
+        };
+
+        // 1. CLI too old reported structurally on AdapterInfo -> HarnessUnavailable(CliTooOld).
+        let mut too_old = base_adapter();
+        too_old.minimum_cli_version = Some("2.1.328".into());
+        too_old.cli_requirement_met = Some(false);
+        too_old.session_error = Some("too old: Update it to 2.1.328 or newer".into());
+        node.set_harnesses(vec![base_cap(too_old, None)]);
+        let err = print.preflight(&call).await.unwrap_err();
+        match err {
+            steve_core::CoreError::Gateway(GatewayError::HarnessUnavailable(u)) => {
+                assert_eq!(u.reason, HarnessUnavailableReason::CliTooOld);
+                assert_eq!(u.detected_version.as_deref(), Some("2.1.326"));
+                assert_eq!(u.minimum_version.as_deref(), Some("2.1.328"));
+            }
+            other => panic!("expected CliTooOld, got {other:?}"),
+        }
+
+        // 2. Older Node sending only session_error without minimum_cli_version -> still CliTooOld.
+        let mut legacy_too_old = base_adapter();
+        legacy_too_old.session_error =
+            Some("CLI is too old. Update it to 2.1.328 or newer.".into());
+        node.set_harnesses(vec![base_cap(legacy_too_old, None)]);
+        let err = print.preflight(&call).await.unwrap_err();
+        assert!(matches!(
+            err,
+            steve_core::CoreError::Gateway(GatewayError::HarnessUnavailable(ref u))
+                if u.reason == HarnessUnavailableReason::CliTooOld
+                    && u.minimum_version.as_deref() == Some("2.1.328")
+        ));
+
+        // 3. Auth required -> AuthRequired.
+        let mut auth = base_adapter();
+        auth.session_auth_required = Some(true);
+        auth.session_error = Some("adapter requires authentication".into());
+        node.set_harnesses(vec![base_cap(auth, None)]);
+        let err = print.preflight(&call).await.unwrap_err();
+        assert!(matches!(
+            err,
+            steve_core::CoreError::Gateway(GatewayError::HarnessUnavailable(ref u))
+                if u.reason == HarnessUnavailableReason::AuthRequired
+        ));
+
+        // 4. Component below static minimum -> ComponentTooOld.
+        let setup = HarnessSetup {
+            state: SetupState::Unavailable,
+            components: vec![HarnessComponent {
+                id: "sdk".into(),
+                name: "SDK".into(),
+                package: "@example/sdk".into(),
+                version: Some("1.0.5".into()),
+                minimum: Some("1.1.0".into()),
+                requirement_met: Some(false),
+                path: None,
+                status: ComponentStatus::Installed,
+                detected: None,
+            }],
+            can_install: false,
+            blocked_reason: None,
+            reason: None,
+            help: None,
+            error: None,
+        };
+        node.set_harnesses(vec![base_cap(base_adapter(), Some(setup))]);
+        let err = print.preflight(&call).await.unwrap_err();
+        assert!(matches!(
+            err,
+            steve_core::CoreError::Gateway(GatewayError::HarnessUnavailable(ref u))
+                if u.reason == HarnessUnavailableReason::ComponentTooOld
+                    && u.detected_version.as_deref() == Some("1.0.5")
+                    && u.minimum_version.as_deref() == Some("1.1.0")
+        ));
+
+        // 5. Ready harness passes tool-free preflight.
+        node.set_harnesses(vec![base_cap(base_adapter(), None)]);
         print.preflight(&call).await.unwrap();
     }
 }

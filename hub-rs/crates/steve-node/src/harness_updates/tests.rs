@@ -1070,3 +1070,69 @@ async fn fresh_check_during_inflight_sweep_queues_follow_up_pass() {
     );
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_exposes_minimum_version_and_requirement_met_from_static_and_probe() {
+    // 1. Static component minimum on `pi` (minimum = 1.1.0 in builtins.toml).
+    let f = Fixture::new("min-static", "1.0.5", "0.5.0", "1.2.0");
+    let n = f.node();
+    let rep = checked(&n).await;
+    let pi = rep.harnesses.iter().find(|h| h.harness == "pi").unwrap();
+    let sdk = pi.components.iter().find(|c| c.id == "pi").unwrap();
+    assert_eq!(sdk.installed.as_deref(), Some("1.0.5"));
+    assert_eq!(sdk.minimum.as_deref(), Some("1.1.0"));
+    assert_eq!(sdk.requirement_met, Some(false));
+    assert_eq!(pi.requirement_met, Some(false));
+    n.shutdown().await;
+
+    // 2. Dynamic CLI minimum from adapter scratch session probe (2.1.326 < 2.1.328).
+    let mut f2 = Fixture::new("min-probe", "1.0.0", "1.0.0", "2.1.330");
+    let cli_bin = f2.dir.path().join("fake-claude");
+    fixture::executable(
+        &cli_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.326 (Claude Code)'; exit 0; fi\nexit 0\n",
+    );
+    let acp_bin = f2.dir.path().join("fake-claude-acp");
+    fixture::executable(
+        &acp_bin,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.112.0"}}}\n'
+      ;;
+    *'"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error: The Claude Code that CLAUDE_CODE_EXECUTABLE names is too old. Update it to 2.1.328 or newer."}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+    f2.cfg.acp.claude_executable = cli_bin;
+    f2.cfg.acp.adapters = HashMap::from([("claude-code".into(), acp_bin)]);
+    let n2 = f2.node();
+    // Run discovery probe first so the adapter's session/new minimum requirement is cached.
+    let caps = n2.probe(true).await.unwrap();
+    let cc_cap = caps
+        .harnesses
+        .iter()
+        .find(|h| h.name == "claude-code")
+        .unwrap();
+    let cc_ad = cc_cap.adapter.as_ref().expect("adapter probed");
+    assert_eq!(cc_ad.minimum_cli_version.as_deref(), Some("2.1.328"));
+    assert_eq!(cc_ad.cli_requirement_met, Some(false));
+
+    let rep2 = checked(&n2).await;
+    let cc = rep2
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "claude-code")
+        .unwrap();
+    let cli = cc.components.iter().find(|c| c.id == "cli").unwrap();
+    assert_eq!(cli.installed.as_deref(), Some("2.1.326"));
+    assert_eq!(cli.minimum.as_deref(), Some("2.1.328"));
+    assert_eq!(cli.requirement_met, Some(false));
+    assert_eq!(cc.requirement_met, Some(false));
+    n2.shutdown().await;
+}

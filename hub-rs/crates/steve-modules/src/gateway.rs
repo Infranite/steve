@@ -44,6 +44,49 @@ pub struct GatewayOut {
 
 pub use steve_types::gateway::TimeoutPhase;
 
+/// Strongly-typed reason why a selected harness on a Node cannot run a gateway model call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessUnavailableReason {
+    NotInstalled,
+    AdapterMissing,
+    InitializeFailed,
+    CliTooOld,
+    ComponentTooOld,
+    AuthRequired,
+    SessionProbeFailed,
+    Installing,
+    SetupUnavailable,
+}
+
+impl HarnessUnavailableReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "not_installed",
+            Self::AdapterMissing => "adapter_missing",
+            Self::InitializeFailed => "initialize_failed",
+            Self::CliTooOld => "cli_too_old",
+            Self::ComponentTooOld => "component_too_old",
+            Self::AuthRequired => "auth_required",
+            Self::SessionProbeFailed => "session_probe_failed",
+            Self::Installing => "installing",
+            Self::SetupUnavailable => "setup_unavailable",
+        }
+    }
+}
+
+/// Structured context for [`GatewayError::HarnessUnavailable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessUnavailable {
+    pub harness: String,
+    pub node: String,
+    pub reason: HarnessUnavailableReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayError {
     #[error("needs tools: the model reached for a tool this call does not allow")]
@@ -58,6 +101,8 @@ pub enum GatewayError {
     Timeout(TimeoutPhase),
     #[error("本机 Node 正在更新，当前回合结束后将自动恢复")]
     LocalNodeUpdating,
+    #[error("harness `{}` on node `{}` is unavailable ({})", .0.harness, .0.node, .0.reason.code())]
+    HarnessUnavailable(Box<HarnessUnavailable>),
     #[error("模型请求无法启动：{0}")]
     Startup(String),
     #[error("{0}")]

@@ -4885,6 +4885,8 @@ async fn startup_preflight_uses_the_actual_node_offer_and_preserves_defaults() {
         execution_modes: None,
         capabilities: None,
         missing_command: None,
+        minimum_cli_version: None,
+        cli_requirement_met: None,
         session: Some(AdapterOffer {
             modes: vec![PermissionMode::Ask],
             models: vec![],

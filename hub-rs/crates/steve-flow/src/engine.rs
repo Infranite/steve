@@ -424,6 +424,12 @@ fn step_of(g: &Graph, node: &crate::graph::Node, o: NodeOutcome) -> Step {
                 status: "ok",
             }
         }
+        NodeOutcome::Stop(output) => Step::Advance {
+            output,
+            branch: None,
+            to: None,
+            status: "ok",
+        },
         NodeOutcome::Wait(w) => Step::Wait(w),
         NodeOutcome::Blocked(b) => Step::Blocked(b),
         NodeOutcome::Retry(e) => Step::Retry(e),

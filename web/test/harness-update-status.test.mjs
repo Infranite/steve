@@ -4,12 +4,14 @@ import {
   availableUpgradableHarnesses,
   componentReasonI18n,
   effectiveAutoUpgrade,
+  hasUnmetRequirement,
   hasUpgradeAction,
   isAutoUpgradeOverridden,
   mergeNodeHarnesses,
   receiptStatus,
   selfUpdateTargets,
   supportsAutoUpgrade,
+  unmetRequirementComponents,
   updateTargets,
 } from "../src/harness-update-status.ts"
 
@@ -154,4 +156,25 @@ test("componentReasonI18n maps every typed reason code and mergeNodeHarnesses un
   assert.equal(merged[0].probe?.models[0], "m1")
   assert.equal(merged[0].update?.harness, "h1")
   assert.equal(merged[2].probe, null)
+})
+
+test("hasUnmetRequirement and unmetRequirementComponents surface minimum-version failures", () => {
+  assert.equal(hasUnmetRequirement(null), false)
+  assert.deepEqual(unmetRequirementComponents(null), [])
+  const okHarness = {
+    requirement_met: true,
+    components: [comp({ id: "cli", installed: "2.1.330", minimum: "2.1.328", requirement_met: true })],
+  }
+  assert.equal(hasUnmetRequirement(okHarness), false)
+  assert.deepEqual(unmetRequirementComponents(okHarness), [])
+
+  const outdatedHarness = {
+    requirement_met: false,
+    components: [
+      comp({ id: "cli", installed: "2.1.326", minimum: "2.1.328", requirement_met: false }),
+      comp({ id: "adapter", installed: "0.112.0", minimum: "0.100.0", requirement_met: true }),
+    ],
+  }
+  assert.equal(hasUnmetRequirement(outdatedHarness), true)
+  assert.deepEqual(unmetRequirementComponents(outdatedHarness).map((c) => c.id), ["cli"])
 })

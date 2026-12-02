@@ -2440,6 +2440,65 @@ mod tests {
     }
 
     #[test]
+    fn harness_preflight_and_github_blocked_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        let block_reasons = [
+            "cli_too_old",
+            "component_too_old",
+            "auth_required",
+            "adapter_missing",
+            "not_installed",
+            "installing",
+            "initialize_failed",
+            "session_probe_failed",
+            "setup_unavailable",
+        ];
+        let verify_statuses = [
+            "ready",
+            "adapter_missing",
+            "initialize_failed",
+            "version_too_old",
+            "auth_required",
+            "session_failed",
+            "probe_failed",
+            "missing_result",
+        ];
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for reason in block_reasons {
+                metrics::counter!("steve_github_analysis_blocked_total", "reason" => reason)
+                    .increment(1);
+            }
+            for status in verify_statuses {
+                metrics::counter!(
+                    "steve_hub_check_config_harness_verify_total",
+                    "status" => status
+                )
+                .increment(1);
+            }
+        });
+        let text = handle.render();
+        for header in [
+            "# HELP steve_github_analysis_blocked_total ",
+            "# TYPE steve_github_analysis_blocked_total counter",
+            "# HELP steve_hub_check_config_harness_verify_total ",
+            "# TYPE steve_hub_check_config_harness_verify_total counter",
+        ] {
+            assert!(text.contains(header), "missing `{header}` in:\n{text}");
+        }
+        for reason in block_reasons {
+            let line = format!("steve_github_analysis_blocked_total{{reason=\"{reason}\"}} 1");
+            assert!(text.contains(&line), "missing `{line}` in:\n{text}");
+        }
+        for status in verify_statuses {
+            let line =
+                format!("steve_hub_check_config_harness_verify_total{{status=\"{status}\"}} 1");
+            assert!(text.contains(&line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
     fn github_pr_link_metric_is_described_and_recorded() {
         let recorder = recorder();
         let handle = recorder.handle();

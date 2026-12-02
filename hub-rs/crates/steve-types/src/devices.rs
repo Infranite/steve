@@ -1066,6 +1066,14 @@ pub struct HarnessComponentUpdateView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub installed: Option<String>,
+    /// Minimum version required by Steve or the harness's ACP adapter, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub minimum: Option<String>,
+    /// Whether `installed` satisfies `minimum` (`None` when no minimum is known or version is unreadable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub requirement_met: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub latest: Option<String>,
@@ -1085,6 +1093,10 @@ pub struct HarnessUpdateView {
     pub name: String,
     pub components: Vec<HarnessComponentUpdateView>,
     pub can_upgrade: bool,
+    /// Whether all components with a known minimum version satisfy it (`None` when none applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub requirement_met: Option<bool>,
     #[serde(default)]
     pub active_sessions: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

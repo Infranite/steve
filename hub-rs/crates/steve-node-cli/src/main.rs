@@ -101,7 +101,26 @@ async fn main() -> Result<()> {
         return steve_node_cli::local_node::run().await;
     }
     if args.first().map(String::as_str) == Some("harness-probe") {
-        let report = steve_node_cli::local_node::probe_harnesses(|k| std::env::var(k).ok());
+        let mut verify = Vec::new();
+        let mut it = args[1..].iter();
+        while let Some(arg) = it.next() {
+            if arg == "--verify" {
+                if let Some(id) = it.next()
+                    && !id.trim().is_empty()
+                {
+                    verify.push(id.clone());
+                }
+            } else if let Some(id) = arg.strip_prefix("--verify=")
+                && !id.trim().is_empty()
+            {
+                verify.push(id.to_owned());
+            }
+        }
+        let report = steve_node_cli::local_node::probe_harnesses_with_verify(
+            |k| std::env::var(k).ok(),
+            &verify,
+        )
+        .await;
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }

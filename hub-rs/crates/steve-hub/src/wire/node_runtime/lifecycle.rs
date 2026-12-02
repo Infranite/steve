@@ -615,6 +615,7 @@ pub fn health(
     local: Option<&NodeRuntime>,
     remote: bool,
     linked: bool,
+    router_harness: Option<&str>,
 ) -> Result<Value, StoreError> {
     let counts = store.read(|r| sessions::health(r, local.is_some(), remote))?;
     let confined = match local {
@@ -625,11 +626,27 @@ pub fn health(
             .map(|status| matches!(status, ConfinementStatus::Confined { .. })),
         None => None,
     };
+    let router_harness_ready = router_harness.and_then(|harness| {
+        local
+            .and_then(|n| n.node.cached_capabilities())
+            .filter(|caps| !caps.harnesses.is_empty())
+            .map(|caps| {
+                let found = caps.harnesses.iter().find(|h| h.name == harness);
+                super::node_jobs::check_harness_capability(
+                    caps.node.as_str(),
+                    harness,
+                    found,
+                    false,
+                )
+                .is_ok()
+            })
+    });
     Ok(json!({
         "enabled": local.is_some(),
         "remote": remote,
         "linked": local.is_some() && linked,
         "confined": confined,
+        "router_harness_ready": router_harness_ready,
         "reconciled": local.map(|n| n.is_reconciled()),
         "stopped": local.is_some_and(|n| n.is_stopped()),
         "holding": local.is_some_and(|n| n.is_holding()),

@@ -1399,6 +1399,8 @@ mod tests {
                 fork_command: None,
                 capabilities: None,
                 missing_command: None,
+                minimum_cli_version: None,
+                cli_requirement_met: None,
             }),
             setup: None,
         };

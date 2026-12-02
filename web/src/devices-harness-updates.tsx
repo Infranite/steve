@@ -14,11 +14,13 @@ import {
   availableUpgradableHarnesses,
   componentReasonI18n,
   effectiveAutoUpgrade,
+  hasUnmetRequirement,
   hasUpgradeAction,
   isAutoUpgradeOverridden,
   receiptStatus,
   selfUpdateTargets,
   supportsAutoUpgrade,
+  unmetRequirementComponents,
   updateTargets,
   type HarnessAutoUpgradeMode,
   type HarnessAutoUpgradePolicy,
@@ -367,7 +369,12 @@ export function HarnessUpgradeBanner({
         ? receipt.state.error?.safe_detail
         : null
 
-  if (!canAction && !receipt && !requesting && !h.blocked_reason) return null
+  const requirementUnmet = hasUnmetRequirement(h)
+  const unmetDetail = unmetRequirementComponents(h)
+    .map((c) => `${c.name} ${c.installed ?? "—"} < ${c.minimum ?? "—"}`)
+    .join(" · ")
+
+  if (!canAction && !receipt && !requesting && !h.blocked_reason && !requirementUnmet) return null
 
   const upgradableSummary = h.components
     .filter((c) => c.can_upgrade && c.state === "available" && c.latest && c.latest !== c.installed)
@@ -390,6 +397,15 @@ export function HarnessUpgradeBanner({
   return (
     <IntegrationSection>
       <div className="flex flex-col gap-2">
+        {requirementUnmet && status !== "waiting" && status !== "running" && (
+          <p
+            className="rounded-lg bg-attention/10 px-2.5 py-1.5 type-footnote text-attention"
+            role="alert"
+            data-harness-requirement-unmet
+          >
+            {t("devices:harnessUpdates.requirementUnmetNotice", { detail: unmetDetail || h.name })}
+          </p>
+        )}
         {activeSessions > 0 && canAction && status !== "waiting" && status !== "running" && (
           <p className="type-footnote text-attention" data-harness-active-sessions={activeSessions}>
             {t("devices:harnessUpdates.activeSessionsNotice", { count: activeSessions })}
@@ -516,6 +532,34 @@ export function HarnessUpgradeDetails({
                     {c.state !== "not_installed" && (
                       <Badge tone="neutral" data-component-source={c.source}>
                         {t(`devices:harnessUpdates.source.${c.source}`)}
+                      </Badge>
+                    )}
+                    {c.minimum && (
+                      <Badge
+                        tone={
+                          c.requirement_met === false
+                            ? "warning"
+                            : c.requirement_met === true
+                              ? "success"
+                              : "neutral"
+                        }
+                        data-component-minimum={c.minimum}
+                        data-component-requirement={
+                          c.requirement_met === false
+                            ? "unmet"
+                            : c.requirement_met === true
+                              ? "met"
+                              : "unknown"
+                        }
+                      >
+                        {t(
+                          c.requirement_met === false
+                            ? "devices:harnessUpdates.minimumUnmet"
+                            : c.requirement_met === true
+                              ? "devices:harnessUpdates.minimumMet"
+                              : "devices:harnessUpdates.minimumRequired",
+                          { minimum: c.minimum },
+                        )}
                       </Badge>
                     )}
                   </div>

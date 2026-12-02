@@ -292,6 +292,10 @@
   "hub.check.adapter_missing": "ACP 适配器 %{harness} 不在 %{adapter}；启动 %{harness} 任务前，先安装它的 ACP 适配器，并把它的注册项配成绝对路径（docs/deployment.md#harness-setup）",
   "hub.check.node_missing": "STEVE_NODE：Node.js 可执行文件不在 %{node}；启动 %{harness} 任务前，先安装 Node.js，或把它设成绝对路径",
   "hub.check.tailcat_missing": "STEVE_TAILCAT：tailcat 可执行文件不在 %{tailcat}；请确保 tailcat 在 PATH 中，或把 STEVE_TAILCAT 设成绝对路径",
+  "hub.check.harness_component_too_old": "运行环境 %{harness} 的 %{component} 版本（%{installed}）低于最低要求 %{minimum}；请先在「设备」页更新或升级本机 CLI 后再重试",
+  "hub.check.harness_too_old": "核心路由运行环境 %{harness} 版本（%{installed}）低于最低要求 %{minimum}；升级后路由模型将无法工作，请先升级 CLI 或在「设置 → 模型」切换路由模型后再升级",
+  "hub.check.harness_auth_required": "核心路由运行环境 %{harness} 尚未登录或登录已失效；请先在本机完成登录或切换路由模型后再升级",
+  "hub.check.harness_verify_failed": "核心路由运行环境 %{harness} 会话探针失败（%{status}）：%{detail}；请先到「设备」页修复或在「设置 → 模型」切换路由模型后再升级",
   "hub.check.principal_state": "STEVE_PRINCIPAL_STATE=on（默认）：新会话用各自独立的 harness 目录，已有会话沿用记录下来的状态。每个主体的会话都用 harness 在所在 Node 上自己的登录（不会复制），所以请在 Node 上让各 harness 自己登录；Steve 从不配置模型提供方或密钥。见 docs/deployment.md#harness-setup。STEVE_PRINCIPAL_STATE=off 只让新会话回到共用状态。",
   "hub.check.unconfined": "STEVE_CONFINE：运行不会放进沙箱：%{why}",
   "hub.audit.owner_only": "仅实例管理员可以查看操作记录",
@@ -461,5 +465,8 @@
   "hub.tag_cat.delivery": "交付",
   "hub.tag_cat.domain": "领域",
   "hub.tag_cat.client": "客户",
-  "hub.tag_cat.topic": "主题"
+  "hub.tag_cat.topic": "主题",
+  "hub.check.harness_probe_failed": "核心运行环境核验未能完成：%{detail}",
+  "hub.check.harness_verify_missing": "核心运行环境 %{harness} 未返回核验结果",
+  "hub.gateway.unsupported_multimodal": "运行环境 `%{harness}` 不支持读取图片"
 }

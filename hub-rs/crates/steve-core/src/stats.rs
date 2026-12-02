@@ -145,6 +145,9 @@ impl CallAccount {
                 Err(CoreError::Gateway(GatewayError::MissingCapability)) => "missing_capability",
                 Err(CoreError::Gateway(GatewayError::ToolDenied)) => "tool_denied",
                 Err(CoreError::Gateway(GatewayError::LocalNodeUpdating)) => "local_node_updating",
+                Err(CoreError::Gateway(GatewayError::HarnessUnavailable(_))) => {
+                    "harness_unavailable"
+                }
                 Err(CoreError::Gateway(GatewayError::Startup(_))) => "startup",
                 Err(_) => "error",
             },
@@ -173,6 +176,9 @@ fn gateway_outcome(result: &Result<Printed>) {
         }
         Err(CoreError::Gateway(GatewayError::LocalNodeUpdating)) => {
             metrics::counter!("steve_gateway_preflight_rejections_total", "reason" => "local_node_updating").increment(1);
+        }
+        Err(CoreError::Gateway(GatewayError::HarnessUnavailable(u))) => {
+            metrics::counter!("steve_gateway_preflight_rejections_total", "reason" => u.reason.code()).increment(1);
         }
         _ => {}
     }

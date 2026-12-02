@@ -71,6 +71,9 @@ fn compatible(
     if adapter.session_auth_required == Some(true) {
         return Some(Reason::SignIn);
     }
+    if adapter.cli_requirement_met == Some(false) {
+        return Some(Reason::SessionProbe);
+    }
     let Some(offer) = &adapter.session else {
         return Some(if adapter.session_error.is_some() {
             Reason::SessionProbe
@@ -78,11 +81,12 @@ fn compatible(
             Reason::Pending
         });
     };
-    if cap
-        .setup
-        .as_ref()
-        .is_some_and(|s| s.state != SetupState::Ready)
-    {
+    if cap.setup.as_ref().is_some_and(|s| {
+        s.state != SetupState::Ready
+            || s.components
+                .iter()
+                .any(|c| c.requirement_met == Some(false))
+    }) {
         return Some(Reason::SessionProbe);
     }
     if let Some(model) = &choice.model {
