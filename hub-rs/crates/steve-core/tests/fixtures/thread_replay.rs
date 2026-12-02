@@ -233,7 +233,7 @@ impl ConvHost for ReplayHost {
         _ws: &str,
         _space: &str,
         origin: &str,
-    ) -> std::result::Result<String, GatewayError> {
+    ) -> std::result::Result<crate::thread::GuestAnswer, GatewayError> {
         self.answered.lock().unwrap().push(origin.into());
         let gate = self.block_answer.lock().unwrap().clone();
         if let Some(gate) = gate {
@@ -255,9 +255,9 @@ impl ConvHost for ReplayHost {
         _space: &str,
         origin: &str,
         text: &str,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<crate::thread::GuestAnswer, String> {
         self.research_prepared.lock().unwrap().push(origin.into());
-        Ok(format!("已核验：{text}"))
+        Ok(format!("已核验：{text}").into())
     }
 
     fn said(&self, _ws: &str, space: &str, id: &str) {

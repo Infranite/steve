@@ -168,6 +168,22 @@ pub struct Plan {
     pub burst_message_ids: Vec<String>,
 }
 
+/// Structured compose & delivery provenance captured by a C4 [`Responder`] when a turn bypasses
+/// `steve-core`'s thread pipeline (ordinary `Mode::Own` drafts and threadless deployments), so
+/// [`Channels::conv_note`] persists the same `messages.meta.steps` shape (`answer`,
+/// `channel_compose`, and initial `disclosure_check`) as the conversation path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectReplySteps {
+    pub model: Option<String>,
+    pub why: String,
+    pub outcome: crate::deliver::Outcome,
+    pub hits: usize,
+    pub anchors: usize,
+    pub compose_ms: i64,
+    pub deliver_ms: i64,
+    pub delivery: crate::deliver::Delivered,
+}
+
 /// What a responder did.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Acted {
@@ -179,6 +195,8 @@ pub struct Acted {
     pub composer_skip: Option<String>,
     /// Structured skip/interception detail when no outbound message was created.
     pub skip_detail: Option<crate::skip::SkipDetail>,
+    /// Compose & delivery step provenance for [`Channels::conv_note`].
+    pub steps: Option<DirectReplySteps>,
 }
 
 /// Carries out the rules' decision (C4 composes and creates items, C6 checks and sends).
@@ -552,6 +570,7 @@ impl Channels {
                     a.item_id.as_deref(),
                     a.out_message_id.as_deref(),
                     a.skip_detail.as_ref(),
+                    a.steps.as_ref(),
                 );
                 r.decision_id = a.decision_id;
                 r.out_message_id = a.out_message_id;

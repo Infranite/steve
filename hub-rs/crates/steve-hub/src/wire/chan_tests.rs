@@ -95,7 +95,7 @@ impl steve_core::OneModel for One {
                         "answer",
                         Err(steve_modules::gateway::GatewayError::NeedsTools.into()),
                     ),
-                    _ => ("answer", Ok(REPLY.to_string())),
+                    _ => ("answer", Ok(self.0.reply.unwrap_or(REPLY).to_string())),
                 }
             }
         } else if p.starts_with(CHECK_HEAD) {
@@ -169,6 +169,7 @@ struct ChannelFixture {
     _dir: tempfile::TempDir,
     _keys: tempfile::TempDir,
     store: steve_store::Store,
+    bus: tokio::sync::broadcast::Sender<steve_store::BusEvent>,
     core: Core,
     channels: Channels,
     fake: Arc<FakeChannel>,
@@ -181,9 +182,8 @@ fn channel_fixture(gateway: Arc<dyn steve_core::ModelGateway>) -> ChannelFixture
     for d in [&cfg.worktrees, &cfg.scratch] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let store =
-        steve_store::Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher)
-            .unwrap();
+    let (bus, _) = tokio::sync::broadcast::channel::<steve_store::BusEvent>(256);
+    let store = steve_store::Store::open(dir.path().join("steve.sqlite3"), bus.clone()).unwrap();
     store.ensure_workspace().unwrap();
     fixtures::seed_channel_owner(&store, WS, ME).unwrap();
 
@@ -240,6 +240,7 @@ fn channel_fixture(gateway: Arc<dyn steve_core::ModelGateway>) -> ChannelFixture
         _dir: dir,
         _keys: keys,
         store,
+        bus,
         core,
         channels,
         fake,
@@ -563,4 +564,449 @@ async fn research_preparation_failures_and_partial_results_stay_readable_without
             );
         }
     }
+}
+
+struct StepsEmittingResearcher {
+    end: steve_core::thread::RunEnd,
+}
+
+#[async_trait::async_trait]
+impl steve_core::thread::Researcher for StepsEmittingResearcher {
+    async fn research(
+        &self,
+        _req: steve_core::thread::ResearchRequest,
+        sink: &dyn steve_core::thread::ResearchSink,
+    ) -> steve_core::thread::ResearchOutcome {
+        use steve_core::thread::{ToolRunningSeen, ToolSeen};
+        use steve_types::{
+            ThreadPlanEntry, ThreadPlanStatus, ThreadResearchStage, ThreadSubtask,
+            ThreadSubtaskOrigin, ThreadSubtaskStatus,
+        };
+        sink.stage(ThreadResearchStage::Thinking);
+        sink.thought("th-chan-1", "先读取最近两天群聊记录并归纳主题", true);
+        sink.plan(&[ThreadPlanEntry {
+            content: "读取最近两天消息并归纳主题".into(),
+            status: ThreadPlanStatus::Completed,
+        }]);
+        sink.tool_running(&ToolRunningSeen {
+            call: Some(1),
+            name: "steve_im_thread",
+            kind: "read",
+            brief: "recent 2d",
+            description: "读取群聊话题上下文",
+            step_started_at: 1_000,
+        });
+        sink.tool(&ToolSeen {
+            call: Some(1),
+            name: "steve_im_thread".into(),
+            kind: "read".into(),
+            brief: "recent 2d".into(),
+            ok: true,
+            error: None,
+            ms: 25,
+            description: "读取群聊话题上下文".into(),
+            step_started_at: Some(1_000),
+            excerpt: Some("2 条讨论消息".into()),
+        });
+        sink.subtask(&ThreadSubtask {
+            id: "sub-chan-1".into(),
+            origin: ThreadSubtaskOrigin::Subagent,
+            status: ThreadSubtaskStatus::Done,
+            title: "整理讨论摘要".into(),
+            actor: Some("steve".into()),
+            progress: None,
+            summary: Some("已归纳".into()),
+            error: None,
+            started_at: None,
+            duration_ms: Some(15),
+        });
+        sink.text(RESEARCH_TEXT);
+        steve_core::thread::ResearchOutcome {
+            text: RESEARCH_TEXT.into(),
+            end: self.end,
+            model: Some("scripted-research".into()),
+            turns: 1,
+            ..Default::default()
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_research_and_inline_answers_persist_steps_and_disclosure_without_main_crosstalk() {
+    use steve_core::thread::RunEnd;
+    use steve_store::BusEvent;
+    use steve_types::{DomainEvent, LiveEvent, WorkEvent, WorkLiveEvent};
+
+    // 1. Research path in a channel space (`quiet = true`): thoughts, plan, tools, subtasks,
+    //    channel_compose, and disclosure_check all persist on the Steve message, while MAIN
+    //    receives zero live progress events and zero live-snapshot mutations.
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        check: None,
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models.clone()),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    assert!(
+        h.core
+            .set_researcher(Arc::new(StepsEmittingResearcher { end: RunEnd::Done }))
+    );
+    h.fake.space(
+        "C_RESEARCH",
+        "研究测试群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    h.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+
+    let mut rx = h.bus.subscribe();
+    let m = run_research(&h).await;
+    assert_eq!(m.meta["chan_out"]["status"], "sent", "{m:?}");
+    let steps = &m.meta["steps"];
+    assert_eq!(
+        steps["thoughts"].as_array().map(Vec::len),
+        Some(1),
+        "{steps}"
+    );
+    assert!(
+        steps["thoughts"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("先读取最近两天群聊记录并归纳主题")),
+        "bounded thought text must persist verbatim: {steps}"
+    );
+    assert_eq!(steps["plan"].as_array().map(Vec::len), Some(1), "{steps}");
+    assert_eq!(
+        steps["subtasks"].as_array().map(Vec::len),
+        Some(1),
+        "{steps}"
+    );
+    assert_eq!(steps["answer"]["model"], "scripted", "{steps}");
+    assert!(
+        steps["answer"]["thought"]
+            .as_str()
+            .is_some_and(|t| t.contains("依据本回合只读研究")),
+        "{steps}"
+    );
+    let tools = steps["tools"].as_array().expect("tools array");
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "steve_im_thread" && t["status"] == "ok"),
+        "research tool step missing: {tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "channel_compose" && t["status"] == "ok"),
+        "channel_compose step missing: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|t| {
+            t["name"] == "disclosure_check"
+                && t["status"] == "ok"
+                && t["result"]["verdict"] == "pass"
+        }),
+        "disclosure_check step missing: {tools:?}"
+    );
+    assert!(
+        h.core.thread_live(WS).is_none(),
+        "guest channel research must not touch main live snapshot"
+    );
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            BusEvent::Live(LiveEvent::Work(
+                WorkLiveEvent::SteveThinking { .. }
+                | WorkLiveEvent::SteveProgress { .. }
+                | WorkLiveEvent::SteveTool { .. }
+                | WorkLiveEvent::SteveDraft { .. },
+            )) => panic!("guest channel turn leaked live event to MAIN: {ev:?}"),
+            BusEvent::Domain(DomainEvent::Work(WorkEvent::Message { ref space, .. }))
+                if space.as_str() == steve_core::thread::MAIN =>
+            {
+                panic!("guest channel turn emitted MAIN message event: {ev:?}");
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Inline guest_answer path (no research): real model, composer reasoning, channel_compose,
+    //    and disclosure_check all persist on the Steve reply with zero MAIN cross-talk.
+    let inline_models = Arc::new(Models {
+        research: false,
+        reply: Some(
+            r#"{"outcome":"reply","text":"收到，这就处理。","needs_approval":false,"why":"直接回应主人指令"}"#,
+        ),
+        check: None,
+        ..Default::default()
+    });
+    let h2 = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(inline_models),
+        fast: vec!["scripted-inline".into()],
+        smart: vec!["scripted-inline".into()],
+        models: None,
+    }));
+    h2.fake.space(
+        "C_INLINE",
+        "内联测试群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    h2.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h2.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h2.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    let mut rx2 = h2.bus.subscribe();
+    let inbound = h2
+        .channels
+        .on_message(
+            WS,
+            &h2.me,
+            FakeChannel::message("C_INLINE", "inline-cmd", "upx", "/ai 简短回复一下"),
+        )
+        .await
+        .unwrap();
+    let conv = steve_channels::conversations::conv_space(&inbound.space_id);
+    let mut inline_reply = None;
+    eventually_sync("inline channel reply settled", || {
+        inline_reply = h2
+            .store
+            .messages()
+            .list(WS, &conv, 50)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.author == "steve" && m.meta.get("chan_out").is_some());
+        inline_reply.is_some()
+    })
+    .await;
+    let inline_msg = inline_reply.unwrap();
+    let inline_steps = &inline_msg.meta["steps"];
+    assert_eq!(
+        inline_steps["answer"]["model"], "scripted-inline",
+        "{inline_steps}"
+    );
+    assert_eq!(
+        inline_steps["answer"]["thought"], "直接回应主人指令",
+        "{inline_steps}"
+    );
+    let inline_tools = inline_steps["tools"].as_array().expect("inline tools");
+    assert!(
+        inline_tools
+            .iter()
+            .any(|t| t["name"] == "channel_compose" && t["status"] == "ok"),
+        "{inline_tools:?}"
+    );
+    assert!(
+        inline_tools.iter().any(|t| {
+            t["name"] == "disclosure_check"
+                && t["status"] == "ok"
+                && t["result"]["verdict"] == "pass"
+        }),
+        "{inline_tools:?}"
+    );
+    assert!(h2.core.thread_live(WS).is_none());
+    while let Ok(ev) = rx2.try_recv() {
+        if matches!(
+            ev,
+            BusEvent::Live(LiveEvent::Work(
+                WorkLiveEvent::SteveThinking { .. }
+                    | WorkLiveEvent::SteveProgress { .. }
+                    | WorkLiveEvent::SteveTool { .. }
+                    | WorkLiveEvent::SteveDraft { .. },
+            ))
+        ) {
+            panic!("inline guest turn leaked live event to MAIN: {ev:?}");
+        }
+    }
+
+    // 3. Disclosure leak flagged (`verdict = "drafted"`): `disclosure_check` records
+    //    `status = "failed"`, `verdict = "drafted"`, `spans = 1`, and never stores raw span text.
+    let leak_models = Arc::new(Models {
+        research: false,
+        reply: Some(
+            r#"{"outcome":"reply","text":"内部预算 800 万，不要外传。","needs_approval":false,"why":"尝试回复"}"#,
+        ),
+        check: Some(
+            r#"{"verdict":"leak","spans":[{"text":"内部预算 800 万","reason":"内部财务数据"}]}"#,
+        ),
+        ..Default::default()
+    });
+    let h3 = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(leak_models),
+        fast: vec!["scripted-leak".into()],
+        smart: vec!["scripted-leak".into()],
+        models: None,
+    }));
+    h3.fake.space(
+        "C_LEAK",
+        "披露检查群",
+        SpaceKind::Group,
+        true,
+        &[("ulilei", "李雷")],
+    );
+    h3.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h3.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h3.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    let leak_in = h3
+        .channels
+        .on_message(
+            WS,
+            &h3.me,
+            FakeChannel::message("C_LEAK", "leak-cmd", "upx", "/ai 说一下预算"),
+        )
+        .await
+        .unwrap();
+    let leak_conv = steve_channels::conversations::conv_space(&leak_in.space_id);
+    let mut leak_reply = None;
+    eventually_sync("leak-checked channel reply settled", || {
+        leak_reply = h3
+            .store
+            .messages()
+            .list(WS, &leak_conv, 50)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.author == "steve" && m.meta.get("chan_out").is_some());
+        leak_reply.is_some()
+    })
+    .await;
+    let leak_msg = leak_reply.unwrap();
+    let leak_tools = leak_msg.meta["steps"]["tools"].as_array().unwrap();
+    let disc = leak_tools
+        .iter()
+        .find(|t| t["name"] == "disclosure_check")
+        .expect("disclosure_check step");
+    assert_eq!(disc["status"], "failed", "{disc}");
+    assert_eq!(disc["result"]["verdict"], "drafted", "{disc}");
+    assert_eq!(disc["result"]["spans"], 1, "{disc}");
+    assert!(
+        !disc.to_string().contains("内部预算 800 万"),
+        "disclosure_check step must stay secret-free: {disc}"
+    );
+
+    // 4. Incomplete research (`RunEnd::Budget`) in a channel space still persists partial
+    //    thoughts, plan, tools, and subtasks without touching MAIN.
+    let budget_models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        check: None,
+        ..Default::default()
+    });
+    let h4 = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(budget_models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    assert!(h4.core.set_researcher(Arc::new(StepsEmittingResearcher {
+        end: RunEnd::Budget,
+    })));
+    h4.fake.space(
+        "C_RESEARCH",
+        "预算耗尽群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    h4.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h4.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h4.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    let partial_msg = run_research(&h4).await;
+    let partial_steps = &partial_msg.meta["steps"];
+    assert_eq!(
+        partial_steps["research"]["stopped"], "budget",
+        "{partial_steps}"
+    );
+    assert_eq!(
+        partial_steps["thoughts"].as_array().map(Vec::len),
+        Some(1),
+        "{partial_steps}"
+    );
+    assert_eq!(
+        partial_steps["plan"].as_array().map(Vec::len),
+        Some(1),
+        "{partial_steps}"
+    );
+    assert_eq!(
+        partial_steps["subtasks"].as_array().map(Vec::len),
+        Some(1),
+        "{partial_steps}"
+    );
+    assert!(
+        partial_steps["tools"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|x| x["name"] == "steve_im_thread")),
+        "{partial_steps}"
+    );
+    assert!(h4.core.thread_live(WS).is_none());
 }

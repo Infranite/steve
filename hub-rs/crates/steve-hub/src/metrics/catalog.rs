@@ -1202,6 +1202,11 @@ pub(super) fn describe() {
         Count,
         "GET /api/summary responses that hydrated an active main-thread live snapshot."
     );
+    describe_counter!(
+        "steve_thread_persisted_steps_total",
+        Count,
+        "Research and channel turn steps persisted to message metadata. Labels: space_kind (main, guest), kind (thought, plan, tool, subtask, disclosure)."
+    );
     describe_histogram!(
         "steve_model_call_seconds",
         Seconds,

@@ -63,7 +63,7 @@ impl ConvHost for Host {
         _ws: &str,
         _space: &str,
         origin: &str,
-    ) -> Result<String, steve_modules::gateway::GatewayError> {
+    ) -> Result<crate::thread::GuestAnswer, steve_modules::gateway::GatewayError> {
         self.answered.lock().unwrap().push(origin.into());
         Ok("以值班小运的身份回答".into())
     }
@@ -615,7 +615,7 @@ impl ConvHost for NeedsTools {
         _ws: &str,
         _space: &str,
         _origin: &str,
-    ) -> Result<String, steve_modules::gateway::GatewayError> {
+    ) -> Result<crate::thread::GuestAnswer, steve_modules::gateway::GatewayError> {
         *self.answered.lock().unwrap() += 1;
         Err(steve_modules::gateway::GatewayError::NeedsTools)
     }
@@ -816,13 +816,19 @@ impl ConvHost for PreparingResearch {
         _: &str,
         _: &str,
         _: &str,
-    ) -> Result<String, steve_modules::gateway::GatewayError> {
+    ) -> Result<crate::thread::GuestAnswer, steve_modules::gateway::GatewayError> {
         panic!("research never uses the tool-less answer")
     }
     fn research_context(&self, _: &str, _: &str, _: &str) -> String {
         String::new()
     }
-    async fn research_answer(&self, _: &str, _: &str, _: &str, _: &str) -> Result<String, String> {
+    async fn research_answer(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::thread::GuestAnswer, String> {
         self.0.add_permits(1);
         std::future::pending().await
     }

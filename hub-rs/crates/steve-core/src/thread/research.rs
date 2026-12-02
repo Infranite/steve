@@ -142,6 +142,41 @@ pub trait Researcher: Send + Sync {
     async fn research(&self, req: ResearchRequest, sink: &dyn ResearchSink) -> ResearchOutcome;
 }
 
+fn push_guest_steps(steps: &mut Steps, guest_steps: &[super::GuestStep]) {
+    for gs in guest_steps {
+        let brief =
+            super::progress::bound_chars(&gs.brief, super::progress::MAX_TOOL_DESCRIPTION_CHARS);
+        let description = super::progress::bound_chars(
+            &gs.description,
+            super::progress::MAX_TOOL_DESCRIPTION_CHARS,
+        );
+        let error = gs
+            .error
+            .as_deref()
+            .map(|s| super::progress::bound_chars(s, super::progress::MAX_TOOL_ERROR_CHARS))
+            .filter(|s| !s.is_empty());
+        let mut entry = json!({
+            "name": gs.name,
+            "kind": gs.kind.as_str(),
+            "args": {"brief": brief},
+            "status": if gs.ok { "ok" } else { "failed" },
+            "ms": gs.ms.max(0),
+        });
+        if !description.is_empty() {
+            entry["description"] = json!(description);
+        }
+        if let Some(ref err) = error {
+            entry["error"] = json!(err);
+        }
+        if let Some(ref result) = gs.result
+            && let Ok(val) = serde_json::to_value(result)
+        {
+            entry["result"] = val;
+        }
+        steps.tools.push(entry);
+    }
+}
+
 impl Core {
     pub async fn shutdown_research(&self, grace: std::time::Duration) -> bool {
         match self.0.thread.researcher.get() {
@@ -510,18 +545,59 @@ impl ResearchSink for Sink<'_> {
     }
 
     fn thought(&self, id: &str, text: &str, done: bool) {
-        let d = &self.drafts;
-        if d.quiet {
-            return;
-        }
         let clean = super::progress::bound_chars(text, super::progress::MAX_THOUGHT_CHARS);
         if clean.is_empty() && !done {
             return;
         }
+        let d = &self.drafts;
         let at = now();
-        let (started_at, should_emit) = {
+        // Persist thoughts unconditionally (including guest/channel spaces); `quiet` only suppresses
+        // main-thread live snapshot mutations and live SSE broadcasts.
+        // Update `steps.thoughts` first so an empty completion marker (`done=true, text=""`) reuses
+        // the buffered text for both live snapshot and SSE, and ignores unknown ids without
+        // broadcasting a blank thought.
+        let effective = {
+            let mut st = lock(self.steps);
+            if let Some(slot) = st.thoughts.iter_mut().find(|t| t.id == id) {
+                if clean.is_empty() && done {
+                    slot.done = true;
+                    slot.at = Some(steve_types::Millis(at));
+                } else {
+                    slot.text = clean.clone();
+                    slot.at = Some(steve_types::Millis(at));
+                    slot.done = done;
+                }
+                Some((slot.started_at, slot.text.clone()))
+            } else if !clean.is_empty() {
+                let started_at = steve_types::Millis(at);
+                st.thoughts.push(steve_types::ThreadLiveThought {
+                    id: id.to_string(),
+                    text: clean.clone(),
+                    started_at,
+                    at: Some(steve_types::Millis(at)),
+                    done,
+                });
+                if st.thoughts.len() > super::progress::MAX_THOUGHTS_IN_SNAPSHOT {
+                    let excess = st.thoughts.len() - super::progress::MAX_THOUGHTS_IN_SNAPSHOT;
+                    st.thoughts.drain(..excess);
+                }
+                Some((started_at, clean))
+            } else {
+                None
+            }
+        };
+        let Some((started_at, effective_text)) = effective else {
+            return;
+        };
+        if d.quiet {
+            return;
+        }
+        let should_emit = {
             let mut tracker = lock(&self.thoughts);
-            let started_at = *tracker.started_at.entry(id.to_string()).or_insert(at);
+            tracker
+                .started_at
+                .entry(id.to_string())
+                .or_insert(started_at.0);
             let emit = done
                 || tracker
                     .last_sent
@@ -530,27 +606,15 @@ impl ResearchSink for Sink<'_> {
             if emit {
                 tracker.last_sent.insert(id.to_string(), at);
             }
-            (started_at, emit)
+            emit
         };
         let entry = steve_types::ThreadLiveThought {
             id: id.to_string(),
-            text: clean.clone(),
-            started_at: steve_types::Millis(started_at),
+            text: effective_text.clone(),
+            started_at,
             at: Some(steve_types::Millis(at)),
             done,
         };
-        {
-            let mut st = lock(self.steps);
-            if let Some(slot) = st.thoughts.iter_mut().find(|t| t.id == id) {
-                *slot = entry.clone();
-            } else {
-                st.thoughts.push(entry.clone());
-                if st.thoughts.len() > super::progress::MAX_THOUGHTS_IN_SNAPSHOT {
-                    let excess = st.thoughts.len() - super::progress::MAX_THOUGHTS_IN_SNAPSHOT;
-                    st.thoughts.drain(..excess);
-                }
-            }
-        }
         if let Some(tid) = d.task_id {
             d.core.update_live_main(d.ws, tid, |s| {
                 s.last_activity_at = steve_types::Millis(at);
@@ -589,7 +653,7 @@ impl ResearchSink for Sink<'_> {
                 at: Some(steve_types::Millis(at)),
                 body: steve_types::ThreadProgressKind::Thought {
                     id: id.to_string(),
-                    text: clean,
+                    text: effective_text,
                     done,
                 },
             },
@@ -597,11 +661,6 @@ impl ResearchSink for Sink<'_> {
     }
 
     fn plan(&self, entries: &[steve_types::ThreadPlanEntry]) {
-        let d = &self.drafts;
-        if d.quiet {
-            return;
-        }
-        let at = now();
         let bounded: Vec<steve_types::ThreadPlanEntry> = entries
             .iter()
             .take(super::progress::MAX_PLAN_ENTRIES)
@@ -613,7 +672,14 @@ impl ResearchSink for Sink<'_> {
                 status: e.status,
             })
             .collect();
+        // Persist plan unconditionally (including guest/channel spaces); `quiet` only suppresses
+        // main-thread live snapshot mutations and live SSE broadcasts.
         lock(self.steps).plan = bounded.clone();
+        let d = &self.drafts;
+        if d.quiet {
+            return;
+        }
+        let at = now();
         metrics::counter!("steve_thread_progress_events_total", "kind" => "plan").increment(1);
         if let Some(tid) = d.task_id {
             d.core.update_live_main(d.ws, tid, |s| {
@@ -634,11 +700,6 @@ impl ResearchSink for Sink<'_> {
     }
 
     fn subtask(&self, subtask: &steve_types::ThreadSubtask) {
-        let d = &self.drafts;
-        if d.quiet {
-            return;
-        }
-        let at = now();
         let bound_opt = |opt: &Option<String>| {
             opt.as_deref()
                 .map(|s| super::progress::bound_chars(s, super::progress::MAX_SUBTASK_TEXT_CHARS))
@@ -659,6 +720,28 @@ impl ResearchSink for Sink<'_> {
             started_at: subtask.started_at,
             duration_ms: subtask.duration_ms,
         };
+        // Persist subtasks unconditionally (including guest/channel spaces); `quiet` only suppresses
+        // main-thread live snapshot mutations and live SSE broadcasts.
+        {
+            let mut st = lock(self.steps);
+            if let Some(slot) = st.subtasks.iter_mut().find(|item| item.id == bounded.id) {
+                if bounded.started_at.is_none() {
+                    bounded.started_at = slot.started_at;
+                }
+                *slot = bounded.clone();
+            } else {
+                st.subtasks.push(bounded.clone());
+                if st.subtasks.len() > super::progress::MAX_SUBTASKS_IN_SNAPSHOT {
+                    let excess = st.subtasks.len() - super::progress::MAX_SUBTASKS_IN_SNAPSHOT;
+                    st.subtasks.drain(..excess);
+                }
+            }
+        }
+        let d = &self.drafts;
+        if d.quiet {
+            return;
+        }
+        let at = now();
         metrics::counter!("steve_thread_progress_events_total", "kind" => "subtask").increment(1);
         if let Some(tid) = d.task_id {
             d.core.update_live_main(d.ws, tid, |s| {
@@ -676,21 +759,6 @@ impl ResearchSink for Sink<'_> {
                     }
                 }
             });
-        }
-        {
-            let mut st = lock(self.steps);
-            if let Some(slot) = st.subtasks.iter_mut().find(|item| item.id == bounded.id) {
-                if bounded.started_at.is_none() {
-                    bounded.started_at = slot.started_at;
-                }
-                *slot = bounded.clone();
-            } else {
-                st.subtasks.push(bounded.clone());
-                if st.subtasks.len() > super::progress::MAX_SUBTASKS_IN_SNAPSHOT {
-                    let excess = st.subtasks.len() - super::progress::MAX_SUBTASKS_IN_SNAPSHOT;
-                    st.subtasks.drain(..excess);
-                }
-            }
         }
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveProgress {
@@ -1154,26 +1222,64 @@ impl Core {
             }
             return Ok(());
         };
-        let (reply_text, failed) = match r {
-            Ok(t) if !t.trim().is_empty() => (t, false),
-            Ok(_) => (format!("（没能生成回答。{FIX_MODEL}）"), true),
-            Err(steve_modules::gateway::GatewayError::LocalNodeUpdating) => {
-                (steve_i18n::t!("core.node.local_updating"), true)
-            }
-            Err(e) if e.can_handoff() => (handoff::NEEDS_TOOLS_HERE.to_string(), true),
+        let (reply_text, failed, answer_model, answer_thought, guest_steps) = match r {
+            Ok(ans) if !ans.text.trim().is_empty() => (
+                ans.text,
+                false,
+                ans.model.filter(|m| !m.trim().is_empty()),
+                ans.thought
+                    .map(|t| super::progress::bound_chars(&t, super::progress::MAX_THOUGHT_CHARS))
+                    .filter(|t| !t.is_empty()),
+                ans.steps,
+            ),
+            Ok(ans) => (
+                format!("（没能生成回答。{FIX_MODEL}）"),
+                true,
+                ans.model.filter(|m| !m.trim().is_empty()),
+                ans.thought
+                    .map(|t| super::progress::bound_chars(&t, super::progress::MAX_THOUGHT_CHARS))
+                    .filter(|t| !t.is_empty()),
+                ans.steps,
+            ),
+            Err(steve_modules::gateway::GatewayError::LocalNodeUpdating) => (
+                steve_i18n::t!("core.node.local_updating"),
+                true,
+                None,
+                None,
+                Vec::new(),
+            ),
+            Err(e) if e.can_handoff() => (
+                handoff::NEEDS_TOOLS_HERE.to_string(),
+                true,
+                None,
+                None,
+                Vec::new(),
+            ),
             Err(e) => (
                 format!(
                     "（没能生成回答：{}。{FIX_MODEL}）",
                     js_head(&e.to_string(), 80)
                 ),
                 true,
+                None,
+                None,
+                Vec::new(),
             ),
         };
-        let steps = Steps {
+        let model_label = answer_model.as_deref().unwrap_or("channel");
+        let answer_step = json!({
+            "thought": answer_thought.as_deref().unwrap_or(""),
+            "model": model_label,
+            "ms": now() - a0,
+            "failed": failed,
+        });
+        let mut steps = Steps {
             route: info.step_json.clone(),
-            answer: Some(json!({"model": "channel", "ms": now() - a0, "failed": failed})),
+            answer: Some(answer_step),
             ..Default::default()
         };
+        push_guest_steps(&mut steps, &guest_steps);
+        let tool_count = steps.tools.len() as i64;
         let mut meta = self.inline_meta(
             task,
             text,
@@ -1195,10 +1301,10 @@ impl Core {
             &reply_text,
             meta.clone(),
             &info,
-            Some("channel"),
+            Some(model_label),
             None,
             None,
-            0,
+            tool_count,
             1,
             None,
             failed.then_some("guest_answer_failed"),
@@ -1208,6 +1314,7 @@ impl Core {
             ..
         } = committed
         {
+            steps.record_persisted_metrics(space);
             self.after_inline_commit(ws, task, id, &meta)?;
         }
         Ok(())
@@ -1424,6 +1531,7 @@ impl Core {
         let mut host_reply = None;
         if space != super::MAIN {
             if out.end == RunEnd::Done && !reply_text.is_empty() && !stop.is_stopped() {
+                let compose_t0 = now();
                 let prepared = match self.conv_host() {
                     Some(host) => tokio::select! {
                         res = host.research_answer(ws, space, mid, &raw) => res,
@@ -1431,17 +1539,41 @@ impl Core {
                     },
                     None => Err("对话渠道不可用，未核验研究结果的发送资格".into()),
                 };
+                let compose_ms = (now() - compose_t0).max(0);
                 match prepared {
-                    Ok(t) if !t.trim().is_empty() && !stop.is_stopped() => {
-                        reply_text = t;
+                    Ok(ans) if !ans.text.trim().is_empty() && !stop.is_stopped() => {
+                        reply_text = ans.text;
                         host_reply = Some(json!({"status": "prepared"}));
+                        let mut st = lock(&steps);
+                        push_guest_steps(&mut st, &ans.steps);
+                        let clean_thought = ans
+                            .thought
+                            .as_deref()
+                            .map(|t| {
+                                super::progress::bound_chars(t, super::progress::MAX_THOUGHT_CHARS)
+                            })
+                            .filter(|t| !t.is_empty());
+                        if clean_thought.is_some()
+                            || ans.model.as_deref().is_some_and(|m| !m.trim().is_empty())
+                        {
+                            st.answer = Some(json!({
+                                "thought": clean_thought.as_deref().unwrap_or(""),
+                                "model": ans.model.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("channel"),
+                                "ms": compose_ms,
+                                "failed": false,
+                            }));
+                        }
                     }
-                    other => {
-                        let why = match other {
-                            Err(e) => e,
-                            _ => "未获得可发送的正式回复".into(),
-                        };
-                        host_reply = Some(json!({"status": "ineligible", "reason": why}));
+                    Ok(ans) => {
+                        if !stop.is_stopped() && !ans.steps.is_empty() {
+                            push_guest_steps(&mut lock(&steps), &ans.steps);
+                        }
+                        host_reply = Some(
+                            json!({"status": "ineligible", "reason": "未获得可发送的正式回复"}),
+                        );
+                    }
+                    Err(e) => {
+                        host_reply = Some(json!({"status": "ineligible", "reason": e}));
                     }
                 }
             } else {
@@ -1469,14 +1601,8 @@ impl Core {
             }
         }
 
-        let mut meta = self.inline_meta(
-            task,
-            text,
-            files,
-            &info,
-            &offers,
-            lock(&steps).json(now() - t0),
-        )?;
+        let steps_json = lock(&steps).json(now() - t0);
+        let mut meta = self.inline_meta(task, text, files, &info, &offers, steps_json)?;
         if out.end == RunEnd::Stopped {
             meta["stopped"] = json!(true);
         }
@@ -1509,6 +1635,7 @@ impl Core {
             ..
         } = committed
         {
+            lock(&steps).record_persisted_metrics(space);
             self.after_inline_commit(ws, task, id, &meta)?;
             if let Some((provider, c)) = &cx
                 && out.end == RunEnd::Done
@@ -1917,7 +2044,8 @@ mod draft_tests {
             })) if *t == turn_t0 && text.contains("url_tok_123") && text.contains("TOKEN_LIMIT=4000")
         )));
 
-        // Guest space (`quiet = true`) must publish zero live events and touch no main snapshot.
+        // Guest space (`quiet = true`) must publish zero live events and touch no main snapshot,
+        // while still persisting verbatim bounded thoughts, plan, tools and subtasks into `steps`.
         let k_guest = Kit::new();
         k_guest.events.lock().unwrap().clear();
         let guest_steps = Mutex::new(Steps::default());
@@ -1931,16 +2059,18 @@ mod draft_tests {
             thoughts: Mutex::default(),
         };
         guest_sink.stage(ThreadResearchStage::Thinking);
-        guest_sink.thought("th-g", "guest thought", true);
+        guest_sink.thought("th-g", "guest thought TOKEN_LIMIT=4000", false);
+        // Empty done-marker must close the thought without erasing previously buffered text.
+        guest_sink.thought("th-g", "", true);
         guest_sink.plan(&[ThreadPlanEntry {
-            content: "guest plan".into(),
+            content: "guest plan step".into(),
             status: ThreadPlanStatus::Pending,
         }]);
         guest_sink.tool_running(&ToolRunningSeen {
             call: Some(1),
             name: "read_file",
             kind: "read",
-            brief: "secret.txt",
+            brief: "notes.txt",
             description: "read",
             step_started_at: turn_t0,
         });
@@ -1948,7 +2078,7 @@ mod draft_tests {
             call: Some(1),
             name: "read_file".into(),
             kind: "read".into(),
-            brief: "secret.txt".into(),
+            brief: "notes.txt".into(),
             ok: true,
             error: None,
             ms: 10,
@@ -1960,7 +2090,7 @@ mod draft_tests {
             id: "sub-g".into(),
             origin: ThreadSubtaskOrigin::Subagent,
             status: ThreadSubtaskStatus::Done,
-            title: "guest subtask".into(),
+            title: "guest subtask summary".into(),
             actor: None,
             progress: None,
             summary: None,
@@ -1970,5 +2100,106 @@ mod draft_tests {
         });
         assert!(k_guest.events.lock().unwrap().is_empty());
         assert!(k_guest.core.thread_live(WS).is_none());
+        let guest_persisted = lock(&guest_steps).json(500);
+        assert_eq!(
+            guest_persisted["thoughts"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert!(
+            guest_persisted["thoughts"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("guest thought TOKEN_LIMIT=4000")),
+            "{guest_persisted}"
+        );
+        assert_eq!(guest_persisted["thoughts"][0]["done"], true);
+        assert_eq!(guest_persisted["plan"].as_array().map(Vec::len), Some(1));
+        assert_eq!(guest_persisted["tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            guest_persisted["subtasks"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let guest_persisted_str = guest_persisted.to_string();
+        assert!(
+            guest_persisted_str.contains("guest plan step"),
+            "{guest_persisted_str}"
+        );
+        assert!(
+            guest_persisted_str.contains("guest subtask summary"),
+            "{guest_persisted_str}"
+        );
+        assert!(
+            !guest_persisted_str.contains("[REDACTED]"),
+            "{guest_persisted_str}"
+        );
+    }
+
+    #[test]
+    fn thought_empty_done_marker_preserves_sse_text_and_ignores_unknown_id() {
+        use steve_store::BusEvent;
+        use steve_types::{LiveEvent, ThreadProgressKind, WorkLiveEvent};
+
+        let k = Kit::new();
+        let stop = super::super::Stop::default();
+        let steps = Mutex::new(Steps::default());
+        let turn_t0 = now();
+        k.core
+            .begin_live_main(WS, "t-empty-done", Some("m-empty-done"), turn_t0);
+        let sink = Sink {
+            drafts: Drafts::new(
+                &k.core,
+                WS,
+                "m-empty-done",
+                &stop,
+                false,
+                Some("t-empty-done"),
+            ),
+            run: "t-empty-done",
+            steps: &steps,
+            turn_t0,
+            t0: turn_t0,
+            first_text: Mutex::new(None),
+            thoughts: Mutex::default(),
+        };
+
+        // 1. Stream a thought, clear events, then emit an empty completion marker (`done = true`).
+        sink.thought("th-keep", "先核对最新日志再确认范围", false);
+        k.events.lock().unwrap().clear();
+        sink.thought("th-keep", "", true);
+
+        let events = k.events.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            1,
+            "must emit one completion event: {events:?}"
+        );
+        assert!(
+            matches!(
+                &events[0],
+                BusEvent::Live(LiveEvent::Work(WorkLiveEvent::SteveProgress {
+                    body: ThreadProgressKind::Thought { id, text, done: true },
+                    ..
+                })) if id == "th-keep" && text == "先核对最新日志再确认范围"
+            ),
+            "SSE completion event must carry preserved text, never empty string: {events:?}"
+        );
+        let snap = k.core.thread_live(WS).expect("live snapshot");
+        assert_eq!(snap.thoughts.len(), 1);
+        assert_eq!(snap.thoughts[0].text, "先核对最新日志再确认范围");
+        assert!(snap.thoughts[0].done);
+        let persisted = lock(&steps).json(100);
+        assert_eq!(persisted["thoughts"][0]["text"], "先核对最新日志再确认范围");
+        assert_eq!(persisted["thoughts"][0]["done"], true);
+
+        // 2. Empty completion marker for an unknown id must NOT broadcast a blank ghost thought
+        //    or pollute live_main / persisted steps.
+        k.events.lock().unwrap().clear();
+        sink.thought("th-unknown", "", true);
+        assert!(
+            k.events.lock().unwrap().is_empty(),
+            "unknown empty done marker must not publish SSE events"
+        );
+        let snap2 = k.core.thread_live(WS).expect("live snapshot");
+        assert_eq!(snap2.thoughts.len(), 1);
+        assert_eq!(lock(&steps).thoughts.len(), 1);
     }
 }

@@ -126,6 +126,84 @@ impl Conv {
     }
 }
 
+/// Structured category of a guest conversation step (aligned with ACP tool kinds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestStepKind {
+    Think,
+    Read,
+    Search,
+    Exec,
+    Edit,
+    Fetch,
+    Other,
+}
+
+impl GuestStepKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Think => "think",
+            Self::Read => "read",
+            Self::Search => "search",
+            Self::Exec => "exec",
+            Self::Edit => "edit",
+            Self::Fetch => "fetch",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Typed structured result payload attached to a [`GuestStep`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum GuestStepResult {
+    ChannelCompose {
+        outcome: String,
+        model: Option<String>,
+        hits: usize,
+        anchors: usize,
+    },
+}
+
+/// Structured step reported by a guest conversation host (e.g. channel composer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestStep {
+    pub name: String,
+    pub kind: GuestStepKind,
+    pub brief: String,
+    pub description: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub ms: i64,
+    pub result: Option<GuestStepResult>,
+}
+
+/// Result of a guest conversation host composing a reply (`ConvHost::answer` / `research_answer`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestAnswer {
+    pub text: String,
+    /// Actual model that generated the reply, if known.
+    pub model: Option<String>,
+    /// Brief reasoning behind the composed reply (bounded in length before persistence).
+    pub thought: Option<String>,
+    /// Structured channel-side steps executed while composing the reply.
+    pub steps: Vec<GuestStep>,
+}
+
+impl From<String> for GuestAnswer {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for GuestAnswer {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_string())
+    }
+}
+
 /// What owns guest conversations (the channel module, through the hub).
 #[async_trait::async_trait]
 pub trait ConvHost: Send + Sync {
@@ -134,7 +212,7 @@ pub trait ConvHost: Send + Sync {
         ws: &str,
         space: &str,
         origin: &str,
-    ) -> std::result::Result<String, steve_modules::gateway::GatewayError>;
+    ) -> std::result::Result<GuestAnswer, steve_modules::gateway::GatewayError>;
 
     fn research_context(&self, ws: &str, space: &str, origin: &str) -> String;
 
@@ -144,8 +222,8 @@ pub trait ConvHost: Send + Sync {
         _space: &str,
         _origin: &str,
         text: &str,
-    ) -> std::result::Result<String, String> {
-        Ok(text.to_string())
+    ) -> std::result::Result<GuestAnswer, String> {
+        Ok(GuestAnswer::from(text))
     }
 
     fn said(&self, ws: &str, space: &str, id: &str);
@@ -194,6 +272,42 @@ impl Steps {
         m.insert("tools".into(), json!(self.tools));
         m.insert("ms".into(), json!(ms));
         Value::Object(m)
+    }
+
+    pub(crate) fn record_persisted_metrics(&self, space: &str) {
+        let space_kind = if space == MAIN { "main" } else { "guest" };
+        if !self.thoughts.is_empty() {
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => space_kind,
+                "kind" => "thought",
+            )
+            .increment(self.thoughts.len() as u64);
+        }
+        if !self.plan.is_empty() {
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => space_kind,
+                "kind" => "plan",
+            )
+            .increment(1);
+        }
+        if !self.subtasks.is_empty() {
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => space_kind,
+                "kind" => "subtask",
+            )
+            .increment(self.subtasks.len() as u64);
+        }
+        if !self.tools.is_empty() {
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => space_kind,
+                "kind" => "tool",
+            )
+            .increment(self.tools.len() as u64);
+        }
     }
 
     pub(crate) fn begin(steps: &Mutex<Steps>, name: &str, args: Value) -> (usize, i64) {

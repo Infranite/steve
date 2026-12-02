@@ -2422,4 +2422,41 @@ mod tests {
             assert!(text.contains(&line), "missing `{line}` in:\n{text}");
         }
     }
+
+    #[test]
+    fn persisted_step_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for (space_kind, kind) in [
+                ("main", "thought"),
+                ("guest", "thought"),
+                ("guest", "plan"),
+                ("guest", "tool"),
+                ("guest", "subtask"),
+                ("guest", "disclosure"),
+            ] {
+                metrics::counter!(
+                    "steve_thread_persisted_steps_total",
+                    "space_kind" => space_kind,
+                    "kind" => kind,
+                )
+                .increment(1);
+            }
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_thread_persisted_steps_total ",
+            "# TYPE steve_thread_persisted_steps_total counter",
+            "steve_thread_persisted_steps_total{space_kind=\"main\",kind=\"thought\"} 1",
+            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"thought\"} 1",
+            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"plan\"} 1",
+            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"tool\"} 1",
+            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"subtask\"} 1",
+            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"disclosure\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
 }

@@ -103,9 +103,27 @@ pub fn settle(w: &mut W<'_>, id: &str, b: &NewBasis) -> ChannelResult<bool> {
     Ok(reply_basis::settle_check(w, id, content(b)?)?)
 }
 
-/// The draft was dealt with before its check finished. Keep the check's reason with the draft.
+/// The draft was dealt with before its check finished. Keep the check's reason with the draft
+/// and sync the linked conversation message's `disclosure_check` step so it never stays stuck on
+/// `checking`.
 pub fn checking_stopped(w: &mut W<'_>, message: &str, why: &str) -> ChannelResult<bool> {
-    Ok(reply_basis::stop_check(w, message, why)?)
+    Ok(checking_stopped_with_ms(w, message, why, 0)?.0)
+}
+
+/// [`checking_stopped`] preserving a measured elapsed check duration (used by `check_later`).
+pub(crate) fn checking_stopped_with_ms(
+    w: &mut W<'_>,
+    message: &str,
+    why: &str,
+    ms: i64,
+) -> ChannelResult<(bool, steve_store::channel_message_repo::records::StepUpsert)> {
+    let stopped = reply_basis::stop_check(w, message, why)?;
+    let upsert = if stopped {
+        crate::conversations::sync_disclosure_step(w, message, None, ms)?
+    } else {
+        steve_store::channel_message_repo::records::StepUpsert::Missing
+    };
+    Ok((stopped, upsert))
 }
 
 fn out_of(r: reply_basis::BasisRow) -> BasisOut {

@@ -193,7 +193,14 @@ impl Channels {
             skip_detail = d.skip_detail().cloned();
         }
         // the turn is recorded, so the same message is never taken again
-        self.conv_note(plan, &said, None, out_id.as_deref(), skip_detail.as_ref());
+        self.conv_note(
+            plan,
+            &said,
+            None,
+            out_id.as_deref(),
+            skip_detail.as_ref(),
+            None,
+        );
         Ok(r)
     }
 }

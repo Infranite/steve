@@ -279,7 +279,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_OK).await;
         let (_, turn, space) = bot_turn(&h, "o1", "部署挂了怎么办").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let reply = h
             .env
             .store()
@@ -304,7 +304,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_OK).await;
         let (_, turn, space) = bot_turn(&h, "o2", "部署挂了怎么办").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let reply = h
             .env
             .store()
@@ -335,7 +335,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_OK).await;
         let (_, turn, space) = bot_turn(&h, "o3", "部署挂了怎么办").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let m1 = h
             .env
             .store()
@@ -362,7 +362,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_OK).await;
         let (_, turn, space) = bot_turn(&h, "o4", "部署挂了怎么办").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let m1 = h
             .env
             .store()
@@ -392,7 +392,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_OK).await;
         let (_, turn, space) = bot_turn(&h, "o5", "部署挂了怎么办").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let m1 = h
             .env
             .store()
@@ -459,7 +459,7 @@ async fn w34_thread_replay_channels() {
         let h = setup_with(REPLY_OK).await;
         enable_trigger(&h).await;
         let (_, turn, space) = trigger_turn(&h, "d_unv", "/ai 查下磁盘").await;
-        let _ = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let _ = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         // Reply text differs from composed text -> must not speak as owner!
         let reply = h
             .env
@@ -495,7 +495,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_SKIP).await;
         let (_, turn, space) = bot_turn(&h, "o8", "有人回复过了").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let reply = h
             .env
             .store()
@@ -521,7 +521,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_ASK).await;
         let (inbound, turn, space) = bot_turn(&h, "o9", "能不能给九折").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         let reply = h
             .env
             .store()
@@ -603,7 +603,7 @@ async fn w34_thread_replay_channels() {
     {
         let h = setup_with(REPLY_OK).await;
         let (_, turn, space) = bot_turn(&h, "o11", "连接断开后回复").await;
-        let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+        let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
         h.ch.connections()
             .disconnect(&caller(WS, ME), &h.bot)
             .await

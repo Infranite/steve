@@ -1017,82 +1017,109 @@ async fn check_later(ch: &Channels, message_id: &str) -> ChannelResult<()> {
     let Some(l) = later_of(ch.store(), message_id, now)? else {
         return Ok(());
     };
-    if l.b.verdict != basis::CHECKING || l.row.status != "draft" {
+    if l.b.verdict != basis::CHECKING {
         return Ok(());
     }
+    if l.row.status != "draft" {
+        ch.store().write(|w| {
+            basis::checking_stopped(w, &l.row.id, R_DEALT_FIRST)?;
+            Ok::<_, crate::ChannelError>(())
+        })?;
+        return Ok(());
+    }
+    let check_t0 = std::time::Instant::now();
     let res = check_again(ch, &l, &l.row.text).await;
+    let check_ms = check_t0.elapsed().as_millis() as i64;
     let leak = res.verdict == Verdict::Leak;
-    ch.store().write(|w| -> ChannelResult<()> {
-        let Some(cur) = channel_message_repo::outbound::send_row(w, &l.row.id)? else {
-            return Ok(());
-        };
-        // edited meanwhile: what was checked is not what waits
-        if cur.text != l.row.text {
-            basis::checking_stopped(w, &cur.id, R_DEALT_FIRST)?;
-            return Ok(());
-        }
-        let settled = basis::settle(
-            w,
-            &l.b.id,
-            &NewBasis {
-                ws: l.row.ws.clone(),
-                message_id: l.row.id.clone(),
-                entries: res.entries.clone(),
-                rewrites: vec![],
-                verdict: verdict_code(&res, false).into(),
-                answer_model: l.b.answer_model.clone(),
-                check_model: res.check_model.clone(),
-                spans: if res.verdict == Verdict::Pass {
-                    Vec::new()
-                } else {
-                    res.spans.clone()
+    let disclosure_upsert = ch.store().write(
+        |w| -> ChannelResult<steve_store::channel_message_repo::records::StepUpsert> {
+            use steve_store::channel_message_repo::records::StepUpsert;
+            let Some(cur) = channel_message_repo::outbound::send_row(w, &l.row.id)? else {
+                return Ok(StepUpsert::Missing);
+            };
+            // edited meanwhile: what was checked is not what waits
+            if cur.text != l.row.text {
+                let (_, upsert) =
+                    basis::checking_stopped_with_ms(w, &cur.id, R_DEALT_FIRST, check_ms)?;
+                return Ok(upsert);
+            }
+            let settled_verdict = verdict_code(&res, false);
+            let settled = basis::settle(
+                w,
+                &l.b.id,
+                &NewBasis {
+                    ws: l.row.ws.clone(),
+                    message_id: l.row.id.clone(),
+                    entries: res.entries.clone(),
+                    rewrites: vec![],
+                    verdict: settled_verdict.into(),
+                    answer_model: l.b.answer_model.clone(),
+                    check_model: res.check_model.clone(),
+                    spans: if res.verdict == Verdict::Pass {
+                        Vec::new()
+                    } else {
+                        res.spans.clone()
+                    },
                 },
-            },
-        )?;
-        if !settled || cur.status != "draft" {
-            return Ok(());
-        }
-        let Some(d) = cur.decision_id.as_deref() else {
-            return Ok(());
-        };
-        if !steve_store::DecisionRows(w)
-            .get(d)?
-            .is_some_and(|card| card.status == steve_types::DecisionStatus::Open)
-        {
-            return Ok(());
-        }
-        let note = check_note(&res);
-        let options = if leak && l.composed && !disclosure::not_run(&res) {
-            Some(approval_options(w, &cur, true)?)
-        } else {
-            None
-        };
-        steve_store::DecisionRows(w).replace_card_note(
-            d,
-            CHECKING_NOTE,
-            &note,
-            None,
-            options.as_deref(),
-        )?;
-        steve_store::audit_repo::record(
-            w,
-            &cur.ws,
-            "steve",
-            "chan_message.checked",
-            &cur.id,
-            &json!({"decision": d, "verdict": verdict_code(&res, false),
+            )?;
+            if !settled {
+                return crate::conversations::sync_disclosure_step(w, &cur.id, None, check_ms);
+            }
+            let upsert = crate::conversations::sync_disclosure_step(w, &cur.id, None, check_ms)?;
+            if cur.status != "draft" {
+                return Ok(upsert);
+            }
+            let Some(d) = cur.decision_id.as_deref() else {
+                return Ok(upsert);
+            };
+            if !steve_store::DecisionRows(w)
+                .get(d)?
+                .is_some_and(|card| card.status == steve_types::DecisionStatus::Open)
+            {
+                return Ok(upsert);
+            }
+            let note = check_note(&res);
+            let options = if leak && l.composed && !disclosure::not_run(&res) {
+                Some(approval_options(w, &cur, true)?)
+            } else {
+                None
+            };
+            steve_store::DecisionRows(w).replace_card_note(
+                d,
+                CHECKING_NOTE,
+                &note,
+                None,
+                options.as_deref(),
+            )?;
+            steve_store::audit_repo::record(
+                w,
+                &cur.ws,
+                "steve",
+                "chan_message.checked",
+                &cur.id,
+                &json!({"decision": d, "verdict": settled_verdict,
                     "check_model": res.check_model}),
-        )?;
-        w.emit(steve_types::DomainEvent::from(
-            steve_types::WorkEvent::Decision {
-                ws: cur.ws.clone().into(),
-                id: d.into(),
-                item_id: Some(None),
-            },
-        ));
-        channel_message_repo::emit(w, &cur.ws, &cur.space_id, &cur.id);
-        Ok(())
-    })
+            )?;
+            w.emit(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Decision {
+                    ws: cur.ws.clone().into(),
+                    id: d.into(),
+                    item_id: Some(None),
+                },
+            ));
+            channel_message_repo::emit(w, &cur.ws, &cur.space_id, &cur.id);
+            Ok(upsert)
+        },
+    )?;
+    if disclosure_upsert == steve_store::channel_message_repo::records::StepUpsert::Inserted {
+        metrics::counter!(
+            "steve_thread_persisted_steps_total",
+            "space_kind" => "guest",
+            "kind" => "disclosure",
+        )
+        .increment(1);
+    }
+    Ok(())
 }
 
 /// “改写后再看”: the flagged draft `message_id` is rewritten once by the model that wrote it — by
@@ -1158,6 +1185,7 @@ async fn rewrite_draft(
         check_model: l.b.check_model.clone(),
     };
     // A user's replacement is intentional new content; a model rewrite must only delete.
+    let rewrite_t0 = std::time::Instant::now();
     let new = match edited {
         Some(t) => Some(disclosure::Rewrite::Kept(t)),
         None => rewrite_once(ch, &l.audience, &row.text, &flagged).await,
@@ -1167,100 +1195,123 @@ async fn rewrite_draft(
         Some(disclosure::Rewrite::Kept(t)) => Some(check_again(ch, &l, t).await),
         _ => None,
     };
-    ch.store().write(|w| -> ChannelResult<()> {
-        // answered or edited meanwhile: the rewrite is not wanted any more
-        let Some(cur) = channel_message_repo::outbound::send_row(w, &row.id)? else {
-            return Ok(());
-        };
-        if cur.status != "draft"
-            || cur.decision_id.as_deref() != Some(decision_id)
-            || cur.text != row.text
-        {
-            return Ok(());
-        }
-        if !steve_store::decision_repo::get(w, decision_id)?.is_some_and(|d| {
-            d.status == steve_types::DecisionStatus::Resolved && d.result["choice"] == REWRITE
-        }) {
-            return Ok(());
-        }
-        let mut row = row.clone();
-        if recovering && !matches!(new, Some(disclosure::Rewrite::Empty)) {
-            replace_recovery_draft(w, &mut row, decision_id, now)?;
-        }
-        let mut q = format!(
-            "{}发到「{}」",
-            l.p.speaker,
-            spaces::display_title(w, &l.p.space)?
-        );
-        let text = match (&new, &checked) {
-            (Some(disclosure::Rewrite::Kept(t)), Some(r)) => {
-                let leak = r.verdict != Verdict::Pass;
-                let mut rewrites: Vec<Rewrite> =
-                    serde_json::from_value(l.b.rewrites.clone()).unwrap_or_default();
-                rewrites.push(Rewrite {
-                    from: row.text.clone(),
-                    to: t.clone(),
-                    reason: reasons(&flagged),
-                });
-                basis::insert(
-                    w,
-                    &NewBasis {
-                        ws: row.ws.clone(),
-                        message_id: row.id.clone(),
-                        entries: r.entries.clone(),
-                        rewrites,
-                        verdict: verdict_code(r, true).into(),
-                        answer_model: l.b.answer_model.clone(),
-                        check_model: r.check_model.clone(),
-                        spans: if leak { r.spans.clone() } else { Vec::new() },
-                    },
-                    now,
-                )?;
-                q.push_str("（已改写）");
-                q.push_str(&check_note(r));
-                message_repo::update_draft_text(w, &row.id, t)?;
-                let again = r.verdict == Verdict::Leak && !disclosure::not_run(r);
-                open_approval(w, &row.ws, &row.id, q, t, again)?;
-                t.clone()
+    let rewrite_ms = rewrite_t0.elapsed().as_millis() as i64;
+    let disclosure_upsert = ch.store().write(
+        |w| -> ChannelResult<steve_store::channel_message_repo::records::StepUpsert> {
+            use steve_store::channel_message_repo::records::StepUpsert;
+            // answered or edited meanwhile: the rewrite is not wanted any more
+            let Some(cur) = channel_message_repo::outbound::send_row(w, &row.id)? else {
+                return Ok(StepUpsert::Missing);
+            };
+            if cur.status != "draft"
+                || cur.decision_id.as_deref() != Some(decision_id)
+                || cur.text != row.text
+            {
+                return Ok(StepUpsert::Missing);
             }
-            (Some(disclosure::Rewrite::Empty), _) => {
-                nothing_left(w, link, &cur, None)?;
-                set_decision_result_field(w, decision_id, "superseded", BY_NOTHING_LEFT)?;
-                return Ok(());
+            if !steve_store::decision_repo::get(w, decision_id)?.is_some_and(|d| {
+                d.status == steve_types::DecisionStatus::Resolved && d.result["choice"] == REWRITE
+            }) {
+                return Ok(StepUpsert::Missing);
             }
-            (Some(disclosure::Rewrite::Added), _) => {
-                q.push_str(NOTE_ADDED);
-                open_approval(w, &row.ws, &row.id, q, &row.text, true)?;
-                row.text.clone()
+            let original_id = cur.id.clone();
+            let mut row = row.clone();
+            if recovering && !matches!(new, Some(disclosure::Rewrite::Empty)) {
+                replace_recovery_draft(w, &mut row, decision_id, now)?;
             }
-            (Some(disclosure::Rewrite::Hollow(_)), _) => {
-                q.push_str(NOTE_HOLLOW);
-                open_approval(w, &row.ws, &row.id, q, &row.text, true)?;
-                row.text.clone()
+            let mut q = format!(
+                "{}发到「{}」",
+                l.p.speaker,
+                spaces::display_title(w, &l.p.space)?
+            );
+            let mut upsert = StepUpsert::Missing;
+            let text = match (&new, &checked) {
+                (Some(disclosure::Rewrite::Kept(t)), Some(r)) => {
+                    let leak = r.verdict != Verdict::Pass;
+                    let mut rewrites: Vec<Rewrite> =
+                        serde_json::from_value(l.b.rewrites.clone()).unwrap_or_default();
+                    rewrites.push(Rewrite {
+                        from: row.text.clone(),
+                        to: t.clone(),
+                        reason: reasons(&flagged),
+                    });
+                    basis::insert(
+                        w,
+                        &NewBasis {
+                            ws: row.ws.clone(),
+                            message_id: row.id.clone(),
+                            entries: r.entries.clone(),
+                            rewrites,
+                            verdict: verdict_code(r, true).into(),
+                            answer_model: l.b.answer_model.clone(),
+                            check_model: r.check_model.clone(),
+                            spans: if leak { r.spans.clone() } else { Vec::new() },
+                        },
+                        now,
+                    )?;
+                    upsert = crate::conversations::sync_disclosure_step(
+                        w,
+                        &row.id,
+                        Some(&original_id),
+                        rewrite_ms,
+                    )?;
+                    q.push_str("（已改写）");
+                    q.push_str(&check_note(r));
+                    message_repo::update_draft_text(w, &row.id, t)?;
+                    let again = r.verdict == Verdict::Leak && !disclosure::not_run(r);
+                    open_approval(w, &row.ws, &row.id, q, t, again)?;
+                    t.clone()
+                }
+                (Some(disclosure::Rewrite::Empty), _) => {
+                    nothing_left(w, link, &cur, None)?;
+                    set_decision_result_field(w, decision_id, "superseded", BY_NOTHING_LEFT)?;
+                    let upsert =
+                        crate::conversations::sync_disclosure_step(w, &cur.id, None, rewrite_ms)?;
+                    return Ok(upsert);
+                }
+                (Some(disclosure::Rewrite::Added), _) => {
+                    q.push_str(NOTE_ADDED);
+                    open_approval(w, &row.ws, &row.id, q, &row.text, true)?;
+                    row.text.clone()
+                }
+                (Some(disclosure::Rewrite::Hollow(_)), _) => {
+                    q.push_str(NOTE_HOLLOW);
+                    open_approval(w, &row.ws, &row.id, q, &row.text, true)?;
+                    row.text.clone()
+                }
+                _ => {
+                    q.push_str("（没能改写，原文未变）");
+                    open_approval(w, &row.ws, &row.id, q, &row.text, true)?;
+                    row.text.clone()
+                }
+            };
+            if review {
+                let decision = channel_message_repo::outbound::send_row(w, &row.id)?
+                    .and_then(|r| r.decision_id)
+                    .ok_or_else(|| ApiError::not_found("审批卡"))?;
+                mark_recovery_review(w, &decision)?;
             }
-            _ => {
-                q.push_str("（没能改写，原文未变）");
-                open_approval(w, &row.ws, &row.id, q, &row.text, true)?;
-                row.text.clone()
-            }
-        };
-        if review {
-            let decision = channel_message_repo::outbound::send_row(w, &row.id)?
-                .and_then(|r| r.decision_id)
-                .ok_or_else(|| ApiError::not_found("审批卡"))?;
-            mark_recovery_review(w, &decision)?;
-        }
-        steve_store::audit_repo::record(
-            w,
-            &row.ws,
-            "steve",
-            "chan_message.rewritten",
-            &row.id,
-            &json!({"decision": decision_id, "changed": text != row.text}),
-        )?;
-        channel_message_repo::emit(w, &row.ws, &row.space_id, &row.id);
-        Ok(())
-    })
+            steve_store::audit_repo::record(
+                w,
+                &row.ws,
+                "steve",
+                "chan_message.rewritten",
+                &row.id,
+                &json!({"decision": decision_id, "changed": text != row.text}),
+            )?;
+            channel_message_repo::emit(w, &row.ws, &row.space_id, &row.id);
+            Ok(upsert)
+        },
+    )?;
+    if disclosure_upsert == steve_store::channel_message_repo::records::StepUpsert::Inserted {
+        metrics::counter!(
+            "steve_thread_persisted_steps_total",
+            "space_kind" => "guest",
+            "kind" => "disclosure",
+        )
+        .increment(1);
+    }
+    Ok(())
 }
 
 fn replace_recovery_draft(
