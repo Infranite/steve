@@ -963,6 +963,105 @@ pub fn pending_line(at: i64, text: &str, clock: &Clock) -> String {
     format!("- {}：{}", relative(at, clock), cut(text, LINE_MAX))
 }
 
+/// Safe, non-sensitive summary of a recent skipped reply in this space's conversation,
+/// letting Steve answer truthfully when asked why a prior message received no reply.
+/// Never carries blocked draft text or flagged sensitive excerpts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedNote {
+    pub at: i64,
+    pub source_text: String,
+    pub code: crate::skip::SkipReason,
+    pub audience_external: Option<bool>,
+    pub audience_member_count: Option<i64>,
+}
+
+/// Recent skipped replies for inbound messages in `before` (same thread prioritized first, up to
+/// [`crate::skip::SKIP_CONTEXT_MAX`]).
+pub fn recent_skipped(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    target: &Msg,
+    before: &[Msg],
+) -> ChannelResult<Vec<SkippedNote>> {
+    if before.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = steve_store::channel_message_repo::records::recent_skipped_turns(
+        r,
+        ws,
+        &crate::conversations::conv_space(space),
+        crate::skip::SKIP_CONTEXT_SCAN,
+    )?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_id: HashMap<&str, &Msg> = before.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut same_thread: Vec<SkippedNote> = Vec::new();
+    let mut other_recent: Vec<SkippedNote> = Vec::new();
+    for row in rows {
+        if row.source_message_id == target.id || !seen.insert(row.source_message_id.clone()) {
+            continue;
+        }
+        let Some(src) = by_id.get(row.source_message_id.as_str()) else {
+            continue;
+        };
+        let Some(detail) = crate::skip::SkipDetail::from_chan_out(&row.chan_out) else {
+            continue;
+        };
+        let note = SkippedNote {
+            at: row.created,
+            source_text: sanitize_skip_excerpt(&src.text),
+            code: detail.code,
+            audience_external: detail.audience_external,
+            audience_member_count: detail.audience_member_count,
+        };
+        if target.thread_key.is_some() && src.thread_key == target.thread_key {
+            same_thread.push(note);
+        } else {
+            other_recent.push(note);
+        }
+    }
+    let mut out = same_thread;
+    out.extend(other_recent);
+    out.truncate(crate::skip::SKIP_CONTEXT_MAX);
+    Ok(out)
+}
+
+/// Folds whitespace/newlines and neutralizes prompt delimiter characters (`「`, `」`, `【`, `】`)
+/// so untrusted chat text cannot break out of or forge structure inside `H_SKIPPED`.
+pub fn sanitize_skip_excerpt(text: &str) -> String {
+    let single_line: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('「', "(")
+        .replace('」', ")")
+        .replace(['【', '】'], " ");
+    cut(&single_line, SAMPLE_MAX)
+}
+
+/// Renders one [`SkippedNote`] into a safe single-line composer context line.
+pub fn skipped_line(note: &SkippedNote, clock: &Clock) -> String {
+    let mut meta = format!("code={}", note.code.code());
+    if let Some(n) = note.audience_member_count {
+        meta.push_str(&format!(", recorded_members={n}"));
+    }
+    if let Some(ext) = note.audience_external {
+        meta.push_str(&format!(", external={ext}"));
+    }
+    let what = sanitize_skip_excerpt(&note.source_text);
+    if what.is_empty() {
+        format!("- {}：[skipped: {meta}]", relative(note.at, clock))
+    } else {
+        format!(
+            "- {} 对「{what}」：[skipped: {meta}]",
+            relative(note.at, clock)
+        )
+    }
+}
+
 /// The rules' facts recorded with the message's event (`dm`, `mentioned`, `reply_to_me`).
 pub fn facts_of(r: &mut impl Read, message: &str) -> ChannelResult<Value> {
     Ok(dialogue::facts(r, message)?)

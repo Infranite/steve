@@ -26,6 +26,8 @@
   "channels.error.unknown_decision": "Unknown kind of decision",
   "channels.error.already_sent": "The message has already been sent and can't be undone",
   "channels.error.not_member": "You're not in this workspace",
+  "channels.error.skip_only_disclosure": "Only replies held by disclosure checks can become drafts",
+  "channels.error.skip_no_draft": "This skipped reply has no stored draft text",
   "channels.error.nothing_to_retry": "This registration has no credentials to retry with",
   "channels.registration.denied": "You declined to create the app in Feishu",
   "channels.registration.expired": "The confirmation code has expired; start again",

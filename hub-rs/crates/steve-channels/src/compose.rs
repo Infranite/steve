@@ -89,6 +89,8 @@ pub const H_REPLIED: &str = "【这条消息回复的是】";
 pub const H_AFTER: &str = "【这条之后又来的消息】";
 /// Drafts in the space still waiting.
 pub const H_PENDING: &str = "【已起草、还没发出的】";
+/// Recent replies in this space that were skipped or intercepted (safe code metadata only).
+pub const H_SKIPPED: &str = "【最近跳过未发出的回复】";
 /// Before the output format: understand first, never answer a line on its own.
 pub const UNDERSTAND: &str = "先理解再决定：这条消息是谁发的、是对谁说的（@了谁、回复了谁）、在接着哪段话说、他到底想要什么。\
 不要只看最后一句就回复；结合【场合】和【最近的对话】来读，标着「〔同一回复链〕」的是和这条消息在同一条回复链里的。\
@@ -198,6 +200,9 @@ pub struct Layers {
     pub after: Vec<Shown>,
     /// Drafts in the space still waiting ([`H_PENDING`]), rendered lines.
     pub pending: Vec<String>,
+    /// Safe non-sensitive summaries of recent skipped replies in this space, so Steve can answer
+    /// honestly when asked why a preceding message received no reply.
+    pub skipped: Vec<String>,
     /// The sender, labelled.
     pub sender: String,
     /// The message itself cannot be read ([`context::unreadable`]) unless an image of it is given
@@ -435,6 +440,12 @@ fn append_conversation(p: &mut String, l: &Layers) {
         p.push_str(H_PENDING);
         p.push_str("（还在等确认，没有发到聊天里）\n");
         p.push_str(&l.pending.join("\n"));
+        p.push_str("\n\n");
+    }
+    if !l.skipped.is_empty() {
+        p.push_str(H_SKIPPED);
+        p.push_str("（仅限此主人私密会话，仅含原因码与受众事实，不含草稿正文；若主人问起为何跳过可据此如实说明，仍须遵守安全规则，切勿编造或泄露未发内容）\n");
+        p.push_str(&l.skipped.join("\n"));
         p.push_str("\n\n");
     }
 }
@@ -686,6 +697,7 @@ fn gather_from_snapshot(
         chain: talk.conversation.chain,
         after: talk.conversation.after,
         pending: talk.pending,
+        skipped: talk.skipped,
         sender: talk.sender,
         unreadable: context::unreadable(
             talk.raw_text.as_deref().unwrap_or(&plan.text),
@@ -868,6 +880,7 @@ struct Talk {
     owner_block: String,
     conversation: context::Conversation,
     pending: Vec<String>,
+    skipped: Vec<String>,
     replied: Option<(String, String)>,
     sender: String,
     message: String,
@@ -903,7 +916,7 @@ fn conversation(
         context::SEGMENTS
     };
     let loaded = context::load(r, &space.id, &plan.message_id, &mine, mode)?;
-    let (conversation, sender, at, replied, mentions_others) = match &loaded {
+    let (conversation, sender, at, replied, mentions_others, skipped) = match &loaded {
         Some((t, before, after)) => {
             let replied = t
                 .reply_to
@@ -917,12 +930,25 @@ fn conversation(
                     others.push(m.name.clone());
                 }
             }
+            // Never inject skipped/interception history into external or multi-member spaces:
+            // doing so creates an existence oracle that violates Layer 1 SAFETY_RULES.
+            let allow_skipped =
+                crate::conversations::owner_only(r, &plan.ws, space, &plan.connection_id)?;
+            let skipped = if allow_skipped {
+                context::recent_skipped(r, &plan.ws, &space.id, t, before)?
+                    .iter()
+                    .map(|note| context::skipped_line(note, &clock))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 context::arrange(t, before, after, n, segments, &label, &clock),
                 label(t),
                 t.at,
                 replied,
                 others,
+                skipped,
             )
         }
         None => (
@@ -930,6 +956,7 @@ fn conversation(
             plan.sender_name.clone(),
             now,
             None,
+            Vec::new(),
             Vec::new(),
         ),
     };
@@ -970,6 +997,7 @@ fn conversation(
         owner_block: context::owner_block(&names, mode),
         conversation,
         pending,
+        skipped,
         replied,
         sender,
         message: context::typed_target(&plan.text, &attachments),

@@ -26,6 +26,8 @@
   "channels.error.unknown_decision": "不认识这种决定",
   "channels.error.already_sent": "消息已经发出，不能撤销",
   "channels.error.not_member": "你不在这个工作空间里",
+  "channels.error.skip_only_disclosure": "只有披露检查拦下的回复才能转为草稿",
+  "channels.error.skip_no_draft": "这条被拦下的回复没有保留草稿正文",
   "channels.error.nothing_to_retry": "这次注册没有可以重试的凭据",
   "channels.registration.denied": "你在飞书里拒绝了创建应用",
   "channels.registration.expired": "确认码已经过期，请重新开始",

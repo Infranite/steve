@@ -177,6 +177,8 @@ pub struct Acted {
     pub item_id: Option<String>,
     /// The composer chose not to answer: its reason ([`Response::composer_skip`]).
     pub composer_skip: Option<String>,
+    /// Structured skip/interception detail when no outbound message was created.
+    pub skip_detail: Option<crate::skip::SkipDetail>,
 }
 
 /// Carries out the rules' decision (C4 composes and creates items, C6 checks and sends).
@@ -549,6 +551,7 @@ impl Channels {
                     &said,
                     a.item_id.as_deref(),
                     a.out_message_id.as_deref(),
+                    a.skip_detail.as_ref(),
                 );
                 r.decision_id = a.decision_id;
                 r.out_message_id = a.out_message_id;
@@ -662,6 +665,24 @@ pub(crate) fn note_message_event(
 ) -> ChannelResult<()> {
     match repo::ingress::linked_event(w, message)? {
         Some(e) => note_event(w, &e, outcome, label, reason, decision, None),
+        None => Ok(()),
+    }
+}
+
+/// Promotes the linked event of inbound message `message` from `recorded` or `ignored` (e.g., when
+/// an intercepted skip is converted into an approval draft).
+pub(crate) fn promote_message_event(
+    w: &mut W<'_>,
+    message: &str,
+    outcome: &str,
+    label: &str,
+    reason: &str,
+    decision: Option<&str>,
+) -> ChannelResult<()> {
+    match repo::ingress::linked_event(w, message)? {
+        Some(e) => Ok(
+            SignalRows(w).promote_channel_outcome(&e, outcome, label, reason, decision, None)?
+        ),
         None => Ok(()),
     }
 }

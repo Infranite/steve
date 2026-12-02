@@ -50,7 +50,7 @@ use steve_modules::accounts::connections::{BlockScope, ProviderError, WriteRefus
 use steve_modules::decisions::{DecisionCx, DecisionHandler, DecisionOutcome, choice_result};
 use steve_modules::hooks::ItemHooks;
 use steve_modules::outbound::{self as b1, Audience, CheckCx, CheckResult, KnowledgeUse, Verdict};
-use steve_modules::{ApiError, ApiResult, Clock, SystemClock, Tier};
+use steve_modules::{ApiError, ApiResult, Caller, Clock, SystemClock, Tier};
 use steve_store::base::DecisionKind;
 use steve_store::channel_message_repo::queue as queue_repo;
 use steve_store::{Decision, Item, NewDecision, W, uid};
@@ -63,6 +63,7 @@ use crate::flow_actions::{LateChannels, plan_in, plan_of};
 use crate::personas::{self, PersonaRow};
 use crate::respond::{self, DRAFT_OPTIONS, SUBJECT_MESSAGE};
 use crate::rules::{self, Act, ItemMode, Trigger};
+use crate::skip::{SkipAction, SkipDetail, SkipReason, SkipRecoveryResult};
 use crate::spaces::{self, Mode, SpaceRow};
 use crate::{ChannelResult, Channels, bindings, compose, fallback, send_state, write_blocks};
 
@@ -2384,7 +2385,7 @@ enum CheckedDelivery {
         res: CheckResult,
         rewrites: Vec<Rewrite>,
     },
-    Skipped(CheckResult),
+    Skipped(CheckResult, SkipDetail),
 }
 
 struct DeliveryWrite<'a> {
@@ -2402,7 +2403,7 @@ fn prepare_delivery(
     ch: &Channels,
     req: &OutRequest,
     now: i64,
-) -> ChannelResult<Option<PreparedDelivery>> {
+) -> ChannelResult<Result<PreparedDelivery, SkipDetail>> {
     let t = &req.target;
     let (p, audience, knowledge, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
         let p = place(
@@ -2424,7 +2425,8 @@ fn prepare_delivery(
     // only the composer's reply speaks as you, and it waits for you (decided before any check runs)
     if let Some(why) = crate::deliver::not_as_you(p.mode, req) {
         tracing::info!(space = t.space_id, purpose = ?req.purpose, "not said: {why}");
-        return Ok(None);
+        crate::skip::record_skip_metric(SkipReason::NotAsYou);
+        return Ok(Err(SkipDetail::simple(SkipReason::NotAsYou, why)));
     }
     let approve = crate::deliver::must_approve(p.mode, req);
     let draft_model = req
@@ -2463,7 +2465,7 @@ fn prepare_delivery(
     // the basis), the check model runs after the draft is written, without hurry ([`check_later`]),
     // and the card says so until it is done
     let later = p.mode == Mode::Own && will_draft && !cx.skip_model;
-    Ok(Some(PreparedDelivery {
+    Ok(Ok(PreparedDelivery {
         p,
         audience,
         knowledge,
@@ -2479,10 +2481,11 @@ async fn note_empty_delivery(
     ch: &Channels,
     req: &OutRequest,
     res: &CheckResult,
+    detail: &SkipDetail,
 ) -> ChannelResult<()> {
     let t = &req.target;
-    // not said, and not silently: the audit says what was dropped and why
-    let reasons = reasons(&res);
+    // not said, and not silently: audit + ext_events + metric record what was dropped and why
+    let reasons = reasons(res);
     ch.store().write(|w| -> ChannelResult<()> {
         steve_store::audit_repo::record(
             w,
@@ -2490,11 +2493,22 @@ async fn note_empty_delivery(
             "steve",
             "chan_message.nothing_left",
             t.source_message_id.as_deref().unwrap_or(&t.space_id),
-            &json!({"space": t.space_id, "purpose": format!("{:?}", req.purpose),
-                                        "flagged": reasons, "why": BY_NOTHING_LEFT}),
+            &json!({
+                "space": t.space_id,
+                "purpose": format!("{:?}", req.purpose),
+                "reason_code": detail.code.code(),
+                "audience": detail.audience_summary,
+                "member_count": detail.audience_member_count,
+                "flagged": reasons,
+                "why": BY_NOTHING_LEFT,
+            }),
         )?;
+        if let Some(src) = &t.source_message_id {
+            respond::note_message_event(w, src, "ignored", "", detail.code.code(), None)?;
+        }
         Ok(())
     })?;
+    crate::skip::record_skip_metric(detail.code);
     if completes(req.purpose)
         && let Some(src) = &t.source_message_id
     {
@@ -2519,25 +2533,43 @@ fn delivered_outcome(id: String, outcome: SendOutcome) -> Delivered {
     }
 }
 
+enum Preflight {
+    Proceed,
+    Reused(Delivered),
+    Skipped(SkipDetail),
+}
+
+struct DeliveredEnveloped {
+    delivered: Delivered,
+    check: Option<CheckResult>,
+    reused: bool,
+}
+
 impl Outbox {
     fn preflight_delivery(
         &self,
         ch: &Channels,
         req: &OutRequest,
         envelope: Option<&crate::pipeline::Envelope>,
-    ) -> ChannelResult<Option<Delivered>> {
+    ) -> ChannelResult<Preflight> {
         self.bind(ch);
-        if req
+        if let Some(g) = req
             .generation
             .as_ref()
-            .is_some_and(|g| g.outcome != crate::deliver::Outcome::Reply)
+            .filter(|g| g.outcome != crate::deliver::Outcome::Reply)
         {
-            return Ok(Some(Delivered::Skipped));
+            let detail = SkipDetail::eligibility(
+                SkipReason::from_outcome(&g.outcome),
+                &g.why,
+                req.target.source_message_id.clone(),
+            );
+            crate::skip::record_skip_metric(detail.code);
+            return Ok(Preflight::Skipped(detail));
         }
         if let Some(e) = envelope
             && let Some(d) = ch.store().read(|r| crate::pipeline::existing(r, e))?
         {
-            return Ok(Some(crate::pipeline::outcome(&d)));
+            return Ok(Preflight::Reused(crate::pipeline::outcome(&d)));
         }
         let t = &req.target;
         // asked again for an operation that has its message: what became of it, nothing new
@@ -2550,7 +2582,7 @@ impl Outbox {
                 message = d.message_id(),
                 "operation already has its message: not sent again"
             );
-            return Ok(Some(d));
+            return Ok(Preflight::Reused(d));
         }
         // an automatic answer where writes are refused for now is not drafted at all ([`write_blocks`])
         if automatic(req.purpose)
@@ -2583,9 +2615,11 @@ impl Outbox {
             })?
         {
             tracing::info!(space = %t.space_id, purpose = ?req.purpose, "not drafted: {why}");
-            return Ok(Some(Delivered::Skipped));
+            let detail = SkipDetail::write_blocked(&why, t.source_message_id.clone());
+            crate::skip::record_skip_metric(detail.code);
+            return Ok(Preflight::Skipped(detail));
         }
-        Ok(None)
+        Ok(Preflight::Proceed)
     }
 
     async fn check_delivery_text(
@@ -2599,6 +2633,7 @@ impl Outbox {
         let cx = &prepared.cx;
         let audience = &prepared.audience;
         let knowledge = &prepared.knowledge;
+        let original_text = text.clone();
         // 1. disclosure (and the rewrites)
         let later = prepared.later;
         let now_cx = if later {
@@ -2634,8 +2669,15 @@ impl Outbox {
                     }
                     disclosure::Rewrite::Empty => {
                         tracing::info!(space = t.space_id, "not said: {BY_NOTHING_LEFT}");
-                        note_empty_delivery(ch, req, &res).await?;
-                        return Ok(CheckedDelivery::Skipped(res));
+                        let detail = SkipDetail::disclosure_nothing_left(
+                            audience,
+                            prepared.p.space.people(),
+                            &res,
+                            &original_text,
+                            t.source_message_id.clone(),
+                        );
+                        note_empty_delivery(ch, req, &res, &detail).await?;
+                        return Ok(CheckedDelivery::Skipped(res, detail));
                     }
                 };
                 rewrites.push(Rewrite {
@@ -2875,8 +2917,32 @@ impl Outbox {
         req: &OutRequest,
         envelope: Option<&crate::pipeline::Envelope>,
     ) -> ChannelResult<(Delivered, Option<CheckResult>)> {
-        if let Some(delivered) = self.preflight_delivery(ch, req, envelope)? {
-            return Ok((delivered, None));
+        let out = self.deliver_enveloped_ex(ch, req, envelope).await?;
+        Ok((out.delivered, out.check))
+    }
+
+    async fn deliver_enveloped_ex(
+        &self,
+        ch: &Channels,
+        req: &OutRequest,
+        envelope: Option<&crate::pipeline::Envelope>,
+    ) -> ChannelResult<DeliveredEnveloped> {
+        match self.preflight_delivery(ch, req, envelope)? {
+            Preflight::Proceed => {}
+            Preflight::Reused(delivered) => {
+                return Ok(DeliveredEnveloped {
+                    delivered,
+                    check: None,
+                    reused: true,
+                });
+            }
+            Preflight::Skipped(detail) => {
+                return Ok(DeliveredEnveloped {
+                    delivered: Delivered::skipped(detail),
+                    check: None,
+                    reused: false,
+                });
+            }
         }
         let mut text = req.text.trim().to_string();
         if text.is_empty() {
@@ -2885,12 +2951,25 @@ impl Outbox {
         if text.chars().count() > TEXT_MAX {
             text = text.chars().take(TEXT_MAX).collect();
         }
-        let Some(prepared) = prepare_delivery(ch, req, ch.now())? else {
-            return Ok((Delivered::Skipped, None));
+        let prepared = match prepare_delivery(ch, req, ch.now())? {
+            Ok(p) => p,
+            Err(detail) => {
+                return Ok(DeliveredEnveloped {
+                    delivered: Delivered::skipped(detail),
+                    check: None,
+                    reused: false,
+                });
+            }
         };
         let (text, res, rewrites) = match self.check_delivery_text(ch, req, &prepared, text).await?
         {
-            CheckedDelivery::Skipped(res) => return Ok((Delivered::Skipped, Some(res))),
+            CheckedDelivery::Skipped(res, detail) => {
+                return Ok(DeliveredEnveloped {
+                    delivered: Delivered::skipped(detail),
+                    check: Some(res),
+                    reused: false,
+                });
+            }
             CheckedDelivery::Ready {
                 text,
                 res,
@@ -2903,7 +2982,15 @@ impl Outbox {
             && direct_ok(prepared.p.mode, &req.auth);
         if !direct && req.purpose == Purpose::HandoffAck {
             // the handoff's own decision already reaches you
-            return Ok((Delivered::Skipped, Some(res)));
+            crate::skip::record_skip_metric(SkipReason::HandoffAckSuppressed);
+            return Ok(DeliveredEnveloped {
+                delivered: Delivered::skipped(SkipDetail::simple(
+                    SkipReason::HandoffAckSuppressed,
+                    "",
+                )),
+                check: Some(res),
+                reused: false,
+            });
         }
         let write = DeliveryWrite {
             req,
@@ -2922,7 +3009,11 @@ impl Outbox {
         };
         let (id, decision, reused) = ch.store().write(|w| write.save(w, envelope, now))?;
         if let Some(delivered) = reused {
-            return Ok((delivered, Some(res)));
+            return Ok(DeliveredEnveloped {
+                delivered,
+                check: Some(res),
+                reused: true,
+            });
         }
         if let Some(decision_id) = decision {
             // waiting for your approval is not “working on it”: the acknowledgement comes off, and
@@ -2933,16 +3024,21 @@ impl Outbox {
                 ch.react_finish(source, crate::reactions::Finish::Clear)
                     .await;
             }
-            return Ok((
-                Delivered::Drafted {
+            return Ok(DeliveredEnveloped {
+                delivered: Delivered::Drafted {
                     message_id: id,
                     decision_id,
                 },
-                Some(res),
-            ));
+                check: Some(res),
+                reused: false,
+            });
         }
         let delivered = delivered_outcome(id.clone(), self.send(ch, &id, &req.auth).await?);
-        Ok((delivered, Some(res)))
+        Ok(DeliveredEnveloped {
+            delivered,
+            check: Some(res),
+            reused: false,
+        })
     }
 
     /// The final text: the persona's signature, or “（由 Steve 代发）” after your trigger words.
@@ -3868,8 +3964,188 @@ impl Outbox {
             Delivered::Queued { .. } => {
                 "Not confirmed yet: it is on its way and will be checked.".into()
             }
-            Delivered::Skipped => SRC_DRAFTED.into(),
+            Delivered::Skipped(_) => SRC_DRAFTED.into(),
         })
+    }
+
+    /// Promotes a disclosure-skipped reply back into a standard owner-approved draft card
+    /// (`POST /chan-messages/:id/draft-skipped`). Never auto-sends: `approve: true` forces human
+    /// review on the resulting decision card, and idempotent `operation_id` prevents duplicates.
+    pub async fn draft_from_skip(
+        &self,
+        ch: &Channels,
+        who: &Caller,
+        source_message_id: &str,
+    ) -> ChannelResult<Delivered> {
+        match self.draft_from_skip_inner(ch, who, source_message_id).await {
+            Ok((delivered, result)) => {
+                crate::skip::record_recovery_metric(SkipAction::DraftForApproval, result);
+                Ok(delivered)
+            }
+            Err(err) => {
+                let result = if matches!(err, ApiError::Forbidden(_)) {
+                    SkipRecoveryResult::Forbidden
+                } else {
+                    SkipRecoveryResult::Error
+                };
+                crate::skip::record_recovery_metric(SkipAction::DraftForApproval, result);
+                Err(err)
+            }
+        }
+    }
+
+    async fn draft_from_skip_inner(
+        &self,
+        ch: &Channels,
+        who: &Caller,
+        source_message_id: &str,
+    ) -> ChannelResult<(Delivered, SkipRecoveryResult)> {
+        let viewer = ch.modules().viewer(who)?;
+        if viewer.is_service() {
+            return Err(ApiError::forbidden("forbidden").into());
+        }
+        let space = ch.store().read(|r| -> ChannelResult<SpaceRow> {
+            if steve_store::Members::new(r)
+                .role(&who.ws, &who.me)?
+                .is_none()
+            {
+                return Err(
+                    ApiError::Forbidden(steve_i18n::t!("channels.error.not_member")).into(),
+                );
+            }
+            let space_id = steve_store::ChannelSources(r)
+                .message_space(&who.ws, source_message_id)?
+                .ok_or_else(|| ApiError::not_found("message"))?;
+            spaces::checked_space(r, &viewer, &space_id)
+                .map_err(|_| ApiError::not_found("message").into())
+        })?;
+        let op = format!("skip_draft:{source_message_id}");
+        if let Some(existing) = ch
+            .store()
+            .read(|r| crate::deliver::operation_delivered(r, &who.ws, &op))?
+        {
+            // Enforce Mode::Own ownership even on idempotent repeat calls (including shared
+            // spaces whose default connection is a bot, discarded drafts where
+            // `existing.message_id()` is `None`, and disconnected personal accounts where
+            // `sent_via` is `NULL`).
+            let op_msg_id = crate::deliver::operation_message_id(&who.ws, &op);
+            let forbidden = ch
+                .store()
+                .read(|r| existing_skip_draft_forbidden(r, &who.ws, &who.me, &op_msg_id))?;
+            if forbidden {
+                return Err(
+                    ApiError::Forbidden(steve_i18n::t!("channels.error.yours_to_answer")).into(),
+                );
+            }
+            return Ok((existing, SkipRecoveryResult::Reused));
+        }
+        let conv = crate::conversations::conv_space(&space.id);
+        let skipped = ch
+            .store()
+            .read(|r| {
+                steve_store::channel_message_repo::records::latest_skipped_for_source(
+                    r,
+                    &who.ws,
+                    &conv,
+                    source_message_id,
+                )
+            })?
+            .ok_or_else(|| ApiError::not_found("skipped reply"))?;
+        let (chan, plan, composed) = ch
+            .turn_source(&who.ws, &skipped.origin_id)?
+            .ok_or_else(|| ApiError::not_found("turn"))?;
+        // Personal-account (`Mode::Own`) drafts belong strictly to that connection's owner,
+        // matching `MessageDecisions::handoff`.
+        if plan.mode == Mode::Own {
+            let owner = ch
+                .store()
+                .read(|r| compose::owner_user(r, &who.ws, &plan.connection_id))?;
+            if owner != who.me {
+                return Err(
+                    ApiError::Forbidden(steve_i18n::t!("channels.error.yours_to_answer")).into(),
+                );
+            }
+        }
+        // Refuse to resurrect an old skip once the inbound message already has a non-skipped
+        // outbound answer (e.g. sent on a later turn, drafted, or discarded).
+        let already_handled = ch.store().read(|r| -> ChannelResult<bool> {
+            let Some(ans_id) = steve_store::channel_message_repo::outbound::latest_answer(
+                r,
+                &who.ws,
+                source_message_id,
+            )?
+            else {
+                return Ok(false);
+            };
+            Ok(crate::conversations::out_state(r, &who.ws, &ans_id)?
+                .is_some_and(|(st, _)| st != "skipped"))
+        })?;
+        if already_handled {
+            return Err(ApiError::rule(steve_i18n::t!("channels.error.handled")).into());
+        }
+        let detail = SkipDetail::from_chan_out(&skipped.chan_out)
+            .filter(|d| d.code == SkipReason::DisclosureNothingLeft)
+            .ok_or_else(|| ApiError::rule(steve_i18n::t!("channels.error.skip_only_disclosure")))?;
+        let draft_text = detail
+            .draft_text
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| ApiError::rule(steve_i18n::t!("channels.error.skip_no_draft")))?;
+        let command = chan["command"] == true;
+        let as_you = plan.mode == Mode::Own;
+        let target = if command && as_you {
+            crate::command_skill::target(ch, &plan)?
+        } else {
+            OutTarget::reply(&plan)
+        };
+        let purpose = if command && as_you {
+            Purpose::Trigger
+        } else {
+            Purpose::Reply
+        };
+        let req = OutRequest {
+            target,
+            text: draft_text,
+            purpose,
+            approve: true,
+            generation: composed.map(|c| c.generation),
+            auth: Auth::None,
+            operation_id: Some(op),
+        };
+        let outcome = self.deliver_enveloped_ex(ch, &req, None).await?;
+        let delivered = outcome.delivered;
+        match &delivered {
+            Delivered::Drafted { decision_id, .. } => {
+                if let Some(answer_msg) = ch.store().messages().get(&skipped.answer_id)? {
+                    ch.mark_out(&answer_msg, &delivered)?;
+                }
+                ch.store().write(|w| {
+                    respond::promote_message_event(
+                        w,
+                        source_message_id,
+                        "need",
+                        "",
+                        "",
+                        Some(decision_id),
+                    )
+                })?;
+                let result = if outcome.reused {
+                    SkipRecoveryResult::Reused
+                } else {
+                    SkipRecoveryResult::Ok
+                };
+                Ok((delivered, result))
+            }
+            _ => {
+                // Keep the stored DisclosureNothingLeft skip detail intact when delivery did not
+                // produce an approval draft (e.g. Skipped(NotAsYou) or Blocked).
+                let result = if outcome.reused {
+                    SkipRecoveryResult::Reused
+                } else {
+                    SkipRecoveryResult::Error
+                };
+                Ok((delivered, result))
+            }
+        }
     }
 
     /// Recalls a sent message (`POST /chan-messages/:id/recall`) through the connection it went out
@@ -3939,6 +4215,95 @@ impl Outbox {
             Ok(())
         })
     }
+}
+
+/// Resolves the workspace user owning `account_id` via `Accounts -> parties::user_id` (falling
+/// back only to that account's own live connection owner, never to a shared space's default
+/// connection).
+fn account_owner_user(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    account_id: &str,
+) -> ChannelResult<Option<String>> {
+    let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+        return Ok(None);
+    };
+    if acc.workspace_id != ws {
+        return Ok(None);
+    }
+    if let Some(uid) = steve_store::parties::user_id(r, &acc.party_id)? {
+        return Ok(Some(uid));
+    }
+    if let Some(conn) = steve_store::Connections(r).brief(account_id)?
+        && let Some(owner) = steve_store::connections::owner(r, ws, &conn.id)?
+    {
+        return Ok(Some(owner.user));
+    }
+    Ok(None)
+}
+
+/// Returns `true` if caller `me` is forbidden from reusing an existing `skip_draft` operation's
+/// outbound row `op_msg_id` (`Mode::Own` / `on_behalf == "proxy"` drafts belong strictly to that
+/// personal account's owner, even after discard or account disconnect — never falling back to
+/// `space.connection_id`).
+fn existing_skip_draft_forbidden(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    me: &str,
+    op_msg_id: &str,
+) -> ChannelResult<bool> {
+    let Some(row) = message_repo::send_row(r, op_msg_id)? else {
+        return Ok(true);
+    };
+    if row.ws != ws {
+        return Ok(true);
+    }
+    if row.on_behalf == "proxy" {
+        let owner = match row.sender_account_id.as_deref() {
+            Some(acc) => account_owner_user(r, ws, acc)?,
+            None => None,
+        };
+        return Ok(owner.as_deref() != Some(me));
+    }
+    let conn = row
+        .sender_account_id
+        .as_deref()
+        .map(|acc| steve_store::Connections(r).brief(acc))
+        .transpose()?
+        .flatten()
+        .map(|c| c.id)
+        .or_else(|| {
+            message_repo::sent_connection(r, op_msg_id)
+                .ok()
+                .flatten()
+                .filter(|c| !c.is_empty())
+        });
+    if let Some(conn) = conn {
+        match bindings::connection_account(r, ws, &conn) {
+            Ok((_, Mode::Bot)) => return Ok(false),
+            Ok((_, Mode::Own)) => {
+                let owner = compose::owner_user(r, ws, &conn).ok();
+                return Ok(owner.as_deref() != Some(me));
+            }
+            Err(_) => {}
+        }
+    }
+    // Disconnected or unresolvable connection: inspect the row's own sender account and fail
+    // closed unless it is explicitly a bot account or owned by `me`.
+    let Some(acc_id) = row.sender_account_id.as_deref() else {
+        return Ok(true);
+    };
+    let Some(acc) = steve_store::Accounts(r).get(acc_id)? else {
+        return Ok(true);
+    };
+    if acc.workspace_id != ws {
+        return Ok(true);
+    }
+    if matches!(acc.kind.as_str(), "bot" | "app_bot") {
+        return Ok(false);
+    }
+    let owner = steve_store::parties::user_id(r, &acc.party_id)?;
+    Ok(owner.as_deref() != Some(me))
 }
 
 /// Who recalls a message: you, or the connection's account through its channel adapter.

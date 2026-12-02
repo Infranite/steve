@@ -1981,7 +1981,10 @@ async fn a_read_only_connection_gives_one_notice_and_lifts_when_writes_are_allow
         .deliver(&h.ch, &reply(&plan, Purpose::Item))
         .await
         .unwrap();
-    assert_eq!(ack, Delivered::Skipped);
+    assert_eq!(
+        ack.skip_detail().map(|s| s.code),
+        Some(steve_channels::skip::SkipReason::WriteBlocked)
+    );
     let space = plan.space_id.clone();
     assert!(
         h.env
