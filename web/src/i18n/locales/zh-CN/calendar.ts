@@ -24,6 +24,7 @@ export default {
     conflict: "冲突",
     declined: "已拒绝",
     more_other: "还有 {{count}} 项",
+    less: "收起",
     now: "现在",
     goal: "目标日期：{{text}}",
     due: "截止：{{text}}",

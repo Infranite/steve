@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, groupCalendars, hmIn, hoursOf, isDay, isMeeting, isoWeekday, layoutDay, marksOn,
+  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, groupCalendars, hmIn, hoursOf, isBannerEvent, isDay, isMeeting, isoWeekday, layoutDay, layoutSpan, marksOn,
   minutesOn, mondayOf, sameClock, monthGrid, nextMeeting, plusDays, rangeOf, safeUrl, step, summarize, todoDay, colorOf,
 } from "../src/calendar/model.ts"
 
@@ -185,4 +185,43 @@ test("groupCalendars splits managed, subscribed, contact free/busy, and unassign
   assert.deepEqual(g.subscribed.map((x) => x.c.id), ["s1", "s2"])
   assert.deepEqual([...g.others.keys()], ["Ada"])
   assert.deepEqual(g.unassigned.map((x) => x.c.id), ["u1"])
+})
+
+test("layoutSpan packs multi-day, cross-week, and >=24h banner events without crowding timed grid", () => {
+  const week = daysOf("week", "2026-11-18") // Mon Nov 16 .. Sun Nov 22
+  const crossLeft = allDay("2026-11-14", "2026-11-17", { id: "cross_l" }) // Sat..Tue -> cols 0..1 (span 2), cutStart
+  const crossBoth = allDay("2026-11-15", "2026-11-24", { id: "cross_b" }) // Sun..Tue -> cols 0..6 (span 7), cutStart & cutEnd
+  const midWeek = allDay("2026-11-18", "2026-11-20", { id: "mid" }) // Wed..Fri -> cols 2..4 (span 3), reuses row of cross_l
+  const weekend = allDay("2026-11-21", "2026-11-22", { id: "wknd" }) // Sat..Sun -> cols 5..6 (span 2), reuses row of cross_l
+  const timedLong = ev(at(19, 18), at(21, 22), { id: "long_52h" }) // Thu 18:00..Sat 22:00 (52h >= 24h) -> banner cols 3..5
+  const overnight = ev(at(18, 22), at(19, 2), { id: "night_4h" }) // 4h < 24h -> stays in hourly timeline
+  const cancelled = allDay("2026-11-18", "2026-11-19", { id: "cx", status: "cancelled" })
+  const outOfWeek = allDay("2026-11-23", "2026-11-24", { id: "next_wk" })
+
+  assert.equal(BANNER_DURATION_MS, 24 * 3_600_000)
+  assert.equal(isBannerEvent(crossLeft), true)
+  assert.equal(isBannerEvent(timedLong), true)
+  assert.equal(isBannerEvent(overnight), false)
+
+  // >= 24h banner event is excluded from hourly layoutDay, while 4h overnight stays in layoutDay
+  const thuTimed = layoutDay([timedLong, overnight, crossBoth], "2026-11-19", TZ)
+  assert.deepEqual(thuTimed.map((p) => p.e.id), ["night_4h"])
+
+  const lay = layoutSpan([weekend, midWeek, crossLeft, crossBoth, timedLong, overnight, cancelled, outOfWeek], week, TZ)
+  assert.equal(lay.rows, 3, "5 banner bars pack into 3 non-overlapping tracks")
+  const byId = Object.fromEntries(lay.bars.map((b) => [b.e.id, b]))
+  assert.equal(byId.night_4h, undefined)
+  assert.equal(byId.cx, undefined)
+  assert.equal(byId.next_wk, undefined)
+
+  // Longest span at col 0 takes row 0
+  assert.deepEqual([byId.cross_b.startCol, byId.cross_b.span, byId.cross_b.row, byId.cross_b.cutStart, byId.cross_b.cutEnd], [0, 7, 0, true, true])
+  // Shorter span at col 0 takes row 1; midWeek (col 2..4) and weekend (col 5..6) pack right behind it on row 1!
+  assert.deepEqual([byId.cross_l.startCol, byId.cross_l.span, byId.cross_l.row, byId.cross_l.cutStart, byId.cross_l.cutEnd], [0, 2, 1, true, false])
+  assert.deepEqual([byId.mid.startCol, byId.mid.span, byId.mid.row, byId.mid.cutStart, byId.mid.cutEnd], [2, 3, 1, false, false])
+  assert.deepEqual([byId.wknd.startCol, byId.wknd.span, byId.wknd.row, byId.wknd.cutStart, byId.wknd.cutEnd], [5, 2, 1, false, false])
+  // 52h timed window (Thu..Sat = cols 3..5) overlaps mid and wknd on row 1, so drops to row 2
+  assert.deepEqual([byId.long_52h.startCol, byId.long_52h.span, byId.long_52h.row, byId.long_52h.cutStart, byId.long_52h.cutEnd], [3, 3, 2, false, false])
+  // Per-column counts match exact coverage
+  assert.deepEqual(lay.perCol, [2, 2, 2, 3, 3, 3, 2])
 })
