@@ -71,7 +71,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - run: npm run check && npm run test:web && npm run build:web
+      - run: npm run check && npm run test:web && npm run build:web:vite
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-web

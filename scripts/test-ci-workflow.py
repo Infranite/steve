@@ -28,6 +28,7 @@ def load_script_module(name, filename):
 ALL_GATE_JOBS = (
     "changes",
     "scripts",
+    "web-build",
     "web",
     "browser-extended",
     "rust-plan",
@@ -129,8 +130,9 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_apple_job_reuses_web_dist_without_node_rebuild(self):
         apple = extract_job_block(self.text, "apple")
-        self.assertRegex(apple, r"^\s+needs:\s*\[changes,\s*web\]", apple)
-        self.assertIn("needs.web.result == 'success'", apple)
+        self.assertRegex(apple, r"^\s+needs:\s*\[changes,\s*web-build\]", apple)
+        self.assertIn("needs.web-build.result == 'success'", apple)
+        self.assertNotIn("needs.web.result", apple)
         self.assertIn("actions/download-artifact@", apple)
         self.assertIn("name: ci-web-dist", apple)
         self.assertIn("path: web/dist", apple)
@@ -139,6 +141,39 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertNotIn(forbidden, apple)
         for target in ("test", "mac", "ios-sim"):
             self.assertIn(f"scripts/build-apple-client.sh {target}", apple)
+
+    def test_web_build_split_eliminates_duplicate_tsc_and_unblocks_apple_and_release_check(self):
+        root_pkg = json.loads((CI_WORKFLOW.parents[2] / "package.json").read_text(encoding="utf-8"))
+        web_pkg = json.loads((CI_WORKFLOW.parents[2] / "web/package.json").read_text(encoding="utf-8"))
+        self.assertEqual(web_pkg["scripts"]["build:vite"], "vite build")
+        self.assertIn("tsc -p tsconfig.app.json --noEmit", web_pkg["scripts"]["build"])
+        self.assertEqual(root_pkg["scripts"]["build:web:vite"], "npm -w web run build:vite")
+        self.assertEqual(root_pkg["scripts"]["build:web"], "npm -w web run build")
+
+        web_build = extract_job_block(self.text, "web-build")
+        self.assertIn("runs-on: ubuntu-22.04", web_build)
+        self.assertIn("npm run build:web:vite", web_build)
+        self.assertIn("name: ci-web-dist", web_build)
+        self.assertIn("path: web/dist", web_build)
+        for forbidden in ("npm run check", "npm run test:web", "playwright", "npm run build:web\n"):
+            self.assertNotIn(forbidden, web_build)
+
+        web = extract_job_block(self.text, "web")
+        self.assertIn("npm run check && npm run test:web", web)
+        self.assertIn("npm run test:web:browser-smoke", web)
+        for forbidden in ("npm run build:web", "ci-web-dist", "actions/upload-artifact@"):
+            self.assertNotIn(forbidden, web)
+
+        release_check = extract_job_block(self.text, "release-check")
+        self.assertRegex(release_check, r"(?m)^\s+needs:\s*\[changes,\s*web-build\]", release_check)
+        self.assertIn("needs.web-build.result == 'success'", release_check)
+        self.assertNotIn("needs.web.result", release_check)
+        self.assertIn("name: ci-web-dist", release_check)
+
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        release_web = extract_job_block(release_text, "web", RELEASE_WORKFLOW)
+        self.assertIn("npm run check && npm run test:web && npm run build:web:vite", release_web)
+        self.assertNotIn("&& npm run build:web\n", release_web)
 
     def test_gate_allows_skipped_apple_only_on_non_apple_pr_or_release_notes_skip(self):
         # Web-only PR: apple and macOS Rust skipped, web & browser-extended pass -> gate passes.
@@ -209,7 +244,15 @@ class CiWorkflowTests(unittest.TestCase):
                 "non_apple_pr_web_failed",
                 "pull_request",
                 make_results(
-                    {**PR_SKIPPED_MACOS_RUST, "web": "failure", "apple": "skipped", "release-check": "skipped"},
+                    {**PR_SKIPPED_MACOS_RUST, "web": "failure", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "apple": "false", "web": "true"},
+                ),
+            ),
+            (
+                "non_apple_pr_web_build_failed",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "web-build": "failure", "apple": "skipped", "release-check": "skipped"},
                     changes_outputs={"skip": "false", "apple": "false", "web": "true"},
                 ),
             ),

@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.app.json --noEmit && vite build",
+    "build:vite": "vite build",
     "check": "tsc -b --noEmit"
   },
   "dependencies": {
