@@ -305,24 +305,22 @@ impl ResearchSink for Sink<'_> {
 
     fn tool(&self, t: &ToolSeen) {
         let at = now();
-        let description = super::progress::redact_and_bound(
+        let description = super::progress::bound_chars(
             &t.description,
             super::progress::MAX_TOOL_DESCRIPTION_CHARS,
         );
         let excerpt = t
             .excerpt
             .as_deref()
-            .map(|s| super::progress::redact_and_bound(s, super::progress::MAX_TOOL_EXCERPT_CHARS))
+            .map(|s| super::progress::bound_chars(s, super::progress::MAX_TOOL_EXCERPT_CHARS))
             .filter(|s| !s.is_empty());
         let error = t
             .error
             .as_deref()
-            .map(|s| super::progress::redact_and_bound(s, super::progress::MAX_TOOL_ERROR_CHARS))
+            .map(|s| super::progress::bound_chars(s, super::progress::MAX_TOOL_ERROR_CHARS))
             .filter(|s| !s.is_empty());
-        let brief = super::progress::redact_and_bound(
-            &t.brief,
-            super::progress::MAX_TOOL_DESCRIPTION_CHARS,
-        );
+        let brief =
+            super::progress::bound_chars(&t.brief, super::progress::MAX_TOOL_DESCRIPTION_CHARS);
 
         let mut step = json!({
             "name": t.name,
@@ -421,8 +419,8 @@ impl ResearchSink for Sink<'_> {
         }
         let at = now();
         let brief =
-            super::progress::redact_and_bound(t.brief, super::progress::MAX_TOOL_DESCRIPTION_CHARS);
-        let description = super::progress::redact_and_bound(
+            super::progress::bound_chars(t.brief, super::progress::MAX_TOOL_DESCRIPTION_CHARS);
+        let description = super::progress::bound_chars(
             t.description,
             super::progress::MAX_TOOL_DESCRIPTION_CHARS,
         );
@@ -516,7 +514,7 @@ impl ResearchSink for Sink<'_> {
         if d.quiet {
             return;
         }
-        let clean = super::progress::redact_and_bound(text, super::progress::MAX_THOUGHT_CHARS);
+        let clean = super::progress::bound_chars(text, super::progress::MAX_THOUGHT_CHARS);
         if clean.is_empty() && !done {
             return;
         }
@@ -608,7 +606,7 @@ impl ResearchSink for Sink<'_> {
             .iter()
             .take(super::progress::MAX_PLAN_ENTRIES)
             .map(|e| steve_types::ThreadPlanEntry {
-                content: super::progress::redact_and_bound(
+                content: super::progress::bound_chars(
                     &e.content,
                     super::progress::MAX_PLAN_ENTRY_CHARS,
                 ),
@@ -643,16 +641,14 @@ impl ResearchSink for Sink<'_> {
         let at = now();
         let bound_opt = |opt: &Option<String>| {
             opt.as_deref()
-                .map(|s| {
-                    super::progress::redact_and_bound(s, super::progress::MAX_SUBTASK_TEXT_CHARS)
-                })
+                .map(|s| super::progress::bound_chars(s, super::progress::MAX_SUBTASK_TEXT_CHARS))
                 .filter(|s| !s.is_empty())
         };
         let mut bounded = steve_types::ThreadSubtask {
             id: subtask.id.clone(),
             origin: subtask.origin,
             status: subtask.status,
-            title: super::progress::redact_and_bound(
+            title: super::progress::bound_chars(
                 &subtask.title,
                 super::progress::MAX_SUBTASK_TEXT_CHARS,
             ),
@@ -1772,7 +1768,7 @@ mod draft_tests {
     }
 
     #[test]
-    fn sink_keeps_turn_t0_redacts_updates_snapshot_and_isolates_guest() {
+    fn sink_keeps_turn_t0_bounds_updates_snapshot_and_isolates_guest() {
         use steve_types::{
             BusEvent, LiveEvent, ThreadPlanEntry, ThreadPlanStatus, ThreadProgressKind,
             ThreadResearchStage, ThreadSubtask, ThreadSubtaskOrigin, ThreadSubtaskStatus,
@@ -1795,9 +1791,13 @@ mod draft_tests {
         };
 
         sink.stage(ThreadResearchStage::Submitted);
-        sink.thought("th-1", "token=secret_123 分析流程", false);
+        sink.thought(
+            "th-1",
+            "https://example.com/item/42?id=99&token=url_tok_123 TOKEN_LIMIT=4000 分析流程",
+            false,
+        );
         sink.plan(&[ThreadPlanEntry {
-            content: "检查接口 Bearer abc.xyz".into(),
+            content: "检查接口 Authorization: Bearer abc.xyz".into(),
             status: ThreadPlanStatus::InProgress,
         }]);
         sink.tool_running(&ToolRunningSeen {
@@ -1822,14 +1822,18 @@ mod draft_tests {
             ms: 42,
             description: "读取主入口".into(),
             step_started_at: Some(turn_t0 + 300),
-            excerpt: Some("api_key=should_hide_this\nfn main() {}".into()),
+            excerpt: Some("api_key=keep_literal_value\nTOKEN_LIMIT=4000\nfn main() {}".into()),
         });
         // Unfinished thought keeps stage on Thinking until the thought completes.
         assert_eq!(
             k.core.thread_live(WS).and_then(|s| s.stage),
             Some(ThreadResearchStage::Thinking)
         );
-        sink.thought("th-1", "token=secret_123 分析流程完成", true);
+        sink.thought(
+            "th-1",
+            "https://example.com/item/42?id=99&token=url_tok_123 TOKEN_LIMIT=4000 分析流程完成",
+            true,
+        );
         assert_eq!(
             k.core.thread_live(WS).and_then(|s| s.stage),
             Some(ThreadResearchStage::Responding)
@@ -1850,31 +1854,48 @@ mod draft_tests {
         let snap = k.core.thread_live(WS).expect("main live snapshot");
         assert_eq!(snap.started_at, steve_types::Millis(turn_t0));
         assert_eq!(snap.plan.len(), 1);
-        assert!(!snap.plan[0].content.contains("abc.xyz"));
+        assert!(
+            snap.plan[0]
+                .content
+                .contains("Authorization: Bearer abc.xyz")
+        );
         assert_eq!(snap.thoughts.len(), 1);
         assert!(snap.thoughts[0].done);
-        assert!(!snap.thoughts[0].text.contains("secret_123"));
+        assert!(
+            snap.thoughts[0]
+                .text
+                .contains("https://example.com/item/42?id=99&token=url_tok_123 TOKEN_LIMIT=4000")
+        );
         assert_eq!(snap.tools.len(), 1);
         assert!(!snap.tools[0].running);
         assert_eq!(snap.tools[0].ms, Some(42));
         assert!(
-            !snap.tools[0]
+            snap.tools[0]
                 .excerpt
                 .as_deref()
                 .unwrap()
-                .contains("should_hide_this")
+                .contains("api_key=keep_literal_value")
         );
         assert_eq!(snap.subtasks.len(), 1);
-        assert!(!snap.subtasks[0].title.contains("ghp_0123456789abcdef"));
+        assert!(snap.subtasks[0].title.contains("ghp_0123456789abcdef"));
 
-        // Persisted steps keep redacted plan, thoughts and subtasks for the completed summary.
+        // Persisted steps keep verbatim bounded plan, thoughts and subtasks with zero auto-masking.
         let persisted = lock(&steps).json(500);
         assert_eq!(persisted["plan"].as_array().map(Vec::len), Some(1));
         assert_eq!(persisted["thoughts"].as_array().map(Vec::len), Some(1));
         assert_eq!(persisted["subtasks"].as_array().map(Vec::len), Some(1));
-        assert!(!persisted.to_string().contains("secret_123"));
-        assert!(!persisted.to_string().contains("abc.xyz"));
-        assert!(!persisted.to_string().contains("ghp_0123456789abcdef"));
+        let persisted_str = persisted.to_string();
+        assert!(persisted_str.contains("url_tok_123"), "{persisted_str}");
+        assert!(
+            persisted_str.contains("TOKEN_LIMIT=4000"),
+            "{persisted_str}"
+        );
+        assert!(persisted_str.contains("Bearer abc.xyz"), "{persisted_str}");
+        assert!(
+            persisted_str.contains("ghp_0123456789abcdef"),
+            "{persisted_str}"
+        );
+        assert!(!persisted_str.contains("[REDACTED]"), "{persisted_str}");
 
         let events = k.events.lock().unwrap();
         assert!(events.iter().any(|e| matches!(
@@ -1885,7 +1906,7 @@ mod draft_tests {
                 ms: Some(42),
                 excerpt: Some(ex),
                 ..
-            })) if *t == turn_t0 && *st == turn_t0 + 300 && !ex.contains("should_hide_this")
+            })) if *t == turn_t0 && *st == turn_t0 + 300 && ex.contains("api_key=keep_literal_value")
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -1893,7 +1914,7 @@ mod draft_tests {
                 started_at: Some(steve_types::Millis(t)),
                 body: ThreadProgressKind::Thought { text, .. },
                 ..
-            })) if *t == turn_t0 && !text.contains("secret_123")
+            })) if *t == turn_t0 && text.contains("url_tok_123") && text.contains("TOKEN_LIMIT=4000")
         )));
 
         // Guest space (`quiet = true`) must publish zero live events and touch no main snapshot.

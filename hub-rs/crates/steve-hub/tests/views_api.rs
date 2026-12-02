@@ -573,37 +573,14 @@ async fn item_and_session_patches_preserve_recorded_identity_and_join_history() 
     assert_eq!(snapshot["views"]["session"][0]["id"], first.id);
 }
 
-fn metrics_handle() -> &'static metrics_exporter_prometheus::PrometheusHandle {
-    static HANDLE: std::sync::OnceLock<metrics_exporter_prometheus::PrometheusHandle> =
-        std::sync::OnceLock::new();
-    HANDLE.get_or_init(|| {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _ = metrics::set_global_recorder(recorder);
-        handle
-    })
-}
-
-fn redaction_metric_count(handle: &metrics_exporter_prometheus::PrometheusHandle) -> u64 {
-    handle
-        .render()
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("steve_thread_progress_redactions_total ")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        })
-        .unwrap_or(0)
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
+async fn session_events_and_decisions_preserve_urls_tokens_and_headers_verbatim() {
     use steve_node_api::{
         Action, CallId, NetworkScope, SubtaskOrigin, SubtaskStatus, SubtaskView, ToolCategory,
         ToolOrigin, ToolPhase, ToolView,
     };
     use steve_store::{NewDecision, NewItem, NewSession};
 
-    let handle = metrics_handle();
     let e = start().await;
     let ws = "default";
     let item = e
@@ -612,8 +589,8 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .create(
             ws,
             &NewItem {
-                title: "Verify server-side redaction".into(),
-                goal: "Ensure secrets never reach HTTP or SSE responses".into(),
+                title: "Verify verbatim session steps and approval cards".into(),
+                goal: "Ensure URLs, ids, tokens, and headers are never auto-masked".into(),
                 bot_id: "steve".into(),
                 ..Default::default()
             },
@@ -633,17 +610,17 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .unwrap();
 
     let tool = ToolView {
-        id: CallId::new("t_sec_1").unwrap(),
+        id: CallId::new("t_verb_1").unwrap(),
         parent: None,
         origin: ToolOrigin::Harness,
         name: "Bash".into(),
         category: ToolCategory::Exec,
-        title: "curl token=raw_tool_title_secret".into(),
-        description: Some("Run authenticated check".into()),
-        target: Some("curl -H \"Authorization: Bearer ghp_rawTargetSecret1234\"".into()),
+        title: "TOKEN_LIMIT=4000 curl token=raw_tool_title_val".into(),
+        description: Some("Run check".into()),
+        target: Some("curl -H \"Authorization: Bearer ghp_rawTargetVal1234\"".into()),
         phase: ToolPhase::Running,
         action: Some(Action::Exec {
-            command: "curl -H \"Authorization: Bearer ghp_rawExecSecret1234\" \"https://api.example.com?api_key=raw_api_key_99\"".into(),
+            command: "TOKEN_LIMIT=4000 curl -H \"Authorization: Bearer ghp_rawExecVal1234\" \"https://api.example.com/docs/77?id=doc77&token=url_tok_77&api_key=raw_api_key_99\"".into(),
             cwd: None,
             network: NetworkScope::Unrestricted,
         }),
@@ -653,7 +630,7 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         duration_ms: None,
     };
     let subtask = SubtaskView {
-        id: CallId::new("sub_sec_1").unwrap(),
+        id: CallId::new("sub_verb_1").unwrap(),
         parent: None,
         external_id: None,
         origin: SubtaskOrigin::Subagent,
@@ -687,7 +664,7 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
             "permission",
             serde_json::json!({
                 "decision": "dec_perm_http",
-                "title": "git push token=raw_perm_ev_secret"
+                "title": "git push token=raw_perm_ev_val"
             }),
         )
         .unwrap();
@@ -697,7 +674,7 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
             &sess.id,
             "system",
             serde_json::json!({
-                "text": "Node faulted with token=raw_system_fault_secret",
+                "text": "Node faulted with token=raw_system_fault_val",
                 "faulted": true
             }),
         )
@@ -710,11 +687,11 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
             workspace_id: ws.into(),
             kind: "approve".into(),
             subject_type: "tool_call".into(),
-            subject_id: "call_sec_1".into(),
+            subject_id: "call_verb_1".into(),
             item_id: Some(item.id.clone()),
             session_id: Some(sess.id.clone()),
-            question: "允许执行：curl -H \"Authorization: Bearer ghp_rawDecQuestion123\"".into(),
-            draft: Some("{\n  \"command\": \"curl token=raw_dec_draft_secret\"\n}".into()),
+            question: "允许执行：curl -H \"Authorization: Bearer ghp_rawDecQuestion123\" \"https://example.com/r/42?token=dec_tok_42\"".into(),
+            draft: Some("{\n  \"command\": \"TOKEN_LIMIT=4000 curl token=raw_dec_draft_val\"\n}".into()),
             options: Some(vec!["allow_once|允许一次|allow_once".into()]),
             requested_by: "dev".into(),
             ..Default::default()
@@ -722,9 +699,7 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .unwrap()
         .unwrap();
 
-    let before_count = redaction_metric_count(handle);
-
-    // 1. Session transcript events endpoint redacts tool, subtask, permission, and system events.
+    // 1. Session transcript events endpoint preserves tool, subtask, permission, and system text verbatim.
     let ev_body = e
         .get(&format!("/api/sessions/{}/events", sess.id))
         .send()
@@ -735,27 +710,32 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .text()
         .await
         .unwrap();
-    assert!(ev_body.contains("[REDACTED]"), "{ev_body}");
-    for leaked in [
-        "raw_tool_title_secret",
-        "ghp_rawTargetSecret1234",
-        "ghp_rawExecSecret1234",
-        "raw_api_key_99",
+    assert!(!ev_body.contains("[REDACTED]"), "{ev_body}");
+    for expected in [
+        "TOKEN_LIMIT=4000",
+        "raw_tool_title_val",
+        "ghp_rawTargetVal1234",
+        "ghp_rawExecVal1234",
+        "https://api.example.com/docs/77?id=doc77&token=url_tok_77&api_key=raw_api_key_99",
         "raw_subtask_title",
         "raw_subtask_progress",
-        "raw_perm_ev_secret",
-        "raw_system_fault_secret",
+        "raw_perm_ev_val",
+        "raw_system_fault_val",
     ] {
-        assert!(!ev_body.contains(leaked), "leaked {leaked} in {ev_body}");
+        assert!(
+            ev_body.contains(expected),
+            "missing {expected} in {ev_body}"
+        );
     }
 
-    // 2. Snapshot, views?kind=decision, and /api/items/{id} redact decision question & draft.
+    // 2. Snapshot, views?kind=decision, and /api/items/{id} preserve decision question & draft verbatim.
     let (_, snap) = e.snapshot().await;
     let cursor = snap["cursor"].as_str().unwrap().to_string();
     let snap_str = snap.to_string();
-    assert!(snap_str.contains("[REDACTED]"), "{snap_str}");
-    assert!(!snap_str.contains("ghp_rawDecQuestion123"), "{snap_str}");
-    assert!(!snap_str.contains("raw_dec_draft_secret"), "{snap_str}");
+    assert!(!snap_str.contains("[REDACTED]"), "{snap_str}");
+    assert!(snap_str.contains("ghp_rawDecQuestion123"), "{snap_str}");
+    assert!(snap_str.contains("dec_tok_42"), "{snap_str}");
+    assert!(snap_str.contains("raw_dec_draft_val"), "{snap_str}");
 
     let by_id = e
         .get(&format!("/api/views?kind=decision&ids={}", dec.id))
@@ -767,9 +747,9 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .text()
         .await
         .unwrap();
-    assert!(by_id.contains("[REDACTED]"), "{by_id}");
-    assert!(!by_id.contains("ghp_rawDecQuestion123"), "{by_id}");
-    assert!(!by_id.contains("raw_dec_draft_secret"), "{by_id}");
+    assert!(!by_id.contains("[REDACTED]"), "{by_id}");
+    assert!(by_id.contains("ghp_rawDecQuestion123"), "{by_id}");
+    assert!(by_id.contains("raw_dec_draft_val"), "{by_id}");
 
     let item_body = e
         .get(&format!("/api/items/{}", item.id))
@@ -781,27 +761,27 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .text()
         .await
         .unwrap();
-    assert!(item_body.contains("[REDACTED]"), "{item_body}");
-    assert!(!item_body.contains("ghp_rawDecQuestion123"), "{item_body}");
-    assert!(!item_body.contains("raw_dec_draft_secret"), "{item_body}");
+    assert!(!item_body.contains("[REDACTED]"), "{item_body}");
+    assert!(item_body.contains("ghp_rawDecQuestion123"), "{item_body}");
+    assert!(item_body.contains("raw_dec_draft_val"), "{item_body}");
 
-    // 3. Live SSE stream redacts newly appended tool events and decision patches.
+    // 3. Live SSE stream preserves newly appended tool events and decision patches verbatim.
     let (ready, opened) = tokio::sync::oneshot::channel();
     let stream = async { e.frames(&cursor, 1500, Some(ready)).await };
     let produce = async {
         opened.await.unwrap();
         let live_tool = ToolView {
-            id: CallId::new("t_sec_live").unwrap(),
+            id: CallId::new("t_verb_live").unwrap(),
             parent: None,
             origin: ToolOrigin::Harness,
             name: "Bash".into(),
             category: ToolCategory::Exec,
-            title: "echo sk-liveSseSecret123456789".into(),
+            title: "echo sk-liveSseVal123456789".into(),
             description: None,
             target: None,
             phase: ToolPhase::Running,
             action: Some(Action::Exec {
-                command: "echo sk-liveSseSecret123456789".into(),
+                command: "echo sk-liveSseVal123456789".into(),
                 cwd: None,
                 network: NetworkScope::Unrestricted,
             }),
@@ -821,11 +801,11 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
                 workspace_id: ws.into(),
                 kind: "approve".into(),
                 subject_type: "tool_call".into(),
-                subject_id: "call_sec_2".into(),
+                subject_id: "call_verb_2".into(),
                 item_id: Some(item.id.clone()),
                 session_id: Some(sess.id.clone()),
-                question: "允许执行：psql password=live_sse_pw_secret".into(),
-                draft: Some("{\"command\":\"psql password=live_sse_pw_secret\"}".into()),
+                question: "允许执行：psql password=live_sse_pw_val".into(),
+                draft: Some("{\"command\":\"psql password=live_sse_pw_val\"}".into()),
                 options: Some(vec!["allow_once|允许一次|allow_once".into()]),
                 requested_by: "dev".into(),
                 ..Default::default()
@@ -840,16 +820,13 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .map(|(_, f)| f.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(sse_json.contains("t_sec_live"), "{sse_json}");
+    assert!(sse_json.contains("t_verb_live"), "{sse_json}");
     assert!(sse_json.contains(&dec2_id), "{sse_json}");
-    assert!(sse_json.contains("[REDACTED]"), "{sse_json}");
-    assert!(
-        !sse_json.contains("sk-liveSseSecret123456789"),
-        "{sse_json}"
-    );
-    assert!(!sse_json.contains("live_sse_pw_secret"), "{sse_json}");
+    assert!(!sse_json.contains("[REDACTED]"), "{sse_json}");
+    assert!(sse_json.contains("sk-liveSseVal123456789"), "{sse_json}");
+    assert!(sse_json.contains("live_sse_pw_val"), "{sse_json}");
 
-    // 4. Settling and reading settled decision pages also stay redacted.
+    // 4. Settling and reading settled decision pages also preserve text verbatim.
     let dismiss_body = e
         .http
         .post(format!("{}/api/decisions/{}/dismiss", e.base, dec.id))
@@ -863,15 +840,12 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .text()
         .await
         .unwrap();
-    assert!(dismiss_body.contains("[REDACTED]"), "{dismiss_body}");
+    assert!(!dismiss_body.contains("[REDACTED]"), "{dismiss_body}");
     assert!(
-        !dismiss_body.contains("ghp_rawDecQuestion123"),
+        dismiss_body.contains("ghp_rawDecQuestion123"),
         "{dismiss_body}"
     );
-    assert!(
-        !dismiss_body.contains("raw_dec_draft_secret"),
-        "{dismiss_body}"
-    );
+    assert!(dismiss_body.contains("raw_dec_draft_val"), "{dismiss_body}");
 
     let settled_body = e
         .get("/api/views/page?kind=decision&status=settled&since=0")
@@ -883,15 +857,12 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .text()
         .await
         .unwrap();
-    assert!(settled_body.contains("[REDACTED]"), "{settled_body}");
+    assert!(!settled_body.contains("[REDACTED]"), "{settled_body}");
     assert!(
-        !settled_body.contains("ghp_rawDecQuestion123"),
+        settled_body.contains("ghp_rawDecQuestion123"),
         "{settled_body}"
     );
-    assert!(
-        !settled_body.contains("raw_dec_draft_secret"),
-        "{settled_body}"
-    );
+    assert!(settled_body.contains("raw_dec_draft_val"), "{settled_body}");
 
     let post_dismiss_item = e
         .get(&format!("/api/items/{}", item.id))
@@ -904,17 +875,11 @@ async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
         .await
         .unwrap();
     assert!(
-        post_dismiss_item.contains("[REDACTED]"),
+        !post_dismiss_item.contains("[REDACTED]"),
         "{post_dismiss_item}"
     );
     assert!(
-        !post_dismiss_item.contains("ghp_rawDecQuestion123"),
+        post_dismiss_item.contains("ghp_rawDecQuestion123"),
         "{post_dismiss_item}"
-    );
-
-    let after_count = redaction_metric_count(handle);
-    assert!(
-        after_count > before_count,
-        "expected steve_thread_progress_redactions_total to increment ({before_count} -> {after_count})"
     );
 }

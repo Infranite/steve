@@ -1011,12 +1011,10 @@ async fn settle_decision(
         ws: c.ws.clone(),
         me: c.me.clone(),
     };
-    let mut out = st
-        .domain
+    st.domain
         .settle_decision(caller, id, revision, command)
-        .await?;
-    super::slim::redact_decision_obj(&mut out);
-    Ok(out)
+        .await
+        .map_err(Into::into)
 }
 
 pub async fn decision_resolve(

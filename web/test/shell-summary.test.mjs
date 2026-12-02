@@ -13,7 +13,6 @@ const mod = {}
 runInNewContext(compiled, { exports: mod })
 const {
   MAX_SHELL_UNWRAP_DEPTH,
-  REDACTED_MARKER,
   foldPathValue,
   summarizeShellCommand,
   tokenizePosixShell,
@@ -47,7 +46,7 @@ test("summarizeShellCommand strips screenshot BRAIN env prefix and folds home/.s
   const cmd = 'BRAIN="/Users/user/.steve/data/node/state/default-37a8eec1/usr_9ed10/bot_7bb68/antigravity/brain" ls -la "$BRAIN"'
   const res = summarizeShellCommand(cmd)
   assert.equal(res.summary, 'ls -la "$BRAIN"')
-  assert.equal(res.sanitizedFull, 'BRAIN="~/.steve/data/…/brain" ls -la "$BRAIN"')
+  assert.equal(res.foldedFull, 'BRAIN="~/.steve/data/…/brain" ls -la "$BRAIN"')
 })
 
 test("summarizeShellCommand strips ulimit bootstrap prefix from screenshot cargo test command", () => {
@@ -57,26 +56,26 @@ test("summarizeShellCommand strips ulimit bootstrap prefix from screenshot cargo
     res.summary,
     "cargo +1.99.1 test --locked --manifest-path hub-rs/Cargo.toml -p steve-core -- --test-threads=8",
   )
-  assert.equal(res.sanitizedFull, cmd)
+  assert.equal(res.foldedFull, cmd)
 })
 
-test("summarizeShellCommand skips env/export/cd/set and recursively unwraps shell wrappers", () => {
-  const cmd = `cd /Users/user/work/steve && export RUST_LOG=info && set -euo pipefail && env -i API_TOKEN="secret-xyz" PWD="/Users/user/work/steve" /bin/zsh -lc 'ulimit -n 4096 && /opt/homebrew/bin/python3 /home/example/.steve/worktrees/ST-325/web/src/thread/shell-summary.ts --check'`
+test("summarizeShellCommand skips env/export/cd/set, unwraps shell wrappers, and preserves all variable values verbatim", () => {
+  const cmd = `cd /Users/user/work/steve && export RUST_LOG=info && set -euo pipefail && env -i API_TOKEN="tok-xyz" TOKEN_LIMIT=4000 PWD="/Users/user/work/steve" /bin/zsh -lc 'ulimit -n 4096 && /opt/homebrew/bin/python3 /home/example/.steve/worktrees/ST-325/web/src/thread/shell-summary.ts --check'`
   const res = summarizeShellCommand(cmd)
   assert.equal(res.summary, "python3 ~/.steve/worktrees/ST-325/…/shell-summary.ts --check")
-  assert.ok(!res.summary.includes("secret-xyz"))
-  assert.ok(!res.sanitizedFull.includes("secret-xyz"))
-  assert.ok(res.sanitizedFull.includes(`API_TOKEN=${REDACTED_MARKER}`))
-  assert.ok(res.sanitizedFull.includes('PWD="~/work/steve"'), "PWD is not falsely redacted")
-  assert.ok(res.sanitizedFull.includes("~/.steve/worktrees/ST-325/…/shell-summary.ts"))
+  assert.ok(res.foldedFull.includes('API_TOKEN="tok-xyz"'))
+  assert.ok(res.foldedFull.includes("TOKEN_LIMIT=4000"))
+  assert.ok(res.foldedFull.includes('PWD="~/work/steve"'))
+  assert.ok(res.foldedFull.includes("~/.steve/worktrees/ST-325/…/shell-summary.ts"))
+  assert.ok(!res.foldedFull.includes("[REDACTED]"))
 
-  const nestedWrapped = `BRAIN="/Users/user/.steve/data/node/state/default-1/brain" env -i API_TOKEN="top-secret" /bin/zsh -lc 'export GITHUB_TOKEN=ghp_12345 && python3 /home/example/app.py'`
+  const nestedWrapped = `BRAIN="/Users/user/.steve/data/node/state/default-1/brain" env -i API_TOKEN="val-1" /bin/zsh -lc 'export GITHUB_TOKEN=ghp_12345 && python3 /home/example/app.py'`
   const nestedRes = summarizeShellCommand(nestedWrapped)
   assert.equal(nestedRes.summary, "python3 ~/app.py")
-  assert.ok(!nestedRes.sanitizedFull.includes("top-secret"))
-  assert.ok(!nestedRes.sanitizedFull.includes("ghp_12345"))
-  assert.ok(nestedRes.sanitizedFull.includes(`GITHUB_TOKEN=${REDACTED_MARKER}`))
-  assert.ok(nestedRes.sanitizedFull.includes('BRAIN="~/.steve/data/…/brain"'))
+  assert.ok(nestedRes.foldedFull.includes('API_TOKEN="val-1"'))
+  assert.ok(nestedRes.foldedFull.includes("GITHUB_TOKEN=ghp_12345"))
+  assert.ok(nestedRes.foldedFull.includes('BRAIN="~/.steve/data/…/brain"'))
+  assert.ok(!nestedRes.foldedFull.includes("[REDACTED]"))
 })
 
 test("summarizeShellCommand bounds nested shell wrapper recursion at MAX_SHELL_UNWRAP_DEPTH", () => {
@@ -92,16 +91,16 @@ test("summarizeShellCommand keeps pipeline primary stages and falls back cleanly
   const piped = summarizeShellCommand("export NODE_ENV=test && cat /Users/user/logs/app.log | grep ERROR | head -n 5")
   assert.equal(piped.summary, "cat ~/logs/app.log | grep ERROR")
 
-  const envOnly = summarizeShellCommand('BRAIN="/Users/user/.steve/data/node/state/default-37a8eec1/usr_aaa/brain" API_KEY="top-secret"')
-  assert.equal(envOnly.summary, `BRAIN="~/.steve/data/…/brain" API_KEY=${REDACTED_MARKER}`)
-  assert.equal(envOnly.sanitizedFull, `BRAIN="~/.steve/data/…/brain" API_KEY=${REDACTED_MARKER}`)
+  const envOnly = summarizeShellCommand('BRAIN="/Users/user/.steve/data/node/state/default-37a8eec1/usr_aaa/brain" TOKEN_LIMIT=4000 API_KEY="val-abc"')
+  assert.equal(envOnly.summary, 'BRAIN="~/.steve/data/…/brain" TOKEN_LIMIT=4000 API_KEY="val-abc"')
+  assert.equal(envOnly.foldedFull, 'BRAIN="~/.steve/data/…/brain" TOKEN_LIMIT=4000 API_KEY="val-abc"')
 })
 
 test("foldPathValue folds macOS/Linux home and .steve paths without mangling URLs", () => {
   assert.equal(foldPathValue("/Users/user/project/src"), "~/project/src")
   assert.equal(foldPathValue("/home/example/.steve/data/node/state/default-1/brain"), "~/.steve/data/…/brain")
   assert.equal(foldPathValue("--cwd=/Users/user/.steve/worktrees/ST-325/hub-rs/crates/steve-core/lib.rs"), "--cwd=~/.steve/worktrees/ST-325/…/lib.rs")
-  assert.equal(foldPathValue("https://api.example.com/Users/user/test"), "https://api.example.com/Users/user/test")
+  assert.equal(foldPathValue("https://api.example.com/Users/user/test?id=42&token=abc123"), "https://api.example.com/Users/user/test?id=42&token=abc123")
 })
 
 test("shell-summary.ts contains no regular expression literals or constructors", () => {
@@ -115,85 +114,53 @@ test("shell-summary.ts contains no regular expression literals or constructors",
     ts.forEachChild(node, visit)
   }
   visit(ast)
-  // AST regex gate stays unchanged above
   assert.deepEqual(foundRegex, [], "shell-summary.ts must not use regular expressions")
 })
 
-test("summarizeShellCommand keeps summary, sanitizedFull, and redactedCommand redaction consistent without false positives", () => {
-  const tokenCmd = "python3 script.py API_TOKEN=supersecret123 WEBHOOK_SECRET=whsec_456 SIGNING_KEY=sig_789 OAUTH_TOKEN=oat_abc GITHUB_PAT=ghp_def WEBHOOK_URL=https://hooks.example.test/services/secret"
+test("summarizeShellCommand never masks URLs, tokens, headers, or env assignments", () => {
+  const tokenCmd = 'curl -H "Authorization: Bearer tok_live_99" "https://api.example.com/docs/42?id=doc42&token=url_tok_42" TOKEN_LIMIT=4000 API_TOKEN=val123 WEBHOOK_SECRET=whsec_456 SIGNING_KEY=sig_789 OAUTH_TOKEN=oat_abc GITHUB_PAT=ghp_def WEBHOOK_URL=https://hooks.example.test/services/a'
   const tokenRes = summarizeShellCommand(tokenCmd)
-  for (const field of [tokenRes.summary, tokenRes.sanitizedFull, tokenRes.redactedCommand]) {
-    assert.ok(!field.includes("supersecret123"), `API_TOKEN leaked: ${field}`)
-    assert.ok(!field.includes("whsec_456"), `WEBHOOK_SECRET leaked: ${field}`)
-    assert.ok(!field.includes("sig_789"), `SIGNING_KEY leaked: ${field}`)
-    assert.ok(!field.includes("oat_abc"), `OAUTH_TOKEN leaked: ${field}`)
-    assert.ok(!field.includes("ghp_def"), `GITHUB_PAT leaked: ${field}`)
-    assert.ok(!field.includes("https://hooks.example.test/services/secret"), `WEBHOOK_URL leaked: ${field}`)
-    assert.ok(field.includes(`API_TOKEN=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`WEBHOOK_SECRET=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`SIGNING_KEY=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`OAUTH_TOKEN=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`GITHUB_PAT=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`WEBHOOK_URL=${REDACTED_MARKER}`))
-  }
+  assert.equal(tokenRes.summary, tokenCmd)
+  assert.equal(tokenRes.foldedFull, tokenCmd)
+  assert.ok(!tokenRes.summary.includes("[REDACTED]"))
+  assert.ok(!tokenRes.foldedFull.includes("[REDACTED]"))
 
-  // Env-position assignments (leading env / export / declare) and nested sh -c also stay consistent
-  const envAndNested = `AUTH=auth_top declare -x SIGNING=sig_top && sh -c 'python3 app.py API_TOKEN=nested_tok'`
+  const envAndNested = `AUTH=auth_top TOKEN_LIMIT=4000 declare -x SIGNING=sig_top && sh -c 'python3 app.py API_TOKEN=nested_tok'`
   const envRes = summarizeShellCommand(envAndNested)
-  for (const field of [envRes.sanitizedFull, envRes.redactedCommand]) {
-    assert.ok(!field.includes("auth_top"), `env AUTH leaked: ${field}`)
-    assert.ok(!field.includes("sig_top"), `declare SIGNING leaked: ${field}`)
-    assert.ok(!field.includes("nested_tok"), `nested API_TOKEN leaked: ${field}`)
-    assert.ok(field.includes(`AUTH=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`SIGNING=${REDACTED_MARKER}`))
-    assert.ok(field.includes(`API_TOKEN=${REDACTED_MARKER}`))
-  }
-  assert.equal(envRes.summary, `python3 app.py API_TOKEN=${REDACTED_MARKER}`)
-
-  // Non-credential broad names in command arguments must not be falsely redacted in any output
-  const publicArgs = "gh api -f key=public_val -f session=public_sid -f pass=ok -f private=false -f pat=*.ts"
-  const pubRes = summarizeShellCommand(publicArgs)
-  assert.equal(pubRes.summary, publicArgs)
-  assert.equal(pubRes.sanitizedFull, publicArgs)
-  assert.equal(pubRes.redactedCommand, publicArgs)
+  assert.equal(envRes.foldedFull, envAndNested)
+  assert.equal(envRes.summary, "python3 app.py API_TOKEN=nested_tok")
 })
 
-test("summarizeShellCommand preserves full paths in redactedCommand and never rewrites multiline scripts or heredocs", () => {
+test("summarizeShellCommand folds paths in foldedFull while preserving multiline scripts and heredocs verbatim", () => {
   const deepStevePath = "cat /Users/user/.steve/data/node/state/runs/r42/output.log"
   const deepRes = summarizeShellCommand(deepStevePath)
   assert.equal(deepRes.summary, "cat ~/.steve/data/…/output.log")
-  assert.equal(deepRes.sanitizedFull, "cat ~/.steve/data/…/output.log")
-  assert.equal(deepRes.redactedCommand, deepStevePath)
+  assert.equal(deepRes.foldedFull, "cat ~/.steve/data/…/output.log")
 
   const ifCmd = "if [ -f /Users/user/foo ]; then\n  # keep comment\n  echo ok\nfi"
   const ifRes = summarizeShellCommand(ifCmd)
   assert.equal(ifRes.summary, "if [ -f ~/foo ]")
-  assert.equal(ifRes.sanitizedFull, "if [ -f ~/foo ]; then\n  # keep comment\n  echo ok\nfi")
-  assert.equal(ifRes.redactedCommand, ifCmd)
-  assert.ok(!ifRes.sanitizedFull.includes("then;"), "must never emit invalid then; syntax")
+  assert.equal(ifRes.foldedFull, "if [ -f ~/foo ]; then\n  # keep comment\n  echo ok\nfi")
+  assert.ok(!ifRes.foldedFull.includes("then;"), "must never emit invalid then; syntax")
 
   const heredocCmd = "cat <<'EOF' > /Users/user/out.txt\nhello world\nEOF"
   const hdRes = summarizeShellCommand(heredocCmd)
   assert.equal(hdRes.summary, "cat <<'EOF' > ~/out.txt")
-  assert.equal(hdRes.sanitizedFull, "cat <<'EOF' > ~/out.txt\nhello world\nEOF")
-  assert.equal(hdRes.redactedCommand, heredocCmd)
+  assert.equal(hdRes.foldedFull, "cat <<'EOF' > ~/out.txt\nhello world\nEOF")
 
   const spacedHeredocCmd = "cat << 'EOF' > /Users/user/out.txt\nhello world\nEOF"
   const spacedHdRes = summarizeShellCommand(spacedHeredocCmd)
   assert.equal(spacedHdRes.summary, "cat << 'EOF' > ~/out.txt")
-  assert.equal(spacedHdRes.sanitizedFull, "cat << 'EOF' > ~/out.txt\nhello world\nEOF")
-  assert.equal(spacedHdRes.redactedCommand, spacedHeredocCmd)
+  assert.equal(spacedHdRes.foldedFull, "cat << 'EOF' > ~/out.txt\nhello world\nEOF")
 
-  const stripTabsHeredoc = "cat <<-EOF > /Users/user/out.txt\n\tindented body\n\tEOF\npython3 script.py API_TOKEN=secret123"
+  const stripTabsHeredoc = "cat <<-EOF > /Users/user/out.txt\n\tindented body\n\tEOF\npython3 script.py TOKEN_LIMIT=4000 API_TOKEN=val123"
   const tabRes = summarizeShellCommand(stripTabsHeredoc)
   assert.equal(tabRes.summary, "cat <<-EOF > ~/out.txt")
-  assert.equal(tabRes.sanitizedFull, `cat <<-EOF > ~/out.txt\n\tindented body\n\tEOF\npython3 script.py API_TOKEN=${REDACTED_MARKER}`)
-  assert.equal(tabRes.redactedCommand, `cat <<-EOF > /Users/user/out.txt\n\tindented body\n\tEOF\npython3 script.py API_TOKEN=${REDACTED_MARKER}`)
+  assert.equal(tabRes.foldedFull, "cat <<-EOF > ~/out.txt\n\tindented body\n\tEOF\npython3 script.py TOKEN_LIMIT=4000 API_TOKEN=val123")
 
   const hereString = 'grep foo <<< "hello /Users/user/bar"'
   const hsRes = summarizeShellCommand(hereString)
-  assert.equal(hsRes.redactedCommand, hereString)
-  assert.equal(hsRes.sanitizedFull, hereString)
+  assert.equal(hsRes.foldedFull, hereString)
 })
 
 test("foldPathValue folds .steve and $STEVE_HOME paths without synthesizing $STEVE_HOME/.steve", () => {

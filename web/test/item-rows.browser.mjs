@@ -32,15 +32,15 @@ try {
     assert.equal(await row("ST-240").getAttribute("data-item-running"), "true")
     assert.equal(await row("ST-240").locator("[data-row-indicator] .dot-running").count(), 1)
     assert.match(await row("ST-240").locator("[data-item-live-step]").innerText(), /^执行中\s*·\s*等子任务完成$/)
-    // running list row displays Hub-redacted live command and hover title without leaking or overflowing
+    // running list row displays live command and hover title verbatim without auto-masking
     const secStep = row("ST-241").locator("[data-item-live-step]")
     await secStep.waitFor()
-    await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-241"] [data-item-live-step]')?.textContent ?? "").includes("[REDACTED]"))
+    await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-241"] [data-item-live-step]')?.textContent ?? "").includes("tok_demo_42"))
     const secText = await secStep.innerText()
     const secTitle = (await secStep.getAttribute("title")) ?? ""
-    assert.match(secText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
-    assert.match(secTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
-    // running command summarization, path folding, env redaction, and CSS trailing fade mask (no ellipsis)
+    assert.match(secText, /Bearer tok_demo_42.*token=url_tok_42/)
+    assert.match(secTitle, /Bearer tok_demo_42.*token=url_tok_42/)
+    // running command summarization, path folding, verbatim env vars, and CSS trailing fade mask (no ellipsis)
     const brainStep = row("ST-245").locator("[data-item-live-step]")
     await brainStep.waitFor()
     await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-245"] [data-item-live-step]')?.textContent ?? "").includes("verify_long_suite.py"))
@@ -48,9 +48,8 @@ try {
     const brainTitle = (await brainStep.getAttribute("title")) ?? ""
     assert.match(brainText, /^执行中\s*·\s*运行 python3 ~\/\.steve\/worktrees\/ST-325\/…\/verify_long_suite\.py/)
     assert.ok(!brainText.includes("BRAIN="), "summarized command skips BRAIN env prefix")
-    assert.ok(!brainText.includes("secret-xyz") && !brainTitle.includes("secret-xyz"), "sensitive env var secret never leaks")
     assert.ok(!brainText.includes("/Users/user/") && !brainTitle.includes("/Users/user/"), "home path is folded in both display and tooltip")
-    assert.match(brainTitle, /BRAIN="~\/\.steve\/data\/…\/brain".*API_TOKEN=\[REDACTED\].*python3 ~\/\.steve\/worktrees\/ST-325\/…\/verify_long_suite\.py/)
+    assert.match(brainTitle, /BRAIN="~\/\.steve\/data\/…\/brain".*TOKEN_LIMIT=4000.*python3 ~\/\.steve\/worktrees\/ST-325\/…\/verify_long_suite\.py/)
 
     const ulimitStep = row("ST-246").locator("[data-item-live-step]")
     await ulimitStep.waitFor()

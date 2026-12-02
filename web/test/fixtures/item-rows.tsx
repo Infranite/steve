@@ -65,7 +65,7 @@ const rows = [
   item("ST-242", "工作流子任务一", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "正在验证子步骤", updated: tsToday }),
   item("ST-243", "跨分组工作流子任务", { st: "pause", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "已暂停等待主分支", updated: tsToday }),
   item("ST-244", "未加载父标题子任务", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-304" }, tags: ["t-feat"], project: "p1", progress: "正在同步构建", updated: tsToday }),
-  item("ST-241", "带凭据命令执行列表脱敏验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备调用部署检查", ss: ["s241a"], updated: tsToday }),
+  item("ST-241", "带链接与请求头命令原样展示验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备调用部署检查", ss: ["s241a"], updated: tsToday }),
   item("ST-245", "长环境变量与工作树命令摘要验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备执行验证脚本", ss: ["s245a"], updated: tsToday }),
   item("ST-246", "前置引导与 cargo test 命令摘要验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备执行后端测试", ss: ["s246a"], updated: tsToday }),
   item("ST-235", "GitHub #651，Linux CI 上校验容器断点", { st: "done", phase: "closed", b: "dev", tags: [], project: null, progress: "已通过全部检查", ss: ["s235a"], updated: tsYesterday }),
@@ -101,11 +101,11 @@ seedSessions({
   s238a: { item: "ST-238", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 3_000, at: tsOlder },
   s238b: { item: "ST-238", b: "rev", h: "Claude Code", harness: "claude-code", m: "claude-opus-5-5", st: "ended", since: now - 6_000, at: tsOlder },
 })
-const redactedListCmd = 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"'
-const brainListCmd = 'BRAIN="/Users/user/.steve/data/node/state/default-37a8eec1/usr_aaa/bot_bbb/brain" API_TOKEN="secret-xyz" python3 /Users/user/.steve/worktrees/ST-325/web/scripts/verify_long_suite.py --all --verbose --check-boundaries'
+const verbatimListCmd = 'curl -H "Authorization: Bearer tok_demo_42" "https://api.example.com/v1?token=url_tok_42&env=prod"'
+const brainListCmd = 'BRAIN="/Users/user/.steve/data/node/state/default-37a8eec1/usr_aaa/bot_bbb/brain" TOKEN_LIMIT=4000 python3 /Users/user/.steve/worktrees/ST-325/web/scripts/verify_long_suite.py --all --verbose --check-boundaries'
 const ulimitCargoCmd = "ulimit -n 8192 && cargo +1.99.1 test --locked --manifest-path hub-rs/Cargo.toml -p steve-core -- --test-threads=8 && cargo +1.99.1 test --locked -p steve-hub"
 const liveCmdBySid: Record<string, string> = {
-  s241a: redactedListCmd,
+  s241a: verbatimListCmd,
   s245a: brainListCmd,
   s246a: ulimitCargoCmd,
 }

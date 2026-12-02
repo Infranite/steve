@@ -244,8 +244,8 @@ function buildState() {
       kind: "approve",
       subject_type: "tool_call",
       subject_id: "tool_perm_push",
-      question: { kind: "raw", text: "允许执行：git push origin steve/st-263 --token [REDACTED]" },
-      draft: JSON.stringify({ command: "git push origin steve/st-263 --token [REDACTED]" }),
+      question: { kind: "raw", text: "允许执行：git push origin steve/st-263 --token tok_demo_263" },
+      draft: JSON.stringify({ command: "git push origin steve/st-263 --token tok_demo_263" }),
       options: ["allow_once|允许这一次|allow_once", "allow_always|始终允许|allow_always"],
       requested_by: "dev",
       created: now - 20_000,
@@ -661,11 +661,11 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
       })
     }
     if (p.startsWith("/api/sessions/ses_perm/events")) {
-      const redactedPostCmd = 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/status?api_key=[REDACTED]"'
-      const permCmd = "git push origin steve/st-263 --token [REDACTED]"
+      const verbatimPostCmd = 'curl -H "Authorization: Bearer tok_post_99" "https://api.example.com/status?token=url_tok_99"'
+      const permCmd = "git push origin steve/st-263 --token tok_demo_263"
       const evs = [
         { seq: 1, kind: "user", ts: now - 120_000, data: { text: "推送变基分支", via: "me" } },
-        { seq: 2, kind: "tool", ts: now - 30_000, data: { tool: { id: "tool_perm_push", origin: "harness", name: "Bash", category: "exec", title: redactedPostCmd, target: redactedPostCmd, phase: "running", action: { type: "exec", command: redactedPostCmd } } } },
+        { seq: 2, kind: "tool", ts: now - 30_000, data: { tool: { id: "tool_perm_push", origin: "harness", name: "Bash", category: "exec", title: verbatimPostCmd, target: verbatimPostCmd, phase: "running", action: { type: "exec", command: verbatimPostCmd } } } },
       ]
       if (!state.permResolved) evs.push({ seq: 3, kind: "permission", ts: now - 20_000, data: { decision: "dec_perm", title: permCmd } })
       return route.fulfill({ json: { events: evs, next: null } })
@@ -954,7 +954,7 @@ try {
     assert.ok(sseState.wfRequests > wfReqBefore, "child item SSE event must refetch /api/items/ST-WF/workflow")
     await childSsePage.close()
 
-    // Pending tool-call permission on running session shows amber 等你批准 + Hub-redacted command (not 正在执行), then switches to 正在执行 after approval
+    // Pending tool-call permission on running session shows amber 等你批准 + verbatim command (not 正在执行), then switches to 正在执行 after approval
     const permPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, colorScheme: "light", reducedMotion: "reduce" })
     permPage.setDefaultTimeout(10000)
     permPage.on("pageerror", (e) => errors.push(`perm-page: ${e.message}`))
@@ -967,15 +967,15 @@ try {
     assert.equal((await itemPermBar.locator("[data-runbar-state]").innerText()).trim(), "等你批准")
     const itemPermCmd = await itemPermBar.locator("[data-doing]").innerText()
     const itemPermTitle = (await itemPermBar.locator("[data-doing]").getAttribute("title")) ?? ""
-    assert.match(itemPermCmd, /git push origin steve\/st-263 --token \[REDACTED\]/)
-    assert.match(itemPermTitle, /git push origin steve\/st-263 --token \[REDACTED\]/)
+    assert.match(itemPermCmd, /git push origin steve\/st-263 --token tok_demo_263/)
+    assert.match(itemPermTitle, /git push origin steve\/st-263 --token tok_demo_263/)
 
     await permPage.goto(`${base}/#/sessions/ses_perm`)
     const sessPermBar = permPage.locator('[data-session-footer] [data-runbar="wait"][data-runbar-wait-kind="permission"]')
     await sessPermBar.waitFor()
     assert.equal((await sessPermBar.locator("[data-runbar-state]").innerText()).trim(), "等你批准")
     const sessPermCmd = await sessPermBar.locator("[data-doing]").innerText()
-    assert.match(sessPermCmd, /git push origin steve\/st-263 --token \[REDACTED\]/)
+    assert.match(sessPermCmd, /git push origin steve\/st-263 --token tok_demo_263/)
 
     await permPage.goto(`${base}/#/items/ST-PERM`)
     await itemPermBar.waitFor()
@@ -1001,11 +1001,11 @@ try {
     const itemExecAfter = permPage.locator('[data-muse-live-bar] [data-runbar="run"]')
     await itemExecAfter.waitFor()
     assert.equal((await itemExecAfter.locator("[data-runbar-state]").innerText()).trim(), "正在执行")
-    await permPage.waitForFunction(() => (document.querySelector('[data-muse-live-bar] [data-doing]')?.textContent ?? "").includes("[REDACTED]"))
+    await permPage.waitForFunction(() => (document.querySelector('[data-muse-live-bar] [data-doing]')?.textContent ?? "").includes("tok_post_99"))
     const execText = await itemExecAfter.locator("[data-doing]").innerText()
     const execTitle = (await itemExecAfter.locator("[data-doing]").getAttribute("title")) ?? ""
-    assert.match(execText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
-    assert.match(execTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
+    assert.match(execText, /Bearer tok_post_99.*token=url_tok_99/)
+    assert.match(execTitle, /Bearer tok_post_99.*token=url_tok_99/)
     await permPage.close()
 
     // Rejected review subtask shows 未通过 with rejected state (NOT 已完成), and uses attempt.bot_id ("复核 Bot")

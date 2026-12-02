@@ -150,15 +150,14 @@ fn keylike(t: &str) -> bool {
     })
 }
 
-/// A message too specific or too risky to learn tone from: empty, a link, an attachment, a
-/// provider placeholder, a redaction, something shaped like a key.
+/// A message too specific or noisy to learn tone from: empty, a link, an attachment, a
+/// provider placeholder, or a long alphanumeric identifier.
 pub fn usable(text: &str, media: bool) -> bool {
     let t = text.trim();
     !(media
         || t.is_empty()
         || t.contains("http://")
         || t.contains("https://")
-        || t.contains("[REDACTED]")
         || (t.starts_with('[') && t.ends_with(']'))
         || keylike(t))
 }

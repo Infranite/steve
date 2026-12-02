@@ -20,7 +20,7 @@ pub mod title;
 
 pub use a2ui::{A2uiActed, A2uiAction};
 pub use offer::{Handled, OfferAction, OfferBatchItem, OfferOverride};
-pub use progress::redact_and_bound;
+pub use progress::bound_chars;
 pub use project_infer::ProjectCandidate;
 pub use reroute::RerouteTo;
 pub use research::{
