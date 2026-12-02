@@ -27,6 +27,8 @@ pub const PR_OPEN: &str = "gh_pr_open";
 pub const ISSUE_OPEN: &str = "gh_issue_open";
 /// `subject_type` of “merge this PR” (subject = the `ghp_…`).
 pub const PR_MERGE: &str = "gh_pr_merge";
+/// `subject_type` of “re-run failed GitHub Actions jobs” (subject = CI failure dedupe key).
+pub const CI_RERUN: &str = crate::ci_triage::CI_RERUN_SUBJECT;
 pub const OPTIONS: [&str; 2] = ["yes", "no"];
 /// The message to an agent's session after you said no to its PR, verbatim.
 pub const PR_DENIED: &str =
@@ -63,6 +65,7 @@ pub fn register(r: &mut Registry) -> Slot {
     r.decision(PR_OPEN, Box::new(PrOpenDecisions(slot.clone())));
     r.decision(ISSUE_OPEN, Box::new(IssueOpenDecisions(slot.clone())));
     r.decision(PR_MERGE, Box::new(PrMergeDecisions(slot.clone())));
+    r.decision(CI_RERUN, Box::new(CiRerunDecisions(slot.clone())));
     r.decision(
         crate::comment::COMMENT,
         Box::new(crate::comment::CommentDecisions(slot.clone())),
@@ -1005,6 +1008,140 @@ impl DecisionHandler for PrMergeDecisions {
 
     fn before_undo(&self, _tx: &mut W<'_>, _d: &Decision) -> ApiResult<()> {
         Err(ApiError::rule(steve_i18n::t!("github.decision.no_undo")))
+    }
+}
+
+/// Parses `(repo_id, run_ids)` from a `gh_ci_rerun` decision draft or settled result JSON.
+fn rerun_target_from_json(v: &Value) -> (Option<String>, Vec<i64>) {
+    let repo_id = v["repo_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut run_ids = Vec::new();
+    if let Some(arr) = v["run_ids"].as_array() {
+        for n in arr.iter().filter_map(Value::as_i64) {
+            if n > 0 && !run_ids.contains(&n) {
+                run_ids.push(n);
+            }
+        }
+    }
+    (repo_id, run_ids)
+}
+
+/// Re-runs failed GitHub Actions workflow jobs when the owner approves an infrastructure rerun
+/// proposal card (`subject_type = "gh_ci_rerun"`).
+struct CiRerunDecisions(Slot);
+
+impl DecisionHandler for CiRerunDecisions {
+    fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
+        let gh = self.0.need()?;
+        if cx.choice == "yes"
+            && steve_store::UserRows(tx).role(cx.actor)?.as_deref() != Some("owner")
+        {
+            return Err(ApiError::forbidden(steve_i18n::t!(
+                "github.ci.rerun_only_owner"
+            )));
+        }
+        let draft_val: Value = serde_json::from_str(&d.draft).unwrap_or(Value::Null);
+        let (repo_id, run_ids) = rerun_target_from_json(&draft_val);
+        let mut out = choice_result(cx);
+        if cx.choice == "yes" {
+            let repo_id = repo_id.ok_or_else(|| ApiError::not_found("repository"))?;
+            let repo = steve_store::github::repo_get(tx, &repo_id)?
+                .filter(|r| r.workspace_id == cx.ws && r.enabled)
+                .ok_or_else(|| ApiError::not_found("repository"))?;
+            if run_ids.is_empty() {
+                return Err(ApiError::conflict(steve_i18n::t!(
+                    "github.ci.rerun_no_runs"
+                )));
+            }
+            out["repo_id"] = json!(repo.id);
+            out["run_ids"] = json!(run_ids);
+            effects::queue(tx, &gh, cx.ws, &d.id, effects::RERUN)?;
+        }
+        Ok(out.into())
+    }
+
+    fn before_undo(&self, _tx: &mut W<'_>, _d: &Decision) -> ApiResult<()> {
+        Err(ApiError::rule(steve_i18n::t!("github.decision.no_undo")))
+    }
+}
+
+impl GitHub {
+    /// Executes an approved `gh_ci_rerun` decision by calling GitHub's `rerun-failed-jobs`
+    /// endpoint for every recorded failing Actions workflow run.
+    pub(crate) async fn rerun_failed_jobs(&self, d: &Decision, _reconcile: bool) -> Ran {
+        let ws = d.workspace_id.clone();
+        let (repo_id, run_ids) = rerun_target_from_json(&d.result);
+        let Some(repo_id) = repo_id else {
+            return Ran::Failed("批准里没有仓库编号".into());
+        };
+        if run_ids.is_empty() {
+            return Ran::Failed(steve_i18n::t!("github.ci.rerun_no_runs"));
+        }
+        let repo = match self.store().read(|c| {
+            steve_store::github::repo_get(c, &repo_id)
+                .map(|opt| opt.filter(|r| r.workspace_id == ws && r.enabled))
+                .map_err(ApiError::from)
+        }) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ran::Failed("仓库已经取消关联".into()),
+            Err(e) => return Ran::Unknown(e.to_string()),
+        };
+        let conn = match self.effect_conn(&ws, &repo.connection_id) {
+            Ok(c) => c,
+            Err(f) => {
+                return f.ran().unwrap_or_else(|| {
+                    Ran::Failed(steve_i18n::t!("github.panel.rerun_failed", error = f))
+                });
+            }
+        };
+        let mut done = 0usize;
+        for run in &run_ids {
+            let path = format!(
+                "/repos/{}/actions/runs/{run}/rerun-failed-jobs",
+                repo.full_name
+            );
+            match conn.post(&path, &json!({})).await {
+                Ok(_) => done += 1,
+                Err(
+                    e @ (GhError::Network | GhError::Unreachable | GhError::RateLimited { .. }),
+                ) => {
+                    return Ran::Unknown(e.to_string());
+                }
+                Err(GhError::Status { status, .. }) if status >= 500 => {
+                    return Ran::Unknown(format!("GitHub 返回 {status}"));
+                }
+                Err(e) => {
+                    tracing::warn!(repo = %repo.full_name, run, error = %e, "github ci rerun failed");
+                    if done == 0 {
+                        return Ran::Failed(steve_i18n::t!("github.panel.rerun_failed", error = e));
+                    }
+                }
+            }
+        }
+        let actor = d
+            .resolved_by
+            .as_deref()
+            .or_else(|| d.result["decided_by"].as_str())
+            .unwrap_or("owner")
+            .to_owned();
+        let _ = self.store().write(|tx| {
+            tx.audit(
+                &ws,
+                &actor,
+                "github.ci_rerun",
+                &d.id,
+                &json!({"repo": repo.full_name, "runs": run_ids, "reran": done}),
+            )
+            .map_err(ApiError::from)
+        });
+        if let Some(flow) = self.flow() {
+            let msg = steve_i18n::t!("github.ci.rerun_done", repo = repo.full_name, n = done);
+            let _ = flow.core.post_steve_message(&ws, &msg, json!({})).await;
+        }
+        Ran::Done(json!({"repo": repo.full_name, "runs": run_ids, "reran": done}))
     }
 }
 

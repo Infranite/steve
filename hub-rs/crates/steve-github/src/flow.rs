@@ -57,6 +57,9 @@ impl EventSink for FlowSink {
             signature_org: None,
         });
         raw.payload = ev.payload;
+        raw.record_only = ev
+            .record_only
+            .then(|| steve_flow::ingest::LABEL_RECORD.to_owned());
         self.0
             .ingest(ws, Some(connection_id), raw)
             .await
@@ -786,7 +789,7 @@ pub fn template_graph() -> Value {
             {"id": "f", "kind": "filter", "title": "有没有关联事项",
              "config": {"rules": [
                  {"label": "交给事项", "when": "event.payload.item_id != null and event.payload.ci_fail == 'supplement'"},
-                 {"label": "主干", "when": "event.payload.item_id == null"}
+                 {"label": "主干", "when": "event.payload.item_id == null and event.payload.number == null"}
              ], "else_label": "只记录"}},
             {"id": "l", "kind": "action", "title": "送补充给事项",
              "config": {"action": "item.link", "by": BY, "fallback": "none"}},

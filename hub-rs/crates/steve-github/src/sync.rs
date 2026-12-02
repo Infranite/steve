@@ -99,6 +99,9 @@ pub(crate) struct Effects {
     /// What people with a say in the repository wrote on a PR linked to an item, for that item
     /// (2026-11-09: a linked PR's comments and reviews reach its item).
     pub(crate) supplements: Vec<crate::after::PrSupplement>,
+    /// Deduplicated workspace notices (owned-PR CI failure summaries and consecutive default-branch
+    /// infrastructure failure alerts).
+    pub(crate) notices: Vec<crate::after::OwnerNotice>,
     /// Processed late (a retry, the recovery after a restart): its view may be older than what is
     /// stored meanwhile, which then stays.
     pub(crate) late: bool,
@@ -211,19 +214,29 @@ fn settled(rows: &[CheckRow]) -> Option<&'static str> {
     }
 }
 
-fn failed_list(rows: &[CheckRow]) -> Vec<Value> {
-    latest_checks(rows)
-        .into_iter()
-        .filter(|c| row_is_failure(c))
+/// Formats actionable failing checks into the structured `payload.failed` array.
+fn failed_entries(failing: &[&CheckRow]) -> Vec<Value> {
+    failing
+        .iter()
         .map(|c| {
             json!({
                 "name": c.name,
                 "conclusion": c.conclusion,
                 "job_id": c.job_id,
+                "run_id": c.run_id,
                 "url": c.url,
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+fn failed_list(rows: &[CheckRow]) -> Vec<Value> {
+    let failing: Vec<&CheckRow> = latest_checks(rows)
+        .into_iter()
+        .filter(|c| row_is_failure(c))
+        .collect();
+    failed_entries(&failing)
 }
 
 /// ISO 8601 → Unix ms.
@@ -451,6 +464,14 @@ impl From<ApiError> for ApplyTxError {
 struct Fetched {
     checks: Vec<CheckRow>,
     heads: HeadSnapshot,
+    /// Structured GitHub check-run annotations keyed by check-run `ext_id`.
+    annotations: BTreeMap<String, Vec<crate::ci_triage::CheckAnnotation>>,
+    /// Structured check-run `output.{title, summary}` keyed by check-run `ext_id`.
+    output_text: BTreeMap<String, (Option<String>, Option<String>)>,
+    /// Freshly fetched repository-declared required check contexts per branch.
+    required_checks: BTreeMap<String, BTreeSet<String>>,
+    /// Live head SHA of `repo.default_branch` when verified via GitHub refs API.
+    default_branch_head: Option<String>,
 }
 
 impl GitHub {
@@ -963,7 +984,10 @@ impl GitHub {
     }
 
     /// Lists GitHub has to give for a check event: the check runs of a completed suite, the jobs of
-    /// a workflow run, and live PR/branch head verification before emitting a check failure.
+    /// a workflow run, live PR/branch head verification before emitting a check failure, plus
+    /// best-effort B-46 triage inputs (failing check annotations, repo-declared required status
+    /// checks, and default-branch live head SHA). Errors on the primary list are kept on the
+    /// delivery; supplementary triage reads are non-fatal.
     /// `Err((message, transient))`: `transient` when GitHub did not answer or failed itself, so the
     /// delivery is tried again; otherwise the change is applied without what could not be read.
     async fn fetch(
@@ -993,6 +1017,33 @@ impl GitHub {
             }
             _ => None,
         };
+        let mut failing_run_ids: Vec<String> = Vec::new();
+        let mut collect_run_meta = |v: &Value| {
+            let Some(id) = v["id"].as_i64() else {
+                return;
+            };
+            let ext = id.to_string();
+            let title = v["output"]["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let summary = v["output"]["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if title.is_some() || summary.is_some() {
+                f.output_text.insert(ext.clone(), (title, summary));
+            }
+            if v["status"].as_str() == Some("completed")
+                && crate::ci_triage::is_actionable_failure_conclusion(v["conclusion"].as_str())
+                && !failing_run_ids.contains(&ext)
+            {
+                failing_run_ids.push(ext);
+            }
+        };
+
         if let Some(path) = list_path {
             let conn = self
                 .conn(&repo.workspace_id, &repo.connection_id)
@@ -1004,6 +1055,9 @@ impl GitHub {
                         is_transient_gh_error(&e),
                     )
                 })?;
+                for v in &list {
+                    collect_run_meta(v);
+                }
                 f.checks = list
                     .iter()
                     .filter_map(|v| check_from_run(repo, v, now))
@@ -1019,6 +1073,21 @@ impl GitHub {
                     .iter()
                     .filter_map(|v| check_from_job(repo, v, now))
                     .collect();
+                for c in &f.checks {
+                    if crate::ci_triage::is_actionable_failure(c)
+                        && !failing_run_ids.contains(&c.ext_id)
+                    {
+                        failing_run_ids.push(c.ext_id.clone());
+                    }
+                }
+            }
+        } else if event == "check_run" {
+            collect_run_meta(&payload["check_run"]);
+        } else if event == "poll_checks"
+            && let Some(arr) = payload["check_runs"].as_array()
+        {
+            for v in arr {
+                collect_run_meta(v);
             }
         }
 
@@ -1062,32 +1131,135 @@ impl GitHub {
             }
             _ => return Ok(f),
         };
-        if sha.is_empty() || incoming.is_empty() {
-            return Ok(f);
+
+        if !sha.is_empty() && !incoming.is_empty() {
+            let (existing_checks, open_prs) = self
+                .store()
+                .read(|c| {
+                    let existing = steve_store::github::checks_for_sha(c, &repo.id, &sha)?;
+                    let prs: Vec<PrRow> = steve_store::github::prs_with_head(c, &repo.id, &sha)?
+                        .into_iter()
+                        .filter(|p| p.state == "open")
+                        .collect();
+                    Ok::<_, ApiError>((existing, prs))
+                })
+                .map_err(|e| (e.to_string(), true))?;
+            let simulated = simulate_checks(&existing_checks, &incoming, &sha);
+            let would_emit_failure = settled(&simulated) == Some("failure")
+                && settled(&existing_checks) != Some("failure");
+            if would_emit_failure {
+                let targets = failure_head_targets(repo, &sha, branch, &open_prs);
+                self.verify_heads(repo, &targets, &mut f.heads)
+                    .await
+                    .map_err(|e| (e, true))?;
+            }
         }
 
-        let (existing_checks, open_prs) = self
-            .store()
-            .read(|c| {
-                let existing = steve_store::github::checks_for_sha(c, &repo.id, &sha)?;
-                let prs: Vec<PrRow> = steve_store::github::prs_with_head(c, &repo.id, &sha)?
-                    .into_iter()
-                    .filter(|p| p.state == "open")
-                    .collect();
-                Ok::<_, ApiError>((existing, prs))
-            })
-            .map_err(|e| (e.to_string(), true))?;
-        let simulated = simulate_checks(&existing_checks, &incoming, &sha);
-        let would_emit_failure =
-            settled(&simulated) == Some("failure") && settled(&existing_checks) != Some("failure");
-        if !would_emit_failure {
+        // Best-effort supplementary B-46 triage reads (non-fatal on 403/404/network error).
+        let has_completed = !failing_run_ids.is_empty()
+            || !f.checks.is_empty()
+            || (event == "check_run"
+                && payload["check_run"]["status"].as_str() == Some("completed"))
+            || event == "poll_checks"
+            || event == "status";
+        if !has_completed {
             return Ok(f);
         }
+        let Ok(conn) = self.conn(&repo.workspace_id, &repo.connection_id) else {
+            return Ok(f);
+        };
 
-        let targets = failure_head_targets(repo, &sha, branch, &open_prs);
-        self.verify_heads(repo, &targets, &mut f.heads)
-            .await
-            .map_err(|e| (e, true))?;
+        // 1. Failing check-run annotations (Rule ③ typed infrastructure classifier).
+        for ext_id in failing_run_ids
+            .iter()
+            .take(crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC)
+        {
+            if ext_id.parse::<i64>().is_err() {
+                continue;
+            }
+            let ann_path = format!(
+                "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
+                repo.full_name,
+                crate::ci_triage::ANNOTATIONS_PER_PAGE
+            );
+            if let Ok(body) = conn.get(&ann_path).await {
+                let parsed = crate::ci_triage::parse_annotations(&body);
+                if !parsed.is_empty() {
+                    f.annotations.insert(ext_id.clone(), parsed);
+                }
+            }
+        }
+
+        // 2. Repository-declared required/gate checks (Rule ⑤: rulesets + classic branch protection).
+        let mut rule_branches = BTreeSet::new();
+        rule_branches.insert(repo.default_branch.clone());
+        let pr_arrays = [
+            payload["check_suite"]["pull_requests"].as_array(),
+            payload["check_run"]["pull_requests"].as_array(),
+            payload["workflow_run"]["pull_requests"].as_array(),
+        ];
+        for arr in pr_arrays.into_iter().flatten() {
+            for pr in arr {
+                if let Some(base) = pr["base"]["ref"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                {
+                    rule_branches.insert(base.to_owned());
+                }
+            }
+        }
+        for rule_branch in rule_branches {
+            if !crate::ci_triage::required_checks_stale(&repo.poll_state, &rule_branch, now) {
+                continue;
+            }
+            let mut contexts = BTreeSet::new();
+            let mut authoritative = false;
+            let rules_path = format!("/repos/{}/rules/branches/{rule_branch}", repo.full_name);
+            match conn.get(&rules_path).await {
+                Ok(body) => {
+                    authoritative = true;
+                    contexts.extend(crate::ci_triage::parse_rulesets_required_checks(&body));
+                }
+                Err(crate::api::GhError::Status { status: 404, .. }) => {
+                    authoritative = true;
+                }
+                Err(_) => {}
+            }
+            let branch_path = format!("/repos/{}/branches/{rule_branch}", repo.full_name);
+            match conn.get(&branch_path).await {
+                Ok(body) => {
+                    authoritative = true;
+                    contexts.extend(crate::ci_triage::parse_branch_protection_required_checks(
+                        &body,
+                    ));
+                }
+                Err(crate::api::GhError::Status { status: 404, .. }) => {
+                    authoritative = true;
+                }
+                Err(_) => {}
+            }
+            if authoritative {
+                f.required_checks.insert(rule_branch, contexts);
+            }
+        }
+
+        // 3. Default-branch live head SHA (Rule ②: suppress superseded default-branch failures).
+        if branch == Some(repo.default_branch.as_str()) {
+            let ref_path = format!(
+                "/repos/{}/git/ref/heads/{}",
+                repo.full_name, repo.default_branch
+            );
+            if let Ok(body) = conn.get(&ref_path).await
+                && let Some(live_sha) = body["object"]["sha"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                f.default_branch_head = Some(live_sha.to_owned());
+            }
+        }
+
         Ok(f)
     }
 
@@ -1103,7 +1275,6 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         let action = p["action"].as_str().unwrap_or_default();
-        let heads = &fetched.heads;
         match event {
             "pull_request" => {
                 let requested: Vec<String> = if action == "review_requested" {
@@ -1158,7 +1329,7 @@ impl GitHub {
                     .collect();
                 rows.extend(fetched.checks.iter().cloned());
                 let branch = p["check_run"]["check_suite"]["head_branch"].as_str();
-                self.write_checks(tx, repo, rows, branch, heads, now, fx)?;
+                self.write_checks(tx, repo, rows, branch, fetched, now, fx)?;
             }
             "check_suite" | "workflow_run" => {
                 let key = if event == "check_suite" {
@@ -1175,20 +1346,20 @@ impl GitHub {
                 // `run_id`/`job_id`.
                 let mut rows = fetched.checks.clone();
                 rows.retain(|r| r.head_sha == sha);
-                self.write_checks_for(tx, repo, &sha, rows, branch, heads, now, fx)?;
+                self.write_checks_for(tx, repo, &sha, rows, branch, fetched, now, fx)?;
             }
             "status" => {
                 let sha = s(&p["sha"]);
                 let branch = status_default_branch(repo, p);
                 if let Some(row) = check_from_status(repo, &sha, p, now) {
-                    self.write_checks_for(tx, repo, &sha, vec![row], branch, heads, now, fx)?;
+                    self.write_checks_for(tx, repo, &sha, vec![row], branch, fetched, now, fx)?;
                 }
             }
             // The poll's view of one commit: its check runs and statuses.
             "poll_checks" => {
                 let sha = s(&p["sha"]);
                 let rows = poll_check_rows(repo, p, &sha, now);
-                self.write_checks_for(tx, repo, &sha, rows, None, heads, now, fx)?;
+                self.write_checks_for(tx, repo, &sha, rows, None, fetched, now, fx)?;
             }
             "issues" => self.sync_issue(tx, repo, &p["issue"], &p["sender"], now, fx)?,
             "issue_comment" if action == "created" => self.comment(tx, repo, p, fx)?,
@@ -1345,6 +1516,24 @@ impl GitHub {
             };
             link::attach(tx, repo, &row, item, Some(&line), now)?;
         }
+        // Persist explicit GitHub PR assignees (Rule ④ owner resolution) when present or cleared.
+        if let Some(arr) = v["assignees"].as_array() {
+            let assignees: Vec<String> = arr
+                .iter()
+                .filter_map(|u| u["login"].as_str().map(String::from))
+                .collect();
+            let mut repos = steve_store::github::Repositories::new(tx);
+            if let Some(mut st) = repos.poll_state(&repo.id)?
+                && crate::ci_triage::update_pr_assignees_in_poll_state(
+                    &mut st,
+                    &row.id,
+                    row.state == "open",
+                    &assignees,
+                )
+            {
+                repos.set_poll_state(&repo.id, &st)?;
+            }
+        }
         // Closed: after being open here, or new but closed since the repo was linked.
         let was_open = match &prev {
             Some(p) => p.state == "open",
@@ -1437,6 +1626,7 @@ impl GitHub {
                 "head_ref": pr.head_ref, "head_sha": pr.head_sha, "item_id": pr.item_id,
                 "failed": failed, "ci_fail": Settings::of(&repo.settings).ci_fail,
             }),
+            record_only: false,
         }
     }
 
@@ -1695,6 +1885,7 @@ impl GitHub {
                     "url": row.url, "head_ref": null, "head_sha": null, "item_id": row.item_id,
                     "failed": [],
                 }),
+                record_only: false,
             });
         }
         Ok(())
@@ -1760,7 +1951,7 @@ impl GitHub {
         repo: &RepoRow,
         rows: Vec<CheckRow>,
         branch: Option<&str>,
-        heads: &HeadSnapshot,
+        fetched: &Fetched,
         now: i64,
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
@@ -1769,14 +1960,14 @@ impl GitHub {
             by.entry(r.head_sha.clone()).or_default().push(r);
         }
         for (sha, rows) in by {
-            self.write_checks_for(tx, repo, &sha, rows, branch, heads, now, fx)?;
+            self.write_checks_for(tx, repo, &sha, rows, branch, fetched, now, fx)?;
         }
         Ok(())
     }
 
-    /// Writes one commit's checks, recomputes `checks_state` of its PRs, and signals a commit whose
-    /// checks just settled: on each open PR with that head (unless superseded), else on the default
-    /// branch (unless superseded). Only heads positively verified as [`HeadState::Live`] may emit
+    /// Writes one commit's checks, recomputes `checks_state` of its PRs, verifies live head SHAs
+    /// (`#793`), and applies B-46 triage (Rules ①–⑤) before emitting signals, rerun proposals, or
+    /// owner notices. Only heads positively verified as [`HeadState::Live`] may emit
     /// `github.check_failed`.
     #[allow(clippy::too_many_arguments)]
     fn write_checks_for(
@@ -1786,13 +1977,39 @@ impl GitHub {
         sha: &str,
         rows: Vec<CheckRow>,
         branch: Option<&str>,
-        heads: &HeadSnapshot,
+        fetched: &Fetched,
         now: i64,
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
+        use crate::ci_triage::{
+            CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
+            cached_default_branch_head, classify_ci_failure, effective_required_checks,
+            evaluate_checks_for_signal, filter_gate_checks, is_sha_superseded,
+            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak, resolve_pr_owner,
+            store_required_checks, update_default_branch_head,
+        };
+        use steve_types::{CiFailureTarget, CiSuggestedAction};
+
         if sha.is_empty() {
             return Ok(());
         }
+        let heads = &fetched.heads;
+        let mut poll_state = steve_store::github::Repositories::new(tx)
+            .poll_state(&repo.id)?
+            .unwrap_or_else(|| repo.poll_state.clone());
+        let mut poll_state_dirty = false;
+        for (rule_branch, contexts) in &fetched.required_checks {
+            store_required_checks(&mut poll_state, rule_branch, contexts, now);
+            poll_state_dirty = true;
+        }
+        if let Some(live_sha) = fetched.default_branch_head.as_deref()
+            && update_default_branch_head(&mut poll_state, live_sha)
+        {
+            poll_state_dirty = true;
+        }
+        let mut repo_view = repo.clone();
+        repo_view.poll_state = poll_state.clone();
+
         let before = steve_store::github::checks_for_sha(tx, &repo.id, sha)?;
         for r in &rows {
             // Unchanged rows are not rewritten (no churn on every poll).
@@ -1809,51 +2026,67 @@ impl GitHub {
             }
         }
         let after = steve_store::github::checks_for_sha(tx, &repo.id, sha)?;
-        let (state, after_done) = checks_state(&after);
-        let outcome = settled(&after);
-        let fresh = outcome.is_some() && outcome != settled(&before);
+        let (raw_state, after_done) = checks_state(&after);
         let non_failing_settled = !after.is_empty()
-            && state == "none"
+            && raw_state == "none"
             && after_done
             && (before.is_empty() || checks_state(&before) != ("none", true));
+        let settings = Settings::of(&repo.settings);
+
+        let fail_ids_of = |outcome: &SignalCheckOutcome<'_>| -> BTreeSet<String> {
+            match outcome {
+                SignalCheckOutcome::Failed { failing } => {
+                    failing.iter().map(|c| c.ext_id.clone()).collect()
+                }
+                _ => BTreeSet::new(),
+            }
+        };
+        fn build_evidence<'a>(
+            failing: &[&'a CheckRow],
+            fetched: &'a Fetched,
+        ) -> Vec<CheckEvidence<'a>> {
+            failing
+                .iter()
+                .map(|c| {
+                    let (title, summary) = fetched
+                        .output_text
+                        .get(&c.ext_id)
+                        .map(|(t, s)| (t.as_deref(), s.as_deref()))
+                        .unwrap_or((None, None));
+                    let annotations = fetched
+                        .annotations
+                        .get(&c.ext_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    CheckEvidence {
+                        check: c,
+                        output_title: title,
+                        output_summary: summary,
+                        annotations,
+                    }
+                })
+                .collect()
+        }
+        let pr_checks_state = |req: &BTreeSet<String>| -> &'static str {
+            if req.is_empty() {
+                return checks_state(&after).0;
+            }
+            let latest = latest_checks(&after);
+            let scoped = filter_gate_checks(&latest, Some(req));
+            let owned: Vec<CheckRow> = scoped.into_iter().cloned().collect();
+            checks_state(&owned).0
+        };
+
         let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
             .into_iter()
             .filter(|p| p.state == "open")
             .collect();
-        if fresh && outcome == Some("failure") {
-            let targets = failure_head_targets(repo, sha, branch, &prs);
-            let missing: Vec<HeadTarget> = targets
-                .into_iter()
-                .filter(|target| match target {
-                    HeadTarget::Pr { number, sha } => heads.pr_state(*number, sha).is_none(),
-                    HeadTarget::Branch { branch, sha } => heads.branch_state(branch, sha).is_none(),
-                })
-                .collect();
-            if !missing.is_empty() {
-                return Err(ApplyTxError::MissingHeads {
-                    repo: Box::new(repo.clone()),
-                    targets: missing,
-                });
-            }
-        }
-        let failed = failed_list(&after);
-        let names: Vec<String> = failed
-            .iter()
-            .filter_map(|f| f["name"].as_str().map(String::from))
-            .collect();
-        // The rerun that failed is a new failure: key it by the failing runs.
-        let fail_key = latest_checks(&after)
-            .into_iter()
-            .filter(|c| row_is_failure(c))
-            .map(|c| c.ext_id.clone())
-            .collect::<Vec<_>>()
-            .join(",");
-        let ext = |scope: &str| match outcome {
-            Some("failure") => format!("checks:{scope}:{sha}:failure:{fail_key}"),
-            _ => format!("checks:{scope}:{sha}:success"),
-        };
         for mut pr in prs.clone() {
             let pr_state = heads.pr_state(pr.number, sha);
+            let pr_req =
+                effective_required_checks(&poll_state, &settings.required_checks, &pr.base_ref);
+            let before_eval = evaluate_checks_for_signal(&before, Some(&pr_req));
+            let after_eval = evaluate_checks_for_signal(&after, Some(&pr_req));
             if pr_state == Some(HeadState::Superseded) {
                 tracing::info!(
                     repo = %repo.full_name,
@@ -1861,11 +2094,14 @@ impl GitHub {
                     sha,
                     "github check signal suppressed: PR head superseded"
                 );
-                if fresh && outcome == Some("failure") {
+                if matches!(&after_eval, SignalCheckOutcome::Failed { .. })
+                    && fail_ids_of(&after_eval) != fail_ids_of(&before_eval)
+                {
                     fx.check_metrics.push(("pr", "superseded"));
                 }
                 continue;
             }
+            let state = pr_checks_state(&pr_req);
             if pr.checks_state != state {
                 pr.checks_state = state.into();
                 pr.updated = pr.updated.max(now);
@@ -1883,119 +2119,344 @@ impl GitHub {
                 }
             }
             fx.gh.insert(pr.id.clone());
-            if fresh {
-                let (ty, metric_outcome, summary) = match outcome {
-                    Some("failure") => {
-                        if pr_state != Some(HeadState::Live) {
-                            return Err(ApplyTxError::MissingHeads {
-                                repo: Box::new(repo.clone()),
-                                targets: vec![HeadTarget::Pr {
-                                    number: pr.number,
-                                    sha: sha.to_string(),
-                                }],
-                            });
-                        }
-                        (
-                            "github.check_failed",
-                            "failed",
-                            format!(
-                                "{} · PR #{} 检查失败：{}",
-                                repo.full_name,
-                                pr.number,
-                                names.join("、")
-                            ),
-                        )
-                    }
-                    _ => (
+
+            match after_eval {
+                SignalCheckOutcome::Passed
+                    if !matches!(before_eval, SignalCheckOutcome::Passed) =>
+                {
+                    fx.check_metrics.push(("pr", "passed"));
+                    fx.signals.push(self.pr_signal(
+                        repo,
+                        &pr,
                         "github.check_passed",
-                        "passed",
+                        format!("checks:{}:{sha}:success", pr.id),
                         format!("PR #{} 检查通过", pr.number),
-                    ),
-                };
-                fx.check_metrics.push(("pr", metric_outcome));
-                fx.signals.push(self.pr_signal(
-                    repo,
-                    &pr,
-                    ty,
-                    ext(&pr.id),
-                    summary,
-                    None,
-                    now,
-                    json!(failed),
-                ));
-            } else if non_failing_settled {
-                fx.check_metrics.push(("pr", "non_failing"));
+                        None,
+                        now,
+                        json!([]),
+                    ));
+                }
+                SignalCheckOutcome::Failed { failing } => {
+                    let after_ids = fail_ids_of(&SignalCheckOutcome::Failed {
+                        failing: failing.clone(),
+                    });
+                    if after_ids == fail_ids_of(&before_eval) {
+                        continue;
+                    }
+                    if pr_state != Some(HeadState::Live) {
+                        return Err(ApplyTxError::MissingHeads {
+                            repo: Box::new(repo.clone()),
+                            targets: vec![HeadTarget::Pr {
+                                number: pr.number,
+                                sha: sha.to_string(),
+                            }],
+                        });
+                    }
+                    let fail_key = after_ids.into_iter().collect::<Vec<_>>().join(",");
+                    let failed = failed_entries(&failing);
+                    let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
+                    let evidence = build_evidence(&failing, fetched);
+                    let classification = classify_ci_failure(&evidence);
+                    let owner = resolve_pr_owner(tx, &repo_view, &pr)?;
+                    let prompt = build_ci_failure_prompt(
+                        &repo.full_name,
+                        CiFailureTarget::PullRequest {
+                            number: pr.number,
+                            title: (!pr.title.trim().is_empty()).then(|| pr.title.clone()),
+                            branch: (!pr.head_ref.trim().is_empty()).then(|| pr.head_ref.clone()),
+                        },
+                        sha,
+                        &pr.url,
+                        &failing,
+                        &classification,
+                    );
+                    let dedupe_key = prompt.ci_failure_dedupe_key();
+                    let infra_reasons: Vec<&str> = classification
+                        .infra_reasons
+                        .iter()
+                        .map(|r| r.as_str())
+                        .collect();
+                    let resolved_item_id = match &owner {
+                        CiFailureOwner::Item { item_id } => Some(item_id.clone()),
+                        _ => pr.item_id.clone(),
+                    };
+                    let mut ev = self.pr_signal(
+                        repo,
+                        &pr,
+                        "github.check_failed",
+                        format!("checks:{}:{sha}:failure:{fail_key}", pr.id),
+                        format!(
+                            "{} · PR #{} 检查失败：{}",
+                            repo.full_name,
+                            pr.number,
+                            names.join("、")
+                        ),
+                        None,
+                        now,
+                        json!(failed),
+                    );
+                    if let Some(obj) = ev.payload.as_object_mut() {
+                        obj.insert("repo_id".into(), json!(repo.id));
+                        obj.insert("item_id".into(), json!(resolved_item_id));
+                        obj.insert("category".into(), json!(classification.category));
+                        obj.insert(
+                            "suggested_action".into(),
+                            json!(classification.suggested_action),
+                        );
+                        obj.insert("infra_reasons".into(), json!(infra_reasons));
+                        obj.insert("run_ids".into(), json!(classification.rerun_run_ids));
+                        obj.insert("owner".into(), json!(owner));
+                        obj.insert("dedupe_key".into(), json!(dedupe_key));
+                    }
+                    let wants_rerun = classification.suggested_action
+                        == CiSuggestedAction::RerunFailedJobs
+                        && !classification.rerun_run_ids.is_empty();
+                    match owner {
+                        CiFailureOwner::Item { .. } => {
+                            // Routed to the linked item by `GhItemLink`; never opens a second item.
+                        }
+                        CiFailureOwner::External {
+                            owner: owner_name,
+                            notify_owner,
+                        } => {
+                            // Rule ④: PR already has an owner / external lane -> never open a new item.
+                            ev.record_only = true;
+                            if wants_rerun && notify_owner {
+                                open_or_merge_ci_rerun_decision(
+                                    tx,
+                                    repo,
+                                    &prompt,
+                                    &ev.payload,
+                                    &fail_key,
+                                )?;
+                            } else if notify_owner {
+                                fx.notices.push(crate::after::OwnerNotice {
+                                    external_id: format!("ci_owner:{}:{sha}:{fail_key}", pr.id),
+                                    text: steve_i18n::t!(
+                                        "github.ci.external_owner_notice",
+                                        repo = repo.full_name,
+                                        number = pr.number,
+                                        branch = pr.head_ref,
+                                        checks = names.join("、"),
+                                        owner = owner_name
+                                    ),
+                                });
+                            }
+                        }
+                        CiFailureOwner::None => {
+                            if wants_rerun {
+                                open_or_merge_ci_rerun_decision(
+                                    tx,
+                                    repo,
+                                    &prompt,
+                                    &ev.payload,
+                                    &fail_key,
+                                )?;
+                                ev.record_only = true;
+                            }
+                        }
+                    }
+                    fx.check_metrics.push(("pr", "failed"));
+                    fx.signals.push(ev);
+                }
+                _ if non_failing_settled => {
+                    fx.check_metrics.push(("pr", "non_failing"));
+                }
+                _ => {}
             }
         }
+
         if prs.is_empty() && branch == Some(repo.default_branch.as_str()) {
             let b = &repo.default_branch;
-            if fresh {
-                match outcome {
-                    Some("failure") => match heads.branch_state(b, sha) {
-                        Some(HeadState::Live) => {
-                            let summary =
-                                format!("{} · {b} 检查失败：{}", repo.full_name, names.join("、"));
-                            fx.check_metrics.push(("branch", "failed"));
-                            fx.signals.push(SignalEvent {
-                                type_key: "github.check_failed".into(),
-                                external_id: ext(&format!("{}:{b}", repo.id)),
-                                occurred: now,
-                                thread_key: Some(format!("branch:{}:{b}", repo.id)),
-                                group_key: Some(format!("repo:{}", repo.id)),
-                                scope_ext_id: Some(repo.full_name.clone()),
-                                actor: None,
-                                summary: cut(&summary, 200),
-                                payload: json!({
-                                    "repo": repo.full_name, "number": null, "title": null,
-                                    "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
-                                    "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
-                                }),
-                            });
-                            fx.gh.insert(repo.id.clone());
+            let branch_req = effective_required_checks(&poll_state, &settings.required_checks, b);
+            let before_eval = evaluate_checks_for_signal(&before, Some(&branch_req));
+            let after_eval = evaluate_checks_for_signal(&after, Some(&branch_req));
+            let live_head = fetched
+                .default_branch_head
+                .as_deref()
+                .or_else(|| cached_default_branch_head(&poll_state));
+            match after_eval {
+                SignalCheckOutcome::Passed
+                    if !matches!(before_eval, SignalCheckOutcome::Passed) =>
+                {
+                    let (dirty, _) = record_default_branch_infra_streak(
+                        &mut poll_state,
+                        b,
+                        &format!("{sha}:passed"),
+                        false,
+                        true,
+                    );
+                    poll_state_dirty |= dirty;
+                    fx.check_metrics.push(("branch", "passed"));
+                    fx.signals.push(SignalEvent {
+                        type_key: "github.check_passed".into(),
+                        external_id: format!("checks:{}:{b}:{sha}:success", repo.id),
+                        occurred: now,
+                        thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                        group_key: Some(format!("repo:{}", repo.id)),
+                        scope_ext_id: Some(repo.full_name.clone()),
+                        actor: None,
+                        summary: cut(&format!("{} · {b} 检查通过", repo.full_name), 200),
+                        payload: json!({
+                            "repo": repo.full_name, "repo_id": repo.id, "number": null, "title": null,
+                            "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
+                            "head_ref": b, "head_sha": sha, "item_id": null, "failed": [],
+                        }),
+                        record_only: false,
+                    });
+                    fx.gh.insert(repo.id.clone());
+                }
+                SignalCheckOutcome::Failed { failing } => {
+                    let after_ids = fail_ids_of(&SignalCheckOutcome::Failed {
+                        failing: failing.clone(),
+                    });
+                    if after_ids != fail_ids_of(&before_eval) {
+                        match heads.branch_state(b, sha) {
+                            Some(HeadState::Superseded) => {
+                                tracing::info!(
+                                    repo = %repo.full_name,
+                                    branch = %b,
+                                    sha,
+                                    "github check signal suppressed: branch head superseded"
+                                );
+                                fx.check_metrics.push(("branch", "superseded"));
+                            }
+                            None => {
+                                return Err(ApplyTxError::MissingHeads {
+                                    repo: Box::new(repo.clone()),
+                                    targets: vec![HeadTarget::Branch {
+                                        branch: b.clone(),
+                                        sha: sha.to_string(),
+                                    }],
+                                });
+                            }
+                            Some(HeadState::Live) => {
+                                // Rule ② defense-in-depth against cached default-branch head.
+                                if is_sha_superseded(sha, live_head) {
+                                    fx.check_metrics.push(("branch", "superseded"));
+                                } else {
+                                    let fail_key =
+                                        after_ids.into_iter().collect::<Vec<_>>().join(",");
+                                    let failed = failed_entries(&failing);
+                                    let names: Vec<&str> =
+                                        failing.iter().map(|c| c.name.as_str()).collect();
+                                    let evidence = build_evidence(&failing, fetched);
+                                    let classification = classify_ci_failure(&evidence);
+                                    let commit_url = format!(
+                                        "https://github.com/{}/commit/{sha}",
+                                        repo.full_name
+                                    );
+                                    let prompt = build_ci_failure_prompt(
+                                        &repo.full_name,
+                                        CiFailureTarget::Branch { name: b.clone() },
+                                        sha,
+                                        &commit_url,
+                                        &failing,
+                                        &classification,
+                                    );
+                                    let dedupe_key = prompt.ci_failure_dedupe_key();
+                                    let infra_reasons: Vec<&str> = classification
+                                        .infra_reasons
+                                        .iter()
+                                        .map(|r| r.as_str())
+                                        .collect();
+                                    let payload = json!({
+                                        "repo": repo.full_name, "repo_id": repo.id, "number": null, "title": null,
+                                        "url": commit_url, "head_ref": b, "head_sha": sha, "item_id": null,
+                                        "failed": failed,
+                                        "category": classification.category,
+                                        "suggested_action": classification.suggested_action,
+                                        "infra_reasons": infra_reasons,
+                                        "run_ids": classification.rerun_run_ids,
+                                        "owner": CiFailureOwner::None,
+                                        "dedupe_key": dedupe_key,
+                                    });
+                                    let wants_rerun = classification.suggested_action
+                                        == CiSuggestedAction::RerunFailedJobs
+                                        && !classification.rerun_run_ids.is_empty();
+                                    let mut record_only = false;
+                                    if wants_rerun {
+                                        let attempt_key = format!("{sha}:{fail_key}");
+                                        let (dirty, alert_count) =
+                                            record_default_branch_infra_streak(
+                                                &mut poll_state,
+                                                b,
+                                                &attempt_key,
+                                                true,
+                                                false,
+                                            );
+                                        poll_state_dirty |= dirty;
+                                        if let Some(count) = alert_count {
+                                            let reasons_text = if infra_reasons.is_empty() {
+                                                "timeout".to_owned()
+                                            } else {
+                                                infra_reasons.join(", ")
+                                            };
+                                            fx.notices.push(crate::after::OwnerNotice {
+                                                external_id: format!(
+                                                    "ci_infra_streak:{}:{b}:{attempt_key}",
+                                                    repo.id
+                                                ),
+                                                text: steve_i18n::t!(
+                                                    "github.ci.consecutive_infra_alert",
+                                                    repo = repo.full_name,
+                                                    branch = b,
+                                                    count = count,
+                                                    reasons = reasons_text
+                                                ),
+                                            });
+                                        }
+                                        open_or_merge_ci_rerun_decision(
+                                            tx, repo, &prompt, &payload, &fail_key,
+                                        )?;
+                                        record_only = true;
+                                    } else {
+                                        let (dirty, _) = record_default_branch_infra_streak(
+                                            &mut poll_state,
+                                            b,
+                                            &format!("{sha}:code_fail"),
+                                            false,
+                                            true,
+                                        );
+                                        poll_state_dirty |= dirty;
+                                    }
+                                    fx.check_metrics.push(("branch", "failed"));
+                                    fx.signals.push(SignalEvent {
+                                        type_key: "github.check_failed".into(),
+                                        external_id: format!(
+                                            "checks:{}:{b}:{sha}:failure:{fail_key}",
+                                            repo.id
+                                        ),
+                                        occurred: now,
+                                        thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                                        group_key: Some(format!("repo:{}", repo.id)),
+                                        scope_ext_id: Some(repo.full_name.clone()),
+                                        actor: None,
+                                        summary: cut(
+                                            &format!(
+                                                "{} · {b} 检查失败：{}",
+                                                repo.full_name,
+                                                names.join("、")
+                                            ),
+                                            200,
+                                        ),
+                                        payload,
+                                        record_only,
+                                    });
+                                    fx.gh.insert(repo.id.clone());
+                                }
+                            }
                         }
-                        Some(HeadState::Superseded) => {
-                            tracing::info!(
-                                repo = %repo.full_name,
-                                branch = %b,
-                                sha,
-                                "github check signal suppressed: branch head superseded"
-                            );
-                            fx.check_metrics.push(("branch", "superseded"));
-                        }
-                        None => {
-                            return Err(ApplyTxError::MissingHeads {
-                                repo: Box::new(repo.clone()),
-                                targets: vec![HeadTarget::Branch {
-                                    branch: b.clone(),
-                                    sha: sha.to_string(),
-                                }],
-                            });
-                        }
-                    },
-                    _ => {
-                        let summary = format!("{} · {b} 检查通过", repo.full_name);
-                        fx.check_metrics.push(("branch", "passed"));
-                        fx.signals.push(SignalEvent {
-                            type_key: "github.check_passed".into(),
-                            external_id: ext(&format!("{}:{b}", repo.id)),
-                            occurred: now,
-                            thread_key: Some(format!("branch:{}:{b}", repo.id)),
-                            group_key: Some(format!("repo:{}", repo.id)),
-                            scope_ext_id: Some(repo.full_name.clone()),
-                            actor: None,
-                            summary: cut(&summary, 200),
-                            payload: json!({
-                                "repo": repo.full_name, "number": null, "title": null,
-                                "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
-                                "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
-                            }),
-                        });
-                        fx.gh.insert(repo.id.clone());
                     }
                 }
-            } else if non_failing_settled {
-                fx.check_metrics.push(("branch", "non_failing"));
+                _ if non_failing_settled => {
+                    fx.check_metrics.push(("branch", "non_failing"));
+                }
+                _ => {}
             }
+        }
+        if poll_state_dirty {
+            steve_store::github::Repositories::new(tx).set_poll_state(&repo.id, &poll_state)?;
         }
         Ok(())
     }

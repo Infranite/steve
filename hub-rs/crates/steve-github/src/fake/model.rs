@@ -227,6 +227,8 @@ pub struct World {
     pub issue_timelines: HashMap<(String, u64), Vec<Value>>,
     pub comments: Vec<Comment>,
     pub check_runs: Vec<CheckRun>,
+    pub check_annotations: HashMap<u64, Vec<Value>>,
+    pub branch_rules: HashMap<(String, String), Vec<String>>,
     pub statuses: Vec<CommitStatus>,
     pub jobs: HashMap<u64, Job>,
     /// Workflow run id → how many times failed jobs were re-run.
@@ -263,6 +265,8 @@ impl World {
             issue_timelines: HashMap::new(),
             comments: Vec::new(),
             check_runs: Vec::new(),
+            check_annotations: HashMap::new(),
+            branch_rules: HashMap::new(),
             statuses: Vec::new(),
             jobs: HashMap::new(),
             reruns: HashMap::new(),

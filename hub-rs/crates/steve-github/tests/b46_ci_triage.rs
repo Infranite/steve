@@ -1,0 +1,461 @@
+//! End-to-end integration tests for B-46 deterministic CI failure triage (Rules ①–⑤):
+//! - Rule ①: deduplicate per `(repo, PR/branch, head_sha)` and merge updates into the same card.
+//! - Rule ②: only `failure` / `timed_out` trigger failure proposals (`cancelled`, `skipped`, and
+//!   superseded commits are suppressed).
+//! - Rule ③: deterministic infrastructure classification proposes `gh_ci_rerun` (executes GitHub
+//!   `rerun-failed-jobs` on approval without creating a repair item) and alerts maintainers on
+//!   consecutive default-branch infrastructure failures.
+//! - Rule ④: PRs with existing owners (linked item or owner/external implementation lane) forward
+//!   concise summaries instead of opening new proposal items.
+//! - Rule ⑤: repository-declared required/gate checks scope evaluation and ignore non-gate checks.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, header};
+use serde_json::{Value, json};
+use steve_flow::testkit::{CoreCall as FlowCall, FakeCore};
+use steve_flow::{FlowCx, FlowSetup, GraphEngine};
+use steve_github::fake::{FakeGitHub, defaults};
+use steve_github::{GitHub, GitHubEnv, accept, ci_triage, flow, hooks, manifest, repos};
+use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+use steve_modules::testkit::{ME, TestEnv, WS, call, caller};
+use steve_modules::vault::Vault;
+use steve_modules::vault::keystore::FileKeyStore;
+use steve_modules::{Caller, decisions};
+use steve_store::github::fixtures::{FixtureValue, Inspect, Seed};
+use steve_types::{CiFailureCategory, CiSuggestedAction, DecisionPrompt, DecisionStatus};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const ORIGIN: &str = "http://hub.test:8440";
+const REPO: &str = defaults::REPO;
+
+struct H {
+    env: TestEnv,
+    _keys: TempDir,
+    gh: GitHub,
+    api: Router,
+    fake: FakeGitHub,
+    flow: Arc<FlowCx>,
+    flow_core: Arc<FakeCore>,
+    repo: String,
+}
+
+async fn nav(r: &Router, who: &Caller, uri: &str) -> (u16, String) {
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request");
+    req.extensions_mut().insert(who.clone());
+    let res = r.clone().oneshot(req).await.expect("infallible");
+    let loc = res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    (res.status().as_u16(), loc)
+}
+
+fn q(h: &H, field: Inspect, p: &[&dyn FixtureValue]) -> Value {
+    field.read(h.env.store(), p).expect("fixture assertion")
+}
+
+async fn setup() -> H {
+    let fake = FakeGitHub::start().await.expect("fake github");
+    let flow_core = Arc::new(FakeCore::default());
+    let setup = FlowSetup::new(flow_core.clone())
+        .item_finder(flow::BY, Arc::new(flow::GhPrFinder))
+        .action(Arc::new(flow::GhItemLink));
+    let mut slot = None;
+    let env = TestEnv::new(|r| {
+        connections::register(r);
+        setup.register(r);
+        slot = Some(accept::register(r));
+    });
+    *flow_core.store.lock().expect("lock") = Some(env.store().clone());
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    vault.init(WS, ME).expect("vault init");
+    let cfg = ConnectionsConfig::new(vec![ORIGIN.into()], true, |_| None);
+    let mut b = Connections::builder(env.modules.clone(), vault.clone(), cfg);
+    for p in steve_github::providers() {
+        b = b.provider(p);
+    }
+    let conns = b.build();
+    let gh = GitHub::new(
+        conns.clone(),
+        GitHubEnv {
+            api_base: fake.url(),
+            ..Default::default()
+        },
+        Arc::new(steve_runtime::cache::Caches::new(Default::default())),
+    );
+    let flow_cx = setup
+        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(GraphEngine));
+    slot.expect("slot").bind(&gh);
+    gh.set_flow(flow_cx.clone());
+    gh.set_event_sink(Arc::new(flow::FlowSink(Arc::new(flow_cx.clone()))));
+
+    let api = manifest::routes(gh.clone())
+        .merge(repos::routes(gh.clone()))
+        .merge(connections::routes(conns.clone()))
+        .with_state(env.modules.clone());
+    let root: Router = hooks::routes(gh.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, root).await;
+    });
+    fake.set_webhook_target(&format!("http://{addr}/hooks/github"));
+
+    env.store()
+        .write::<_, steve_store::StoreError>(|c| {
+            Seed::InsertBots.apply(c, &[])?;
+            Ok(())
+        })
+        .expect("main bot");
+
+    let mut h = H {
+        env,
+        _keys: keys,
+        gh,
+        api,
+        fake,
+        flow: flow_cx,
+        flow_core,
+        repo: String::new(),
+    };
+    let me = caller(WS, ME);
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/app/manifest",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let state = v["state"].as_str().expect("state");
+    let code = h.fake.manifest_code();
+    let (s, loc1) = nav(
+        &h.api,
+        &me,
+        &format!("/github/app/manifest/callback?code={code}&state={state}"),
+    )
+    .await;
+    assert_eq!(s, 302, "callback redirect: {loc1}");
+    assert!(!loc1.contains("err"), "callback failed: {loc1}");
+    let (s, loc2) = nav(
+        &h.api,
+        &me,
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!(s, 302, "installed redirect: {loc2}");
+    assert!(!loc2.contains("err"), "installed failed: {loc2}");
+    let conn_id = q(&h, Inspect::ConnectionsId2, &[])
+        .as_str()
+        .expect("connection")
+        .to_string();
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({"connection_id": conn_id, "gh_id": defaults::REPO_ID})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    h.gh.settle().await;
+    h.repo = v["id"].as_str().expect("repo").to_string();
+    h
+}
+
+async fn settle_all(h: &H) {
+    for _ in 0..5 {
+        h.gh.settle().await;
+        h.flow.run_followups().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn emit_suite_completed(h: &H, sha: &str, branch: &str) {
+    let payload = json!({
+        "action": "completed",
+        "check_suite": {
+            "id": 9001,
+            "head_branch": branch,
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h.fake.emit("check_suite", &payload).await.expect("emit");
+    assert_eq!(res.status, 202);
+    settle_all(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_rule2_cancelled_and_superseded_do_not_trigger_proposals() {
+    let h = setup().await;
+    let main_sha = defaults::BASE_SHA;
+
+    // Cancelled + skipped on main -> zero proposal items and zero rerun cards.
+    h.fake.set_check(REPO, main_sha, "build", Some("success"));
+    h.fake.set_check(REPO, main_sha, "e2e", Some("cancelled"));
+    h.fake.set_check(REPO, main_sha, "docs", Some("skipped"));
+    emit_suite_completed(&h, main_sha, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "cancelled/skipped must never create proposal items"
+    );
+    assert!(
+        h.env.store().decisions().open(WS).unwrap().is_empty(),
+        "cancelled/skipped must never open rerun cards"
+    );
+
+    // Superseded commit on main (live ref already moved to newer_sha) -> suppressed.
+    let old_sha = "1111111111111111111111111111111111111111";
+    let newer_sha = "2222222222222222222222222222222222222222";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), newer_sha.into());
+        }
+    });
+    h.fake.set_check(REPO, old_sha, "build", Some("failure"));
+    emit_suite_completed(&h, old_sha, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "superseded default-branch commit must not propose a fix item"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer() {
+    let h = setup().await;
+    let sha1 = defaults::BASE_SHA;
+
+    // 1) First failing shard on main: runner not acquired -> opens 1 gh_ci_rerun card, 0 repair items.
+    let job1 = h.fake.set_check(REPO, sha1, "macos-1", Some("failure"));
+    h.fake.set_check_annotations(
+        job1,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        })],
+    );
+    emit_suite_completed(&h, sha1, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "infra failure must propose rerun instead of opening a code-fix item"
+    );
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].revision, 1);
+
+    // 2) Second failing shard on the SAME (repo, main, sha1) with artifact timeout -> merges into SAME card.
+    let job2 = h.fake.set_check(REPO, sha1, "macos-2", Some("failure"));
+    h.fake.set_check_annotations(
+        job2,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Artifact service responded with 503"
+        })],
+    );
+    emit_suite_completed(&h, sha1, "main").await;
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1, "must merge into the single open card");
+    assert_eq!(open[0].revision, 2);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed,
+        category,
+        suggested_action,
+        ..
+    }) = &open[0].question_template
+    else {
+        panic!("expected CiFailureProposal");
+    };
+    assert_eq!(failed.len(), 2);
+    assert_eq!(*category, CiFailureCategory::Infrastructure);
+    assert_eq!(*suggested_action, CiSuggestedAction::RerunFailedJobs);
+
+    // 3) Owner approves "yes" -> executes GitHub rerun-failed-jobs via durable gh_effects.
+    let dec_id = open[0].id.clone();
+    let run_id = h.fake.with(|w| {
+        w.check_runs
+            .iter()
+            .find(|c| c.id == job1)
+            .and_then(|c| c.run_id)
+            .expect("actions run_id")
+    });
+    let (m, who, did) = (h.env.modules.clone(), caller(WS, ME), dec_id.clone());
+    let decided = tokio::task::spawn_blocking(move || {
+        decisions::dispatch(&m, &who, &did, "yes", "").expect("gh_ci_rerun module decision")
+    })
+    .await
+    .expect("join")
+    .expect("approve rerun");
+    assert_eq!(decided.result["choice"], json!("yes"));
+    assert_eq!(decided.status, DecisionStatus::Resolved);
+    settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(run_id),
+        1,
+        "must invoke GitHub rerun-failed-jobs"
+    );
+
+    // 4) Second consecutive default-branch infra failure (GitHub 618) alerts maintainer.
+    let sha2 = "3333333333333333333333333333333333333333";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    let job3 = h.fake.set_check(REPO, sha2, "build", Some("failure"));
+    h.fake.set_check_annotations(
+        job3,
+        vec![json!({
+            "path": ".github/workflows/ci.yml",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Failed to download action: HTTP status 618"
+        })],
+    );
+    emit_suite_completed(&h, sha2, "main").await;
+    let posts = h.flow_core.posts();
+    assert!(
+        posts
+            .iter()
+            .any(|(t, _)| t.contains("连续 2 次") || t.contains("2 consecutive")),
+        "expected consecutive infra maintainer alert, got: {posts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_rule4_owned_pr_forwards_summary_and_never_opens_new_item() {
+    let h = setup().await;
+    // Connect PAT so `defaults::USER` is recognized as the workspace owner's GitHub handle (`opened_by == "me"`).
+    let me = caller(WS, ME);
+    let (s, c) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(&json!({"adapter": "github_pat", "fields": {"令牌": defaults::PAT}, "config": {"api_base": h.fake.url()}})),
+    )
+    .await;
+    assert_eq!(s, 200, "{c}");
+
+    let sha = "4444444444444444444444444444444444444444";
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            "feat/lane-x",
+            sha,
+            "feat: external lane PR",
+            "",
+            defaults::USER,
+        )
+        .expect("open pr");
+    h.gh.poll_repo(&h.repo).await.expect("poll pr");
+    settle_all(&h).await;
+
+    let job = h.fake.set_check(REPO, sha, "rust-test", Some("failure"));
+    h.fake.set_check_annotations(
+        job,
+        vec![json!({
+            "path": "src/lib.rs",
+            "annotation_level": "failure",
+            "title": "test failed",
+            "message": "assertion failed"
+        })],
+    );
+    h.gh.poll_repo(&h.repo).await.expect("poll checks");
+    settle_all(&h).await;
+
+    assert!(
+        h.flow_core.created().is_empty(),
+        "owned external-lane PR must never open a new proposal item"
+    );
+    let posts = h.flow_core.posts();
+    assert!(
+        posts
+            .iter()
+            .any(|(t, _)| t.contains(&format!("PR #{pr_no}")) && t.contains("rust-test")),
+        "expected forwarded failure summary for PR #{pr_no}, got: {posts:?}"
+    );
+    assert!(
+        !h.flow_core
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FlowCall::Create(_)))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_rule5_non_gate_checks_ignored_and_gate_deps_included() {
+    let h = setup().await;
+    let sha = defaults::BASE_SHA;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI Gate"]);
+
+    // Non-gate check (e.g. advisory code reviewer) fails while declared CI Gate succeeds -> ignored.
+    h.fake
+        .set_external_check(REPO, sha, "Copilot", Some("failure"));
+    h.fake.set_check(REPO, sha, "CI Gate", Some("success"));
+    emit_suite_completed(&h, sha, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "non-gate check failure must not propose an item when declared gate checks pass"
+    );
+
+    // Same-workflow dependency job + CI Gate fail -> proposes item listing gate + dep, NOT Copilot.
+    let sha2 = "5555555555555555555555555555555555555555";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    h.fake
+        .set_external_check(REPO, sha2, "Copilot", Some("failure"));
+    h.fake.set_check(REPO, sha2, "rust-test", Some("failure"));
+    h.fake.set_check(REPO, sha2, "CI Gate", Some("failure"));
+    emit_suite_completed(&h, sha2, "main").await;
+
+    let created = h.flow_core.created();
+    assert_eq!(created.len(), 1);
+    let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = &created[0].proposal_prompt else {
+        panic!("expected structured CiFailureProposal: {:?}", created[0]);
+    };
+    let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"CI Gate"), "{names:?}");
+    assert!(names.contains(&"rust-test"), "{names:?}");
+    assert!(
+        !names.contains(&"Copilot"),
+        "non-gate check must stay excluded: {names:?}"
+    );
+}

@@ -295,9 +295,14 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       answer: (a) => pick(a, { yes: () => act("yes"), rewrite: () => act("rewrite") }, (x) => act("no", x || undefined)),
     }
   }
-  if (w.type === "propose") return {
-    d: { ...base, options: [opt("yes", tr("core:card.start"), { "data-propose-yes": "" }), opt("no", tr("core:card.notNeeded"))], own: false },
-    answer: (a) => pick(a, { yes: () => act("yes"), no: () => act("no") }),
+  if (w.type === "propose") {
+    const yesLabel = w.subject === "gh_ci_rerun"
+      ? tr("views:decision.ciSuggestedAction.rerun_failed_jobs")
+      : tr("core:card.start")
+    return {
+      d: { ...base, options: [opt("yes", yesLabel, { "data-propose-yes": "" }), opt("no", tr("core:card.notNeeded"))], own: false },
+      answer: (a) => pick(a, { yes: () => act("yes"), no: () => act("no") }),
+    }
   }
   // SendRecovery owns recovery.authorization_url -> Proposal -> apply/undo; retry stays a separate decision.
   if (w.type === "fail" && w.subject === "chan_message") return {

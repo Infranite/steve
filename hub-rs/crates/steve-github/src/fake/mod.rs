@@ -593,6 +593,23 @@ impl FakeGitHub {
         self.upsert_check(repo, sha, name, conclusion, false)
     }
 
+    /// Sets structured GitHub annotations returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
+    pub fn set_check_annotations(&self, check_id: u64, annotations: Vec<Value>) {
+        self.with(|w| {
+            w.check_annotations.insert(check_id, annotations);
+        });
+    }
+
+    /// Declares required status checks on `(repo, branch)` via the branch rulesets endpoint.
+    pub fn set_branch_required_checks(&self, repo: &str, branch: &str, contexts: &[&str]) {
+        self.with(|w| {
+            w.branch_rules.insert(
+                (repo.to_owned(), branch.to_owned()),
+                contexts.iter().map(|s| (*s).to_owned()).collect(),
+            );
+        });
+    }
+
     fn upsert_check(
         &self,
         repo: &str,

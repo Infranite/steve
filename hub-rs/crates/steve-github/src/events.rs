@@ -31,6 +31,10 @@ pub struct SignalEvent {
     pub summary: String,
     /// `{repo, number, title, url, head_ref, head_sha, item_id, failed:[{name, job_id, url}]}`.
     pub payload: Value,
+    /// When true, `FlowSink` records the signal in the event log without firing flow triggers
+    /// (used when CI triage already routed the failure to a rerun decision or an external PR owner).
+    #[serde(default)]
+    pub record_only: bool,
 }
 
 /// A GitHub account, to be identified by S1 (`family=github_user`; bots become `virtual`).

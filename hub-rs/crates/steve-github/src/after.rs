@@ -20,6 +20,10 @@ struct After {
     /// After the signals: comments and reviews for the items of their PRs (absent before 2026-11-09).
     #[serde(default)]
     supplements: Vec<PrSupplement>,
+    /// Deduplicated workspace notices (owned-PR CI failure summaries & consecutive default-branch
+    /// infrastructure failure alerts).
+    #[serde(default)]
+    notices: Vec<OwnerNotice>,
 }
 
 /// A comment or review on a PR linked to an item, for that item.
@@ -27,6 +31,14 @@ struct After {
 pub struct PrSupplement {
     pub item: String,
     /// The signal's `external_id` (`comment:<id>`): a repeated delivery passes it on once.
+    pub external_id: String,
+    pub text: String,
+}
+
+/// A deduplicated notice posted to the workspace Steve thread (never spawns an item).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerNotice {
+    /// Stable dedupe key (`ci_owner:<pr>:<sha>:<checks>` or `ci_infra_streak:<repo>:<branch>:<key>`).
     pub external_id: String,
     pub text: String,
 }
@@ -42,13 +54,14 @@ pub(crate) fn emit(
     for id in &fx.gh {
         crate::events::emit(tx, ws, id);
     }
-    if fx.signals.is_empty() && fx.supplements.is_empty() {
+    if fx.signals.is_empty() && fx.supplements.is_empty() && fx.notices.is_empty() {
         return Ok(());
     }
     let a = After {
         connection: connection.into(),
         signals: std::mem::take(&mut fx.signals),
         supplements: std::mem::take(&mut fx.supplements),
+        notices: std::mem::take(&mut fx.notices),
     };
     let payload = serde_json::to_value(&a).map_err(|e| ApiError::Internal(e.to_string()))?;
     outbox::append(tx, ws, TOPIC, VERSION, &payload)?;
@@ -103,6 +116,9 @@ impl Consumer for GitHubAfter {
             for s in &a.supplements {
                 self.gh.pass_on(ws, &a.connection, s).await?;
             }
+            for n in &a.notices {
+                self.gh.post_notice_once(ws, &a.connection, n).await?;
+            }
             Ok::<(), String>(())
         })
         .map_err(ConsumeError::Retry)
@@ -149,6 +165,46 @@ impl GitHub {
                         steve_store::base::ObjRef::new("item", &item),
                         "from",
                         steve_store::base::ObjRef::new("gh_signal", &key),
+                        "github",
+                    ),
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Posts a workspace notice once per `(connection, external_id)` so outbox retries never
+    /// duplicate owner CI summaries or maintainer infrastructure alerts.
+    async fn post_notice_once(
+        &self,
+        ws: &str,
+        connection: &str,
+        n: &OwnerNotice,
+    ) -> Result<(), String> {
+        let Some(flow) = self.flow() else {
+            return Ok(());
+        };
+        let key = format!("{connection}:{}", n.external_id);
+        let store = flow.store().clone();
+        let (ws2, key2) = (ws.to_string(), key.clone());
+        let done = store
+            .read(|r| steve_store::link_repo::item_event_exists(r, &ws2, &ws2, "gh_notice", &key2))
+            .map_err(|e| e.to_string())?;
+        if done {
+            return Ok(());
+        }
+        flow.core
+            .post_steve_message(ws, &n.text, serde_json::json!({}))
+            .await?;
+        let ws2 = ws.to_string();
+        store
+            .write(move |tx| {
+                steve_store::base::links::Links(tx).add(
+                    &ws2,
+                    &steve_store::base::links::NewLink::new(
+                        steve_store::base::ObjRef::new("item", &ws2),
+                        "from",
+                        steve_store::base::ObjRef::new("gh_notice", &key),
                         "github",
                     ),
                 )

@@ -18,6 +18,34 @@ pub fn scope(c: &mut impl Read, item: &str) -> Result<i64> {
     .unwrap_or_default())
 }
 
+/// Finds an active (non-closed) item in `ws` whose current cycle declares `(repository, number)`
+/// in `item_delivery_refs`.
+pub fn active_item_for_pr(
+    c: &mut impl Read,
+    ws: &str,
+    repository: &str,
+    number: i64,
+) -> Result<Option<String>> {
+    c.one(
+        Query::select()
+            .column(("items", "id"))
+            .from("items")
+            .inner_join(
+                "item_delivery_refs",
+                Expr::col(("item_delivery_refs", "item_id"))
+                    .equals(("items", "id"))
+                    .and(Expr::col(("item_delivery_refs", "cycle")).equals(("items", "cycle"))),
+            )
+            .and_where(Expr::col(("items", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("items", "phase")).ne("closed"))
+            .and_where(Expr::col(("item_delivery_refs", "repository")).eq(repository))
+            .and_where(Expr::col(("item_delivery_refs", "number")).eq(number))
+            .order_by(("items", "updated"), Order::Desc)
+            .limit(1),
+        |r| r.get(0),
+    )
+}
+
 pub fn open_version(c: &mut impl Read, ws: &str, item: &str) -> Result<Option<DeliveryVersion>> {
     let Some((cycle, revision)) = c.one(
         Query::select()

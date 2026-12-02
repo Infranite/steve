@@ -1,0 +1,1539 @@
+//! Deterministic CI failure triage (B-46):
+//! 1. Deduplicate per `(repo, PR/branch, head_sha)` and merge subsequent updates into the same card.
+//! 2. Treat only `failure` and `timed_out` as actionable failures (`cancelled`, `skipped`, and
+//!    superseded commits never trigger failure proposals).
+//! 3. Classify infrastructure failures from structured GitHub fields and platform annotations using
+//!    a typed rule table, proposing `rerun_failed_jobs` (and alerting maintainers on consecutive
+//!    default-branch infrastructure failures); when unsure, classify as `Unknown` and treat as real.
+//! 4. Detect existing PR owners (linked item, active delivery ref, workspace owner / external lane,
+//!    explicit assignees, draft WIP) so owned PRs forward summaries instead of opening new items.
+//! 5. Scope check evaluation to repository-declared required/gate checks (rulesets, branch
+//!    protection, or repo `settings.required_checks`) plus same-workflow-run dependencies, ignoring
+//!    non-gate checks such as advisory reviewers.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use steve_store::github::{CheckRow, PrRow, RepoRow};
+use steve_store::{DecisionRows, NewDecision, Read, Result as StoreResult, W};
+use steve_types::{
+    CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+    DecisionStatus,
+};
+
+use crate::sync::latest_checks;
+
+/// Check conclusions that represent actionable CI failures.
+pub const ACTIONABLE_FAILURE_CONCLUSIONS: [&str; 2] = ["failure", "timed_out"];
+/// Completed check conclusions that are neither passing nor actionable failure proposals.
+pub const NON_PASSING_CONCLUSIONS: [&str; 4] =
+    ["cancelled", "action_required", "stale", "startup_failure"];
+/// Cache TTL for repository-declared required status checks stored in `gh_repos.poll_state`.
+pub const REQUIRED_CHECKS_TTL_MS: i64 = 10 * 60_000;
+/// Maximum number of owner-configured `settings.required_checks` entries.
+pub const REQUIRED_CHECKS_MAX_COUNT: usize = 64;
+/// Maximum character length of one configured required check name.
+pub const REQUIRED_CHECK_NAME_MAX_CHARS: usize = 200;
+/// Maximum failing check runs whose annotations are fetched during a single sync event.
+pub const MAX_ANNOTATIONS_FETCH_PER_SYNC: usize = 10;
+/// Page size for GitHub check-run annotations requests.
+pub const ANNOTATIONS_PER_PAGE: usize = 50;
+/// Number of consecutive default-branch infrastructure failures before alerting the maintainer.
+pub const CONSECUTIVE_INFRA_ALERT_THRESHOLD: u64 = 2;
+/// `decisions.subject_type` for infrastructure rerun proposals (no repair item created).
+pub const CI_RERUN_SUBJECT: &str = "gh_ci_rerun";
+/// Number of recent settled proposals inspected when deduplicating CI cards.
+pub const CI_DEDUPE_SCAN_LIMIT: u64 = 200;
+/// Maximum characters retained in the collapsible raw-JSON details of a CI proposal card.
+pub const CI_RAW_DETAIL_MAX_CHARS: usize = 16_384;
+
+/// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckAnnotation {
+    pub path: String,
+    pub annotation_level: String,
+    pub title: String,
+    pub message: String,
+}
+
+impl CheckAnnotation {
+    /// Platform/runner annotations from GitHub Actions attach to empty path or `.github`.
+    /// Source-file annotations point to real repository files (`src/...`, `web/...`, etc.).
+    pub fn is_platform_path(&self) -> bool {
+        let p = self.path.trim();
+        p.is_empty() || p == ".github" || p.starts_with(".github/")
+    }
+
+    /// True when this annotation explicitly identifies a code error on a repository source file.
+    pub fn is_source_code_failure(&self) -> bool {
+        !self.is_platform_path() && self.annotation_level.eq_ignore_ascii_case("failure")
+    }
+}
+
+/// Parses the JSON array from `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
+pub fn parse_annotations(body: &Value) -> Vec<CheckAnnotation> {
+    body.as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|a| CheckAnnotation {
+                    path: a["path"].as_str().unwrap_or_default().trim().to_owned(),
+                    annotation_level: a["annotation_level"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned(),
+                    title: a["title"].as_str().unwrap_or_default().trim().to_owned(),
+                    message: a["message"].as_str().unwrap_or_default().trim().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Deterministic infrastructure failure cause identified from the typed rule table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfraReason {
+    RunnerNotAcquired,
+    RunnerLostCommunication,
+    RunnerShutdown,
+    RunnerMaxExecutionTime,
+    ActionsServiceError,
+    ArtifactServiceError,
+    ActionDownloadError,
+    TokenExpired,
+    GitHubUpstreamHttpError,
+}
+
+impl InfraReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RunnerNotAcquired => "runner_not_acquired",
+            Self::RunnerLostCommunication => "runner_lost_communication",
+            Self::RunnerShutdown => "runner_shutdown",
+            Self::RunnerMaxExecutionTime => "runner_max_execution_time",
+            Self::ActionsServiceError => "actions_service_error",
+            Self::ArtifactServiceError => "artifact_service_error",
+            Self::ActionDownloadError => "action_download_error",
+            Self::TokenExpired => "token_expired",
+            Self::GitHubUpstreamHttpError => "github_upstream_http_error",
+        }
+    }
+}
+
+struct InfraRule {
+    reason: InfraReason,
+    /// Canonical lowercase platform/runner phrase (matched only on platform evidence).
+    needle: &'static str,
+}
+
+/// Typed classification table for GitHub Actions runner/platform infrastructure failures.
+/// Matched exclusively against structured check output and platform annotations (never free-form
+/// guesses over arbitrary test output).
+const INFRA_RULES: &[InfraRule] = &[
+    InfraRule {
+        reason: InfraReason::RunnerNotAcquired,
+        needle: "the job was not acquired by runner",
+    },
+    InfraRule {
+        reason: InfraReason::RunnerNotAcquired,
+        needle: "failed because it was not acquired",
+    },
+    InfraRule {
+        reason: InfraReason::RunnerNotAcquired,
+        needle: "waiting for a runner to pick up this job",
+    },
+    InfraRule {
+        reason: InfraReason::RunnerLostCommunication,
+        needle: "lost communication with the server",
+    },
+    InfraRule {
+        reason: InfraReason::RunnerShutdown,
+        needle: "the runner has received a shutdown signal",
+    },
+    InfraRule {
+        reason: InfraReason::RunnerMaxExecutionTime,
+        needle: "has exceeded the maximum execution time of",
+    },
+    InfraRule {
+        reason: InfraReason::ActionsServiceError,
+        needle: "github actions service encountered an internal error",
+    },
+    InfraRule {
+        reason: InfraReason::ActionsServiceError,
+        needle: "an internal error occurred while processing your request",
+    },
+    InfraRule {
+        reason: InfraReason::ArtifactServiceError,
+        needle: "unable to download artifact",
+    },
+    InfraRule {
+        reason: InfraReason::ArtifactServiceError,
+        needle: "failed to upload artifact",
+    },
+    InfraRule {
+        reason: InfraReason::ArtifactServiceError,
+        needle: "artifact service responded",
+    },
+    InfraRule {
+        reason: InfraReason::ArtifactServiceError,
+        needle: "upload artifact failed",
+    },
+    InfraRule {
+        reason: InfraReason::ArtifactServiceError,
+        needle: "artifact download failed",
+    },
+    InfraRule {
+        reason: InfraReason::ArtifactServiceError,
+        needle: "timed out while waiting for artifact",
+    },
+    InfraRule {
+        reason: InfraReason::ActionDownloadError,
+        needle: "failed to download action",
+    },
+    InfraRule {
+        reason: InfraReason::ActionDownloadError,
+        needle: "missing download info for",
+    },
+    InfraRule {
+        reason: InfraReason::TokenExpired,
+        needle: "the token has expired",
+    },
+    InfraRule {
+        reason: InfraReason::TokenExpired,
+        needle: "github token has expired",
+    },
+    InfraRule {
+        reason: InfraReason::TokenExpired,
+        needle: "could not refresh token",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "status code 618",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "http status 618",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "returned 618",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "status code 502",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "status code 503",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "status code 504",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "http status 502",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "http status 503",
+    },
+    InfraRule {
+        reason: InfraReason::GitHubUpstreamHttpError,
+        needle: "http status 504",
+    },
+];
+
+/// Structured evidence collected for one actionable failing check.
+#[derive(Debug, Clone)]
+pub struct CheckEvidence<'a> {
+    pub check: &'a CheckRow,
+    pub output_title: Option<&'a str>,
+    pub output_summary: Option<&'a str>,
+    pub annotations: &'a [CheckAnnotation],
+}
+
+/// Deterministic classification output for a failing commit's checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiClassification {
+    pub category: CiFailureCategory,
+    pub suggested_action: CiSuggestedAction,
+    pub infra_reasons: Vec<InfraReason>,
+    pub rerun_run_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerCheckClass {
+    Infrastructure(InfraReason),
+    TimedOut,
+    CodeFailure,
+    Unknown,
+}
+
+fn match_infra_text(text: &str) -> Option<InfraReason> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    INFRA_RULES
+        .iter()
+        .find(|rule| lower.contains(rule.needle))
+        .map(|rule| rule.reason)
+}
+
+fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
+    for ann in ev.annotations {
+        if ann.is_platform_path()
+            && let Some(reason) =
+                match_infra_text(&ann.title).or_else(|| match_infra_text(&ann.message))
+        {
+            return PerCheckClass::Infrastructure(reason);
+        }
+    }
+    if let Some(reason) = match_infra_text(&ev.check.summary)
+        .or_else(|| ev.output_title.and_then(match_infra_text))
+        .or_else(|| ev.output_summary.and_then(match_infra_text))
+    {
+        return PerCheckClass::Infrastructure(reason);
+    }
+    if ev.check.conclusion.as_deref() == Some("timed_out") {
+        return PerCheckClass::TimedOut;
+    }
+    if ev
+        .annotations
+        .iter()
+        .any(CheckAnnotation::is_source_code_failure)
+    {
+        return PerCheckClass::CodeFailure;
+    }
+    PerCheckClass::Unknown
+}
+
+/// Classifies a commit's actionable failing checks deterministically.
+/// - All checks matched as infrastructure -> `Infrastructure` + `RerunFailedJobs` (if Actions `run_id`
+///   exists, else `Investigate`).
+/// - All checks `timed_out` (or mix with infrastructure) -> `Timeout` + `RerunFailedJobs` (if Actions
+///   `run_id` exists, else `Investigate`).
+/// - Any source-file failure annotation -> `CodeFailure` + `FixCode`.
+/// - Otherwise (unsure) -> `Unknown` + `FixCode` (treated as a real failure).
+pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
+    let rerun_run_ids: Vec<i64> = evidence
+        .iter()
+        .filter_map(|e| e.check.run_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if evidence.is_empty() {
+        return CiClassification {
+            category: CiFailureCategory::Unknown,
+            suggested_action: CiSuggestedAction::FixCode,
+            infra_reasons: Vec::new(),
+            rerun_run_ids,
+        };
+    }
+
+    let mut classes = Vec::with_capacity(evidence.len());
+    let mut infra_set = BTreeSet::new();
+    for ev in evidence {
+        let c = classify_one(ev);
+        if let PerCheckClass::Infrastructure(reason) = c {
+            infra_set.insert(reason);
+        }
+        classes.push(c);
+    }
+    let infra_reasons: Vec<InfraReason> = infra_set.into_iter().collect();
+    let can_rerun = !rerun_run_ids.is_empty();
+
+    if classes
+        .iter()
+        .all(|c| matches!(c, PerCheckClass::Infrastructure(_)))
+    {
+        return CiClassification {
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: if can_rerun {
+                CiSuggestedAction::RerunFailedJobs
+            } else {
+                CiSuggestedAction::Investigate
+            },
+            infra_reasons,
+            rerun_run_ids,
+        };
+    }
+
+    if classes.iter().all(|c| {
+        matches!(
+            c,
+            PerCheckClass::TimedOut | PerCheckClass::Infrastructure(_)
+        )
+    }) {
+        return CiClassification {
+            category: CiFailureCategory::Timeout,
+            suggested_action: if can_rerun {
+                CiSuggestedAction::RerunFailedJobs
+            } else {
+                CiSuggestedAction::Investigate
+            },
+            infra_reasons,
+            rerun_run_ids,
+        };
+    }
+
+    if classes
+        .iter()
+        .any(|c| matches!(c, PerCheckClass::CodeFailure))
+    {
+        return CiClassification {
+            category: CiFailureCategory::CodeFailure,
+            suggested_action: CiSuggestedAction::FixCode,
+            infra_reasons,
+            rerun_run_ids,
+        };
+    }
+
+    CiClassification {
+        category: CiFailureCategory::Unknown,
+        suggested_action: CiSuggestedAction::FixCode,
+        infra_reasons,
+        rerun_run_ids,
+    }
+}
+
+/// True when `conclusion` is an actionable CI failure (`failure` or `timed_out`).
+pub fn is_actionable_failure_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion.is_some_and(|c| ACTIONABLE_FAILURE_CONCLUSIONS.contains(&c))
+}
+
+/// True when `conclusion` is non-passing yet not an actionable failure (`cancelled`, `stale`, etc.).
+pub fn is_non_passing_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion.is_some_and(|c| NON_PASSING_CONCLUSIONS.contains(&c))
+}
+
+/// True when `c` is a completed actionable failure (`failure` or `timed_out`).
+pub fn is_actionable_failure(c: &CheckRow) -> bool {
+    c.status == "completed" && is_actionable_failure_conclusion(c.conclusion.as_deref())
+}
+
+/// True when `sha` is deterministically older than the known live branch/PR head SHA.
+pub fn is_sha_superseded(sha: &str, live_head: Option<&str>) -> bool {
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return false;
+    }
+    live_head
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|live| !live.eq_ignore_ascii_case(sha))
+}
+
+/// Filters latest check rows to repository-declared required/gate checks and any jobs running in
+/// the same GitHub Actions workflow run as a required check.
+///
+/// When `required_contexts` is `None` or empty (unprotected repository with no declared gate
+/// checks), returns all `latest` rows unchanged.
+pub fn filter_gate_checks<'a>(
+    latest: &[&'a CheckRow],
+    required_contexts: Option<&BTreeSet<String>>,
+) -> Vec<&'a CheckRow> {
+    let Some(required) = required_contexts.filter(|s| !s.is_empty()) else {
+        return latest.to_vec();
+    };
+    let required_lower: BTreeSet<String> = required
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if required_lower.is_empty() {
+        return latest.to_vec();
+    }
+    let matches_required =
+        |c: &CheckRow| required_lower.contains(&c.name.trim().to_ascii_lowercase());
+    let required_run_ids: BTreeSet<i64> = latest
+        .iter()
+        .filter(|c| matches_required(c))
+        .filter_map(|c| c.run_id)
+        .collect();
+    latest
+        .iter()
+        .copied()
+        .filter(|c| {
+            matches_required(c)
+                || c.run_id
+                    .is_some_and(|run_id| required_run_ids.contains(&run_id))
+        })
+        .collect()
+}
+
+/// Signal-level evaluation of a commit's checks under Rules ② and ⑤.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalCheckOutcome<'a> {
+    /// No eligible checks present yet.
+    None,
+    /// At least one eligible check is still queued/in_progress.
+    Pending,
+    /// All eligible checks completed without `failure`/`timed_out`, but at least one was
+    /// `cancelled`/`action_required`/`stale` — neither `check_failed` nor `check_passed`.
+    CancelledOrNeutral,
+    /// All eligible checks completed with `success`/`skipped`/`neutral`.
+    Passed,
+    /// All eligible checks completed and at least one ended with `failure` or `timed_out`.
+    Failed { failing: Vec<&'a CheckRow> },
+}
+
+/// Evaluates `rows` for signal emission after applying:
+/// - latest-run superseding per `(kind, name)`;
+/// - Rule ⑤ required/gate check scoping (when declared);
+/// - Rule ② actionable failure filtering (`failure` / `timed_out` only).
+pub fn evaluate_checks_for_signal<'a>(
+    rows: &'a [CheckRow],
+    required_contexts: Option<&BTreeSet<String>>,
+) -> SignalCheckOutcome<'a> {
+    let latest = latest_checks(rows);
+    let scoped = filter_gate_checks(&latest, required_contexts);
+    if scoped.is_empty() {
+        return SignalCheckOutcome::None;
+    }
+    if scoped.iter().any(|c| c.status != "completed") {
+        return SignalCheckOutcome::Pending;
+    }
+    let failing: Vec<&CheckRow> = scoped
+        .iter()
+        .copied()
+        .filter(|c| is_actionable_failure(c))
+        .collect();
+    if !failing.is_empty() {
+        return SignalCheckOutcome::Failed { failing };
+    }
+    if scoped
+        .iter()
+        .any(|c| is_non_passing_conclusion(c.conclusion.as_deref()))
+    {
+        return SignalCheckOutcome::CancelledOrNeutral;
+    }
+    SignalCheckOutcome::Passed
+}
+
+/// Extracts required status check context names from `GET /repos/{o}/{r}/rules/branches/{b}`.
+pub fn parse_rulesets_required_checks(body: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(rules) = body.as_array() else {
+        return out;
+    };
+    for rule in rules {
+        if rule["type"].as_str() != Some("required_status_checks") {
+            continue;
+        }
+        if let Some(checks) = rule["parameters"]["required_status_checks"].as_array() {
+            for check in checks {
+                if let Some(ctx) = check["context"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.insert(ctx.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts required status check context names from `GET /repos/{o}/{r}/branches/{b}`.
+pub fn parse_branch_protection_required_checks(body: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let prot = &body["protection"];
+    if prot["enabled"].as_bool() != Some(true) {
+        return out;
+    }
+    let rsc = &prot["required_status_checks"];
+    if let Some(contexts) = rsc["contexts"].as_array() {
+        for ctx in contexts {
+            if let Some(name) = ctx.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(name.to_owned());
+            }
+        }
+    }
+    if let Some(checks) = rsc["checks"].as_array() {
+        for check in checks {
+            if let Some(name) = check["context"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// True when cached GitHub required checks for `branch` are missing or older than
+/// [`REQUIRED_CHECKS_TTL_MS`].
+pub fn required_checks_stale(poll_state: &Value, branch: &str, now: i64) -> bool {
+    let entry = &poll_state["required_checks"][branch];
+    match entry["fetched_at"].as_i64() {
+        Some(ts) => now.saturating_sub(ts) >= REQUIRED_CHECKS_TTL_MS,
+        None => true,
+    }
+}
+
+/// Persists fetched GitHub required check contexts for `branch` inside `gh_repos.poll_state`.
+pub fn store_required_checks(
+    poll_state: &mut Value,
+    branch: &str,
+    contexts: &BTreeSet<String>,
+    now: i64,
+) {
+    if !poll_state.is_object() {
+        *poll_state = json!({});
+    }
+    if !poll_state["required_checks"].is_object() {
+        poll_state["required_checks"] = json!({});
+    }
+    let list: Vec<&str> = contexts.iter().map(String::as_str).collect();
+    poll_state["required_checks"][branch] = json!({
+        "contexts": list,
+        "fetched_at": now,
+    });
+}
+
+/// Returns the union of cached GitHub required checks for `branch` and owner-configured
+/// `settings.required_checks`.
+pub fn effective_required_checks(
+    poll_state: &Value,
+    settings_required: &[String],
+    branch: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(arr) = poll_state["required_checks"][branch]["contexts"].as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(s.to_owned());
+            }
+        }
+    }
+    for s in settings_required {
+        let t = s.trim();
+        if !t.is_empty() {
+            out.insert(t.to_owned());
+        }
+    }
+    out
+}
+
+/// Stores or removes the latest known GitHub assignees for an open PR inside `gh_repos.poll_state`.
+pub fn update_pr_assignees_in_poll_state(
+    poll_state: &mut Value,
+    pr_id: &str,
+    is_open: bool,
+    assignees: &[String],
+) -> bool {
+    if !poll_state.is_object() {
+        *poll_state = json!({});
+    }
+    let clean: Vec<String> = assignees
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !is_open || clean.is_empty() {
+        return poll_state
+            .get_mut("pr_assignees")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.remove(pr_id))
+            .is_some();
+    }
+    if !poll_state["pr_assignees"].is_object() {
+        poll_state["pr_assignees"] = json!({});
+    }
+    let next = json!(clean);
+    if poll_state["pr_assignees"][pr_id] == next {
+        return false;
+    }
+    poll_state["pr_assignees"][pr_id] = next;
+    true
+}
+
+/// Reads stored GitHub assignees for `pr_id` from `gh_repos.poll_state`.
+pub fn pr_assignees_from_poll_state(poll_state: &Value, pr_id: &str) -> Vec<String> {
+    poll_state["pr_assignees"][pr_id]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Records the latest observed live head SHA for the repository's default branch.
+pub fn update_default_branch_head(poll_state: &mut Value, sha: &str) -> bool {
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return false;
+    }
+    if !poll_state.is_object() {
+        *poll_state = json!({});
+    }
+    if poll_state["default_branch_head_sha"].as_str() == Some(sha) {
+        return false;
+    }
+    poll_state["default_branch_head_sha"] = json!(sha);
+    true
+}
+
+/// Returns the cached live head SHA for the repository's default branch, if previously observed.
+pub fn cached_default_branch_head(poll_state: &Value) -> Option<&str> {
+    poll_state["default_branch_head_sha"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Tracks consecutive infrastructure failures on the default branch.
+/// Returns `Some(streak_count)` when a new infrastructure failure brings the streak to at least
+/// [`CONSECUTIVE_INFRA_ALERT_THRESHOLD`], or `None` otherwise.
+pub fn record_default_branch_infra_streak(
+    poll_state: &mut Value,
+    branch: &str,
+    attempt_key: &str,
+    is_infra_failure: bool,
+    reset_to_zero: bool,
+) -> (bool, Option<u64>) {
+    if !poll_state.is_object() {
+        *poll_state = json!({});
+    }
+    let key = "default_branch_infra_streak";
+    if reset_to_zero {
+        let had = poll_state[key]["count"].as_u64().unwrap_or(0) > 0;
+        if had {
+            poll_state[key] = json!({ "branch": branch, "count": 0, "last_key": "" });
+        }
+        return (had, None);
+    }
+    if !is_infra_failure {
+        return (false, None);
+    }
+    let prev_branch = poll_state[key]["branch"].as_str().unwrap_or_default();
+    let prev_last = poll_state[key]["last_key"].as_str().unwrap_or_default();
+    if prev_branch == branch && prev_last == attempt_key {
+        return (false, None);
+    }
+    let prev_count = if prev_branch == branch {
+        poll_state[key]["count"].as_u64().unwrap_or(0)
+    } else {
+        0
+    };
+    let next_count = prev_count.saturating_add(1);
+    poll_state[key] = json!({
+        "branch": branch,
+        "count": next_count,
+        "last_key": attempt_key,
+    });
+    let alert = (next_count >= CONSECUTIVE_INFRA_ALERT_THRESHOLD).then_some(next_count);
+    (true, alert)
+}
+
+/// Deterministic owner of a PR whose CI checks failed (Rule ④).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CiFailureOwner {
+    /// PR is owned by a Steve item (`gh_prs.item_id` or active `item_delivery_refs`).
+    Item { item_id: String },
+    /// PR is already owned by the workspace owner, an external implementation lane, explicit PR
+    /// assignees, or draft WIP author — never open a new proposal item.
+    External { owner: String, notify_owner: bool },
+    /// No owner (default branch failure or unassigned external PR).
+    None,
+}
+
+/// Resolves the deterministic owner of `pr` (Rule ④).
+pub fn resolve_pr_owner(
+    c: &mut impl Read,
+    repo: &RepoRow,
+    pr: &PrRow,
+) -> StoreResult<CiFailureOwner> {
+    if let Some(item_id) = pr.item_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Ok(CiFailureOwner::Item {
+            item_id: item_id.to_owned(),
+        });
+    }
+    if let Some(item_id) = steve_store::item_delivery::active_item_for_pr(
+        c,
+        &repo.workspace_id,
+        &repo.full_name,
+        pr.number,
+    )? {
+        return Ok(CiFailureOwner::Item { item_id });
+    }
+    if pr.opened_by == "me" {
+        let owner = if pr.author_login.trim().is_empty() {
+            "owner".to_owned()
+        } else {
+            pr.author_login.clone()
+        };
+        return Ok(CiFailureOwner::External {
+            owner,
+            notify_owner: true,
+        });
+    }
+    let assignees = pr_assignees_from_poll_state(&repo.poll_state, &pr.id);
+    if !assignees.is_empty() {
+        let mut notify = false;
+        for login in &assignees {
+            if steve_store::accounts::is_user_handle(c, &repo.workspace_id, login)? {
+                notify = true;
+                break;
+            }
+        }
+        return Ok(CiFailureOwner::External {
+            owner: assignees.join(", "),
+            notify_owner: notify,
+        });
+    }
+    if pr.draft {
+        let owner = if pr.author_login.trim().is_empty() {
+            "draft".to_owned()
+        } else {
+            pr.author_login.clone()
+        };
+        return Ok(CiFailureOwner::External {
+            owner,
+            notify_owner: false,
+        });
+    }
+    Ok(CiFailureOwner::None)
+}
+
+/// Builds a typed [`DecisionPrompt::CiFailureProposal`] from structured GitHub sync data.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ci_failure_prompt(
+    repo: &str,
+    target: CiFailureTarget,
+    head_sha: &str,
+    url: &str,
+    failing: &[&CheckRow],
+    classification: &CiClassification,
+) -> DecisionPrompt {
+    let failed = failing
+        .iter()
+        .map(|c| CiFailedCheck {
+            name: c.name.clone(),
+            conclusion: c.conclusion.clone(),
+            url: (!c.url.trim().is_empty()).then(|| c.url.clone()),
+        })
+        .collect();
+    let mut prompt = DecisionPrompt::CiFailureProposal {
+        repo: repo.to_owned(),
+        target,
+        head_sha: (!head_sha.trim().is_empty()).then(|| head_sha.to_owned()),
+        url: (!url.trim().is_empty()).then(|| url.to_owned()),
+        failed,
+        category: classification.category,
+        suggested_action: classification.suggested_action,
+        configured_goal: None,
+    };
+    steve_modules::outbound::strip_decision_prompt_fences(&mut prompt);
+    prompt
+}
+
+/// Merges two clean JSON payloads for a deduplicated CI failure decision card (no untrusted fences).
+pub fn merge_ci_draft_json(
+    existing_draft: &str,
+    incoming_draft: &Value,
+    merged_prompt: &DecisionPrompt,
+) -> String {
+    let mut base: Map<String, Value> = serde_json::from_str::<Value>(existing_draft)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(inc) = incoming_draft.as_object() {
+        for (k, v) in inc {
+            if k == "run_ids" {
+                let mut ids = BTreeSet::new();
+                for src in [base.get("run_ids"), Some(v)] {
+                    if let Some(arr) = src.and_then(Value::as_array) {
+                        for n in arr.iter().filter_map(Value::as_i64) {
+                            ids.insert(n);
+                        }
+                    }
+                }
+                base.insert("run_ids".into(), json!(ids.into_iter().collect::<Vec<_>>()));
+            } else if k == "infra_reasons" {
+                let mut reasons = BTreeSet::new();
+                for src in [base.get("infra_reasons"), Some(v)] {
+                    if let Some(arr) = src.and_then(Value::as_array) {
+                        for r in arr.iter().filter_map(Value::as_str) {
+                            reasons.insert(r.to_owned());
+                        }
+                    }
+                }
+                base.insert(
+                    "infra_reasons".into(),
+                    json!(reasons.into_iter().collect::<Vec<_>>()),
+                );
+            } else if k == "failed" {
+                // Keep rich entries merged by check name (preserving job_id/url/conclusion).
+                let mut by_name: Vec<Value> = base
+                    .get("failed")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(arr) = v.as_array() {
+                    for entry in arr {
+                        let Some(name) = entry["name"].as_str().map(str::trim) else {
+                            continue;
+                        };
+                        if let Some(slot) = by_name.iter_mut().find(|e| {
+                            e["name"]
+                                .as_str()
+                                .is_some_and(|n| n.trim().eq_ignore_ascii_case(name))
+                        }) {
+                            *slot = entry.clone();
+                        } else {
+                            by_name.push(entry.clone());
+                        }
+                    }
+                }
+                base.insert("failed".into(), Value::Array(by_name));
+            } else {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let DecisionPrompt::CiFailureProposal {
+        category,
+        suggested_action,
+        ..
+    } = merged_prompt
+    {
+        base.insert("category".into(), json!(category));
+        base.insert("suggested_action".into(), json!(suggested_action));
+    }
+    let pretty = serde_json::to_string_pretty(&Value::Object(base))
+        .unwrap_or_else(|_| incoming_draft.to_string());
+    pretty.chars().take(CI_RAW_DETAIL_MAX_CHARS).collect()
+}
+
+/// Opens or merges an infrastructure rerun proposal card (`subject_type = "gh_ci_rerun"`)
+/// keyed by `(repo, target, head_sha)` (Rules ① and ③).
+///
+/// - If an open card already exists for the same `(repo, target, head_sha)`, merges the new checks
+///   and `run_ids` into it in place.
+/// - If the owner already rejected (`no`) or dismissed the card for this exact commit, suppresses
+///   re-opening.
+/// - If a previous card was approved (`yes`, rerun executed) and a new failing run arrived, opens a
+///   fresh card keyed by the new `fail_key`.
+pub fn open_or_merge_ci_rerun_decision(
+    tx: &mut W<'_>,
+    repo: &RepoRow,
+    prompt: &DecisionPrompt,
+    draft_payload: &Value,
+    fail_key: &str,
+) -> StoreResult<Option<String>> {
+    let Some(dedupe_key) = prompt.ci_failure_dedupe_key() else {
+        return Ok(None);
+    };
+    let existing_rows = steve_store::decision_repo::recent_templated_proposals(
+        tx,
+        &repo.workspace_id,
+        CI_RERUN_SUBJECT,
+        CI_DEDUPE_SCAN_LIMIT,
+    )?;
+    let matching: Vec<_> = existing_rows
+        .into_iter()
+        .filter(|d| {
+            d.subject_id == dedupe_key
+                || d.question_template
+                    .as_ref()
+                    .and_then(DecisionPrompt::ci_failure_dedupe_key)
+                    .as_deref()
+                    == Some(dedupe_key.as_str())
+        })
+        .collect();
+
+    if let Some(open) = matching.iter().find(|d| d.status == DecisionStatus::Open) {
+        let merged_prompt = open
+            .question_template
+            .as_ref()
+            .and_then(|prev| prev.merge_ci_failure(prompt))
+            .unwrap_or_else(|| prompt.clone());
+        let merged_draft = merge_ci_draft_json(&open.draft, draft_payload, &merged_prompt);
+        DecisionRows(tx).update_template_and_draft(
+            &open.id,
+            &merged_prompt,
+            &merged_draft,
+            &open.options,
+        )?;
+        return Ok(Some(open.id.clone()));
+    }
+
+    // If the owner explicitly rejected or dismissed a rerun card for this exact SHA, do not spam
+    // another card for the same commit.
+    let suppressed = matching.iter().any(|d| {
+        d.status == DecisionStatus::Dismissed
+            || (d.status == DecisionStatus::Resolved && d.result["choice"].as_str() == Some("no"))
+    });
+    if suppressed {
+        return Ok(None);
+    }
+
+    let settled = steve_store::decision_repo::settled_count(
+        tx,
+        &repo.workspace_id,
+        CI_RERUN_SUBJECT,
+        &dedupe_key,
+        "propose",
+    )?;
+    let pretty_draft: String = serde_json::to_string_pretty(draft_payload)
+        .unwrap_or_else(|_| draft_payload.to_string())
+        .chars()
+        .take(CI_RAW_DETAIL_MAX_CHARS)
+        .collect();
+    let d = DecisionRows(tx).open(&NewDecision {
+        workspace_id: repo.workspace_id.clone(),
+        kind: "propose".into(),
+        subject_type: CI_RERUN_SUBJECT.into(),
+        subject_id: dedupe_key,
+        item_id: None,
+        session_id: None,
+        question: String::new(),
+        question_template: Some(prompt.clone()),
+        draft: Some(pretty_draft),
+        options: Some(vec!["yes".into(), "no".into()]),
+        requested_by: "steve".into(),
+        source: Some(steve_store::DecisionSource::Revision {
+            revision: format!("ci_rerun:{settled}:{fail_key}"),
+        }),
+        wait: None,
+    })?;
+    Ok(Some(d.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(
+        name: &str,
+        ext: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        run_id: Option<i64>,
+    ) -> CheckRow {
+        CheckRow {
+            repo_id: "ghr_1".into(),
+            workspace_id: "default".into(),
+            head_sha: "abc1234".into(),
+            kind: "check_run".into(),
+            ext_id: ext.into(),
+            name: name.into(),
+            status: status.into(),
+            conclusion: conclusion.map(String::from),
+            url: format!(
+                "https://github.com/acme/widget/actions/runs/{}/job/{ext}",
+                run_id.unwrap_or(1)
+            ),
+            run_id,
+            job_id: run_id.map(|_| ext.parse().unwrap_or(1)),
+            summary: String::new(),
+            started: None,
+            completed: None,
+            updated: 0,
+        }
+    }
+
+    #[test]
+    fn rule2_only_failure_and_timed_out_are_actionable() {
+        let ok = check("build", "1", "completed", Some("success"), Some(10));
+        let cancelled = check("lint", "2", "completed", Some("cancelled"), Some(10));
+        let skipped = check("docs", "3", "completed", Some("skipped"), Some(10));
+        let failed = check("test", "4", "completed", Some("failure"), Some(10));
+        let timed_out = check("e2e", "5", "completed", Some("timed_out"), Some(10));
+
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok.clone(), cancelled.clone()], None),
+            SignalCheckOutcome::CancelledOrNeutral
+        );
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok.clone(), skipped.clone()], None),
+            SignalCheckOutcome::Passed
+        );
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok.clone(), cancelled.clone(), failed.clone()], None),
+            SignalCheckOutcome::Failed {
+                failing: vec![&failed]
+            }
+        );
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok, timed_out.clone()], None),
+            SignalCheckOutcome::Failed {
+                failing: vec![&timed_out]
+            }
+        );
+        assert!(is_sha_superseded("aaa111", Some("bbb222")));
+        assert!(!is_sha_superseded("aaa111", Some("AAA111")));
+        assert!(!is_sha_superseded("aaa111", None));
+    }
+
+    #[test]
+    fn rule5_gate_filter_includes_required_and_same_workflow_deps_but_ignores_non_gate() {
+        let mut req = BTreeSet::new();
+        req.insert("CI Gate".to_owned());
+
+        let copilot = check("Copilot", "1", "completed", Some("failure"), None);
+        let optional_wf = check(
+            "nightly-bench",
+            "2",
+            "completed",
+            Some("failure"),
+            Some(999),
+        );
+        let dep_job = check("rust-test", "3", "completed", Some("failure"), Some(500));
+        let gate_ok = check("CI Gate", "4", "completed", Some("success"), Some(500));
+        let gate_fail = check("CI Gate", "5", "completed", Some("failure"), Some(500));
+
+        // Only non-gate check failed before gate reported -> None (no false failure)
+        assert_eq!(
+            evaluate_checks_for_signal(&[copilot.clone(), optional_wf.clone()], Some(&req)),
+            SignalCheckOutcome::None
+        );
+        // Gate passed while Copilot + optional workflow failed -> Passed (ignored!)
+        assert_eq!(
+            evaluate_checks_for_signal(
+                &[copilot.clone(), optional_wf.clone(), gate_ok],
+                Some(&req)
+            ),
+            SignalCheckOutcome::Passed
+        );
+        // Same-workflow dependency failed + gate failed -> includes both gate & dep, excludes Copilot/optional
+        assert_eq!(
+            evaluate_checks_for_signal(
+                &[copilot, optional_wf, dep_job.clone(), gate_fail.clone()],
+                Some(&req)
+            ),
+            SignalCheckOutcome::Failed {
+                failing: vec![&gate_fail, &dep_job]
+            }
+        );
+    }
+
+    #[test]
+    fn rule5_parses_rulesets_and_branch_protection() {
+        let rulesets = json!([
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [
+                        { "context": "CI Gate", "integration_id": 15368 },
+                        { "context": "lint", "integration_id": null }
+                    ]
+                }
+            },
+            { "type": "pull_request", "parameters": {} }
+        ]);
+        let parsed = parse_rulesets_required_checks(&rulesets);
+        assert!(parsed.contains("CI Gate"));
+        assert!(parsed.contains("lint"));
+        assert_eq!(parsed.len(), 2);
+
+        let branch = json!({
+            "name": "main",
+            "protection": {
+                "enabled": true,
+                "required_status_checks": {
+                    "contexts": ["build", "test"]
+                }
+            }
+        });
+        let prot = parse_branch_protection_required_checks(&branch);
+        assert!(prot.contains("build"));
+        assert!(prot.contains("test"));
+        assert_eq!(prot.len(), 2);
+    }
+
+    #[test]
+    fn rule3_typed_infra_classifier_distinguishes_infra_code_and_unknown() {
+        let runner_row = check("macos-test", "10", "completed", Some("failure"), Some(700));
+        let runner_ann = [CheckAnnotation {
+            path: ".github".into(),
+            annotation_level: "failure".into(),
+            title: String::new(),
+            message:
+                "The job was not acquired by Runner of type hosted even after multiple attempts"
+                    .into(),
+        }];
+        let res = classify_ci_failure(&[CheckEvidence {
+            check: &runner_row,
+            output_title: None,
+            output_summary: None,
+            annotations: &runner_ann,
+        }]);
+        assert_eq!(res.category, CiFailureCategory::Infrastructure);
+        assert_eq!(res.suggested_action, CiSuggestedAction::RerunFailedJobs);
+        assert_eq!(res.infra_reasons, vec![InfraReason::RunnerNotAcquired]);
+        assert_eq!(res.rerun_run_ids, vec![700]);
+
+        // GitHub 618 download / artifact service error
+        let dl_row = check("build", "11", "completed", Some("failure"), Some(701));
+        let dl_ann = [CheckAnnotation {
+            path: ".github/workflows/ci.yml".into(),
+            annotation_level: "failure".into(),
+            title: String::new(),
+            message: "Failed to download action: received HTTP status 618".into(),
+        }];
+        let dl_res = classify_ci_failure(&[CheckEvidence {
+            check: &dl_row,
+            output_title: None,
+            output_summary: None,
+            annotations: &dl_ann,
+        }]);
+        assert_eq!(dl_res.category, CiFailureCategory::Infrastructure);
+        assert_eq!(dl_res.suggested_action, CiSuggestedAction::RerunFailedJobs);
+
+        // Source code error mentioning "status code 502" inside a repo source file is NOT infra!
+        let code_row = check("unit-test", "12", "completed", Some("failure"), Some(702));
+        let code_ann = [CheckAnnotation {
+            path: "src/client.rs".into(),
+            annotation_level: "failure".into(),
+            title: "assertion failed".into(),
+            message: "expected status code 502, got 200".into(),
+        }];
+        let code_res = classify_ci_failure(&[CheckEvidence {
+            check: &code_row,
+            output_title: None,
+            output_summary: None,
+            annotations: &code_ann,
+        }]);
+        assert_eq!(code_res.category, CiFailureCategory::CodeFailure);
+        assert_eq!(code_res.suggested_action, CiSuggestedAction::FixCode);
+
+        // Mixed infra + unknown -> real failure wins (Unknown + FixCode)
+        let unknown_row = check("clippy", "13", "completed", Some("failure"), Some(700));
+        let mixed = classify_ci_failure(&[
+            CheckEvidence {
+                check: &runner_row,
+                output_title: None,
+                output_summary: None,
+                annotations: &runner_ann,
+            },
+            CheckEvidence {
+                check: &unknown_row,
+                output_title: None,
+                output_summary: None,
+                annotations: &[],
+            },
+        ]);
+        assert_eq!(mixed.category, CiFailureCategory::Unknown);
+        assert_eq!(mixed.suggested_action, CiSuggestedAction::FixCode);
+
+        // Unsure / no evidence -> Unknown + FixCode
+        let unsure = classify_ci_failure(&[CheckEvidence {
+            check: &unknown_row,
+            output_title: None,
+            output_summary: None,
+            annotations: &[],
+        }]);
+        assert_eq!(unsure.category, CiFailureCategory::Unknown);
+        assert_eq!(unsure.suggested_action, CiSuggestedAction::FixCode);
+    }
+
+    #[test]
+    fn rule3_consecutive_default_branch_infra_streak_alerts_and_resets() {
+        let mut st = json!({});
+        assert_eq!(
+            record_default_branch_infra_streak(&mut st, "main", "sha1:10", true, false),
+            (true, None)
+        );
+        // Same attempt replayed does not double-count.
+        assert_eq!(
+            record_default_branch_infra_streak(&mut st, "main", "sha1:10", true, false),
+            (false, None)
+        );
+        // Second consecutive infra failure alerts maintainer.
+        assert_eq!(
+            record_default_branch_infra_streak(&mut st, "main", "sha2:11", true, false),
+            (true, Some(2))
+        );
+        // Passing resets streak.
+        assert_eq!(
+            record_default_branch_infra_streak(&mut st, "main", "sha3:ok", false, true),
+            (true, None)
+        );
+        assert_eq!(
+            record_default_branch_infra_streak(&mut st, "main", "sha4:12", true, false),
+            (true, None)
+        );
+    }
+
+    fn temp_store() -> (tempfile::TempDir, steve_store::Store) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            steve_store::Store::open(dir.path().join("test.sqlite3"), steve_store::NoPublisher)
+                .expect("open store");
+        (dir, store)
+    }
+
+    fn sample_repo() -> RepoRow {
+        RepoRow {
+            id: "ghr_1".into(),
+            workspace_id: "default".into(),
+            connection_id: "conn_1".into(),
+            gh_id: 1,
+            owner: "acme".into(),
+            name: "widget".into(),
+            full_name: "acme/widget".into(),
+            default_branch: "main".into(),
+            private: true,
+            project_id: None,
+            ingest: "app".into(),
+            hook_id: None,
+            last_delivery: None,
+            poll_state: json!({}),
+            settings: json!({}),
+            enabled: true,
+            revision: 1,
+            created: 1,
+            updated: 1,
+        }
+    }
+
+    fn sample_pr(number: i64, opened_by: &str, item_id: Option<&str>, draft: bool) -> PrRow {
+        PrRow {
+            id: format!("ghp_{number}"),
+            workspace_id: "default".into(),
+            repo_id: "ghr_1".into(),
+            number,
+            gh_id: number * 10,
+            title: format!("PR #{number}"),
+            url: format!("https://github.com/acme/widget/pull/{number}"),
+            state: "open".into(),
+            draft,
+            head_ref: format!("feat/{number}"),
+            head_sha: "deadbeef".into(),
+            base_ref: "main".into(),
+            author_login: "alice".into(),
+            author_account_id: None,
+            opened_by: opened_by.into(),
+            body_excerpt: String::new(),
+            checks_state: "failure".into(),
+            review_state: "none".into(),
+            mergeable: None,
+            item_id: item_id.map(str::to_owned),
+            link_source: None,
+            created: 1,
+            updated: 1,
+            merged_at: None,
+            closed_at: None,
+        }
+    }
+
+    #[test]
+    fn rule1_and_rule3_rerun_decision_dedupes_merges_and_respects_rejection() {
+        let (_dir, store) = temp_store();
+        let repo = sample_repo();
+        let prompt_1 = DecisionPrompt::CiFailureProposal {
+            repo: "acme/widget".into(),
+            target: CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+            head_sha: Some("aaa111".into()),
+            url: Some("https://github.com/acme/widget/commit/aaa111".into()),
+            failed: vec![CiFailedCheck {
+                name: "macos-1".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            }],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+        let payload_1 = json!({
+            "repo_id": "ghr_1",
+            "run_ids": [501],
+            "infra_reasons": ["runner_not_acquired"],
+            "failed": [{"name": "macos-1", "conclusion": "failure", "run_id": 501}]
+        });
+
+        let id1 = store
+            .write(|tx| open_or_merge_ci_rerun_decision(tx, &repo, &prompt_1, &payload_1, "10"))
+            .unwrap()
+            .expect("first rerun card");
+
+        // Second failing shard on the SAME (repo, main, aaa111) merges into the SAME open card.
+        let prompt_2 = DecisionPrompt::CiFailureProposal {
+            repo: "acme/widget".into(),
+            target: CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+            head_sha: Some("aaa111".into()),
+            url: Some("https://github.com/acme/widget/commit/aaa111".into()),
+            failed: vec![CiFailedCheck {
+                name: "macos-2".into(),
+                conclusion: Some("timed_out".into()),
+                url: None,
+            }],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+        let payload_2 = json!({
+            "repo_id": "ghr_1",
+            "run_ids": [502],
+            "infra_reasons": ["artifact_service_error"],
+            "failed": [{"name": "macos-2", "conclusion": "timed_out", "run_id": 502}]
+        });
+        let id2 = store
+            .write(|tx| open_or_merge_ci_rerun_decision(tx, &repo, &prompt_2, &payload_2, "10,11"))
+            .unwrap()
+            .expect("merged rerun card");
+        assert_eq!(id2, id1);
+
+        let card = store.decisions().get(&id1).unwrap().expect("card");
+        assert_eq!(card.revision, 2);
+        let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = card.question_template else {
+            panic!("expected CiFailureProposal");
+        };
+        assert_eq!(failed.len(), 2);
+        let draft: Value = serde_json::from_str(&card.draft).unwrap();
+        assert_eq!(draft["run_ids"], json!([501, 502]));
+
+        // Rejecting the card suppresses any further rerun card for the exact same SHA.
+        store
+            .decisions()
+            .resolve(
+                &id1,
+                &json!({"choice": "no"}),
+                steve_store::decision_repo::DecisionChange::Resolve,
+                None,
+            )
+            .unwrap();
+        let id3 = store
+            .write(|tx| {
+                open_or_merge_ci_rerun_decision(tx, &repo, &prompt_2, &payload_2, "10,11,12")
+            })
+            .unwrap();
+        assert_eq!(id3, None, "rejected SHA must stay suppressed");
+    }
+
+    #[test]
+    fn rule4_resolves_item_delivery_ref_owner_lane_assignees_and_draft() {
+        let (_dir, store) = temp_store();
+        let mut repo = sample_repo();
+
+        // 1. Linked item_id -> Item
+        let pr_linked = sample_pr(1, "other", Some("ST-42"), false);
+        assert_eq!(
+            store
+                .read(|r| resolve_pr_owner(r, &repo, &pr_linked))
+                .unwrap(),
+            CiFailureOwner::Item {
+                item_id: "ST-42".into()
+            }
+        );
+
+        // 2. Active item_delivery_refs match even when gh_prs.item_id is None -> Item
+        let item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Fix feature".into(),
+                    goal: "Ship PR #2".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                },
+            )
+            .unwrap()
+            .expect("created item");
+        store
+            .write(|w| {
+                let scope = steve_store::item_delivery::scope(w, &item.id)?;
+                let decl = steve_store::item_delivery::DeliveryDeclaration {
+                    item: &item.id,
+                    cycle: item.cycle,
+                    expected_revision: item.cas_revision,
+                    scope,
+                    refs: &[steve_types::DeliveryRef {
+                        repository: "acme/widget".into(),
+                        number: 2,
+                        target: "main".into(),
+                        head: "deadbeef".into(),
+                        base: Some("cafebabe".into()),
+                        required: true,
+                    }],
+                };
+                steve_store::item_delivery::declare(w, "default", "owner", &decl)
+            })
+            .unwrap();
+        let pr_delivery = sample_pr(2, "other", None, false);
+        assert_eq!(
+            store
+                .read(|r| resolve_pr_owner(r, &repo, &pr_delivery))
+                .unwrap(),
+            CiFailureOwner::Item {
+                item_id: item.id.clone()
+            }
+        );
+
+        // 3. opened_by == "me" (owner or external implementation lane) -> External(notify=true)
+        let pr_me = sample_pr(3, "me", None, false);
+        assert_eq!(
+            store.read(|r| resolve_pr_owner(r, &repo, &pr_me)).unwrap(),
+            CiFailureOwner::External {
+                owner: "alice".into(),
+                notify_owner: true
+            }
+        );
+
+        // 4. Explicit GitHub assignees -> External
+        let pr_assigned = sample_pr(4, "other", None, false);
+        update_pr_assignees_in_poll_state(
+            &mut repo.poll_state,
+            &pr_assigned.id,
+            true,
+            &["lane-bot".into()],
+        );
+        assert_eq!(
+            store
+                .read(|r| resolve_pr_owner(r, &repo, &pr_assigned))
+                .unwrap(),
+            CiFailureOwner::External {
+                owner: "lane-bot".into(),
+                notify_owner: false
+            }
+        );
+
+        // 5. Draft PR -> External(notify=false)
+        let pr_draft = sample_pr(5, "other", None, true);
+        assert_eq!(
+            store
+                .read(|r| resolve_pr_owner(r, &repo, &pr_draft))
+                .unwrap(),
+            CiFailureOwner::External {
+                owner: "alice".into(),
+                notify_owner: false
+            }
+        );
+
+        // 6. Unassigned non-draft third-party PR -> None
+        let pr_other = sample_pr(6, "other", None, false);
+        assert_eq!(
+            store
+                .read(|r| resolve_pr_owner(r, &repo, &pr_other))
+                .unwrap(),
+            CiFailureOwner::None
+        );
+    }
+}

@@ -322,6 +322,7 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/{o}/{r}", get(get_repo))
         .route("/repos/{o}/{r}/branches", get(list_branches))
         .route("/repos/{o}/{r}/branches/{*b}", get(get_branch))
+        .route("/repos/{o}/{r}/rules/branches/{*b}", get(branch_rules))
         .route("/repos/{o}/{r}/pulls", get(list_pulls).post(create_pull))
         .route("/repos/{o}/{r}/pulls/{n}", get(get_pull))
         .route("/repos/{o}/{r}/compare/{range}", get(get_compare))
@@ -336,6 +337,10 @@ pub fn router(state: AppState) -> Router {
             get(list_comments).post(create_comment),
         )
         .route("/repos/{o}/{r}/commits/{sha}/check-runs", get(check_runs))
+        .route(
+            "/repos/{o}/{r}/check-runs/{id}/annotations",
+            get(check_run_annotations),
+        )
         .route(
             "/repos/{o}/{r}/commits/{sha}/check-suites",
             get(check_suites),
@@ -532,6 +537,46 @@ async fn get_branch(
         .cloned()
         .ok_or_else(|| ApiError::new(404, "Branch not found"))?;
     ok(200, branch_json(&w, &full, &b, &sha))
+}
+
+async fn branch_rules(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, b)): Path<(String, String, String)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    let contexts = w.branch_rules.get(&(full, b)).cloned().unwrap_or_default();
+    if contexts.is_empty() {
+        return ok(200, json!([]));
+    }
+    let checks: Vec<Value> = contexts
+        .into_iter()
+        .map(|ctx| json!({"context": ctx, "integration_id": 15368}))
+        .collect();
+    ok(
+        200,
+        json!([{
+            "type": "required_status_checks",
+            "parameters": {
+                "strict_required_status_checks_policy": true,
+                "required_status_checks": checks
+            }
+        }]),
+    )
+}
+
+async fn check_run_annotations(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, id)): Path<(String, String, u64)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let _full = repo(&w, &p, &o, &r)?.full_name();
+    let list = w.check_annotations.get(&id).cloned().unwrap_or_default();
+    ok(200, Value::Array(list))
 }
 
 /// `GET /repos/{o}/{r}/git/ref/heads/{branch}`: one branch and its commit. When `{branch}` does
