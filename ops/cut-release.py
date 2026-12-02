@@ -3,7 +3,8 @@
 
   cut-release.py next [--branch B] [--range A..B] [--offline]
   cut-release.py cut [--branch B] [--dry-run] [--range A..B] [--offline]
-                     [--version X.Y.Z --reason WHY] [--ci-wait S | --skip-ci]
+                     [--version X.Y.Z --reason WHY]
+                     [--ci-wait S [--ci-appear S] | --skip-ci]
   cut-release.py lint [--base REF] [--head REF] [--range A..B]
                       [--pr-title TITLE] [--pr-body FILE] [--github-event PATH]
 
@@ -122,7 +123,8 @@ CI_WAIT = 45 * 60
 CI_POLL = 30
 MERGE_TRIES = 3  # a merge refused because the target moved at that very moment is tried again
 MERGE_RETRY = 5
-CI_APPEAR = 180  # a push's run shows up within seconds; one that never does is no run
+CI_APPEAR = 300  # wait for GitHub Actions to schedule a push/PR run even under platform webhook lag
+CI_APPEAR_RETRIES = 1  # close+reopen the same release PR once before giving up on a missing PR run
 # where gh is when PATH is launchd's bare one (a service running `cut` with its environment); the same places
 # the Hub looks (steve-core config.rs gh_cli())
 GH_PLACES = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
@@ -165,8 +167,20 @@ class Refused(Exception):
     pass
 
 
+class PendingReleasePr(Refused):
+    """The release PR is still open and waiting for CI (delayed, timed out, or GitHub unreachable);
+    keep the PR and its `release/vX.Y.Z` branch open so the next `cut` can resume it."""
+
+
 class Raced(Exception):
     """The push lost to someone else's: start again from the new state."""
+
+
+@dataclass(frozen=True)
+class OpenReleasePr:
+    number: str
+    url: str
+    sha: str
 
 
 @dataclass(frozen=True)
@@ -1130,7 +1144,7 @@ def rerun_hint(run):
     )
 
 
-def ci_gate(repo, sha, branch, wait):
+def ci_gate(repo, sha, branch, wait, ci_appear=CI_APPEAR):
     """Return once the CI workflow passed on `sha`; refuse when it failed, is missing, or still runs after
     `wait` seconds. This is the workflow conclusion, never a successful job."""
     short = sha[:7]
@@ -1142,7 +1156,8 @@ def ci_gate(repo, sha, branch, wait):
         run = ci_run(repo, sha, branch)
         waited = time.monotonic() - start
         if run is None:
-            if waited >= min(wait, CI_APPEAR):
+            appear_limit = min(wait, ci_appear)
+            if waited >= appear_limit:
                 raise Refused(
                     f"CI ({CI_WORKFLOW}) has no push run on {short}: only a tested commit is released "
                     f"(push it to the branch and wait for CI, or --skip-ci to release untested)"
@@ -1173,10 +1188,11 @@ def ci_gate(repo, sha, branch, wait):
         if state != said:
             print(f"waiting for CI on {short} ({state})", file=sys.stderr)
             said = state
-        time.sleep(CI_POLL)
+        limit = min(wait, ci_appear) if run is None else wait
+        time.sleep(min(CI_POLL, max(0.0, limit - waited)))
 
 
-def release_base(repo, head, branch, wait):
+def release_base(repo, head, branch, wait, ci_appear=CI_APPEAR):
     """The newest first-parent commit since the last release that has new changes and whose own
     push run passed, else the head once its run passes. Cancelled and PR-only runs never count."""
     exclude = _exclude_args(None)
@@ -1201,7 +1217,7 @@ def release_base(repo, head, branch, wait):
                     file=sys.stderr,
                 )
             return sha
-    ci_gate(repo, head, branch, wait)
+    ci_gate(repo, head, branch, wait, ci_appear)
     return head
 
 
@@ -1266,46 +1282,180 @@ def push(wt, *refspecs):
         raise Refused(f"push failed: {(r.stderr or r.stdout).strip()[:300]}")
 
 
-def release_pr(repo, wt, branch, version, text, ci_wait):
-    """Bring the release notes commit in `wt` into `branch` through a pull request merged with a merge
-    commit, and return the notes commit itself. Anything short of the merge closes the PR and deletes its branch."""
-    rb = f"release/v{version}"
-    sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-    if remote_ref(repo, f"refs/heads/{rb}"):
+def find_reusable_release_pr(repo, branch, base, version, text, rb, remote_sha):
+    """Verify an existing `origin/<rb>` branch and return its matching open release PR, or refuse.
+
+    Reuse requires every integrity invariant to hold:
+    - `remote_sha` is a single-parent commit whose parent is `base`, subject is
+      `chore(release): v<version>`, diff against `base` adds only `docs/releases/<version>.md`,
+      and that file's content matches `text` verbatim;
+    - GitHub has exactly one open same-repository PR from `rb` into `branch` whose title is
+      `chore(release): v<version>` and whose `headRefOid` equals `remote_sha`.
+    """
+    notes_rel = f"{NOTES}/{version}.md"
+    expected_title = f"chore(release): v{version}"
+
+    def cannot_reuse(detail):
         raise Refused(
-            f"{rb} is already on origin: another release of v{version} is in progress, or one was "
-            f"left behind (delete it with `git push origin --delete {rb}` once nobody is releasing)"
+            f"{rb} is already on origin ({detail}): another release of v{version} is in progress, "
+            f"or one was left behind (close any stale pull request and delete the branch with "
+            f"`git push origin --delete {rb}` once nobody is releasing)"
         )
-    push(wt, f"HEAD:refs/heads/{rb}")
-    number = None
+
+    git("fetch", "--quiet", "origin", f"refs/heads/{rb}", cwd=repo, timeout=NET_TIMEOUT)
+    if git("rev-parse", "--verify", "--quiet", f"{remote_sha}^{{commit}}", cwd=repo, check=False).returncode != 0:
+        cannot_reuse(f"commit {remote_sha[:7]} could not be fetched")
+    parents = git("rev-list", "--parents", "-n", "1", remote_sha, cwd=repo).stdout.split()
+    if len(parents) != 2 or parents[0] != remote_sha:
+        cannot_reuse(f"commit {remote_sha[:7]} is not a single-parent release notes commit")
+    if parents[1] != base:
+        cannot_reuse(f"built on {parents[1][:7]}, not current tested base {base[:7]}")
+    subj = git("log", "-1", "--format=%s", remote_sha, cwd=repo).stdout.strip()
+    if subj != expected_title:
+        cannot_reuse(f"commit {remote_sha[:7]} subject is {subj!r}, expected {expected_title!r}")
+    changes = git("diff", "--name-status", "--no-renames", base, remote_sha, cwd=repo).stdout.splitlines()
+    if changes != [f"A\t{notes_rel}"]:
+        cannot_reuse(f"commit {remote_sha[:7]} does not add only {notes_rel}")
+    existing_text = git("show", f"{remote_sha}:{notes_rel}", cwd=repo).stdout
+    if existing_text != text:
+        cannot_reuse(f"commit {remote_sha[:7]} {notes_rel} differs from the current generated notes")
+
+    out = gh(
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--head",
+        rb,
+        "--base",
+        branch,
+        "--json",
+        "number,url,title,state,headRefName,headRefOid,baseRefName,isCrossRepository",
+        cwd=repo,
+    )
     try:
-        url = (
-            gh(
-                "pr",
-                "create",
-                "--base",
-                branch,
-                "--head",
-                rb,
-                "--title",
-                f"chore(release): v{version}",
-                "--body",
-                f"Release notes of v{version}, opened by `ops/cut-release.py cut`, which merges it and "
-                f"tags this pull request's commit.\n\n{text}",
-                cwd=repo,
+        items = json.loads(out)
+    except ValueError:
+        raise Refused(f"can't read open release pull requests from GitHub: unexpected answer {out.strip()[:200]!r}")
+    if not isinstance(items, list):
+        raise Refused("can't read open release pull requests from GitHub: unexpected JSON payload")
+
+    matching = [
+        p
+        for p in items
+        if isinstance(p, dict)
+        and p.get("state") == "OPEN"
+        and p.get("headRefName") == rb
+        and p.get("baseRefName") == branch
+        and p.get("isCrossRepository") is False
+    ]
+    if not matching:
+        cannot_reuse("no matching open same-repository release pull request found")
+    if len(matching) > 1:
+        cannot_reuse(f"multiple open release pull requests found for {rb}")
+
+    pr = matching[0]
+    raw_num = pr.get("number")
+    url = pr.get("url")
+    if not isinstance(raw_num, int) or isinstance(raw_num, bool) or not isinstance(url, str) or not url:
+        raise Refused(f"can't read open release pull request metadata from GitHub: {pr!r}"[:300])
+    number = str(raw_num)
+    if pr.get("title") != expected_title:
+        cannot_reuse(f"open pull request #{number} title is {pr.get('title')!r}, expected {expected_title!r}")
+    if pr.get("headRefOid") != remote_sha:
+        pr_head = str(pr.get("headRefOid") or "")[:7]
+        cannot_reuse(f"open pull request #{number} head {pr_head} does not match origin {rb} {remote_sha[:7]}")
+    return OpenReleasePr(number=number, url=url, sha=remote_sha)
+
+
+def retrigger_pr(repo, number, what, *, release_branch=None):
+    """Close and immediately reopen the same release PR to emit a fresh `pull_request: reopened`
+    event without changing its head commit SHA or opening a new PR number."""
+    where_open = f" on {release_branch}" if release_branch else ""
+    try:
+        gh("pr", "close", number, cwd=repo)
+    except Refused as e:
+        raise PendingReleasePr(
+            f"re-triggering CI on {what} failed before closing ({e}); "
+            f"left open{where_open} — cut again once GitHub is reachable to resume it"
+        ) from e
+    try:
+        gh("pr", "reopen", number, cwd=repo)
+    except Refused as e:
+        raise Refused(
+            f"re-triggering CI on {what} closed it, but reopening failed ({e}); "
+            f"its branch will be cleaned up so you can cut again"
+        ) from e
+
+
+def release_pr(repo, wt, branch, base, version, text, ci_wait, ci_appear=CI_APPEAR):
+    """Bring the release notes commit on `base` into `branch` through a pull request merged with a
+    merge commit, and return the notes commit itself.
+
+    If `origin/release/vX.Y.Z` already holds a matching notes commit for `(version, base, text)`
+    with a single open same-repository release PR at the exact same head SHA, resumes that PR
+    instead of closing and reopening a new one. CI delays/timeouts keep the PR and branch open
+    (`PendingReleasePr`); terminal CI failures or merge races close the PR and delete its branch.
+    """
+    rb = f"release/v{version}"
+    notes_rel = f"{NOTES}/{version}.md"
+    remote_sha = remote_ref(repo, f"refs/heads/{rb}")
+    reused = (
+        find_reusable_release_pr(repo, branch, base, version, text, rb, remote_sha)
+        if remote_sha
+        else None
+    )
+    if reused is not None:
+        number = reused.number
+        sha = reused.sha
+        print(f"reusing open release pull request #{number} ({sha[:7]}): {reused.url}", file=sys.stderr)
+    else:
+        Path(wt, notes_rel).parent.mkdir(parents=True, exist_ok=True)
+        Path(wt, notes_rel).write_text(text)
+        git("add", "--", notes_rel, cwd=wt)
+        git("commit", "--quiet", "-m", f"chore(release): v{version}", cwd=wt)
+        sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+        push(wt, f"HEAD:refs/heads/{rb}")
+        number = None
+    try:
+        if reused is None:
+            url = (
+                gh(
+                    "pr",
+                    "create",
+                    "--base",
+                    branch,
+                    "--head",
+                    rb,
+                    "--title",
+                    f"chore(release): v{version}",
+                    "--body",
+                    f"Release notes of v{version}, opened by `ops/cut-release.py cut`, which merges it and "
+                    f"tags this pull request's commit.\n\n{text}",
+                    cwd=repo,
+                )
+                .strip()
+                .splitlines()[-1]
             )
-            .strip()
-            .splitlines()[-1]
-        )
-        m = re.search(r"/pull/(\d+)$", url)
-        if not m:
-            raise Refused(f"can't tell the release pull request from {url!r}")
-        number = m.group(1)
-        print(f"release pull request #{number}: {url}", file=sys.stderr)
+            m = re.search(r"/pull/(\d+)$", url)
+            if not m:
+                raise Refused(f"can't tell the release pull request from {url!r}")
+            number = m.group(1)
+            print(f"release pull request #{number}: {url}", file=sys.stderr)
         if ci_wait is not None:
-            notes_ci(repo, sha, f"release pull request #{number}", ci_wait)
+            notes_ci(
+                repo,
+                sha,
+                f"release pull request #{number}",
+                ci_wait,
+                ci_appear=ci_appear,
+                pr_number=number,
+                release_branch=rb,
+            )
         taken(repo, version, None)
         merge(repo, number, sha)
+    except PendingReleasePr:
+        raise
     except BaseException:
         if number:
             gh_quiet(repo, "pr", "close", number, "--comment", "Closed by `ops/cut-release.py cut`: not released.")
@@ -1322,16 +1472,47 @@ def gh_quiet(repo, *args):
         print(f"warning: {e}", file=sys.stderr)
 
 
-def notes_ci(repo, sha, what, wait, branch=None):
-    """Return once the CI workflow passed on the notes commit `sha`."""
-    start, said = time.monotonic(), None
+def notes_ci(
+    repo,
+    sha,
+    what,
+    wait,
+    branch=None,
+    *,
+    ci_appear=CI_APPEAR,
+    pr_number=None,
+    release_branch=None,
+    appear_retries=CI_APPEAR_RETRIES,
+):
+    """Return once the CI workflow passed on the notes commit `sha`.
+
+    For an open release PR (`branch is None`), waits up to `ci_appear` seconds for a
+    `pull_request` run to appear; if none appears and total `wait` budget remains, retries by
+    closing and reopening the same PR (`retrigger_pr`) up to `appear_retries` times before giving
+    up. Timeouts, missing runs, and transient GitHub read failures raise `PendingReleasePr` so the
+    caller keeps the PR and its branch open for the next `cut` to resume.
+    """
+    start = time.monotonic()
+    appear_start = start
+    said = None
+    retriggers = 0
     open_pr = branch is None
+    where_open = f" on {release_branch}" if release_branch else ""
     while True:
-        runs = ci_runs(repo, sha, "pull_request")
-        if branch is not None:
-            runs += [r for r in [ci_run(repo, sha, branch)] if r]
+        try:
+            runs = ci_runs(repo, sha, "pull_request")
+            if branch is not None:
+                runs += [r for r in [ci_run(repo, sha, branch)] if r]
+        except Refused as e:
+            if open_pr:
+                raise PendingReleasePr(
+                    f"{e}; {what} left open{where_open} — cut again once GitHub is reachable to resume it"
+                ) from e
+            raise
         run = newest(runs)
-        waited = time.monotonic() - start
+        now = time.monotonic()
+        waited = now - start
+        appear_waited = now - appear_start
         if run is not None and run.get("status") == "completed":
             if run.get("conclusion") == "success":
                 print(f"CI passed on {what}: {run.get('html_url', run.get('id'))}", file=sys.stderr)
@@ -1346,15 +1527,64 @@ def notes_ci(repo, sha, what, wait, branch=None):
                 )
             )
         state = "no run yet" if run is None else run.get("status") or "pending"
-        if waited >= (min(wait, CI_APPEAR) if run is None else wait):
+        if run is None:
+            if (
+                waited < wait
+                and appear_waited >= ci_appear
+                and open_pr
+                and pr_number is not None
+                and retriggers < appear_retries
+            ):
+                retriggers += 1
+                print(
+                    f"no CI run appeared on {what} after {int(appear_waited)}s; "
+                    f"closing and reopening it to re-trigger CI (retry {retriggers}/{appear_retries})",
+                    file=sys.stderr,
+                )
+                retrigger_pr(repo, pr_number, what, release_branch=release_branch)
+                appear_start = time.monotonic()
+                said = None
+                remaining = max(0.0, wait - (appear_start - start))
+                if remaining > 0:
+                    step = min(CI_POLL, remaining, ci_appear) if ci_appear > 0 else min(CI_POLL, remaining)
+                    time.sleep(step)
+                continue
+            if waited >= wait or appear_waited >= ci_appear:
+                if open_pr:
+                    retried = f" (after {retriggers} re-trigger retry)" if retriggers else ""
+                    raise PendingReleasePr(
+                        f"CI ({CI_WORKFLOW}) on {what} still has {state} after {int(waited)}s{retried}; "
+                        f"left open{where_open} — cut again once GitHub Actions recovers to resume it"
+                    )
+                raise Refused(
+                    f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s; "
+                    f"cut again once it has passed"
+                )
+        elif waited >= wait:
+            where = f": {run.get('html_url', run.get('id'))}"
+            if open_pr:
+                raise PendingReleasePr(
+                    f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s{where}; "
+                    f"left open{where_open} — cut again once it has passed to resume it"
+                )
             raise Refused(
-                f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s; "
-                + ("it is closed, cut again" if open_pr else "cut again once it has passed")
+                f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s{where}; "
+                f"cut again once it has passed"
             )
         if state != said:
             print(f"waiting for CI on {what} ({state})", file=sys.stderr)
             said = state
-        time.sleep(CI_POLL)
+        remaining_wait = max(0.0, wait - waited)
+        if run is None:
+            remaining_appear = max(0.0, ci_appear - appear_waited)
+            sleep_s = (
+                min(CI_POLL, remaining_wait, remaining_appear)
+                if remaining_appear > 0
+                else min(CI_POLL, remaining_wait)
+            )
+        else:
+            sleep_s = min(CI_POLL, remaining_wait)
+        time.sleep(sleep_s)
 
 
 def merge(repo, number, sha):
@@ -1449,7 +1679,7 @@ def cut_range_preview(repo, range_spec, version_arg, reason, offline):
     return version
 
 
-def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=False):
+def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=False, ci_appear=CI_APPEAR):
     if not dry and offline:
         raise Refused("--offline is only allowed with --dry-run")
     if offline:
@@ -1476,8 +1706,8 @@ def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=Fa
                     print(git("show", f"{left}:{notes_rel}", cwd=wt).stdout, end="")
                     return rec_version
                 if ci_wait is not None:
-                    ci_gate(repo, git("rev-parse", f"{left}^", cwd=wt).stdout.strip(), branch, ci_wait)
-                    notes_ci(repo, left, f"notes commit {left[:7]}", ci_wait, branch)
+                    ci_gate(repo, git("rev-parse", f"{left}^", cwd=wt).stdout.strip(), branch, ci_wait, ci_appear)
+                    notes_ci(repo, left, f"notes commit {left[:7]}", ci_wait, branch, ci_appear=ci_appear)
                 tag(repo, wt, left, rec_version, branch)
                 return fetched(repo, rec_version)
 
@@ -1487,7 +1717,7 @@ def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=Fa
 
             base = head
             if not dry and ci_wait is not None:
-                base = release_base(repo, head, branch, ci_wait)
+                base = release_base(repo, head, branch, ci_wait, ci_appear)
                 if base != head:
                     git("checkout", "--quiet", "--detach", base, cwd=wt)
 
@@ -1511,23 +1741,18 @@ def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=Fa
                 print(text, end="")
                 return version
 
-            notes_rel = f"{NOTES}/{version}.md"
-            Path(wt, notes_rel).parent.mkdir(parents=True, exist_ok=True)
-            Path(wt, notes_rel).write_text(text)
-            git("add", "--", notes_rel, cwd=wt)
-            git("commit", "--quiet", "-m", f"chore(release): v{version}", cwd=wt)
-            target = release_pr(repo, wt, branch, version, text, ci_wait)
+            target = release_pr(repo, wt, branch, base, version, text, ci_wait, ci_appear)
             tag(repo, wt, target, version, branch)
         finally:
             git("worktree", "remove", "--force", str(wt), cwd=repo, check=False)
     return fetched(repo, version)
 
 
-def cut(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=False):
+def cut(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=False, ci_appear=CI_APPEAR):
     """`ci_wait` None: no CI check (--skip-ci)."""
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            return cut_once(repo, branch, version_arg, reason, dry, ci_wait, offline=offline)
+            return cut_once(repo, branch, version_arg, reason, dry, ci_wait, offline=offline, ci_appear=ci_appear)
         except Raced as e:
             if version_arg or attempt == ATTEMPTS:
                 raise Refused(f"origin moved while releasing: {e}")
@@ -2240,6 +2465,13 @@ def main(argv=None):
         help=f"how long to wait when no tested base is available (default {CI_WAIT}s)",
     )
     ci.add_argument("--skip-ci", action="store_true", help="release without checking CI (untested)")
+    c.add_argument(
+        "--ci-appear",
+        type=int,
+        default=None,
+        metavar="S",
+        help=f"how long to wait for a CI run to appear before retrying/giving up (default {CI_APPEAR}s)",
+    )
 
     l = sub.add_parser("lint", help="check Conventional Commit / PR title format and release rules")
     l.add_argument("--base", help="base ref for branch commit check")
@@ -2265,6 +2497,10 @@ def main(argv=None):
                 raise Refused("--range is only allowed with --dry-run")
             if a.offline and not a.dry_run:
                 raise Refused("--offline is only allowed with --dry-run")
+            if a.skip_ci and a.ci_appear is not None:
+                raise Refused("--ci-appear cannot be combined with --skip-ci")
+            if a.ci_appear is not None and a.ci_appear < 0:
+                raise Refused("--ci-appear must be non-negative")
             reason = a.reason.strip() if a.reason else None
             if a.range_spec:
                 cut_range_preview(repo, a.range_spec, a.version, reason, a.offline)
@@ -2279,6 +2515,7 @@ def main(argv=None):
                     a.dry_run,
                     None if a.skip_ci else max(a.ci_wait, 0),
                     offline=a.offline,
+                    ci_appear=CI_APPEAR if a.ci_appear is None else a.ci_appear,
                 )
                 if not a.dry_run:
                     print(f"released v{v}")
