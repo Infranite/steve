@@ -20,3 +20,22 @@ debug = "line-tables-only"
 # optimized, such a test takes about half as long. It compiles once per `target/`, in seconds.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+# Regex engine and Rust AST parsing (`syn`) power full-workspace static guard tests
+# (`every_crate_has_matching_catalogs`, `no_auto_masking`, `node_boundary`, `spawn_path_guard`,
+# `zh_compare`) as well as runtime pattern matching; unoptimized they are an order of magnitude
+# slower in dev/test builds. Each compiles once per `target/` cache.
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3
+[profile.dev.package.syn]
+opt-level = 3
+[profile.dev.package.proc-macro2]
+opt-level = 3
