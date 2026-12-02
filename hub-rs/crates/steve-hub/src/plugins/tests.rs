@@ -405,8 +405,8 @@ async fn bad_upgrade_automatically_rolls_back_to_previous_version() {
             "plugin:echo",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("tok-auto-rb".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".to_string()),
             )],
         )
         .unwrap();
@@ -416,7 +416,10 @@ async fn bad_upgrade_automatically_rolls_back_to_previous_version() {
         plugin: "echo".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_rb_1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item,
         connection: Some("conn_rb_1".into()),
@@ -752,7 +755,7 @@ async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
         plugin: "echo".into(),
         ws: "default".into(),
         me: "u1".into(),
-        port: 1,
+        socket: String::new(),
         config: BTreeMap::new(),
         secret_item: "vi_test".into(),
         connection: Some("conn_gone".into()),
@@ -764,7 +767,7 @@ async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
         plugin: "echo".into(),
         ws: "default".into(),
         me: "u1".into(),
-        port: 2,
+        socket: String::new(),
         config: BTreeMap::new(),
         secret_item: "vi_test".into(),
         connection: None,
@@ -994,7 +997,7 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
         plugin: "echo".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        socket: String::new(),
         config: BTreeMap::new(),
         secret_item: "vi_test".into(),
         connection: Some("conn_same".into()),
@@ -1006,7 +1009,7 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
         plugin: "echo".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 2,
+        socket: String::new(),
         config: BTreeMap::new(),
         secret_item: "vi_test".into(),
         connection: None,
@@ -1113,8 +1116,8 @@ async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
             "plugin:crasher",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("crash-tok".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("inst_crash_1".to_string()),
             )],
         )
         .unwrap();
@@ -1124,7 +1127,10 @@ async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
         plugin: "crasher".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_crash_1")
+            .unwrap()
+            .display()
+            .to_string(),
         config: BTreeMap::new(),
         secret_item,
         connection: Some("conn_crash_1".into()),
@@ -1210,11 +1216,11 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
     let lib = home.path().join("lib");
     std::fs::create_dir_all(lib.join("dist")).unwrap();
     let cap_cfg = capture.path().join("seen_config.json");
-    let cap_tok = capture.path().join("seen_token.txt");
+    let cap_sock = capture.path().join("seen_sock.txt");
     let script = format!(
-        "#!/bin/sh\ncat \"$STEVE_PLUGIN_CONFIG\" > \"{}\"\ncat \"$STEVE_PLUGIN_TOKEN_FILE\" > \"{}\"\nexec cat >/dev/null\n",
+        "#!/bin/sh\ncat \"$STEVE_PLUGIN_CONFIG\" > \"{}\"\nprintf '%s' \"$STEVE_PLUGIN_SOCK\" > \"{}\"\nexec cat >/dev/null\n",
         cap_cfg.display(),
-        cap_tok.display(),
+        cap_sock.display(),
     );
     let sha = install::tests::archive(
         &lib.join("dist/secret-check.tar.gz"),
@@ -1238,7 +1244,7 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
             "latest": "0.1.0",
             "versions": [{
                 "version": "0.1.0",
-                "protocol": 1,
+                "protocol": index::PROVIDER_PROTOCOL,
                 "entry": "bin/check",
                 "config": [
                     {"key": "address", "label": "Address"},
@@ -1250,11 +1256,12 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
     });
     std::fs::write(lib.join(index::INDEX_FILE), index.to_string()).unwrap();
 
-    let p = Plugins::new(
+    let p = Plugins::new_with_runner(
         &steve_home,
         Some("off".into()),
         store.clone(),
         vault.clone(),
+        marker_probe_runner(Some(cap_sock.clone())),
     )
     .unwrap();
     p.add_store(&caller, lib.to_str().unwrap(), None)
@@ -1265,7 +1272,6 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         .unwrap();
 
     let gateway_secret = "gw-secret-value-999";
-    let hub_token = "hub-loopback-token-xyz";
     let secret_item = vault
         .create_credential(
             &caller.ws,
@@ -1274,8 +1280,8 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
             None,
             vec![
                 (
-                    VAULT_HUB_TOKEN_KEY.to_string(),
-                    Zeroizing::new(hub_token.to_string()),
+                    VAULT_INSTANCE_MARKER_KEY.to_string(),
+                    Zeroizing::new("inst_vault_1".to_string()),
                 ),
                 (
                     "gateway_token".to_string(),
@@ -1285,15 +1291,17 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         )
         .unwrap();
 
-    let ready_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let ready_port = ready_listener.local_addr().unwrap().port();
+    let sock_path = companion::allocate_plugin_socket_path(&p.0.home, "inst_vault_1")
+        .unwrap()
+        .display()
+        .to_string();
     let inst = Instance {
         id: "inst_vault_1".into(),
         store: "lib".into(),
         plugin: "secret-check".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: ready_port,
+        socket: sock_path.clone(),
         config: BTreeMap::from([("address".into(), "wss://gw.example".into())]),
         secret_item: secret_item.clone(),
         connection: Some("conn_vault_1".into()),
@@ -1305,7 +1313,7 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
     p.0.runner.ensure(p.spec(&inst));
     for _ in 0..100 {
         if std::fs::read_to_string(&cap_cfg).is_ok_and(|s| s.contains(gateway_secret))
-            && std::fs::read_to_string(&cap_tok).is_ok_and(|s| s == hub_token)
+            && std::fs::read_to_string(&cap_sock).is_ok_and(|s| s == sock_path)
         {
             break;
         }
@@ -1318,7 +1326,7 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         seen_cfg,
         json!({"address": "wss://gw.example", "gateway_token": gateway_secret})
     );
-    assert_eq!(std::fs::read_to_string(&cap_tok).unwrap(), hub_token);
+    assert_eq!(std::fs::read_to_string(&cap_sock).unwrap(), sock_path);
 
     let instances_root = steve_home.join("plugins/instances");
     assert!(!inst_dir.join("config.json").exists());
@@ -1327,20 +1335,17 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         contains_bytes_under(&instances_root, gateway_secret.as_bytes()).is_empty(),
         "gateway_token plaintext leaked under instances/"
     );
-    assert!(
-        contains_bytes_under(&instances_root, hub_token.as_bytes()).is_empty(),
-        "hub loopback token plaintext leaked under instances/"
-    );
 
     // Plugin restart, upgrade (0.1.0 -> 0.2.0), rollback (0.2.0 -> 0.1.0), and Hub restart
     // must keep Vault secrets intact and never trigger disconnect or upstream revocation.
-    let wait_captured = |cfg: &Path, tok: &Path| {
+    let wait_captured = |cfg: &Path, sock: &Path| {
         let cfg = cfg.to_path_buf();
-        let tok = tok.to_path_buf();
+        let sock = sock.to_path_buf();
+        let expected_sock = sock_path.clone();
         async move {
             for _ in 0..100 {
                 if std::fs::read_to_string(&cfg).is_ok_and(|s| s.contains(gateway_secret))
-                    && std::fs::read_to_string(&tok).is_ok_and(|s| s == hub_token)
+                    && std::fs::read_to_string(&sock).is_ok_and(|s| s == expected_sock)
                 {
                     return true;
                 }
@@ -1367,39 +1372,34 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
 
     // 1. Plugin restart preserves Vault secrets and re-delivers them in memory.
     let _ = std::fs::remove_file(&cap_cfg);
-    let _ = std::fs::remove_file(&cap_tok);
+    let _ = std::fs::remove_file(&cap_sock);
     p.0.runner.restart(p.spec(&inst)).await;
     assert!(
-        wait_captured(&cap_cfg, &cap_tok).await,
+        wait_captured(&cap_cfg, &cap_sock).await,
         "plugin restart must re-read intact Vault secrets"
     );
 
     // 2. Upgrade (0.1.0 -> 0.2.0) preserves Vault secrets and never triggers disconnect/revoke.
-    // Stop the non-TCP test process so upgrade does not run a TCP readiness probe on port 1.
-    p.0.runner.stop(&inst.id).await;
     let _ = std::fs::remove_file(&cap_cfg);
-    let _ = std::fs::remove_file(&cap_tok);
+    let _ = std::fs::remove_file(&cap_sock);
     write_v2_versions("0.2.0", &["0.2.0", "0.1.0"]);
     p.refresh(&caller, "lib").await.unwrap();
     p.install(&caller, "lib", "secret-check", Some("0.2.0"))
         .await
         .unwrap();
-    p.0.runner.ensure(p.spec(&inst));
     assert!(
-        wait_captured(&cap_cfg, &cap_tok).await,
+        wait_captured(&cap_cfg, &cap_sock).await,
         "plugin upgrade must preserve Vault secrets"
     );
 
     // 3. Rollback (0.2.0 -> 0.1.0) preserves Vault secrets and never triggers disconnect/revoke.
-    p.0.runner.stop(&inst.id).await;
     let _ = std::fs::remove_file(&cap_cfg);
-    let _ = std::fs::remove_file(&cap_tok);
+    let _ = std::fs::remove_file(&cap_sock);
     p.rollback(&caller, "lib", "secret-check", Some("0.1.0"))
         .await
         .unwrap();
-    p.0.runner.ensure(p.spec(&inst));
     assert!(
-        wait_captured(&cap_cfg, &cap_tok).await,
+        wait_captured(&cap_cfg, &cap_sock).await,
         "plugin rollback must preserve Vault secrets"
     );
 
@@ -1453,8 +1453,8 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
             "plugin:secret-check",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("orphan-tok".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("inst_vault_orphan".to_string()),
             )],
         )
         .unwrap();
@@ -1464,7 +1464,7 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         plugin: "secret-check".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 2,
+        socket: String::new(),
         config: BTreeMap::new(),
         secret_item: orphan_item.clone(),
         connection: None,
@@ -1502,7 +1502,6 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
     );
 
     p.stop_all().await;
-    drop(ready_listener);
 }
 
 #[cfg(unix)]
@@ -1557,8 +1556,8 @@ async fn failed_upgrade_preserves_previous_rollback_cache_and_installed_json() {
             "plugin:echo",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("tok-rb-cache".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("inst_rb_cache".to_string()),
             )],
         )
         .unwrap();
@@ -1568,7 +1567,10 @@ async fn failed_upgrade_preserves_previous_rollback_cache_and_installed_json() {
         plugin: "echo".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_rb_cache")
+            .unwrap()
+            .display()
+            .to_string(),
         config: BTreeMap::new(),
         secret_item,
         connection: Some("conn_rb_cache".into()),
@@ -1577,7 +1579,12 @@ async fn failed_upgrade_preserves_previous_rollback_cache_and_installed_json() {
     write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
     p.0.runner.ensure(p.spec(&inst));
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap();
 
@@ -1633,18 +1640,33 @@ async fn concurrent_reconcile_cannot_hijack_upgrade_readiness_or_drop_rollback_c
     let caller = who();
     vault.init(&caller.ws, &caller.me).unwrap();
 
-    // Install A (0.1.0), then upgrade to B (0.2.0) whose process actually listens on
-    // `STEVE_PLUGIN_LISTEN` and takes ~350ms to exit on SIGTERM.
-    let slow_exit_b: &[u8] = br#"#!/bin/sh
+    // Install A (0.1.0), then upgrade to B (0.2.0) whose process actually speaks `channel.v2`
+    // `hello` on `STEVE_PLUGIN_SOCK` and takes ~350ms to exit on SIGTERM.
+    let mut sample_hello =
+        steve_channel_api::ChannelDriver::hello(&steve_channels::fake::v2::FakeChannelDriver::new(
+            steve_channels::fake::v2::CapabilityProfile::FullBot,
+        ))
+        .await
+        .unwrap();
+    sample_hello.plugin_id = steve_channel_api::PluginId::from("echo");
+    sample_hello.plugin_version = "0.2.0".to_string();
+    let hello_json = serde_json::to_string(&sample_hello).unwrap();
+    let slow_exit_b = format!(
+        r#"#!/bin/sh
 exec python3 -c '
-import os, signal, socket, time
-host, port = os.environ["STEVE_PLUGIN_LISTEN"].rsplit(":", 1)
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((host, int(port)))
+import json, os, signal, socket, time
+sock_path = os.environ["STEVE_PLUGIN_SOCK"]
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+os.chmod(sock_path, 0o600)
 s.listen(8)
 with open(os.path.join(os.environ["STEVE_PLUGIN_DATA"], "b_runs.txt"), "a") as f:
     f.write("run\n")
+hello_tpl = json.loads({hello_lit})
 stopping = False
 def on_term(_sig, _frame):
     global stopping
@@ -1654,13 +1676,30 @@ s.settimeout(0.05)
 while not stopping:
     try:
         conn, _ = s.accept()
+        conn.settimeout(1.0)
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if data:
+            req = json.loads(data.decode("utf-8").splitlines()[0])
+            hello = dict(hello_tpl)
+            hello["time_ms"] = int(time.time() * 1000)
+            resp = json.dumps({{"jsonrpc": "2.0", "id": req.get("id", 1), "result": hello}}) + "\n"
+            conn.sendall(resp.encode("utf-8"))
         conn.close()
     except socket.timeout:
+        pass
+    except Exception:
         pass
 time.sleep(0.35)
 s.close()
 '
-"#;
+"#,
+        hello_lit = serde_json::to_string(&hello_json).unwrap(),
+    );
     let dir = library_with_versions(
         home.path(),
         "library",
@@ -1682,7 +1721,7 @@ s.close()
         home.path(),
         "library",
         &[
-            ("0.2.0", slow_exit_b),
+            ("0.2.0", slow_exit_b.as_bytes()),
             ("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
         ],
     );
@@ -1696,18 +1735,22 @@ s.close()
             "plugin:echo",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("tok-race-guard".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".to_string()),
             )],
         )
         .unwrap();
+    let sock = companion::allocate_plugin_socket_path(&p.0.home, "inst_upgrade_race")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let inst = Instance {
         id: "inst_upgrade_race".into(),
         store: "library".into(),
         plugin: "echo".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: run::free_port().unwrap(),
+        socket: sock,
         config: BTreeMap::new(),
         secret_item,
         connection: Some("conn_upgrade_race".into()),
@@ -1716,9 +1759,14 @@ s.close()
     write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
     p.0.runner.ensure(p.spec(&inst));
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
-        .expect("B must bind and listen on STEVE_PLUGIN_LISTEN");
+        .expect("B must bind and answer channel.v2 hello on STEVE_PLUGIN_SOCK");
 
     // Publish broken C (0.3.0) while a background task hammers `ensure(spec(B))` like `reconcile`.
     library_with_versions(
@@ -1726,7 +1774,7 @@ s.close()
         "library",
         &[
             ("0.3.0", b"#!/bin/sh\necho broken-v3-race >&2\nexit 1\n"),
-            ("0.2.0", slow_exit_b),
+            ("0.2.0", slow_exit_b.as_bytes()),
             ("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
         ],
     );
@@ -1761,7 +1809,12 @@ s.close()
     // B must come back online cleanly after auto-rollback, with exactly 2 starts total (initial +
     // auto-rollback restore, never re-launched during C's stop window).
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
         .expect("B must be restored after auto-rollback");
     let b_runs = p.instance_dir(&inst.id).join("data/b_runs.txt");
@@ -2113,7 +2166,8 @@ fn marker_probe_runner(plugin_ready_file: Option<PathBuf>) -> Runner {
         Box::pin(async move {
             match probe {
                 run::ReadinessProbe::UnixSocket(sock) => sock.with_extension("ready").exists(),
-                run::ReadinessProbe::TcpPort(_) => {
+                run::ReadinessProbe::ChannelV2UnixSocket { .. }
+                | run::ReadinessProbe::TcpPort(_) => {
                     plugin_ready.as_ref().is_some_and(|p| p.exists())
                 }
                 run::ReadinessProbe::Http { .. } => true,
@@ -2170,7 +2224,6 @@ trap 'rm -f "$READY"' EXIT TERM INT
 printf '%s' "$STEVE_PLUGIN_COMPANION_ENDPOINT" > "{ep}"
 cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE" > "{ctok}"
 cat "$STEVE_PLUGIN_CONFIG" >/dev/null
-cat "$STEVE_PLUGIN_TOKEN_FILE" >/dev/null
 printf '%s' "{ver}" > "{vcap}"
 printf '%s' "{ver}" > "$READY"
 cat >/dev/null
@@ -2292,8 +2345,8 @@ cat >/dev/null
             "plugin:bridge",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("hub-tok-1".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".to_string()),
             )],
         )
         .unwrap();
@@ -2303,7 +2356,10 @@ cat >/dev/null
         plugin: "bridge".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_bridge_1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::from([("mode".into(), "direct".into())]),
         secret_item: inst_secret_item,
         connection: Some("conn_bridge_1".into()),
@@ -2312,7 +2368,12 @@ cat >/dev/null
     write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
     p.0.runner.ensure(p.spec(&inst));
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&plug_ep_cap).unwrap(), endpoint);
@@ -2370,7 +2431,12 @@ cat >/dev/null
         Status::Running { .. }
     ));
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap();
 
@@ -2407,7 +2473,12 @@ cat >/dev/null
     assert_eq!(rb.current.version.version, "0.1.0");
     assert_eq!(std::fs::read_to_string(&comp_ver_cap).unwrap(), "0.1.0");
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&plug_ver_cap).unwrap(), "0.1.0");
@@ -2543,8 +2614,8 @@ async fn per_instance_companion_http_contract_and_atomic_disconnect_cleanup() {
             "plugin:iso",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("iso-hub-tok".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".to_string()),
             )],
         )
         .unwrap();
@@ -2554,7 +2625,10 @@ async fn per_instance_companion_http_contract_and_atomic_disconnect_cleanup() {
         plugin: "iso".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_iso_1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: inst_item.clone(),
         connection: Some("conn_iso_1".into()),
@@ -2638,8 +2712,8 @@ async fn per_instance_companion_http_contract_and_atomic_disconnect_cleanup() {
             "plugin:iso",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("orphan-hub-tok".to_string()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".to_string()),
             )],
         )
         .unwrap();
@@ -2649,7 +2723,10 @@ async fn per_instance_companion_http_contract_and_atomic_disconnect_cleanup() {
         plugin: "iso".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 2,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_iso_orphan")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: orphan_inst_item.clone(),
         connection: None,
@@ -3411,7 +3488,6 @@ srv.serve_forever()
         r#"#!/bin/sh
 printf '%s' "$STEVE_PLUGIN_COMPANION_ENDPOINT" > "{cap}"
 cat "$STEVE_PLUGIN_CONFIG" >/dev/null
-cat "$STEVE_PLUGIN_TOKEN_FILE" >/dev/null
 cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE" >/dev/null
 exec cat >/dev/null
 "#,
@@ -3458,8 +3534,8 @@ exec cat >/dev/null
             "plugin:httpbridge",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("http-hub-tok".into()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".into()),
             )],
         )
         .unwrap();
@@ -3469,7 +3545,10 @@ exec cat >/dev/null
         plugin: "httpbridge".into(),
         ws: owner.ws.clone(),
         me: owner.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_http_1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: inst_item,
         connection: Some("conn_http_1".into()),
@@ -3528,7 +3607,6 @@ READY="{ready}"
 trap 'rm -f "$READY"' EXIT TERM INT
 printf '%s' "${{STEVE_PLUGIN_COMPANION_ENDPOINT:-NONE}}" > "{ep}"
 cat "$STEVE_PLUGIN_CONFIG" >/dev/null
-cat "$STEVE_PLUGIN_TOKEN_FILE" >/dev/null
 if [ -n "${{STEVE_PLUGIN_COMPANION_TOKEN_FILE:-}}" ]; then
   cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE" >/dev/null
 fi
@@ -3574,8 +3652,8 @@ cat >/dev/null
             "plugin:flex",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("flex-tok".into()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".into()),
             )],
         )
         .unwrap();
@@ -3585,7 +3663,10 @@ cat >/dev/null
         plugin: "flex".into(),
         ws: owner.ws.clone(),
         me: owner.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_flex_1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: inst_item,
         connection: Some("conn_flex_1".into()),
@@ -3594,7 +3675,12 @@ cat >/dev/null
     write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
     p.0.runner.ensure(p.spec(&inst));
     p.0.runner
-        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .ready_plugin(
+            &inst.id,
+            Path::new(&inst.socket),
+            &inst.plugin,
+            Duration::from_secs(5),
+        )
         .await
         .unwrap();
 
@@ -3873,8 +3959,8 @@ cat >/dev/null
             "plugin:bridge",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("rec-hub-tok".into()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".into()),
             )],
         )
         .unwrap();
@@ -3884,7 +3970,10 @@ cat >/dev/null
         plugin: "bridge".into(),
         ws: owner.ws.clone(),
         me: owner.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_rec_1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: inst_item,
         connection: Some("conn_rec_1".into()),
@@ -3988,8 +4077,8 @@ exec cat >/dev/null
             "plugin:bridge",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("gone-tok".into()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".into()),
             )],
         )
         .unwrap();
@@ -3999,7 +4088,10 @@ exec cat >/dev/null
         plugin: "bridge".into(),
         ws: owner.ws.clone(),
         me: owner.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_gone_hang")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: gone_item.clone(),
         connection: Some("conn_deleted_already".into()),
@@ -4117,7 +4209,6 @@ exec cat >/dev/null
         r#"#!/bin/sh
 printf '%s' "$STEVE_PLUGIN_COMPANION_ENDPOINT" > "{cap}"
 cat "$STEVE_PLUGIN_CONFIG" >/dev/null
-cat "$STEVE_PLUGIN_TOKEN_FILE" >/dev/null
 cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE" >/dev/null
 exec cat >/dev/null
 "#,
@@ -4163,8 +4254,8 @@ exec cat >/dev/null
             "plugin:httpplug",
             None,
             vec![(
-                VAULT_HUB_TOKEN_KEY.to_string(),
-                Zeroizing::new("http-crash-tok".into()),
+                VAULT_INSTANCE_MARKER_KEY.to_string(),
+                Zeroizing::new("1".into()),
             )],
         )
         .unwrap();
@@ -4174,7 +4265,10 @@ exec cat >/dev/null
         plugin: "httpplug".into(),
         ws: owner.ws.clone(),
         me: owner.me.clone(),
-        port: 1,
+        socket: companion::allocate_plugin_socket_path(&p.0.home, "inst_http_crash")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         config: BTreeMap::new(),
         secret_item: inst_item,
         connection: Some("conn_http_crash".into()),
@@ -4285,8 +4379,8 @@ cat >/dev/null
                 "plugin:revplug",
                 None,
                 vec![(
-                    VAULT_HUB_TOKEN_KEY.to_string(),
-                    Zeroizing::new("tok".into()),
+                    VAULT_INSTANCE_MARKER_KEY.to_string(),
+                    Zeroizing::new("1".into()),
                 )],
             )
             .unwrap();
@@ -4296,7 +4390,10 @@ cat >/dev/null
             plugin: "revplug".into(),
             ws: owner.ws.clone(),
             me: owner.me.clone(),
-            port: 1,
+            socket: companion::allocate_plugin_socket_path(&p.0.home, id)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             config: BTreeMap::new(),
             secret_item: item,
             connection: Some(format!("conn_{id}")),

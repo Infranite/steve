@@ -30,8 +30,10 @@ use crate::contacts::repo::{NewParty, PARTY, Party, PartyPatch};
 use crate::contacts::service::ensure_self_org;
 use crate::{ApiError, ApiResult};
 
-/// The accounts system of organization keys (Feishu `tenant_key`).
+/// The accounts system of legacy Feishu organization keys (`tenant_key`).
 pub const TENANT_SYSTEM: &str = "feishu_tenant";
+/// The platform-agnostic accounts system for `channel.v2` enterprise organization tenants.
+pub const CHANNEL_TENANT_SYSTEM: &str = "channel_tenant";
 /// The name of an external organization nothing names yet, before the space it was seen in.
 pub const EXTERNAL_ORG: &str = "外部组织";
 
@@ -53,6 +55,9 @@ pub struct Enrichment {
     /// Found in the own organization's directory (`source = sync`); otherwise the name came from a
     /// chat (`source = chat`).
     pub directory: bool,
+    /// Optional provenance label for newly added cross-app email accounts (defaults to generic
+    /// directory sync when omitted).
+    pub source_label: Option<String>,
 }
 
 /// What [`enrich`] changed.
@@ -145,8 +150,9 @@ pub fn looks_like_handle(name: &str) -> bool {
 
 /// Account handle families whose handles are opaque platform/machine identifiers rather than
 /// human-readable addresses or usernames.
-const OPAQUE_HANDLE_FAMILIES: [&str; 5] = [
+const OPAQUE_HANDLE_FAMILIES: [&str; 6] = [
     "ext_ws",
+    "channel_tenant",
     "feishu_user",
     "feishu_app",
     "feishu_tenant",
@@ -501,7 +507,10 @@ impl Enriching<'_, '_> {
                         verified: e.directory,
                         confidence: if e.directory { 1.0 } else { 0.8 },
                         source: "sync".into(),
-                        source_label: "飞书通讯录".into(),
+                        source_label: e
+                            .source_label
+                            .clone()
+                            .unwrap_or_else(|| "飞书通讯录".into()),
                     },
                 )?;
                 out.email_added = true;
@@ -585,18 +594,60 @@ pub struct TenantHint {
 /// otherwise one organization per tenant named after what is known. A placeholder name is replaced
 /// by a real one later, a name you gave is kept.
 pub fn tenant_org(tx: &mut W<'_>, ws: &str, actor: &str, t: &TenantHint) -> ApiResult<String> {
+    let source_label = if t.own {
+        "本公司的飞书租户"
+    } else {
+        "飞书外部租户"
+    };
+    tenant_org_in_system(
+        tx,
+        ws,
+        actor,
+        TENANT_SYSTEM,
+        "飞书租户",
+        source_label,
+        t,
+        &[],
+    )
+}
+
+/// Platform-agnostic organization party resolution for any enterprise tenant system (such as
+/// [`CHANNEL_TENANT_SYSTEM`] for `channel.v2`).
+///
+/// Ensures `system_id` is declared, resolves or creates the org party (reusing the workspace's own
+/// organization when `t.own == true`), updates placeholder names without overwriting human-edited
+/// names, and merges normalized `verified_domains` onto the org party.
+#[allow(clippy::too_many_arguments)]
+pub fn tenant_org_in_system(
+    tx: &mut W<'_>,
+    ws: &str,
+    actor: &str,
+    system_id: &str,
+    system_label: &str,
+    source_label: &str,
+    t: &TenantHint,
+    verified_domains: &[String],
+) -> ApiResult<String> {
     let key = t.key.trim();
     if key.is_empty() {
         return Err(ApiError::invalid("tenant_key"));
     }
     svc::ensure_seeds(tx, ws)?;
-    let system = own_system(tx, ws, TENANT_SYSTEM)?;
+    if steve_store::Systems(tx).get(ws, system_id)?.is_none() {
+        steve_store::Systems(tx).upsert_declared(
+            system_id,
+            system_label,
+            "channel_v2",
+            steve_store::now(),
+        )?;
+    }
+    let system = own_system(tx, ws, system_id)?;
     let name = t
         .name
         .as_deref()
         .map(|n| clip(n, 80))
         .filter(|n| !n.is_empty());
-    if let Some(a) = Accounts(tx).by_handle(ws, &system.family, key)?
+    let org_id = if let Some(a) = Accounts(tx).by_handle(ws, &system.family, key)?
         && let Some(acc) = Accounts(tx).get(&a)?
         && let Some(p) = tx
             .contacts()
@@ -624,57 +675,72 @@ pub fn tenant_org(tx: &mut W<'_>, ws: &str, actor: &str, t: &TenantHint) -> ApiR
             )?;
             tx.emit(party_changed(ws, &p.id));
         }
-        return Ok(p.id);
-    }
-    let org = if t.own {
-        let o = ensure_self_org(tx, ws, actor)?;
-        if let Some(n) = &name
-            && o.name != *n
-            && placeholder(tx, ws, &o)?
-        {
-            let mut before = Map::new();
-            let mut after = Map::new();
-            before.insert("name".into(), json!(o.name));
-            after.insert("name".into(), json!(n));
-            revise(
-                tx,
-                &o,
-                &PartyPatch {
-                    name: Some(n.clone()),
-                    ..PartyPatch::default()
-                },
-                before,
-                after,
-                actor,
-            )?;
-        }
-        o
+        p.id
     } else {
-        new_external_tenant(tx, ws, actor, key, t, &name)?
-    };
-    let viewer = Viewer::bare(ws, actor);
-    svc::record(
-        tx,
-        &viewer,
-        actor,
-        &Record {
-            system_id: system.id.clone(),
-            party_id: org.id.clone(),
-            kind: "other".into(),
-            handle: key.to_string(),
-            display_name: name.unwrap_or_default(),
-            verified: true,
-            confidence: 1.0,
-            source: "sync".into(),
-            source_label: if t.own {
-                "本公司的飞书租户".into()
-            } else {
-                "飞书外部租户".into()
+        let org = if t.own {
+            let o = ensure_self_org(tx, ws, actor)?;
+            if let Some(n) = &name
+                && o.name != *n
+                && placeholder(tx, ws, &o)?
+            {
+                let mut before = Map::new();
+                let mut after = Map::new();
+                before.insert("name".into(), json!(o.name));
+                after.insert("name".into(), json!(n));
+                revise(
+                    tx,
+                    &o,
+                    &PartyPatch {
+                        name: Some(n.clone()),
+                        ..PartyPatch::default()
+                    },
+                    before,
+                    after,
+                    actor,
+                )?;
+            }
+            o
+        } else {
+            new_external_tenant(tx, ws, actor, key, t, &name)?
+        };
+        let viewer = Viewer::bare(ws, actor);
+        svc::record(
+            tx,
+            &viewer,
+            actor,
+            &Record {
+                system_id: system.id.clone(),
+                party_id: org.id.clone(),
+                kind: "other".into(),
+                handle: key.to_string(),
+                display_name: name.unwrap_or_default(),
+                verified: true,
+                confidence: 1.0,
+                source: "sync".into(),
+                source_label: source_label.to_owned(),
             },
-        },
-    )?;
-    tx.emit(party_changed(ws, &org.id));
-    Ok(org.id)
+        )?;
+        tx.emit(party_changed(ws, &org.id));
+        org.id
+    };
+
+    if !verified_domains.is_empty() {
+        let mut merged = tx.contacts().domains(ws, &org_id)?;
+        let mut changed = false;
+        for raw in verified_domains {
+            let d = raw.trim().to_ascii_lowercase();
+            if !d.is_empty() && !merged.iter().any(|existing| existing == &d) {
+                merged.push(d);
+                changed = true;
+            }
+        }
+        if changed {
+            tx.contacts().set_domains(ws, &org_id, &merged)?;
+            tx.emit(party_changed(ws, &org_id));
+        }
+    }
+
+    Ok(org_id)
 }
 
 /// A name nobody chose: Steve's “外部组织…” placeholder or the own organization still named after the

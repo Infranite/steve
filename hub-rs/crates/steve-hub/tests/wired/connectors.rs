@@ -1,9 +1,15 @@
-//! The actual Hub wiring, session-authenticated MCP endpoint and websocket connector provider.
+//! The actual Hub wiring, session-authenticated MCP endpoint and `channel.v2` connector provider.
 //! No direct calls to Channels or synthetic registry entries: discovery/pins/calls use public routes.
 
 use super::*;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use steve_channel_api::{ChannelError, ChannelErrorCode, ErrorScope, ProfileDecl, RetryDirective};
+use steve_channel_wire::{DEFAULT_TEST_WS_TOKEN as TOKEN, WsChannelServer};
 use steve_channels::connector::tool_name;
-use steve_channels::fake::ext_ws::{FakeExtWs, TOKEN};
+use steve_channels::fake::v2::{CapabilityProfile, FakeChannelDriver};
 
 async fn rpc(e: &Env, token: &str, body: Value) -> Value {
     let r = e
@@ -51,25 +57,110 @@ async fn catalog(e: &Env) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn registry_pins_and_dispatch_use_current_session_account_and_references() {
-    let fake = FakeExtWs::start().await.unwrap();
-    fake.with(|w| {
-        w.features = vec!["me".into(), "changes".into()];
-        w.connector = Some(json!({"version":1,"id":"fixture","operations":[
-            {"name":"search","description":"Search original documents","capability":"search",
-             "inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},
-             "annotations":{"readOnlyHint":true,"idempotentHint":true,"steve":{"resources":["document"]}}},
-            {"name":"read","description":"Read original document","capability":"read",
-             "inputSchema":{"type":"object","properties":{"reference":{"type":"string"}},"required":["reference"],"additionalProperties":false},
-             "bindings":{"reference":"reference"},"annotations":{"readOnlyHint":true,"steve":{"resources":["document"]}}},
-            {"name":"update","description":"Update original document as you","capability":"write",
-             "inputSchema":{"type":"object","properties":{"reference":{"type":"string"},"text":{"type":"string"}},"required":["reference","text"],"additionalProperties":false},
-             "bindings":{"reference":"reference"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"steve":{"resources":["document"],"asYou":true}}}
-        ]}));
-        w.connector_results.insert("search".into(), json!({"references":[{
-            "kind":"reference","external_id":"document-7","original_type":"document","title":"Design"
-        }]}));
-        w.connector_results.insert("read".into(), json!({"content":[{"type":"text","text":"original"}]}));
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_capabilities(CapabilityProfile::MinimalTextOnly.capabilities());
+    fake.set_plugin_id("fixture");
+    fake.declare_extra_profile(ProfileDecl {
+        id: "workspace_ops.v1".into(),
+        spec_version: 1,
+        capabilities: Vec::new(),
     });
+    let op_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let write_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let lose_response = Arc::new(AtomicBool::new(false));
+    {
+        let op_calls = op_calls.clone();
+        let write_calls = write_calls.clone();
+        let lose_response = lose_response.clone();
+        fake.set_profile_handler(
+            move |req| match (req.profile.as_str(), req.method.as_str()) {
+                ("workspace_ops.v1", "ops.manifest") => Ok(json!({
+                    "id": "fixture",
+                    "operations": [
+                        {
+                            "name": "search",
+                            "description": "Search original documents",
+                            "capability": "search",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string"}},
+                                "required": ["query"],
+                                "additionalProperties": false
+                            },
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "idempotentHint": true,
+                                "steve": {"resources": ["document"]}
+                            }
+                        },
+                        {
+                            "name": "read",
+                            "description": "Read original document",
+                            "capability": "read",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"reference": {"type": "string"}},
+                                "required": ["reference"],
+                                "additionalProperties": false
+                            },
+                            "bindings": {"reference": "reference"},
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "steve": {"resources": ["document"]}
+                            }
+                        },
+                        {
+                            "name": "update",
+                            "description": "Update original document as you",
+                            "capability": "write",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "reference": {"type": "string"},
+                                    "text": {"type": "string"}
+                                },
+                                "required": ["reference", "text"],
+                                "additionalProperties": false
+                            },
+                            "bindings": {"reference": "reference"},
+                            "annotations": {
+                                "readOnlyHint": false,
+                                "destructiveHint": true,
+                                "steve": {"resources": ["document"], "asYou": true}
+                            }
+                        }
+                    ]
+                })),
+                ("workspace_ops.v1", "ops.call") => {
+                    let args: Value = serde_json::to_value(&req.arguments).unwrap_or(Value::Null);
+                    let name = args["name"].as_str().unwrap_or("");
+                    op_calls.lock().unwrap().push(args.clone());
+                    if name == "update" {
+                        write_calls.lock().unwrap().push(args.clone());
+                    }
+                    if lose_response.load(Ordering::SeqCst) {
+                        return Err(ChannelError::simple(
+                            ChannelErrorCode::NetworkTimeout,
+                            RetryDirective::Never,
+                            ErrorScope::Operation,
+                        ));
+                    }
+                    match name {
+                        "search" => Ok(json!({"references": [{
+                            "kind": "reference",
+                            "external_id": "document-7",
+                            "original_type": "document",
+                            "title": "Design"
+                        }]})),
+                        "read" => Ok(json!({"content": [{"type": "text", "text": "original"}]})),
+                        _ => Ok(json!({"ok": true})),
+                    }
+                }
+                _ => Err(ChannelError::invalid_field("method", "unknown")),
+            },
+        );
+    }
+    let server = WsChannelServer::start(TOKEN, fake.clone()).await.unwrap();
     let e = start().await;
     assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
     let (status, connection) = e
@@ -77,7 +168,7 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
             "POST",
             "/api/connections",
             Some(json!({
-                "adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}
+                "adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}
             })),
         )
         .await;
@@ -109,10 +200,10 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
     );
     assert_eq!(found["annotations"]["idempotentHint"], true);
     assert!(
-        fake.calls("connector.call").is_empty(),
+        op_calls.lock().unwrap().is_empty(),
         "discovery never executes operations"
     );
-    assert!(fake.calls("messages.history").is_empty());
+    assert_eq!(fake.history_call_count(), 0);
     let writes = answer(
         &call(
             &e,
@@ -135,7 +226,7 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
     )
     .await;
     assert_eq!(bad["result"]["isError"], true, "{bad}");
-    assert!(fake.calls("connector.call").is_empty());
+    assert!(op_calls.lock().unwrap().is_empty());
     let result = answer(
         &call(
             &e,
@@ -167,10 +258,10 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
     );
     assert_eq!(result["content"][0]["text"], "original");
     assert_eq!(
-        fake.calls("connector.call").last().unwrap()["arguments"]["reference"],
+        op_calls.lock().unwrap().last().unwrap()["arguments"]["reference"],
         "document-7"
     );
-    fake.with(|w| w.lose_connector_response = true);
+    lose_response.store(true, Ordering::SeqCst);
     let unknown = answer(
         &call(
             &e,
@@ -181,15 +272,8 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
     );
     assert_eq!(unknown["status"], "unknown");
     assert_eq!(unknown["retry"], false);
-    assert_eq!(
-        fake.with(|w| w
-            .writes
-            .iter()
-            .filter(|(m, _, _)| m == "connector.call")
-            .count()),
-        1
-    );
-    let calls = fake.calls("connector.call").len();
+    assert_eq!(write_calls.lock().unwrap().len(), 1);
+    let calls = op_calls.lock().unwrap().len();
     // Existing source-reply MCP now commits an intent and a real C6 draft atomically. No model
     // backend or outbound platform is required to exercise identity and durable submission.
     store_fixture::seed_connector_output_source(&e.db, conn).unwrap();
@@ -249,7 +333,7 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
         .await["result"]["isError"],
         true
     );
-    assert_eq!(fake.calls("connector.call").len(), calls);
+    assert_eq!(op_calls.lock().unwrap().len(), calls);
     // Capability removal and pause are checked even with an existing pin/known name/reference.
     let path = format!("/api/connections/{conn}");
     assert_eq!(
@@ -382,35 +466,49 @@ async fn registry_pins_and_dispatch_use_current_session_account_and_references()
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     let n: i64 = store_fixture::output_delivery_count(&e.db).unwrap();
     assert_eq!(n, 1);
-    assert_eq!(fake.calls("connector.call").len(), calls);
-    assert!(fake.calls("messages.history").is_empty());
+    assert_eq!(op_calls.lock().unwrap().len(), calls);
+    assert_eq!(fake.history_call_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
-    let fake = FakeExtWs::start().await.unwrap();
-    let now = steve_store::now();
-    fake.with(|w| {
-        w.features = vec!["me".into(), "changes".into()];
-        // version 2: a profile and no operations of its own
-        w.connector = Some(json!({"version":2,"id":"calfix","profiles":[
-            {"id":"calendar.v1","caps":["cal.read"],"features":["instances"]}]}));
-        w.connector_results.insert(
-            "calendar.v1 cal.calendars.list".into(),
-            json!({"calendars":[{"id":"primary","name":"Team","role":"owner"}]}),
-        );
-        w.connector_results.insert(
-            "calendar.v1 cal.events.list".into(),
-            json!({"events":[{"id":"e1","title":"Plan","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]}),
-        );
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let mut non_im_caps = CapabilityProfile::MinimalTextOnly.capabilities();
+    non_im_caps.history = steve_channel_api::CapabilityState::unavailable(
+        steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+    );
+    fake.set_capabilities(non_im_caps);
+    fake.set_plugin_id("calfix");
+    fake.declare_extra_profile(ProfileDecl {
+        id: "calendar.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["cal.read".into(), "instances".into()],
     });
+    let now = steve_store::now();
+    fake.set_profile_handler(
+        move |req| match (req.profile.as_str(), req.method.as_str()) {
+            ("calendar.v1", "cal.calendars.list") => {
+                Ok(json!({"calendars": [{"id": "primary", "name": "Team", "role": "owner"}]}))
+            }
+            ("calendar.v1", "cal.events.list") => Ok(json!({
+                "events": [{
+                    "id": "e1",
+                    "title": "Plan",
+                    "start": {"ms": now + 3_600_000},
+                    "end": {"ms": now + 5_400_000}
+                }]
+            })),
+            _ => Err(ChannelError::invalid_field("method", "unknown")),
+        },
+    );
+    let server = WsChannelServer::start(TOKEN, fake.clone()).await.unwrap();
     let e = start_with(&[("STEVE_CALENDAR_DEMO", "1".into())]).await;
     assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
     let (status, connection) = e
         .call(
             "POST",
             "/api/connections",
-            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
         )
         .await;
     assert_eq!(status, 200, "{connection}");
@@ -430,14 +528,18 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
         .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["events"][0]["title"], "Plan", "{v}");
-    let methods: Vec<String> = fake.with(|w| {
-        w.profile_calls
-            .iter()
-            .map(|p| p["method"].as_str().unwrap_or("").to_string())
-            .collect()
-    });
+    let methods: Vec<String> = fake
+        .profile_calls()
+        .into_iter()
+        .filter(|p| p.profile == "calendar.v1")
+        .map(|p| p.method)
+        .collect();
     assert_eq!(methods, ["cal.calendars.list", "cal.events.list"]);
-    assert!(fake.calls("connector.call").is_empty());
+    assert!(
+        fake.profile_calls()
+            .into_iter()
+            .all(|p| p.profile != "workspace_ops.v1")
+    );
     // the built-in sources are on the 接入 page (the demo only because it was asked for)
     let (_, x) = e.call("GET", "/api/connections/integrations", None).await;
     let providers: Vec<&str> = x["providers"]

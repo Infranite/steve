@@ -211,13 +211,13 @@ async fn dispatch_envelope(
         InboundEvent::MessageEdited(ev) => handle_message_edited(ch, ws, conn, ev),
         InboundEvent::MessageDeleted(ev) => handle_message_deleted(ch, ws, conn, ev),
         InboundEvent::ReactionChanged(ev) => {
-            handle_reaction_changed(ch, ws, conn, ev, occurred_at, now)
+            handle_reaction_changed(ch, ws, conn, bound, ev, occurred_at, now)
         }
         InboundEvent::ReadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("read_updated")),
         InboundEvent::PinChanged(_ev) => Ok(InboundV2Outcome::Ignored("pin_changed")),
         InboundEvent::SpaceUpdated(ev) => handle_space_updated(ch, ws, conn, ev, now).await,
         InboundEvent::MembershipChanged(ev) => {
-            handle_membership_changed(ch, ws, conn, ev, now).await
+            handle_membership_changed(ch, ws, conn, bound, ev, now).await
         }
         InboundEvent::ThreadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("thread_updated")),
         InboundEvent::SystemNotice(ev) => {
@@ -242,14 +242,14 @@ async fn dispatch_envelope(
     }
 }
 
-fn map_space_kind(kind: V2SpaceKind) -> SpaceKind {
+pub(crate) fn map_space_kind(kind: V2SpaceKind) -> SpaceKind {
     match kind {
         V2SpaceKind::SelfNote | V2SpaceKind::Direct => SpaceKind::Dm,
         V2SpaceKind::Group | V2SpaceKind::Channel | V2SpaceKind::Forum => SpaceKind::Group,
     }
 }
 
-fn map_member_role(role: MemberRole) -> &'static str {
+pub(crate) fn map_member_role(role: MemberRole) -> &'static str {
     match role {
         MemberRole::Owner => "owner",
         MemberRole::Admin => "admin",
@@ -259,8 +259,31 @@ fn map_member_role(role: MemberRole) -> &'static str {
     }
 }
 
-fn principal_to_handle(system: &str, principal: &PrincipalRef) -> HandleRef {
-    let mut handle = HandleRef::new(system, principal.id.as_str());
+pub(crate) fn format_v2_handle(system: &str, realm: &str, id: &str) -> String {
+    if system == crate::adapters::ext_ws::SYSTEM && !realm.is_empty() {
+        format!("{realm}:id:{id}")
+    } else {
+        id.to_owned()
+    }
+}
+
+fn format_v2_stable_handle(system: &str, realm: &str, value: &str) -> String {
+    if system == crate::adapters::ext_ws::SYSTEM && !realm.is_empty() {
+        format!("{realm}:stable:{value}")
+    } else {
+        value.to_owned()
+    }
+}
+
+pub(crate) fn principal_to_handle(
+    system: &str,
+    realm: &str,
+    principal: &PrincipalRef,
+) -> HandleRef {
+    let mut handle = HandleRef::new(
+        system,
+        format_v2_handle(system, realm, principal.id.as_str()),
+    );
     for key in &principal.cross_app_keys {
         if matches!(
             key.kind,
@@ -269,14 +292,14 @@ fn principal_to_handle(system: &str, principal: &PrincipalRef) -> HandleRef {
                 | IdentityKeyKind::TenantUserId
         ) && key.value != principal.id.as_str()
         {
-            handle = handle.with_extra(key.value.clone());
+            handle = handle.with_extra(format_v2_stable_handle(system, realm, &key.value));
         }
     }
     handle
 }
 
-fn principal_to_sender(system: &str, principal: &PrincipalRef) -> Sender {
-    let mut sender = Sender::new(principal_to_handle(system, principal))
+pub(crate) fn principal_to_sender(system: &str, realm: &str, principal: &PrincipalRef) -> Sender {
+    let mut sender = Sender::new(principal_to_handle(system, realm, principal))
         .bot(principal.kind == PrincipalKind::Bot)
         .external(principal.is_external || principal.kind == PrincipalKind::ExternalGuest);
     if let Some(name) = principal.display_name.as_deref() {
@@ -284,10 +307,12 @@ fn principal_to_sender(system: &str, principal: &PrincipalRef) -> Sender {
     }
     for key in &principal.cross_app_keys {
         let alias = match key.kind {
-            IdentityKeyKind::Email => HandleRef::new("email", key.value.as_str()),
+            IdentityKeyKind::Email => HandleRef::new("mail", key.value.to_lowercase()),
             IdentityKeyKind::UnionId
             | IdentityKeyKind::GlobalHandle
-            | IdentityKeyKind::TenantUserId => HandleRef::new(system, key.value.as_str()),
+            | IdentityKeyKind::TenantUserId => {
+                HandleRef::new(system, format_v2_stable_handle(system, realm, &key.value))
+            }
         };
         sender = sender.alias(alias);
     }
@@ -325,13 +350,18 @@ fn collect_attachments(blocks: &[ContentBlock], out: &mut Vec<Value>) {
     }
 }
 
-fn collect_inline_mentions(system: &str, inlines: &[InlineNode], out: &mut Vec<Mention>) {
+fn collect_inline_mentions(
+    system: &str,
+    realm: &str,
+    inlines: &[InlineNode],
+    out: &mut Vec<Mention>,
+) {
     for node in inlines {
         match node {
             InlineNode::Mention { target } => match target {
                 MentionTarget::User { principal, is_self } => {
                     out.push(Mention {
-                        handle: Some(principal_to_handle(system, principal)),
+                        handle: Some(principal_to_handle(system, realm, principal)),
                         name: principal.readable_label().to_owned(),
                         is_connection: *is_self,
                     });
@@ -359,29 +389,40 @@ fn collect_inline_mentions(system: &str, inlines: &[InlineNode], out: &mut Vec<M
                     is_connection: false,
                 }),
             },
-            InlineNode::Styled { children, .. } => collect_inline_mentions(system, children, out),
-            InlineNode::Link { label, .. } => collect_inline_mentions(system, label, out),
+            InlineNode::Styled { children, .. } => {
+                collect_inline_mentions(system, realm, children, out)
+            }
+            InlineNode::Link { label, .. } => collect_inline_mentions(system, realm, label, out),
             InlineNode::Text { .. } | InlineNode::Emoji { .. } | InlineNode::LineBreak => {}
         }
     }
 }
 
-fn collect_block_mentions(system: &str, blocks: &[ContentBlock], out: &mut Vec<Mention>) {
+fn collect_block_mentions(
+    system: &str,
+    realm: &str,
+    blocks: &[ContentBlock],
+    out: &mut Vec<Mention>,
+) {
     for block in blocks {
         match block {
             ContentBlock::Paragraph { inlines }
             | ContentBlock::Heading { inlines, .. }
-            | ContentBlock::Footer { inlines } => collect_inline_mentions(system, inlines, out),
+            | ContentBlock::Footer { inlines } => {
+                collect_inline_mentions(system, realm, inlines, out)
+            }
             ContentBlock::List { items, .. } => {
                 for item in items {
-                    collect_block_mentions(system, item, out);
+                    collect_block_mentions(system, realm, item, out);
                 }
             }
-            ContentBlock::BlockQuote { blocks } => collect_block_mentions(system, blocks, out),
+            ContentBlock::BlockQuote { blocks } => {
+                collect_block_mentions(system, realm, blocks, out)
+            }
             ContentBlock::Card { card } => {
-                collect_block_mentions(system, &card.body, out);
+                collect_block_mentions(system, realm, &card.body, out);
                 if let Some(footer) = &card.footer {
-                    collect_inline_mentions(system, footer, out);
+                    collect_inline_mentions(system, realm, footer, out);
                 }
             }
             ContentBlock::CodeBlock { .. }
@@ -392,6 +433,88 @@ fn collect_block_mentions(system: &str, blocks: &[ContentBlock], out: &mut Vec<M
             | ContentBlock::Unsupported { .. } => {}
         }
     }
+}
+
+/// Converts a `channel.v2` [`MessageCreatedEvent`] into a Hub [`InboundMessage`] (shared between
+/// live inbound ingestion and explicit [`crate::history::HistoryRead`]).
+pub(crate) fn message_created_to_inbound(
+    system_id: &str,
+    realm: &str,
+    self_principal: &PrincipalRef,
+    without_ids: bool,
+    event_id: Option<&str>,
+    via: &str,
+    ev: &MessageCreatedEvent,
+) -> InboundMessage {
+    let space_ext = ev.locator.space_id.as_str();
+    let external_id = match (
+        ev.locator.platform_id.as_ref(),
+        ev.locator.source_id.as_ref(),
+    ) {
+        (Some(pid), _) => pid.as_str().to_owned(),
+        (None, Some(_)) if without_ids => String::new(),
+        (None, Some(sid)) => sid.as_str().to_owned(),
+        (None, None) => {
+            if without_ids {
+                String::new()
+            } else if let Some(eid) = event_id {
+                format!("v2:{eid}")
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    let sender = principal_to_sender(system_id, realm, &ev.sender);
+    let mut msg = InboundMessage::text(
+        space_ext,
+        external_id,
+        sender.handle.clone(),
+        ev.content.plain_fallback.clone(),
+        ev.created_at.as_i64(),
+    );
+    msg.sender = sender;
+    msg.event_id = event_id.map(str::to_owned);
+    msg.via = Some(via.to_owned());
+    if let Some(sid) = ev.locator.source_id.as_ref() {
+        msg = msg.source_id(sid.as_str());
+    }
+    if let Some(edited) = ev.edited_at {
+        msg = msg.edited(edited.as_i64());
+    }
+    if let Some(tid) = ev.thread_id.as_ref() {
+        msg.thread_key = Some(tid.as_str().to_owned());
+    }
+    if let Some(root) = ev.root_locator.as_ref() {
+        msg.root_id = root
+            .platform_id
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| root.source_id.as_ref().map(|s| s.as_str().to_owned()));
+    }
+    if let Some(reply) = ev.reply_to.as_ref() {
+        msg.reply_to = reply
+            .platform_id
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| reply.source_id.as_ref().map(|s| s.as_str().to_owned()));
+    }
+
+    collect_attachments(&ev.content.blocks, &mut msg.attachments);
+    collect_block_mentions(system_id, realm, &ev.content.blocks, &mut msg.mentions);
+    if ev.mentions_self && !msg.mentions_connection() {
+        msg.mentions.push(Mention {
+            handle: Some(principal_to_handle(system_id, realm, self_principal)),
+            name: self_principal.readable_label().to_owned(),
+            is_connection: true,
+        });
+    }
+
+    msg.mine = ev.actor_origin.is_self_manual();
+    if ev.is_backfill || matches!(ev.actor_origin, ActorOrigin::System | ActorOrigin::Unknown) {
+        msg = msg.backfill();
+    }
+    msg
 }
 
 fn ensure_space_row(
@@ -417,6 +540,7 @@ fn ensure_space_row(
         .and_then(|c| i64::try_from(c).ok())
         .unwrap_or(0);
     let has_external = meta.is_some_and(|m| m.external_boundary == ExternalBoundary::HasExternal);
+    let bot_count = meta.and_then(|m| m.bot_member_count.map(i64::from));
     let (space, _) = spaces::locate_or_create(
         w,
         &NewSpace {
@@ -427,7 +551,9 @@ fn ensure_space_row(
             external_id: space_ext_id,
             name,
             member_count,
+            bot_count,
             has_external,
+            membership_verified_conn: None,
             muted: false,
             now,
             platform: facts.platform.as_deref(),
@@ -475,6 +601,7 @@ async fn handle_space_updated(
                         &space_id,
                         meta,
                         prev_complete,
+                        None,
                         now,
                     )
                 })?;
@@ -508,7 +635,9 @@ async fn handle_space_updated(
                 if let Some(meta) = ev.metadata.as_ref() {
                     let space_id = change.space_id.clone();
                     ch.store().write(|w| {
-                        crate::avatars::sync_space_v2_metadata(w, ws, &space_id, meta, false, now)
+                        crate::avatars::sync_space_v2_metadata(
+                            w, ws, &space_id, meta, false, None, now,
+                        )
                     })?;
                 }
                 return Ok(InboundV2Outcome::SpaceSynced {
@@ -548,7 +677,9 @@ async fn handle_space_updated(
                     meta.member_count
                         .and_then(|c| i64::try_from(c).ok())
                         .unwrap_or(space.member_count),
+                    meta.bot_member_count.map(i64::from),
                     meta.external_boundary == ExternalBoundary::HasExternal,
+                    None,
                     now,
                 )?;
             }
@@ -559,7 +690,15 @@ async fn handle_space_updated(
                     ev.change,
                     SpaceChangeKind::Joined | SpaceChangeKind::ExternalBoundaryChanged
                 );
-            crate::avatars::sync_space_v2_metadata(w, ws, &space.id, meta, members_complete, now)?;
+            crate::avatars::sync_space_v2_metadata(
+                w,
+                ws,
+                &space.id,
+                meta,
+                members_complete,
+                members_complete.then_some(conn),
+                now,
+            )?;
         }
         Ok(space.id)
     })?;
@@ -621,74 +760,17 @@ async fn handle_message_created(
     let without_ids = ch
         .decl(&facts.adapter)
         .is_some_and(|d| d.message_ids == MessageIds::None);
-    let external_id = match (
-        ev.locator.platform_id.as_ref(),
-        ev.locator.source_id.as_ref(),
-    ) {
-        (Some(pid), _) => pid.as_str().to_owned(),
-        (None, Some(_)) if without_ids => String::new(),
-        (None, Some(sid)) => sid.as_str().to_owned(),
-        (None, None) => {
-            if without_ids {
-                String::new()
-            } else {
-                format!("v2:{event_id}")
-            }
-        }
-    };
-
-    let sender = principal_to_sender(&system_id, &ev.sender);
-    let mut msg = InboundMessage::text(
-        space_ext,
-        external_id,
-        sender.handle.clone(),
-        ev.content.plain_fallback.clone(),
-        ev.created_at.as_i64(),
+    let hello = bound.hello();
+    let msg = message_created_to_inbound(
+        &system_id,
+        hello.realm.as_str(),
+        &hello.self_principal,
+        without_ids,
+        Some(event_id),
+        "v2",
+        &ev,
     );
-    msg.sender = sender;
-    msg.event_id = Some(event_id.to_owned());
-    msg.via = Some("v2".to_owned());
-    if let Some(sid) = ev.locator.source_id.as_ref() {
-        msg = msg.source_id(sid.as_str());
-    }
-    if let Some(edited) = ev.edited_at {
-        msg = msg.edited(edited.as_i64());
-    }
-    if let Some(tid) = ev.thread_id.as_ref() {
-        msg.thread_key = Some(tid.as_str().to_owned());
-    }
-    if let Some(root) = ev.root_locator.as_ref() {
-        msg.root_id = root
-            .platform_id
-            .as_ref()
-            .map(|p| p.as_str().to_owned())
-            .or_else(|| root.source_id.as_ref().map(|s| s.as_str().to_owned()));
-    }
-    if let Some(reply) = ev.reply_to.as_ref() {
-        msg.reply_to = reply
-            .platform_id
-            .as_ref()
-            .map(|p| p.as_str().to_owned())
-            .or_else(|| reply.source_id.as_ref().map(|s| s.as_str().to_owned()));
-    }
-
-    collect_attachments(&ev.content.blocks, &mut msg.attachments);
-    collect_block_mentions(&system_id, &ev.content.blocks, &mut msg.mentions);
-    if ev.mentions_self && !msg.mentions_connection() {
-        let self_principal = bound.hello().self_principal;
-        msg.mentions.push(Mention {
-            handle: Some(principal_to_handle(&system_id, &self_principal)),
-            name: self_principal.readable_label().to_owned(),
-            is_connection: true,
-        });
-    }
-
     let is_self_manual = ev.actor_origin.is_self_manual();
-    msg.mine = is_self_manual;
-    // Fail-safe: backfill, System, and Unknown origins are stored without triggering automation.
-    if ev.is_backfill || matches!(ev.actor_origin, ActorOrigin::System | ActorOrigin::Unknown) {
-        msg = msg.backfill();
-    }
 
     let inbound = ch.on_message(ws, conn, msg).await?;
 
@@ -891,6 +973,7 @@ fn handle_reaction_changed(
     ch: &Channels,
     ws: &str,
     conn: &str,
+    bound: &BoundDriver,
     ev: ReactionChangedEvent,
     occurred_at: i64,
     now: i64,
@@ -934,11 +1017,12 @@ fn handle_reaction_changed(
         return Err(ApiError::invalid("reaction_target"));
     }
 
+    let realm = bound.hello().realm;
     let (space_id, matched) = ch
         .store()
         .write(|w| -> ChannelResult<(Option<String>, bool)> {
             let system_id = facts_system(w, &facts.account_id)?;
-            let actor_handle = principal_to_handle(&system_id, &ev.actor);
+            let actor_handle = principal_to_handle(&system_id, realm.as_str(), &ev.actor);
             let source_label = format!("channel:{}", facts.adapter);
             let actor = identify_handle_as(
                 w,
@@ -995,6 +1079,7 @@ async fn handle_membership_changed(
     ch: &Channels,
     ws: &str,
     conn: &str,
+    bound: &BoundDriver,
     ev: MembershipEvent,
     now: i64,
 ) -> ChannelResult<InboundV2Outcome> {
@@ -1004,6 +1089,7 @@ async fn handle_membership_changed(
     }
     let facts = ch.facts(ws, conn)?;
     let system_id = ch.store().read(|r| facts_system(r, &facts.account_id))?;
+    let realm = bound.hello().realm;
     let has_external = ev
         .external_boundary
         .map(|b| b == ExternalBoundary::HasExternal);
@@ -1014,7 +1100,7 @@ async fn handle_membership_changed(
                 .members
                 .iter()
                 .map(|m| {
-                    let sender = principal_to_sender(&system_id, &m.principal);
+                    let sender = principal_to_sender(&system_id, realm.as_str(), &m.principal);
                     MemberInfo {
                         handle: sender.handle,
                         aliases: sender.aliases,
@@ -1044,7 +1130,7 @@ async fn handle_membership_changed(
             let handles = ev
                 .members
                 .iter()
-                .map(|m| principal_to_handle(&system_id, &m.principal))
+                .map(|m| principal_to_handle(&system_id, realm.as_str(), &m.principal))
                 .collect();
             ch.on_space_event(
                 ws,
@@ -1094,6 +1180,7 @@ async fn handle_membership_changed(
                     member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
                     human_member_count: prev.as_ref().and_then(|p| p.human_member_count),
                     bot_member_count: prev.as_ref().and_then(|p| p.bot_member_count),
+                    verified_conn: members_complete.then_some(conn),
                 },
                 now,
             )?;

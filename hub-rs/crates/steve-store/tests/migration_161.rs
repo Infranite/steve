@@ -198,6 +198,7 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                     member_count: Some(3),
                     human_member_count: Some(2),
                     bot_member_count: Some(1),
+                    verified_conn: Some("conn_1"),
                 },
                 200,
             )?;
@@ -206,6 +207,8 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             assert_eq!(m.external_boundary, ExternalBoundary::Unknown);
             assert!(!m.members_complete);
             assert_eq!(m.avatar_asset_id.as_deref(), Some("a.c.chat_1.YWJj"));
+            let row = steve_store::channel_spaces::rows::get(w, "spc_1")?.unwrap();
+            assert_eq!(row.membership_verified_conn, None);
 
             update_meta(
                 w,
@@ -220,9 +223,13 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                     member_count: Some(3),
                     human_member_count: Some(2),
                     bot_member_count: Some(1),
+                    verified_conn: Some("conn_1"),
                 },
                 210,
             )?;
+            let row = steve_store::channel_spaces::rows::get(w, "spc_1")?.unwrap();
+            assert_eq!(row.membership_verified_conn.as_deref(), Some("conn_1"));
+            assert_eq!(row.membership_verified_at, Some(210));
             let batch = list_meta(w, &["spc_1".to_string()])?;
             let m = batch.get("spc_1").unwrap();
             assert_eq!(m.external_boundary, ExternalBoundary::InternalOnly);

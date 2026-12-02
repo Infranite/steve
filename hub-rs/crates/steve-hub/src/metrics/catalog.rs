@@ -401,6 +401,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_directory_sync_total",
+        Count,
+        "Bounded enterprise directory.self_context sync attempts on channel.v2 sessions. Labels: result.",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_gap_backfill_messages_total",
         Count,
         "Historical messages recovered during bounded channel.v2 StreamGap backfills.",

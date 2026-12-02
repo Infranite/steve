@@ -67,9 +67,14 @@ const messageBodyMod = loadTs("../src/channels/message-body.tsx", {
     isAttachmentPlaceholder: () => false,
     isRenderedMedia: () => false,
   },
-  "@/channels/message-resource": { MessageResource: () => null },
+  "@/channels/message-resource": {
+    MessageResource: () => null,
+    downloadChannelResource: () => {},
+    readChannelImageUrl: async () => null,
+  },
   "@/channels/open-in-app": { providerAppName: () => "Feishu" },
   "@/channels/rich-text": { formatRichText: (s) => s, isRichText: () => false },
+  "@/components/image-viewer": { ImageViewer: () => null },
   "@/i18n": { useT: () => (k) => k },
   "@/ui": { Disclosure: ({ children }) => React.createElement("div", null, children) },
 })

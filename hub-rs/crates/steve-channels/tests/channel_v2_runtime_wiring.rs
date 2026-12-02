@@ -1072,3 +1072,407 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
         Some(TurnTerminalStatus::Cancelled)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enterprise_tenant_binds_org_domains_and_bounded_directory_self_context() {
+    let h = setup();
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("register enterprise driver");
+
+    // 1. Handshake persisted `org_party_id` and verified enterprise domains.
+    let conn_state = h
+        .env
+        .store()
+        .read(|r| steve_store::connections::v2::load_state(r, WS, &h.con))
+        .unwrap()
+        .expect("v2 state");
+    assert_eq!(
+        conn_state.tenant_kind,
+        Some(steve_channel_api::TenantKind::Enterprise)
+    );
+    assert_eq!(conn_state.tenant_name.as_deref(), Some("Fake Workspace"));
+    let org_id = conn_state
+        .org_party_id
+        .expect("enterprise connection must bind org_party_id");
+    let domains = h
+        .env
+        .store()
+        .read(|r| r.contacts().domains(WS, &org_id))
+        .unwrap();
+    assert!(
+        domains.iter().any(|d| d == "example.com"),
+        "verified_domains must persist on enterprise org: {domains:?}"
+    );
+
+    // 2. Bounded Layer-1 `directory.self_context` sync enriches owner + manager chain + direct reports.
+    let synced = v2_session::sync_enterprise_directory_anchor(
+        &h.ch,
+        WS,
+        &h.con,
+        &bound,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(driver.directory_self_context_calls(), 1);
+    assert!(
+        synced >= 2,
+        "expected owner + reporting-line contacts enriched, got {synced}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn personal_tenant_never_creates_org_or_calls_directory_self_context() {
+    let h = setup();
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    driver.set_tenant(steve_channel_api::TenantInfo::personal(), None);
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("register personal driver");
+
+    let conn_state = h
+        .env
+        .store()
+        .read(|r| steve_store::connections::v2::load_state(r, WS, &h.con))
+        .unwrap()
+        .expect("v2 state");
+    assert_eq!(
+        conn_state.tenant_kind,
+        Some(steve_channel_api::TenantKind::Personal)
+    );
+    assert_eq!(conn_state.tenant_name, None);
+    assert_eq!(
+        conn_state.org_party_id, None,
+        "personal account must NEVER bind an org_party_id"
+    );
+
+    let synced = v2_session::sync_enterprise_directory_anchor(
+        &h.ch,
+        WS,
+        &h.con,
+        &bound,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(synced, 0);
+    assert_eq!(
+        driver.directory_self_context_calls(),
+        0,
+        "personal account must never invoke directory.self_context"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_members_complete() {
+    use steve_channels::disclosure::{AudienceReason, AudienceScope, evaluate_space_audience};
+    use steve_store::channel_spaces::{members, rows};
+
+    let h = setup();
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("register bot driver");
+    let now = h.ch.now();
+
+    // Create a group space and a DM space through real `inbound_v2::handle_envelope` so
+    // `space_identities` tracks `h.con` as live.
+    let InboundV2Outcome::SpaceSynced { space_id: group_id } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_aud_group",
+            now,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::new("oc_v2_aud_group"),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(SpaceMetadata {
+                    space_id: RemoteSpaceId::new("oc_v2_aud_group"),
+                    kind: V2SpaceKind::Group,
+                    name: "V2 Audience Group".to_owned(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("group space") else {
+        panic!("expected SpaceSynced for group");
+    };
+    let InboundV2Outcome::SpaceSynced { space_id: dm_id } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_aud_dm",
+            now + 1,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::new("oc_v2_aud_dm"),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(SpaceMetadata {
+                    space_id: RemoteSpaceId::new("oc_v2_aud_dm"),
+                    kind: V2SpaceKind::Direct,
+                    name: "V2 DM".to_owned(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: Some(2),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("dm space") else {
+        panic!("expected SpaceSynced for dm");
+    };
+
+    // Seed two workspace human members (owner `ME` + colleague `u_peer_ws`) and record our own bot.
+    steve_store::testkit::channels::seed::people::seed_member_user(
+        h.env.store(),
+        WS,
+        "u_peer_ws",
+        "Peer",
+    )
+    .unwrap();
+    let bot_account_id = h
+        .env
+        .store()
+        .write(|w| -> steve_store::Result<String> {
+            let owner = steve_store::connections::owner(w, WS, &h.con)?.expect("connection owner");
+            let owner_party = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))
+                .expect("owner base party");
+            let mut peer_new = steve_store::NewParty::new("contact", "Peer", ME);
+            peer_new.user_id = Some("u_peer_ws".to_owned());
+            let peer_party = w.contacts().insert(WS, &peer_new)?;
+            let owner_human = steve_store::Accounts(w).insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: owner_party.id,
+                    kind: "personal".into(),
+                    handle: "u_owner_human".into(),
+                    handle_display: "u_owner_human".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let peer_acc = steve_store::Accounts(w).insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: peer_party.id,
+                    kind: "personal".into(),
+                    handle: "u_peer_human".into(),
+                    handle_display: "u_peer_human".into(),
+                    display_name: "Peer".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            members::add(w, WS, &group_id, &owner_human.id, "owner", now)?;
+            members::add(w, WS, &group_id, &peer_acc.id, "member", now)?;
+            members::add(w, WS, &group_id, &owner.account, "member", now)?;
+            members::add(w, WS, &dm_id, &owner_human.id, "member", now)?;
+            Ok(owner.account)
+        })
+        .unwrap();
+
+    // Case 1: Incomplete sync (`members_complete = false`) fails closed and leaves `membership_verified_conn = NULL`.
+    h.env
+        .store()
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &group_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: false,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&h.con),
+                },
+                now + 1,
+            )
+        })
+        .unwrap();
+    let eval_incomplete = h
+        .env
+        .store()
+        .read(|r| {
+            let sp = rows::get(r, &group_id)?.unwrap();
+            assert_eq!(sp.membership_verified_conn, None);
+            evaluate_space_audience(r, &sp, &bot_account_id, ME, now + 2)
+        })
+        .unwrap();
+    assert_eq!(eval_incomplete.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_incomplete.reason, AudienceReason::MembersIncomplete);
+
+    // Case 2: Complete internal-only sync (`human=2, bot=1 <= own_bots=1`) upgrades cleanly to Workspace!
+    h.env
+        .store()
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &group_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&h.con),
+                },
+                now + 3,
+            )
+        })
+        .unwrap();
+    let eval_complete = h
+        .env
+        .store()
+        .read(|r| {
+            let sp = rows::get(r, &group_id)?.unwrap();
+            assert_eq!(sp.membership_verified_conn.as_deref(), Some(h.con.as_str()));
+            evaluate_space_audience(r, &sp, &bot_account_id, ME, now + 4)
+        })
+        .unwrap();
+    assert_eq!(eval_complete.scope, AudienceScope::Workspace);
+    assert_eq!(eval_complete.reason, AudienceReason::WorkspaceComplete);
+
+    // Case 3: Silent third-party bot (`bot_member_count = 2 > own_bots = 1`) fails closed as ForeignBotPresent.
+    h.env
+        .store()
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &group_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(4),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(2),
+                    verified_conn: Some(&h.con),
+                },
+                now + 5,
+            )
+        })
+        .unwrap();
+    let eval_bot = h
+        .env
+        .store()
+        .read(|r| {
+            let sp = rows::get(r, &group_id)?.unwrap();
+            evaluate_space_audience(r, &sp, &bot_account_id, ME, now + 6)
+        })
+        .unwrap();
+    assert_eq!(eval_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_bot.reason, AudienceReason::ForeignBotPresent);
+
+    // Case 4: HasExternal fails closed and clears `membership_verified_conn`.
+    h.env
+        .store()
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &group_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::HasExternal,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&h.con),
+                },
+                now + 7,
+            )
+        })
+        .unwrap();
+    let eval_ext = h
+        .env
+        .store()
+        .read(|r| {
+            let sp = rows::get(r, &group_id)?.unwrap();
+            assert_eq!(sp.membership_verified_conn, None);
+            evaluate_space_audience(r, &sp, &bot_account_id, ME, now + 8)
+        })
+        .unwrap();
+    assert_eq!(eval_ext.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_ext.reason, AudienceReason::HasExternal);
+
+    // Case 5: channel.v2 DM with `ExternalBoundary::Unknown` fails closed (`MembershipUnverified`).
+    h.env
+        .store()
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &dm_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    members_complete: true,
+                    member_count: Some(2),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&h.con),
+                },
+                now + 9,
+            )
+        })
+        .unwrap();
+    let eval_dm_unknown = h
+        .env
+        .store()
+        .read(|r| {
+            let sp = rows::get(r, &dm_id)?.unwrap();
+            evaluate_space_audience(r, &sp, &bot_account_id, ME, now + 10)
+        })
+        .unwrap();
+    assert_eq!(eval_dm_unknown.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_dm_unknown.reason, AudienceReason::MembershipUnverified);
+}

@@ -17,17 +17,17 @@
 //! integer `protocol`, optional `min_hub`, `changelog`, `config`, optional bundled `companion`
 //! upstream daemon specification, and per-target `artifacts`.
 //!
-//! # Running a provider plugin (`kind: "provider"`)
+//! # Running a provider plugin (`kind: "provider"`, `protocol: 2`)
 //!
 //! Connecting a provider plugin makes one *instance*: non-secret settings in `instance.json`,
-//! secret settings and loopback bearer token encrypted in the system Vault, one supervised
-//! process, and one external connection. The Hub starts `entry` with these variables and nothing
-//! else of its own environment:
+//! secret settings encrypted in the system Vault, one Hub-allocated `0600` Unix Domain Socket
+//! (`<STEVE_HOME>/run/p-<12hex>.sock`, or a short user-private runtime fallback), one supervised
+//! process, and one `channel.v2` external connection. The Hub starts `entry` with these variables
+//! and nothing else of its own environment:
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `STEVE_PLUGIN_LISTEN` | `127.0.0.1:<port>`: where to serve the protocol, `/ws` and `/v1/media/` |
-//! | `STEVE_PLUGIN_TOKEN_FILE` | read-only pipe path (`/dev/fd/4` on Unix) delivering the bearer token (never on disk) |
+//! | `STEVE_PLUGIN_SOCK` | absolute path to the `0600` Unix Domain Socket serving `channel.v2` NDJSON + `SMV2` media |
 //! | `STEVE_PLUGIN_CONFIG` | read-only pipe path (`/dev/fd/3` on Unix) delivering merged non-secret + Vault-decrypted settings (never on disk) |
 //! | `STEVE_PLUGIN_DATA` | a directory that is the instance's to write (also its working directory) |
 //! | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches EOF |
@@ -108,9 +108,10 @@ const MAX_VALUE_BYTES: usize = 8 * 1024;
 const MAX_AUTH_TOKEN_BYTES: usize = 4096;
 const LOCKFILE_FORMAT: u32 = 2;
 
-/// Reserved system-vault field label storing the Hub↔plugin loopback bearer token.
-/// Starts with `_`, so it cannot collide with any plugin setting key (`index::id_ok`).
-pub(crate) const VAULT_HUB_TOKEN_KEY: &str = "__hub_token";
+/// Reserved system-vault field label anchoring a plugin instance's Vault credential item even when
+/// the plugin declares zero secret settings. Starts with `_`, so it cannot collide with any plugin
+/// setting key (`index::id_ok`).
+pub(crate) const VAULT_INSTANCE_MARKER_KEY: &str = "__plugin_instance";
 /// Reserved system-vault field label storing a private library's Bearer auth token.
 const VAULT_STORE_TOKEN_KEY: &str = "__store_token";
 /// Prefix for system-vault credential items holding plugin instance secrets.
@@ -203,8 +204,8 @@ pub struct InstalledLock {
     pub plugins: Vec<LockedPlugin>,
 }
 
-/// One connected plugin: whose it is, where it listens, its non-secret settings and the system
-/// vault item holding its secrets and loopback bearer token.
+/// One connected `channel.v2` provider plugin: whose it is, its Hub-allocated Unix socket path,
+/// its non-secret settings, and the system Vault item holding its secret settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -212,11 +213,13 @@ pub struct Instance {
     pub plugin: String,
     pub ws: String,
     pub me: String,
-    pub port: u16,
+    /// Hub-allocated `0600` Unix Domain Socket path (`<STEVE_HOME>/run/p-<12hex>.sock` or short
+    /// user-private fallback).
+    pub socket: String,
     /// Non-secret settings only (`Field.secret == false`). Secret fields never touch disk.
     #[serde(default)]
     pub config: BTreeMap<String, String>,
-    /// System vault item id holding `Field.secret == true` settings and the loopback bearer token.
+    /// System vault item id holding `Field.secret == true` settings.
     pub secret_item: String,
     /// Set once the connection is made.
     #[serde(default)]
@@ -318,6 +321,11 @@ struct Inner {
     /// Live companion daemon endpoints keyed by runner id `(generation, endpoint)` (ephemeral HTTP
     /// ports are kept strictly in memory here and never persisted to `daemon.json`).
     companion_endpoints: RwLock<HashMap<String, (u64, RuntimeEndpoint)>>,
+    /// Monotonic generation counter for [`Self::plugin_sockets`] so a stopping plugin supervisor's
+    /// `on_stop` hook can never unlink a newer supervisor's active Unix socket.
+    plugin_socket_gen: AtomicU64,
+    /// Live `channel.v2` plugin Unix socket paths keyed by instance id `(generation, path)`.
+    plugin_sockets: RwLock<HashMap<String, (u64, PathBuf)>>,
     /// Last `STEVE_PLUGIN_COMPANION_ENDPOINT` value injected into each running plugin instance so
     /// `reconcile` restarts dependent plugins whenever an HTTP companion crash-restarts onto a new
     /// ephemeral port.
@@ -485,6 +493,8 @@ impl Plugins {
             change: tokio::sync::Mutex::new(()),
             companion_endpoint_gen: AtomicU64::new(1),
             companion_endpoints: RwLock::new(HashMap::new()),
+            plugin_socket_gen: AtomicU64::new(1),
+            plugin_sockets: RwLock::new(HashMap::new()),
             instance_companion_endpoints: RwLock::new(HashMap::new()),
             runner,
             store,
@@ -1333,12 +1343,21 @@ impl Plugins {
                         .await;
                 }
                 for i in &active {
-                    if let Err(why) = self
+                    #[cfg(unix)]
+                    let ready_res = self
                         .0
                         .runner
-                        .ready(&i.id, i.port, self.0.upgrade_ready_within)
-                        .await
-                    {
+                        .ready_plugin(
+                            &i.id,
+                            Path::new(&i.socket),
+                            &i.plugin,
+                            self.0.upgrade_ready_within,
+                        )
+                        .await;
+                    #[cfg(not(unix))]
+                    let ready_res: Result<(), String> =
+                        Err("channel.v2 Unix socket plugins require Unix".into());
+                    if let Err(why) = ready_res {
                         let tail = run::log_tail(&self.instance_dir(&i.id), 5);
                         let detail = if tail.is_empty() {
                             why
@@ -1689,12 +1708,21 @@ impl Plugins {
                     .await;
             }
             for i in &active {
-                if let Err(why) = self
+                #[cfg(unix)]
+                let ready_res = self
                     .0
                     .runner
-                    .ready(&i.id, i.port, self.0.upgrade_ready_within)
-                    .await
-                {
+                    .ready_plugin(
+                        &i.id,
+                        Path::new(&i.socket),
+                        &i.plugin,
+                        self.0.upgrade_ready_within,
+                    )
+                    .await;
+                #[cfg(not(unix))]
+                let ready_res: Result<(), String> =
+                    Err("channel.v2 Unix socket plugins require Unix".into());
+                if let Err(why) = ready_res {
                     let tail = run::log_tail(&self.instance_dir(&i.id), 5);
                     let detail = if tail.is_empty() {
                         why
@@ -1961,7 +1989,7 @@ impl Plugins {
                         serde_json::to_writer(&mut *config_json, &merged)?;
                         Ok(run::PreparedSecrets {
                             config_json,
-                            token: Zeroizing::new(token.as_bytes().to_vec()),
+                            token: Some(Zeroizing::new(token.as_bytes().to_vec())),
                             companion_token: None,
                         })
                     },
@@ -2943,15 +2971,12 @@ impl Plugins {
                     &cur.id,
                     PLUGIN_START_SECRET_PURPOSE,
                     |cred| -> Result<run::PreparedSecrets> {
-                        let token = cred.text(VAULT_HUB_TOKEN_KEY).ok_or_else(|| {
-                            anyhow!("plugin secret item is missing {VAULT_HUB_TOKEN_KEY}")
-                        })?;
                         let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
                         for (k, v) in &cur.config {
                             merged.insert(k.as_str(), v.as_str());
                         }
                         for label in cred.labels() {
-                            if label == VAULT_HUB_TOKEN_KEY {
+                            if label == VAULT_INSTANCE_MARKER_KEY {
                                 continue;
                             }
                             if let Some(val) = cred.text(label) {
@@ -2961,10 +2986,9 @@ impl Plugins {
                         let mut config_json =
                             Zeroizing::new(Vec::with_capacity(INITIAL_SECRET_JSON_CAPACITY));
                         serde_json::to_writer(&mut *config_json, &merged)?;
-                        let token = Zeroizing::new(token.as_bytes().to_vec());
                         Ok(run::PreparedSecrets {
                             config_json,
-                            token,
+                            token: None,
                             companion_token,
                         })
                     },
@@ -2992,6 +3016,38 @@ impl Plugins {
         committed: Arc<AtomicBool>,
     ) -> Spec {
         self.build_spec(i, Some(candidate), Some(committed))
+    }
+
+    fn set_plugin_socket(&self, id: &str, path: PathBuf) -> u64 {
+        let epoch = self.0.plugin_socket_gen.fetch_add(1, Ordering::AcqRel);
+        self.0
+            .plugin_sockets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned(), (epoch, path));
+        epoch
+    }
+
+    fn take_plugin_socket(&self, id: &str) -> Option<PathBuf> {
+        self.0
+            .plugin_sockets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .map(|(_, path)| path)
+    }
+
+    fn take_plugin_socket_if_gen(&self, id: &str, expected_gen: u64) -> Option<PathBuf> {
+        let mut guard = self
+            .0
+            .plugin_sockets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(id).is_some_and(|(g, _)| *g == expected_gen) {
+            guard.remove(id).map(|(_, path)| path)
+        } else {
+            None
+        }
     }
 
     fn build_spec(
@@ -3038,14 +3094,51 @@ impl Plugins {
                 plugins.audit(&ws, audit::HUB_ACTOR, event).await;
             });
         });
-        let listen_addr = format!("127.0.0.1:{}", i.port);
+        let listen_plugins = self.clone();
+        let listen_id = i.id.clone();
+        let listen_socket = i.socket.clone();
+        let listen_gen = Arc::new(AtomicU64::new(0));
+        let stop_plugins = self.clone();
+        let stop_id = i.id.clone();
+        let stop_gen = listen_gen.clone();
+        let on_stop = Arc::new(move || {
+            let epoch = stop_gen.load(Ordering::Acquire);
+            if epoch != 0
+                && let Some(path) = stop_plugins.take_plugin_socket_if_gen(&stop_id, epoch)
+            {
+                #[cfg(unix)]
+                companion::unlink_stale_socket(&path);
+            }
+        });
         Spec {
             id: i.id.clone(),
             role: Role::Plugin,
             plugin: i.plugin.clone(),
             companion: None,
             dir: self.instance_dir(&i.id),
-            listen: Arc::new(move || Ok(listen_addr.clone())),
+            listen: Arc::new(move || {
+                #[cfg(unix)]
+                {
+                    let cur_sock = listen_plugins
+                        .instance(&listen_id)
+                        .map(|cur| cur.socket)
+                        .unwrap_or_else(|| listen_socket.clone());
+                    let path = companion::prepare_plugin_socket(
+                        &listen_plugins.0.home,
+                        &listen_id,
+                        &cur_sock,
+                    )?;
+                    let sock_str = path.display().to_string();
+                    let epoch = listen_plugins.set_plugin_socket(&listen_id, path);
+                    listen_gen.store(epoch, Ordering::Release);
+                    Ok(sock_str)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (&listen_plugins, &listen_id, &listen_socket, &listen_gen);
+                    anyhow::bail!("channel.v2 Unix socket plugins require Unix")
+                }
+            }),
             args: Vec::new(),
             extra_env: Arc::new(move || {
                 let cur = env_plugins
@@ -3113,7 +3206,7 @@ impl Plugins {
                 )
             }),
             on_crash_alert: Some(on_crash_alert),
-            on_stop: None,
+            on_stop: Some(on_stop),
         }
     }
 
@@ -3151,13 +3244,26 @@ impl Plugins {
         self.0.runner.stop(&comp_runner_id).await;
         self.set_instance_companion_endpoint(id, None);
         self.take_companion_endpoint(&comp_runner_id);
+        let live_sock = self.take_plugin_socket(id);
         #[cfg(unix)]
-        if let Some(comp) = &inst_comp
-            && comp.socket.is_some()
-            && !comp.listen.is_empty()
         {
-            companion::unlink_stale_socket(Path::new(&comp.listen));
+            if let Some(path) = live_sock {
+                companion::unlink_stale_socket(&path);
+            }
+            if let Some(inst) = &inst
+                && !inst.socket.is_empty()
+            {
+                companion::unlink_stale_socket(Path::new(&inst.socket));
+            }
+            if let Some(comp) = &inst_comp
+                && comp.socket.is_some()
+                && !comp.listen.is_empty()
+            {
+                companion::unlink_stale_socket(Path::new(&comp.listen));
+            }
         }
+        #[cfg(not(unix))]
+        let _ = live_sock;
         let mut first_err: Option<anyhow::Error> = None;
         if let Some(inst) = inst
             && let Err(e) = destroy(inst.ws, inst.me, inst.secret_item.clone()).await
@@ -3442,18 +3548,25 @@ impl Plugins {
                 }
             }
         }
-        let token = Zeroizing::new(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        let inst_id = uuid::Uuid::new_v4().simple().to_string();
+        #[cfg(unix)]
+        let socket_path = companion::allocate_plugin_socket_path(&self.0.home, &inst_id)?;
+        #[cfg(not(unix))]
+        let socket_path: PathBuf = {
+            return Err(Refused::Rule(
+                501,
+                "channel.v2 Unix socket plugins require Unix".into(),
+            ));
+        };
         let mut vault_fields: Vec<(String, Zeroizing<String>)> =
             Vec::with_capacity(checked.secrets.len() + 1);
-        vault_fields.push((VAULT_HUB_TOKEN_KEY.to_string(), token.clone()));
+        vault_fields.push((
+            VAULT_INSTANCE_MARKER_KEY.to_string(),
+            Zeroizing::new(inst_id.clone()),
+        ));
         for (k, v) in checked.secrets {
             vault_fields.push((k, v));
         }
-        let port = run::free_port()?;
         let vault = self.0.vault.clone();
         let ws = who.ws.clone();
         let me = who.me.clone();
@@ -3466,12 +3579,12 @@ impl Plugins {
         .map_err(|e| Refused::Connection(Box::new(e)))?;
 
         let mut inst = Instance {
-            id: uuid::Uuid::new_v4().simple().to_string(),
+            id: inst_id,
             store: store.into(),
             plugin: plugin.into(),
             ws: who.ws.clone(),
             me: who.me.clone(),
-            port,
+            socket: socket_path.display().to_string(),
             config: checked.plain,
             secret_item: secret_item.clone(),
             connection: None,
@@ -3560,7 +3673,16 @@ impl Plugins {
             .await;
         }
         self.0.runner.ensure(self.spec(&inst));
-        if let Err(why) = self.0.runner.ready(&inst.id, inst.port, READY_WITHIN).await {
+        #[cfg(unix)]
+        let ready_res = self
+            .0
+            .runner
+            .ready_plugin(&inst.id, Path::new(&inst.socket), plugin, READY_WITHIN)
+            .await;
+        #[cfg(not(unix))]
+        let ready_res: Result<(), String> =
+            Err("channel.v2 Unix socket plugins require Unix".into());
+        if let Err(why) = ready_res {
             let tail = run::log_tail(&dir, 5);
             if self.drop_instance(&inst.id).await.is_err() {
                 inst.created = 0;
@@ -3576,14 +3698,6 @@ impl Plugins {
                 steve_i18n::t!("hub.plugins.not_started", detail = detail),
             ));
         }
-        let fields: BTreeMap<String, Zeroizing<String>> = [
-            (
-                steve_channels::adapters::ext_ws::URL.to_string(),
-                Zeroizing::new(format!("ws://127.0.0.1:{}/ws", inst.port)),
-            ),
-            (steve_channels::adapters::ext_ws::TOKEN.to_string(), token),
-        ]
-        .into();
         let adapter = match chosen_identity {
             Identity::Self_ => steve_channels::adapters::ext_ws::ADAPTER,
             Identity::Bot => steve_channels::adapters::ext_ws::BOT_ADAPTER,
@@ -3605,7 +3719,18 @@ impl Plugins {
             );
         }
         let conn = match conns
-            .create(who, adapter, &fields, Value::Object(conn_config))
+            .connect(
+                who,
+                adapter,
+                vec![(
+                    steve_channels::adapters::ext_ws::SOCK.to_string(),
+                    Zeroizing::new(inst.socket.clone()),
+                )],
+                Value::Object(conn_config),
+                Vec::new(),
+                None,
+                None,
+            )
             .await
         {
             Ok(c) => c,
@@ -3620,16 +3745,17 @@ impl Plugins {
         };
         // Record the connection binding immediately (both in memory for `on_disconnect` and on
         // disk) before replacing any prior instance for the same account.
-        inst.connection = Some(conn.id.clone());
+        let conn_id = conn.connection_id;
+        inst.connection = Some(conn_id.clone());
         self.record_instance_secret(&inst);
         if let Err(e) = self.write_private_in_tree("instances", &dir.join("instance.json"), &inst) {
             tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");
-            let _ = conns.disconnect_with(who, &conn.id, false).await;
+            let _ = conns.disconnect_with(who, &conn_id, false).await;
             let _ = self.drop_instance(&inst.id).await;
             return Err(e.into());
         }
         // the same account connected again is the same connection: the instance before it goes
-        self.replace_connection_instances(who, &inst.id, &conn.id)
+        self.replace_connection_instances(who, &inst.id, &conn_id)
             .await;
         self.audit(
             &who.ws,
@@ -3639,12 +3765,12 @@ impl Plugins {
                 store: store.to_owned(),
                 version: ver.version.clone(),
                 instance: inst.id.clone(),
-                connection: conn.id.clone(),
+                connection: conn_id.clone(),
             }),
         )
         .await;
-        tracing::info!(store, plugin, connection = %conn.id, "plugin connected");
-        Ok(json!({"instance": inst.id, "connection": conn.id}))
+        tracing::info!(store, plugin, connection = %conn_id, "plugin connected");
+        Ok(json!({"instance": inst.id, "connection": conn_id}))
     }
 
     /// Running `(plugin_id, pid)` pairs across all supervised plugin and companion processes,

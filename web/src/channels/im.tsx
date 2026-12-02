@@ -397,7 +397,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
   const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
   const [stoppingTurn, setStoppingTurn] = useState(false)
-  const stopTurn = useCallback(() => {
+  const stopLiveTurn = useCallback(() => {
     setStoppingTurn(true)
     void conversationsApi.stop(space).catch(() => {}).finally(() => setStoppingTurn(false))
   }, [space])
@@ -560,7 +560,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
             return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
-          {data && <SpaceLiveSteps space={space} memory={memory} onStop={stopTurn} stopping={stoppingTurn} />}
+          {data && <SpaceLiveSteps space={space} memory={memory} onStop={stopLiveTurn} stopping={stoppingTurn} />}
           {data && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
       </div>

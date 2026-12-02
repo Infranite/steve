@@ -468,6 +468,9 @@ struct Subscriber {
     sent_seq: u64,
 }
 
+type ProfileHandler =
+    Arc<dyn Fn(&ProfileCallReq) -> Result<serde_json::Value, ChannelError> + Send + Sync>;
+
 struct FakeState {
     plugin_id: PluginId,
     plugin_version: String,
@@ -483,6 +486,10 @@ struct FakeState {
     limits: ChannelLimits,
     capabilities: ChannelCapabilities,
     extra_profiles: Vec<ProfileDecl>,
+    profile_handler: Option<ProfileHandler>,
+    profile_calls: Vec<ProfileCallReq>,
+    hello_count: u64,
+    history_call_count: u64,
     now_ms: TimestampMs,
     source_only_ids: bool,
     emit_outbound_echoes: bool,
@@ -522,6 +529,7 @@ struct FakeState {
     approval_prompts: HashMap<PromptRequestId, StoredApprovalPrompt>,
     human_input_prompts: HashMap<PromptRequestId, StoredHumanInputPrompt>,
     proactive_notifies: Vec<(ProactiveNotifyReq, MessageReceipt)>,
+    directory_self_context_calls: u64,
 }
 
 impl FakeState {
@@ -747,6 +755,10 @@ impl FakeState {
             limits: ChannelLimits::default(),
             capabilities: profile.capabilities(),
             extra_profiles: Vec::new(),
+            profile_handler: None,
+            profile_calls: Vec::new(),
+            hello_count: 0,
+            history_call_count: 0,
             now_ms,
             source_only_ids: false,
             emit_outbound_echoes: true,
@@ -786,6 +798,7 @@ impl FakeState {
             approval_prompts: HashMap::new(),
             human_input_prompts: HashMap::new(),
             proactive_notifies: Vec::new(),
+            directory_self_context_calls: 0,
         }
     }
 
@@ -1069,8 +1082,59 @@ impl FakeChannelDriver {
         lock(&self.state).extra_profiles.push(decl);
     }
 
+    pub fn set_extra_profiles(&self, decls: Vec<ProfileDecl>) {
+        lock(&self.state).extra_profiles = decls;
+    }
+
+    pub fn set_profile_handler<F>(&self, handler: F)
+    where
+        F: Fn(&ProfileCallReq) -> Result<serde_json::Value, ChannelError> + Send + Sync + 'static,
+    {
+        lock(&self.state).profile_handler = Some(Arc::new(handler));
+    }
+
+    pub fn profile_calls(&self) -> Vec<ProfileCallReq> {
+        lock(&self.state).profile_calls.clone()
+    }
+
+    pub fn hello_count(&self) -> u64 {
+        lock(&self.state).hello_count
+    }
+
+    pub fn history_call_count(&self) -> u64 {
+        lock(&self.state).history_call_count
+    }
+
+    pub fn set_capabilities(&self, caps: ChannelCapabilities) {
+        lock(&self.state).capabilities = caps;
+    }
+
+    pub fn set_plugin_id(&self, plugin_id: impl Into<PluginId>) {
+        lock(&self.state).plugin_id = plugin_id.into();
+    }
+
+    pub fn set_platform_code(&self, code: impl Into<PlatformCode>) {
+        lock(&self.state).platform_code = code.into();
+    }
+
+    pub fn set_realm(&self, realm: impl Into<RealmId>) {
+        lock(&self.state).realm = realm.into();
+    }
+
+    pub fn set_self_principal(&self, principal: PrincipalRef) {
+        let mut s = lock(&self.state);
+        s.principals.insert(principal.id.clone(), principal.clone());
+        s.self_principal = principal;
+    }
+
     pub fn forbid_space(&self, space_id: impl Into<RemoteSpaceId>) {
         lock(&self.state).forbidden_spaces.insert(space_id.into());
+    }
+
+    pub fn unforbid_space(&self, space_id: &str) {
+        lock(&self.state)
+            .forbidden_spaces
+            .remove(&RemoteSpaceId::from(space_id));
     }
 
     pub fn fail_next_send_with(&self, error: ChannelError) {
@@ -1379,8 +1443,26 @@ impl FakeChannelDriver {
         lock(&self.state).emit_event(InboundEvent::InteractionTriggered(event))
     }
 
+    pub fn inject_event(&self, event: InboundEvent) -> u64 {
+        lock(&self.state).emit_event(event)
+    }
+
     pub fn sent_messages(&self) -> Vec<(SendMessageReq, MessageReceipt)> {
         lock(&self.state).sent_requests.clone()
+    }
+
+    pub fn acked_seq(&self) -> u64 {
+        lock(&self.state).acked_seq
+    }
+
+    pub fn set_tenant(&self, tenant: TenantInfo, self_org_profile: Option<OrgMemberProfile>) {
+        let mut s = lock(&self.state);
+        s.tenant = tenant;
+        s.self_org_profile = self_org_profile;
+    }
+
+    pub fn directory_self_context_calls(&self) -> u64 {
+        lock(&self.state).directory_self_context_calls
     }
 
     pub fn interaction_acks(&self) -> Vec<(InteractionId, InteractionAck)> {
@@ -1397,6 +1479,7 @@ impl FakeChannelDriver {
 impl ChannelDriver for FakeChannelDriver {
     async fn hello(&self) -> Result<ChannelHello, ChannelError> {
         let mut s = lock(&self.state);
+        s.hello_count += 1;
         let time_ms = s.tick_now();
         let mut profiles = vec![ProfileDecl {
             id: CHANNEL_PROFILE_ID.to_owned(),
@@ -1477,13 +1560,35 @@ impl ChannelDriver for FakeChannelDriver {
     }
 
     async fn profile_call(&self, req: ProfileCallReq) -> Result<ProfileCallRes, ChannelError> {
-        let s = lock(&self.state);
-        let declared = s.extra_profiles.iter().any(|p| p.id == req.profile);
+        let (declared, handler) = {
+            let mut s = lock(&self.state);
+            s.profile_calls.push(req.clone());
+            let declared = s.extra_profiles.iter().any(|p| p.id == req.profile);
+            (declared, s.profile_handler.clone())
+        };
         if !declared {
             return Err(ChannelError::capability_unsupported(
                 CapabilityKey::Signals,
                 CapabilityGapReason::PlatformUnsupported,
             ));
+        }
+        if let Some(handler) = handler {
+            let val = handler(&req)?;
+            let raw = serde_json::to_string(&val).map_err(|_| {
+                ChannelError::simple(
+                    ChannelErrorCode::InternalError,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                )
+            })?;
+            let result = RawJson::from_str(&raw).map_err(|_| {
+                ChannelError::simple(
+                    ChannelErrorCode::InternalError,
+                    RetryDirective::Never,
+                    ErrorScope::Operation,
+                )
+            })?;
+            return Ok(ProfileCallRes { result });
         }
         Ok(ProfileCallRes {
             result: RawJson::from_str(r#"{"ok":true}"#).expect("valid static json"),
@@ -1711,7 +1816,11 @@ impl ChannelDriver for FakeChannelDriver {
     }
 
     async fn list_history(&self, req: HistoryReq) -> Result<HistoryPage, ChannelError> {
-        let delay = lock(&self.state).slow_history_delay;
+        let delay = {
+            let mut s = lock(&self.state);
+            s.history_call_count += 1;
+            s.slow_history_delay
+        };
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
         }
@@ -2264,7 +2373,8 @@ impl ChannelDriver for FakeChannelDriver {
     }
 
     async fn directory_self_context(&self) -> Result<DirectorySelfContext, ChannelError> {
-        let s = lock(&self.state);
+        let mut s = lock(&self.state);
+        s.directory_self_context_calls += 1;
         let spec = require_cap(&s.capabilities.directory, CapabilityKey::Directory, |d| {
             (!d.supports_self_context).then_some(CapabilityGapReason::PlatformUnsupported)
         })?

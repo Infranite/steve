@@ -70,15 +70,19 @@
 //!   credentials or stateful session files, its store manifest declares `companion.scope =
 //!   "per_instance"` so each account instance gets its own isolated companion process and data
 //!   directory rather than sharing credentials across accounts.
-//! - Listens on a private Unix Domain Socket inside the instance directory
-//!   (`$STEVE_HOME/plugins/instances/<instance_id>/run.sock`, permissions `0600`), passed via
-//!   `STEVE_PLUGIN_SOCK` (and `STEVE_PLUGIN_DATA` for the persistent private data directory).
-//! - Secrets (such as upstream API/gateway tokens) are stored exclusively in the Hub Vault and
-//!   injected over `stdin` as a single `\n`-terminated JSON [`crate::StartupBootstrap`] frame right
-//!   after process spawn (`{"protocol_version":2,"socket_path":"...","data_dir":"...","config":{...},"secrets":{...},"enabled_capabilities":[...]}`) — NEVER written to plaintext `config.json`.
-//! - After reading the bootstrap line, the plugin binds `run.sock` (mode `0600`) to signal
-//!   readiness; `stdin` remains open as a parent-liveness sentinel, and EOF on `stdin` initiates
-//!   graceful drain (§9.4).
+//! - Listens on a Hub-allocated `0600` Unix Domain Socket inside a `0700` runtime directory
+//!   (typically `$STEVE_HOME/run/p-<12hex>.sock`, with short user-private fallback when
+//!   `$STEVE_HOME` exceeds the platform `AF_UNIX` `sun_path` limit), passed via
+//!   `STEVE_PLUGIN_SOCK`, alongside `STEVE_PLUGIN_DATA` for the persistent private data directory
+//!   and `STEVE_PLUGIN_SUPERVISED=1`.
+//! - Merged non-secret settings and Vault-decrypted secrets are injected strictly in memory via
+//!   an inherited read-only pipe (`STEVE_PLUGIN_CONFIG=/dev/fd/3`) — NEVER written to plaintext
+//!   `config.json` or command-line arguments. When a bundled companion daemon is declared, the Hub
+//!   additionally passes `STEVE_PLUGIN_COMPANION_ENDPOINT` and an inherited bearer-token pipe
+//!   `STEVE_PLUGIN_COMPANION_TOKEN_FILE=/dev/fd/5`.
+//! - After reading `STEVE_PLUGIN_CONFIG`, the plugin binds `STEVE_PLUGIN_SOCK` (mode `0600`) and
+//!   answers a `channel.v2` `hello` handshake probe to signal readiness; `stdin` remains open as a
+//!   parent-liveness sentinel, and EOF on `stdin` initiates graceful drain (§9.4).
 //! - Persistent plugin-private state (idempotency ledger, platform caches, ID maps) lives under
 //!   `$STEVE_HOME/plugins/instances/<instance_id>/data/` and is included in Hub backups.
 //! - Wire framing on Unix sockets is **newline-delimited JSON (NDJSON)**: one UTF-8 JSON-RPC 2.0

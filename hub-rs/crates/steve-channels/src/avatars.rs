@@ -82,12 +82,14 @@ pub fn resolve_space_avatar_url(space_id: &str, meta: Option<&SpaceV2Meta>) -> O
 /// Only validated opaque `avatar_asset_id` values are persisted (never external third-party
 /// `avatar_url` strings). When a partial metadata update omits `avatar_asset_id`, any previously
 /// stored `avatar_asset_id` is preserved so lightweight updates do not wipe known space avatars.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_space_v2_metadata(
     w: &mut W<'_>,
     ws: &str,
     space_id: &str,
     meta: &SpaceMetadata,
     members_complete: bool,
+    verified_conn: Option<&str>,
     updated_at: i64,
 ) -> ChannelResult<bool> {
     let existing = space_v2::get_meta(w, space_id)?;
@@ -118,6 +120,7 @@ pub fn sync_space_v2_metadata(
             member_count: meta.member_count.and_then(|v| u32::try_from(v).ok()),
             human_member_count: meta.human_member_count,
             bot_member_count: meta.bot_member_count,
+            verified_conn,
         },
         updated_at,
     )?)

@@ -210,6 +210,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                     native_url: None,
                 },
                 true,
+                None,
                 now,
             )
             .expect("sync url-only");
@@ -235,6 +236,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                     native_url: None,
                 },
                 false,
+                None,
                 now,
             )
             .expect("sync proxied");
@@ -260,6 +262,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                     native_url: None,
                 },
                 true,
+                None,
                 now + 1,
             )
             .expect("sync partial");
@@ -287,6 +290,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                     native_url: None,
                 },
                 true,
+                None,
                 now,
             )
             .expect("sync dm");

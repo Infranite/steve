@@ -38,8 +38,8 @@ use crate::{ApiError, ApiResult, Registry};
 
 pub use api::routes;
 pub use enrich::{
-    Enriched, Enrichment, TenantHint, enrich, ext_ws_realm, is_opaque_handle, looks_like_handle,
-    matches_raw_handle, tenant_org,
+    CHANNEL_TENANT_SYSTEM, Enriched, Enrichment, TenantHint, enrich, ext_ws_realm,
+    is_opaque_handle, looks_like_handle, matches_raw_handle, tenant_org, tenant_org_in_system,
 };
 pub use identify::{AnyHandle, ExtraHandle, Hints, Identified, identify, identify_any};
 

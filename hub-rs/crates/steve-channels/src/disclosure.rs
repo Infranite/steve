@@ -1173,10 +1173,24 @@ pub fn evaluate_space_audience(
     owner: &str,
     now: i64,
 ) -> steve_store::Result<AudienceEvaluation> {
-    use steve_store::channel_spaces::{members, registration};
+    use steve_channel_api::ExternalBoundary;
+    use steve_store::channel_spaces::{members, registration, v2 as space_v2};
+    use steve_store::connections::v2 as conn_v2;
     let people = members::people(r, &space.id)?;
+    let v2_meta = space_v2::get_meta(r, &space.id)?;
+    let is_v2_conn = conn_v2::load_state(r, &space.workspace_id, &space.connection_id)?
+        .is_some_and(|s| s.account_mode.is_some());
+    let has_external = space.has_external
+        || v2_meta
+            .as_ref()
+            .is_some_and(|m| m.external_boundary == ExternalBoundary::HasExternal);
+    let human_count = v2_meta
+        .as_ref()
+        .and_then(|m| m.human_member_count)
+        .map(i64::from)
+        .unwrap_or(space.member_count);
     let mut a = Audience {
-        external: space.has_external,
+        external: has_external,
         scopes: vec![format!("space:{}", space.id)],
         ..Audience::default()
     };
@@ -1209,20 +1223,16 @@ pub fn evaluate_space_audience(
     let foreign_bot = recorded_foreign_bot || reported_foreign_bot;
 
     // Completeness check (fail-closed):
-    // - Bot DM: 1 human counterpart when provider omits count or reports 1; if `member_count >= 2`
+    // - Bot DM: 1 human counterpart when provider omits count or reports 1; if `human_count >= 2`
     //   all expected humans must be recorded (never hardcoding 1).
-    // - Human/Own DM: `member_count == 1` verifies a self-DM; `member_count >= 2` requires all
-    //   expected humans recorded; `member_count <= 0` is complete only if both humans (>= 2) are
+    // - Human/Own DM: `human_count == 1` verifies a self-DM; `human_count >= 2` requires all
+    //   expected humans recorded; `human_count <= 0` is complete only if both humans (>= 2) are
     //   recorded, never assuming a single recorded human is a self-DM without provider confirmation.
-    // - Group / channel: requires provider-reported `member_count > 0` and deduplicated
-    //   `recorded_people >= member_count`.
+    // - Group / channel: requires provider-reported `human_count > 0` and deduplicated
+    //   `recorded_people >= human_count`.
     let (expected_people, complete, incomplete_reason) = if space.kind == "dm" {
         if sender_is_bot {
-            let expected = if space.member_count >= 2 {
-                space.member_count
-            } else {
-                1
-            };
+            let expected = if human_count >= 2 { human_count } else { 1 };
             if recorded_people == 0 {
                 (expected, false, Some(AudienceReason::NoRecordedMembers))
             } else if recorded_people < expected {
@@ -1230,49 +1240,33 @@ pub fn evaluate_space_audience(
             } else {
                 (expected, true, None)
             }
-        } else if space.member_count == 1 {
+        } else if human_count == 1 {
             if recorded_people == 0 {
                 (1, false, Some(AudienceReason::NoRecordedMembers))
             } else {
                 (1, true, None)
             }
-        } else if space.member_count >= 2 {
+        } else if human_count >= 2 {
             if recorded_people == 0 {
-                (
-                    space.member_count,
-                    false,
-                    Some(AudienceReason::NoRecordedMembers),
-                )
-            } else if recorded_people < space.member_count {
-                (
-                    space.member_count,
-                    false,
-                    Some(AudienceReason::MembersIncomplete),
-                )
+                (human_count, false, Some(AudienceReason::NoRecordedMembers))
+            } else if recorded_people < human_count {
+                (human_count, false, Some(AudienceReason::MembersIncomplete))
             } else {
-                (space.member_count, true, None)
+                (human_count, true, None)
             }
         } else if recorded_people >= 2 {
             (recorded_people, true, None)
         } else {
             (0, false, Some(AudienceReason::MemberCountUnknown))
         }
-    } else if space.member_count <= 0 {
+    } else if human_count <= 0 {
         (0, false, Some(AudienceReason::MemberCountUnknown))
     } else if recorded_people == 0 {
-        (
-            space.member_count,
-            false,
-            Some(AudienceReason::NoRecordedMembers),
-        )
-    } else if recorded_people < space.member_count {
-        (
-            space.member_count,
-            false,
-            Some(AudienceReason::MembersIncomplete),
-        )
+        (human_count, false, Some(AudienceReason::NoRecordedMembers))
+    } else if recorded_people < human_count {
+        (human_count, false, Some(AudienceReason::MembersIncomplete))
     } else {
-        (space.member_count, true, None)
+        (human_count, true, None)
     };
 
     // Bot-count verification is mandatory for every non-DM space (silent third-party bots are
@@ -1290,11 +1284,18 @@ pub fn evaluate_space_audience(
     } else {
         false
     };
+    let v2_members_incomplete = is_v2_conn && !v2_meta.as_ref().is_some_and(|m| m.members_complete);
+    let v2_boundary_unknown = is_v2_conn
+        && v2_meta
+            .as_ref()
+            .is_none_or(|m| m.external_boundary == ExternalBoundary::Unknown);
 
-    let (scope, reason) = if space.has_external {
+    let (scope, reason) = if has_external {
         (AudienceScope::SpaceOnly, AudienceReason::HasExternal)
     } else if foreign_bot {
         (AudienceScope::SpaceOnly, AudienceReason::ForeignBotPresent)
+    } else if v2_members_incomplete {
+        (AudienceScope::SpaceOnly, AudienceReason::MembersIncomplete)
     } else if !complete {
         (
             AudienceScope::SpaceOnly,
@@ -1302,7 +1303,7 @@ pub fn evaluate_space_audience(
         )
     } else if bot_count_required && space.bot_count.is_none() {
         (AudienceScope::SpaceOnly, AudienceReason::BotCountUnknown)
-    } else if !membership_live {
+    } else if v2_boundary_unknown || !membership_live {
         (
             AudienceScope::SpaceOnly,
             AudienceReason::MembershipUnverified,
@@ -1333,7 +1334,7 @@ pub fn evaluate_space_audience(
         "reason" => reason.code(),
     )
     .increment(1);
-    if scope == AudienceScope::SpaceOnly && !space.has_external {
+    if scope == AudienceScope::SpaceOnly && !has_external {
         tracing::info!(
             space_id = %space.id,
             space_kind = %space.kind,

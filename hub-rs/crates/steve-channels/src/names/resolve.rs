@@ -487,6 +487,7 @@ impl Lookup<'_> {
                 dept: None,
                 title: p.title.clone(),
                 directory: p.directory,
+                ..Default::default()
             };
             if let Some(r) = channels.apply(ws, cand, &e, rep)
                 && (r.account_named || r.renamed)

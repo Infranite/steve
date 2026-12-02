@@ -5759,7 +5759,6 @@ dependencies = [
  "steve-i18n",
  "steve-knowledge",
  "steve-modules",
- "steve-node-wire",
  "steve-runtime",
  "steve-store",
  "steve-store-sqlite",

@@ -49,13 +49,23 @@ pub struct SpaceV2MetaUpdate<'a> {
     pub member_count: Option<u32>,
     pub human_member_count: Option<u32>,
     pub bot_member_count: Option<u32>,
+    /// Connection whose live `channel.v2` sync verified this space's complete internal membership.
+    /// Written to `membership_verified_conn` / `membership_verified_at` ONLY when
+    /// `members_complete == true && external_boundary == InternalOnly`; cleared fail-closed
+    /// whenever membership is incomplete or not proven internal-only.
+    pub verified_conn: Option<&'a str>,
 }
 
-/// Persists `channel.v2` space metadata and keeps legacy `has_external` / `member_count` aligned.
+/// Persists `channel.v2` space metadata and keeps legacy `has_external` / `member_count` /
+/// `membership_verified_conn` aligned.
 ///
-/// Fail-closed rule: if `members_complete == false` and `external_boundary == InternalOnly`, the
-/// stored boundary is downgraded to `ExternalBoundary::Unknown` so incomplete syncs can never
-/// claim internal-only audience safety.
+/// Fail-closed rules:
+/// - If `members_complete == false` and `external_boundary == InternalOnly`, the stored boundary is
+///   downgraded to `ExternalBoundary::Unknown` so incomplete syncs can never claim internal-only
+///   audience safety.
+/// - `membership_verified_conn` / `membership_verified_at` are populated ONLY when
+///   `members_complete && effective_boundary == InternalOnly && verified_conn.is_some()`, and
+///   explicitly cleared (`NULL`) whenever `!members_complete || effective_boundary != InternalOnly`.
 pub fn update_meta(
     w: &mut W<'_>,
     ws: &str,
@@ -89,6 +99,16 @@ pub fn update_meta(
         .value("updated", updated_at)
         .and_where(Expr::col("workspace_id").eq(ws))
         .and_where(Expr::col("id").eq(space_id));
+
+    if u.members_complete && effective_boundary == ExternalBoundary::InternalOnly {
+        if let Some(conn) = u.verified_conn {
+            q.value("membership_verified_conn", Some(conn))
+                .value("membership_verified_at", Some(updated_at));
+        }
+    } else {
+        q.value("membership_verified_conn", Option::<&str>::None)
+            .value("membership_verified_at", Option::<i64>::None);
+    }
 
     if let Some(total) = u.member_count {
         q.value("member_count", i64::from(total));
