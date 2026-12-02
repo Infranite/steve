@@ -1163,7 +1163,11 @@ async fn get_run(
     } else {
         "completed"
     };
-    ok(200, json!({"id": id, "status": status}))
+    let conclusion = w.run_conclusions.get(&id).cloned();
+    ok(
+        200,
+        json!({"id": id, "status": status, "conclusion": conclusion}),
+    )
 }
 
 async fn run_jobs(

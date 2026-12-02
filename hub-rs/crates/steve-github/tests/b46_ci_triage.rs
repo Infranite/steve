@@ -254,15 +254,16 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     let h = setup().await;
     let sha1 = defaults::BASE_SHA;
 
-    // 1) First failing shard on main: runner not acquired -> opens 1 gh_ci_rerun card, 0 repair items.
+    // 1) First failing shard on main: runner received shutdown signal -> opens 1 gh_ci_rerun card, 0 repair items.
     let job1 = h.fake.set_check(REPO, sha1, "macos-1", Some("failure"));
+    h.fake.set_check_steps(job1, &["Set up job", "Run tests"]);
     h.fake.set_check_annotations(
         job1,
         vec![json!({
             "path": ".github",
             "annotation_level": "failure",
             "title": "",
-            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+            "message": "The runner has received a shutdown signal."
         })],
     );
     emit_suite_completed(&h, sha1, "main").await;
@@ -594,15 +595,16 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         .unwrap()
         .expect("item proposal card");
 
-    // Now a late infrastructure failure shard arrives for the exact same (REPO, main, sha).
+    // Now a late runtime infrastructure failure shard arrives for the exact same (REPO, main, sha).
     let job = h.fake.set_check(REPO, sha, "macos-runner", Some("failure"));
+    h.fake.set_check_steps(job, &["Set up job"]);
     h.fake.set_check_annotations(
         job,
         vec![json!({
             "path": ".github",
             "annotation_level": "failure",
             "title": "",
-            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+            "message": "The runner has received a shutdown signal."
         })],
     );
     emit_suite_completed(&h, sha, "main").await;
@@ -661,13 +663,14 @@ async fn b46_multi_run_rerun_recovers_from_lost_answer_and_partial_failure_witho
     });
     assert_ne!(run1, run2);
     for job in [job1, job2] {
+        h.fake.set_check_steps(job, &["Set up job"]);
         h.fake.set_check_annotations(
             job,
             vec![json!({
                 "path": ".github",
                 "annotation_level": "failure",
                 "title": "",
-                "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+                "message": "The runner has received a shutdown signal."
             })],
         );
     }
@@ -751,4 +754,226 @@ async fn b46_multi_run_rerun_recovers_from_lost_answer_and_partial_failure_witho
     assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec_id]), json!("done"));
     assert_eq!(h.fake.reruns(run1), 1, "run1 must never be double-POSTed");
     assert_eq!(h.fake.reruns(run2), 1, "run2 must complete on retry");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_unacquired_macos_runner_with_ci_gate_is_suppressed_with_zero_cards() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // 1) ST-544/545/548/549 exact repro: macOS job waited out queue without getting a runner
+    //    (`conclusion = cancelled`, `steps = []`, `"not acquired by Runner"`), `rust (macos-15)`
+    //    was skipped, Linux jobs succeeded, and `if: always()` `CI gate` exited 1 (`failure`).
+    //    Must be treated as non-failure: ZERO proposal items and ZERO rerun cards!
+    let sha1 = defaults::BASE_SHA;
+    let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
+    h.fake.set_check_steps(web1, &["Checkout", "Run web"]);
+    let mac1 = h
+        .fake
+        .set_check(REPO, sha1, "rust-build (macos-15)", Some("cancelled"));
+    // Zero steps executed on `mac1` (`steps = []` in FakeGitHub default).
+    h.fake.set_check_annotations(
+        mac1,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        })],
+    );
+    h.fake
+        .set_check(REPO, sha1, "rust (macos-15)", Some("skipped"));
+    let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate1, &["Require every job"]);
+    emit_suite_completed(&h, sha1, "main").await;
+
+    assert!(
+        h.flow_core.created().is_empty(),
+        "unacquired macOS runner + failing CI gate must NOT open any code-fix proposal"
+    );
+    assert!(
+        h.env.store().decisions().open(WS).unwrap().is_empty(),
+        "unacquired macOS runner must NOT open gh_ci_rerun either (scripts/rerun-unacquired.py owns it)"
+    );
+
+    // 2) Same unacquired case when GitHub marks the unacquired job `failure` (0 steps) and
+    //    both `rust (macos-15)` and `CI gate` fail -> still ZERO cards.
+    let sha2 = "7777777777777777777777777777777777777777";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    let web2 = h.fake.set_check(REPO, sha2, "web", Some("success"));
+    h.fake.set_check_steps(web2, &["Run web"]);
+    let mac2 = h
+        .fake
+        .set_check(REPO, sha2, "rust-test (macos-15, 2/2)", Some("failure"));
+    h.fake.set_check_annotations(
+        mac2,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        })],
+    );
+    let rust2 = h
+        .fake
+        .set_check(REPO, sha2, "rust (macos-15)", Some("failure"));
+    h.fake.set_check_steps(rust2, &["Verify shards"]);
+    let gate2 = h.fake.set_check(REPO, sha2, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate2, &["Require every job"]);
+    emit_suite_completed(&h, sha2, "main").await;
+
+    assert!(h.flow_core.created().is_empty());
+    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
+
+    // 3) Negative guard (rerun-unacquired.py parity): if a sibling job (`web`) actually ran steps
+    //    and failed alongside an unacquired macOS job, Steve MUST still propose a fix!
+    let sha3 = "8888888888888888888888888888888888888888";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha3.into());
+        }
+    });
+    let web3 = h.fake.set_check(REPO, sha3, "web", Some("failure"));
+    h.fake.set_check_steps(web3, &["Checkout", "npm run check"]);
+    let mac3 = h
+        .fake
+        .set_check(REPO, sha3, "rust-build (macos-15)", Some("cancelled"));
+    h.fake.set_check_annotations(
+        mac3,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        })],
+    );
+    let gate3 = h.fake.set_check(REPO, sha3, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate3, &["Require every job"]);
+    emit_suite_completed(&h, sha3, "main").await;
+
+    let created = h.flow_core.created();
+    assert_eq!(
+        created.len(),
+        1,
+        "real failing sibling alongside unacquired job must still propose a fix"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_manually_cancelled_workflow_run_with_failing_ci_gate_opens_no_card() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // 1) Whole workflow run manually cancelled: running jobs end `cancelled`, `if: always()`
+    //    `CI gate` ends `failure`, and `workflow_run.completed` reports `conclusion = "cancelled"`.
+    let sha1 = defaults::BASE_SHA;
+    let web1 = h.fake.set_check(REPO, sha1, "web", Some("cancelled"));
+    let run1 = h.fake.run_of(web1).expect("run1");
+    h.fake.set_check(
+        REPO,
+        sha1,
+        "rust-test (ubuntu-22.04, 1/4)",
+        Some("cancelled"),
+    );
+    let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate1, &["Require every job"]);
+    h.fake.set_run_conclusion(run1, "cancelled");
+
+    let wf_payload = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run1,
+            "head_branch": "main",
+            "head_sha": sha1,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("workflow_run", &wf_payload)
+        .await
+        .expect("emit workflow_run");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    assert!(
+        h.flow_core.created().is_empty(),
+        "manually cancelled workflow_run with failing CI gate must NOT open any proposal"
+    );
+    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
+
+    // 2) Out-of-order `check_run` for `CI gate` failing when run was manually cancelled
+    //    (before cancelled sibling check_runs were synced into gh_checks): `/actions/runs/{id}`
+    //    and `/actions/runs/{id}/jobs` reveal the cancellation -> still ZERO cards!
+    let sha2 = "9999999999999999999999999999999999999999";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    let web2 = h.fake.set_check(REPO, sha2, "web", Some("cancelled"));
+    let run2 = h.fake.run_of(web2).expect("run2");
+    let gate2 = h.fake.set_check(REPO, sha2, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate2, &["Require every job"]);
+    // Leave run_conclusions unset to prove defense-in-depth via `/actions/runs/{id}/jobs` siblings.
+    let cr_payload = json!({
+        "action": "completed",
+        "check_run": {
+            "id": gate2,
+            "name": "CI gate",
+            "head_sha": sha2,
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"slug": "github-actions"},
+            "html_url": format!("https://github.com/{REPO}/actions/runs/{run2}/job/{gate2}"),
+            "check_suite": {"id": 9002, "head_branch": "main", "head_sha": sha2},
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("check_run", &cr_payload)
+        .await
+        .expect("emit check_run");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    assert!(
+        h.flow_core.created().is_empty(),
+        "out-of-order CI gate check_run on cancelled run must NOT open any proposal"
+    );
+    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
+
+    // 3) Standalone `CI gate` failure when all upstream jobs succeeded (0 cancelled, 0 unacquired)
+    //    MUST still open a proposal so broken gate logic is never masked!
+    let sha3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha3.into());
+        }
+    });
+    let web3 = h.fake.set_check(REPO, sha3, "web", Some("success"));
+    h.fake.set_check_steps(web3, &["Run web"]);
+    let gate3 = h.fake.set_check(REPO, sha3, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate3, &["Require every job"]);
+    emit_suite_completed(&h, sha3, "main").await;
+
+    let created = h.flow_core.created();
+    assert_eq!(
+        created.len(),
+        1,
+        "genuine CI gate failure with all siblings passing must still propose a fix"
+    );
 }

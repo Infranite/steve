@@ -600,6 +600,21 @@ impl FakeGitHub {
         });
     }
 
+    /// Sets executed step names for an Actions job (`GET /repos/{o}/{r}/actions/runs/{id}/jobs`).
+    pub fn set_check_steps(&self, check_id: u64, steps: &[&str]) {
+        self.with(|w| {
+            w.check_steps
+                .insert(check_id, steps.iter().map(|s| (*s).to_owned()).collect());
+        });
+    }
+
+    /// Sets the workflow run conclusion returned by `GET /repos/{o}/{r}/actions/runs/{id}`.
+    pub fn set_run_conclusion(&self, run_id: u64, conclusion: &str) {
+        self.with(|w| {
+            w.run_conclusions.insert(run_id, conclusion.to_owned());
+        });
+    }
+
     /// Declares required status checks on `(repo, branch)` via the branch rulesets endpoint.
     pub fn set_branch_required_checks(&self, repo: &str, branch: &str, contexts: &[&str]) {
         self.with(|w| {
