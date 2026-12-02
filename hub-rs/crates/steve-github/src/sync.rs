@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_modules::ApiError;
-use steve_modules::accounts::connections::Health;
+use steve_modules::accounts::connections::{Health, ProviderError};
 use steve_store::uid;
 
 use crate::GitHub;
@@ -102,6 +102,8 @@ pub(crate) struct Effects {
     /// Processed late (a retry, the recovery after a restart): its view may be older than what is
     /// stored meanwhile, which then stays.
     pub(crate) late: bool,
+    /// Check settlement metrics recorded only after the write transaction commits.
+    pub(crate) check_metrics: Vec<(&'static str, &'static str)>,
 }
 
 /// Structured GitHub check conclusion values (REST API `2022-11-28`).
@@ -360,29 +362,80 @@ pub fn check_from_status(repo: &RepoRow, sha: &str, v: &Value, now: i64) -> Opti
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LivePrHead {
-    open: bool,
-    head_sha: String,
+/// Maximum write-transaction retries in [`GitHub::apply_as`] when concurrent check or PR updates
+/// cause a commit to settle as failed inside the write lock without pre-fetched live-head
+/// verification. One retry handles the common poll+webhook two-step settlement race; three retries
+/// bound consecutive concurrent PR/head target churn without looping indefinitely.
+const MAX_HEAD_VERIFY_TX_RETRIES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadState {
+    Live,
+    Superseded,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum HeadTarget {
+    Pr { number: i64, sha: String },
+    Branch { branch: String, sha: String },
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 struct HeadSnapshot {
-    branch_heads: BTreeMap<String, String>,
-    pr_heads: BTreeMap<i64, LivePrHead>,
+    branches: BTreeMap<(String, String), HeadState>,
+    prs: BTreeMap<(i64, String), HeadState>,
 }
 
 impl HeadSnapshot {
-    fn branch_is_superseded(&self, branch: &str, sha: &str) -> bool {
-        self.branch_heads
-            .get(branch)
-            .is_some_and(|head| head != sha)
+    fn branch_state(&self, branch: &str, sha: &str) -> Option<HeadState> {
+        self.branches
+            .get(&(branch.to_string(), sha.to_string()))
+            .copied()
     }
 
-    fn pr_is_superseded(&self, number: i64, sha: &str) -> bool {
-        self.pr_heads
-            .get(&number)
-            .is_some_and(|live| !live.open || live.head_sha != sha)
+    fn pr_state(&self, number: i64, sha: &str) -> Option<HeadState> {
+        self.prs.get(&(number, sha.to_string())).copied()
+    }
+
+    fn insert_branch(&mut self, branch: &str, sha: &str, state: HeadState) {
+        self.branches
+            .insert((branch.to_string(), sha.to_string()), state);
+    }
+
+    fn insert_pr(&mut self, number: i64, sha: &str, state: HeadState) {
+        self.prs.insert((number, sha.to_string()), state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BranchRefHead {
+    Found(String),
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrRefHead {
+    Open(String),
+    Closed,
+}
+
+enum ApplyTxError {
+    Api(ApiError),
+    MissingHeads {
+        repo: Box<RepoRow>,
+        targets: Vec<HeadTarget>,
+    },
+}
+
+impl From<steve_store::StoreError> for ApplyTxError {
+    fn from(e: steve_store::StoreError) -> Self {
+        Self::Api(ApiError::from(e))
+    }
+}
+
+impl From<ApiError> for ApplyTxError {
+    fn from(e: ApiError) -> Self {
+        Self::Api(e)
     }
 }
 
@@ -391,7 +444,6 @@ impl HeadSnapshot {
 struct Fetched {
     checks: Vec<CheckRow>,
     heads: HeadSnapshot,
-    note: Option<String>,
 }
 
 impl GitHub {
@@ -483,56 +535,86 @@ impl GitHub {
             Err((e, true)) => return Outcome::failed(Some(&ws), Some(&repo.id), e),
             f => f,
         };
-        let note = fetched
-            .as_ref()
-            .err()
-            .map(|(e, _)| e.clone())
-            .or_else(|| fetched.as_ref().ok().and_then(|f| f.note.clone()));
-        let fetched = fetched.unwrap_or_default();
+        let note = fetched.as_ref().err().map(|(e, _)| e.clone());
+        let mut fetched = fetched.unwrap_or_default();
         let now = self.now();
         let flow = self.flow();
-        let res = self.store().write(|tx| {
-            // Re-read under the writer lock: a settings change while fetching must win.
-            let Some(repo) = steve_store::github::repo_get(tx, &repo.id)?
-                .filter(|r| r.connection_id == repo.connection_id)
-            else {
-                return Ok((Outcome::ignored(Some(&ws), None, "这个仓库没有关联"), None));
-            };
-            let staged = match delivery {
-                Some(id) => {
-                    crate::automation::stage(tx, flow.as_ref(), &repo, id, event, payload, now)?
+        let mut retries = 0usize;
+        let (out, staged, check_metrics) = loop {
+            let res = self.store().write(|tx| {
+                // Re-read under the writer lock: a settings change while fetching must win.
+                let Some(repo) = steve_store::github::repo_get(tx, &repo.id)?
+                    .filter(|r| r.connection_id == repo.connection_id)
+                else {
+                    return Ok((
+                        Outcome::ignored(Some(&ws), None, "这个仓库没有关联"),
+                        None,
+                        Vec::new(),
+                    ));
+                };
+                let staged = match delivery {
+                    Some(id) => {
+                        crate::automation::stage(tx, flow.as_ref(), &repo, id, event, payload, now)?
+                    }
+                    None => None,
+                };
+                if !repo.enabled {
+                    return Ok((
+                        Outcome::ignored(Some(&ws), Some(&repo.id), "这个仓库已停用"),
+                        staged,
+                        Vec::new(),
+                    ));
                 }
-                None => None,
-            };
-            if !repo.enabled {
-                return Ok((
-                    Outcome::ignored(Some(&ws), Some(&repo.id), "这个仓库已停用"),
-                    staged,
-                ));
-            }
-            let mut fx = Effects {
-                note: note.clone(),
-                late,
-                ..Default::default()
-            };
-            if from_hook {
-                steve_store::github::set_last_delivery(tx, &repo.id, now)?;
-            }
-            self.dispatch(tx, &repo, event, payload, fetched, now, &mut fx)?;
-            crate::after::emit(tx, &repo.workspace_id, &repo.connection_id, &mut fx)?;
-            let mut out = Outcome::ok(&ws, Some(&repo.id));
-            out.error = fx.note.clone();
-            Ok::<_, ApiError>((out, staged))
-        });
-        match res {
-            Ok((out, staged)) => {
-                if let (Some(commit), Some(flow)) = (staged, flow.as_ref()) {
-                    commit.dispatch(flow, &ws);
+                let mut fx = Effects {
+                    note: note.clone(),
+                    late,
+                    ..Default::default()
+                };
+                if from_hook {
+                    steve_store::github::set_last_delivery(tx, &repo.id, now)?;
                 }
-                out
+                self.dispatch(tx, &repo, event, payload, &fetched, now, &mut fx)?;
+                crate::after::emit(tx, &repo.workspace_id, &repo.connection_id, &mut fx)?;
+                let mut out = Outcome::ok(&ws, Some(&repo.id));
+                out.error = fx.note.clone();
+                Ok::<_, ApplyTxError>((out, staged, fx.check_metrics))
+            });
+            match res {
+                Ok(done) => break done,
+                Err(ApplyTxError::MissingHeads {
+                    repo: tx_repo,
+                    targets,
+                }) => {
+                    if retries >= MAX_HEAD_VERIFY_TX_RETRIES {
+                        return Outcome::failed(
+                            Some(&ws),
+                            Some(&tx_repo.id),
+                            steve_i18n::t!(
+                                "github.sync.head_verify_retry_exhausted",
+                                limit = MAX_HEAD_VERIFY_TX_RETRIES
+                            ),
+                        );
+                    }
+                    retries += 1;
+                    if let Err(err) = self
+                        .verify_heads(&tx_repo, &targets, &mut fetched.heads)
+                        .await
+                    {
+                        return Outcome::failed(Some(&ws), Some(&tx_repo.id), err);
+                    }
+                }
+                Err(ApplyTxError::Api(e)) => {
+                    return Outcome::failed(Some(&ws), Some(&repo.id), e.to_string());
+                }
             }
-            Err(e) => Outcome::failed(Some(&ws), Some(&repo.id), e.to_string()),
+        };
+        for (scope, outcome) in check_metrics {
+            record_check_signal(scope, outcome);
         }
+        if let (Some(commit), Some(flow)) = (staged, flow.as_ref()) {
+            commit.dispatch(flow, &ws);
+        }
+        out
     }
 
     /// The App-level `ping` (no installation): every repo of the App's installations is reachable.
@@ -665,6 +747,7 @@ fn is_transient_gh_error(e: &crate::api::GhError) -> bool {
             | crate::api::GhError::Unreachable
             | crate::api::GhError::RateLimited { .. }
             | crate::api::GhError::Status { status: 500.., .. }
+            | crate::api::GhError::Token(ProviderError::Transient(_))
     )
 }
 
@@ -685,42 +768,83 @@ fn branch_ref_path(full_name: &str, branch: &str) -> String {
     url.path().to_string()
 }
 
-fn parse_branch_head(body: &Value, branch: &str) -> Option<String> {
+fn parse_branch_head(body: &Value, branch: &str) -> Result<BranchRefHead, crate::api::GhError> {
     let want = format!("refs/heads/{branch}");
-    let extract = |obj: &Value| {
-        if obj["ref"].as_str() == Some(want.as_str()) {
-            obj["object"]["sha"]
+    let parse_entry = |obj: &Value| -> Result<Option<String>, crate::api::GhError> {
+        let Some(ref_name) = obj.get("ref").and_then(Value::as_str) else {
+            return Err(crate::api::GhError::Decode);
+        };
+        if ref_name == want {
+            let sha = obj["object"]["sha"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .map(String::from)
+                .ok_or(crate::api::GhError::Decode)?;
+            Ok(Some(sha.to_string()))
         } else {
-            None
+            Ok(None)
         }
     };
     if let Some(arr) = body.as_array() {
-        arr.iter().find_map(extract)
+        for entry in arr {
+            if let Some(sha) = parse_entry(entry)? {
+                return Ok(BranchRefHead::Found(sha));
+            }
+        }
+        Ok(BranchRefHead::Missing)
+    } else if body.is_object() {
+        match parse_entry(body)? {
+            Some(sha) => Ok(BranchRefHead::Found(sha)),
+            None => Err(crate::api::GhError::Decode),
+        }
     } else {
-        extract(body)
+        Err(crate::api::GhError::Decode)
     }
 }
 
-fn status_default_branch<'a>(
-    repo: &'a RepoRow,
-    payload: &Value,
-) -> (Option<&'a str>, Option<String>) {
-    let Some(branches) = payload["branches"].as_array() else {
-        return (None, None);
+fn parse_pr_head(body: &Value) -> Result<PrRefHead, crate::api::GhError> {
+    let Some(state) = body.get("state").and_then(Value::as_str) else {
+        return Err(crate::api::GhError::Decode);
     };
-    for entry in branches {
-        if entry["name"].as_str() == Some(repo.default_branch.as_str()) {
-            let sha = entry["commit"]["sha"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            return (Some(repo.default_branch.as_str()), sha);
-        }
+    if state != "open" {
+        return Ok(PrRefHead::Closed);
     }
-    (None, None)
+    let sha = body["head"]["sha"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(crate::api::GhError::Decode)?;
+    Ok(PrRefHead::Open(sha.to_string()))
+}
+
+fn status_default_branch<'a>(repo: &'a RepoRow, payload: &Value) -> Option<&'a str> {
+    let branches = payload["branches"].as_array()?;
+    branches
+        .iter()
+        .any(|entry| entry["name"].as_str() == Some(repo.default_branch.as_str()))
+        .then_some(repo.default_branch.as_str())
+}
+
+fn failure_head_targets(
+    repo: &RepoRow,
+    sha: &str,
+    branch: Option<&str>,
+    open_prs: &[PrRow],
+) -> Vec<HeadTarget> {
+    if !open_prs.is_empty() {
+        open_prs
+            .iter()
+            .map(|pr| HeadTarget::Pr {
+                number: pr.number,
+                sha: sha.to_string(),
+            })
+            .collect()
+    } else if branch == Some(repo.default_branch.as_str()) {
+        vec![HeadTarget::Branch {
+            branch: repo.default_branch.clone(),
+            sha: sha.to_string(),
+        }]
+    } else {
+        Vec::new()
+    }
 }
 
 fn poll_check_rows(repo: &RepoRow, p: &Value, sha: &str, now: i64) -> Vec<CheckRow> {
@@ -757,6 +881,80 @@ fn simulate_checks(existing: &[CheckRow], incoming: &[CheckRow], sha: &str) -> V
 }
 
 impl GitHub {
+    async fn verify_heads(
+        &self,
+        repo: &RepoRow,
+        targets: &[HeadTarget],
+        heads: &mut HeadSnapshot,
+    ) -> Result<(), String> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .conn(&repo.workspace_id, &repo.connection_id)
+            .map_err(|e| e.to_string())?;
+        for target in targets {
+            match target {
+                HeadTarget::Pr { number, sha } => {
+                    if heads.pr_state(*number, sha).is_some() {
+                        continue;
+                    }
+                    let pr_path = format!("/repos/{}/pulls/{number}", repo.full_name);
+                    let state = match conn.get(&pr_path).await {
+                        Ok(v) => match parse_pr_head(&v) {
+                            Ok(PrRefHead::Open(head_sha)) if head_sha == *sha => HeadState::Live,
+                            Ok(PrRefHead::Open(_) | PrRefHead::Closed) => HeadState::Superseded,
+                            Err(e) => {
+                                return Err(steve_i18n::t!(
+                                    "github.sync.fetch_pr_failed",
+                                    error = e
+                                ));
+                            }
+                        },
+                        Err(crate::api::GhError::Status { status: 404, .. }) => {
+                            HeadState::Superseded
+                        }
+                        Err(e) => {
+                            return Err(steve_i18n::t!("github.sync.fetch_pr_failed", error = e));
+                        }
+                    };
+                    heads.insert_pr(*number, sha, state);
+                }
+                HeadTarget::Branch { branch, sha } => {
+                    if heads.branch_state(branch, sha).is_some() {
+                        continue;
+                    }
+                    let ref_path = branch_ref_path(&repo.full_name, branch);
+                    let state = match conn.get(&ref_path).await {
+                        Ok(v) => match parse_branch_head(&v, branch) {
+                            Ok(BranchRefHead::Found(head)) if head == *sha => HeadState::Live,
+                            Ok(BranchRefHead::Found(_) | BranchRefHead::Missing) => {
+                                HeadState::Superseded
+                            }
+                            Err(e) => {
+                                return Err(steve_i18n::t!(
+                                    "github.sync.fetch_branch_head_failed",
+                                    error = e
+                                ));
+                            }
+                        },
+                        Err(crate::api::GhError::Status { status: 404, .. }) => {
+                            HeadState::Superseded
+                        }
+                        Err(e) => {
+                            return Err(steve_i18n::t!(
+                                "github.sync.fetch_branch_head_failed",
+                                error = e
+                            ));
+                        }
+                    };
+                    heads.insert_branch(branch, sha, state);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lists GitHub has to give for a check event: the check runs of a completed suite, the jobs of
     /// a workflow run, and live PR/branch head verification before emitting a check failure.
     /// `Err((message, transient))`: `transient` when GitHub did not answer or failed itself, so the
@@ -817,19 +1015,14 @@ impl GitHub {
             }
         }
 
-        let (sha, branch, incoming, status_branch_sha): (
-            String,
-            Option<&str>,
-            Vec<CheckRow>,
-            Option<String>,
-        ) = match event {
+        let (sha, branch, incoming): (String, Option<&str>, Vec<CheckRow>) = match event {
             "check_run" => {
                 let sha = s(&payload["check_run"]["head_sha"]);
                 let branch = payload["check_run"]["check_suite"]["head_branch"].as_str();
                 let incoming = check_from_run(repo, &payload["check_run"], now)
                     .into_iter()
                     .collect();
-                (sha, branch, incoming, None)
+                (sha, branch, incoming)
             }
             "check_suite" | "workflow_run" => {
                 let key = if event == "check_suite" {
@@ -845,20 +1038,20 @@ impl GitHub {
                     .filter(|r| r.head_sha == sha)
                     .cloned()
                     .collect();
-                (sha, branch, incoming, None)
+                (sha, branch, incoming)
             }
             "status" => {
                 let sha = s(&payload["sha"]);
-                let (branch, status_branch_sha) = status_default_branch(repo, payload);
+                let branch = status_default_branch(repo, payload);
                 let incoming = check_from_status(repo, &sha, payload, now)
                     .into_iter()
                     .collect();
-                (sha, branch, incoming, status_branch_sha)
+                (sha, branch, incoming)
             }
             "poll_checks" => {
                 let sha = s(&payload["sha"]);
                 let incoming = poll_check_rows(repo, payload, &sha, now);
-                (sha, None, incoming, None)
+                (sha, None, incoming)
             }
             _ => return Ok(f),
         };
@@ -876,81 +1069,18 @@ impl GitHub {
                     .collect();
                 Ok::<_, ApiError>((existing, prs))
             })
-            .map_err(|e| (e.to_string(), false))?;
+            .map_err(|e| (e.to_string(), true))?;
         let simulated = simulate_checks(&existing_checks, &incoming, &sha);
         let would_emit_failure =
             settled(&simulated) == Some("failure") && settled(&existing_checks) != Some("failure");
-        if !would_emit_failure
-            || (open_prs.is_empty() && branch != Some(repo.default_branch.as_str()))
-        {
+        if !would_emit_failure {
             return Ok(f);
         }
 
-        let conn = self
-            .conn(&repo.workspace_id, &repo.connection_id)
-            .map_err(|e| (e.to_string(), false))?;
-        if !open_prs.is_empty() {
-            for pr in &open_prs {
-                let pr_path = format!("/repos/{}/pulls/{}", repo.full_name, pr.number);
-                match conn.get(&pr_path).await {
-                    Ok(v) => {
-                        let open = v["state"].as_str() == Some("open");
-                        let head_sha = s(&v["head"]["sha"]);
-                        if !head_sha.is_empty() {
-                            f.heads
-                                .pr_heads
-                                .insert(pr.number, LivePrHead { open, head_sha });
-                        }
-                    }
-                    Err(crate::api::GhError::Status { status: 404, .. }) => {}
-                    Err(e) if is_transient_gh_error(&e) => {
-                        return Err((
-                            steve_i18n::t!("github.sync.fetch_pr_failed", error = e),
-                            true,
-                        ));
-                    }
-                    Err(e) => {
-                        f.note.get_or_insert_with(|| {
-                            steve_i18n::t!("github.sync.fetch_pr_failed", error = e)
-                        });
-                    }
-                }
-            }
-        } else if branch == Some(repo.default_branch.as_str()) {
-            let ref_path = branch_ref_path(&repo.full_name, &repo.default_branch);
-            match conn.get(&ref_path).await {
-                Ok(v) => {
-                    if let Some(head) = parse_branch_head(&v, &repo.default_branch) {
-                        f.heads
-                            .branch_heads
-                            .insert(repo.default_branch.clone(), head);
-                    }
-                }
-                Err(crate::api::GhError::Status { status: 404, .. }) => {
-                    if let Some(head) = status_branch_sha {
-                        f.heads
-                            .branch_heads
-                            .insert(repo.default_branch.clone(), head);
-                    }
-                }
-                Err(e) if is_transient_gh_error(&e) => {
-                    return Err((
-                        steve_i18n::t!("github.sync.fetch_branch_head_failed", error = e),
-                        true,
-                    ));
-                }
-                Err(e) => {
-                    f.note.get_or_insert_with(|| {
-                        steve_i18n::t!("github.sync.fetch_branch_head_failed", error = e)
-                    });
-                    if let Some(head) = status_branch_sha {
-                        f.heads
-                            .branch_heads
-                            .insert(repo.default_branch.clone(), head);
-                    }
-                }
-            }
-        }
+        let targets = failure_head_targets(repo, &sha, branch, &open_prs);
+        self.verify_heads(repo, &targets, &mut f.heads)
+            .await
+            .map_err(|e| (e, true))?;
         Ok(f)
     }
 
@@ -961,10 +1091,10 @@ impl GitHub {
         repo: &RepoRow,
         event: &str,
         p: &Value,
-        fetched: Fetched,
+        fetched: &Fetched,
         now: i64,
         fx: &mut Effects,
-    ) -> Result<(), ApiError> {
+    ) -> Result<(), ApplyTxError> {
         let action = p["action"].as_str().unwrap_or_default();
         let heads = &fetched.heads;
         match event {
@@ -1019,7 +1149,7 @@ impl GitHub {
                 let mut rows: Vec<CheckRow> = check_from_run(repo, &p["check_run"], now)
                     .into_iter()
                     .collect();
-                rows.extend(fetched.checks);
+                rows.extend(fetched.checks.iter().cloned());
                 let branch = p["check_run"]["check_suite"]["head_branch"].as_str();
                 self.write_checks(tx, repo, rows, branch, heads, now, fx)?;
             }
@@ -1036,13 +1166,13 @@ impl GitHub {
                 let branch = p[key]["head_branch"].as_str();
                 // Jobs of a workflow run land on their check run rows (same id), adding
                 // `run_id`/`job_id`.
-                let mut rows = fetched.checks;
+                let mut rows = fetched.checks.clone();
                 rows.retain(|r| r.head_sha == sha);
                 self.write_checks_for(tx, repo, &sha, rows, branch, heads, now, fx)?;
             }
             "status" => {
                 let sha = s(&p["sha"]);
-                let (branch, _) = status_default_branch(repo, p);
+                let branch = status_default_branch(repo, p);
                 if let Some(row) = check_from_status(repo, &sha, p, now) {
                     self.write_checks_for(tx, repo, &sha, vec![row], branch, heads, now, fx)?;
                 }
@@ -1574,7 +1704,7 @@ impl GitHub {
         heads: &HeadSnapshot,
         now: i64,
         fx: &mut Effects,
-    ) -> Result<(), ApiError> {
+    ) -> Result<(), ApplyTxError> {
         let mut by: BTreeMap<String, Vec<CheckRow>> = BTreeMap::new();
         for r in rows {
             by.entry(r.head_sha.clone()).or_default().push(r);
@@ -1587,7 +1717,8 @@ impl GitHub {
 
     /// Writes one commit's checks, recomputes `checks_state` of its PRs, and signals a commit whose
     /// checks just settled: on each open PR with that head (unless superseded), else on the default
-    /// branch (unless superseded).
+    /// branch (unless superseded). Only heads positively verified as [`HeadState::Live`] may emit
+    /// `github.check_failed`.
     #[allow(clippy::too_many_arguments)]
     fn write_checks_for(
         &self,
@@ -1599,7 +1730,7 @@ impl GitHub {
         heads: &HeadSnapshot,
         now: i64,
         fx: &mut Effects,
-    ) -> Result<(), ApiError> {
+    ) -> Result<(), ApplyTxError> {
         if sha.is_empty() {
             return Ok(());
         }
@@ -1626,6 +1757,26 @@ impl GitHub {
             && state == "none"
             && after_done
             && (before.is_empty() || checks_state(&before) != ("none", true));
+        let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
+            .into_iter()
+            .filter(|p| p.state == "open")
+            .collect();
+        if fresh && outcome == Some("failure") {
+            let targets = failure_head_targets(repo, sha, branch, &prs);
+            let missing: Vec<HeadTarget> = targets
+                .into_iter()
+                .filter(|target| match target {
+                    HeadTarget::Pr { number, sha } => heads.pr_state(*number, sha).is_none(),
+                    HeadTarget::Branch { branch, sha } => heads.branch_state(branch, sha).is_none(),
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(ApplyTxError::MissingHeads {
+                    repo: Box::new(repo.clone()),
+                    targets: missing,
+                });
+            }
+        }
         let failed = failed_list(&after);
         let names: Vec<String> = failed
             .iter()
@@ -1642,12 +1793,9 @@ impl GitHub {
             Some("failure") => format!("checks:{scope}:{sha}:failure:{fail_key}"),
             _ => format!("checks:{scope}:{sha}:success"),
         };
-        let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
-            .into_iter()
-            .filter(|p| p.state == "open")
-            .collect();
         for mut pr in prs.clone() {
-            if heads.pr_is_superseded(pr.number, sha) {
+            let pr_state = heads.pr_state(pr.number, sha);
+            if pr_state == Some(HeadState::Superseded) {
                 tracing::info!(
                     repo = %repo.full_name,
                     pr = pr.number,
@@ -1655,7 +1803,7 @@ impl GitHub {
                     "github check signal suppressed: PR head superseded"
                 );
                 if fresh && outcome == Some("failure") {
-                    record_check_signal("pr", "superseded");
+                    fx.check_metrics.push(("pr", "superseded"));
                 }
                 continue;
             }
@@ -1678,23 +1826,34 @@ impl GitHub {
             fx.gh.insert(pr.id.clone());
             if fresh {
                 let (ty, metric_outcome, summary) = match outcome {
-                    Some("failure") => (
-                        "github.check_failed",
-                        "failed",
-                        format!(
-                            "{} · PR #{} 检查失败：{}",
-                            repo.full_name,
-                            pr.number,
-                            names.join("、")
-                        ),
-                    ),
+                    Some("failure") => {
+                        if pr_state != Some(HeadState::Live) {
+                            return Err(ApplyTxError::MissingHeads {
+                                repo: Box::new(repo.clone()),
+                                targets: vec![HeadTarget::Pr {
+                                    number: pr.number,
+                                    sha: sha.to_string(),
+                                }],
+                            });
+                        }
+                        (
+                            "github.check_failed",
+                            "failed",
+                            format!(
+                                "{} · PR #{} 检查失败：{}",
+                                repo.full_name,
+                                pr.number,
+                                names.join("、")
+                            ),
+                        )
+                    }
                     _ => (
                         "github.check_passed",
                         "passed",
                         format!("PR #{} 检查通过", pr.number),
                     ),
                 };
-                record_check_signal("pr", metric_outcome);
+                fx.check_metrics.push(("pr", metric_outcome));
                 fx.signals.push(self.pr_signal(
                     repo,
                     &pr,
@@ -1706,53 +1865,77 @@ impl GitHub {
                     json!(failed),
                 ));
             } else if non_failing_settled {
-                record_check_signal("pr", "non_failing");
+                fx.check_metrics.push(("pr", "non_failing"));
             }
         }
         if prs.is_empty() && branch == Some(repo.default_branch.as_str()) {
             let b = &repo.default_branch;
             if fresh {
-                if outcome == Some("failure") && heads.branch_is_superseded(b, sha) {
-                    tracing::info!(
-                        repo = %repo.full_name,
-                        branch = %b,
-                        sha,
-                        "github check signal suppressed: branch head superseded"
-                    );
-                    record_check_signal("branch", "superseded");
-                } else {
-                    let (ty, metric_outcome, summary) = match outcome {
-                        Some("failure") => (
-                            "github.check_failed",
-                            "failed",
-                            format!("{} · {b} 检查失败：{}", repo.full_name, names.join("、")),
-                        ),
-                        _ => (
-                            "github.check_passed",
-                            "passed",
-                            format!("{} · {b} 检查通过", repo.full_name),
-                        ),
-                    };
-                    record_check_signal("branch", metric_outcome);
-                    fx.signals.push(SignalEvent {
-                        type_key: ty.into(),
-                        external_id: ext(&format!("{}:{b}", repo.id)),
-                        occurred: now,
-                        thread_key: Some(format!("branch:{}:{b}", repo.id)),
-                        group_key: Some(format!("repo:{}", repo.id)),
-                        scope_ext_id: Some(repo.full_name.clone()),
-                        actor: None,
-                        summary: cut(&summary, 200),
-                        payload: json!({
-                            "repo": repo.full_name, "number": null, "title": null,
-                            "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
-                            "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
-                        }),
-                    });
-                    fx.gh.insert(repo.id.clone());
+                match outcome {
+                    Some("failure") => match heads.branch_state(b, sha) {
+                        Some(HeadState::Live) => {
+                            let summary =
+                                format!("{} · {b} 检查失败：{}", repo.full_name, names.join("、"));
+                            fx.check_metrics.push(("branch", "failed"));
+                            fx.signals.push(SignalEvent {
+                                type_key: "github.check_failed".into(),
+                                external_id: ext(&format!("{}:{b}", repo.id)),
+                                occurred: now,
+                                thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                                group_key: Some(format!("repo:{}", repo.id)),
+                                scope_ext_id: Some(repo.full_name.clone()),
+                                actor: None,
+                                summary: cut(&summary, 200),
+                                payload: json!({
+                                    "repo": repo.full_name, "number": null, "title": null,
+                                    "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
+                                    "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
+                                }),
+                            });
+                            fx.gh.insert(repo.id.clone());
+                        }
+                        Some(HeadState::Superseded) => {
+                            tracing::info!(
+                                repo = %repo.full_name,
+                                branch = %b,
+                                sha,
+                                "github check signal suppressed: branch head superseded"
+                            );
+                            fx.check_metrics.push(("branch", "superseded"));
+                        }
+                        None => {
+                            return Err(ApplyTxError::MissingHeads {
+                                repo: Box::new(repo.clone()),
+                                targets: vec![HeadTarget::Branch {
+                                    branch: b.clone(),
+                                    sha: sha.to_string(),
+                                }],
+                            });
+                        }
+                    },
+                    _ => {
+                        let summary = format!("{} · {b} 检查通过", repo.full_name);
+                        fx.check_metrics.push(("branch", "passed"));
+                        fx.signals.push(SignalEvent {
+                            type_key: "github.check_passed".into(),
+                            external_id: ext(&format!("{}:{b}", repo.id)),
+                            occurred: now,
+                            thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                            group_key: Some(format!("repo:{}", repo.id)),
+                            scope_ext_id: Some(repo.full_name.clone()),
+                            actor: None,
+                            summary: cut(&summary, 200),
+                            payload: json!({
+                                "repo": repo.full_name, "number": null, "title": null,
+                                "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
+                                "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
+                            }),
+                        });
+                        fx.gh.insert(repo.id.clone());
+                    }
                 }
             } else if non_failing_settled {
-                record_check_signal("branch", "non_failing");
+                fx.check_metrics.push(("branch", "non_failing"));
             }
         }
         Ok(())
@@ -1943,8 +2126,10 @@ mod tests {
             "object": { "type": "commit", "sha": "1111111111111111111111111111111111111111" }
         });
         assert_eq!(
-            parse_branch_head(&single, "main").as_deref(),
-            Some("1111111111111111111111111111111111111111")
+            parse_branch_head(&single, "main"),
+            Ok(BranchRefHead::Found(
+                "1111111111111111111111111111111111111111".into()
+            ))
         );
 
         let prefix_array = json!([
@@ -1958,8 +2143,10 @@ mod tests {
             }
         ]);
         assert_eq!(
-            parse_branch_head(&prefix_array, "main").as_deref(),
-            Some("3333333333333333333333333333333333333333")
+            parse_branch_head(&prefix_array, "main"),
+            Ok(BranchRefHead::Found(
+                "3333333333333333333333333333333333333333".into()
+            ))
         );
 
         let missing_array = json!([
@@ -1968,14 +2155,98 @@ mod tests {
                 "object": { "type": "commit", "sha": "2222222222222222222222222222222222222222" }
             }
         ]);
-        assert_eq!(parse_branch_head(&missing_array, "main"), None);
+        assert_eq!(
+            parse_branch_head(&missing_array, "main"),
+            Ok(BranchRefHead::Missing)
+        );
+        assert_eq!(
+            parse_branch_head(&json!([]), "main"),
+            Ok(BranchRefHead::Missing)
+        );
         assert_eq!(
             parse_branch_head(
                 &json!({"ref": "refs/heads/main", "object": {"sha": ""}}),
                 "main"
             ),
-            None
+            Err(crate::api::GhError::Decode)
         );
+        assert_eq!(
+            parse_branch_head(
+                &json!({"ref": "refs/heads/main-v2", "object": {"sha": "2222"}}),
+                "main"
+            ),
+            Err(crate::api::GhError::Decode)
+        );
+        assert_eq!(
+            parse_branch_head(&Value::Null, "main"),
+            Err(crate::api::GhError::Decode)
+        );
+    }
+
+    #[test]
+    fn parse_pr_head_head_snapshot_and_transient_errors_fail_closed() {
+        assert_eq!(
+            parse_pr_head(&json!({
+                "state": "open",
+                "head": {"sha": "1111111111111111111111111111111111111111"}
+            })),
+            Ok(PrRefHead::Open(
+                "1111111111111111111111111111111111111111".into()
+            ))
+        );
+        assert_eq!(
+            parse_pr_head(&json!({"state": "closed", "head": {"sha": ""}})),
+            Ok(PrRefHead::Closed)
+        );
+        assert_eq!(
+            parse_pr_head(&json!({"state": "open", "head": {"sha": ""}})),
+            Err(crate::api::GhError::Decode)
+        );
+        assert_eq!(parse_pr_head(&json!({})), Err(crate::api::GhError::Decode));
+
+        let mut heads = HeadSnapshot::default();
+        assert_eq!(heads.branch_state("main", "sha1"), None);
+        assert_eq!(heads.pr_state(12, "sha1"), None);
+        heads.insert_branch("main", "sha1", HeadState::Live);
+        heads.insert_branch("main", "sha0", HeadState::Superseded);
+        heads.insert_pr(12, "sha1", HeadState::Live);
+        heads.insert_pr(12, "sha0", HeadState::Superseded);
+        assert_eq!(heads.branch_state("main", "sha1"), Some(HeadState::Live));
+        assert_eq!(
+            heads.branch_state("main", "sha0"),
+            Some(HeadState::Superseded)
+        );
+        assert_eq!(heads.branch_state("main", "sha2"), None);
+        assert_eq!(heads.pr_state(12, "sha1"), Some(HeadState::Live));
+        assert_eq!(heads.pr_state(12, "sha0"), Some(HeadState::Superseded));
+        assert_eq!(heads.pr_state(12, "sha2"), None);
+
+        assert!(is_transient_gh_error(&crate::api::GhError::Network));
+        assert!(is_transient_gh_error(&crate::api::GhError::Unreachable));
+        assert!(is_transient_gh_error(&crate::api::GhError::RateLimited {
+            wait_secs: 5
+        }));
+        assert!(is_transient_gh_error(&crate::api::GhError::Status {
+            status: 503,
+            message: "unavailable".into()
+        }));
+        assert!(is_transient_gh_error(&crate::api::GhError::Token(
+            ProviderError::Transient("mint 503".into())
+        )));
+
+        assert!(!is_transient_gh_error(&crate::api::GhError::Unauthorized));
+        assert!(!is_transient_gh_error(&crate::api::GhError::Decode));
+        assert!(!is_transient_gh_error(&crate::api::GhError::Status {
+            status: 403,
+            message: "forbidden".into()
+        }));
+        assert!(!is_transient_gh_error(&crate::api::GhError::Status {
+            status: 404,
+            message: "not found".into()
+        }));
+        assert!(!is_transient_gh_error(&crate::api::GhError::Token(
+            ProviderError::Auth("bad key".into())
+        )));
     }
 
     #[test]

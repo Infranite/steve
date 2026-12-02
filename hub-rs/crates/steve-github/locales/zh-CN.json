@@ -60,5 +60,6 @@
   "github.sync.fetch_checks_failed": "没取到检查列表：%{error}",
   "github.sync.fetch_jobs_failed": "没取到工作流的 job：%{error}",
   "github.sync.fetch_pr_failed": "没取到 PR 状态：%{error}",
-  "github.sync.fetch_branch_head_failed": "没取到分支头提交：%{error}"
+  "github.sync.fetch_branch_head_failed": "没取到分支头提交：%{error}",
+  "github.sync.head_verify_retry_exhausted": "并发更新超过 %{limit} 次，未能核实最新头提交"
 }

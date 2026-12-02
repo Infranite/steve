@@ -9,13 +9,14 @@ mod support_git_nodes;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use steve_store::github::fixtures::{FixtureValue, Inspect, Seed};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, header};
 use serde_json::{Value, json};
-use steve_github::fake::{App, FakeGitHub, WebhookSender, defaults, fixture};
+use steve_github::fake::{App, FakeGitHub, Fault, WebhookSender, defaults, fixture};
 use steve_github::{GitHub, GitHubEnv, RecordingSink, hooks, manifest, repos};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::testkit::{ME, TestEnv, WS, WS2, call, caller};
@@ -576,6 +577,28 @@ async fn webhook_and_poll_seeing_the_same_change_give_one_event() {
 #[tokio::test(flavor = "multi_thread")]
 async fn checks_state_and_signals_follow_the_spec() {
     let (h, _app, repo) = ready().await;
+    // Live-head verification queries GitHub for open PR #12 before emitting check_failed.
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.next_number = 12;
+        }
+    });
+    assert_eq!(
+        h.fake.open_pr(
+            REPO,
+            "steve/st-12",
+            PR_SHA,
+            "fix: preserve return_to",
+            "",
+            "steve-test[bot]"
+        ),
+        Some(12)
+    );
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.next_number = 14;
+        }
+    });
     assert_eq!(emit(&h, "pull_request.opened").await, 202);
     let state = |h: &H| q(h, Inspect::GhPrsChecksState, &[]);
     assert_eq!(state(&h), json!("none"));
@@ -3085,7 +3108,7 @@ async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
     assert_eq!(pr_view["checks_state"], json!("none"));
     assert_eq!(pr_view["checks"][0]["state"], json!("skipped"));
 
-    // 4. Real failures (failure / timed_out / action_required) still emit check_failed and ignore cancelled peers.
+    // 4. Real failures (failure / timed_out / action_required / startup_failure) still emit check_failed and ignore cancelled peers.
     h.sink.clear();
     let current_main = "4444444444444444444444444444444444444444";
     h.fake.set_branch(REPO, "main", current_main);
@@ -3291,5 +3314,482 @@ async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
         types(&h).is_empty(),
         "superseded PR head must not emit failure: {:?}",
         types(&h)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_head_verification_handles_prefix_array_404_403_and_transient_token_errors() {
+    let (h, _app, repo) = ready().await;
+    let ref_path = format!("/repos/{REPO}/git/ref/heads/main");
+    let has_checks = |sha: &str| {
+        !h.env
+            .store()
+            .read(|c| steve_store::github::checks_for_sha(c, &repo, sha))
+            .expect("checks_for_sha")
+            .is_empty()
+    };
+    let emit_check_run = |sha: &str, branch: &str, id: u64| {
+        let h = &h;
+        let sha = sha.to_string();
+        let branch = branch.to_string();
+        async move {
+            let (_, mut run_ev) = fixture("check_run.completed.failure").expect("fixture");
+            run_ev["check_run"]["id"] = json!(id);
+            run_ev["check_run"]["head_sha"] = json!(sha);
+            run_ev["check_run"]["check_suite"]["head_branch"] = json!(branch);
+            run_ev["check_run"]["check_suite"]["head_sha"] = json!(sha);
+            run_ev["check_run"]["check_suite"]["pull_requests"] = json!([]);
+            let d = h.fake.emit("check_run", &run_ev).await.expect("emit");
+            assert_eq!(d.status, 202);
+            h.gh.settle().await;
+            d
+        }
+    };
+
+    // 1. Deleted `main` when `main-v2` exists returns a 200 prefix array -> Superseded (fail-closed).
+    let prefix_sha = "1010101010101010101010101010101010101010";
+    let other_sha = "1010101010101010101010101010101010101011";
+    h.fake.with(|w| {
+        let r = w.repos.get_mut(REPO).expect("repo");
+        r.branches.remove("main");
+        r.branches.insert("main-v2".into(), other_sha.into());
+    });
+    let d = emit_check_run(prefix_sha, "main", 9101).await;
+    let ref_calls = h.fake.calls_to("GET", &ref_path);
+    assert_eq!(ref_calls.last().map(|c| c.status), Some(200));
+    assert!(
+        types(&h).is_empty(),
+        "200 prefix array must mark head Superseded and not emit check_failed: {:?}",
+        types(&h)
+    );
+    assert!(has_checks(prefix_sha), "checks persisted for {prefix_sha}");
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 2. Deleted `main` with no prefix match returns 404 -> Superseded, ignoring stale status payload SHA.
+    h.sink.clear();
+    h.fake.with(|w| {
+        let r = w.repos.get_mut(REPO).expect("repo");
+        r.branches.remove("main");
+        r.branches.remove("main-v2");
+    });
+    let sha_404_branch = "2020202020202020202020202020202020202020";
+    let status_404 = json!({
+        "sha": sha_404_branch,
+        "context": "ci/legacy",
+        "state": "failure",
+        "target_url": "https://ci.example/404",
+        "description": "branch deleted",
+        "branches": [{"name": "main", "commit": {"sha": sha_404_branch}}],
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID},
+        "updated_at": "2026-12-02T01:00:00Z"
+    });
+    let d = h.fake.emit("status", &status_404).await.expect("emit");
+    assert_eq!(d.status, 202);
+    h.gh.settle().await;
+    let ref_calls = h.fake.calls_to("GET", &ref_path);
+    assert_eq!(ref_calls.last().map(|c| c.status), Some(404));
+    assert!(
+        types(&h).is_empty(),
+        "404 branch head must mark head Superseded and ignore stale status payload SHA: {:?}",
+        types(&h)
+    );
+    assert!(has_checks(sha_404_branch));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 3. 404 on `/pulls/{n}` -> Superseded (no check_failed, checks persisted, delivery ok).
+    h.sink.clear();
+    let sha_404_pr = "3030303030303030303030303030303030303030";
+    let pr_404 = h
+        .fake
+        .open_pr(REPO, "steve/st-404", sha_404_pr, "gone pr", "", "someone")
+        .expect("pr_404");
+    h.gh.poll_repo(&repo).await.expect("poll");
+    h.gh.settle().await;
+    h.sink.clear();
+    h.fake.with(|w| {
+        w.pulls.retain(|p| !(p.repo == REPO && p.number == pr_404));
+    });
+    let d = emit_check_run(sha_404_pr, "steve/st-404", 9102).await;
+    let pr_404_path = format!("/repos/{REPO}/pulls/{pr_404}");
+    assert_eq!(
+        h.fake
+            .calls_to("GET", &pr_404_path)
+            .last()
+            .map(|c| c.status),
+        Some(404)
+    );
+    assert!(
+        types(&h).is_empty(),
+        "404 PR head must mark head Superseded: {:?}",
+        types(&h)
+    );
+    assert!(has_checks(sha_404_pr));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 4. 403 on `/git/ref/heads/main` -> retryable failure without half-committing gh_checks;
+    // recovery emits check_failed once verified Live.
+    h.sink.clear();
+    let sha_403_branch = "4040404040404040404040404040404040404040";
+    h.fake.set_branch(REPO, "main", sha_403_branch);
+    h.fake.fail_next_on(
+        &ref_path,
+        Fault::Status {
+            status: 403,
+            message: "Resource not accessible by integration".into(),
+        },
+    );
+    let d = emit_check_run(sha_403_branch, "main", 9103).await;
+    assert!(types(&h).is_empty());
+    assert!(
+        !has_checks(sha_403_branch),
+        "403 live-head failure must not half-commit gh_checks"
+    );
+    assert_eq!(
+        q(&h, Inspect::GhDeliveriesDStatusIAttempts, &[&d.id]),
+        json!("received|1")
+    );
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    assert_eq!(h.gh.recover_deliveries(), 1);
+    h.gh.settle().await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+    assert!(has_checks(sha_403_branch));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 5. 403 on `/pulls/{n}` -> retryable without half-commit; if PR moves before retry, retry sees Superseded.
+    h.sink.clear();
+    let sha_403_pr = "5050505050505050505050505050505050505050";
+    let sha_403_pr_new = "5151515151515151515151515151515151515151";
+    let pr_403 = h
+        .fake
+        .open_pr(REPO, "steve/st-403", sha_403_pr, "retry pr", "", "someone")
+        .expect("pr_403");
+    h.gh.poll_repo(&repo).await.expect("poll");
+    h.gh.settle().await;
+    h.sink.clear();
+    let pr_403_path = format!("/repos/{REPO}/pulls/{pr_403}");
+    h.fake.fail_next_on(
+        &pr_403_path,
+        Fault::Status {
+            status: 403,
+            message: "Forbidden".into(),
+        },
+    );
+    let d = emit_check_run(sha_403_pr, "steve/st-403", 9104).await;
+    assert!(types(&h).is_empty());
+    assert!(!has_checks(sha_403_pr));
+    assert_eq!(
+        q(&h, Inspect::GhDeliveriesDStatusIAttempts, &[&d.id]),
+        json!("received|1")
+    );
+    h.fake.push_to_pr(REPO, pr_403, sha_403_pr_new);
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    assert_eq!(h.gh.recover_deliveries(), 1);
+    h.gh.settle().await;
+    assert!(
+        types(&h).is_empty(),
+        "retried PR moved before retry must suppress check_failed: {:?}",
+        types(&h)
+    );
+    assert!(has_checks(sha_403_pr));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 6. Transient token mint error (`GhError::Token(ProviderError::Transient(_))`) is retryable in both
+    // check_suite (`is_transient_gh_error`) and verify_heads without half-committing gh_checks.
+    h.sink.clear();
+    let sha_tok_suite = "6060606060606060606060606060606060606060";
+    h.fake.set_branch(REPO, "main", sha_tok_suite);
+    h.fake
+        .set_check(REPO, sha_tok_suite, "build", Some("failure"));
+    h.fake.revoke_tokens();
+    h.fake.fail_next_on(
+        "/access_tokens",
+        Fault::Status {
+            status: 503,
+            message: "token mint unavailable".into(),
+        },
+    );
+    let (_, mut suite) = fixture("check_suite.completed.failure").expect("fixture");
+    suite["check_suite"]["head_sha"] = json!(sha_tok_suite);
+    suite["check_suite"]["head_branch"] = json!("main");
+    suite["check_suite"]["conclusion"] = json!("failure");
+    suite["check_suite"]["pull_requests"] = json!([]);
+    let d = h.fake.emit("check_suite", &suite).await.expect("emit");
+    assert_eq!(d.status, 202);
+    h.gh.settle().await;
+    assert!(types(&h).is_empty());
+    assert!(!has_checks(sha_tok_suite));
+    assert_eq!(
+        q(&h, Inspect::GhDeliveriesDStatusIAttempts, &[&d.id]),
+        json!("received|1")
+    );
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    assert_eq!(h.gh.recover_deliveries(), 1);
+    h.gh.settle().await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+    assert!(has_checks(sha_tok_suite));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    h.sink.clear();
+    let sha_tok_head = "6161616161616161616161616161616161616161";
+    h.fake.set_branch(REPO, "main", sha_tok_head);
+    h.fake.revoke_tokens();
+    h.fake.fail_next_on(
+        "/access_tokens",
+        Fault::Status {
+            status: 503,
+            message: "token mint unavailable".into(),
+        },
+    );
+    let d = emit_check_run(sha_tok_head, "main", 9105).await;
+    assert!(types(&h).is_empty());
+    assert!(!has_checks(sha_tok_head));
+    assert_eq!(
+        q(&h, Inspect::GhDeliveriesDStatusIAttempts, &[&d.id]),
+        json!("received|1")
+    );
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    assert_eq!(h.gh.recover_deliveries(), 1);
+    h.gh.settle().await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+    assert!(has_checks(sha_tok_head));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 7. Malformed 200 payload (`GhError::Decode`) is retryable without half-committing gh_checks.
+    h.sink.clear();
+    let sha_decode = "7070707070707070707070707070707070707070";
+    h.fake.set_branch(REPO, "main", sha_decode);
+    h.fake.fail_next_on(
+        &ref_path,
+        Fault::Status {
+            status: 200,
+            message: "unexpected body".into(),
+        },
+    );
+    let d = emit_check_run(sha_decode, "main", 9106).await;
+    assert!(types(&h).is_empty());
+    assert!(!has_checks(sha_decode));
+    assert_eq!(
+        q(&h, Inspect::GhDeliveriesDStatusIAttempts, &[&d.id]),
+        json!("received|1")
+    );
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    assert_eq!(h.gh.recover_deliveries(), 1);
+    h.gh.settle().await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+    assert!(has_checks(sha_decode));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+
+    // 8. 401 Unauthorized (run last because double-401 marks App connection `reauth`) is retryable
+    // and never half-commits gh_checks.
+    h.sink.clear();
+    let sha_401 = "8080808080808080808080808080808080808080";
+    h.fake.set_branch(REPO, "main", sha_401);
+    h.fake.fail_next_on(&ref_path, Fault::BadCredentials);
+    h.fake.fail_next_on(&ref_path, Fault::BadCredentials);
+    let d = emit_check_run(sha_401, "main", 9107).await;
+    assert!(types(&h).is_empty());
+    assert!(!has_checks(sha_401));
+    assert_eq!(
+        q(&h, Inspect::GhDeliveriesDStatusIAttempts, &[&d.id]),
+        json!("received|1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_poll_and_webhook_two_step_settlement_verifies_live_head() {
+    /// Hold the SQLite write lock long enough for both `spawn_blocking` `apply` calls to complete
+    /// their non-failing preflight reads before serializing on the writer lock.
+    const CONCURRENT_PREFLIGHT_HOLD: Duration = Duration::from_millis(50);
+
+    let (h, _app, repo) = ready().await;
+    let handle = tokio::runtime::Handle::current();
+
+    let run_two_step_race = |branch: &str, sha: &str, pr_num: u64, job_id: u64| {
+        let h = &h;
+        let repo = repo.clone();
+        let handle = handle.clone();
+        let branch = branch.to_string();
+        let sha = sha.to_string();
+        async move {
+            let pr_path = format!("/repos/{REPO}/pulls/{pr_num}");
+            let poll_payload = json!({
+                "sha": sha,
+                "check_runs": [],
+                "statuses": [{
+                    "context": "ci/e2e",
+                    "state": "success",
+                    "target_url": "https://ci.example/e2e",
+                    "description": "passed",
+                    "updated_at": "2026-12-02T02:00:00Z"
+                }],
+                "repository": {"id": defaults::REPO_ID, "full_name": REPO}
+            });
+            let (_, mut run_payload) = fixture("check_run.completed.failure").expect("fixture");
+            run_payload["check_run"]["id"] = json!(job_id);
+            run_payload["check_run"]["name"] = json!("build");
+            run_payload["check_run"]["status"] = json!("completed");
+            run_payload["check_run"]["conclusion"] = json!("failure");
+            run_payload["check_run"]["head_sha"] = json!(sha);
+            run_payload["check_run"]["check_suite"]["head_branch"] = json!(branch);
+            run_payload["check_run"]["check_suite"]["head_sha"] = json!(sha);
+            run_payload["check_run"]["check_suite"]["pull_requests"] = json!([]);
+
+            let (lock_tx, lock_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let hold_store = h.env.store().clone();
+            let holder = tokio::task::spawn_blocking(move || {
+                hold_store
+                    .write::<_, steve_store::StoreError>(|_tx| {
+                        let _ = lock_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(())
+                    })
+                    .expect("hold write lock");
+            });
+            lock_rx.recv().expect("write lock acquired");
+
+            let poll_started = Arc::new(AtomicBool::new(false));
+            let hook_started = Arc::new(AtomicBool::new(false));
+            let poll_flag = poll_started.clone();
+            let hook_flag = hook_started.clone();
+
+            let poll_gh = h.gh.clone();
+            let poll_src = steve_github::sync::Source::Poll {
+                repo_id: repo.clone(),
+            };
+            let poll_handle = handle.clone();
+            let poll_task = tokio::task::spawn_blocking(move || {
+                poll_flag.store(true, Ordering::SeqCst);
+                poll_handle.block_on(poll_gh.apply(&poll_src, "poll_checks", &poll_payload))
+            });
+
+            let hook_gh = h.gh.clone();
+            let hook_src = steve_github::sync::Source::App {
+                ws: WS.into(),
+                app_id: Some(defaults::APP_ID as i64),
+            };
+            let hook_handle = handle.clone();
+            let hook_task = tokio::task::spawn_blocking(move || {
+                hook_flag.store(true, Ordering::SeqCst);
+                hook_handle.block_on(hook_gh.apply(&hook_src, "check_run", &run_payload))
+            });
+
+            while !(poll_started.load(Ordering::SeqCst) && hook_started.load(Ordering::SeqCst)) {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(CONCURRENT_PREFLIGHT_HOLD).await;
+            assert!(
+                h.fake.calls_to("GET", &pr_path).is_empty(),
+                "both non-failing preflights must skip live-head fetch while blocked on write lock"
+            );
+
+            drop(release_tx);
+            holder.await.expect("holder join");
+            let poll_out = poll_task.await.expect("poll join");
+            let hook_out = hook_task.await.expect("hook join");
+            assert_eq!(poll_out.status, "ok", "poll error: {:?}", poll_out.error);
+            assert_eq!(hook_out.status, "ok", "hook error: {:?}", hook_out.error);
+            h.gh.settle().await;
+        }
+    };
+
+    // Part A: Superseded PR before pull_request.synchronize reaches Hub.
+    let sup_sha = "9191919191919191919191919191919191919191";
+    let sup_new_sha = "9292929292929292929292929292929292929292";
+    let sup_pr = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/st-race-sup",
+            sup_sha,
+            "race sup",
+            "",
+            "someone",
+        )
+        .expect("sup_pr");
+    let sup_build = h.fake.set_check(REPO, sup_sha, "build", None);
+    h.fake
+        .set_status(REPO, sup_sha, "ci/e2e", "pending", "https://ci.example/e2e");
+    h.gh.poll_repo(&repo).await.expect("poll");
+    h.gh.settle().await;
+    h.sink.clear();
+    h.fake.clear_calls();
+
+    h.fake.push_to_pr(REPO, sup_pr, sup_new_sha);
+    run_two_step_race("steve/st-race-sup", sup_sha, sup_pr, sup_build).await;
+
+    let sup_pr_path = format!("/repos/{REPO}/pulls/{sup_pr}");
+    assert_eq!(h.fake.calls_to("GET", &sup_pr_path).len(), 1);
+    assert!(
+        types(&h).is_empty(),
+        "concurrent two-step settlement on superseded PR must not emit check_failed: {:?}",
+        types(&h)
+    );
+    let sup_rows = h
+        .env
+        .store()
+        .read(|c| steve_store::github::checks_for_sha(c, &repo, sup_sha))
+        .expect("sup_rows");
+    assert_eq!(sup_rows.len(), 2);
+    assert!(
+        sup_rows
+            .iter()
+            .any(|r| r.name == "build" && r.conclusion.as_deref() == Some("failure"))
+    );
+    assert!(
+        sup_rows
+            .iter()
+            .any(|r| r.name == "ci/e2e" && r.conclusion.as_deref() == Some("success"))
+    );
+
+    // Part B: Live PR emits check_failed exactly once after rolling back and verifying head outside the lock.
+    h.sink.clear();
+    h.fake.clear_calls();
+    let live_sha = "9393939393939393939393939393939393939393";
+    let live_pr = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/st-race-live",
+            live_sha,
+            "race live",
+            "",
+            "someone",
+        )
+        .expect("live_pr");
+    let live_build = h.fake.set_check(REPO, live_sha, "build", None);
+    h.fake.set_status(
+        REPO,
+        live_sha,
+        "ci/e2e",
+        "pending",
+        "https://ci.example/e2e",
+    );
+    h.gh.poll_repo(&repo).await.expect("poll");
+    h.gh.settle().await;
+    h.sink.clear();
+    h.fake.clear_calls();
+
+    run_two_step_race("steve/st-race-live", live_sha, live_pr, live_build).await;
+
+    let live_pr_path = format!("/repos/{REPO}/pulls/{live_pr}");
+    assert_eq!(h.fake.calls_to("GET", &live_pr_path).len(), 1);
+    assert_eq!(types(&h), ["github.check_failed"]);
+    let live_rows = h
+        .env
+        .store()
+        .read(|c| steve_store::github::checks_for_sha(c, &repo, live_sha))
+        .expect("live_rows");
+    assert_eq!(live_rows.len(), 2);
+    assert!(
+        live_rows
+            .iter()
+            .any(|r| r.name == "build" && r.conclusion.as_deref() == Some("failure"))
+    );
+    assert!(
+        live_rows
+            .iter()
+            .any(|r| r.name == "ci/e2e" && r.conclusion.as_deref() == Some("success"))
     );
 }
