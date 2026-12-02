@@ -37,6 +37,22 @@ export function decisionText(said: Said): string {
     case "ci_failure_proposal": {
       const checks = formatCiChecks(prompt.failed)
       const category = t(`views:decision.ciFailureCategory.${prompt.category}`)
+      if (prompt.configured_goal?.trim()) {
+        if (prompt.target.kind === "pull_request") {
+          return t("views:decision.ciFailureProposalPrWithGoal", {
+            repo: prompt.repo,
+            number: prompt.target.number,
+            checks,
+            category,
+          })
+        }
+        return t("views:decision.ciFailureProposalBranchWithGoal", {
+          repo: prompt.repo,
+          branch: prompt.target.name,
+          checks,
+          category,
+        })
+      }
       const action = t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)
       if (prompt.target.kind === "pull_request") {
         return t("views:decision.ciFailureProposalPr", {

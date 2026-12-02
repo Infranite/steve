@@ -590,8 +590,6 @@ steve-modules/src/error.rs	"面板"	1
 steve-modules/src/error.rs	"项目"	1
 steve-modules/src/outbound.rs	"<<<外部内容开始>>>"	1
 steve-modules/src/outbound.rs	"<<<外部内容结束>>>"	1
-steve-modules/src/outbound.rs	"<外部内容开始>"	1
-steve-modules/src/outbound.rs	"<外部内容结束>"	1
 steve-modules/src/shown.rs	" · Agent 记下"	1
 steve-modules/src/shown.rs	"你写的"	1
 steve-modules/src/shown.rs	"你填的"	1

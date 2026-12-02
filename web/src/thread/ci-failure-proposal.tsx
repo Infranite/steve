@@ -23,6 +23,7 @@ export function CiFailureProposalDetail({
     ? t("views:decision.ciFailureDetail.targetPr", { number: prompt.target.number })
     : t("views:decision.ciFailureDetail.targetBranch", { branch: prompt.target.name })
   const prTitle = prompt.target.kind === "pull_request" ? prompt.target.title : undefined
+  const configuredGoal = prompt.configured_goal?.trim() || undefined
   const categoryTone = prompt.category === "infrastructure" || prompt.category === "timeout" ? "attention" : "destructive"
 
   return (
@@ -47,13 +48,22 @@ export function CiFailureProposalDetail({
         )}
       </div>
 
+      {configuredGoal && (
+        <div className="rounded-lg border border-border/75 bg-muted/40 px-3 py-2 type-footnote" data-ci-failure-configured-goal>
+          <div className="mb-0.5 type-label text-muted-foreground">{t("views:decision.ciFailureDetail.configuredGoal")}</div>
+          <div className="whitespace-pre-wrap break-words text-foreground/90">{configuredGoal}</div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-1.5" data-ci-failure-meta>
         <Pill tone={categoryTone} data-ci-failure-category={prompt.category}>
           {t("views:decision.ciFailureDetail.category")}: {t(`views:decision.ciFailureCategory.${prompt.category}`)}
         </Pill>
-        <Pill tone="neutral" data-ci-failure-action={prompt.suggested_action}>
-          {t("views:decision.ciFailureDetail.suggestedAction")}: {t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)}
-        </Pill>
+        {!configuredGoal && (
+          <Pill tone="neutral" data-ci-failure-action={prompt.suggested_action}>
+            {t("views:decision.ciFailureDetail.suggestedAction")}: {t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)}
+          </Pill>
+        )}
       </div>
 
       {prompt.failed.length > 0 && (

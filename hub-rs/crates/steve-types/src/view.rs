@@ -512,6 +512,9 @@ pub enum DecisionPrompt {
         category: CiFailureCategory,
         #[serde(default)]
         suggested_action: CiSuggestedAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        configured_goal: Option<String>,
     },
     NoExecutor {
         items: Vec<NoExecutorItem>,

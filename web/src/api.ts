@@ -74,7 +74,7 @@ export type DependencyWait = {
   waiting: boolean; wait_state: string | null; reason: string | null; active_turn: boolean
   can_register: boolean; register_blocker: string | null
 }
-export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]
+export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]
   dependency_wait?: DependencyWait | null
   dispatch?: ItemDispatch
   /** outputs delivered as records of the work (self-check screenshots, logs): `{artifact id: "record"}` */
@@ -475,7 +475,7 @@ export const api = {
   itemLifecycle: (id: string, command: "finish" | "new_cycle", cycle: number, revision: number, goal?: string) =>
     post(`/items/${id}/lifecycle`, { command, expected_cycle: cycle, expected_revision: revision, ...(goal ? { goal } : {}) }),
   itemAction: (id: string, action: string) => post(`/items/${id}/actions`, { action }), bulk: (ids: string[], op: string) => post<{ n: number }>("/items/bulk", { ids, op }),
-  goal: (id: string, text: string) => post(`/items/${id}/goal`, { text }),
+  goal: (id: string, text: string, preserveUntrusted?: boolean) => post(`/items/${id}/goal`, preserveUntrusted ? { text, preserve_untrusted: true } : { text }),
   patchItem: (id: string, p: Partial<{ title: string; priority: string; due: string | null; star: boolean; accept_mode: string; project_id: string | null; tags: string[] }>) => patch(`/items/${id}`, p),
   /* only the instance's owner switches it; nothing else writes it */
   designGate: (id: string, on: boolean) => put<{ id: string }>(`/items/${encodeURIComponent(id)}/design-gate`, { on }),

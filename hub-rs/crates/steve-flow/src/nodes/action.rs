@@ -681,8 +681,13 @@ fn event_display_text(ev: &Value) -> String {
 
 /// Builds a typed [`steve_types::DecisionPrompt::CiFailureProposal`] and clean pretty-printed raw
 /// JSON details (for the card's collapsible drawer, without model-only untrusted fences) when `ev`
-/// is a structured `github.check_failed` event.
-fn ci_failure_proposal(ev: &Value) -> Option<(steve_types::DecisionPrompt, String)> {
+/// is a structured `github.check_failed` event. When the flow configured an explicit `goal`, it is
+/// attached as `configured_goal` so the owner sees the exact instruction that will run on approval.
+fn ci_failure_proposal(
+    ev: &Value,
+    configured_goal: Option<&str>,
+) -> Option<(steve_types::DecisionPrompt, String)> {
+    use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
     use steve_types::{
         CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
     };
@@ -746,7 +751,11 @@ fn ci_failure_proposal(ev: &Value) -> Option<(steve_types::DecisionPrompt, Strin
                 CiSuggestedAction::FixCode
             }
         });
-    let prompt = DecisionPrompt::CiFailureProposal {
+    let configured_goal = configured_goal
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| cut(&strip_untrusted_fences(g), EVENT_TEXT_MAX_CHARS));
+    let mut prompt = DecisionPrompt::CiFailureProposal {
         repo,
         target,
         head_sha: non_empty_str(&p["head_sha"]),
@@ -754,9 +763,12 @@ fn ci_failure_proposal(ev: &Value) -> Option<(steve_types::DecisionPrompt, Strin
         failed,
         category,
         suggested_action,
+        configured_goal,
     };
+    strip_decision_prompt_fences(&mut prompt);
     let raw_json = serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
-    Some((prompt, cut(&raw_json, CI_RAW_DETAIL_MAX_CHARS)))
+    let clean_raw = strip_untrusted_fences(&raw_json);
+    Some((prompt, cut(&clean_raw, CI_RAW_DETAIL_MAX_CHARS)))
 }
 
 /// User-configured routes are constraints for item dispatch.
@@ -828,22 +840,30 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
         });
     let propose = cfg["mode"] == "propose";
     let (proposal_prompt, proposal_draft) = if propose {
-        if let Some((prompt, raw_json)) = ci_failure_proposal(&ev) {
+        let configured_display_goal = cfg["goal"]
+            .as_str()
+            .map(|g| cx.render(g, input))
+            .map(|g| steve_modules::outbound::strip_untrusted_fences(&g))
+            .filter(|g| !g.trim().is_empty());
+        if let Some((prompt, raw_json)) =
+            ci_failure_proposal(&ev, configured_display_goal.as_deref())
+        {
             (Some(prompt), Some(raw_json))
         } else {
-            let display_goal = cfg["goal"]
-                .as_str()
-                .map(|g| cx.render(g, input))
-                .filter(|g| !g.trim().is_empty())
-                .unwrap_or_else(|| {
-                    let text = event_display_text(&ev);
-                    if text.is_empty() {
-                        summary.clone()
-                    } else {
-                        format!("{summary}\n\n{text}")
-                    }
-                });
-            (None, Some(display_goal))
+            let display_goal = configured_display_goal.unwrap_or_else(|| {
+                let text = event_display_text(&ev);
+                if text.is_empty() {
+                    summary.clone()
+                } else {
+                    format!("{summary}\n\n{text}")
+                }
+            });
+            (
+                None,
+                Some(steve_modules::outbound::strip_untrusted_fences(
+                    &display_goal,
+                )),
+            )
         }
     } else {
         (None, None)

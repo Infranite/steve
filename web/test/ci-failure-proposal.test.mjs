@@ -101,3 +101,54 @@ test("safeCiHttpUrl rejects unsafe schemes and formatCiRawPayload pretty-prints 
   assert.equal(formatCiRawPayload("plain fallback"), "plain fallback")
   assert.equal(formatCiRawPayload("   "), null)
 })
+
+test("decisionText uses configured-goal headline without contradicting heuristic suggested_action", async () => {
+  const configuredPr = {
+    kind: "key",
+    template: {
+      code: "ci_failure_proposal",
+      repo: "acme/widget",
+      target: { kind: "pull_request", number: 77, title: "Fix parser", branch: "feat/parser" },
+      failed: [{ name: "rust-test", conclusion: "failure" }],
+      category: "code_failure",
+      suggested_action: "fix_code",
+      configured_goal: "仅重跑失败任务，禁止改代码",
+    },
+  }
+
+  const zhPr = decisionText(configuredPr)
+  assert.equal(
+    zhPr,
+    "acme/widget 的 PR #77 检查失败（rust-test），原因类别：代码或测试失败，请确认是否按流程目标执行。",
+  )
+  assert.ok(!zhPr.includes("排查并修复代码"), "must not contradict configured flow goal")
+
+  const enPr = await inLang("en", () => decisionText(configuredPr))
+  assert.equal(
+    enPr,
+    "CI failed on acme/widget PR #77 (rust-test). Category: code or test failure. Confirm whether to run the configured goal.",
+  )
+  assert.ok(!enPr.includes("investigate and fix"), "must not contradict configured flow goal")
+
+  const configuredBranch = {
+    kind: "key",
+    template: {
+      code: "ci_failure_proposal",
+      repo: "org/service",
+      target: { kind: "branch", name: "main" },
+      failed: [{ name: "lint", conclusion: "failure" }],
+      category: "code_failure",
+      suggested_action: "fix_code",
+      configured_goal: "只汇报失败日志",
+    },
+  }
+  assert.equal(
+    decisionText(configuredBranch),
+    "org/service 的 main 分支检查失败（lint），原因类别：代码或测试失败，请确认是否按流程目标执行。",
+  )
+  const enBranch = await inLang("en", () => decisionText(configuredBranch))
+  assert.equal(
+    enBranch,
+    "CI failed on org/service branch main (lint). Category: code or test failure. Confirm whether to run the configured goal.",
+  )
+})
