@@ -5,11 +5,11 @@
         --junit junit-1.xml --junit junit-2.xml ...
     python3 scripts/nextest-partitions.py full.json full.json --junit junit.xml
 
-CI splits each platform's suite across runners, each building it from its own checkout:
-the full list is the first shard's whole inventory, every shard's list must hold the same
-inventory, and each shard's JUnit report proves that every test it selected ran once and
-passed first try. A suite run whole on one runner passes the full list as its only list,
-with that run's report.
+CI builds each platform's suite once (`rust-build-*`, `cargo nextest archive`) and shards
+archive execution across `rust-test-*` runners: the full list comes from `rust-build-*`'s
+whole inventory, every shard's archive list must hold the same inventory, and each shard's
+JUnit report proves that every test it selected ran once and passed first try. A suite run
+whole on one runner passes the full list as its only list, with that run's report.
 
 Inputs are `cargo nextest list --message-format json`, with identical build/profile
 options and only `--partition hash:M/N` added for each shard. Where a build put the

@@ -244,8 +244,14 @@ class WorkflowArchiveTests(unittest.TestCase):
         self.assertIsNotNone(shards_match)
         self.assertEqual(json.loads(shards_match.group(1)), {"ubuntu-22.04": 4, "macos-15": 2})
 
-        for build_job, runner in (("rust-build-linux", "ubuntu-22.04"), ("rust-build-macos", "macos-15")):
+        for build_job, runner, min_timeout in (
+            ("rust-build-linux", "ubuntu-22.04", 45),
+            ("rust-build-macos", "macos-15", 60),
+        ):
             body = self.job_block(build_job)
+            timeout = re.search(r"^\s+timeout-minutes:\s*(\d+)\b", body, re.MULTILINE)
+            self.assertIsNotNone(timeout, f"timeout-minutes missing in {build_job}")
+            self.assertGreaterEqual(int(timeout.group(1)), min_timeout)
             self.assertIn("cargo nextest archive", body)
             self.assertIn("--archive-file rust-test-archive.tar.zst", body)
             self.assertIn("full.json", body)
@@ -253,17 +259,27 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn(f"name: rust-archive-{runner}", body)
             self.assertIn("compression-level: 0", body)
             self.assertIn(f"name: rust-build-{runner}", body)
+        self.assertIn("retention-days: 2", self.job_block("rust-build-macos"))
 
-        for test_job, build_job, runner in (
-            ("rust-test-linux", "rust-build-linux", "ubuntu-22.04"),
-            ("rust-test-macos", "rust-build-macos", "macos-15"),
+        for test_job, build_job, runner, min_timeout in (
+            ("rust-test-linux", "rust-build-linux", "ubuntu-22.04", 45),
+            ("rust-test-macos", "rust-build-macos", "macos-15", 45),
         ):
             body = self.job_block(test_job)
+            timeout = re.search(r"^\s+timeout-minutes:\s*(\d+)\b", body, re.MULTILINE)
+            self.assertIsNotNone(timeout, f"timeout-minutes missing in {test_job}")
+            self.assertGreaterEqual(int(timeout.group(1)), min_timeout)
             self.assertIn(build_job, body)
             self.assertNotIn("--no-run", body)
             self.assertIn(f"name: rust-archive-{runner}", body)
-            self.assertIn("--archive-file rust-test-archive.tar.zst", body)
-            self.assertIn("--extract-to hub-rs --extract-overwrite", body)
+            # Extract the archive once (in `nextest list`), delete the multi-GB tarball immediately,
+            # and reuse extracted binaries/metadata in `nextest run` without re-extracting.
+            self.assertEqual(body.count("--archive-file rust-test-archive.tar.zst"), 1)
+            self.assertEqual(body.count("--extract-to hub-rs --extract-overwrite"), 1)
+            self.assertIn("rm -f rust-test-archive.tar.zst", body)
+            self.assertIn("--binaries-metadata hub-rs/target/nextest/binaries-metadata.json", body)
+            self.assertIn("--cargo-metadata hub-rs/target/nextest/cargo-metadata.json", body)
+            self.assertIn("--target-dir-remap hub-rs/target", body)
             self.assertIn("--workspace-remap hub-rs", body)
             self.assertIn("mkdir -p hub-rs/target/tmp", body)
             self.assertIn('--partition "$PARTITION"', body)

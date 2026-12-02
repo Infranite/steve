@@ -181,7 +181,7 @@ jobs:
     # Only `skip=true` from `changes` skips the Rust jobs: they run when `changes` was skipped (`merge_group`).
     if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     # Linux builds without debug info: that halved compiling the workspace's tests (464 s with line
     # tables, 213 s without, on otherwise identical runners). Panic messages still carry file and line,
     # and a backtrace, when RUST_BACKTRACE asks for one, still names functions (symbols stay).
@@ -277,7 +277,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.changes.result == 'skipped' || (needs.changes.result == 'success' && needs.changes.outputs.skip != 'true')) }}
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     # macOS keeps line tables: its linker leaves them in the object files anyway, and without them
     # Cargo strips the debug info of the standard library from every test binary, which made the
     # integration tests slower to build there.
@@ -340,7 +340,7 @@ jobs:
           name: rust-archive-macos-15
           path: rust-test-archive.tar.zst
           compression-level: 0
-          retention-days: 1
+          retention-days: 2
           if-no-files-found: error
       - name: Upload full test inventory and build timings
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -369,7 +369,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.rust-plan.outputs.linux_shards) }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       PARTITION: hash:${{ matrix.shard }}/${{ matrix.shards }}
     steps:
@@ -400,9 +400,10 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rust-archive-ubuntu-22.04
-      # Extract into `hub-rs/` so `hub-rs/target/debug/*` matches compile-time `CARGO_BIN_EXE_*`
-      # paths and `junit.xml` lands at `hub-rs/target/nextest/ci/junit.xml`.
-      - name: Record shard test list from archive
+      # Extract once into `hub-rs/` so `hub-rs/target/debug/*` matches compile-time `CARGO_BIN_EXE_*`
+      # paths and `junit.xml` lands at `hub-rs/target/nextest/ci/junit.xml`; remove the multi-GB
+      # `.tar.zst` immediately and reuse the extracted metadata for `cargo nextest run`.
+      - name: Extract archive and record shard test list
         id: rust-list
         run: |
           mkdir -p ci-artifacts
@@ -413,6 +414,7 @@ jobs:
             --config-file hub-rs/.config/nextest.toml \
             --profile ci --partition "$PARTITION" \
             --message-format json > ci-artifacts/list.json
+          rm -f rust-test-archive.tar.zst
       - name: Restore cached restic archives
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: restic-cache
@@ -444,8 +446,9 @@ jobs:
           # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
           mkdir -p hub-rs/target/tmp
           cargo nextest run \
-            --archive-file rust-test-archive.tar.zst \
-            --extract-to hub-rs --extract-overwrite \
+            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
+            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
+            --target-dir-remap hub-rs/target \
             --workspace-remap hub-rs \
             --config-file hub-rs/.config/nextest.toml \
             --profile ci --retries 0 --no-fail-fast \
@@ -458,7 +461,7 @@ jobs:
       # Run confinement and workflow-step suites under real Linux bubblewrap after the sharded
       # junit.xml is captured in ci-artifacts/. Enabling bubblewrap globally for all Linux shards
       # awaits separate fixes in unrelated remote-node/exec/usage tests.
-      - name: Linux bubblewrap sandbox tests (reuse the archive)
+      - name: Linux bubblewrap sandbox tests (reuse extracted binaries)
         if: ${{ !cancelled() && matrix.shard == 1 && steps.rust-tests.outcome != 'skipped' }}
         env:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
@@ -469,8 +472,9 @@ jobs:
           bwrap --version
           bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
           cargo nextest run \
-            --archive-file rust-test-archive.tar.zst \
-            --extract-to hub-rs --extract-overwrite \
+            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
+            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
+            --target-dir-remap hub-rs/target \
             --workspace-remap hub-rs \
             --config-file hub-rs/.config/nextest.toml \
             --no-fail-fast --retries 0 --failure-output immediate-final \
@@ -492,7 +496,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.rust-plan.outputs.macos_shards) }}
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       PARTITION: hash:${{ matrix.shard }}/${{ matrix.shards }}
     steps:
@@ -521,7 +525,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rust-archive-macos-15
-      - name: Record shard test list from archive
+      - name: Extract archive and record shard test list
         id: rust-list
         run: |
           mkdir -p ci-artifacts
@@ -532,6 +536,7 @@ jobs:
             --config-file hub-rs/.config/nextest.toml \
             --profile ci --partition "$PARTITION" \
             --message-format json > ci-artifacts/list.json
+          rm -f rust-test-archive.tar.zst
       - name: Restore cached restic archives
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: restic-cache
@@ -563,8 +568,9 @@ jobs:
           # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
           mkdir -p hub-rs/target/tmp
           cargo nextest run \
-            --archive-file rust-test-archive.tar.zst \
-            --extract-to hub-rs --extract-overwrite \
+            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
+            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
+            --target-dir-remap hub-rs/target \
             --workspace-remap hub-rs \
             --config-file hub-rs/.config/nextest.toml \
             --profile ci --retries 0 --no-fail-fast \
