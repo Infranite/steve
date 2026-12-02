@@ -1976,4 +1976,111 @@ mod tests {
         assert_eq!(row_b.item, row_a.item);
         assert_eq!(fake.created().len(), 1);
     }
+
+    #[tokio::test]
+    async fn default_branch_check_failed_template_produces_structured_branch_proposal() {
+        use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN};
+        use steve_types::{
+            CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        };
+
+        let fake = Arc::new(FakeCore::default());
+        let setup = FlowSetup::new(fake.clone())
+            .item_finder(BY, Arc::new(GhPrFinder))
+            .action(Arc::new(GhItemLink));
+        let env = TestEnv::new(|r| setup.register(r));
+        *fake.store.lock().expect("lock") = Some(env.store().clone());
+        steve_store::testkit::flow::seed_workspace(env.store()).expect("seed");
+        let flow = setup.build(env.modules.clone(), Arc::new(GraphEngine));
+
+        let graph = steve_flow::graph::validate(&template_graph(), &flow.nodes).expect("graph");
+        env.store()
+            .write::<_, ApiError>(|tx| {
+                flows::create(
+                    tx,
+                    WS,
+                    "steve",
+                    &NewFlow {
+                        kind: "flow",
+                        name: TEMPLATE_NAME,
+                        description: "test",
+                        graph: &graph,
+                        origin: TEMPLATE_ORIGIN,
+                        origin_label: "template",
+                        enabled: true,
+                    },
+                    env.clock.now(),
+                )?;
+                Ok(())
+            })
+            .expect("create flow");
+
+        let mut ev = RawEvent::new(
+            "github",
+            "github.check_failed",
+            "checks:ghr_1:main:deadbeef:failure:cr_1",
+            env.clock.now(),
+            "acme/demo · main 检查失败：rust-test (ubuntu-22.04, 1/4)",
+        );
+        ev.thread_key = Some("branch:ghr_1:main".into());
+        ev.group_key = Some("repo:ghr_1".into());
+        ev.scope_ext_id = Some("acme/demo".into());
+        ev.payload = json!({
+            "repo": "acme/demo",
+            "number": null,
+            "title": null,
+            "url": "https://github.com/acme/demo/commit/deadbeef01234567",
+            "head_ref": "main",
+            "head_sha": "deadbeef01234567",
+            "item_id": null,
+            "failed": [{
+                "name": "rust-test (ubuntu-22.04, 1/4)",
+                "conclusion": "failure",
+                "job_id": 42,
+                "url": "https://github.com/acme/demo/actions/runs/1/job/42"
+            }]
+        });
+
+        let sig_id = flow
+            .ingest(WS, None, ev)
+            .await
+            .unwrap()
+            .id()
+            .unwrap()
+            .to_string();
+        let row = wait_signal_settled(&env, &flow, &sig_id).await;
+        assert_eq!(row.outcome, "item");
+
+        let created = fake.created();
+        assert_eq!(created.len(), 1, "{created:?}");
+        let req = &created[0];
+        assert!(req.propose);
+        assert!(req.goal.contains(UNTRUSTED_OPEN), "{}", req.goal);
+        assert!(req.goal.contains(UNTRUSTED_CLOSE), "{}", req.goal);
+        assert_eq!(
+            req.proposal_prompt,
+            Some(DecisionPrompt::CiFailureProposal {
+                repo: "acme/demo".into(),
+                target: CiFailureTarget::Branch {
+                    name: "main".into(),
+                },
+                head_sha: Some("deadbeef01234567".into()),
+                url: Some("https://github.com/acme/demo/commit/deadbeef01234567".into()),
+                failed: vec![CiFailedCheck {
+                    name: "rust-test (ubuntu-22.04, 1/4)".into(),
+                    conclusion: Some("failure".into()),
+                    url: Some("https://github.com/acme/demo/actions/runs/1/job/42".into()),
+                }],
+                category: CiFailureCategory::CodeFailure,
+                suggested_action: CiSuggestedAction::FixCode,
+                configured_goal: None,
+            })
+        );
+        let draft = req.proposal_draft.as_deref().expect("proposal draft");
+        assert!(!draft.contains(UNTRUSTED_OPEN), "{draft}");
+        assert!(!draft.contains(UNTRUSTED_CLOSE), "{draft}");
+        let parsed: Value = serde_json::from_str(draft).expect("pretty JSON detail");
+        assert_eq!(parsed["head_ref"], "main");
+        assert!(parsed["number"].is_null(), "{parsed}");
+    }
 }

@@ -875,6 +875,63 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
         "cancelled check leaked into proposal title: {}",
         created[0].title
     );
+    assert!(
+        created[0]
+            .goal
+            .contains(steve_modules::outbound::UNTRUSTED_OPEN),
+        "model goal must stay fenced: {}",
+        created[0].goal
+    );
+    assert!(
+        created[0]
+            .goal
+            .contains(steve_modules::outbound::UNTRUSTED_CLOSE),
+        "model goal must stay fenced: {}",
+        created[0].goal
+    );
+    match &created[0].proposal_prompt {
+        Some(steve_types::DecisionPrompt::CiFailureProposal {
+            repo,
+            target: steve_types::CiFailureTarget::Branch { name },
+            head_sha,
+            url,
+            failed,
+            category,
+            suggested_action,
+            configured_goal,
+        }) => {
+            assert_eq!(repo, REPO);
+            assert_eq!(name, "main");
+            assert_eq!(head_sha.as_deref(), Some(main_sha_2.as_str()));
+            assert_eq!(
+                url.as_deref(),
+                Some(format!("https://github.com/{REPO}/commit/{main_sha_2}").as_str())
+            );
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0].name, "plugins (ubuntu-22.04)");
+            assert_eq!(failed[0].conclusion.as_deref(), Some("failure"));
+            assert_eq!(*category, steve_types::CiFailureCategory::CodeFailure);
+            assert_eq!(*suggested_action, steve_types::CiSuggestedAction::FixCode);
+            assert_eq!(*configured_goal, None);
+        }
+        other => panic!("expected Branch CiFailureProposal, got: {other:?}"),
+    }
+    let draft = created[0]
+        .proposal_draft
+        .as_deref()
+        .expect("proposal draft");
+    assert!(
+        !draft.contains(steve_modules::outbound::UNTRUSTED_OPEN),
+        "{draft}"
+    );
+    assert!(
+        !draft.contains(steve_modules::outbound::UNTRUSTED_CLOSE),
+        "{draft}"
+    );
+    let parsed: Value = serde_json::from_str(draft).expect("pretty JSON detail");
+    assert_eq!(parsed["repo"], REPO);
+    assert_eq!(parsed["head_ref"], "main");
+    assert!(parsed["number"].is_null(), "{parsed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
