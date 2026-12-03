@@ -4,7 +4,7 @@
 //!
 //! Lightweight and standalone (mirroring `steve-node-api`): depends only on `steve-types`,
 //! `serde`, `serde_json`, `async-trait`, and `tokio::sync`, so Hub crates (`steve-store`,
-//! `steve-channels`), Web TypeScript bindings (`ts-rs`), and external plugins (`openlark`) can all
+//! `steve-channels`), Web TypeScript bindings (`ts-rs`), and external channel plugins can all
 //! depend on one single source of truth.
 //!
 //! Design invariants:
@@ -57,7 +57,7 @@ pub use ids::{
     PlatformCode, PlatformMessageId, PluginId, PrincipalId, PrincipalKind, PrincipalRef,
     PromptRequestId, ReactionId, RealmId, RemoteSpaceId, SubscriptionId, SyncCursor, ThreadId,
     TimestampMs, TurnId, is_valid_code_id, is_valid_idempotency_key, is_valid_opaque_id,
-    is_valid_sync_cursor,
+    is_valid_path_segment_id, is_valid_sync_cursor,
 };
 pub use live_turn::{
     ACTION_APPROVAL_DECIDE, ACTION_HUMAN_INPUT_CANCEL, ACTION_HUMAN_INPUT_SUBMIT, ACTION_TURN_STOP,

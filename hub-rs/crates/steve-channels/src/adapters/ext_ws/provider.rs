@@ -848,8 +848,8 @@ impl ConnectionProvider for ExtWs {
 
     fn caps(&self) -> &[&'static str] {
         match self.identity {
-            Identity::Self_ => &["msg.receive", "msg.send_as_user"],
-            Identity::Bot => &["msg.receive", "msg.send"],
+            Identity::Self_ => &["msg.receive", "msg.send_as_user", "directory.read"],
+            Identity::Bot => &["msg.receive", "msg.send", "directory.read"],
         }
     }
 
@@ -1668,7 +1668,9 @@ impl ProfileAdapter for ExtWs {
                 answer.profiles.push(Profile {
                     handle: Some(handle),
                     name: p.display_name.unwrap_or_default(),
-                    avatar_url: p.avatar_url,
+                    // B6: `channel.v2` never forwards arbitrary external `avatar_url` values into
+                    // `parties.avatar["url"]`; avatars are served via the Hub same-origin proxy.
+                    avatar_url: None,
                     email,
                     directory: p.name_source
                         == Some(steve_channel_api::NameResolutionSource::Directory),

@@ -28,6 +28,34 @@ impl Delivery {
             Scope::Ws(w) => !w.as_str().is_empty() && w.as_str() == ws,
         }
     }
+
+    /// Returns the channel space id (`<space_id>` from `space: Some("chan:<space_id>")`) when
+    /// this delivery carries a space-scoped live event (`steve.thinking`, `steve.draft`,
+    /// `steve.tool`, or `steve.progress`).
+    pub fn channel_space_id(&self) -> Option<&str> {
+        let space = match &self.envelope.event {
+            BusEvent::Live(LiveEvent::Work(
+                steve_types::WorkLiveEvent::SteveThinking { space, .. }
+                | steve_types::WorkLiveEvent::SteveDraft { space, .. }
+                | steve_types::WorkLiveEvent::SteveTool { space, .. }
+                | steve_types::WorkLiveEvent::SteveProgress { space, .. },
+            )) => space.as_deref(),
+            _ => None,
+        }?;
+        space.strip_prefix("chan:")
+    }
+}
+
+fn is_channel_space_live(event: &BusEvent) -> bool {
+    matches!(
+        event,
+        BusEvent::Live(LiveEvent::Work(
+            steve_types::WorkLiveEvent::SteveThinking { space: Some(s), .. }
+            | steve_types::WorkLiveEvent::SteveDraft { space: Some(s), .. }
+            | steve_types::WorkLiveEvent::SteveTool { space: Some(s), .. }
+            | steve_types::WorkLiveEvent::SteveProgress { space: Some(s), .. }
+        )) if !s.is_empty()
+    )
 }
 
 /// Frames the change log doesn't keep: transcript chunks (the per-session events API is their cursor) and a
@@ -534,7 +562,11 @@ impl Sender {
         if crate::projection::replaced(&event.event) {
             return;
         }
-        let kept = !TRANSIENT.contains(&event.event.wire_type());
+        // S4: Space-scoped channel live events (`space: Some("chan:...")`) are transient — they
+        // never enter the workspace-wide 16,384-frame replay ring (preventing both private
+        // `mode=self` replay leaks and main-session ring eviction).
+        let kept =
+            !TRANSIENT.contains(&event.event.wire_type()) && !is_channel_space_live(&event.event);
         let id = kept.then(|| {
             self.next_id += 1;
             self.next_id
@@ -1057,5 +1089,70 @@ mod tests {
             assert_eq!(bus.cursor().n, e.id.unwrap());
             assert!(frames(bus.replay(&bus.cursor())).0.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn channel_space_live_events_never_enter_replay_ring() {
+        let bus = Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let start = bus.cursor();
+        let mut rx = bus.subscribe();
+
+        // Main-thread thinking (`space: None`) keeps its existing replay behavior.
+        bus.live(LiveEvent::Work(WorkLiveEvent::SteveThinking {
+            on: true,
+            ws: "a".into(),
+            space: None,
+            phase: None,
+            started_at: None,
+            at: None,
+        }));
+        let main_ev = next(&mut rx).await;
+        assert!(main_ev.id.is_some());
+        assert_eq!(main_ev.channel_space_id(), None);
+
+        // Space-scoped channel live events (`space: Some("chan:spc_private")`) MUST NOT enter replay.
+        bus.live(LiveEvent::Work(WorkLiveEvent::SteveThinking {
+            on: true,
+            ws: "a".into(),
+            space: Some("chan:spc_private".into()),
+            phase: Some("thinking".into()),
+            started_at: None,
+            at: None,
+        }));
+        bus.live(LiveEvent::Work(WorkLiveEvent::SteveTool {
+            ws: "a".into(),
+            space: Some("chan:spc_private".into()),
+            mid: "m1".into(),
+            run: "r1".into(),
+            name: "read_secret".into(),
+            brief: "private brief".into(),
+            ok: true,
+            kind: String::new(),
+            running: false,
+            call: None,
+            started_at: None,
+            at: None,
+            description: String::new(),
+            step_started_at: None,
+            ms: None,
+            excerpt: None,
+            error: None,
+        }));
+        let spc_think = next(&mut rx).await;
+        let spc_tool = next(&mut rx).await;
+        assert_eq!(spc_think.id, None);
+        assert_eq!(spc_think.channel_space_id(), Some("spc_private"));
+        assert_eq!(spc_tool.id, None);
+        assert_eq!(spc_tool.channel_space_id(), Some("spc_private"));
+
+        let (replayed, _) = frames(bus.replay(&start));
+        assert_eq!(
+            replayed.len(),
+            1,
+            "only the main-thread event may appear in replay"
+        );
+        assert_eq!(replayed[0].channel_space_id(), None);
     }
 }

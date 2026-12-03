@@ -44,10 +44,14 @@ pub use meters::PluginSessionMeters;
 #[cfg(unix)]
 pub use server::{UnixChannelServer, serve_unix_connection};
 pub use server::{connect_duplex_wire, serve_demux_connection, serve_ndjson_connection};
-pub use session::{HUB_WIRE_VERSION, MediaChannel, WireChannelDriver, WireTiming};
+pub use session::{
+    HUB_WIRE_VERSION, MediaChannel, WireChannelDriver, WireTiming, validate_directory_self_context,
+};
 pub use transport::{
     CFG_PLATFORM, CFG_PLUGIN_ID, CFG_REVOKE_HINT, ChannelTransport, FIELD_PIN, FIELD_SOCK,
     FIELD_TOKEN, FIELD_URL, MAX_SOCKET_PATH_BYTES,
 };
 #[cfg(feature = "ws-server")]
-pub use ws_server::{DEFAULT_TEST_WS_TOKEN, WsChannelServer};
+pub use ws_server::{
+    DEFAULT_TEST_WS_TOKEN, DEFAULT_WS_MEDIA_MAX_BYTES, MAX_WS_MEDIA_BYTES_CEILING, WsChannelServer,
+};

@@ -9,21 +9,24 @@
 //!   [`steve_store::connections::v2::save_state`]; an [`AccountModeConflict`] fails closed
 //!   immediately without subscribing or registering the driver.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use steve_channel_api::{
-    AccountMode, AckBatchReq, AuthState, ChannelDriver, ChannelError, ChannelErrorCode,
-    ChannelHello, DepartmentRef, EventId, GapScope, HistoryOrder, HistoryReq, IdentityKeyKind,
-    InboundEnvelope, InboundEvent, MAX_DIRECT_REPORTS_SEED, MAX_REPORTING_CHAIN_HOPS,
-    OrgMemberProfile, OrgPersonRecord, RemoteSpaceId, StreamGapEvent, SubscribeFrom, SubscribeReq,
-    SyncCursor, TenantInfo, TenantKind, TimestampMs,
+    AccountMode, AckBatchReq, AuthState, CapabilityKey, ChannelDriver, ChannelError,
+    ChannelErrorCode, ChannelHello, ConfigureCapabilitiesReq, DepartmentRef, EventId, GapScope,
+    HistoryOrder, HistoryReq, IdentityKeyKind, InboundEnvelope, InboundEvent, MAX_DEPT_CHAIN_DEPTH,
+    MAX_DIRECT_REPORTS_SEED, MAX_REPORTING_CHAIN_HOPS, OrgMemberProfile, OrgPersonRecord,
+    RemoteSpaceId, StreamGapEvent, SubscribeFrom, SubscribeReq, SyncCursor, TenantInfo, TenantKind,
+    TimestampMs,
 };
 use steve_modules::accounts::{
-    CHANNEL_TENANT_SYSTEM, Enrichment, ExtraHandle, TenantHint, enrich, tenant_org_in_system,
+    AvatarAsset, CHANNEL_TENANT_SYSTEM, Enrichment, ExtraHandle, TenantHint, enrich,
+    tenant_org_in_system,
 };
-use steve_store::channel_positions;
 use steve_store::connections::v2::{self as conn_v2, SaveConnectionV2Outcome};
+use steve_store::{channel_positions, channel_spaces, connections};
 use tokio_util::sync::CancellationToken;
 
 use crate::Channels;
@@ -31,6 +34,112 @@ use crate::channel::HandleRef;
 use crate::drivers::BoundDriver;
 use crate::inbound::{facts_system, identify_handle_as};
 use crate::inbound_v2::{self, InboundV2Outcome};
+
+/// Connection capability flag gating `channel.v2` organization/directory sync (`connections.caps`).
+pub const DIRECTORY_READ_CAP: &str = "directory.read";
+
+/// Minimum cooldown between automatic `directory.self_context` syncs across reconnects on the same
+/// connection (5 minutes).
+pub const V2_DIRECTORY_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
+
+static LAST_DIRECTORY_SYNC: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_dir_sync() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> {
+    LAST_DIRECTORY_SYNC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn directory_sync_in_cooldown(connection_id: &str) -> bool {
+    lock_dir_sync()
+        .get(connection_id)
+        .is_some_and(|last| last.elapsed() < V2_DIRECTORY_SYNC_COOLDOWN)
+}
+
+fn mark_directory_sync_ran(connection_id: &str) {
+    lock_dir_sync().insert(connection_id.to_owned(), Instant::now());
+}
+
+/// Maps Hub-managed `connections.caps` flags into the `channel.v2` [`CapabilityKey`] allowlist
+/// enforced on [`BoundDriver`] and pushed via `capabilities.configure`.
+pub fn enabled_capabilities_from_connection_caps(caps: &[String]) -> BTreeSet<CapabilityKey> {
+    let mut allow = BTreeSet::from([
+        CapabilityKey::Threads,
+        CapabilityKey::ReplyQuote,
+        CapabilityKey::RichText,
+        CapabilityKey::Attachments,
+        CapabilityKey::Cards,
+        CapabilityKey::Editing,
+        CapabilityKey::Deletion,
+        CapabilityKey::Reactions,
+        CapabilityKey::ReadState,
+        CapabilityKey::History,
+        CapabilityKey::Audience,
+        CapabilityKey::Interactivity,
+        CapabilityKey::Signals,
+        CapabilityKey::NativeLinks,
+        CapabilityKey::LiveTurn,
+    ]);
+    if caps.iter().any(|c| c == DIRECTORY_READ_CAP) {
+        allow.insert(CapabilityKey::Directory);
+    }
+    allow
+}
+
+/// Synchronizes a live [`BoundDriver`]'s capability allowlist from persisted `connections.caps`
+/// and pushes `capabilities.configure` to the remote plugin (best-effort within `timeout`).
+pub async fn sync_connection_capabilities(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    timeout: Duration,
+) -> Result<(), V2SessionError> {
+    let Some(bound) = ch.drivers().get(connection_id) else {
+        return Ok(());
+    };
+    let conn_caps = ch.store().read(|r| {
+        Ok::<_, steve_store::StoreError>(
+            connections::lifecycle::get(r, connection_id)?
+                .filter(|rc| rc.ws == ws)
+                .map(|rc| rc.caps)
+                .unwrap_or_default(),
+        )
+    })?;
+    apply_connection_capabilities(&bound, connection_id, &conn_caps, timeout).await;
+    Ok(())
+}
+
+async fn apply_connection_capabilities(
+    bound: &BoundDriver,
+    connection_id: &str,
+    conn_caps: &[String],
+    timeout: Duration,
+) {
+    let allow = enabled_capabilities_from_connection_caps(conn_caps);
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    let req = ConfigureCapabilitiesReq {
+        enabled_capabilities: allow.into_iter().collect(),
+    };
+    match tokio::time::timeout(timeout, bound.driver().configure_capabilities(req)).await {
+        Ok(Ok(updated)) => {
+            bound.update_capabilities(updated);
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                connection = connection_id,
+                code = err.code.as_code(),
+                "channel.v2 capabilities.configure skipped by plugin: {err}"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                connection = connection_id,
+                "channel.v2 capabilities.configure timed out"
+            );
+        }
+    }
+}
 
 /// Stable `chan_cursors.container` key storing the `channel.v2` opaque stream `SyncCursor`.
 pub const V2_CURSOR_CONTAINER: &str = "channel_v2_stream";
@@ -112,14 +221,34 @@ pub enum V2SessionError {
     },
 }
 
-/// Label recorded on directory-enriched accounts and enterprise tenant records.
+/// Fallback labels recorded on directory-enriched accounts and enterprise tenant records when a
+/// plugin omits `platform_code`.
 const V2_DIRECTORY_SOURCE_LABEL: &str = "企业目录";
 const V2_TENANT_SYSTEM_LABEL: &str = "渠道企业组织";
 const V2_TENANT_SOURCE_LABEL: &str = "渠道企业租户";
 
+fn v2_directory_source_label(platform_code: &str) -> String {
+    let code = platform_code.trim();
+    if code.is_empty() {
+        V2_DIRECTORY_SOURCE_LABEL.to_owned()
+    } else {
+        format!("{code} {V2_DIRECTORY_SOURCE_LABEL}")
+    }
+}
+
+fn v2_tenant_source_label(platform_code: &str) -> String {
+    let code = platform_code.trim();
+    if code.is_empty() {
+        V2_TENANT_SOURCE_LABEL.to_owned()
+    } else {
+        format!("{code} {V2_TENANT_SOURCE_LABEL}")
+    }
+}
+
 fn format_dept_chain(chain: &[DepartmentRef]) -> Option<String> {
     let joined = chain
         .iter()
+        .take(MAX_DEPT_CHAIN_DEPTH)
         .map(|d| d.name.trim())
         .filter(|n| !n.is_empty())
         .collect::<Vec<_>>()
@@ -168,13 +297,14 @@ fn sync_enterprise_handshake_org(
         name: hello.tenant.name.clone(),
         seen_in: None,
     };
+    let tenant_source_label = v2_tenant_source_label(hello.platform_code.as_str());
     let org_id = match tenant_org_in_system(
         w,
         ws,
         &owner.user,
         CHANNEL_TENANT_SYSTEM,
         V2_TENANT_SYSTEM_LABEL,
-        V2_TENANT_SOURCE_LABEL,
+        &tenant_source_label,
         &hint,
         &hello.tenant.verified_domains,
     ) {
@@ -230,6 +360,7 @@ fn enrich_owner_org_profile(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enrich_org_person(
     w: &mut steve_store::W<'_>,
     ch: &Channels,
@@ -238,6 +369,7 @@ fn enrich_org_person(
     actor: &str,
     system_id: &str,
     realm: &str,
+    source_label: &str,
     own_tenant_key: Option<&str>,
     org_id: &str,
     person: &OrgPersonRecord,
@@ -245,10 +377,18 @@ fn enrich_org_person(
     if !person.active {
         return false;
     }
-    if let (Some(expected), Some(actual)) = (
-        own_tenant_key,
-        person.tenant_key.as_ref().map(|k| k.as_str()),
-    ) && expected != actual
+    if person.validate().is_err() {
+        tracing::warn!(
+            connection = connection_id,
+            principal = %person.principal.id,
+            "v2 directory person failed contract validation; skipping"
+        );
+        return false;
+    }
+    // B9: When the enterprise connection has an authoritative tenant_key, reject both mismatched
+    // tenant keys and omitted (`None`) tenant keys so cross-tenant records cannot slip in.
+    if let Some(expected) = own_tenant_key
+        && person.tenant_key.as_ref().map(|k| k.as_str()) != Some(expected)
     {
         return false;
     }
@@ -267,7 +407,7 @@ fn enrich_org_person(
         actor,
         &handle,
         name,
-        V2_DIRECTORY_SOURCE_LABEL,
+        source_label,
         is_bot,
     ) else {
         return false;
@@ -297,11 +437,22 @@ fn enrich_org_person(
         }
     }
     let _ = HandleRef::new(system_id, handle.handle.clone());
+    // B6: Persist validated opaque `avatar_asset_id` for same-origin Hub proxying
+    // (`/api/parties/{id}/avatar`); never persist raw third-party `avatar_url`.
+    let avatar_asset = crate::avatars::sanitize_avatar_asset_id(
+        person.principal.avatar_asset_id.as_ref(),
+    )
+    .map(|asset_id| AvatarAsset {
+        asset_id,
+        connection_id: connection_id.to_owned(),
+        space_id: None,
+    });
     let e = Enrichment {
         name: name.map(str::to_owned),
         handles: extra_handles,
         email,
-        avatar_url: person.principal.avatar_url.clone(),
+        avatar_url: None,
+        avatar_asset,
         org_id: Some(org_id.to_owned()),
         dept: format_dept_chain(&person.department_chain),
         title: person
@@ -311,7 +462,7 @@ fn enrich_org_person(
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         directory: true,
-        source_label: Some(V2_DIRECTORY_SOURCE_LABEL.to_owned()),
+        source_label: Some(source_label.to_owned()),
     };
     match enrich(w, ch.party_hooks(), ws, actor, &identified.account_id, &e) {
         Ok(_) => true,
@@ -327,8 +478,8 @@ fn enrich_org_person(
 }
 
 /// Performs the `channel.v2` `hello` handshake, validates & persists locked `AccountMode` +
-/// `TenantInfo` + enterprise `org_party_id` + `ChannelCapabilities`, and registers the
-/// [`BoundDriver`] in `ch.drivers()`.
+/// `TenantInfo` + enterprise `org_party_id` (gated by `directory.read`) + `ChannelCapabilities`,
+/// registers the [`BoundDriver`] in `ch.drivers()`, and applies the Hub capability allowlist.
 ///
 /// Fails closed with [`V2SessionError::AccountModeConflict`] if the connection previously locked
 /// a different `AccountMode`. Non-enterprise (`Personal` / `Community` / `Unknown`) accounts NEVER
@@ -347,32 +498,53 @@ pub async fn register_v2_driver(
             op: "hello",
             source,
         })?;
+    hello.validate().map_err(|source| V2SessionError::Driver {
+        op: "hello",
+        source,
+    })?;
 
     let now = ch.now();
-    let outcome = ch.store().write(|w| {
-        let Some(existing) = conn_v2::load_state(w, ws, connection_id)? else {
-            return Ok(SaveConnectionV2Outcome::NotFound);
-        };
-        if let Some(locked) = existing.account_mode
-            && locked != hello.account_mode
-        {
-            return Ok(SaveConnectionV2Outcome::AccountModeConflict {
-                locked,
-                attempted: hello.account_mode,
-            });
-        }
-        let org_party_id = sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello);
-        conn_v2::save_state(
-            w,
-            ws,
-            connection_id,
-            hello.account_mode,
-            &hello.tenant,
-            org_party_id.as_deref(),
-            &hello.capabilities,
-            now,
-        )
-    })?;
+    let (outcome, conn_caps) = ch.store().write(
+        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>)> {
+            let Some(existing) = conn_v2::load_state(w, ws, connection_id)? else {
+                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new()));
+            };
+            if let Some(locked) = existing.account_mode
+                && locked != hello.account_mode
+            {
+                return Ok((
+                    SaveConnectionV2Outcome::AccountModeConflict {
+                        locked,
+                        attempted: hello.account_mode,
+                    },
+                    Vec::new(),
+                ));
+            }
+            let conn_caps = connections::lifecycle::get(w, connection_id)?
+                .filter(|rc| rc.ws == ws)
+                .map(|rc| rc.caps)
+                .unwrap_or_default();
+            let directory_enabled = conn_caps.iter().any(|c| c == DIRECTORY_READ_CAP);
+            let org_party_id = if directory_enabled {
+                sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello)
+            } else if hello.tenant.kind == TenantKind::Enterprise {
+                existing.org_party_id.clone()
+            } else {
+                None
+            };
+            let saved = conn_v2::save_state(
+                w,
+                ws,
+                connection_id,
+                hello.account_mode,
+                &hello.tenant,
+                org_party_id.as_deref(),
+                &hello.capabilities,
+                now,
+            )?;
+            Ok((saved, conn_caps))
+        },
+    )?;
 
     match outcome {
         SaveConnectionV2Outcome::Saved => {}
@@ -395,6 +567,7 @@ pub async fn register_v2_driver(
     }
 
     let bound = ch.drivers().register(connection_id, driver, hello);
+    apply_connection_capabilities(&bound, connection_id, &conn_caps, timeout).await;
     Ok(bound)
 }
 
@@ -402,8 +575,9 @@ pub async fn register_v2_driver(
 /// org, self profile, upward reporting chain capped at [`MAX_REPORTING_CHAIN_HOPS`], and direct
 /// reports capped at [`MAX_DIRECT_REPORTS_SEED`]).
 ///
-/// Strictly skipped for non-enterprise accounts (`Personal` / `Community` / `Unknown`) and never
-/// bulk-enumerates the whole organization directory.
+/// Strictly gated by `connections.caps` (`directory.read`), `bound.effective_hello()`,
+/// `TenantKind::Enterprise`, `supports_self_context`, and full contract validation
+/// (`validate_directory_self_context` locking `ctx.tenant.tenant_key == hello.tenant.tenant_key`).
 pub async fn sync_enterprise_directory_anchor(
     ch: &Channels,
     ws: &str,
@@ -411,7 +585,20 @@ pub async fn sync_enterprise_directory_anchor(
     bound: &BoundDriver,
     timeout: Duration,
 ) -> usize {
-    let hello = bound.hello();
+    let dir_enabled = ch
+        .store()
+        .read(|r| connections::lifecycle::has_enabled_cap(r, connection_id, DIRECTORY_READ_CAP))
+        .unwrap_or(false);
+    if !dir_enabled {
+        metrics::counter!(
+            "steve_channel_v2_directory_sync_total",
+            "result" => "disabled",
+        )
+        .increment(1);
+        return 0;
+    }
+
+    let hello = bound.effective_hello();
     if hello.tenant.kind != TenantKind::Enterprise {
         metrics::counter!(
             "steve_channel_v2_directory_sync_total",
@@ -420,7 +607,12 @@ pub async fn sync_enterprise_directory_anchor(
         .increment(1);
         return 0;
     }
-    if !hello.capabilities.directory.is_usable() {
+    if !hello
+        .capabilities
+        .directory
+        .spec()
+        .is_some_and(|d| d.supports_self_context)
+    {
         metrics::counter!(
             "steve_channel_v2_directory_sync_total",
             "result" => "unsupported",
@@ -466,6 +658,20 @@ pub async fn sync_enterprise_directory_anchor(
         }
     };
 
+    if let Err(err) = steve_channel_wire::validate_directory_self_context(&ctx, &hello) {
+        tracing::warn!(
+            connection = connection_id,
+            code = err.code.as_code(),
+            "channel.v2 directory.self_context rejected by contract validation: {err}"
+        );
+        metrics::counter!(
+            "steve_channel_v2_directory_sync_total",
+            "result" => "invalid",
+        )
+        .increment(1);
+        return 0;
+    }
+
     if ctx.tenant.kind != TenantKind::Enterprise {
         metrics::counter!(
             "steve_channel_v2_directory_sync_total",
@@ -476,122 +682,134 @@ pub async fn sync_enterprise_directory_anchor(
     }
 
     let now = ch.now();
-    let synced = ch
-        .store()
-        .write(|w| -> steve_store::Result<usize> {
-            let Some(owner) = steve_store::connections::owner(w, ws, connection_id)? else {
-                return Ok(0);
-            };
-            let system_id = facts_system(w, &owner.account)
-                .unwrap_or_else(|_| crate::adapters::ext_ws::SYSTEM.to_owned());
-            let hint = TenantHint {
-                key: enterprise_tenant_key(
-                    hello.platform_code.as_str(),
-                    hello.realm.as_str(),
-                    &ctx.tenant,
-                ),
-                own: true,
-                name: ctx
-                    .tenant
-                    .name
-                    .clone()
-                    .or_else(|| hello.tenant.name.clone()),
-                seen_in: None,
-            };
-            let org_id = match tenant_org_in_system(
-                w,
-                ws,
-                &owner.user,
-                CHANNEL_TENANT_SYSTEM,
-                V2_TENANT_SYSTEM_LABEL,
-                V2_TENANT_SOURCE_LABEL,
-                &hint,
-                &ctx.tenant.verified_domains,
-            ) {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!(
-                        connection = connection_id,
-                        "v2 directory anchor: tenant_org failed: {e}"
-                    );
-                    return Ok(0);
-                }
-            };
-            let _ = conn_v2::save_state(
-                w,
-                ws,
-                connection_id,
-                hello.account_mode,
+    let write_res = ch.store().write(|w| -> steve_store::Result<usize> {
+        let Some(owner) = steve_store::connections::owner(w, ws, connection_id)? else {
+            return Ok(0);
+        };
+        let system_id = facts_system(w, &owner.account)
+            .unwrap_or_else(|_| crate::adapters::ext_ws::SYSTEM.to_owned());
+        let hint = TenantHint {
+            key: enterprise_tenant_key(
+                hello.platform_code.as_str(),
+                hello.realm.as_str(),
                 &ctx.tenant,
-                Some(&org_id),
-                &hello.capabilities,
-                now,
-            )?;
-            enrich_owner_org_profile(
+            ),
+            own: true,
+            name: ctx
+                .tenant
+                .name
+                .clone()
+                .or_else(|| hello.tenant.name.clone()),
+            seen_in: None,
+        };
+        let tenant_source_label = v2_tenant_source_label(hello.platform_code.as_str());
+        let dir_source_label = v2_directory_source_label(hello.platform_code.as_str());
+        let org_id = match tenant_org_in_system(
+            w,
+            ws,
+            &owner.user,
+            CHANNEL_TENANT_SYSTEM,
+            V2_TENANT_SYSTEM_LABEL,
+            &tenant_source_label,
+            &hint,
+            &ctx.tenant.verified_domains,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(
+                    connection = connection_id,
+                    "v2 directory anchor: tenant_org failed: {e}"
+                );
+                return Ok(0);
+            }
+        };
+        let _ = conn_v2::save_state(
+            w,
+            ws,
+            connection_id,
+            hello.account_mode,
+            &ctx.tenant,
+            Some(&org_id),
+            &bound.hello().capabilities,
+            now,
+        )?;
+        enrich_owner_org_profile(
+            w,
+            ch,
+            ws,
+            &owner.user,
+            &owner.account,
+            &org_id,
+            Some(&ctx.self_profile),
+        );
+        let own_key = ctx
+            .tenant
+            .tenant_key
+            .as_ref()
+            .or(hello.tenant.tenant_key.as_ref())
+            .map(|k| k.as_str());
+        let realm = hello.realm.as_str();
+        let mut count = 1usize; // owner self_profile applied
+        for mgr in ctx.manager_chain.iter().take(MAX_REPORTING_CHAIN_HOPS) {
+            if enrich_org_person(
                 w,
                 ch,
                 ws,
+                connection_id,
                 &owner.user,
-                &owner.account,
+                &system_id,
+                realm,
+                &dir_source_label,
+                own_key,
                 &org_id,
-                Some(&ctx.self_profile),
-            );
-            let own_key = ctx
-                .tenant
-                .tenant_key
-                .as_ref()
-                .or(hello.tenant.tenant_key.as_ref())
-                .map(|k| k.as_str());
-            let realm = hello.realm.as_str();
-            let mut count = 1usize; // owner self_profile applied
-            for mgr in ctx.manager_chain.iter().take(MAX_REPORTING_CHAIN_HOPS) {
-                if enrich_org_person(
-                    w,
-                    ch,
-                    ws,
-                    connection_id,
-                    &owner.user,
-                    &system_id,
-                    realm,
-                    own_key,
-                    &org_id,
-                    mgr,
-                ) {
-                    count += 1;
-                }
+                mgr,
+            ) {
+                count += 1;
             }
-            for rep in ctx.direct_reports.iter().take(MAX_DIRECT_REPORTS_SEED) {
-                if enrich_org_person(
-                    w,
-                    ch,
-                    ws,
-                    connection_id,
-                    &owner.user,
-                    &system_id,
-                    realm,
-                    own_key,
-                    &org_id,
-                    rep,
-                ) {
-                    count += 1;
-                }
+        }
+        for rep in ctx.direct_reports.iter().take(MAX_DIRECT_REPORTS_SEED) {
+            if enrich_org_person(
+                w,
+                ch,
+                ws,
+                connection_id,
+                &owner.user,
+                &system_id,
+                realm,
+                &dir_source_label,
+                own_key,
+                &org_id,
+                rep,
+            ) {
+                count += 1;
             }
-            Ok(count)
-        })
-        .unwrap_or_else(|e| {
+        }
+        Ok(count)
+    });
+
+    match write_res {
+        Ok(synced) => {
+            mark_directory_sync_ran(connection_id);
+            metrics::counter!(
+                "steve_channel_v2_directory_sync_total",
+                "result" => "ok",
+            )
+            .increment(1);
+            synced
+        }
+        Err(e) => {
             tracing::warn!(
                 connection = connection_id,
                 "v2 directory anchor write failed: {e}"
             );
+            metrics::counter!(
+                "steve_channel_v2_directory_sync_total",
+                "result" => "error",
+            )
+            .increment(1);
             0
-        });
-
-    metrics::counter!(
-        "steve_channel_v2_directory_sync_total",
-        "result" => "ok",
-    )
-    .increment(1);
-    synced
+        }
+    }
 }
 
 /// Runs the long-lived `channel.v2` subscription loop for one connection until `cancel` is
@@ -605,6 +823,66 @@ pub async fn run_v2_session(
     cancel: CancellationToken,
 ) -> Result<(), V2SessionError> {
     run_v2_session_with_liveness(ch, ws, connection_id, driver, cfg, cancel, || None).await
+}
+
+fn clear_connection_membership_verified(ch: &Channels, connection_id: &str) {
+    let now = ch.now();
+    if let Err(err) = ch.store().write(|w| {
+        channel_spaces::registration::clear_membership_verified_for_connection(
+            w,
+            connection_id,
+            now,
+        )
+    }) {
+        tracing::warn!(
+            connection = connection_id,
+            "channel.v2 failed to clear membership verification on connection reset: {err}"
+        );
+    }
+}
+
+fn is_recoverable_inbound_error(err: &crate::ChannelError) -> bool {
+    match err {
+        steve_modules::ApiError::Internal(_) | steve_modules::ApiError::Gateway(_) => true,
+        steve_modules::ApiError::Typed(e) => {
+            let status = e.code.http_status();
+            status >= 500 || status == 429
+        }
+        steve_modules::ApiError::Invalid(_)
+        | steve_modules::ApiError::Rule(_)
+        | steve_modules::ApiError::NotFound(_)
+        | steve_modules::ApiError::Forbidden(_)
+        | steve_modules::ApiError::Conflict(_)
+        | steve_modules::ApiError::Unauthenticated => false,
+    }
+}
+
+fn dead_letter_reason(err: &crate::ChannelError) -> &'static str {
+    match err {
+        steve_modules::ApiError::Invalid(_) => "invalid_envelope",
+        steve_modules::ApiError::Rule(_) => "rule_rejected",
+        steve_modules::ApiError::NotFound(_) => "target_not_found",
+        steve_modules::ApiError::Forbidden(_) => "forbidden",
+        steve_modules::ApiError::Conflict(_) => "conflict",
+        steve_modules::ApiError::Unauthenticated => "unauthenticated",
+        steve_modules::ApiError::Typed(_) => "typed_rejected",
+        steve_modules::ApiError::Internal(_) | steve_modules::ApiError::Gateway(_) => "internal",
+    }
+}
+
+fn terminal_subscribe_error(connection_id: &str, err: &ChannelError) -> Option<V2SessionError> {
+    match err.code {
+        ChannelErrorCode::AuthRevoked | ChannelErrorCode::AuthExpired => {
+            Some(V2SessionError::AuthRevoked {
+                connection_id: connection_id.to_owned(),
+            })
+        }
+        ChannelErrorCode::AccountChanged => Some(V2SessionError::Driver {
+            op: "subscribe",
+            source: err.clone(),
+        }),
+        _ => None,
+    }
 }
 
 /// Runs one `channel.v2` session on a wire-backed transport (such as [`steve_channel_wire::WireChannelDriver`]).
@@ -630,7 +908,7 @@ pub async fn run_v2_session_with_liveness(
     )
     .await?;
 
-    if !cancel.is_cancelled() {
+    if !cancel.is_cancelled() && !directory_sync_in_cooldown(&connection_id) {
         let _ =
             sync_enterprise_directory_anchor(&ch, &ws, &connection_id, &bound, cfg.call_timeout)
                 .await;
@@ -660,6 +938,7 @@ async fn run_subscription_loop(
     transport_closed: &(impl Fn() -> Option<String> + ?Sized),
 ) -> Result<(), V2SessionError> {
     let mut backoff = cfg.reconnect_base;
+    let mut attempt: u64 = 0;
 
     loop {
         if cancel.is_cancelled() {
@@ -671,6 +950,12 @@ async fn run_subscription_loop(
                 reason,
             });
         }
+        // S6: On every reconnect attempt, invalidate previously verified membership counts for
+        // this connection so stale audience facts cannot survive a live-event disconnect gap.
+        if attempt > 0 {
+            clear_connection_membership_verified(ch, connection_id);
+        }
+        attempt = attempt.saturating_add(1);
 
         let saved_cursor = ch
             .store()
@@ -706,6 +991,20 @@ async fn run_subscription_loop(
                     "reason" => "cursor_reset",
                 )
                 .increment(1);
+                // S6: Invalidate membership verification and clear the expired cursor immediately
+                // so a subsequent disconnect/restart does not keep looping on the same stale token.
+                clear_connection_membership_verified(ch, connection_id);
+                let now = ch.now();
+                let _ = ch.store().write(|w| {
+                    channel_positions::save_external_token(
+                        w,
+                        ws,
+                        connection_id,
+                        V2_CURSOR_CONTAINER,
+                        "",
+                        now,
+                    )
+                });
                 cursor_reset = true;
                 let fallback_res = tokio::select! {
                     _ = cancel.cancelled() => return Ok(()),
@@ -722,10 +1021,8 @@ async fn run_subscription_loop(
                         pair
                     }
                     Ok(Err(e)) => {
-                        if matches!(e.code, ChannelErrorCode::AuthRevoked) {
-                            return Err(V2SessionError::AuthRevoked {
-                                connection_id: connection_id.to_owned(),
-                            });
+                        if let Some(terminal) = terminal_subscribe_error(connection_id, &e) {
+                            return Err(terminal);
                         }
                         if let Some(reason) = transport_closed() {
                             return Err(V2SessionError::TransportClosed {
@@ -755,10 +1052,8 @@ async fn run_subscription_loop(
                 }
             }
             Ok(Err(err)) => {
-                if matches!(err.code, ChannelErrorCode::AuthRevoked) {
-                    return Err(V2SessionError::AuthRevoked {
-                        connection_id: connection_id.to_owned(),
-                    });
+                if let Some(terminal) = terminal_subscribe_error(connection_id, &err) {
+                    return Err(terminal);
                 }
                 if let Some(reason) = transport_closed() {
                     return Err(V2SessionError::TransportClosed {
@@ -794,7 +1089,7 @@ async fn run_subscription_loop(
                 from_ms: TimestampMs::new(now.saturating_sub(V2_CURSOR_RESET_LOOKBACK_MS)),
                 to_ms: TimestampMs::new(now),
             };
-            let _ = backfill_gap(ch, ws, connection_id, bound, &gap, cfg).await;
+            let _ = backfill_gap_cancellable(ch, ws, connection_id, bound, &gap, cfg, cancel).await;
         }
 
         let mut stream_reason = "stream_closed";
@@ -808,22 +1103,62 @@ async fn run_subscription_loop(
             };
 
             let mut auth_revoked = false;
+            let mut recoverable_failed = false;
             for env in batch.events {
+                let event_id = env.event_id.as_str().to_owned();
                 match inbound_v2::handle_envelope(ch, ws, bound, env).await {
                     Ok(InboundV2Outcome::StreamGapRequested(gap)) => {
-                        let _ = backfill_gap(ch, ws, connection_id, bound, &gap, cfg).await;
+                        clear_connection_membership_verified(ch, connection_id);
+                        let _ = backfill_gap_cancellable(
+                            ch,
+                            ws,
+                            connection_id,
+                            bound,
+                            &gap,
+                            cfg,
+                            cancel,
+                        )
+                        .await;
                     }
                     Ok(InboundV2Outcome::AuthStateUpdated(AuthState::AuthRequired)) => {
                         auth_revoked = true;
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        tracing::warn!(
+                        if is_recoverable_inbound_error(&err) {
+                            tracing::warn!(
+                                connection = connection_id,
+                                event_id = %event_id,
+                                seq = batch.seq,
+                                "channel.v2 recoverable inbound failure; skipping cursor & ack for replay: {err}"
+                            );
+                            recoverable_failed = true;
+                            break;
+                        }
+                        tracing::error!(
                             connection = connection_id,
-                            "channel.v2 envelope handling failed: {err}"
+                            event_id = %event_id,
+                            seq = batch.seq,
+                            reason = dead_letter_reason(&err),
+                            "channel.v2 dead-lettering unrecoverable inbound envelope: {err}"
                         );
+                        metrics::counter!(
+                            "steve_channel_ext_ws_dead_letters_total",
+                            "reason" => dead_letter_reason(&err),
+                        )
+                        .increment(1);
                     }
                 }
+            }
+
+            if recoverable_failed {
+                if auth_revoked {
+                    return Err(V2SessionError::AuthRevoked {
+                        connection_id: connection_id.to_owned(),
+                    });
+                }
+                stream_reason = "inbound_error";
+                break;
             }
 
             // Persist durable cursor BEFORE sending cumulative ack to the plugin/gateway.
@@ -846,7 +1181,17 @@ async fn run_subscription_loop(
                 subscription: sub.subscription.clone(),
                 seq: batch.seq,
             };
-            match tokio::time::timeout(cfg.call_timeout, bound.driver().ack(ack_req)).await {
+            let ack_outcome =
+                tokio::time::timeout(cfg.call_timeout, bound.driver().ack(ack_req)).await;
+
+            // S6: Never drop `AuthStateChanged(AuthRequired)` even if `ack` fails or times out.
+            if auth_revoked {
+                return Err(V2SessionError::AuthRevoked {
+                    connection_id: connection_id.to_owned(),
+                });
+            }
+
+            match ack_outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     tracing::warn!(
@@ -866,12 +1211,6 @@ async fn run_subscription_loop(
                     stream_reason = "timeout";
                     break;
                 }
-            }
-
-            if auth_revoked {
-                return Err(V2SessionError::AuthRevoked {
-                    connection_id: connection_id.to_owned(),
-                });
             }
         }
 
@@ -916,6 +1255,24 @@ pub async fn backfill_gap(
     gap: &StreamGapEvent,
     cfg: V2SessionConfig,
 ) -> usize {
+    let never = CancellationToken::new();
+    backfill_gap_cancellable(ch, ws, connection_id, bound, gap, cfg, &never).await
+}
+
+/// Cancellable variant of [`backfill_gap`] used inside [`run_subscription_loop`], honoring
+/// `cancel` across spaces/pages and stopping immediately if a plugin repeats `next_page_token`.
+pub async fn backfill_gap_cancellable(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    bound: &BoundDriver,
+    gap: &StreamGapEvent,
+    cfg: V2SessionConfig,
+    cancel: &CancellationToken,
+) -> usize {
+    if cancel.is_cancelled() {
+        return 0;
+    }
     let target_spaces: Vec<RemoteSpaceId> = match &gap.affected_spaces {
         GapScope::List { spaces } => spaces.iter().take(cfg.gap_max_spaces).cloned().collect(),
         GapScope::All => ch
@@ -936,8 +1293,15 @@ pub async fn backfill_gap(
 
     let mut total_recovered = 0usize;
     for space_id in target_spaces {
+        if cancel.is_cancelled() {
+            break;
+        }
         let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
         for page_idx in 0..cfg.gap_max_pages {
+            if cancel.is_cancelled() {
+                break;
+            }
             let req = HistoryReq {
                 space_id: space_id.clone(),
                 from_ms: gap.from_ms,
@@ -946,12 +1310,11 @@ pub async fn backfill_gap(
                 order: HistoryOrder::Asc,
                 page_token: page_token.clone(),
             };
-            let page = match tokio::time::timeout(
-                cfg.call_timeout,
-                bound.driver().list_history(req),
-            )
-            .await
-            {
+            let page_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(cfg.call_timeout, bound.driver().list_history(req)) => res,
+            };
+            let page = match page_res {
                 Ok(Ok(p)) => p,
                 Ok(Err(err)) => {
                     tracing::warn!(
@@ -975,6 +1338,9 @@ pub async fn backfill_gap(
 
             let received_at = TimestampMs::new(ch.now());
             for (idx, mut msg) in page.messages.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 msg.is_backfill = true;
                 let occurred_at = msg.created_at;
                 let eid = msg
@@ -1006,7 +1372,18 @@ pub async fn backfill_gap(
             }
 
             match page.next_page_token {
-                Some(tok) if !tok.trim().is_empty() => page_token = Some(tok),
+                Some(tok) if !tok.trim().is_empty() => {
+                    if !seen_tokens.insert(tok.clone()) {
+                        tracing::warn!(
+                            connection = connection_id,
+                            space = %space_id,
+                            page = page_idx,
+                            "channel.v2 gap backfill stopped on duplicate next_page_token"
+                        );
+                        break;
+                    }
+                    page_token = Some(tok);
+                }
                 _ => break,
             }
         }

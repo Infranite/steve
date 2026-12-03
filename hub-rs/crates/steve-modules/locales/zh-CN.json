@@ -159,6 +159,7 @@
   "modules.mentions.team": "团队 · %{n} 人",
   "modules.merge.already_merged": "这个联系人已经合并过了",
   "modules.merge.already_split": "这次合并已经拆开了",
+  "modules.merge.into_me_unconfirmed": "将联系人合并到「我」必须经过明确确认",
   "modules.merge.into_self": "不能合并到自己",
   "modules.merge.not_merged": "这个联系人已经不在合并状态",
   "modules.merge.proposal_handled": "这个提议已经处理过了",

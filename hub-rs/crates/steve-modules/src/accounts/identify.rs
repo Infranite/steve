@@ -693,10 +693,16 @@ pub fn propose_if_me(
     let user_email = steve_store::UserRows(w)
         .email(me.user_id.as_deref().unwrap_or_default())?
         .map(|email| email.trim().to_lowercase());
+    let owners = w.contacts().merged_party_ids(&me.id)?;
+    let me_emails: Vec<String> = Accounts(w)
+        .primary_emails(ws, &owners)?
+        .into_iter()
+        .map(|e| e.trim().to_lowercase())
+        .collect();
     let aliases: Vec<String> = me.aliases.iter().map(|x| x.trim().to_lowercase()).collect();
     let reason = if let Some(e) = emails
         .iter()
-        .find(|e| aliases.contains(e) || user_email.as_ref() == Some(*e))
+        .find(|e| aliases.contains(e) || user_email.as_ref() == Some(*e) || me_emails.contains(e))
     {
         Some(format!("邮箱 {e} 是「{}」用过的邮箱", me.name))
     } else {
@@ -705,9 +711,8 @@ pub fn propose_if_me(
             && (me.name.trim().to_lowercase() == key || aliases.contains(&key));
         let mut domains: Vec<String> = Vec::new();
         if same_name {
-            let owners = w.contacts().merged_party_ids(&me.id)?;
-            for handle in Accounts(w).primary_emails(ws, &owners)? {
-                if let Some((_, domain)) = handle.trim().to_lowercase().split_once('@') {
+            for handle in &me_emails {
+                if let Some((_, domain)) = handle.split_once('@') {
                     domains.push(domain.to_owned());
                 }
             }
@@ -732,6 +737,35 @@ pub fn propose_if_me(
         Some(r) => propose(w, ws, &from, &me, &a, &r),
         None => Ok(None),
     }
+}
+
+/// Opens a `party_merge` approval proposal when an unconfirmed external identity collides with
+/// owner `"me"` via a non-email handle (where automatic merge is strictly forbidden).
+pub fn propose_merge_into_me(
+    w: &mut W<'_>,
+    ws: &str,
+    from_id: &str,
+    me_id: &str,
+    account: &str,
+    reason: &str,
+) -> ApiResult<Option<String>> {
+    let (Some(from), Some(me)) = (
+        w.contacts().current_party(from_id)?,
+        w.contacts().current_party(me_id)?,
+    ) else {
+        return Ok(None);
+    };
+    if !me.is_me()
+        || from.id == me.id
+        || from.status != "active"
+        || from.contact_kind.as_deref() != Some("unconfirmed")
+    {
+        return Ok(None);
+    }
+    let Some(a) = Accounts(w).get(account)? else {
+        return Ok(None);
+    };
+    propose(w, ws, &from, &me, &a, reason)
 }
 
 /// Writes the merge proposal and opens its `party_merge` decision; the `party_merge` handler (P4)

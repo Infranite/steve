@@ -28,14 +28,14 @@ use steve_channel_api::{
     DirectorySelfContext, DisconnectReq, DisconnectRes, DriverHealth, DriverMetricsSnapshot,
     EditMessageReq, EditReceipt, ErrorScope, ExpandForwardReq, ForwardedBundle, GetMessagesReq,
     HistoryPage, HistoryReq, InboundBatch, InboundEvent, InteractionAck, InteractionId,
-    MAX_FRAME_BYTES_CEILING, MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq,
-    MediaUploadRes, MemberListPage, MemberListReq, MessageCreatedEvent, MessageReceipt,
-    OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage, ProactiveNotifyReq, ProfileCallReq,
-    ProfileCallRes, ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq,
-    ReactionReceipt, ReactionReq, RemoteSpaceId, RetryDirective, SearchReq, SendMessageReq,
-    SettleApprovalReq, SettleHumanInputReq, SpaceListPage, SpaceListReq, SpaceMetadata,
-    SubscribeReq, SubscribeRes, SubscriptionId, ThreadHistoryReq, TimestampMs, TurnEventReq,
-    TurnHandle, TurnReceipt, TypingReq,
+    MAX_DIRECT_REPORTS_SEED, MAX_FRAME_BYTES_CEILING, MAX_REPORTING_CHAIN_HOPS, MarkReadReq,
+    MediaDownloadReq, MediaPayload, MediaUploadReq, MediaUploadRes, MemberListPage, MemberListReq,
+    MessageCreatedEvent, MessageReceipt, OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage,
+    ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileLookupReq, ProfileLookupRes,
+    PromptApprovalReq, PromptHumanInputReq, ReactionReceipt, ReactionReq, RemoteSpaceId,
+    RetryDirective, SearchReq, SendMessageReq, SettleApprovalReq, SettleHumanInputReq,
+    SpaceListPage, SpaceListReq, SpaceMetadata, SubscribeReq, SubscribeRes, SubscriptionId,
+    TenantKind, ThreadHistoryReq, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq,
 };
 use steve_node_wire::tls;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -194,16 +194,34 @@ impl WireChannelDriver {
         plugin_label: impl Into<metrics::SharedString>,
         timing: WireTiming,
     ) -> Result<Self, ChannelError> {
+        Self::connect_with_capabilities(transport, plugin_label, Vec::new(), timing).await
+    }
+
+    /// Connects to a validated [`ChannelTransport`] and advertises Hub-enabled capability domains
+    /// directly in the initial `hello` handshake.
+    pub async fn connect_with_capabilities(
+        transport: &ChannelTransport,
+        plugin_label: impl Into<metrics::SharedString>,
+        enabled_capabilities: Vec<CapabilityKey>,
+        timing: WireTiming,
+    ) -> Result<Self, ChannelError> {
         match transport {
             #[cfg(unix)]
             ChannelTransport::UnixSocket { path } => {
-                Self::connect_unix_labeled(path.clone(), plugin_label, timing).await
+                Self::connect_unix_labeled_with_caps(
+                    path.clone(),
+                    plugin_label,
+                    enabled_capabilities,
+                    timing,
+                )
+                .await
             }
             ChannelTransport::WebSocket { endpoint, token } => {
-                Self::connect_ws_endpoint_labeled(
+                Self::connect_ws_endpoint_labeled_with_caps(
                     endpoint.clone(),
                     token.as_str(),
                     plugin_label,
+                    enabled_capabilities,
                     timing,
                 )
                 .await
@@ -242,15 +260,28 @@ impl WireChannelDriver {
         plugin_label: impl Into<metrics::SharedString>,
         timing: WireTiming,
     ) -> Result<Self, ChannelError> {
+        Self::connect_unix_labeled_with_caps(path, plugin_label, Vec::new(), timing).await
+    }
+
+    #[cfg(unix)]
+    async fn connect_unix_labeled_with_caps(
+        path: impl Into<PathBuf>,
+        plugin_label: impl Into<metrics::SharedString>,
+        enabled_capabilities: Vec<CapabilityKey>,
+        timing: WireTiming,
+    ) -> Result<Self, ChannelError> {
         let path = path.into();
         let stream = tokio::time::timeout(timing.hello, tokio::net::UnixStream::connect(&path))
             .await
             .map_err(|_| timeout_error(ErrorScope::Connection))?
             .map_err(|_| connection_closed_error())?;
-        Self::connect_ndjson_labeled(
-            stream,
+        let (out_tx, in_rx) = spawn_ndjson_io(stream);
+        Self::start_session(
+            out_tx,
+            in_rx,
             MediaChannel::UnixSocket { path },
-            plugin_label,
+            plugin_label.into(),
+            enabled_capabilities,
             timing,
         )
         .await
@@ -295,6 +326,17 @@ impl WireChannelDriver {
         plugin_label: impl Into<metrics::SharedString>,
         timing: WireTiming,
     ) -> Result<Self, ChannelError> {
+        Self::connect_ws_endpoint_labeled_with_caps(ep, token, plugin_label, Vec::new(), timing)
+            .await
+    }
+
+    async fn connect_ws_endpoint_labeled_with_caps(
+        ep: WsEndpoint,
+        token: &str,
+        plugin_label: impl Into<metrics::SharedString>,
+        enabled_capabilities: Vec<CapabilityKey>,
+        timing: WireTiming,
+    ) -> Result<Self, ChannelError> {
         let ws = dial_ws(&ep, token, timing).await?;
         let http_client = ep.build_http_client(timing.media)?;
         let media = MediaChannel::Http {
@@ -303,7 +345,15 @@ impl WireChannelDriver {
             client: http_client,
         };
         let (out_tx, in_rx) = spawn_ws_io(ws);
-        Self::start_session(out_tx, in_rx, media, plugin_label.into(), timing).await
+        Self::start_session(
+            out_tx,
+            in_rx,
+            media,
+            plugin_label.into(),
+            enabled_capabilities,
+            timing,
+        )
+        .await
     }
 
     /// Connects over any async byte stream carrying NDJSON JSON-RPC 2.0 (e.g. `DuplexStream` or
@@ -330,7 +380,15 @@ impl WireChannelDriver {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (out_tx, in_rx) = spawn_ndjson_io(io);
-        Self::start_session(out_tx, in_rx, media, plugin_label.into(), timing).await
+        Self::start_session(
+            out_tx,
+            in_rx,
+            media,
+            plugin_label.into(),
+            Vec::new(),
+            timing,
+        )
+        .await
     }
 
     async fn start_session(
@@ -338,6 +396,7 @@ impl WireChannelDriver {
         mut in_rx: mpsc::Receiver<InFrame>,
         media: MediaChannel,
         plugin_label: metrics::SharedString,
+        enabled_capabilities: Vec<CapabilityKey>,
         timing: WireTiming,
     ) -> Result<Self, ChannelError> {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
@@ -446,7 +505,7 @@ impl WireChannelDriver {
             protocol_version: CHANNEL_PROTOCOL_VERSION,
             hub_version: HUB_WIRE_VERSION.to_owned(),
             time_ms: TimestampMs::now_utc(),
-            enabled_capabilities: Vec::new(),
+            enabled_capabilities,
         };
         let hello: ChannelHello = send_rpc_raw(
             &meters,
@@ -594,6 +653,17 @@ fn close_session(
     closed.cancel();
 }
 
+struct PendingGuard<'a> {
+    pending: &'a Mutex<PendingMap>,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).remove(&self.id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_rpc_raw<P: Serialize, R: for<'de> Deserialize<'de>>(
     meters: &PluginSessionMeters,
@@ -614,8 +684,9 @@ async fn send_rpc_raw<P: Serialize, R: for<'de> Deserialize<'de>>(
     let frame = codec::encode_request(id, method, params, max_frame_bytes)?;
     let (tx, rx) = oneshot::channel();
     lock(pending).insert(id, tx);
+    // RAII guard ensures cancelled/dropped RPC futures never leak entries in `pending`.
+    let _pending_guard = PendingGuard { pending, id };
     if out_tx.send(OutFrame::Text(frame)).await.is_err() {
-        lock(pending).remove(&id);
         meters.record_call(method, "closed", started.elapsed().as_secs_f64());
         return Err(connection_closed_error());
     }
@@ -630,7 +701,6 @@ async fn send_rpc_raw<P: Serialize, R: for<'de> Deserialize<'de>>(
         _ = tokio::time::sleep(timeout) => Err(timeout_error(ErrorScope::Operation)),
         _ = closed.cancelled() => Err(connection_closed_error()),
     };
-    lock(pending).remove(&id);
     let result_label = match &outcome {
         Ok(_) => "ok",
         Err(e) => e.code.as_code(),
@@ -1200,60 +1270,89 @@ impl ChannelDriver for WireChannelDriver {
     }
 
     async fn directory_self_context(&self) -> Result<DirectorySelfContext, ChannelError> {
-        self.call(
-            METHOD_DIRECTORY_SELF_CONTEXT,
-            &EmptyParams {},
-            self.session.timing.call,
-        )
-        .await
+        let ctx: DirectorySelfContext = self
+            .call(
+                METHOD_DIRECTORY_SELF_CONTEXT,
+                &EmptyParams {},
+                self.session.timing.call,
+            )
+            .await?;
+        let hello = self
+            .session
+            .hello
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        validate_directory_self_context(&ctx, &hello)?;
+        Ok(ctx)
     }
 
     async fn directory_lookup_people(
         &self,
         req: DirectoryLookupReq,
     ) -> Result<DirectoryLookupRes, ChannelError> {
-        self.call(
-            METHOD_DIRECTORY_PEOPLE_LOOKUP,
-            &req,
-            self.session.timing.call,
-        )
-        .await
+        let res: DirectoryLookupRes = self
+            .call(
+                METHOD_DIRECTORY_PEOPLE_LOOKUP,
+                &req,
+                self.session.timing.call,
+            )
+            .await?;
+        for person in &res.people {
+            person.validate()?;
+        }
+        Ok(res)
     }
 
     async fn directory_list_departments(
         &self,
         req: DepartmentListReq,
     ) -> Result<DepartmentListPage, ChannelError> {
-        self.call(
-            METHOD_DIRECTORY_DEPARTMENTS_LIST,
-            &req,
-            self.session.timing.call,
-        )
-        .await
+        let page: DepartmentListPage = self
+            .call(
+                METHOD_DIRECTORY_DEPARTMENTS_LIST,
+                &req,
+                self.session.timing.call,
+            )
+            .await?;
+        for dept in &page.departments {
+            dept.validate()?;
+        }
+        Ok(page)
     }
 
     async fn directory_list_department_members(
         &self,
         req: DepartmentMembersReq,
     ) -> Result<OrgPersonPage, ChannelError> {
-        self.call(
-            METHOD_DIRECTORY_DEPARTMENT_MEMBERS,
-            &req,
-            self.session.timing.call,
-        )
-        .await
+        let page: OrgPersonPage = self
+            .call(
+                METHOD_DIRECTORY_DEPARTMENT_MEMBERS,
+                &req,
+                self.session.timing.call,
+            )
+            .await?;
+        for person in &page.people {
+            person.validate()?;
+        }
+        Ok(page)
     }
 
     async fn directory_search_people(
         &self,
         req: DirectorySearchReq,
     ) -> Result<OrgPersonPage, ChannelError> {
-        self.call(
-            METHOD_DIRECTORY_PEOPLE_SEARCH,
-            &req,
-            self.session.timing.call,
-        )
-        .await
+        let page: OrgPersonPage = self
+            .call(
+                METHOD_DIRECTORY_PEOPLE_SEARCH,
+                &req,
+                self.session.timing.call,
+            )
+            .await?;
+        for person in &page.people {
+            person.validate()?;
+        }
+        Ok(page)
     }
 
     async fn open_turn(&self, req: OpenTurnReq) -> Result<TurnHandle, ChannelError> {
@@ -1308,5 +1407,198 @@ impl ChannelDriver for WireChannelDriver {
     ) -> Result<MessageReceipt, ChannelError> {
         self.call(METHOD_TURNS_NOTIFY, &req, self.session.timing.call)
             .await
+    }
+}
+
+/// Validates a [`DirectorySelfContext`] response against `channel.v2` protocol bounds and locks
+/// its tenant identity to the negotiated [`ChannelHello::tenant`].
+pub fn validate_directory_self_context(
+    ctx: &DirectorySelfContext,
+    hello: &ChannelHello,
+) -> Result<(), ChannelError> {
+    ctx.tenant.validate()?;
+    ctx.self_profile.validate()?;
+    if ctx.tenant.kind != hello.tenant.kind {
+        return Err(ChannelError::invalid_field(
+            "directory_self_context.tenant.kind",
+            "tenant_kind_mismatch",
+        ));
+    }
+    if hello.tenant.kind == TenantKind::Enterprise {
+        if let Some(expected_key) = hello.tenant.tenant_key.as_ref() {
+            if ctx.tenant.tenant_key.as_ref() != Some(expected_key) {
+                return Err(ChannelError::invalid_field(
+                    "directory_self_context.tenant.tenant_key",
+                    "tenant_key_mismatch",
+                ));
+            }
+        } else if let Some(ctx_key) = ctx.tenant.tenant_key.as_ref()
+            && ctx_key != &hello.realm
+        {
+            return Err(ChannelError::invalid_field(
+                "directory_self_context.tenant.tenant_key",
+                "tenant_key_mismatch",
+            ));
+        }
+    }
+    if ctx.manager_chain.len() > MAX_REPORTING_CHAIN_HOPS {
+        return Err(ChannelError::invalid_field(
+            "directory_self_context.manager_chain",
+            "exceeds_max_hops",
+        ));
+    }
+    let mut seen_mgrs = HashSet::with_capacity(ctx.manager_chain.len());
+    for mgr in &ctx.manager_chain {
+        mgr.validate()?;
+        if !seen_mgrs.insert(mgr.principal.id.clone()) {
+            return Err(ChannelError::invalid_field(
+                "directory_self_context.manager_chain",
+                "duplicate_or_cycle",
+            ));
+        }
+    }
+    if ctx.direct_reports.len() > MAX_DIRECT_REPORTS_SEED {
+        return Err(ChannelError::invalid_field(
+            "directory_self_context.direct_reports",
+            "exceeds_max_direct_reports",
+        ));
+    }
+    for report in &ctx.direct_reports {
+        report.validate()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_channel_api::{
+        AccountMode, AuthState, CapabilityState, DepartmentId, DepartmentRef, OrgMemberProfile,
+        OrgPersonRecord, PlatformCode, PluginId, PrincipalRef, RealmId, TenantInfo, WritePolicy,
+    };
+
+    #[tokio::test]
+    async fn pending_entry_is_removed_when_rpc_future_is_dropped() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OutFrame>(4);
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let closed = CancellationToken::new();
+        let meters = Arc::new(PluginSessionMeters::new("test_plugin"));
+
+        let out_tx_c = out_tx.clone();
+        let pending_c = pending.clone();
+        let closed_c = closed.clone();
+        let meters_c = meters.clone();
+        let handle = tokio::spawn(async move {
+            send_rpc_raw::<EmptyParams, PingRes>(
+                &meters_c,
+                &out_tx_c,
+                &pending_c,
+                &closed_c,
+                42,
+                METHOD_PING,
+                &EmptyParams {},
+                MAX_FRAME_BYTES_CEILING,
+                Duration::from_secs(30),
+            )
+            .await
+        });
+
+        // Wait until request frame is queued (entry inserted in `pending`).
+        let sent = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("frame sent");
+        assert!(matches!(sent, Some(OutFrame::Text(_))));
+        assert!(lock(&pending).contains_key(&42));
+
+        // Cancel/drop the in-flight RPC future and verify the Drop guard clears `pending`.
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            !lock(&pending).contains_key(&42),
+            "pending map must not leak entries when RPC future is cancelled"
+        );
+    }
+
+    fn sample_hello(tenant: TenantInfo) -> ChannelHello {
+        fn unavail<T>() -> CapabilityState<T> {
+            CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported)
+        }
+        ChannelHello {
+            protocol_version: CHANNEL_PROTOCOL_VERSION,
+            plugin_id: PluginId::from("test-plugin"),
+            plugin_version: "1.0.0".to_owned(),
+            platform_code: PlatformCode::from("testim"),
+            profiles: Vec::new(),
+            account_mode: AccountMode::DelegatedUser,
+            realm: RealmId::from("tenant_a"),
+            tenant,
+            self_org_profile: None,
+            self_principal: PrincipalRef::human("u_self", "Self"),
+            auth_state: AuthState::Ready,
+            write_policy: WritePolicy::Allowed,
+            time_precision_ms: 1_000,
+            time_ms: TimestampMs::now_utc(),
+            limits: ChannelLimits::default(),
+            capabilities: ChannelCapabilities {
+                threads: unavail(),
+                reply_quote: unavail(),
+                rich_text: unavail(),
+                attachments: unavail(),
+                cards: unavail(),
+                editing: unavail(),
+                deletion: unavail(),
+                reactions: unavail(),
+                read_state: unavail(),
+                history: unavail(),
+                audience: unavail(),
+                interactivity: unavail(),
+                signals: unavail(),
+                native_links: unavail(),
+                directory: unavail(),
+                live_turn: unavail(),
+            },
+        }
+    }
+
+    #[test]
+    fn validate_directory_self_context_locks_tenant_key_and_bounds() {
+        let hello = sample_hello(TenantInfo::enterprise("tenant_a", "Acme"));
+        let mut ctx = DirectorySelfContext {
+            tenant: TenantInfo::enterprise("tenant_b", "Evil Corp"),
+            self_profile: OrgMemberProfile {
+                department_chain: vec![DepartmentRef {
+                    id: DepartmentId::from("d1"),
+                    name: "Eng".to_owned(),
+                    parent_id: None,
+                }],
+                title: Some("Engineer".to_owned()),
+                manager_id: None,
+                active: true,
+            },
+            manager_chain: Vec::new(),
+            direct_reports: Vec::new(),
+        };
+        assert!(
+            validate_directory_self_context(&ctx, &hello).is_err(),
+            "mismatched tenant_key must be rejected"
+        );
+
+        ctx.tenant = TenantInfo::enterprise("tenant_a", "Acme");
+        assert!(validate_directory_self_context(&ctx, &hello).is_ok());
+
+        // Cycle/duplicate in manager_chain must be rejected.
+        let mgr = OrgPersonRecord {
+            principal: PrincipalRef::human("u_mgr", "Boss"),
+            tenant_key: Some(RealmId::from("tenant_a")),
+            department_chain: Vec::new(),
+            title: None,
+            manager_id: None,
+            active: true,
+        };
+        ctx.manager_chain = vec![mgr.clone(), mgr];
+        assert!(
+            validate_directory_self_context(&ctx, &hello).is_err(),
+            "duplicate manager in chain must be rejected"
+        );
     }
 }

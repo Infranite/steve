@@ -837,10 +837,20 @@ fn inlines_mention_self(inlines: &[InlineNode], depth: usize) -> bool {
 }
 
 /// Deterministically synthesizes a clean Layer-2 `plain_fallback` from Layer-1 blocks.
+///
+/// Bounded by [`MAX_CONTENT_NESTING_DEPTH`] so deeply nested untrusted `BlockQuote`/`List`/`Card`/
+/// `Styled`/`Link` trees cannot trigger stack overflow.
 pub fn render_plain_fallback(blocks: &[ContentBlock]) -> String {
+    render_blocks_plain(blocks, 0)
+}
+
+fn render_blocks_plain(blocks: &[ContentBlock], depth: usize) -> String {
+    if depth > MAX_CONTENT_NESTING_DEPTH {
+        return String::new();
+    }
     let mut parts = Vec::new();
     for block in blocks {
-        let rendered = render_block_plain(block);
+        let rendered = render_block_plain(block, depth);
         if !rendered.is_empty() {
             parts.push(rendered);
         }
@@ -848,10 +858,13 @@ pub fn render_plain_fallback(blocks: &[ContentBlock]) -> String {
     parts.join("\n")
 }
 
-fn render_block_plain(block: &ContentBlock) -> String {
+fn render_block_plain(block: &ContentBlock, depth: usize) -> String {
+    if depth > MAX_CONTENT_NESTING_DEPTH {
+        return String::new();
+    }
     match block {
         ContentBlock::Paragraph { inlines } | ContentBlock::Heading { inlines, .. } => {
-            render_inlines_plain(inlines)
+            render_inlines_plain(inlines, depth)
         }
         ContentBlock::List {
             ordered,
@@ -861,7 +874,7 @@ fn render_block_plain(block: &ContentBlock) -> String {
             .iter()
             .enumerate()
             .map(|(i, item)| {
-                let body = render_plain_fallback(item);
+                let body = render_blocks_plain(item, depth + 1);
                 if *ordered {
                     format!("{}. {body}", start.saturating_add(i as u32))
                 } else {
@@ -870,7 +883,7 @@ fn render_block_plain(block: &ContentBlock) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        ContentBlock::BlockQuote { blocks } => render_plain_fallback(blocks)
+        ContentBlock::BlockQuote { blocks } => render_blocks_plain(blocks, depth + 1)
             .lines()
             .map(|line| format!("> {line}"))
             .collect::<Vec<_>>()
@@ -899,7 +912,7 @@ fn render_block_plain(block: &ContentBlock) -> String {
             }
             label
         }
-        ContentBlock::Card { card } => render_card_plain(card),
+        ContentBlock::Card { card } => render_card_plain(card, depth + 1),
         ContentBlock::ForwardedBundle { bundle } => {
             let mut lines = Vec::new();
             let header = match &bundle.title {
@@ -926,7 +939,7 @@ fn render_block_plain(block: &ContentBlock) -> String {
             }
             parts.join(" — ")
         }
-        ContentBlock::Footer { inlines } => render_inlines_plain(inlines),
+        ContentBlock::Footer { inlines } => render_inlines_plain(inlines, depth),
         ContentBlock::Unsupported { unsupported } => {
             let mut parts = Vec::new();
             if let Some(t) = unsupported
@@ -960,7 +973,10 @@ fn render_block_plain(block: &ContentBlock) -> String {
     }
 }
 
-fn render_card_plain(card: &SemanticCard) -> String {
+fn render_card_plain(card: &SemanticCard, depth: usize) -> String {
+    if depth > MAX_CONTENT_NESTING_DEPTH {
+        return String::new();
+    }
     let mut lines = Vec::new();
     if let Some(h) = &card.header {
         if let Some(sub) = h.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -969,7 +985,7 @@ fn render_card_plain(card: &SemanticCard) -> String {
             lines.push(h.title.clone());
         }
     }
-    let body = render_plain_fallback(&card.body);
+    let body = render_blocks_plain(&card.body, depth + 1);
     if !body.is_empty() {
         lines.push(body);
     }
@@ -977,7 +993,7 @@ fn render_card_plain(card: &SemanticCard) -> String {
         lines.push(format!("{}: {}", field.label, field.value));
     }
     if let Some(footer) = &card.footer {
-        let f = render_inlines_plain(footer);
+        let f = render_inlines_plain(footer, depth + 1);
         if !f.is_empty() {
             lines.push(f);
         }
@@ -985,13 +1001,16 @@ fn render_card_plain(card: &SemanticCard) -> String {
     lines.join("\n")
 }
 
-fn render_inlines_plain(inlines: &[InlineNode]) -> String {
+fn render_inlines_plain(inlines: &[InlineNode], depth: usize) -> String {
+    if depth > MAX_CONTENT_NESTING_DEPTH {
+        return String::new();
+    }
     let mut out = String::new();
     for node in inlines {
         match node {
             InlineNode::Text { text } => out.push_str(text),
             InlineNode::Styled { flags, children } => {
-                let inner = render_inlines_plain(children);
+                let inner = render_inlines_plain(children, depth + 1);
                 if flags.strike {
                     out.push_str("~~");
                     out.push_str(&inner);
@@ -1005,7 +1024,7 @@ fn render_inlines_plain(inlines: &[InlineNode]) -> String {
                 }
             }
             InlineNode::Link { url, label } => {
-                let text = render_inlines_plain(label);
+                let text = render_inlines_plain(label, depth + 1);
                 if text.is_empty() || text == *url {
                     out.push_str(url);
                 } else {
@@ -1110,5 +1129,49 @@ mod tests {
             ContentProvenance::default(),
         );
         assert_eq!(bad_forward.validate(), Err(ContentViolation::EmptyContent));
+    }
+
+    #[test]
+    fn render_plain_fallback_bounds_recursion_on_deep_blocks_and_inlines() {
+        // Construct deeply nested untrusted blocks and inlines far beyond MAX_CONTENT_NESTING_DEPTH
+        // to prove rendering terminates cleanly without stack overflow.
+        let mut block = ContentBlock::Paragraph {
+            inlines: vec![InlineNode::text("unreachable-leaf")],
+        };
+        for _ in 0..256 {
+            block = ContentBlock::BlockQuote {
+                blocks: vec![block],
+            };
+        }
+        let rendered_blocks = render_plain_fallback(&[block]);
+        assert!(!rendered_blocks.contains("unreachable-leaf"));
+
+        let mut list_block = ContentBlock::Paragraph {
+            inlines: vec![InlineNode::text("deep-list-leaf")],
+        };
+        for _ in 0..256 {
+            list_block = ContentBlock::List {
+                ordered: false,
+                start: 1,
+                items: vec![vec![list_block]],
+            };
+        }
+        let rendered_lists = render_plain_fallback(&[list_block]);
+        assert!(!rendered_lists.contains("deep-list-leaf"));
+
+        let mut inline = InlineNode::text("deep-inline-leaf");
+        for _ in 0..256 {
+            inline = InlineNode::Styled {
+                flags: TextStyleFlags {
+                    bold: true,
+                    ..TextStyleFlags::default()
+                },
+                children: vec![inline],
+            };
+        }
+        let rendered_inlines = render_plain_fallback(&[ContentBlock::Paragraph {
+            inlines: vec![inline],
+        }]);
+        assert!(!rendered_inlines.contains("deep-inline-leaf"));
     }
 }

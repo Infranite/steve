@@ -11,8 +11,8 @@
 //! - the organization is linked with a `works_at` job when the person has none yet.
 //!
 //! Every change of a person goes through a revision whose `after` carries `"source": "sync"`, so the
-//! change log tells it from your own edits. [`tenant_org`] maps a provider's organization key
-//! (Feishu `tenant_key`, handle family `feishu_tenant`) to an organization party.
+//! change log tells it from your own edits. [`tenant_org_in_system`] maps a provider's organization
+//! key (`tenant_key`) to an organization party.
 
 use std::sync::Arc;
 
@@ -30,33 +30,65 @@ use crate::contacts::repo::{NewParty, PARTY, Party, PartyPatch};
 use crate::contacts::service::ensure_self_org;
 use crate::{ApiError, ApiResult};
 
-/// The accounts system of legacy Feishu organization keys (`tenant_key`).
-pub const TENANT_SYSTEM: &str = "feishu_tenant";
+/// Built-in adapter tenant system id used only by the pre-v2 [`tenant_org`] helper;
+/// `channel.v2` plugins always call [`tenant_org_in_system`] with [`CHANNEL_TENANT_SYSTEM`] and
+/// plugin-reported provenance labels.
+const LEGACY_FEISHU_TENANT_SYSTEM: &str = "feishu_tenant";
 /// The platform-agnostic accounts system for `channel.v2` enterprise organization tenants.
 pub const CHANNEL_TENANT_SYSTEM: &str = "channel_tenant";
 /// The name of an external organization nothing names yet, before the space it was seen in.
 pub const EXTERNAL_ORG: &str = "外部组织";
+/// Default provenance label for directory-synced email accounts when no plugin label is supplied.
+const DEFAULT_DIRECTORY_SOURCE_LABEL: &str = "目录同步";
+/// Maximum byte length of a validated opaque avatar asset ID (mirrors `MAX_OPAQUE_ID_BYTES`).
+const MAX_AVATAR_ASSET_ID_BYTES: usize = 256;
+/// Reserved Hub-internal ID prefix refused on remote identifiers.
+const HUB_INTERNAL_ID_PREFIX: &str = "fp:";
+
+/// Validated opaque `channel.v2` avatar asset reference served exclusively through the same-origin
+/// Hub proxy `/api/parties/{id}/avatar` (never a raw external third-party URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvatarAsset {
+    pub asset_id: String,
+    pub connection_id: String,
+    pub space_id: Option<String>,
+}
+
+fn is_valid_avatar_asset_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_AVATAR_ASSET_ID_BYTES
+        && !value.starts_with(HUB_INTERNAL_ID_PREFIX)
+        && value != "."
+        && value != ".."
+        && value.bytes().all(|b| b >= 0x20 && b != 0x7f)
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+}
 
 /// What a provider told about one account.
 #[derive(Debug, Clone, Default)]
 pub struct Enrichment {
     pub name: Option<String>,
-    /// More handles of the same identity (Feishu: the `union_id`, valid everywhere, and the `open_id`
-    /// of one app, valid under its connection).
+    /// More handles of the same identity (e.g. a cross-app union id and a connection-scoped id).
     pub handles: Vec<ExtraHandle>,
     pub email: Option<String>,
+    /// Legacy non-v2 HTTPS avatar URL. `channel.v2` (`ext_ws`) accounts MUST use [`Self::avatar_asset`]
+    /// and leave this `None`.
     pub avatar_url: Option<String>,
-    /// The organization party the person belongs to ([`tenant_org`]).
+    /// Validated `channel.v2` opaque avatar asset reference proxied via `/api/parties/{id}/avatar`.
+    pub avatar_asset: Option<AvatarAsset>,
+    /// The organization party the person belongs to ([`tenant_org_in_system`]).
     pub org_id: Option<String>,
     /// Department path at that organization (“基础架构 / 存储 / NoSQL”).
     pub dept: Option<String>,
-    /// Job title at that organization (Feishu `job_title`).
+    /// Job title at that organization.
     pub title: Option<String>,
     /// Found in the own organization's directory (`source = sync`); otherwise the name came from a
     /// chat (`source = chat`).
     pub directory: bool,
-    /// Optional provenance label for newly added cross-app email accounts (defaults to generic
-    /// directory sync when omitted).
+    /// Optional provenance label reported by the plugin/connector for newly added email accounts
+    /// (defaults to generic directory sync when omitted).
     pub source_label: Option<String>,
 }
 
@@ -305,10 +337,39 @@ impl Enriching<'_, '_> {
             }
             let mine_unconfirmed = party.contact_kind.as_deref() == Some("unconfirmed");
             let theirs_unconfirmed = op.contact_kind.as_deref() == Some("unconfirmed");
+            // Never auto-merge into or out of owner "me": unconfirmed external evidence hitting
+            // "me" MUST go through a human-approved `party_merge` proposal (`identify::propose_if_me`)
+            // rather than silently escalating an external handle into owner privileges.
+            if party.is_me() || op.is_me() {
+                if mine_unconfirmed && !party.is_me() && op.is_me() {
+                    let mut candidate_handles: Vec<&str> =
+                        e.handles.iter().map(|h| h.handle.as_str()).collect();
+                    if let Some(mail) = e.email.as_deref() {
+                        candidate_handles.push(mail);
+                    }
+                    let proposed = super::identify::propose_if_me(
+                        tx,
+                        ws,
+                        &party.id,
+                        &op.id,
+                        &acc.id,
+                        e.name.as_deref(),
+                        &candidate_handles,
+                    )?;
+                    if proposed.is_none() {
+                        let reason =
+                            format!("外部账号与「{}」存在相同标识，需确认是否为同一人", op.name);
+                        let _ = super::identify::propose_merge_into_me(
+                            tx, ws, &party.id, &op.id, &acc.id, &reason,
+                        )?;
+                    }
+                }
+                continue;
+            }
             // the unconfirmed one goes into the known one; two known people are for you to judge
-            let (from, into) = if mine_unconfirmed && !party.is_me() {
+            let (from, into) = if mine_unconfirmed {
                 (party.id.clone(), op.id.clone())
-            } else if theirs_unconfirmed && !op.is_me() {
+            } else if theirs_unconfirmed {
                 (op.id.clone(), party.id.clone())
             } else {
                 continue;
@@ -316,7 +377,7 @@ impl Enriching<'_, '_> {
             if !viewer.sees(&op.visibility, &op.created_by) {
                 continue;
             }
-            crate::contacts::merge::merge_tx(tx, hooks, &viewer, actor, &from, &into)?;
+            crate::contacts::merge::merge_tx(tx, hooks, viewer, actor, &from, &into)?;
             out.merged_into = Some(into.clone());
             *party = tx
                 .contacts()
@@ -375,7 +436,7 @@ impl Enriching<'_, '_> {
             out.promoted = true;
         }
         if !after.is_empty() {
-            revise(tx, &party, &patch, before, after, actor)?;
+            revise(tx, party, &patch, before, after, actor)?;
             if out.promoted {
                 let src = if e.directory { "sync" } else { "chat" };
                 tx.contacts().set_source(&party.id, src)?;
@@ -388,7 +449,41 @@ impl Enriching<'_, '_> {
     fn avatar(&mut self, party: &Party) -> ApiResult<()> {
         let tx = &mut *self.tx;
         let e = self.enrichment;
-        // 3. avatar, when the person has none
+        // 3. avatar: `channel.v2` validated opaque `avatar_asset` is persisted with the same-origin
+        // Hub proxy URL `/api/parties/{id}/avatar` (never a raw third-party URL).
+        if let Some(asset) = e.avatar_asset.as_ref().filter(|a| {
+            is_valid_avatar_asset_id(a.asset_id.trim()) && !a.connection_id.trim().is_empty()
+        }) {
+            let asset_id = asset.asset_id.trim();
+            let connection_id = asset.connection_id.trim();
+            let space_id = asset
+                .space_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let proxy_url = format!("/api/parties/{}/avatar", party.id);
+            let mut av = party.avatar.as_object().cloned().unwrap_or_default();
+            let needs_update = av.get("asset_id").and_then(Value::as_str) != Some(asset_id)
+                || av.get("connection_id").and_then(Value::as_str) != Some(connection_id)
+                || av.get("url").and_then(Value::as_str) != Some(proxy_url.as_str())
+                || (space_id.is_some() && av.get("space_id").and_then(Value::as_str) != space_id);
+            if needs_update {
+                av.insert("asset_id".into(), json!(asset_id));
+                av.insert("connection_id".into(), json!(connection_id));
+                if let Some(sid) = space_id {
+                    av.insert("space_id".into(), json!(sid));
+                }
+                av.insert("url".into(), json!(proxy_url));
+                tx.contacts().set_avatar(&party.id, &Value::Object(av))?;
+            }
+            return Ok(());
+        }
+        // Defense-in-depth: `channel.v2` (`ext_ws`) accounts must never persist external
+        // third-party `avatar_url` values into `parties.avatar["url"]`.
+        if self.system.id == "ext_ws" {
+            return Ok(());
+        }
+        // Non-v2 built-in adapters: keep https avatar when the person has none yet.
         if let Some(url) = e
             .avatar_url
             .as_deref()
@@ -492,7 +587,7 @@ impl Enriching<'_, '_> {
             {
                 svc::record(
                     tx,
-                    &viewer,
+                    viewer,
                     actor,
                     &Record {
                         system_id: ms.id.clone(),
@@ -510,7 +605,7 @@ impl Enriching<'_, '_> {
                         source_label: e
                             .source_label
                             .clone()
-                            .unwrap_or_else(|| "飞书通讯录".into()),
+                            .unwrap_or_else(|| DEFAULT_DIRECTORY_SOURCE_LABEL.into()),
                     },
                 )?;
                 out.email_added = true;
@@ -595,16 +690,16 @@ pub struct TenantHint {
 /// by a real one later, a name you gave is kept.
 pub fn tenant_org(tx: &mut W<'_>, ws: &str, actor: &str, t: &TenantHint) -> ApiResult<String> {
     let source_label = if t.own {
-        "本公司的飞书租户"
+        "本公司组织租户"
     } else {
-        "飞书外部租户"
+        "外部组织租户"
     };
     tenant_org_in_system(
         tx,
         ws,
         actor,
-        TENANT_SYSTEM,
-        "飞书租户",
+        LEGACY_FEISHU_TENANT_SYSTEM,
+        "组织租户",
         source_label,
         t,
         &[],
@@ -679,27 +774,38 @@ pub fn tenant_org_in_system(
     } else {
         let org = if t.own {
             let o = ensure_self_org(tx, ws, actor)?;
-            if let Some(n) = &name
-                && o.name != *n
-                && placeholder(tx, ws, &o)?
-            {
-                let mut before = Map::new();
-                let mut after = Map::new();
-                before.insert("name".into(), json!(o.name));
-                after.insert("name".into(), json!(n));
-                revise(
-                    tx,
-                    &o,
-                    &PartyPatch {
-                        name: Some(n.clone()),
-                        ..PartyPatch::default()
-                    },
-                    before,
-                    after,
-                    actor,
-                )?;
+            // S6: If another enterprise tenant in this system is already bound to the workspace's
+            // self-org, keep this distinct enterprise tenant on its own org party rather than
+            // collapsing two companies into one org and mixing their domains/names.
+            let self_org_taken_by_other_tenant = Accounts(tx)
+                .of_party(ws, &o.id)?
+                .iter()
+                .any(|a| a.system_id == system.id && a.handle != key);
+            if self_org_taken_by_other_tenant {
+                new_external_tenant(tx, ws, actor, key, t, &name)?
+            } else {
+                if let Some(n) = &name
+                    && o.name != *n
+                    && placeholder(tx, ws, &o)?
+                {
+                    let mut before = Map::new();
+                    let mut after = Map::new();
+                    before.insert("name".into(), json!(o.name));
+                    after.insert("name".into(), json!(n));
+                    revise(
+                        tx,
+                        &o,
+                        &PartyPatch {
+                            name: Some(n.clone()),
+                            ..PartyPatch::default()
+                        },
+                        before,
+                        after,
+                        actor,
+                    )?;
+                }
+                o
             }
-            o
         } else {
             new_external_tenant(tx, ws, actor, key, t, &name)?
         };
@@ -729,10 +835,32 @@ pub fn tenant_org_in_system(
         let mut changed = false;
         for raw in verified_domains {
             let d = raw.trim().to_ascii_lowercase();
-            if !d.is_empty() && !merged.iter().any(|existing| existing == &d) {
-                merged.push(d);
-                changed = true;
+            if !steve_store::Contacts::is_valid_domain(&d) {
+                tracing::warn!(
+                    ws,
+                    org_id,
+                    domain = %d,
+                    "tenant_org: skipping malformed verified domain"
+                );
+                continue;
             }
+            if merged.iter().any(|existing| existing == &d) {
+                continue;
+            }
+            if let Some(owner) = tx.contacts().domain_owner(ws, &d)?
+                && owner != org_id
+            {
+                tracing::warn!(
+                    ws,
+                    org_id,
+                    existing_owner = %owner,
+                    domain = %d,
+                    "tenant_org: skipping verified domain already owned by another org"
+                );
+                continue;
+            }
+            merged.push(d);
+            changed = true;
         }
         if changed {
             tx.contacts().set_domains(ws, &org_id, &merged)?;
@@ -820,5 +948,266 @@ mod tests {
         assert!(!is_opaque_handle("phone", "+8613800138000"));
         assert!(!is_opaque_handle("github_user", "linyuan"));
         assert!(!is_opaque_handle("card", "•••• 4821"));
+    }
+
+    #[test]
+    fn enrich_never_auto_merges_unconfirmed_contact_into_me_and_opens_proposal() {
+        use super::{CHANNEL_TENANT_SYSTEM, Enrichment, TenantHint, enrich, tenant_org_in_system};
+        use crate::accounts::identify::{Hints, identify};
+        use crate::accounts::service::{Record, ensure_seeds, own_system, record};
+        use crate::accounts::{self, ports};
+        use crate::contacts::merge::{merge_tx, merge_tx_confirmed};
+        use crate::testkit::{ME, TestEnv, WS, caller};
+        use steve_store::{Accounts, MergeProposals, Systems};
+
+        let env = TestEnv::new(|_| {});
+        let store = env.store();
+        let p = ports();
+        let viewer = steve_store::base::Viewer::bare(WS, ME);
+
+        let (me_id, ext_acc_id, ext_party_id) = store
+            .write(|tx| -> crate::ApiResult<(String, String, String)> {
+                ensure_seeds(tx, WS)?;
+                Systems(tx).upsert_declared(
+                    "ext_ws",
+                    "Channel",
+                    "channel_v2",
+                    steve_store::now(),
+                )?;
+                let me = crate::contacts::service::ensure_base(tx, &caller(WS, ME))?;
+                let mail_sys = own_system(tx, WS, "mail")?;
+                record(
+                    tx,
+                    &viewer,
+                    ME,
+                    &Record {
+                        system_id: mail_sys.id,
+                        party_id: me.id.clone(),
+                        kind: "work_email".into(),
+                        handle: "ada@example.test".into(),
+                        display_name: me.name.clone(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "manual".into(),
+                        source_label: "手动".into(),
+                    },
+                )?;
+                let identified = identify(
+                    tx,
+                    WS,
+                    ME,
+                    "ext_ws",
+                    "tenant-a:id:peer_colleague",
+                    &Hints {
+                        display_name: Some("Peer Colleague".into()),
+                        ..Hints::default()
+                    },
+                )?;
+                Ok((me.id, identified.account_id, identified.party_id))
+            })
+            .unwrap();
+
+        assert_ne!(ext_party_id, me_id);
+
+        // Unconfirmed external contact reporting owner's email MUST NOT merge into "me".
+        let res = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &ext_acc_id,
+                    &Enrichment {
+                        name: Some("Peer Colleague".into()),
+                        email: Some("ada@example.test".into()),
+                        directory: true,
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+
+        assert_eq!(res.merged_into, None, "must never auto-merge into owner me");
+        assert_eq!(res.party_id, ext_party_id);
+
+        store
+            .read(|r| -> steve_store::Result<()> {
+                let acc = Accounts(r).get(&ext_acc_id)?.unwrap();
+                assert_eq!(
+                    acc.party_id, ext_party_id,
+                    "external handle must remain on its own party, not owner me"
+                );
+                let proposals = MergeProposals(r).pending(WS)?;
+                assert!(
+                    proposals
+                        .iter()
+                        .any(|mp| mp.from == ext_party_id && mp.into == me_id),
+                    "collision with owner me must open a party_merge proposal"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // Defense-in-depth: unconfirmed `merge_tx` rejects `into.is_me()`, while confirmed path succeeds.
+        let unconfirmed_err = store
+            .write(|tx| merge_tx(tx, &p.hooks, &viewer, ME, &ext_party_id, &me_id))
+            .expect_err("merge_tx must reject merging into me");
+        assert!(
+            unconfirmed_err.to_string().contains("确认")
+                || unconfirmed_err.to_string().contains("confirmation")
+        );
+
+        let mg_id = store
+            .write(|tx| merge_tx_confirmed(tx, &p.hooks, &viewer, ME, &ext_party_id, &me_id))
+            .expect("merge_tx_confirmed allows explicit confirmed merge into me");
+        assert!(mg_id.starts_with("mg_"));
+
+        // Verify tenant_org_in_system B8 (org_domains conflict protection) and S6 (multi-enterprise isolation).
+        let (org_a, org_b) = store
+            .write(|tx| -> crate::ApiResult<(String, String)> {
+                let a = tenant_org_in_system(
+                    tx,
+                    WS,
+                    ME,
+                    CHANNEL_TENANT_SYSTEM,
+                    "Channel Org",
+                    "Channel Org",
+                    &TenantHint {
+                        key: "tenant_a".into(),
+                        own: true,
+                        name: Some("Alpha Corp".into()),
+                        seen_in: None,
+                    },
+                    &["alpha.example".into(), "bad domain!".into()],
+                )?;
+                let b = tenant_org_in_system(
+                    tx,
+                    WS,
+                    ME,
+                    CHANNEL_TENANT_SYSTEM,
+                    "Channel Org",
+                    "Channel Org",
+                    &TenantHint {
+                        key: "tenant_b".into(),
+                        own: true,
+                        name: Some("Beta Corp".into()),
+                        seen_in: None,
+                    },
+                    &["alpha.example".into(), "beta.example".into()],
+                )?;
+                Ok((a, b))
+            })
+            .unwrap();
+
+        assert_ne!(
+            org_a, org_b,
+            "second enterprise tenant must not collide onto self-org"
+        );
+        store
+            .read(|r| -> steve_store::Result<()> {
+                assert_eq!(r.contacts().domains(WS, &org_a)?, vec!["alpha.example"]);
+                assert_eq!(r.contacts().domains(WS, &org_b)?, vec!["beta.example"]);
+                Ok(())
+            })
+            .unwrap();
+
+        // Direct `set_domains` conflict must NOT wipe org_b's existing domains.
+        let conflict = store.write(|tx| -> steve_store::Result<()> {
+            tx.contacts()
+                .set_domains(WS, &org_b, &["beta.example".into(), "alpha.example".into()])
+        });
+        assert!(
+            conflict.is_err(),
+            "set_domains must reject cross-org domain conflict"
+        );
+        store
+            .read(|r| -> steve_store::Result<()> {
+                assert_eq!(
+                    r.contacts().domains(WS, &org_b)?,
+                    vec!["beta.example"],
+                    "org_b's existing domains must remain intact after rejected conflict"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // B6: `ext_ws` enrichment persists validated avatar_asset proxy URL and ignores external URLs.
+        let (v2_acc, v2_party) = store
+            .write(|tx| -> crate::ApiResult<(String, String)> {
+                let id = identify(
+                    tx,
+                    WS,
+                    ME,
+                    "ext_ws",
+                    "tenant-a:id:u_avatar",
+                    &Hints::default(),
+                )?;
+                Ok((id.account_id, id.party_id))
+            })
+            .unwrap();
+        store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &v2_acc,
+                    &Enrichment {
+                        avatar_url: Some("https://evil.example/tracker.png".into()),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        store
+            .read(|r| -> steve_store::Result<()> {
+                let party = r.contacts().party(&v2_party)?.unwrap();
+                assert!(
+                    party.avatar.get("url").is_none(),
+                    "ext_ws must never persist raw external avatar_url"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &v2_acc,
+                    &Enrichment {
+                        avatar_asset: Some(accounts::AvatarAsset {
+                            asset_id: "img_asset_1".into(),
+                            connection_id: "con_v2_1".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        store
+            .read(|r| -> steve_store::Result<()> {
+                let party = r.contacts().party(&v2_party)?.unwrap();
+                assert_eq!(
+                    party.avatar.get("url").and_then(|v| v.as_str()),
+                    Some(format!("/api/parties/{v2_party}/avatar").as_str())
+                );
+                assert_eq!(
+                    party.avatar.get("asset_id").and_then(|v| v.as_str()),
+                    Some("img_asset_1")
+                );
+                assert_eq!(
+                    party.avatar.get("connection_id").and_then(|v| v.as_str()),
+                    Some("con_v2_1")
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }
