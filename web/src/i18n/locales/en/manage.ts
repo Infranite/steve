@@ -815,6 +815,7 @@ export default {
       plugin_companion_crash: "Plugin companion crashed",
       permission_policy_set: "Workspace approval policy changed",
       preauthorized_public_repo_push: "Pre-authorized: pushed branch to public repo and opened PR",
+      preauthorized_public_repo_push_pr_failed: "Pre-authorized: pushed branch to public repo (opening PR failed)",
       preauthorized_plugin_repo_merge: "Pre-authorized: merged plugin repo PR",
       preauthorized_plugin_install: "Pre-authorized: installed plugin from configured store",
       schedule_create: "Schedule added",

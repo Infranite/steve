@@ -821,14 +821,16 @@ async fn open_pr(
                     awaiting_approval: false,
                 });
             }
-            Err(f) => {
-                metrics::counter!(
-                    "steve_preauthorized_actions_total",
-                    "class" => PreauthorizedActionClass::PublicRepoPush.as_str(),
-                    "outcome" => "failed",
-                )
-                .increment(1);
-                return Err(format!("Failed to push branch and open PR: {f}"));
+            Err(err) => {
+                if !err.pushed_and_traced {
+                    metrics::counter!(
+                        "steve_preauthorized_actions_total",
+                        "class" => PreauthorizedActionClass::PublicRepoPush.as_str(),
+                        "outcome" => "failed",
+                    )
+                    .increment(1);
+                }
+                return Err(format!("Failed to push branch and open PR: {}", err.fail));
             }
         }
     }

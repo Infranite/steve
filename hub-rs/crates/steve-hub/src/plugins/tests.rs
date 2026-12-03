@@ -4605,6 +4605,123 @@ cat >/dev/null
     p.stop_all().await;
 }
 
+struct PreauthTestEnv {
+    _home: tempfile::TempDir,
+    store: steve_store::Store,
+    plugins: Plugins,
+    modules: Modules,
+    domain: Arc<crate::wire::core::CoreDomain>,
+    owner: Caller,
+    member: Caller,
+    store_id: String,
+    item_id: String,
+}
+
+fn setup_preauth_plugin_test(
+    versions: &[(&str, &[u8])],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = PreauthTestEnv> + Send>> {
+    let owned: Vec<(String, Vec<u8>)> = versions
+        .iter()
+        .map(|(v, b)| ((*v).to_owned(), b.to_vec()))
+        .collect();
+    Box::pin(async move {
+        let home = tempfile::tempdir().unwrap();
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(v, b)| (v.as_str(), b.as_slice()))
+            .collect();
+        let dir = library_with_versions(home.path(), "local-store", &refs);
+        let store = test_store(home.path());
+        store
+            .write(|w| {
+                steve_store::UserRows(w)
+                    .insert("owner", "default", "owner", "Owner", "owner", 1)?;
+                steve_store::UserRows(w)
+                    .insert("member", "default", "member", "Member", "member", 1)?;
+                steve_store::Members::new(w).add("default", "owner", "owner", 1)?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        let vault = test_vault(home.path(), &store);
+        let plugins = Plugins::new(
+            &home.path().join("steve"),
+            Some("off".into()),
+            store.clone(),
+            vault,
+        )
+        .unwrap();
+        let owner = Caller {
+            ws: "default".into(),
+            me: "owner".into(),
+        };
+        let member = Caller {
+            ws: "default".into(),
+            me: "member".into(),
+        };
+        let added = plugins
+            .add_store(&owner, &dir.display().to_string(), None)
+            .await
+            .unwrap();
+        let store_id = added.id.clone();
+
+        let mut registry = steve_modules::Registry::new();
+        let slot = mcp::register(&mut registry);
+        slot.bind(plugins.clone());
+        struct NoGateway;
+        #[async_trait::async_trait]
+        impl steve_modules::Gateway for NoGateway {
+            async fn run(
+                &self,
+                _: steve_modules::Tier,
+                _: &str,
+                _: Duration,
+            ) -> std::result::Result<steve_modules::GatewayOut, steve_modules::gateway::GatewayError>
+            {
+                Err(steve_modules::gateway::GatewayError::Other(
+                    "no gateway in test".into(),
+                ))
+            }
+        }
+        let modules = Modules::new(store.clone(), Arc::new(NoGateway), registry);
+        let hub_home = home.path().join("hub-test");
+        let cfg = crate::config::Config::from_vars(|k| match k {
+            "STEVE_HOME" => Some(hub_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let domain = crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+
+        let tag = store.tags().kinds("default").unwrap().remove(0).id;
+        let item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Install plugin from configured store".into(),
+                    goal: "Install echo plugin".into(),
+                    tags: vec![tag],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("item created");
+        PreauthTestEnv {
+            _home: home,
+            store,
+            plugins,
+            modules,
+            domain,
+            owner,
+            member,
+            store_id,
+            item_id: item.id,
+        }
+    })
+}
+
 /// Issue #946: `steve_plugin_install` runs directly from an already-configured store when
 /// `preauthorized.plugin_install` is on (default), leaves a visible pre-authorization trace on the
 /// item timeline + audit log, refuses unconfigured stores and closed items, and restores an
@@ -4614,96 +4731,26 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
     use steve_modules::contacts::mcp::McpCx;
     use steve_types::{ApprovalMode, PREAUTHORIZED_APPROVAL_ACTOR, RoutinePreauthorizations};
 
-    let home = tempfile::tempdir().unwrap();
-    let dir = library_with_versions(
-        home.path(),
-        "local-store",
-        &[
-            ("0.2.0", b"#!/bin/sh\ncat\n"),
-            ("0.1.0", b"#!/bin/sh\ncat\n"),
-        ],
-    );
-    let store = test_store(home.path());
-    store
-        .write(|w| {
-            steve_store::UserRows(w).insert("owner", "default", "owner", "Owner", "owner", 1)?;
-            steve_store::UserRows(w)
-                .insert("member", "default", "member", "Member", "member", 1)?;
-            steve_store::Members::new(w).add("default", "owner", "owner", 1)?;
-            Ok::<_, steve_store::StoreError>(())
-        })
-        .unwrap();
-    let vault = test_vault(home.path(), &store);
-    let p = Plugins::new(
-        &home.path().join("steve"),
-        Some("off".into()),
-        store.clone(),
-        vault,
-    )
-    .unwrap();
-    let owner = Caller {
-        ws: "default".into(),
-        me: "owner".into(),
-    };
-    let member = Caller {
-        ws: "default".into(),
-        me: "member".into(),
-    };
-    let added = p
-        .add_store(&owner, &dir.display().to_string(), None)
-        .await
-        .unwrap();
-    let store_id = added.id.clone();
-
-    let mut registry = steve_modules::Registry::new();
-    let slot = mcp::register(&mut registry);
-    slot.bind(p.clone());
-    struct NoGateway;
-    #[async_trait::async_trait]
-    impl steve_modules::Gateway for NoGateway {
-        async fn run(
-            &self,
-            _: steve_modules::Tier,
-            _: &str,
-            _: Duration,
-        ) -> std::result::Result<steve_modules::GatewayOut, steve_modules::gateway::GatewayError>
-        {
-            Err(steve_modules::gateway::GatewayError::Other(
-                "no gateway in test".into(),
-            ))
-        }
-    }
-    let modules = Modules::new(store.clone(), Arc::new(NoGateway), registry);
-    let hub_home = home.path().join("hub-test");
-    let cfg = crate::config::Config::from_vars(|k| match k {
-        "STEVE_HOME" => Some(hub_home.display().to_string()),
-        _ => None,
-    })
-    .unwrap();
-    let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
-        Default::default(),
-    )));
-    let domain = crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
-
-    let tag = store.tags().kinds("default").unwrap().remove(0).id;
-    let item = store
-        .items()
-        .create(
-            "default",
-            &steve_store::NewItem {
-                title: "Install plugin from configured store".into(),
-                goal: "Install echo plugin".into(),
-                tags: vec![tag],
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .expect("item created");
+    let PreauthTestEnv {
+        _home,
+        store,
+        plugins: p,
+        modules,
+        domain,
+        owner,
+        member,
+        store_id,
+        item_id,
+    } = setup_preauth_plugin_test(&[
+        ("0.2.0", b"#!/bin/sh\ncat\n"),
+        ("0.1.0", b"#!/bin/sh\ncat\n"),
+    ])
+    .await;
     let cx = McpCx {
         ws: "default".into(),
         user: "owner".into(),
         bot_id: "steve".into(),
-        item_id: Some(item.id.clone()),
+        item_id: Some(item_id.clone()),
         session_id: Some("ses_plug".into()),
     };
 
@@ -4734,7 +4781,7 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
             .all(|d| d.subject_type != mcp::SUBJECT_TYPE),
         "no plugin_install decision card may be opened when pre-authorized"
     );
-    let tl = store.timeline().list(&item.id).unwrap();
+    let tl = store.timeline().list(&item_id).unwrap();
     let trace = tl
         .iter()
         .find(|e| e.code.as_deref() == Some("preauthorized.plugin_install"))
@@ -4846,7 +4893,7 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
         .read(|r| steve_store::plugin_install_effects::get_status(r, &dec.id))
         .unwrap();
     assert_eq!(after_drain, Some(("done".to_owned(), 1, None)));
-    let tl_after_approve = store.timeline().list(&item.id).unwrap();
+    let tl_after_approve = store.timeline().list(&item_id).unwrap();
     let approved_count = tl_after_approve
         .iter()
         .filter(|e| e.code.as_deref() == Some(mcp::TIMELINE_APPROVED))
@@ -4870,7 +4917,7 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
     assert_eq!(
         store
             .timeline()
-            .list(&item.id)
+            .list(&item_id)
             .unwrap()
             .iter()
             .filter(|e| e.code.as_deref() == Some(mcp::TIMELINE_APPROVED))
@@ -4915,7 +4962,7 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
     assert!(
         store
             .timeline()
-            .list(&item.id)
+            .list(&item_id)
             .unwrap()
             .iter()
             .any(|e| e.code.as_deref() == Some(mcp::TIMELINE_FAILED)),
@@ -4923,7 +4970,7 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
     );
 
     // 4. Closed item is refused even after re-enabling plugin_install.
-    let fresh = store.items().get(&item.id).unwrap().unwrap();
+    let fresh = store.items().get(&item_id).unwrap().unwrap();
     store
         .write(|w| {
             steve_store::approval::set(
@@ -4976,6 +5023,237 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
     .await
     .expect_err("non-sole-owner workspace must be refused");
     assert!(err.contains("sole instance owner"), "{err}");
+
+    p.stop_all().await;
+}
+
+/// Gate #958 (B5): interrupted `running` `plugin_install_effects` recover immediately on startup
+/// regardless of elapsed time, owner denials settle cleanly without side effects, and crash-looped
+/// retries are bounded by `MAX_PLUGIN_INSTALL_ATTEMPTS`.
+#[tokio::test]
+async fn plugin_install_effects_recover_interrupted_running_on_restart_and_cap_retries() {
+    use steve_modules::contacts::mcp::McpCx;
+    use steve_types::{ApprovalMode, RoutinePreauthorizations};
+
+    let PreauthTestEnv {
+        _home,
+        store,
+        plugins: p,
+        modules,
+        domain,
+        owner,
+        member: _,
+        store_id,
+        item_id,
+    } = setup_preauth_plugin_test(&[
+        ("0.2.0", b"#!/bin/sh\ncat\n"),
+        ("0.1.0", b"#!/bin/sh\ncat\n"),
+    ])
+    .await;
+    p.install(&owner, &store_id, "echo", Some("0.1.0"))
+        .await
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::approval::set(
+                w,
+                "default",
+                "owner",
+                0,
+                ApprovalMode::Ask,
+                RoutinePreauthorizations {
+                    public_repo_push: true,
+                    plugin_repo_merge: true,
+                    plugin_install: false,
+                },
+            )
+        })
+        .unwrap();
+    let cx = McpCx {
+        ws: "default".into(),
+        user: "owner".into(),
+        bot_id: "steve".into(),
+        item_id: Some(item_id.clone()),
+        session_id: Some("ses_plug_rec".into()),
+    };
+
+    // 1. Simulate a Hub crash mid-install (`state = "running"`, 0ms elapsed) and verify immediate
+    //    startup recovery finishes the upgrade cleanly on restart.
+    let out1 = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.2.0"}),
+    )
+    .await
+    .unwrap();
+    assert!(out1.awaiting_approval);
+    let dec1 = store
+        .decisions()
+        .open("default")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == mcp::SUBJECT_TYPE)
+        .unwrap();
+    steve_modules::decisions::dispatch(&modules, &owner, &dec1.id, "yes", "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .write(|tx| steve_store::plugin_install_effects::claim(
+                tx,
+                &dec1.id,
+                steve_store::now()
+            ))
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        store
+            .read(|r| steve_store::plugin_install_effects::get_status(r, &dec1.id))
+            .unwrap(),
+        Some(("running".to_owned(), 1, None))
+    );
+    let recovered = mcp::recover_and_drain_decisions(&p, &store, &domain.core).await;
+    assert_eq!(recovered, 1);
+    assert_eq!(
+        store
+            .read(|r| steve_store::plugin_install_effects::get_status(r, &dec1.id))
+            .unwrap(),
+        Some(("done".to_owned(), 2, None))
+    );
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0"
+    );
+    assert_eq!(
+        store
+            .timeline()
+            .list(&item_id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.code.as_deref() == Some(mcp::TIMELINE_APPROVED))
+            .count(),
+        1
+    );
+
+    // 2. Owner denial ("no") marks the effect done without changing the installed version, and replay
+    //    is a no-op.
+    let out2 = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.1.0"}),
+    )
+    .await
+    .unwrap();
+    assert!(out2.awaiting_approval);
+    let dec2 = store
+        .decisions()
+        .open("default")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == mcp::SUBJECT_TYPE)
+        .unwrap();
+    steve_modules::decisions::dispatch(&modules, &owner, &dec2.id, "no", "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mcp::drain_pending_decisions(&p, &store, &domain.core).await,
+        1
+    );
+    assert_eq!(
+        store
+            .read(|r| steve_store::plugin_install_effects::get_status(r, &dec2.id))
+            .unwrap(),
+        Some(("done".to_owned(), 1, None))
+    );
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0"
+    );
+    assert!(!mcp::run_settled_decision(&p, &store, &domain.core, &dec2.id).await);
+
+    // 3. Repeatedly interrupted install stops once attempts exceed MAX_PLUGIN_INSTALL_ATTEMPTS.
+    let out3 = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.1.0"}),
+    )
+    .await
+    .unwrap();
+    assert!(out3.awaiting_approval);
+    let dec3 = store
+        .decisions()
+        .open("default")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == mcp::SUBJECT_TYPE)
+        .unwrap();
+    steve_modules::decisions::dispatch(&modules, &owner, &dec3.id, "yes", "")
+        .unwrap()
+        .unwrap();
+    for expected_attempt in 1..=3 {
+        store
+            .write(|tx| {
+                steve_store::plugin_install_effects::recover_interrupted_running(
+                    tx,
+                    steve_store::now(),
+                )?;
+                assert_eq!(
+                    steve_store::plugin_install_effects::claim(tx, &dec3.id, steve_store::now())?,
+                    Some(expected_attempt)
+                );
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        mcp::recover_and_drain_decisions(&p, &store, &domain.core).await,
+        1
+    );
+    let capped = store
+        .read(|r| steve_store::plugin_install_effects::get_status(r, &dec3.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(capped.0, "failed");
+    assert_eq!(capped.1, 4);
+    assert!(
+        capped
+            .2
+            .as_deref()
+            .is_some_and(|e| e.contains("interrupted"))
+    );
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0",
+        "retry-capped install must not mutate the installed plugin"
+    );
+    assert!(
+        store
+            .timeline()
+            .list(&item_id)
+            .unwrap()
+            .iter()
+            .any(|e| e.code.as_deref() == Some(mcp::TIMELINE_FAILED)),
+        "retry-capped install must record a coded failure timeline entry"
+    );
 
     p.stop_all().await;
 }

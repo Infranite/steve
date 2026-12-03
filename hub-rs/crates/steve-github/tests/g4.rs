@@ -3210,15 +3210,17 @@ async fn preauthorized_public_repo_push_and_plugin_repo_merge() {
 }
 
 /// Gate #958 regressions (B2, B3, B4, S1):
-/// - B2: flipping a linked public repo to private on GitHub (without re-linking) must NOT push
-///   and must fall back to the `gh_pr_open` approval card while syncing `gh_repos.private`.
+/// - B2: flipping a linked public repo to private OR renaming its default branch to match the item
+///   branch on GitHub (without re-linking) must NOT push and must fall back to the `gh_pr_open`
+///   approval card while syncing `gh_repos.{private,default_branch}`.
 /// - B3: `steve_github_merge_pr` rejects cross-item PR numbers, rejects invalid `number` values
-///   (S1: 0, -1, 1.5), and verifies live GitHub PR reviews/draft/checks before pre-authorized merge.
+///   (S1: 0, -1, 1.5), and verifies live GitHub PR draft/mergeable_state/checks/reviews before
+///   pre-authorized merge.
 /// - B4: when `public_repo_push` pushes a branch but `POST /pulls` fails, a visible
 ///   `preauthorized.public_repo_push` trace is still recorded on the item and in the audit log.
 #[tokio::test(flavor = "multi_thread")]
 async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
-    // --- B2: live repo flipped to private on GitHub after linking ---
+    // --- B2: live repo flipped to private or default branch renamed on GitHub after linking ---
     let h = setup_with_visibility(false).await;
     let id1 = item(&h, 1, Some(PROJECT), Some(BRANCH));
     let c1 = cx(Some(&id1), BOT);
@@ -3246,7 +3248,7 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
     answer(&h, &dec_priv, "no", "").await;
     h.gh.settle().await;
 
-    // SQLite metadata must have been synced to private = true; flip back to public for B4 test.
+    // SQLite metadata must have been synced to private = true.
     let repo_id = q(&h, Inspect::GhReposId, &[])
         .as_str()
         .expect("repo id")
@@ -3263,8 +3265,44 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
         "gh_repos.private must sync from live GitHub response"
     );
 
-    // --- B4: push succeeds on public repo, then POST /pulls fails -> visible trace MUST exist ---
+    // Flip back to public, but rename live default branch on GitHub to match BRANCH: must fall
+    // back to approval card, not push, and sync gh_repos.default_branch.
     h.fake.set_repo_private(REPO, false);
+    h.fake.set_repo_default_branch(REPO, BRANCH);
+    let out = tool(
+        &h,
+        &c1,
+        mcp::OPEN_PR,
+        json!({"title": "feat: branch matches renamed live default", "body": "", "draft": false}),
+    )
+    .await
+    .expect("open_pr after live default branch renamed");
+    assert!(
+        out.awaiting_approval,
+        "matching live default branch must fall back to approval card: {}",
+        out.text
+    );
+    assert!(
+        !h.fake.branches(REPO).contains_key(BRANCH),
+        "must NOT push branch matching live default branch"
+    );
+    let (dec_def, _, _) = open_decision(&h, accept::PR_OPEN).expect("gh_pr_open opened");
+    answer(&h, &dec_def, "no", "").await;
+    h.gh.settle().await;
+    let synced_default = h
+        .env
+        .store()
+        .read(|r| steve_store::github::repo_get(r, &repo_id))
+        .expect("read repo")
+        .expect("repo exists")
+        .default_branch;
+    assert_eq!(
+        synced_default, BRANCH,
+        "gh_repos.default_branch must sync from live GitHub response"
+    );
+
+    // --- B4: push succeeds on public repo, then POST /pulls fails -> visible trace MUST exist ---
+    h.fake.set_repo_default_branch(REPO, "main");
     h.fake.fail_next_on(
         "/pulls",
         steve_github::fake::Fault::Status {
@@ -3360,6 +3398,63 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
         !h2.fake.pull(REPO, pr_a).expect("pull A still open").merged,
         "item B must never merge item A's PR"
     );
+
+    // B3 (live draft, dirty mergeable_state, and failing check): SQLite still says ready, but
+    // live GitHub state changes -> pre-authorized merge MUST refuse every time.
+    h2.fake.with(|w| {
+        if let Some(p) = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_a)
+        {
+            p.draft = true;
+        }
+    });
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("live draft PR must block pre-authorized merge");
+    assert!(err.contains("draft"), "expected draft refusal, got: {err}");
+    assert!(!h2.fake.pull(REPO, pr_a).expect("pull A open").merged);
+    h2.fake.with(|w| {
+        if let Some(p) = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_a)
+        {
+            p.draft = false;
+            p.mergeable_state = "dirty".into();
+        }
+    });
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("live dirty PR must block pre-authorized merge");
+    assert!(
+        err.contains("clean"),
+        "expected mergeable_state refusal, got: {err}"
+    );
+    assert!(!h2.fake.pull(REPO, pr_a).expect("pull A open").merged);
+    h2.fake.with(|w| {
+        if let Some(p) = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_a)
+        {
+            p.mergeable_state = "clean".into();
+        }
+    });
+
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "lint", Some("failure"));
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("live failing check must block pre-authorized merge");
+    assert!(
+        err.contains("checks"),
+        "expected failing checks refusal, got: {err}"
+    );
+    assert!(!h2.fake.pull(REPO, pr_a).expect("pull A open").merged);
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "lint", Some("success"));
 
     // B3 (live review check): SQLite still says review_state = none & ready, but live GitHub
     // now has a CHANGES_REQUESTED review -> pre-authorized merge MUST refuse.

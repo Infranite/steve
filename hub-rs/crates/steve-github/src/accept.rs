@@ -36,6 +36,29 @@ pub const PR_DENIED: &str =
 /// The message to an agent's session after you said no to opening an issue, verbatim.
 pub const ISSUE_DENIED: &str = "用户没有批准开 Issue。不要通过 shell 自己开 Issue；需要的话用 steve_ask 问用户，或先复用已有 Issue。";
 
+/// Typed failure returned by [`GitHub::preauthorized_push_and_open`] indicating whether the remote
+/// branch push already completed and left its partial trace + metric.
+#[derive(Debug)]
+pub(crate) struct PreauthPushErr {
+    pub(crate) fail: Fail,
+    pub(crate) pushed_and_traced: bool,
+}
+
+impl From<Fail> for PreauthPushErr {
+    fn from(fail: Fail) -> Self {
+        Self {
+            fail,
+            pushed_and_traced: false,
+        }
+    }
+}
+
+impl From<String> for PreauthPushErr {
+    fn from(message: String) -> Self {
+        Self::from(Fail::definite(message))
+    }
+}
+
 /// The [`GitHub`] service for things registered before it exists (decision handlers and item
 /// hooks go into the [`Registry`], which `Modules` needs, which the connections need, which
 /// [`GitHub::new`] needs). Holds it weakly.
@@ -731,7 +754,12 @@ impl GitHub {
             return Ran::Done(json!({}));
         }
         let Some(sha) = d.result["sha"].as_str().map(String::from) else {
-            return Ran::Failed("批准里没有要合并的提交".into());
+            let text = "批准里没有要合并的提交".to_string();
+            if d.session_id.is_some() {
+                self.tell_session(&ws, d.item_id.as_deref(), d.session_id.as_deref(), &text)
+                    .await;
+            }
+            return Ran::Failed(text);
         };
         let loaded = self.store().read(|c| {
             let pr =
@@ -966,7 +994,7 @@ impl GitHub {
                     "GitHub pull request reviews response was not a list",
                 ));
             };
-            for rev in arr {
+            for (idx, rev) in arr.iter().enumerate() {
                 let state = rev["state"]
                     .as_str()
                     .unwrap_or_default()
@@ -977,11 +1005,15 @@ impl GitHub {
                 ) {
                     let reviewer = rev["user"]["login"]
                         .as_str()
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if !reviewer.is_empty() {
-                        reviewer_state.insert(reviewer, state);
-                    }
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            rev["id"].as_i64().map_or_else(
+                                || format!("__review_anon:{page}:{idx}"),
+                                |id| format!("__review_id:{id}"),
+                            )
+                        });
+                    reviewer_state.insert(reviewer, state);
                 }
             }
             match res.next {
@@ -1003,28 +1035,33 @@ impl GitHub {
             ));
         }
 
-        // Check live commit check-runs and commit statuses for the exact head SHA.
+        // Check live commit check-runs and commit statuses for the exact head SHA (bypass ETag
+        // cache and paginate completely so missing/failing checks are never missed).
         let runs_path = format!(
             "/repos/{}/commits/{}/check-runs?per_page=100",
             r.full_name, pr.head_sha
         );
         let status_path = format!("/repos/{}/commits/{}/status", r.full_name, pr.head_sha);
-        let (runs_val, status_val) =
-            tokio::try_join!(conn.get(&runs_path), conn.get(&status_path)).map_err(Fail::from)?;
+        let (run_items, status_res) = tokio::try_join!(
+            conn.get_all_complete(&runs_path, Some("check_runs")),
+            conn.get_if_changed(&status_path, None),
+        )
+        .map_err(Fail::from)?;
+        let Some(statuses) = status_res.body["statuses"].as_array() else {
+            return Err(Fail::definite(
+                "GitHub commit status response is missing structured `statuses` list",
+            ));
+        };
         let now = self.now();
         let mut live_checks = Vec::new();
-        if let Some(runs) = runs_val["check_runs"].as_array() {
-            for run in runs {
-                if let Some(row) = crate::sync::check_from_run(r, run, now) {
-                    live_checks.push(row);
-                }
+        for run in &run_items {
+            if let Some(row) = crate::sync::check_from_run(r, run, now) {
+                live_checks.push(row);
             }
         }
-        if let Some(statuses) = status_val["statuses"].as_array() {
-            for st in statuses {
-                if let Some(row) = crate::sync::check_from_status(r, &pr.head_sha, st, now) {
-                    live_checks.push(row);
-                }
+        for st in statuses {
+            if let Some(row) = crate::sync::check_from_status(r, &pr.head_sha, st, now) {
+                live_checks.push(row);
             }
         }
         if crate::sync::checks_state(&live_checks) != ("success", true) {
@@ -1050,7 +1087,7 @@ impl GitHub {
         title: &str,
         body: &str,
         draft: bool,
-    ) -> Result<PrRow, Fail> {
+    ) -> Result<PrRow, PreauthPushErr> {
         // Re-verify workspace policy switch, exact open item cycle, and enabled repo before touching remote.
         let fresh_repo = self
             .store()
@@ -1074,7 +1111,7 @@ impl GitHub {
             .map_err(|e| Fail::unknown(e.to_string()))?;
         let mut r = match fresh_repo {
             Ok(repo) => repo,
-            Err(msg) => return Err(Fail::definite(msg)),
+            Err(msg) => return Err(Fail::definite(msg).into()),
         };
 
         // Re-verify live visibility and default branch directly from GitHub API (never stale SQLite).
@@ -1084,7 +1121,8 @@ impl GitHub {
         if r.private || branch == r.default_branch {
             return Err(Fail::definite(
                 "Repository is private or branch matches the live default branch",
-            ));
+            )
+            .into());
         }
 
         let nodes = self.git_nodes().ok_or_else(|| {
@@ -1100,9 +1138,9 @@ impl GitHub {
             .and_then(|h| h)
             .map_err(|e| Fail::definite(e.to_string()))?;
         if !push::branch_ok(branch) {
-            return Err(Fail::definite(
-                push::PushError::BadBranch(branch.to_owned()).to_string(),
-            ));
+            return Err(
+                Fail::definite(push::PushError::BadBranch(branch.to_owned()).to_string()).into(),
+            );
         }
         push::check_git_base(&self.env().git_base).map_err(|e| Fail::definite(e.to_string()))?;
 
@@ -1141,7 +1179,7 @@ impl GitHub {
             })
             .map_err(|e| Fail::unknown(e.to_string()))?;
         if let Err(reason) = still_allowed {
-            return Err(Fail::definite(reason));
+            return Err(Fail::definite(reason).into());
         }
 
         let token = conn
@@ -1172,14 +1210,15 @@ impl GitHub {
                 self.confirm_push(&conn, &r, branch, &sha).await?;
             }
             Some(Err(e @ push::PushError::Running)) => {
-                return Err(Fail::unknown(e.to_string()));
+                return Err(Fail::unknown(e.to_string()).into());
             }
-            Some(Err(e)) => return Err(Fail::definite(e.to_string())),
+            Some(Err(e)) => return Err(Fail::definite(e.to_string()).into()),
             None => {
                 return Err(Fail::definite(
                     push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_node_push"))
                         .to_string(),
-                ));
+                )
+                .into());
             }
         }
 
@@ -1251,7 +1290,10 @@ impl GitHub {
             Ok(_) => {
                 let f = Fail::unknown("GitHub response did not include a pull request number");
                 record_push_only_trace(&f.message);
-                return Err(f);
+                return Err(PreauthPushErr {
+                    fail: f,
+                    pushed_and_traced: true,
+                });
             }
             Err(GhError::Status { status: 422, .. }) => {
                 match self.find_opened_pull_request(&conn, &r, branch, &sha).await {
@@ -1261,18 +1303,27 @@ impl GitHub {
                             "GitHub rejected opening the pull request (422) and no matching PR exists",
                         );
                         record_push_only_trace(&f.message);
-                        return Err(f);
+                        return Err(PreauthPushErr {
+                            fail: f,
+                            pushed_and_traced: true,
+                        });
                     }
                     Err(f) => {
                         record_push_only_trace(&f.message);
-                        return Err(f);
+                        return Err(PreauthPushErr {
+                            fail: f,
+                            pushed_and_traced: true,
+                        });
                     }
                 }
             }
             Err(e) => {
                 let f: Fail = e.into();
                 record_push_only_trace(&f.message);
-                return Err(f);
+                return Err(PreauthPushErr {
+                    fail: f,
+                    pushed_and_traced: true,
+                });
             }
         };
         let now = self.now();
@@ -1322,7 +1373,71 @@ impl GitHub {
             )?;
             Ok::<_, ApiError>(pr)
         });
-        let pr = res.map_err(|e| Fail::unknown(e.to_string()))?;
+        let pr = match res {
+            Ok(pr) => pr,
+            Err(e) => {
+                let pr_number = resp["number"].as_i64().unwrap_or(0);
+                let pr_url = resp["html_url"].as_str().unwrap_or_default();
+                let pr_draft = resp["draft"].as_bool().unwrap_or(draft);
+                tracing::warn!(
+                    repo = %r.full_name,
+                    pr = pr_number,
+                    item = %item_id,
+                    error = %e,
+                    "failed syncing opened PR snapshot; recording fallback preauthorized trace"
+                );
+                let summary = steve_i18n::t!(
+                    "github.preauthorized.public_repo_push",
+                    repo = r.full_name,
+                    branch = branch,
+                    pr = pr_number,
+                    url = pr_url
+                );
+                let params = json!({
+                    "class": steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                    "action": "push_branch_and_open_pr",
+                    "repo": r.full_name,
+                    "branch": branch,
+                    "head_sha": sha,
+                    "pr_number": pr_number,
+                    "pr_url": pr_url,
+                    "draft": pr_draft,
+                    "sync_error": e.to_string(),
+                    "at": now,
+                });
+                if let Err(trace_err) = self.store().write(|tx| {
+                    steve_store::item_repo::add_preauthorized_trace(
+                        tx,
+                        ws,
+                        item_id,
+                        session_id,
+                        steve_types::PreauthorizedActionClass::PublicRepoPush,
+                        &summary,
+                        &params,
+                        now,
+                    )
+                    .map_err(ApiError::from)
+                }) {
+                    tracing::error!(
+                        repo = %r.full_name,
+                        pr = pr_number,
+                        item = %item_id,
+                        error = %trace_err,
+                        "failed recording fallback preauthorized trace after sync_pr failure"
+                    );
+                }
+                metrics::counter!(
+                    "steve_preauthorized_actions_total",
+                    "class" => steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                    "outcome" => "executed",
+                )
+                .increment(1);
+                return Err(PreauthPushErr {
+                    fail: Fail::unknown(e.to_string()),
+                    pushed_and_traced: true,
+                });
+            }
+        };
         metrics::counter!(
             "steve_preauthorized_actions_total",
             "class" => steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
@@ -1536,6 +1651,14 @@ impl GitHub {
             Ok::<_, ApiError>(())
         });
         if let Err(e) = fx {
+            tracing::error!(
+                repo = %r.full_name,
+                number = pr.number,
+                sha = %pr.head_sha,
+                item = %item_id,
+                error = %e,
+                "failed recording preauthorized merge trace after GitHub merge"
+            );
             return Err(Fail::unknown(e.to_string()));
         }
         metrics::counter!(

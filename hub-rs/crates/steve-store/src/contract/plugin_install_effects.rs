@@ -7,6 +7,7 @@
 
 use sea_query::{Expr, ExprTrait, OnConflict, Order, Query};
 
+use crate::contract::Q;
 use crate::{Read, Result, W};
 
 /// Durable state values persisted in `plugin_install_effects.state`.
@@ -65,22 +66,22 @@ pub fn pending_ids(r: &mut impl Read, limit: u64) -> Result<Vec<String>> {
     )
 }
 
-/// Resets stale `running` rows (e.g. from an interrupted Hub process) back to `pending` so they
-/// are drained on startup. Returns the number of recovered rows.
-pub fn recover_stale_running(w: &mut W<'_>, cutoff_ms: i64, now: i64) -> Result<u64> {
+/// Resets any `running` rows (from an interrupted Hub process) back to `pending` so they are
+/// drained on startup. Returns the number of recovered rows.
+pub fn recover_interrupted_running(w: &mut W<'_>, now: i64) -> Result<u64> {
     w.exec(
         Query::update()
             .table("plugin_install_effects")
             .value("state", STATE_PENDING)
             .value("updated", now)
-            .and_where(Expr::col("state").eq(STATE_RUNNING))
-            .and_where(Expr::col("updated").lte(cutoff_ms)),
+            .and_where(Expr::col("state").eq(STATE_RUNNING)),
     )
 }
 
 /// Atomically claims a `pending` row (`pending -> running`, incrementing `attempts`).
-/// Returns `true` iff this caller owns execution; `false` when already claimed or finished.
-pub fn claim(w: &mut W<'_>, decision_id: &str, now: i64) -> Result<bool> {
+/// Returns `Some(attempts)` when this caller owns execution; `None` when already claimed or
+/// finished.
+pub fn claim(w: &mut W<'_>, decision_id: &str, now: i64) -> Result<Option<i64>> {
     let changed = w.exec(
         Query::update()
             .table("plugin_install_effects")
@@ -90,7 +91,16 @@ pub fn claim(w: &mut W<'_>, decision_id: &str, now: i64) -> Result<bool> {
             .and_where(Expr::col("decision_id").eq(decision_id))
             .and_where(Expr::col("state").eq(STATE_PENDING)),
     )?;
-    Ok(changed == 1)
+    if changed != 1 {
+        return Ok(None);
+    }
+    w.one(
+        Query::select()
+            .column("attempts")
+            .from("plugin_install_effects")
+            .and_where(Expr::col("decision_id").eq(decision_id)),
+        |row| row.get(0),
+    )
 }
 
 /// Marks a claimed `plugin_install` effect as completed (`done`).
@@ -117,6 +127,25 @@ pub fn mark_failed(w: &mut W<'_>, decision_id: &str, error: &str, now: i64) -> R
             .and_where(Expr::col("decision_id").eq(decision_id)),
     )?;
     Ok(())
+}
+
+/// Marks a still-`pending` `plugin_install` effect as permanently failed (`failed`) with `error`
+/// without overwriting already `running`, `done`, or `failed` rows.
+pub fn mark_failed_if_pending(
+    w: &mut W<'_>,
+    decision_id: &str,
+    error: &str,
+    now: i64,
+) -> Result<u64> {
+    w.exec(
+        Query::update()
+            .table("plugin_install_effects")
+            .value("state", STATE_FAILED)
+            .value("error", Some(error.to_owned()))
+            .value("updated", now)
+            .and_where(Expr::col("decision_id").eq(decision_id))
+            .and_where(Expr::col("state").eq(STATE_PENDING)),
+    )
 }
 
 /// Reads `(state, attempts, error)` for one decision, if enqueued.

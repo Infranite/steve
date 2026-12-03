@@ -808,6 +808,7 @@ export default {
       plugin_companion_crash: "插件伴生守护进程异常退出",
       permission_policy_set: "修改工作空间审批策略",
       preauthorized_public_repo_push: "预授权：推公开仓分支并开 PR",
+      preauthorized_public_repo_push_pr_failed: "预授权：推公开仓分支（开 PR 失败）",
       preauthorized_plugin_repo_merge: "预授权：合并插件仓 PR",
       preauthorized_plugin_install: "预授权：从已配置商店装插件",
       schedule_create: "新建定时任务",
