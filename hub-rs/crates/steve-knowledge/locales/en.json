@@ -74,6 +74,8 @@
   "knowledge.list_sep": ", ",
   "knowledge.mem.already_handled": "This memory has already been handled",
   "knowledge.mem.deleted_no_undo": "This memory was deleted and can't be restored",
+  "knowledge.mem.me": "Me",
+  "knowledge.mem_kind.decision": "Decision",
   "knowledge.mem_kind.event": "Event",
   "knowledge.mem_kind.fact": "Fact",
   "knowledge.mem_kind.preference": "Preference",

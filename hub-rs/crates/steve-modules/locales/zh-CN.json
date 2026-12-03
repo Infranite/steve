@@ -89,6 +89,7 @@
   "modules.contacts_draft.label.too_few_members": "（成员不够）",
   "modules.contacts_draft.list_sep": "、",
   "modules.contacts_draft.me": "我",
+  "modules.contacts_draft.mem_kind.decision": "决定",
   "modules.contacts_draft.mem_kind.event": "事件",
   "modules.contacts_draft.mem_kind.fact": "事实",
   "modules.contacts_draft.mem_kind.preference": "偏好",

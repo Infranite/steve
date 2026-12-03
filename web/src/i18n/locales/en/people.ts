@@ -6,7 +6,7 @@ export default {
   teamKind: { chart: "Org chart", virtual: "Virtual team" },
   role: { lead: "Lead", member: "Member" },
   itemRole: { raised_by: "Raised by", related: "Related", waiting_on: "Waiting on", about: "About", attendee: "Attendee" },
-  memKind: { fact: "Fact", preference: "Preference", rule: "Rule", event: "Event" },
+  memKind: { fact: "Fact", decision: "Decision", preference: "Preference", rule: "Rule", event: "Event" },
   touch: { mail: "Email", message: "Message", meeting: "Meeting", item: "Item", event: "Event" },
   level: { public: "Public", conclusion: "Conclusions only", reasoning: "Reasoning only", never: "Never use" },
   source: { manual: "Set manually", connect: "When connected", sync: "From the provider", chat: "Mentioned in chat", inferred: "Inferred", seed: "Default" },

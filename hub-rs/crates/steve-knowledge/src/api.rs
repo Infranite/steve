@@ -34,6 +34,7 @@ pub fn routes(kb: Knowledge) -> Router<Modules> {
         .route("/kb/notes", post(create_note))
         .route("/kb/notes/{id}", put(update_note))
         .route("/kb/mems", get(list_mems).post(create_mem))
+        .route("/kb/memory/diagnostics", get(memory_diagnostics))
         .route("/kb/uses", get(list_uses))
         .route("/kb/providers", get(providers))
         .merge(crate::candidates::routes())
@@ -129,6 +130,11 @@ async fn create_mem(
     Body(b): Body<svc::MemBody>,
 ) -> ApiResult<Json<Value>> {
     m.blocking(move |m| svc::create_mem(m, &who, b).map(Json))
+        .await
+}
+
+async fn memory_diagnostics(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>> {
+    m.blocking(move |m| svc::memory_diagnostics(m, &who).map(Json))
         .await
 }
 

@@ -163,6 +163,7 @@ export default {
   },
   memKind: {
     fact: "事实",
+    decision: "决定",
     preference: "偏好",
     rule: "规则",
     event: "事件",

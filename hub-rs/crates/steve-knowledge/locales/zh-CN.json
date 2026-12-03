@@ -74,6 +74,8 @@
   "knowledge.list_sep": "、",
   "knowledge.mem.already_handled": "这条记忆已经处理过了",
   "knowledge.mem.deleted_no_undo": "这条记忆已经删除，不能撤销",
+  "knowledge.mem.me": "我",
+  "knowledge.mem_kind.decision": "决定",
   "knowledge.mem_kind.event": "事件",
   "knowledge.mem_kind.fact": "事实",
   "knowledge.mem_kind.preference": "偏好",

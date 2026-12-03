@@ -239,7 +239,8 @@ pub fn on_event(m: &Modules, e: &BusEvent) -> Result<()> {
     Ok(())
 }
 
-/// One sweep over every workspace: built-in sources, memories, Bot memories.
+/// One sweep over every workspace: built-in sources, memories, Bot memories, one-time section
+/// split migration, observation expiry, and pending backlog metrics.
 pub fn sweep(m: &Modules) -> Result<usize> {
     let now = m.clock.now();
     let wss = m.store.read(|r| workspaces(r))?;
@@ -247,9 +248,18 @@ pub fn sweep(m: &Modules) -> Result<usize> {
         let mut n = 0;
         for ws in &wss {
             sources::ensure_builtin(tx, ws, "steve", now)?;
+            if let Err(e) = crate::memory_file::migrate_rules_and_preferences_sections(tx, ws, now)
+            {
+                tracing::warn!(ws = %ws, "kb.sweep: rules/preferences split migration failed: {e}");
+            }
             n += sweep_mems(tx, ws, now)?;
             n += sync_bot_mems(tx, ws, "steve", now)?;
             n += crate::synthesis::expire_observations_in(tx, ws, now)?;
+            let pending = steve_store::knowledge::Observations(tx)
+                .list_pending(ws)?
+                .len();
+            metrics::gauge!("steve_memory_observations_pending", "workspace" => ws.clone())
+                .set(pending as f64);
         }
         Ok(n)
     })
@@ -271,6 +281,21 @@ pub fn sweep_task(m: Modules) -> steve_runtime::Task {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => tracing::warn!("kb.sweep: {e}"),
                     Err(e) => tracing::warn!("kb.sweep: task failed: {e}"),
+                }
+                // Event-driven/stale-age overview catch-up: 0 model calls when no file crosses threshold.
+                let now = m.clock.now();
+                let wss = match m.store.read(|r| workspaces(r)) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        tracing::warn!("kb.sweep: workspaces read failed: {e}");
+                        return;
+                    }
+                };
+                for ws in wss {
+                    if let Err(e) = crate::synthesis::maybe_refresh_ws_overviews(&m, &ws, now).await
+                    {
+                        tracing::warn!(ws = %ws, "kb.sweep: overview refresh failed: {e}");
+                    }
                 }
             }
         },

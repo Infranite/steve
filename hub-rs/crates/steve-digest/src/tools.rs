@@ -700,7 +700,8 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         for mm in a.memories {
             check_range(mm.first, mm.last)?;
             let r = range(&p, mm.first, mm.last)?;
-            let people = parties(&messages(&p, mm.first, mm.last)?);
+            let range_msgs = messages(&p, mm.first, mm.last)?;
+            let people = parties(&range_msgs);
             let id = match mm.id {
                 Some(id) => {
                     if mm.supersedes.is_some() || mm.text.is_some() || mm.kind.is_some() {
@@ -719,7 +720,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     use steve_knowledge::ingest::{
                         IngestOutcome, fallback_policy_for_store, ingest_digest_memory_in,
                     };
-                    use steve_store::knowledge::MemoryKind;
+                    use steve_store::knowledge::{MemoryKind, OriginClass, SourceTrustTier};
                     let text = mm
                         .text
                         .filter(|s| !s.trim().is_empty() && s.chars().count() <= 2000)
@@ -729,6 +730,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         matches!(
                             k,
                             MemoryKind::Fact
+                                | MemoryKind::Decision
                                 | MemoryKind::Preference
                                 | MemoryKind::Rule
                                 | MemoryKind::Event
@@ -742,11 +744,44 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                             .filter(|status| status == "confirmed")
                             .ok_or_else(|| bad("superseded memory not visible or confirmed"))?;
                     }
+                    // Determine trust provenance deterministically from message authorship:
+                    // owner-authored spans fast-path; mixed spans fast-path only for explicit
+                    // facts/decisions/events; purely external spans stay Tier3External (blocked
+                    // from writing `me`, rules, preferences, or decisions).
+                    let all_mine = !range_msgs.is_empty()
+                        && range_msgs.iter().all(|v| v["mine"].as_bool() == Some(true));
+                    let any_mine = range_msgs.iter().any(|v| v["mine"].as_bool() == Some(true));
+                    let (source_tier, origin_class) = if all_mine {
+                        (SourceTrustTier::Tier1Owner, OriginClass::OwnerExplicit)
+                    } else if any_mine
+                        && matches!(
+                            mem_kind,
+                            MemoryKind::Fact | MemoryKind::Decision | MemoryKind::Event
+                        )
+                    {
+                        (SourceTrustTier::Tier1Owner, OriginClass::OwnerExplicit)
+                    } else if any_mine {
+                        (SourceTrustTier::Tier2Indirect, OriginClass::ImplicitPattern)
+                    } else {
+                        (SourceTrustTier::Tier3External, OriginClass::ExternalEntity)
+                    };
                     let policy = fallback_policy_for_store(&m.store);
                     let evidence = format!("{} {}–{}", p.conv, r.first_id, r.last_id);
                     let outcome = ingest_digest_memory_in(
-                        w, &policy, &cx.ws, user, &cx.bot_id, &p.id, &p.conv, mem_kind, &text,
-                        &evidence, &people, now,
+                        w,
+                        &policy,
+                        &cx.ws,
+                        user,
+                        &cx.bot_id,
+                        &p.id,
+                        &p.conv,
+                        mem_kind,
+                        &text,
+                        &evidence,
+                        &people,
+                        source_tier,
+                        origin_class,
+                        now,
                     )?;
                     let (id, status) = match &outcome {
                         IngestOutcome::Written { entry, .. } => (entry.id.clone(), "written"),
@@ -786,7 +821,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 continue;
             }
             let target = target_at(mm.matter, mm.matter_at)?;
-            if id.starts_with("mm_") {
+            if id.starts_with("mm_") || id.starts_with("me_") {
                 let added = memindex::link(
                     w,
                     &cx.ws,

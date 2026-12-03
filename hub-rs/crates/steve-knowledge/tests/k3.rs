@@ -120,7 +120,9 @@ fn item_json() -> String {
         json!({"changes_future_behavior":true,"kind":"fact","scope":"organization","text":"没有关于对象的孤立事实","about":[],"evidence":"五行以内","when":"x","why":"y"}),
         json!({"changes_future_behavior":true,"kind":"fact","scope":"person","text":"王五负责 Acme 的采购","about":["王五"],"evidence":"五行以内","when":"x","why":"y"}),
         json!({"changes_future_behavior":true,"kind":"fact","scope":"person","text":"关于 Sarah 的长期合作窗口","about":["Sarah","王五"],"level":"reasoning","evidence":"Sarah 一直喜欢简短的邮件","when":"项目合作","why":"影响后续联系对象"}),
-        json!({"changes_future_behavior":true,"kind":"fact","scope":"organization","text":"额外的第 0 条","about":["Acme"],"evidence":"五行以内","when":"合作","why":"测试上限"}),
+        json!({"changes_future_behavior":true,"kind":"fact","scope":"organization","text":"Acme 续签流程需要提前对齐商务条款","about":["Acme"],"evidence":"给 Acme 写续签邮件","when":"合作","why":"影响后续商务准备"}),
+        json!({"changes_future_behavior":true,"kind":"fact","scope":"organization","text":"Acme 联系人审批周期通常较短","about":["Acme"],"evidence":"Acme 的邮件一律用英文","when":"合作","why":"影响沟通节奏"}),
+        json!({"changes_future_behavior":true,"kind":"fact","scope":"organization","text":"额外的超限测试条目","about":["Acme"],"evidence":"五行以内","when":"合作","why":"测试上限"}),
     ];
     format!("```json\n{}\n```", json!({ "items": items }))
 }

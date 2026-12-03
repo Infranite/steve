@@ -38,9 +38,24 @@ use crate::state::Knowledge;
 
 /// Standard tool-agnostic Markdown section headings (ASCII-only for clean portability).
 pub const HEADING_OVERVIEW: &str = "Overview";
-pub const HEADING_RULES: &str = "Rules & Preferences";
+pub const HEADING_RULES: &str = "Rules";
+pub const HEADING_PREFERENCES: &str = "Preferences";
+pub const HEADING_DECISIONS: &str = "Decisions";
 pub const HEADING_FACTS: &str = "Facts & Context";
 pub const HEADING_EVENTS: &str = "Events & Commitments";
+
+/// Prefix on `subject_id` for open-world entities not yet bound to a contact/project record.
+pub const UNRESOLVED_PREFIX: &str = "unresolved:";
+/// One-time `kb_marks` key tracking completion of the `## Rules & Preferences` split migration.
+pub const SPLIT_RULES_PREFS_MARK: &str = "memory:split_rules_prefs_v1";
+
+pub fn is_unresolved_subject(subject_id: &str) -> bool {
+    subject_id.starts_with(UNRESOLVED_PREFIX)
+}
+
+pub fn unresolved_subject_id(name: &str) -> String {
+    format!("{UNRESOLVED_PREFIX}{}", safe_slug(name))
+}
 
 /// Maximum unique bigram hashes persisted in a sidecar `bigram_fingerprint`.
 const MAX_FINGERPRINT_BIGRAMS: usize = 256;
@@ -313,28 +328,41 @@ pub fn strip_obsidian_id(s: &str) -> (&str, Option<String>) {
 pub fn heading_for_kind(kind: MemoryKind) -> &'static str {
     match kind {
         MemoryKind::Overview => HEADING_OVERVIEW,
-        MemoryKind::Rule | MemoryKind::Preference => HEADING_RULES,
+        MemoryKind::Rule => HEADING_RULES,
+        MemoryKind::Preference => HEADING_PREFERENCES,
+        MemoryKind::Decision => HEADING_DECISIONS,
         MemoryKind::Fact => HEADING_FACTS,
         MemoryKind::Event => HEADING_EVENTS,
     }
 }
 
-pub fn kind_from_heading(heading_path: &str, default_kind: MemoryKind) -> MemoryKind {
-    let lower = heading_path.to_ascii_lowercase();
+fn kind_from_segment(segment: &str) -> Option<MemoryKind> {
+    let lower = segment.trim().to_ascii_lowercase();
     if lower.contains("overview") || lower.contains("summary") {
-        MemoryKind::Overview
-    } else if lower.contains("rule") {
-        MemoryKind::Rule
-    } else if lower.contains("preference") || lower.contains("pref") {
-        MemoryKind::Preference
+        Some(MemoryKind::Overview)
+    } else if lower.contains("decision") {
+        Some(MemoryKind::Decision)
+    } else if lower.contains("rule") && !lower.contains("preference") {
+        Some(MemoryKind::Rule)
+    } else if (lower.contains("preference") || lower.contains("pref")) && !lower.contains("rule") {
+        Some(MemoryKind::Preference)
     } else if lower.contains("event") || lower.contains("commitment") || lower.contains("schedule")
     {
-        MemoryKind::Event
+        Some(MemoryKind::Event)
     } else if lower.contains("fact") || lower.contains("context") || lower.contains("profile") {
-        MemoryKind::Fact
+        Some(MemoryKind::Fact)
     } else {
-        default_kind
+        None
     }
+}
+
+pub fn kind_from_heading(heading_path: &str, default_kind: MemoryKind) -> MemoryKind {
+    for seg in heading_path.rsplit('>') {
+        if let Some(k) = kind_from_segment(seg) {
+            return k;
+        }
+    }
+    default_kind
 }
 
 pub fn safe_slug(raw: &str) -> String {
@@ -361,12 +389,16 @@ pub fn safe_slug(raw: &str) -> String {
 
 /// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
 pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+    let clean_id = subject_id
+        .strip_prefix(UNRESOLVED_PREFIX)
+        .unwrap_or(subject_id);
     match subject_type {
         "me" => "me.md".to_string(),
-        "party" => format!("people/{}.md", safe_slug(subject_id)),
-        "project" => format!("projects/{}.md", safe_slug(subject_id)),
-        "repo" => format!("repos/{}.md", safe_slug(subject_id)),
-        other => format!("{}/{}.md", safe_slug(other), safe_slug(subject_id)),
+        "party" => format!("people/{}.md", safe_slug(clean_id)),
+        "project" => format!("projects/{}.md", safe_slug(clean_id)),
+        "repo" => format!("repos/{}.md", safe_slug(clean_id)),
+        "topic" => format!("topics/{}.md", safe_slug(clean_id)),
+        other => format!("{}/{}.md", safe_slug(other), safe_slug(clean_id)),
     }
 }
 
@@ -400,6 +432,9 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
     }
     if let Some(rest) = norm.strip_prefix("repos/") {
         return ("repo".to_string(), stem_of(rest));
+    }
+    if let Some(rest) = norm.strip_prefix("topics/") {
+        return ("topic".to_string(), stem_of(rest));
     }
     ("topic".to_string(), stem_of(&norm))
 }
@@ -440,7 +475,10 @@ pub fn parse_memory_file(rel_path: &str, raw_md: &str) -> ParsedMemoryFile {
 /// Parses an already-extracted Markdown document (used by `index::commit_loaded_batch` for
 /// both local and Node-backed memory folders).
 pub fn parse_memory_extracted(rel_path: &str, ex: &Extracted) -> ParsedMemoryFile {
-    parse_memory_body(rel_path, ex.front.clone(), &ex.text, 0)
+    if let Some(ref raw) = ex.raw_markdown {
+        return parse_memory_file(rel_path, raw);
+    }
+    parse_memory_body(rel_path, ex.front.clone(), &ex.text, ex.front_lines)
 }
 
 fn parse_memory_body(
@@ -707,7 +745,10 @@ pub fn reconcile_memory_extracted(
         return Ok(ReconcileReport::default());
     }
     let parsed = parse_memory_extracted(&doc.r#ref, ex);
-    let doc_sha = sha(&ex.text);
+    let doc_sha = match ex.raw_markdown.as_deref() {
+        Some(raw) => sha(raw),
+        None => sha(&ex.text),
+    };
     reconcile_parsed(tx, doc, src, &parsed, &doc_sha, now)
 }
 
@@ -895,6 +936,7 @@ fn reconcile_parsed(
             },
         )?;
         index::remove(tx, "memory_entry", &old.id)?;
+        tx.memory_index().remove_all(&src.workspace_id, &old.id)?;
         report.deleted_entries += 1;
 
         if old.kind != MemoryKind::Overview {
@@ -1081,6 +1123,7 @@ pub fn mark_file_deleted(
     for entry in active {
         MemoryEntries(tx).set_status(&entry.id, EntryStatus::Deleted, now)?;
         index::remove(tx, "memory_entry", &entry.id)?;
+        tx.memory_index().remove_all(&src.workspace_id, &entry.id)?;
         if entry.kind != MemoryKind::Overview {
             RejectedPatterns(tx).record(&NewRejectedPattern {
                 workspace_id: &src.workspace_id,
@@ -1234,6 +1277,7 @@ pub fn ensure_default_memory_source(
         .iter()
         .find(|s| !s.paused && s.write_mode == WriteMode::DirectWrite)
     {
+        let _ = migrate_rules_and_preferences_sections(tx, ws, now)?;
         return Ok(writable.clone());
     }
     if let Some(propose) = existing
@@ -1246,7 +1290,7 @@ pub fn ensure_default_memory_source(
         return Ok(any);
     }
     let dir = policy.default_context_dir(ws);
-    for sub in ["people", "projects", "repos"] {
+    for sub in ["people", "projects", "repos", "topics"] {
         std::fs::create_dir_all(dir.join(sub))
             .map_err(|e| ApiError::Internal(format!("create default context dir failed: {e}")))?;
     }
@@ -1294,8 +1338,14 @@ fn render_new_memory_doc(
     heading: &str,
     bullet_line: &str,
 ) -> String {
+    let unresolved_lines = if is_unresolved_subject(subject_id) {
+        let escaped = title.replace('"', "\\\"");
+        format!("unresolved_entity: true\nentity_name: \"{escaped}\"\n")
+    } else {
+        String::new()
+    };
     format!(
-        "---\nsubject_type: {subject_type}\nsubject_id: {subject_id}\nsteve:\n  level: {}\n  visibility: {}\n---\n\n# {title}\n\n## {heading}\n\n{bullet_line}\n",
+        "---\nsubject_type: {subject_type}\nsubject_id: {subject_id}\n{unresolved_lines}steve:\n  level: {}\n  visibility: {}\n---\n\n# {title}\n\n## {heading}\n\n{bullet_line}\n",
         level.code(),
         visibility.code()
     )
@@ -1916,6 +1966,7 @@ pub fn revert_revision(
     let (subject_type, subject_id, simhash, fp) = if let Some(ref e) = entry {
         MemoryEntries(tx).set_status(&e.id, EntryStatus::Deleted, now)?;
         index::remove(tx, "memory_entry", &e.id)?;
+        tx.memory_index().remove_all(ws, &e.id)?;
         (
             e.subject_type.clone(),
             e.subject_id.clone(),
@@ -2112,6 +2163,365 @@ pub fn find_duplicate_active_entry(
     Ok(None)
 }
 
+fn append_raw_blocks_to_section(
+    lines: &mut Vec<String>,
+    heading: &str,
+    blocks: &[Vec<String>],
+) -> bool {
+    let target_h = format!("## {heading}");
+    let Some(pos) = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case(&target_h))
+    else {
+        return false;
+    };
+    let mut insert_at = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(pos + 1) {
+        let t = line.trim();
+        if t.starts_with("## ") || t.starts_with("# ") {
+            insert_at = idx;
+            break;
+        }
+    }
+    while insert_at > pos + 1 && lines[insert_at - 1].trim().is_empty() {
+        insert_at -= 1;
+    }
+    if insert_at == pos + 1 {
+        lines.insert(insert_at, String::new());
+        insert_at += 1;
+    }
+    for blk in blocks {
+        for bl in blk {
+            lines.insert(insert_at, bl.clone());
+            insert_at += 1;
+        }
+    }
+    if insert_at < lines.len() && !lines[insert_at].trim().is_empty() {
+        lines.insert(insert_at, String::new());
+    }
+    true
+}
+
+/// Splits a legacy `## Rules & Preferences` section into `## Rules` and `## Preferences` using
+/// each bullet's original `kind` stored in `memory_entries`. Returns `None` if no
+/// `## Rules & Preferences` section exists.
+pub fn split_rules_and_preferences_markdown(
+    raw_md: &str,
+    existing: &[MemoryEntryRow],
+) -> Option<String> {
+    let (_, body) = extract_text::split_front_matter(raw_md);
+    let prefix_bytes = raw_md.len().saturating_sub(body.len());
+    let front_raw = &raw_md[..prefix_bytes];
+    let mut body_lines: Vec<String> = body.lines().map(str::to_string).collect();
+
+    let mut changed = false;
+    let mut used_existing: HashSet<usize> = HashSet::new();
+
+    loop {
+        let mut in_fence = false;
+        let mut sec_start: Option<usize> = None;
+        for (idx, line) in body_lines.iter().enumerate() {
+            let t = line.trim();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence
+                && let Some((lvl, title)) = heading_level_and_text(t)
+                && lvl == 2
+                && title.eq_ignore_ascii_case("rules & preferences")
+            {
+                sec_start = Some(idx);
+                break;
+            }
+        }
+        let Some(start) = sec_start else {
+            break;
+        };
+        changed = true;
+        let mut sec_end = body_lines.len();
+        let mut in_sec_fence = false;
+        for (idx, line) in body_lines.iter().enumerate().skip(start + 1) {
+            let t = line.trim();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_sec_fence = !in_sec_fence;
+                continue;
+            }
+            if !in_sec_fence
+                && let Some((lvl, _)) = heading_level_and_text(t)
+                && lvl <= 2
+            {
+                sec_end = idx;
+                break;
+            }
+        }
+
+        let section_lines = &body_lines[start + 1..sec_end];
+        let mut raw_blocks: Vec<(Vec<String>, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < section_lines.len() {
+            let t = section_lines[i].trim();
+            if t.is_empty() {
+                i += 1;
+                continue;
+            }
+            if is_bullet_line(t) {
+                let mut blk_lines = vec![section_lines[i].clone()];
+                let mut joined = vec![t.to_string()];
+                i += 1;
+                while i < section_lines.len() {
+                    let next = &section_lines[i];
+                    let nt = next.trim();
+                    if nt.is_empty() || is_bullet_line(nt) || heading_level_and_text(nt).is_some() {
+                        break;
+                    }
+                    if next.starts_with("  ") || next.starts_with('\t') {
+                        blk_lines.push(next.clone());
+                        joined.push(nt.to_string());
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                raw_blocks.push((blk_lines, joined.join(" ")));
+                continue;
+            }
+            // Non-bullet paragraph or H3 line inside the legacy section.
+            let mut blk_lines = vec![section_lines[i].clone()];
+            let mut joined = vec![t.to_string()];
+            i += 1;
+            while i < section_lines.len() {
+                let next = &section_lines[i];
+                let nt = next.trim();
+                if nt.is_empty() || is_bullet_line(nt) || heading_level_and_text(nt).is_some() {
+                    break;
+                }
+                blk_lines.push(next.clone());
+                joined.push(nt.to_string());
+                i += 1;
+            }
+            raw_blocks.push((blk_lines, joined.join(" ")));
+        }
+
+        let mut rule_blocks: Vec<Vec<String>> = Vec::new();
+        let mut pref_blocks: Vec<Vec<String>> = Vec::new();
+        for (blk_lines, raw_text) in raw_blocks {
+            let (cleaned_ref, oid) = strip_obsidian_id(raw_text.trim());
+            let clean = strip_bullet_prefix(cleaned_ref.trim()).trim().to_string();
+            let content_sha = block_sha256(&clean);
+            let bg = bigram_hashes(&clean);
+
+            // Match against existing DB rows: 1) obsidian_id, 2) exact sha, 3) best fuzzy >= 0.65.
+            let matched = oid
+                .as_deref()
+                .and_then(|id| {
+                    existing.iter().enumerate().find(|(ei, e)| {
+                        !used_existing.contains(ei) && e.obsidian_id.as_deref() == Some(id)
+                    })
+                })
+                .or_else(|| {
+                    existing.iter().enumerate().find(|(ei, e)| {
+                        !used_existing.contains(ei) && e.content_sha256 == content_sha
+                    })
+                })
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .enumerate()
+                        .filter(|(ei, e)| {
+                            !used_existing.contains(ei) && e.kind != MemoryKind::Overview
+                        })
+                        .filter_map(|(ei, e)| {
+                            let ebg = decode_bigram_fingerprint(&e.bigram_fingerprint);
+                            let sim = bigram_dice_similarity(&bg, &ebg);
+                            (sim >= ANCHOR_REBIND_MIN_SIMILARITY).then_some((ei, e, sim))
+                        })
+                        .max_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(ei, e, _)| (ei, e))
+                });
+
+            let kind = match matched {
+                Some((ei, e)) => {
+                    used_existing.insert(ei);
+                    e.kind
+                }
+                None => MemoryKind::Rule,
+            };
+            if kind == MemoryKind::Preference {
+                pref_blocks.push(blk_lines);
+            } else {
+                rule_blocks.push(blk_lines);
+            }
+        }
+
+        body_lines.drain(start..sec_end);
+
+        let mut replacement: Vec<String> = Vec::new();
+        if !rule_blocks.is_empty()
+            && !append_raw_blocks_to_section(&mut body_lines, HEADING_RULES, &rule_blocks)
+        {
+            replacement.push(format!("## {HEADING_RULES}"));
+            replacement.push(String::new());
+            for blk in &rule_blocks {
+                replacement.extend(blk.iter().cloned());
+            }
+            replacement.push(String::new());
+        }
+        if !pref_blocks.is_empty()
+            && !append_raw_blocks_to_section(&mut body_lines, HEADING_PREFERENCES, &pref_blocks)
+        {
+            replacement.push(format!("## {HEADING_PREFERENCES}"));
+            replacement.push(String::new());
+            for blk in &pref_blocks {
+                replacement.extend(blk.iter().cloned());
+            }
+            replacement.push(String::new());
+        }
+
+        if !replacement.is_empty() {
+            let insert_at = start.min(body_lines.len());
+            for (offset, line) in replacement.into_iter().enumerate() {
+                body_lines.insert(insert_at + offset, line);
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+
+    // Collapse runs of more than one blank line in body.
+    let mut compact: Vec<String> = Vec::with_capacity(body_lines.len());
+    let mut blanks = 0usize;
+    for line in body_lines {
+        if line.trim().is_empty() {
+            blanks += 1;
+            if blanks <= 1 {
+                compact.push(String::new());
+            }
+        } else {
+            blanks = 0;
+            compact.push(line);
+        }
+    }
+    while compact.last().is_some_and(|l| l.trim().is_empty()) {
+        compact.pop();
+    }
+
+    let mut out = String::from(front_raw);
+    if !compact.is_empty() {
+        out.push_str(&compact.join("\n"));
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// One-time idempotent migration that splits any legacy `## Rules & Preferences` sections in
+/// writable memory sources into clean `## Rules` and `## Preferences` sections using each
+/// entry's original `kind` in `memory_entries`.
+pub fn migrate_rules_and_preferences_sections(
+    tx: &mut W<'_>,
+    ws: &str,
+    now: i64,
+) -> ApiResult<usize> {
+    if Documents(tx).mark(ws, SPLIT_RULES_PREFS_MARK)?.as_deref() == Some("done") {
+        return Ok(0);
+    }
+    let sources = Documents(tx).memory_folder_sources(ws)?;
+    let mut entry_rels_by_source: HashMap<String, HashSet<String>> = HashMap::new();
+    for entry in MemoryEntries(tx).list_non_deleted_ws(ws)? {
+        entry_rels_by_source
+            .entry(entry.source_id)
+            .or_default()
+            .insert(entry.rel_path);
+    }
+    let mut migrated_files = 0usize;
+    let mut all_local_ready = true;
+
+    for src in sources {
+        if src.paused || src.write_mode != WriteMode::DirectWrite {
+            continue;
+        }
+        let Some(root) = folder_root(&src) else {
+            continue;
+        };
+        let mut rels: HashSet<String> = Documents(tx)
+            .docs_of_source(&src.id)?
+            .into_iter()
+            .filter(|d| d.status != "deleted")
+            .map(|d| d.r#ref)
+            .collect();
+        if let Some(entry_rels) = entry_rels_by_source.get(&src.id) {
+            rels.extend(entry_rels.iter().cloned());
+        }
+        rels.insert("me.md".to_string());
+        let mut rels: Vec<String> = rels.into_iter().collect();
+        rels.sort();
+
+        for rel in rels {
+            let existing = MemoryEntries(tx).active_by_source_path(&src.id, &rel)?;
+            let raw_md = match read_memory_file_from_disk(&src, &rel) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    if !existing.is_empty() {
+                        all_local_ready = false;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    all_local_ready = false;
+                    continue;
+                }
+            };
+            let Some(updated_md) = split_rules_and_preferences_markdown(&raw_md, &existing) else {
+                continue;
+            };
+            let (size, mtime) = atomic_write_file(&root, &rel, &updated_md)?;
+            let doc = match Documents(tx).doc_by_ref(&src.id, &rel)? {
+                Some(d) => {
+                    Documents(tx).set_doc_seen(&d.id, size, mtime, now)?;
+                    Documents(tx).doc(&d.id)?.unwrap_or(d)
+                }
+                None => {
+                    let doc_id = uid("kd");
+                    Documents(tx).insert_doc(
+                        ws,
+                        &NewDoc {
+                            id: doc_id.clone(),
+                            source_id: src.id.clone(),
+                            r#ref: rel.clone(),
+                            title: folder::default_title(&rel),
+                            mime: "text/markdown".to_string(),
+                            size,
+                            mtime: Some(mtime),
+                            created_by: src.created_by.clone(),
+                            ..Default::default()
+                        },
+                        now,
+                    )?;
+                    Documents(tx)
+                        .doc(&doc_id)?
+                        .ok_or_else(|| ApiError::Internal("migrated memory doc missing".into()))?
+                }
+            };
+            reconcile_memory_file(tx, &doc, &src, &updated_md, now)?;
+            tx.audit(
+                ws,
+                "steve",
+                "memory.migrate_split_rules_prefs",
+                &doc.id,
+                &json!({ "source_id": src.id, "rel_path": rel }),
+            )?;
+            migrated_files += 1;
+        }
+    }
+
+    if all_local_ready {
+        Documents(tx).set_mark(ws, SPLIT_RULES_PREFS_MARK, "done", now)?;
+    }
+    Ok(migrated_files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2133,10 +2543,17 @@ steve:
 
 Senior Rust engineer working on distributed systems.
 
-## Rules & Preferences
+## Rules
 
 - Always write commit messages in English ^eng-commits
+
+## Preferences
+
 - Prefer deterministic tests over probabilistic assertions
+
+## Decisions
+
+- Store memory prose in Markdown files as the single source of truth
 
 ## Facts & Context
 
@@ -2145,7 +2562,7 @@ Senior Rust engineer working on distributed systems.
         let parsed = parse_memory_file("me.md", md);
         assert_eq!(parsed.subject_type, "me");
         assert_eq!(parsed.subject_id, "me");
-        assert_eq!(parsed.blocks.len(), 4);
+        assert_eq!(parsed.blocks.len(), 5);
         assert_eq!(parsed.blocks[0].kind, MemoryKind::Overview);
         assert_eq!(parsed.blocks[0].block_anchor, "overview");
         assert_eq!(parsed.blocks[1].kind, MemoryKind::Rule);
@@ -2158,8 +2575,111 @@ Senior Rust engineer working on distributed systems.
             parsed.blocks[1].text,
             "Always write commit messages in English"
         );
-        assert_eq!(parsed.blocks[2].kind, MemoryKind::Rule);
-        assert_eq!(parsed.blocks[3].kind, MemoryKind::Fact);
+        assert_eq!(parsed.blocks[2].kind, MemoryKind::Preference);
+        assert_eq!(parsed.blocks[3].kind, MemoryKind::Decision);
+        assert_eq!(parsed.blocks[4].kind, MemoryKind::Fact);
+
+        // Parser does NOT recognize legacy combined heading `Rules & Preferences`.
+        assert_eq!(
+            kind_from_heading("Rules & Preferences", MemoryKind::Fact),
+            MemoryKind::Fact
+        );
+        // Subheadings inherit parent canonical section kind.
+        assert_eq!(
+            kind_from_heading("Rules > Reviews", MemoryKind::Fact),
+            MemoryKind::Rule
+        );
+        assert_eq!(
+            kind_from_heading("Preferences > Email", MemoryKind::Fact),
+            MemoryKind::Preference
+        );
+    }
+
+    #[test]
+    fn split_migration_separates_rules_and_preferences_by_original_kind() {
+        let legacy_md = "\
+---
+subject_type: me
+subject_id: me
+---
+
+# Personal Context
+
+## Rules & Preferences
+
+- Never push directly to main ^no-direct-push
+- Prefer short bullet summaries in reviews
+- Always include test counts in ready reports
+
+## Facts & Context
+
+- Primary language is Rust
+";
+        let pref_text = "Prefer short bullet summaries in reviews";
+        let pref_hashes = bigram_hashes(pref_text);
+        let existing = vec![MemoryEntryRow {
+            id: "me_pref".into(),
+            workspace_id: "default".into(),
+            source_id: "ks_1".into(),
+            doc_id: None,
+            rel_path: "me.md".into(),
+            block_anchor: "blk_pref".into(),
+            obsidian_id: None,
+            heading_path: "Rules & Preferences".into(),
+            line_start: 11,
+            line_end: 11,
+            content_sha256: block_sha256(pref_text),
+            simhash: compute_simhash(&pref_hashes),
+            bigram_fingerprint: encode_bigram_fingerprint(&pref_hashes),
+            kind: MemoryKind::Preference,
+            subject_type: "me".into(),
+            subject_id: "me".into(),
+            scope_hint: String::new(),
+            confidence_tier: ConfidenceTier::Verified,
+            origin_class: OriginClass::OwnerExplicit,
+            source_tier: SourceTrustTier::Tier1Owner,
+            episode_count: 1,
+            correction_count: 0,
+            has_conflict: false,
+            level: Level::Reasoning,
+            visibility: Visibility::Private,
+            pinned: false,
+            status: EntryStatus::Active,
+            use_count: 0,
+            last_used_at: None,
+            verified_at: Some(1),
+            created_by: "u1".into(),
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let migrated = split_rules_and_preferences_markdown(legacy_md, &existing)
+            .expect("should split legacy heading");
+        assert!(!migrated.contains("## Rules & Preferences"), "{migrated}");
+        assert!(migrated.contains("## Rules\n"), "{migrated}");
+        assert!(migrated.contains("## Preferences\n"), "{migrated}");
+        let parsed = parse_memory_file("me.md", &migrated);
+        let kinds: Vec<(&str, MemoryKind)> = parsed
+            .blocks
+            .iter()
+            .map(|b| (b.text.as_str(), b.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("Never push directly to main", MemoryKind::Rule),
+                (
+                    "Always include test counts in ready reports",
+                    MemoryKind::Rule
+                ),
+                (
+                    "Prefer short bullet summaries in reviews",
+                    MemoryKind::Preference
+                ),
+                ("Primary language is Rust", MemoryKind::Fact),
+            ]
+        );
+        // Idempotent on second run.
+        assert!(split_rules_and_preferences_markdown(&migrated, &existing).is_none());
     }
 
     #[test]

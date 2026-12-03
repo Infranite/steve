@@ -117,6 +117,7 @@ impl ConfidenceTier {
 pub enum MemoryKind {
     Rule,
     Preference,
+    Decision,
     Fact,
     Event,
     Overview,
@@ -127,6 +128,7 @@ impl MemoryKind {
         match self {
             Self::Rule => "rule",
             Self::Preference => "preference",
+            Self::Decision => "decision",
             Self::Fact => "fact",
             Self::Event => "event",
             Self::Overview => "overview",
@@ -137,6 +139,7 @@ impl MemoryKind {
         match s {
             "rule" => Some(Self::Rule),
             "preference" => Some(Self::Preference),
+            "decision" => Some(Self::Decision),
             "fact" => Some(Self::Fact),
             "event" => Some(Self::Event),
             "overview" => Some(Self::Overview),
@@ -153,9 +156,10 @@ impl MemoryKind {
         match self {
             Self::Rule => 0,
             Self::Preference => 1,
-            Self::Fact => 2,
-            Self::Event => 3,
-            Self::Overview => 4,
+            Self::Decision => 2,
+            Self::Fact => 3,
+            Self::Event => 4,
+            Self::Overview => 5,
         }
     }
 }
@@ -607,6 +611,18 @@ impl<C: Read> MemoryEntries<'_, C> {
             entry_select()
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("status").eq(EntryStatus::Active.code()))
+                .order_by("pinned", Order::Desc)
+                .order_by("updated_at", Order::Desc)
+                .order_by("id", Order::Asc),
+            entry_from_row,
+        )
+    }
+
+    pub fn list_non_deleted_ws(&mut self, ws: &str) -> Result<Vec<MemoryEntryRow>> {
+        self.0.all(
+            entry_select()
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("status").ne(EntryStatus::Deleted.code()))
                 .order_by("pinned", Order::Desc)
                 .order_by("updated_at", Order::Desc)
                 .order_by("id", Order::Asc),
@@ -1521,16 +1537,19 @@ impl<C: Read> MemoryRevisions<'_, C> {
         source_id: &str,
         rel_path: &str,
     ) -> Result<Option<i64>> {
-        self.0.one(
-            Query::select()
-                .expr(Func::max(Expr::col("applied_at")))
-                .from("memory_revisions")
-                .and_where(Expr::col("source_id").eq(source_id))
-                .and_where(Expr::col("rel_path").eq(rel_path))
-                .and_where(Expr::col("op").eq(RevisionOp::OverviewRefresh.code()))
-                .and_where(Expr::col("status").eq(RevisionStatus::Applied.code())),
-            |r| r.get(0),
-        )
+        Ok(self
+            .0
+            .one(
+                Query::select()
+                    .expr(Func::max(Expr::col("applied_at")))
+                    .from("memory_revisions")
+                    .and_where(Expr::col("source_id").eq(source_id))
+                    .and_where(Expr::col("rel_path").eq(rel_path))
+                    .and_where(Expr::col("op").eq(RevisionOp::OverviewRefresh.code()))
+                    .and_where(Expr::col("status").eq(RevisionStatus::Applied.code())),
+                |r| r.get::<Option<i64>>(0),
+            )?
+            .flatten())
     }
 }
 

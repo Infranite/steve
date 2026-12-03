@@ -8,10 +8,14 @@ use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult, Caller, Check, Modules};
 use steve_store::base::mems::{Mem, MemFilter, NewMem};
 use steve_store::base::{Level, ObjRef, Viewer, Visibility};
-use steve_store::knowledge::{Documents, Memories};
-use steve_store::{Read, References, StoreError};
+use steve_store::knowledge::{
+    Chunks, Documents, EntryStatus, Memories, MemoryEntries, MemoryEntryRow, MemoryEvidences,
+    MemoryKind, MemoryRevisions, Observations, RejectedPatterns, RevisionStatus,
+};
+use steve_store::{Contacts, Read, References, StoreError};
 
 use crate::index;
+use crate::memory_file;
 use crate::notes::{self, NewNote};
 use crate::retrieve::{self, Purpose, Query};
 use crate::sources;
@@ -23,7 +27,7 @@ use steve_store::knowledge::{DocFilter, DocRow, SourceRow};
 pub const NOUN_DOC: &str = "文档";
 pub const NOUN_NOTE: &str = "笔记";
 
-const MEM_KINDS: [&str; 5] = ["fact", "preference", "rule", "summary", "event"];
+const MEM_KINDS: [&str; 6] = ["fact", "decision", "preference", "rule", "summary", "event"];
 
 /// `null` and absent are different (`null` = back to following the source).
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -524,6 +528,152 @@ fn mem_json_with(c: &mut impl Read, viewer: Option<&Viewer>, m: &Mem) -> Value {
     })
 }
 
+/// Resolves a readable display name for a `memory_entries` subject (contact/project lookup,
+/// falling back to the memory doc title or stripped `unresolved:` slug).
+pub(crate) fn memory_subject_name(
+    c: &mut impl Read,
+    viewer: &Viewer,
+    subject_type: &str,
+    subject_id: &str,
+    doc_id: Option<&str>,
+) -> String {
+    if subject_type == "me" {
+        return steve_i18n::t!("knowledge.mem.me");
+    }
+    let obj = ObjRef::new(subject_type, subject_id);
+    if let Ok(Some(name)) = References(c).in_workspace(viewer, &obj)
+        && !name.trim().is_empty()
+    {
+        return name;
+    }
+    if let Some(did) = doc_id
+        && let Ok(Some(doc)) = Documents(c).doc(did)
+        && !doc.title.trim().is_empty()
+    {
+        return doc.title;
+    }
+    subject_id
+        .strip_prefix(memory_file::UNRESOLVED_PREFIX)
+        .unwrap_or(subject_id)
+        .to_string()
+}
+
+/// Renders one file-backed `memory_entries` row in the `Mem` API shape so `GET /kb/mems` and
+/// `GET /kb/subjects/{type}/{id}` surface new file-as-truth memories alongside legacy `mems`.
+pub(crate) fn memory_entry_json(
+    c: &mut impl Read,
+    viewer: &Viewer,
+    e: &MemoryEntryRow,
+) -> Option<(String, Value)> {
+    if e.status == EntryStatus::Deleted || e.kind == MemoryKind::Overview {
+        return None;
+    }
+    let text = match Chunks(c).disclosure(&e.workspace_id, "memory_entry", &e.id, 0) {
+        Ok(Some((t, _, _))) if !t.trim().is_empty() => t,
+        _ => match memory_file::read_entry_text_from_disk(c, e) {
+            Ok(Some(t)) if !t.trim().is_empty() => t,
+            _ => return None,
+        },
+    };
+    let status = match e.status {
+        EntryStatus::Active => "confirmed",
+        EntryStatus::Stale => "stale",
+        EntryStatus::Deleted => return None,
+    };
+    let about: Vec<Value> = if e.subject_type == "me" {
+        Vec::new()
+    } else {
+        let name = memory_subject_name(
+            c,
+            viewer,
+            &e.subject_type,
+            &e.subject_id,
+            e.doc_id.as_deref(),
+        );
+        vec![json!({ "type": e.subject_type, "id": e.subject_id, "name": name })]
+    };
+    let first_ev = MemoryEvidences(c)
+        .list_for_entry(&e.id)
+        .ok()
+        .and_then(|mut v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.remove(0))
+            }
+        });
+    let (origin_kind, source_type, origin_id, origin_label, origin_href) = match first_ev {
+        Some(ev) => {
+            let kind = match ev.origin_kind.as_str() {
+                "chat" => "conversation",
+                "item" => "item",
+                "mail" => "mail",
+                "tool" => "agent",
+                "digest" | "space" => "space",
+                "draft_diff" => "you",
+                other => other,
+            };
+            let href = match ev.origin_kind.as_str() {
+                "item" if !ev.origin_id.is_empty() => format!("#/items/{}", ev.origin_id),
+                "mail" if !ev.origin_id.is_empty() => format!("#/mail/{}", ev.origin_id),
+                _ => String::new(),
+            };
+            let label = if ev.origin_label.trim().is_empty() {
+                e.rel_path.clone()
+            } else {
+                ev.origin_label
+            };
+            (
+                kind.to_string(),
+                ev.origin_kind,
+                (!ev.origin_id.is_empty()).then_some(ev.origin_id),
+                label,
+                href,
+            )
+        }
+        None => (
+            "you".to_string(),
+            "file".to_string(),
+            None,
+            e.rel_path.clone(),
+            String::new(),
+        ),
+    };
+    let origin = json!({
+        "kind": origin_kind,
+        "type": source_type,
+        "id": origin_id,
+        "label": origin_label,
+        "href": origin_href,
+        "writer": e.origin_class.code(),
+        "writer_name": Value::Null,
+        "evidence": "",
+    });
+    let val = json!({
+        "id": e.id,
+        "kind": e.kind.code(),
+        "text": text,
+        "source_type": source_type,
+        "source_label": origin_label,
+        "level": e.level,
+        "status": status,
+        "visibility": e.visibility,
+        "pinned": e.pinned,
+        "about": about,
+        "created": e.created_at,
+        "updated": e.updated_at,
+        "origin": origin,
+        "used": { "count": e.use_count, "last": e.last_used_at },
+        "rel_path": e.rel_path,
+        "heading_path": e.heading_path,
+        "confidence_tier": e.confidence_tier.code(),
+        "origin_class": e.origin_class.code(),
+        "source_tier": e.source_tier.as_i64(),
+        "episode_count": e.episode_count,
+    });
+    Some((text, val))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct MemsParams {
     pub status: Option<String>,
@@ -534,7 +684,7 @@ pub struct MemsParams {
 }
 
 /// `GET /kb/mems`: every memory the caller can see (including `never` ones: this is their
-/// management view), filtered.
+/// management view), combining file-backed `memory_entries` and legacy `mems`.
 pub fn list_mems(m: &Modules, who: &Caller, p: MemsParams) -> ApiResult<Value> {
     let viewer = m.viewer(who)?;
     let f = MemFilter {
@@ -542,43 +692,144 @@ pub fn list_mems(m: &Modules, who: &Caller, p: MemsParams) -> ApiResult<Value> {
         include_never: true,
         limit: 0,
     };
-    let (list, names) = m.store.read(|c| {
-        let list = match (&p.about_type, &p.about_id) {
-            (Some(t), Some(i)) if !t.is_empty() && !i.is_empty() => {
-                Memories(c).about(&viewer, &ObjRef::new(t, i), &f)?
-            }
-            _ => Memories(c).all(&viewer, &f)?,
-        };
-        let used = crate::provenance::use_counts(c, &who.ws, "mem")?;
-        let shown: Vec<Value> = list
-            .iter()
-            .map(|x| {
-                let mut v = mem_json_for(c, &viewer, x);
-                crate::provenance::add_used(&mut v, &used);
-                v
-            })
-            .collect();
-        Ok::<_, StoreError>((list, shown))
-    })?;
-    let q =
+    let q_lc =
         p.q.as_deref()
             .map(str::to_lowercase)
             .filter(|q| !q.is_empty());
-    let out: Vec<Value> = list
-        .iter()
-        .zip(names)
-        .filter(|(x, _)| {
-            p.kind
+    let status_filter = p.status.as_deref().filter(|s| !s.is_empty());
+    let kind_filter = p.kind.as_deref().filter(|k| !k.is_empty());
+    let about_filter = match (
+        p.about_type.as_deref().filter(|s| !s.is_empty()),
+        p.about_id.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        (Some(t), Some(i)) => Some((t, i)),
+        _ => None,
+    };
+
+    let rows = m.store.read(|c| {
+        let mut combined: Vec<(i64, String, Value)> = Vec::new();
+        let list = match about_filter {
+            Some((t, i)) => Memories(c).about(&viewer, &ObjRef::new(t, i), &f)?,
+            None => Memories(c).all(&viewer, &f)?,
+        };
+        let used = crate::provenance::use_counts(c, &who.ws, "mem")?;
+        for x in &list {
+            if kind_filter.is_some_and(|k| x.kind != k) {
+                continue;
+            }
+            if q_lc
                 .as_deref()
-                .is_none_or(|k| k.is_empty() || x.kind == k)
+                .is_some_and(|q| !x.text.to_lowercase().contains(q))
+            {
+                continue;
+            }
+            let mut v = mem_json_for(c, &viewer, x);
+            crate::provenance::add_used(&mut v, &used);
+            combined.push((x.updated, x.id.clone(), v));
+        }
+
+        let me_party = if !viewer.user.is_empty() {
+            Contacts::new(c).user_party(&viewer.ws, &viewer.user)?
+        } else {
+            None
+        };
+        for e in MemoryEntries(c).list_non_deleted_ws(&viewer.ws)? {
+            if e.kind == MemoryKind::Overview || !viewer.sees(&e.visibility, &e.created_by) {
+                continue;
+            }
+            let mapped_status = match e.status {
+                EntryStatus::Active => "confirmed",
+                EntryStatus::Stale => "stale",
+                EntryStatus::Deleted => continue,
+            };
+            if status_filter.is_some_and(|s| s != mapped_status) {
+                continue;
+            }
+            if kind_filter.is_some_and(|k| e.kind.code() != k) {
+                continue;
+            }
+            if let Some((t, i)) = about_filter {
+                let direct_match = e.subject_type == t && e.subject_id == i;
+                let me_match = e.subject_type == "me"
+                    && ((t == "me" && i == "me")
+                        || (t == "party" && me_party.as_deref() == Some(i)));
+                if !direct_match && !me_match {
+                    continue;
+                }
+            }
+            let Some((text, v)) = memory_entry_json(c, &viewer, &e) else {
+                continue;
+            };
+            if q_lc
+                .as_deref()
+                .is_some_and(|q| !text.to_lowercase().contains(q))
+            {
+                continue;
+            }
+            combined.push((e.updated_at, e.id.clone(), v));
+        }
+        combined.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok::<_, StoreError>(combined.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>())
+    })?;
+    Ok(Value::Array(rows))
+}
+
+/// `GET /kb/memory/diagnostics`: read-only observability snapshot of active file-backed memories,
+/// pending observation buffer backlog, pending propose revisions, and rejected tombstones.
+pub fn memory_diagnostics(m: &Modules, who: &Caller) -> ApiResult<Value> {
+    let viewer = m.viewer(who)?;
+    m.store
+        .read(|c| {
+            let entries: Vec<MemoryEntryRow> = MemoryEntries(c)
+                .list_active_ws(&viewer.ws)?
+                .into_iter()
+                .filter(|e| viewer.sees(&e.visibility, &e.created_by))
+                .collect();
+            let mut entries_by_kind = serde_json::Map::new();
+            for k in [
+                "rule",
+                "preference",
+                "decision",
+                "fact",
+                "event",
+                "overview",
+            ] {
+                let n = entries.iter().filter(|e| e.kind.code() == k).count();
+                entries_by_kind.insert(k.into(), json!(n));
+            }
+            let pending_obs = Observations(c)
+                .list_pending(&viewer.ws)?
+                .into_iter()
+                .filter(|o| viewer.sees(&o.visibility, &o.created_by))
+                .collect::<Vec<_>>();
+            let mut obs_by_kind = serde_json::Map::new();
+            for k in ["rule", "preference", "decision", "fact", "event"] {
+                let n = pending_obs.iter().filter(|o| o.kind.code() == k).count();
+                obs_by_kind.insert(k.into(), json!(n));
+            }
+            let mut obs_by_tier = serde_json::Map::new();
+            for tier in [1_i64, 2, 3] {
+                let n = pending_obs
+                    .iter()
+                    .filter(|o| o.source_tier.as_i64() == tier)
+                    .count();
+                obs_by_tier.insert(format!("tier_{tier}"), json!(n));
+            }
+            let proposed = MemoryRevisions(c)
+                .list(&viewer.ws, Some(RevisionStatus::Proposed), 200)?
+                .len();
+            let tombstones = RejectedPatterns(c).list_ws(&viewer.ws)?.len();
+            Ok::<_, StoreError>(json!({
+                "entries_total": entries.len(),
+                "entries_by_kind": entries_by_kind,
+                "observations_pending": pending_obs.len(),
+                "observations_by_kind": obs_by_kind,
+                "observations_by_tier": obs_by_tier,
+                "revisions_proposed": proposed,
+                "tombstones": tombstones,
+            }))
         })
-        .filter(|(x, _)| {
-            q.as_deref()
-                .is_none_or(|q| x.text.to_lowercase().contains(q))
-        })
-        .map(|(_, v)| v)
-        .collect();
-    Ok(Value::Array(out))
+        .map_err(ApiError::from)
 }
 
 #[derive(Debug, Deserialize)]

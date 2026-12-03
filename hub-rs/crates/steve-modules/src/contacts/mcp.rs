@@ -433,10 +433,23 @@ fn block(
         limit: FIND_MEMS,
         ..MemFilter::usable()
     };
-    let ms: Vec<String> = Memories(c)
+    let mut mem_items: Vec<(String, String, Level, i64)> = Memories(c)
         .about(viewer, &ObjRef::new(PARTY, &p.id), &f)?
         .into_iter()
-        .map(|m| format!("- [{}] {} (level: {})", m.kind, m.text, level(m.level)))
+        .map(|m| (m.kind, m.text, m.level, m.updated))
+        .collect();
+    for (fm, updated) in super::memory::file_mems_for_party(c, viewer, &p.id, false)
+        .map_err(|e| steve_store::StoreError::Storage(e.to_string()))?
+    {
+        if !mem_items.iter().any(|(_, t, _, _)| t == &fm.text) {
+            mem_items.push((fm.kind, fm.text, fm.level, updated));
+        }
+    }
+    mem_items.sort_by(|a, b| b.3.cmp(&a.3));
+    mem_items.truncate(FIND_MEMS as usize);
+    let ms: Vec<String> = mem_items
+        .into_iter()
+        .map(|(k, text, lvl, _)| format!("- [{}] {} (level: {})", k, text, level(lvl)))
         .collect();
     if !ms.is_empty() {
         lines.push("Memories:".into());
