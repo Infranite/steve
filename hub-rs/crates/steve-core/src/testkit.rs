@@ -102,6 +102,8 @@ pub struct FakeRuntime {
     pub s: Mutex<FakeState>,
     /// Signalled after every `flush`.
     pub flushed: tokio::sync::Notify,
+    /// Signalled after every `stop`.
+    pub stopped: tokio::sync::Notify,
     /// Every `stop` takes it shared first: a test holding it exclusively delays the stops.
     pub stop_gate: RwLock<()>,
 }
@@ -404,19 +406,23 @@ impl AgentRuntime for FakeRuntime {
     }
     fn stop(&self, turn: &Running) -> Result<Stop> {
         let _gate = self.stop_gate.read().unwrap();
-        let mut st = self.st();
-        if std::mem::take(&mut st.follow_up_before_stop) {
-            let taken = self.store.queue_take(&turn.session).unwrap();
-            let msgs: Vec<_> = taken.into_iter().map(|q| (q.text, q.via)).collect();
-            self.run(&mut st, &turn.session, &msgs);
-        }
-        let stop = if st.attempts.get(&turn.session) == Some(&turn.attempt) {
-            st.cancelled.push(turn.session.clone());
-            Stop::Requested
-        } else {
-            Stop::NotRunning
+        let stop = {
+            let mut st = self.st();
+            if std::mem::take(&mut st.follow_up_before_stop) {
+                let taken = self.store.queue_take(&turn.session).unwrap();
+                let msgs: Vec<_> = taken.into_iter().map(|q| (q.text, q.via)).collect();
+                self.run(&mut st, &turn.session, &msgs);
+            }
+            let stop = if st.attempts.get(&turn.session) == Some(&turn.attempt) {
+                st.cancelled.push(turn.session.clone());
+                Stop::Requested
+            } else {
+                Stop::NotRunning
+            };
+            st.stops.push((turn.clone(), stop));
+            stop
         };
-        st.stops.push((turn.clone(), stop));
+        self.stopped.notify_waiters();
         Ok(stop)
     }
     fn user_stop(&self, sid: &str) -> Result<Stop> {
@@ -683,6 +689,7 @@ impl Kit {
             store: store.clone(),
             s: Mutex::new(FakeState::default()),
             flushed: tokio::sync::Notify::new(),
+            stopped: tokio::sync::Notify::new(),
             stop_gate: RwLock::new(()),
         });
         let gw = Arc::new(FakeGateway {
