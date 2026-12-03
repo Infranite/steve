@@ -507,6 +507,9 @@ pub struct RootVitals {
     pub total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inodes_free: Option<u64>,
+    /// Stable filesystem volume identifier (`dev:<st_dev>`) for per-volume disk health deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
 }
 
 impl Capabilities {

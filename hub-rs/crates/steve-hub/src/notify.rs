@@ -173,6 +173,85 @@ pub fn render_notice(code: Option<&str>, params: Option<&Value>, stored: &str) -
             topic = param_str(params, "topic"),
             why = param_str(params, "why")
         ),
+        Some("hub.health.channel_inbound_silent") => steve_i18n::t!(
+            "hub.health.channel_inbound_silent",
+            name = param_str(params, "name"),
+            hours = param_num(params, "hours"),
+            threshold = param_num(params, "threshold")
+        ),
+        Some("hub.health.channel_disconnected") => steve_i18n::t!(
+            "hub.health.channel_disconnected",
+            name = param_str(params, "name"),
+            status = param_str(params, "status")
+        ),
+        Some("hub.health.channel_outbound_failures") => steve_i18n::t!(
+            "hub.health.channel_outbound_failures",
+            name = param_str(params, "name"),
+            count = param_num(params, "count")
+        ),
+        Some("hub.health.disk_low") => steve_i18n::t!(
+            "hub.health.disk_low",
+            node = param_str(params, "node"),
+            volume = param_str(params, "volume"),
+            free_gb = param_str(params, "free_gb")
+        ),
+        Some("hub.health.disk_floor") => steve_i18n::t!(
+            "hub.health.disk_floor",
+            node = param_str(params, "node"),
+            volume = param_str(params, "volume"),
+            free_gb = param_str(params, "free_gb")
+        ),
+        Some("hub.health.node_outdated") => steve_i18n::t!(
+            "hub.health.node_outdated",
+            node = param_str(params, "node"),
+            node_version = param_str(params, "node_version"),
+            hub_version = param_str(params, "hub_version")
+        ),
+        Some("hub.health.node_offline") => steve_i18n::t!(
+            "hub.health.node_offline",
+            node = param_str(params, "node"),
+            minutes = param_num(params, "minutes")
+        ),
+        Some("hub.health.orphan_resources") => steve_i18n::t!(
+            "hub.health.orphan_resources",
+            processes = param_num(params, "processes"),
+            agents = param_num(params, "agents")
+        ),
+        Some("hub.health.reclaimed_closed_item") => steve_i18n::t!(
+            "hub.health.reclaimed_closed_item",
+            actor = param_str(params, "actor"),
+            target = param_str(params, "target"),
+            pgid = param_str(params, "pgid"),
+            item_id = param_str(params, "item_id")
+        ),
+        Some("hub.health.reclaimed_rehearsal_process") => steve_i18n::t!(
+            "hub.health.reclaimed_rehearsal_process",
+            actor = param_str(params, "actor"),
+            target = param_str(params, "target"),
+            pgid = param_str(params, "pgid")
+        ),
+        Some("hub.health.reclaimed_rehearsal_agent") => steve_i18n::t!(
+            "hub.health.reclaimed_rehearsal_agent",
+            actor = param_str(params, "actor"),
+            target = param_str(params, "target")
+        ),
+        Some("hub.health.reclaimed_orphan_process") => steve_i18n::t!(
+            "hub.health.reclaimed_orphan_process",
+            actor = param_str(params, "actor"),
+            target = param_str(params, "target"),
+            pgid = param_str(params, "pgid")
+        ),
+        Some("hub.health.reclaim_failed") => steve_i18n::t!(
+            "hub.health.reclaim_failed",
+            actor = param_str(params, "actor"),
+            target = param_str(params, "target"),
+            pgid = param_str(params, "pgid"),
+            error = param_str(params, "error")
+        ),
+        Some("hub.health.plugin_credential") => steve_i18n::t!(
+            "hub.health.plugin_credential",
+            name = param_str(params, "name")
+        ),
         _ => stored.to_owned(),
     }
 }

@@ -110,6 +110,9 @@ try {
         if (healthStatus !== 200) return json(route, { error: "upstream unavailable" }, healthStatus)
         return json(route, buildHealth(win, mode))
       }
+      if (p === "/api/system/health-watch") {
+        return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 60, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 24, outbound_consecutive_fails: 3, outbound_failure_window_hours: 24, disk_low_bytes: 42949672960, disk_floor_bytes: 10737418240, disk_hysteresis_bytes: 2147483648, node_offline_mins: 15, node_version_grace_mins: 30, orphan_min_age_secs: 120, orphan_scan_every_sweeps: 5 } })
+      }
       return json(route, {}, 404)
     })
 
@@ -214,11 +217,13 @@ try {
     const page = await ctx.newPage()
     page.on("pageerror", (e) => errors.push(e.message))
     let healthRequests = 0
+    let healthWatchRequests = 0
     await page.route("**/*", async (route) => {
       const u = new URL(route.request().url()), p = u.pathname
       if (u.origin !== base) return route.abort("blockedbyclient")
       if (!p.startsWith("/api/")) return route.continue()
       if (p === "/api/system/health") { healthRequests++; return json(route, { error: "owner only" }, 403) }
+      if (p === "/api/system/health-watch") { healthWatchRequests++; return json(route, { error: "owner only" }, 403) }
       if (p === "/api/nodes") return json(route, { nodes: [nodes[0]], hub_version: HUB })
       if (p === "/api/devices") return json(route, { devices: [], runtimes: [] })
       if (p === "/api/vitals") return json(route, { nodes: {} })
@@ -233,6 +238,7 @@ try {
     assert.equal(await page.locator('[data-seg="monitor"]').count(), 0)
     assert.equal(await page.locator("[data-monitor-overview]").count(), 0)
     assert.equal(healthRequests, 0, "non-owner never requests /api/system/health")
+    assert.equal(healthWatchRequests, 0, "non-owner never requests /api/system/health-watch")
     await ctx.close()
   }
 
@@ -291,6 +297,7 @@ try {
       if (p === "/api/node-context") return json(route, { owner_context: "off" })
       if (p === "/api/access") return json(route, { tokens: [], clients: [], current: "c1", route: "lan", hub: { version: HUB } })
       if (p === "/api/system/health") return json(route, buildHealth(u.searchParams.get("window") || "15m", "healthy"))
+      if (p === "/api/system/health-watch") return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 60, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 24, outbound_consecutive_fails: 3, outbound_failure_window_hours: 24, disk_low_bytes: 42949672960, disk_floor_bytes: 10737418240, disk_hysteresis_bytes: 2147483648, node_offline_mins: 15, node_version_grace_mins: 30, orphan_min_age_secs: 120, orphan_scan_every_sweeps: 5 } })
       return json(route, {}, 404)
     })
     await page.goto(base + "/test/fixtures/devices.html#/devices/monitor")

@@ -170,6 +170,9 @@ pub struct Spec {
     /// Invoked after the supervisor loop exits so callers can release runtime state (e.g.
     /// ephemeral endpoint registrations or stale socket files).
     pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Structured owned-process registry directory (`<data_dir>/owned-procs`) where this child's
+    /// `(pgid, leader_pid, leader_started)` is recorded while running and cleared on clean exit.
+    pub owned_procs_dir: Option<PathBuf>,
 }
 
 struct Proc {
@@ -971,6 +974,81 @@ async fn end(mut child: PluginChild, stdin: Option<PluginStdin>) {
     }
 }
 
+struct OwnedProcGuard {
+    #[cfg(unix)]
+    dir: PathBuf,
+    #[cfg(unix)]
+    record_id: String,
+}
+
+impl Drop for OwnedProcGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            steve_runtime::process::OwnedProcessRegistry::new(&self.dir).remove(&self.record_id);
+        }
+    }
+}
+
+fn register_owned_proc(spec: &Spec, pid: u32) -> Option<OwnedProcGuard> {
+    #[cfg(unix)]
+    {
+        let dir = spec.owned_procs_dir.as_ref()?;
+        if pid <= 1 {
+            return None;
+        }
+        let started = steve_runtime::process::start_time(pid)?;
+        let owner_kind = match spec.role {
+            Role::Plugin => steve_runtime::process::OwnedProcessKind::Plugin,
+            Role::Companion => steve_runtime::process::OwnedProcessKind::Companion,
+        };
+        let record_id = format!(
+            "{}-{}-{pid}",
+            owner_kind.as_str(),
+            steve_runtime::process::sanitize_record_id(&spec.id)
+        );
+        let command_summary = match &spec.companion {
+            Some(comp) => format!("{}:{comp}", spec.plugin),
+            None => spec.plugin.clone(),
+        };
+        let rec = steve_runtime::process::OwnedProcessRecord {
+            record_id: record_id.clone(),
+            owner_kind,
+            pgid: pid,
+            leader_pid: pid,
+            leader_started: started,
+            command_summary,
+            state: steve_runtime::process::OwnedProcessState::Active,
+            item_id: None,
+            session_id: None,
+            plugin_id: Some(spec.plugin.clone()),
+            node_incarnation: None,
+            service_unit: None,
+            lease_owner_pid: None,
+            lease_owner_started: None,
+            created_at: steve_runtime::process::now_unix_ms(),
+        };
+        if let Err(e) = steve_runtime::process::OwnedProcessRegistry::new(dir).write(&rec) {
+            tracing::warn!(
+                id = %spec.id,
+                pid,
+                error = %e,
+                "failed to write plugin owned-process record"
+            );
+            return None;
+        }
+        Some(OwnedProcGuard {
+            dir: dir.clone(),
+            record_id,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (spec, pid);
+        None
+    }
+}
+
 /// One run of the child process, to its exit; `None` when it was stopped instead.
 async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> Option<String> {
     let plan = match resolve_launch(spec) {
@@ -987,9 +1065,9 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
         Ok(child) => child,
         Err(e) => return Some(format!("not started: {e:#}")),
     };
-    *lock(status) = Status::Running {
-        pid: child.id().unwrap_or_default(),
-    };
+    let pid = child.id().unwrap_or_default();
+    let _owned_guard = register_owned_proc(spec, pid);
+    *lock(status) = Status::Running { pid };
     // Held here for as long as it runs: closing stdin is the contract signal that the Hub is
     // going away.
     let stdin = child.take_stdin();
@@ -1154,6 +1232,24 @@ impl Runner {
                     _ => None,
                 },
                 Slot::Transitioning { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Every supervised child PID currently running or draining in a stop/restart transition
+    /// (protects draining plugins/companions from premature orphan-reclaim sweeps).
+    pub fn supervised_pids(&self) -> Vec<u32> {
+        lock(&self.procs)
+            .values()
+            .filter_map(|slot| {
+                let status = match slot {
+                    Slot::Running(p) => &p.status,
+                    Slot::Transitioning { status, .. } => status,
+                };
+                match *lock(status) {
+                    Status::Running { pid } if pid > 0 => Some(pid),
+                    _ => None,
+                }
             })
             .collect()
     }
@@ -1536,6 +1632,7 @@ mod tests {
             }),
             on_crash_alert: None,
             on_stop: None,
+            owned_procs_dir: None,
         }
     }
 
@@ -1646,6 +1743,7 @@ mod tests {
             }),
             on_crash_alert: None,
             on_stop: None,
+            owned_procs_dir: None,
         });
         until(
             "companion captured args, env, and both secret pipes",
@@ -2172,5 +2270,46 @@ while :; do sleep 0.05; done
         let other = tempfile::tempdir().unwrap();
         let err = ensure_private_tree(root.path(), other.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn supervised_pids_includes_transitioning_draining_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = script(
+            dir.path(),
+            r#"
+trap 'sleep 0.35; exit 0' TERM
+: > "$STEVE_PLUGIN_DATA/started"
+while :; do sleep 0.05; done
+"#,
+        );
+        let runner = Runner::default();
+        runner.ensure(spec(dir.path(), exe));
+        let started = dir.path().join("data/started");
+        until("child running", || {
+            started.exists() && matches!(runner.status("i1"), Status::Running { .. })
+        })
+        .await;
+        let pid = match runner.status("i1") {
+            Status::Running { pid } => pid,
+            other => panic!("expected Running status, got {other:?}"),
+        };
+        assert!(runner.supervised_pids().contains(&pid));
+
+        let stop_fut = runner.stop("i1");
+        tokio::pin!(stop_fut);
+        tokio::select! {
+            _ = &mut stop_fut => panic!("stop completed before child finished draining"),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        assert!(
+            runner.supervised_pids().contains(&pid),
+            "draining Transitioning child PID must remain protected in supervised_pids()"
+        );
+        stop_fut.await;
+        assert!(
+            !runner.supervised_pids().contains(&pid),
+            "exited child PID must be cleared after stop completes"
+        );
     }
 }

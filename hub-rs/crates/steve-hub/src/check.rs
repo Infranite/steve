@@ -118,6 +118,9 @@ pub fn check(get: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Re
     if let Err(e) = steve_mail::MailConfig::from_env(|k| vars(k)) {
         errors.push(format!("mail config: {e}"));
     }
+    if let Err(e) = crate::health_watch::HealthWatchConfig::from_vars(|k| vars(k), cfg.disk) {
+        errors.push(format!("health watch config: {e}"));
+    }
     for h in &cfg.listen.hosts {
         if let Err(e) = std::net::TcpListener::bind((h.as_str(), 0)) {
             errors.push(format!(

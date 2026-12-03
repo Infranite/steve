@@ -64,7 +64,13 @@ means on, ignoring case and surrounding whitespace). Takeover counters must be u
 32-bit integers, and `STEVE_IDLE_RELEASE_MS` must be a nonnegative integer in range.
 `STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB` and `STEVE_WORKTREE_IDLE_HOURS` must be finite,
 nonnegative numbers within their byte/millisecond ranges. An explicitly configured disk
-low-water mark must not be below the floor. Run `steve-hub --check-config` in the service's
+low-water mark must not be below the floor. Unified Hub health-watch thresholds
+(`STEVE_HEALTH_WATCH_INTERVAL_SECS`, `STEVE_HEALTH_CHANNEL_SILENCE_HOURS`,
+`STEVE_HEALTH_CHANNEL_GRACE_HOURS`, `STEVE_HEALTH_CHANNEL_OUTBOUND_FAILS`,
+`STEVE_HEALTH_CHANNEL_OUTBOUND_WINDOW_HOURS`, `STEVE_HEALTH_DISK_HYSTERESIS_GB`,
+`STEVE_HEALTH_NODE_OFFLINE_MINS`, `STEVE_HEALTH_NODE_VERSION_GRACE_MINS`,
+`STEVE_HEALTH_ORPHAN_MIN_AGE_SECS` and `STEVE_HEALTH_ORPHAN_SCAN_EVERY_SWEEPS`) must be
+integers within their documented bounds. Run `steve-hub --check-config` in the service's
 environment before starting it.
 
 ## Homebrew installation

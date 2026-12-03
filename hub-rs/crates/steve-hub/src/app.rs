@@ -565,6 +565,9 @@ pub async fn boot(st: &AppState) -> anyhow::Result<()> {
             rt.runtimes.get(false).await;
         })
     });
+    if let Some(hw) = st.health_watch.clone() {
+        st.jobs.start("hub.health_watch", move || hw.clone().task());
+    }
     Ok(())
 }
 

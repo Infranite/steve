@@ -606,6 +606,42 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session handoffs executed. Labels: reason (quota_exhausted, provider_error, owner_request), from_harness, to_harness, switched_bot.",
     ),
+    MetricSpec::gauge(
+        "steve_health_watch_active_faults",
+        Count,
+        "Currently active silent-failure health alerts tracked by Hub health watch. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_alerts_opened_total",
+        Count,
+        "Health-watch alert decision cards opened. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_alerts_recovered_total",
+        Count,
+        "Health-watch alert decision cards automatically superseded on recovery. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_bot_duplicates_suppressed_total",
+        Count,
+        "Bot steve_ask / steve_request_approval calls suppressed because Hub health watch already tracks the active fault. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_reclaims_total",
+        Count,
+        "Automatic reclaims of Steve-owned residual process groups and rehearsal LaunchAgents. Labels: reason, outcome (reclaimed, failed).",
+    ),
+    MetricSpec::histogram(
+        "steve_health_watch_sweep_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of one unified deterministic health-watch sweep.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_sweeps_total",
+        Count,
+        "Unified deterministic health-watch sweeps completed. Labels: outcome (ok, error).",
+    ),
     MetricSpec::histogram(
         "steve_http_request_duration_seconds",
         Seconds,
