@@ -577,6 +577,9 @@ pub enum DecisionPrompt {
         reason: String,
     },
     WorkflowSingleSessionOverride,
+    /// Deterministic Hub health watch alert (`subject_type = "health_alert"`).
+    /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
+    HealthAlert(Box<crate::health_watch::HealthAlertPrompt>),
 }
 
 impl DecisionPrompt {

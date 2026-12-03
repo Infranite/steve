@@ -606,6 +606,42 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session handoffs executed. Labels: reason (quota_exhausted, provider_error, owner_request), from_harness, to_harness, switched_bot.",
     ),
+    MetricSpec::gauge(
+        "steve_health_watch_active_faults",
+        Count,
+        "Currently active silent-failure health alerts tracked by Hub health watch. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_alerts_opened_total",
+        Count,
+        "Health-watch alert decision cards opened. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_alerts_recovered_total",
+        Count,
+        "Health-watch alert decision cards automatically superseded on recovery. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_bot_duplicates_suppressed_total",
+        Count,
+        "Bot steve_ask / steve_request_approval calls suppressed because Hub health watch already tracks the active fault. Labels: class.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_reclaims_total",
+        Count,
+        "Automatic reclaims of Steve-owned residual process groups and rehearsal LaunchAgents. Labels: reason, outcome (reclaimed, failed).",
+    ),
+    MetricSpec::histogram(
+        "steve_health_watch_sweep_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of one unified deterministic health-watch sweep.",
+    ),
+    MetricSpec::counter(
+        "steve_health_watch_sweeps_total",
+        Count,
+        "Unified deterministic health-watch sweeps completed. Labels: outcome (ok, error).",
+    ),
     MetricSpec::histogram(
         "steve_http_request_duration_seconds",
         Seconds,
@@ -714,12 +750,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_knowledge_extract_dropped_total",
         Count,
-        "Extraction outputs dropped by deterministic validation. Labels: reason (duplicate, shape, no_evidence, one_off, restates_goal, missing_about, unresolved_about, cap_reached).",
+        "Extraction outputs dropped by deterministic validation. Labels: reason (duplicate, shape, invalid_scope, no_evidence, noop, agent_summary_not_owner, blocked_external, restates_goal, missing_about, unresolved_about, cap_reached).",
     ),
     MetricSpec::counter(
         "steve_knowledge_extract_produced_total",
         Count,
-        "Knowledge items produced by extraction. Labels: kind (fact, preference, rule, event, agents_proposal).",
+        "Knowledge items produced by extraction. Labels: kind (fact, decision, preference, rule, event, agents_proposal, skill_proposal).",
     ),
     MetricSpec::counter(
         "steve_knowledge_proposals_total",
@@ -789,6 +825,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_mail_sync_total",
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
+    ),
+    MetricSpec::gauge(
+        "steve_memory_observations_pending",
+        Count,
+        "Pending memory observations awaiting corroboration across workspaces.",
     ),
     MetricSpec::counter(
         "steve_memory_reconcile_total",
@@ -1490,6 +1531,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         Buckets::Count,
         "Store connections the snapshot handler took after authorization.",
+    ),
+    MetricSpec::counter(
+        "steve_release_config_mutations_total",
+        Count,
+        "Project release step configuration mutations at the API boundary. Labels: action (update, clear), outcome (ok, forbidden, invalid).",
+    ),
+    MetricSpec::histogram(
+        "steve_release_execution_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of a Node-executed project release step. Labels: outcome (exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
+        "steve_release_executions_total",
+        Count,
+        "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
     ),
     MetricSpec::counter(
         "steve_retention_affected_total",

@@ -93,6 +93,7 @@ impl History {
                         free: root.free,
                         total: root.total,
                         inodes_free: root.inodes_free,
+                        volume_id: root.volume_id,
                     })
                     .collect(),
                 sessions: vitals.sessions,

@@ -195,6 +195,45 @@ impl Kit {
             .id
     }
 
+    /// Creates a release approval decision with its frozen [`steve_store::DecisionSource::ReleaseStep`]
+    /// captured from the project's current release plan (matching `tool_publish`).
+    pub fn release_decision(&self, item: &str, session: Option<&str>, branch: &str) -> String {
+        let project = self
+            .db()
+            .item(item)
+            .unwrap()
+            .and_then(|i| self.db().project(i.project_id.as_deref()).unwrap());
+        let plan = project.as_ref().and_then(|p| {
+            crate::release::resolve_release_command(self.core.config(), p, branch, item)
+                .ok()
+                .flatten()
+        });
+        let (draft, source) = match &plan {
+            Some(plan) => (
+                Some(crate::release::approval_draft("测试发布", plan)),
+                Some(plan.into_decision_source(None, crate::util::uid("relsrc"))),
+            ),
+            None => (None, None),
+        };
+        self.db()
+            .decision_create(NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "release".into(),
+                subject_id: branch.into(),
+                item_id: Some(item.into()),
+                session_id: session.map(String::from),
+                question: format!("发布新版本（分支 {branch}）"),
+                draft,
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "dev".into(),
+                source,
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    }
+
     pub fn delivered(&self, with_release: bool) -> Delivered {
         let project = with_release.then(|| self.project_with_release());
         let id = self.item("run", "交付与验收", project.as_deref());

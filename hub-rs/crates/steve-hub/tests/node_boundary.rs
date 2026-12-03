@@ -277,12 +277,16 @@ const RATIONALE: &[Entry] = &[
     e(Spawn, "steve-runtime/src/process/bounded.rs", Library, "unified bounded subprocess runner rebuilding Command::new with a PATH-resolved absolute executable (preventing macOS std PATH fork fallback and running Linux DetachedCommand); callers are independently registered at their own Command/DetachedCommand entry points"),
     e(Fs, "steve-runtime/src/process/bounded.rs", Library, "PATH executable metadata lookup in resolve_program so bare program names resolve strictly against the child's effective PATH without macOS fork() fallback; no workspace or project data"),
     e(Spawn, "steve-runtime/src/process/macos_spawn.rs", Library, "unified macOS posix_spawn wrapper avoiding multithreaded fork() for detached-session probes and inherited-fd backup engine runs; callers are independently registered at their Command::new or engine entry points"),
+    e(Dir, "steve-runtime/src/process/registry.rs", Library, "lists structured OwnedProcessRecord JSON files inside STEVE_DATA_DIR/owned-procs and STEVE_HOME/rehearsal-leases; no workspace data"),
+    e(Fs, "steve-runtime/src/process/registry.rs", Library, "atomic write/remove/read of structured OwnedProcessRecord JSON files and Linux /proc/<pid>/stat kernel start_time proofs; no workspace data"),
     /* Hub-owned durable outputs, Hub-local temp-dir outputs, and releases */
     e(Dir, "steve-hub/src/api/outputs.rs", Hub, "Hub-owned durable `<home>/workspaces/<id>/outputs/` and Hub-local temp-dir output listing only; every project/worktree directory is read via the Node"),
     e(Fs, "steve-hub/src/api/outputs.rs", Hub, "Hub-owned durable `<home>/workspaces/<id>/outputs/` and Hub-local temp-dir output read only; every project/worktree file is read via the Node"),
-    e(Spawn, "steve-core/src/release.rs", Hub, "D12: the release script stays Hub-host for device=hub"),
     e(Fs, "steve-core/src/release.rs", Hub, "D12: release logs and manifests in the Hub home"),
     /* Hub-host work */
+    e(Dir, "steve-hub/src/health_watch/inspect.rs", Hub, "scans user LaunchAgents / systemd user unit dir strictly for unregistered io.github.infranite.steve-rehearsal-* files (notify-only); never touches workspaces"),
+    e(Fs, "steve-hub/src/health_watch/inspect.rs", Hub, "reads Hub host volume st_dev/statvfs, local node service.pid, and removes verified dead-driver non-symlink rehearsal agent files"),
+    e(Spawn, "steve-hub/src/health_watch/inspect.rs", Hub, "invokes bounded absolute-path launchctl/systemctl strictly for dead-driver registered rehearsal unit bootout (zero ps spawning)"),
     e(Spawn, "steve-hub/src/system.rs", Hub, "host facts (sw_vers, sysctl, uname, hostname)"),
     e(Fs, "steve-hub/src/nodes/fleet.rs", Hub, "reads `<data>/node/link-status.json` written by the colocated service Node"),
     e(Spawn, "steve-hub/src/wire/local_service.rs", Hub, "starting the Hub's own Node in a process of its own (B1)"),
@@ -452,6 +456,7 @@ const RUN_SANDBOX_INTERNALS: &[&str] = &[
     "bwrap_readonly_standalone",
     "Places",
     "LoginStore",
+    "LoginStoreScope",
 ];
 
 fn hub_run_sandbox_internals(sources: &[Source]) -> Vec<Site> {

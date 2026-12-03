@@ -121,7 +121,9 @@ async fn start_hub() -> Env {
     )));
     let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
     let store = w.modules.as_ref().expect("modules").store.clone();
-    let st = AppState::new(cfg.clone(), w.backend, w.domain, bus).with_modules(w.modules);
+    let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
+        .with_modules(w.modules)
+        .with_health_watch(w.health_watch);
     // Run synchronous workspace bootstrap & seeding without spawning background Hub jobs
     // (`hub.device`, `hub.lifecycle`, etc.) so SQLite write-transaction assertions measure
     // HTTP request handlers deterministically with zero background write noise.
@@ -256,9 +258,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn zero_http_get_handlers_in_api_call_store_write() {
-    let api_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let api_dir = manifest_dir.join("src/api");
     let mut files = Vec::new();
     collect_rs_files(&api_dir, &mut files);
+    files.push(manifest_dir.join("src/health_watch/mod.rs"));
     files.sort();
 
     let mut get_targets: BTreeSet<(String, String)> = BTreeSet::new();
@@ -267,11 +271,20 @@ fn zero_http_get_handlers_in_api_call_store_write() {
     for file in &files {
         let src = std::fs::read_to_string(file).expect("read rs");
         let ast = syn::parse_file(&src).unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
-        let module = file
+        let stem = file
             .file_stem()
             .and_then(|s| s.to_str())
             .expect("stem")
             .to_string();
+        let module = if stem == "mod" {
+            file.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("mod")
+                .to_string()
+        } else {
+            stem
+        };
 
         let mut rv = GetRouteVisitor {
             module: module.clone(),
@@ -301,6 +314,10 @@ fn zero_http_get_handlers_in_api_call_store_write() {
     assert!(
         !get_targets.is_empty(),
         "guard must discover GET route handlers under src/api/"
+    );
+    assert!(
+        get_targets.contains(&("health_watch".to_string(), "get_status".to_string())),
+        "guard must cover health_watch::get_status (GET /api/system/health-watch)"
     );
 
     let mut violations = Vec::new();
@@ -392,11 +409,16 @@ async fn get_me_attention_and_feed_execute_zero_sqlite_write_transactions() {
         .expect("feed page snapshot")
         .to_string();
 
+    // GET /api/system/health-watch must also trigger zero writes (956-S2).
+    let (status, hw_snap) = e.call("GET", "/api/system/health-watch", None).await;
+    assert_eq!(status, 200, "{hw_snap}");
+    assert!(hw_snap["thresholds"].is_object());
+
     // Verify ZERO SQLite write transactions occurred across all GET requests.
     assert_eq!(
         e.store.write_tx_count(),
         tx_baseline,
-        "GET /me/attention and GET /me/feed must trigger 0 SQLite write transactions"
+        "GET /me/attention, GET /me/feed, and GET /system/health-watch must trigger 0 SQLite write transactions"
     );
     let changes_after = steve_store::testkit::hub::writer_changes(&e.store).unwrap();
     assert_eq!(

@@ -55,6 +55,8 @@ fn exec_in(w: WorkspaceRef, command: &str) -> ExecSpec {
         limits: limits(),
         env: vec![("LANG".into(), "C".into())],
         secrets: vec![],
+        unsandboxed: false,
+        env_mode: ExecEnvMode::Inherit,
     }
 }
 

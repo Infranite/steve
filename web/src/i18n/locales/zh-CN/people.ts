@@ -7,7 +7,7 @@ export default {
   teamKind: { chart: "组织架构", virtual: "虚拟团队" },
   role: { lead: "负责人", member: "成员" },
   itemRole: { raised_by: "提出人", related: "相关", waiting_on: "在等", about: "关于", attendee: "参会人" },
-  memKind: { fact: "事实", preference: "偏好", rule: "规则", event: "事件" },
+  memKind: { fact: "事实", decision: "决定", preference: "偏好", rule: "规则", event: "事件" },
   touch: { mail: "邮件", message: "消息", meeting: "会议", item: "事项", event: "事件" },
   level: { public: "公开", conclusion: "可转述结论", reasoning: "仅用于推理", never: "不可使用" },
   /* how an owner was learned (holdings.tsx) */

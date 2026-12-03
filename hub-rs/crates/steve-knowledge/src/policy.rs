@@ -224,7 +224,7 @@ pub fn compute_confidence(input: &ConfidenceInput) -> ConfidenceTier {
 }
 
 /// Hard code-level security isolation: Tier 3 external sources (inbound emails, third-party IM,
-/// untrusted docs) can NEVER write `me`/owner entries or any `Rule`/`Preference` entries.
+/// untrusted docs) can NEVER write `me`/owner entries or any `Rule`/`Preference`/`Decision` entries.
 pub fn is_external_blocked(
     source_tier: SourceTrustTier,
     subject_type: &str,
@@ -233,7 +233,11 @@ pub fn is_external_blocked(
     if source_tier != SourceTrustTier::Tier3External {
         return false;
     }
-    subject_type == "me" || matches!(kind, MemoryKind::Rule | MemoryKind::Preference)
+    subject_type == "me"
+        || matches!(
+            kind,
+            MemoryKind::Rule | MemoryKind::Preference | MemoryKind::Decision
+        )
 }
 
 /// Enforces the disclosure ceiling on silent automatic writes:

@@ -206,6 +206,12 @@ pub struct Login {
     /// session may read and write there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The harness's credential and refresh-lock directories, relative to its credential store
+    /// (for example Kimi Code's `credentials` and `oauth`): created on the Node if absent before
+    /// linking into the session's directory so first-time token refreshes never hit `EEXIST` on a
+    /// dangling symlink or miss a bind-mount source under Bubblewrap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
     /// What else the harness makes in its credential store while it renews its sign-in, beside
     /// [`Self::files`]: its lock and its temporary file, by name (a trailing `*` matches any rest
     /// of it). A session that may not see the Node's harness directory may still write these
@@ -232,6 +238,7 @@ pub struct Login {
 impl Login {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+            && self.dirs.is_empty()
             && self.renew.is_empty()
             && self.store_env.is_empty()
             && self.settings.is_empty()
@@ -281,14 +288,30 @@ impl Login {
     }
 
     /// The names in the credential store a confined session may read and write: the credential
-    /// files that are one plain name, and [`Self::renew`]'s.
+    /// files and directories that are one plain name, and [`Self::renew`]'s.
     pub fn store_names(&self) -> Vec<String> {
-        self.files
+        let mut out = Vec::new();
+        for name in self
+            .files
             .iter()
+            .chain(self.dirs.iter())
             .filter(|f| Self::plain(f) && !f.contains('/'))
             .chain(self.renew.iter().filter(|n| Self::renew_ok(n)))
-            .cloned()
-            .collect()
+        {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether confinement only needs subdirectories under [`StateDir`] (`dirs` only, with no
+    /// top-level `files` or `renew` patterns in the store root).
+    pub fn subdirs_only(&self) -> bool {
+        self.files.is_empty()
+            && self.renew.is_empty()
+            && !self.dirs.is_empty()
+            && self.dirs.iter().all(|d| Self::plain(d) && !d.contains('/'))
     }
 }
 

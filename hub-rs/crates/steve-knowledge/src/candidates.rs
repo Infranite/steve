@@ -23,9 +23,13 @@ use crate::sync;
 
 /// `subject_type` of memory confirm decisions.
 pub const SUBJECT: &str = "mem";
-/// Candidates kept per origin (one item completion, one day of chat, one mail thread …): few, so
-/// each is worth a look; most origins give none.
-pub const MAX_PER_ORIGIN: usize = 3;
+/// Memory candidates kept per origin (one item completion, one day of chat, one mail thread …),
+/// tracked separately from `AGENTS.md`/`SKILL.md` proposals so they do not crowd each other out.
+pub const MAX_MEMORY_PER_ORIGIN: usize = 5;
+/// Codebase (`AGENTS.md`) and cross-repo (`SKILL.md`) proposals kept per origin.
+pub const MAX_PROPOSALS_PER_ORIGIN: usize = 3;
+/// Alias for [`MAX_MEMORY_PER_ORIGIN`].
+pub const MAX_PER_ORIGIN: usize = MAX_MEMORY_PER_ORIGIN;
 /// Unanswered candidates expire after this long.
 pub const EXPIRE_AFTER_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Quotes are cut to this many characters (`mem_candidates.evidence`).
@@ -87,10 +91,13 @@ pub struct Origin {
 /// A validated extraction item ready to pass into [`crate::ingest::ingest_in`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewCandidate {
-    /// `fact` | `preference` | `rule` | `event`
+    /// `fact` | `decision` | `preference` | `rule` | `event`
     pub kind: String,
     pub text: String,
     pub about: Vec<ObjRef>,
+    /// Open-world subject `(subject_type, subject_id, display_name)` when an entity mentioned in
+    /// the source text is not yet registered in `contacts`/`projects`.
+    pub unresolved_subject: Option<(String, String, String)>,
     pub level: Level,
     pub evidence: String,
     /// A memory this one supersedes/updates, if any.
@@ -105,7 +112,7 @@ pub struct NewCandidate {
     pub origin_class: OriginClass,
     /// Effective trust tier (e.g. Tier3External when quote comes from `[EXTERNAL_RECEIVED]`).
     pub source_tier: SourceTrustTier,
-    /// Whether the owner explicitly stated a standing rule/correction.
+    /// Whether the owner explicitly stated a durable rule/preference/fact/decision/commitment.
     pub is_explicit_rule: bool,
 }
 
@@ -537,13 +544,13 @@ pub fn expire(m: &Modules, now: i64) -> ApiResult<usize> {
 // ---------------------------------------------------------------- steve_remember
 
 pub const REMEMBER: &str = "steve_remember";
-const TOOL_KINDS: [&str; 3] = ["fact", "preference", "rule"];
+const TOOL_KINDS: [&str; 5] = ["fact", "decision", "preference", "rule", "event"];
 
 /// The tool definition (`{name, description, inputSchema}`, like steve-mcp's `tools.json`).
 pub fn remember_tool() -> Value {
     json!({
         "name": REMEMBER,
-        "description": "Save personal context that will change how an agent behaves in another different task: a preference or rule the user explicitly stated, or a stable fact about a person, organization or project (`about` is required for kind=fact). Do not save one-off task records, troubleshooting notes or repository engineering details here. Writes silently to the personal context Markdown files (respecting the folder write_mode) without opening an Inbox confirmation card.",
+        "description": "Save personal or entity context that will matter in another different task: an enduring preference or rule, a key decision and rationale, a commitment/deadline event, or a durable fact about a person, organization or project (`about` is required for kind=fact). Do not save one-off task records, troubleshooting notes or repository engineering details here. Writes silently to the personal context Markdown files (respecting the folder write_mode) without opening an Inbox confirmation card.",
         "inputSchema": {
             "$schema": "http://json-schema.org/draft-07/schema#",
             "type": "object",
@@ -552,7 +559,7 @@ pub fn remember_tool() -> Value {
                 "kind": { "type": "string", "enum": TOOL_KINDS },
                 "about": { "type": "string", "description": "a person, organization, team or project, by exact name or id (required when kind is fact)" },
                 "scope": { "type": "string", "description": "optional scope where this rule/preference applies" },
-                "why": { "type": "string", "description": "optional reason why this changes future agent behavior" }
+                "why": { "type": "string", "description": "optional reason why this matters in future tasks" }
             },
             "required": ["text", "kind"]
         }

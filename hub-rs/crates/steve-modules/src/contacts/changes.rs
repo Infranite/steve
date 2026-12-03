@@ -161,6 +161,7 @@ fn mem_kind_shown(code: &str) -> String {
     use steve_i18n::t;
     match code {
         "fact" => t!("modules.contacts_draft.mem_kind.fact"),
+        "decision" => t!("modules.contacts_draft.mem_kind.decision"),
         "preference" => t!("modules.contacts_draft.mem_kind.preference"),
         "rule" => t!("modules.contacts_draft.mem_kind.rule"),
         "event" => t!("modules.contacts_draft.mem_kind.event"),

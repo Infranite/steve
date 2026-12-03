@@ -34,6 +34,15 @@ const HUB_ONLY: [&str; 3] = [
     "STEVE_UPGRADE_ID",
 ];
 
+/// Explicit minimal POSIX baseline preserved under [`steve_node_api::ExecEnvMode::Minimal`].
+/// Never includes Hub/Node secrets (`steve.env`, provider keys, or session tokens).
+const MINIMAL_ENV_KEYS: [&str; 8] = [
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ",
+];
+
+/// Fallback `PATH` when `ExecEnvMode::Minimal` runs in an environment without `PATH`.
+const DEFAULT_MINIMAL_PATH: &str = "/usr/bin:/bin";
+
 pub(crate) struct Run {
     pub dir: PathBuf,
     pub command: String,
@@ -47,8 +56,11 @@ pub(crate) struct Run {
     /// A secret for its stdin (else stdin is `/dev/null`).
     pub stdin: Option<Zeroizing<Vec<u8>>>,
     /// Runs in the OS sandbox ([`crate::confine`]): a command for a run. The Node's own work (a
-    /// push from its throwaway repository) does not.
+    /// push from its throwaway repository) or an explicitly approved unsandboxed release step
+    /// does not.
     pub confined: bool,
+    /// How the child's base environment is constructed before layering `env` and `secret_env`.
+    pub env_mode: steve_node_api::ExecEnvMode,
     /// What it may read although the sandbox hides it: its secret files' directory.
     pub readable: Vec<PathBuf>,
 }
@@ -190,12 +202,31 @@ fn spawn_command(inner: &Arc<crate::Inner>, r: &Run) -> Result<Child, String> {
         ("/bin/sh".into(), args)
     };
     let mut cmd = Command::new(program);
-    // level 2 of the sandbox: a fresh login environment, then the command's own
-    if r.confined
-        && let Some(fresh) = inner.confine.fresh_env()
-    {
-        cmd.env_clear();
-        cmd.envs(fresh.iter().map(|(k, v)| (k, v)));
+    match r.env_mode {
+        steve_node_api::ExecEnvMode::Minimal => {
+            cmd.env_clear();
+            let mut has_path = false;
+            for key in MINIMAL_ENV_KEYS {
+                if let Some(val) = std::env::var_os(key) {
+                    if key == "PATH" {
+                        has_path = !val.is_empty();
+                    }
+                    cmd.env(key, val);
+                }
+            }
+            if !has_path {
+                cmd.env("PATH", DEFAULT_MINIMAL_PATH);
+            }
+        }
+        steve_node_api::ExecEnvMode::Inherit => {
+            // level 2 of the sandbox: a fresh login environment, then the command's own
+            if r.confined
+                && let Some(fresh) = inner.confine.fresh_env()
+            {
+                cmd.env_clear();
+                cmd.envs(fresh.iter().map(|(k, v)| (k, v)));
+            }
+        }
     }
     cmd.args(args)
         .current_dir(&r.dir)

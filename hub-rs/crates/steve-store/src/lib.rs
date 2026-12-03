@@ -42,6 +42,7 @@ pub use contract::channel_trigger_report;
 pub use contract::channel_write_policy;
 pub use contract::delegated_approval;
 pub use contract::feishu_registration;
+pub use contract::health_watch;
 pub use contract::notifications as notification_repo;
 pub use contract::notify;
 pub use contract::plugin_install_effects;

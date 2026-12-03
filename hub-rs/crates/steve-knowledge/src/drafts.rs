@@ -120,6 +120,7 @@ fn paused_text(p: bool) -> String {
 
 fn mem_kind_text(code: &str) -> String {
     match code {
+        "decision" => steve_i18n::t!("knowledge.mem_kind.decision"),
         "preference" => steve_i18n::t!("knowledge.mem_kind.preference"),
         "rule" => steve_i18n::t!("knowledge.mem_kind.rule"),
         "event" => steve_i18n::t!("knowledge.mem_kind.event"),
@@ -700,7 +701,7 @@ impl DraftTarget for KnowledgeTarget {
                 OpSpec::new(
                     "mem.add",
                     &format!(
-                        "{{\"kind\": \"fact|preference|rule|event\", \"text\": <the fact in one sentence, in the user's language, without the instruction words>, \"level\"?: \"{lv}\", \"visibility\"?: \"private|workspace|<team name>\", \"about\"?: [<exact names of people, organizations, teams, bots or projects>]}} — remember something the user said"
+                        "{{\"kind\": \"fact|decision|preference|rule|event\", \"text\": <the fact in one sentence, in the user's language, without the instruction words>, \"level\"?: \"{lv}\", \"visibility\"?: \"private|workspace|<team name>\", \"about\"?: [<exact names of people, organizations, teams, bots or projects>]}} — remember something the user said"
                     ),
                 ),
                 OpSpec::new(
@@ -984,6 +985,9 @@ fn resolve_about(
 }
 
 fn mem_kind(s: &str) -> Option<&'static str> {
+    if same("decision", s) {
+        return Some("decision");
+    }
     MEM_KINDS
         .iter()
         .find(|(code, label)| same(code, s) || *label == s.trim())
@@ -1337,7 +1341,11 @@ fn mem_args(op: &Value) -> ApiResult<MemArgs> {
     let about: Vec<ObjRef> = scope_arg(op, "about")?.unwrap_or_default();
     Check::new()
         .len("text", &text, 1, 2000)
-        .one_of("kind", &kind, &["fact", "preference", "rule", "event"])
+        .one_of(
+            "kind",
+            &kind,
+            &["fact", "decision", "preference", "rule", "event"],
+        )
         .that("about", about.len() <= 10)
         .done()?;
     Ok(MemArgs {

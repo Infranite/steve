@@ -293,6 +293,7 @@ pub enum DecisionCommand {
 fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()> {
     if (d.kind != "ask"
         || d.subject_type == steve_types::NO_EXECUTOR
+        || d.subject_type == steve_types::HEALTH_ALERT
         || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT)
         && !d.options.is_empty()
         && !d.options.iter().any(|option| {
@@ -434,7 +435,7 @@ impl Core {
         self.tx().tool_update(s, now, plan)
     }
     pub fn tool_ask(&self, s: &Session, question: &str, options: &[String]) -> Result<()> {
-        self.tx().tool_ask(s, question, options, None, None)
+        self.tx().tool_ask(s, question, options, None, None, None)
     }
     /// `steve_ask` with the agent's `recommended` option and `why` (written to the card's draft).
     pub fn tool_ask_with(
@@ -445,10 +446,34 @@ impl Core {
         recommended: Option<&str>,
         why: Option<&str>,
     ) -> Result<()> {
-        self.tx().tool_ask(s, question, options, recommended, why)
+        self.tx()
+            .tool_ask(s, question, options, recommended, why, None)
+    }
+    /// `steve_ask` carrying an optional Hub `health_fault_key` so Bots never duplicate active Hub health cards.
+    pub fn tool_ask_with_health_key(
+        &self,
+        s: &Session,
+        question: &str,
+        options: &[String],
+        recommended: Option<&str>,
+        why: Option<&str>,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
+        self.tx()
+            .tool_ask(s, question, options, recommended, why, health_fault_key)
     }
     pub fn tool_request_approval(&self, s: &Session, action: &str, detail: &str) -> Result<()> {
-        self.tx().tool_request_approval(s, action, detail)
+        self.tx().tool_request_approval(s, action, detail, None)
+    }
+    pub fn tool_request_approval_with_health_key(
+        &self,
+        s: &Session,
+        action: &str,
+        detail: &str,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
+        self.tx()
+            .tool_request_approval(s, action, detail, health_fault_key)
     }
     pub fn tool_deliver(
         &self,
@@ -550,12 +575,24 @@ impl Core {
             .decision(id)?
             .filter(|d| d.workspace_id == caller.ws)
             .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        if d.subject_type == "release"
+            && !self
+                .store()
+                .store()
+                .read(|r| steve_store::approval::release_owner(r, &caller.ws, &caller.me))?
+        {
+            return Err(CoreError::Status(
+                403,
+                "only the owner can answer a release approval card".into(),
+            ));
+        }
         if matches!(
             d.subject_type.as_str(),
             "question"
                 | "tool_call"
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
+                | steve_types::HEALTH_ALERT
                 | crate::workflow_run::WF_RUN_SUBJECT
         ) && !self
             .store()
@@ -604,6 +641,7 @@ impl Core {
                 | steve_store::SESSION_START_FAILURE
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
+                | steve_types::HEALTH_ALERT
                 | crate::workflow_run::WF_RUN_SUBJECT
         ) && self
             .modules()
@@ -1666,6 +1704,30 @@ impl Tx<'_> {
             "- External effects: use scoped Steve tools for sends, Git host writes, payments and vault access. Do not use shell credentials as a substitute; ask the owner when there is no appropriate tool or authorization.",
             "- steve_deliver: deliver the result and the checks you actually ran. Mark finished steps with steve_update first and list deliberately open steps in `unfinished`. When presenting multiple plans or options, clearly state each option's trade-offs and your recommended choice. Then end your turn.",
         ].map(String::from));
+        let open_health = self
+            .db()
+            .store()
+            .read(|r| steve_store::health_watch::open_health_alerts(r, &item.workspace_id))?;
+        if !open_health.is_empty() {
+            let mut summary = String::from(
+                "Active Hub health alerts already open for the owner (do NOT open duplicate cards via steve_ask or steve_request_approval for these; if blocked by one, pass its fault_key in health_fault_key):",
+            );
+            for alert in open_health {
+                let class = alert
+                    .question_template
+                    .as_ref()
+                    .and_then(|t| match t {
+                        steve_types::DecisionPrompt::HealthAlert(p) => Some(p.class.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("health_alert");
+                summary.push_str(&format!(
+                    "\n- {} [{}] ({class})",
+                    alert.id, alert.subject_id
+                ));
+            }
+            lines.push(summary);
+        }
         if !is_wf_child {
             lines.extend([
                 "- steve_workflow_run: split multi-part items into tracked child items instead of one session.",
@@ -3477,6 +3539,7 @@ impl Tx<'_> {
         options: &[String],
         recommended: Option<&str>,
         why: Option<&str>,
+        health_fault_key: Option<&str>,
     ) -> Result<()> {
         use crate::approval::{Outcome, Question, Request};
         // A question has its own policy on the same port.
@@ -3503,7 +3566,9 @@ impl Tx<'_> {
                     ..Default::default()
                 };
                 self.scope_owner_prompt(s, &mut spec)?;
-                self.with_turn_receipt(s, |tx| tx.open_owner_prompt(s, spec, Mark::Asked))
+                self.with_turn_receipt(s, |tx| {
+                    tx.open_owner_prompt(s, spec, Mark::Asked, health_fault_key)
+                })
             }
             Outcome::Answer(_) => unreachable!("the question policy only asks the owner"),
         }
@@ -3514,6 +3579,7 @@ impl Tx<'_> {
         s: &Session,
         action: &str,
         detail: &str,
+        health_fault_key: Option<&str>,
     ) -> Result<()> {
         let mut spec = NewDecision {
             kind: "approve".into(),
@@ -3524,7 +3590,7 @@ impl Tx<'_> {
             ..Default::default()
         };
         self.scope_owner_prompt(s, &mut spec)?;
-        self.open_owner_prompt(s, spec, Mark::Approval)
+        self.open_owner_prompt(s, spec, Mark::Approval, health_fault_key)
     }
 
     fn scope_owner_prompt(&self, s: &Session, spec: &mut NewDecision) -> Result<()> {
@@ -3543,9 +3609,47 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn open_owner_prompt(&mut self, s: &Session, spec: NewDecision, mark: Mark) -> Result<()> {
+    fn open_owner_prompt(
+        &mut self,
+        s: &Session,
+        spec: NewDecision,
+        mark: Mark,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
         let db = self.db().clone();
         let opened = db.store().write::<_, CoreError>(|w| {
+            if let Some(key) = health_fault_key.map(str::trim).filter(|k| !k.is_empty())
+                && let Some(existing) = steve_store::health_watch::find_open_health_alert_matching(
+                    w,
+                    &s.workspace_id,
+                    key,
+                )?
+            {
+                let class_label = existing
+                    .question_template
+                    .as_ref()
+                    .and_then(|t| match t {
+                        steve_types::DecisionPrompt::HealthAlert(p) => Some(p.class.as_str()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        steve_types::HealthFaultClass::from_code_or_key(&existing.subject_id)
+                            .map(steve_types::HealthFaultClass::as_str)
+                    })
+                    .unwrap_or("unknown");
+                metrics::counter!(
+                    "steve_health_watch_bot_duplicates_suppressed_total",
+                    "class" => class_label
+                )
+                .increment(1);
+                return Err(CoreError::Status(
+                    409,
+                    format!(
+                        "already_tracked_by_hub_health_watch:{} ({})",
+                        existing.id, existing.subject_id
+                    ),
+                ));
+            }
             if let Some(item) = s.item_id.as_deref() {
                 self.dependency_question_guard(item)?;
             }
@@ -4001,7 +4105,11 @@ impl Tx<'_> {
             return Err(crate::cycle::conflict("wf_child_publish_forbidden"));
         }
         let p = self.db().project(item.project_id.as_deref())?;
-        let Some(p) = p.filter(|p| p.release.is_some()) else {
+        let plan = match &p {
+            Some(p) => crate::release::resolve_release_command(self.cfg(), p, branch, item_id)?,
+            None => None,
+        };
+        let Some((p, plan)) = p.zip(plan) else {
             self.db().event_add(
                 &s.id,
                 "system",
@@ -4016,20 +4124,22 @@ impl Tx<'_> {
         if self.nothing_to_release(&item)? {
             return Err(msg(format!("{NOTHING_TO_RELEASE}，不用发布。")));
         }
-        let source = match self.rt().running(&s.id) {
-            Some(turn) => steve_store::DecisionSource::TurnInput {
-                attempt: turn.attempt,
-                prompt: crate::util::sha(&format!("{branch}\0{summary}")),
-            },
-            None => steve_store::DecisionSource::Revision {
-                revision: format!(
+        let (attempt, origin) = match self.rt().running(&s.id) {
+            Some(turn) => (
+                Some(turn.attempt),
+                crate::util::sha(&format!("{branch}\0{summary}")),
+            ),
+            None => (
+                None,
+                format!(
                     "release:{}:{}:{}",
                     item.cycle,
                     s.id,
                     crate::util::sha(summary)
                 ),
-            },
+            ),
         };
+        let source = plan.into_decision_source(attempt, origin);
         self.db().decision_create(NewDecision {
             workspace_id: s.workspace_id.clone(),
             kind: "approve".into(),
@@ -4038,7 +4148,7 @@ impl Tx<'_> {
             item_id: Some(item_id.into()),
             session_id: Some(s.id.clone()),
             question: format!("发布新版本（{} · 分支 {branch}）", p.name),
-            draft: Some(format!("{summary}\n\n只改了前端时不重启，切到新前端后刷新页面即可；改到 Hub 时 Steve 会重启一次，大约一分钟。检查不通过会自动回到当前版本。")),
+            draft: Some(crate::release::approval_draft(summary, &plan)),
             options: Some(vec!["yes".into(), "no".into()]),
             requested_by: Self::by(s),
             question_template: None,
@@ -4945,7 +5055,17 @@ impl Tx<'_> {
         let To::Decision { live, item } = to;
         let store = self.db().store().clone();
         let (wake, expired, effective_prompt) = store.write::<_, CoreError>(|w| {
-            if let Some(steve_store::DecisionSource::TurnInput { attempt, .. }) = &d.source_revision
+            let turn_attempt = match &d.source_revision {
+                Some(steve_store::DecisionSource::TurnInput { attempt, .. }) => {
+                    Some(attempt.as_str())
+                }
+                Some(steve_store::DecisionSource::ReleaseStep {
+                    attempt: Some(attempt),
+                    ..
+                }) => Some(attempt.as_str()),
+                _ => None,
+            };
+            if let Some(attempt) = turn_attempt
                 && let Some(session) = &d.session_id
                 && let Some(turn) = store.sessions().turn_of_attempt(attempt)?
                 && (live.as_ref() != Some(session)
@@ -5057,6 +5177,32 @@ impl Tx<'_> {
         }
         if d.kind == "ask" && d.subject_type == steve_types::NO_EXECUTOR {
             return self.resolve_no_executor(&d, &cx);
+        }
+        if d.subject_type == steve_types::HEALTH_ALERT {
+            if choice == "dismiss" {
+                return self.dismiss_decision_at(id, revision, actor);
+            }
+            let result = if text.is_empty() {
+                json!({ "choice": choice })
+            } else {
+                json!({ "choice": choice, "text": text })
+            };
+            let store = db.store().clone();
+            let resolved = store.write::<_, CoreError>(|w| {
+                settle_answer_in(w, &d, &cx, result, DecisionChange::Resolve, None, delegated)?;
+                let causal = steve_store::health_watch::health_notice_causal_key(&d.subject_id);
+                steve_store::thread::close_open_notices_by_causal_key(
+                    w,
+                    &d.workspace_id,
+                    &causal,
+                    choice,
+                    crate::util::now(),
+                )?;
+                steve_store::DecisionRows(w)
+                    .get(id)?
+                    .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
+            })?;
+            return Ok(resolved);
         }
         if d.subject_type == steve_types::orchestration::TURN_STALL {
             if !matches!(choice, "continue" | "drop") {
@@ -6452,8 +6598,7 @@ impl Tx<'_> {
                 }
             }
             let undo = d.item_id.is_some().then_some(DecisionUndo::Resume { revision });
-            let mut rows = steve_store::DecisionRows(w);
-            if !rows.apply_by(
+            if !steve_store::DecisionRows(w).apply_by(
                 &d,
                 DecisionChange::Dismiss,
                 &json!({"dismissed": true}),
@@ -6462,7 +6607,20 @@ impl Tx<'_> {
             )? {
                 return Err(msg(steve_i18n::t!("core.decision.handled")));
             }
-            rows.get(id)?
+            if d.subject_type == steve_types::HEALTH_ALERT
+                && let Some(steve_types::DecisionPrompt::HealthAlert(ref alert)) =
+                    d.question_template
+            {
+                steve_store::health_watch::record_dismissed_fault(
+                    w,
+                    &d.workspace_id,
+                    &d.subject_id,
+                    &alert.fingerprint(),
+                    crate::util::now(),
+                )?;
+            }
+            steve_store::DecisionRows(w)
+                .get(id)?
                 .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
         })?;
         if is_no_executor {

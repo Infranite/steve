@@ -835,13 +835,15 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "installed jobs retain their declared names"
     );
     let st = steve_hub::api::AppState::new(h.cfg.clone(), w.backend, w.domain, bus)
-        .with_modules(w.modules);
+        .with_modules(w.modules)
+        .with_health_watch(w.health_watch);
     steve_hub::app::boot(&st).await.expect("boot");
     for job in w.jobs {
         job.start(&st.jobs);
     }
     expected.extend([
         "hub.device",
+        "hub.health_watch",
         "hub.lifecycle",
         "hub.presence",
         "hub.projection",

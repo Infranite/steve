@@ -138,6 +138,58 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
             blocker: Some(blocker),
             ..
         } => clean(&mut blocker.label),
+        DecisionPrompt::HealthAlert(alert) => {
+            use steve_types::HealthAlertDetail;
+            match &mut alert.detail {
+                HealthAlertDetail::ChannelInboundSilent { name, .. } => clean(name),
+                HealthAlertDetail::ChannelDisconnected {
+                    name, last_error, ..
+                } => {
+                    clean(name);
+                    clean_opt(last_error);
+                }
+                HealthAlertDetail::ChannelOutboundFailures {
+                    name, last_error, ..
+                } => {
+                    clean(name);
+                    clean_opt(last_error);
+                }
+                HealthAlertDetail::DiskLow {
+                    node_name,
+                    mount_display,
+                    ..
+                } => {
+                    clean(node_name);
+                    clean(mount_display);
+                }
+                HealthAlertDetail::NodeOutdated {
+                    node_name,
+                    node_version,
+                    hub_version,
+                    ..
+                } => {
+                    clean(node_name);
+                    clean(node_version);
+                    clean(hub_version);
+                }
+                HealthAlertDetail::NodeOffline { node_name, .. } => clean(node_name),
+                HealthAlertDetail::OrphanResources { items, .. } => {
+                    for item in items {
+                        clean(&mut item.label);
+                        clean(&mut item.detail);
+                        clean_opt(&mut item.error);
+                    }
+                }
+                HealthAlertDetail::PluginCredential {
+                    name, field_labels, ..
+                } => {
+                    clean(name);
+                    for f in field_labels {
+                        clean(f);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
