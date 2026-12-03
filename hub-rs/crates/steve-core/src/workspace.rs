@@ -267,11 +267,50 @@ impl Drop for ReclaimGuard {
 /// Snapshot collected under `Core::lock` for a Node-managed closed worktree before off-lock branch
 /// inspection and re-validated backend dispatch.
 struct ReclaimBackendCandidate {
+    identity: crate::worktrees::WorktreeIdentity,
+}
+
+/// Snapshot collected under `Core::lock` for a closed worktree queued for `disk_reclaim`,
+/// re-validated immediately before the RPC so reopened or rebound items are never deleted.
+struct ReclaimClosedCandidate {
+    identity: crate::worktrees::WorktreeIdentity,
+    target: ReclaimClosedTarget,
+}
+
+/// Snapshot collected under `Core::lock` for an open idle worktree whose build caches may be
+/// reclaimed under disk pressure.
+struct ReclaimIdleCandidate {
     item_id: String,
     cycle: i64,
-    repo: String,
-    branch: Option<String>,
     cwd: String,
+    target: ReclaimCacheTarget,
+}
+
+/// Snapshot collected under `Core::lock` for an ended scratch directory eligible for cache reclaim.
+struct ReclaimScratchCandidate {
+    item_id: String,
+    cycle: i64,
+    cwd: String,
+    target: ReclaimCacheTarget,
+}
+
+/// Complete reclaim plan collected in Lock 1 before off-lock backend branch inspections.
+struct ReclaimPlan {
+    worktrees_root: String,
+    low_bytes: u64,
+    closed_worktrees: Vec<ReclaimClosedCandidate>,
+    idle_worktrees: Vec<ReclaimIdleCandidate>,
+    ended_scratch: Vec<ReclaimScratchCandidate>,
+    extra_kept: Vec<Kept>,
+    backend_candidates: Vec<ReclaimBackendCandidate>,
+}
+
+/// Identities of items that actually survived final pre-`disk_reclaim` revalidation, used after
+/// the RPC returns so stale cycle notes are never written onto reopened/mutated items.
+#[derive(Default)]
+struct RevalidatedIdentities {
+    closed: HashMap<String, crate::worktrees::WorktreeIdentity>,
+    cycles: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,8 +665,9 @@ impl Core {
     }
 
     /// Native async counterpart to [`Self::reclaim_workspaces`]: acquires `Core::lock` only in
-    /// short `spawn_blocking` critical sections to collect candidates and apply outcomes, while
-    /// awaiting bounded Node housekeeping RPCs natively off the lock.
+    /// short `spawn_blocking` critical sections to collect candidates, re-validate every item's
+    /// full identity immediately before `disk_reclaim`, and apply verified outcomes, while awaiting
+    /// bounded Node housekeeping RPCs natively off the lock.
     pub async fn reclaim_workspaces_async(&self) -> Result<Reclaimed> {
         if self.0.reclaiming.swap(true, Ordering::SeqCst) {
             return Ok(Reclaimed {
@@ -642,47 +682,60 @@ impl Core {
             )));
         };
         let this = self.clone();
-        let (mut req, extra_kept, backend_candidates) =
-            tokio::task::spawn_blocking(move || this.tx().build_reclaim_request())
+        let mut plan =
+            tokio::task::spawn_blocking(steve_i18n::carry(move || this.tx().build_reclaim_plan()))
                 .await
                 .map_err(|e| CoreError::Msg(format!("reclaim prepare task: {e}")))??;
+        let backend_candidates = std::mem::take(&mut plan.backend_candidates);
         for cand in backend_candidates {
-            let keep_branch = match cand.branch.as_deref() {
+            let keep_branch = match cand.identity.branch.as_deref() {
                 Some(b) => !self
-                    .inspect_branch_async(&cand.repo, b)
+                    .inspect_branch_async(&cand.identity.repo, b)
                     .await
                     .is_some_and(|(merged, _)| merged),
                 None => true,
             };
             let this = self.clone();
-            let dispatch = tokio::task::spawn_blocking(move || {
+            let dispatch = tokio::task::spawn_blocking(steve_i18n::carry(move || {
                 let outcome = this
                     .tx()
                     .dispatch_reclaim_backend_candidate(&cand, keep_branch)?;
                 Ok::<_, CoreError>((cand, outcome))
-            })
+            }))
             .await
             .map_err(|e| CoreError::Msg(format!("reclaim backend dispatch task: {e}")))??;
             if dispatch.1 == BackendDispatch::Fallback {
-                let cand = dispatch.0;
-                req.closed_worktrees.push(ReclaimClosedTarget {
-                    item: cand.item_id,
-                    path: cand.cwd,
-                    repo: cand.repo,
-                    branch: cand.branch.unwrap_or_default(),
-                    keep_unmerged: false,
+                let id = dispatch.0.identity;
+                plan.closed_worktrees.push(ReclaimClosedCandidate {
+                    target: ReclaimClosedTarget {
+                        item: id.item_id.clone(),
+                        path: id.cwd.clone(),
+                        repo: id.repo.clone(),
+                        branch: id.branch.clone().unwrap_or_default(),
+                        keep_unmerged: false,
+                    },
+                    identity: id,
                 });
             }
         }
+        // Final pre-RPC lock revalidation: after arbitrary off-lock `inspect_branch` waits, drop
+        // any item whose status, cycle, cwd, repo, branch, or session activity changed.
+        let extra_kept = std::mem::take(&mut plan.extra_kept);
+        let this = self.clone();
+        let (req, identities) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            this.tx().revalidate_reclaim_plan(plan)
+        }))
+        .await
+        .map_err(|e| CoreError::Msg(format!("reclaim revalidate task: {e}")))??;
         let resp = call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await?;
         let reclaimed = build_reclaimed(extra_kept, &resp);
         self.record_free(reclaimed.free_after.or(reclaimed.free_before));
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(steve_i18n::carry(move || {
             let t = this.tx();
-            t.note_freed(&resp.freed)?;
-            t.note_reclaim_outcomes(&resp)
-        })
+            t.note_freed_verified(&resp.freed, &identities.cycles)?;
+            t.note_reclaim_outcomes(&resp, &identities.closed)
+        }))
         .await
         .map_err(|e| CoreError::Msg(format!("reclaim commit task: {e}")))??;
         Ok(reclaimed)
@@ -699,28 +752,29 @@ impl Core {
             });
         }
         let _guard = ReclaimGuard(self.clone());
-        let (reclaimed, resp) = self.reclaim_pass()?;
+        let (reclaimed, resp, identities) = self.reclaim_pass()?;
         self.record_free(reclaimed.free_after.or(reclaimed.free_before));
         let t = self.tx();
-        t.note_freed(&resp.freed)?;
-        t.note_reclaim_outcomes(&resp)?;
+        t.note_freed_verified(&resp.freed, &identities.cycles)?;
+        t.note_reclaim_outcomes(&resp, &identities.closed)?;
         Ok(reclaimed)
     }
 
-    fn reclaim_pass(&self) -> Result<(Reclaimed, DiskReclaimResponse)> {
+    fn reclaim_pass(&self) -> Result<(Reclaimed, DiskReclaimResponse, RevalidatedIdentities)> {
         let Some(port) = self.node_housekeeping() else {
             return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
                 "core.workspace.node_unconnected_reclaim"
             )));
         };
-        let (mut req, extra_kept, backend_candidates) = self.tx().build_reclaim_request()?;
+        let mut plan = self.tx().build_reclaim_plan()?;
+        let backend_candidates = std::mem::take(&mut plan.backend_candidates);
         // Dispatch Node-managed closed worktrees through the Node workspace ledger (`tidy_workspace`)
         // while keeping branch inspection off the Core lock; anything the backend does not own falls
-        // through to `disk_reclaim` after re-validating the item under the lock.
+        // through to `disk_reclaim` after re-validating full identity under the lock.
         for cand in backend_candidates {
-            let keep_branch = cand.branch.as_deref().is_none_or(|b| {
+            let keep_branch = cand.identity.branch.as_deref().is_none_or(|b| {
                 !self
-                    .inspect_branch(&cand.repo, b)
+                    .inspect_branch(&cand.identity.repo, b)
                     .is_some_and(|(merged, _)| merged)
             });
             if self
@@ -728,20 +782,26 @@ impl Core {
                 .dispatch_reclaim_backend_candidate(&cand, keep_branch)?
                 == BackendDispatch::Fallback
             {
-                req.closed_worktrees.push(ReclaimClosedTarget {
-                    item: cand.item_id,
-                    path: cand.cwd,
-                    repo: cand.repo,
-                    branch: cand.branch.unwrap_or_default(),
-                    keep_unmerged: false,
+                let id = cand.identity;
+                plan.closed_worktrees.push(ReclaimClosedCandidate {
+                    target: ReclaimClosedTarget {
+                        item: id.item_id.clone(),
+                        path: id.cwd.clone(),
+                        repo: id.repo.clone(),
+                        branch: id.branch.clone().unwrap_or_default(),
+                        keep_unmerged: false,
+                    },
+                    identity: id,
                 });
             }
         }
+        let extra_kept = std::mem::take(&mut plan.extra_kept);
+        let (req, identities) = self.tx().revalidate_reclaim_plan(plan)?;
         let timeout = self.housekeeping_reclaim_timeout();
         let resp = crate::node_git::block_on(call_disk_reclaim(port, req, timeout))
             .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))??;
         let reclaimed = build_reclaimed(extra_kept, &resp);
-        Ok((reclaimed, resp))
+        Ok((reclaimed, resp, identities))
     }
 
     /// Native async counterpart to [`Self::disk_report`]: reads workspace entries in a short
@@ -754,10 +814,10 @@ impl Core {
         };
         let root = self.config().worktrees.to_string_lossy().into_owned();
         let this = self.clone();
-        let (entries, scratch) = tokio::task::spawn_blocking(move || {
+        let (entries, scratch) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
             let t = this.tx();
             Ok::<_, CoreError>((t.workspace_entries()?, t.scratch_entries()?))
-        })
+        }))
         .await
         .map_err(|e| CoreError::Msg(format!("disk report prepare task: {e}")))??;
         let req = build_disk_inspect_request(&root, &entries, &scratch);
@@ -932,24 +992,16 @@ impl Tx<'_> {
         Path::new(cwd) == self.cfg().scratch.join(item)
     }
 
-    fn build_reclaim_request(
-        &self,
-    ) -> Result<(DiskReclaimRequest, Vec<Kept>, Vec<ReclaimBackendCandidate>)> {
+    fn build_reclaim_plan(&self) -> Result<ReclaimPlan> {
         let pol = self.cfg().disk;
         let at = now();
-        let mut git_projects = Vec::new();
         let mut closed_worktrees = Vec::new();
         let mut backend_candidates = Vec::new();
-        let mut idle_worktrees: Vec<(i64, ReclaimCacheTarget)> = Vec::new();
-        let mut ended_scratch: Vec<(i64, ReclaimCacheTarget)> = Vec::new();
+        let mut idle_worktrees: Vec<(i64, ReclaimIdleCandidate)> = Vec::new();
+        let mut ended_scratch: Vec<(i64, ReclaimScratchCandidate)> = Vec::new();
         let mut extra_kept = Vec::new();
 
         for ws in self.db().workspace_ids()? {
-            for p in self.db().projects(&ws)? {
-                if p.kind == "git" && p.worktree {
-                    git_projects.push(p.path);
-                }
-            }
             for i in self.db().items_all(&ws)? {
                 let sessions = self.db().sessions_of_item(&i.id)?;
                 let busy = sessions.iter().any(|s| self.busy(&s.id));
@@ -971,34 +1023,34 @@ impl Tx<'_> {
                             });
                             continue;
                         }
-                        let project = self.db().project(i.project_id.as_deref())?;
-                        let branch = i.branch.clone().filter(|b| !b.is_empty());
-                        if let Some(p) = project.as_ref()
-                            && self.has_backend_workspace(&i.id)?
-                        {
-                            backend_candidates.push(ReclaimBackendCandidate {
-                                item_id: i.id.clone(),
-                                cycle: i.cycle,
-                                repo: p.path.clone(),
-                                branch,
-                                cwd: cwd.to_string(),
-                            });
+                        let Some(identity) = self.recorded_worktree_identity(&i)? else {
+                            continue;
+                        };
+                        if !identity.repo.is_empty() && self.has_backend_workspace(&i.id)? {
+                            backend_candidates.push(ReclaimBackendCandidate { identity });
                             continue;
                         }
-                        let repo = project.map(|p| p.path).unwrap_or_default();
-                        closed_worktrees.push(ReclaimClosedTarget {
-                            item: i.id.clone(),
-                            path: cwd.to_string(),
-                            repo,
-                            branch: branch.unwrap_or_default(),
-                            keep_unmerged: false,
+                        closed_worktrees.push(ReclaimClosedCandidate {
+                            target: ReclaimClosedTarget {
+                                item: identity.item_id.clone(),
+                                path: identity.cwd.clone(),
+                                repo: identity.repo.clone(),
+                                branch: identity.branch.clone().unwrap_or_default(),
+                                keep_unmerged: false,
+                            },
+                            identity,
                         });
                     } else if at - i.updated >= pol.idle_ms {
                         idle_worktrees.push((
                             i.updated,
-                            ReclaimCacheTarget {
-                                item: i.id.clone(),
-                                path: cwd.to_string(),
+                            ReclaimIdleCandidate {
+                                item_id: i.id.clone(),
+                                cycle: i.cycle,
+                                cwd: cwd.to_string(),
+                                target: ReclaimCacheTarget {
+                                    item: i.id.clone(),
+                                    path: cwd.to_string(),
+                                },
                             },
                         ));
                     }
@@ -1008,9 +1060,14 @@ impl Tx<'_> {
                 {
                     ended_scratch.push((
                         i.updated,
-                        ReclaimCacheTarget {
-                            item: i.id.clone(),
-                            path: cwd.to_string(),
+                        ReclaimScratchCandidate {
+                            item_id: i.id.clone(),
+                            cycle: i.cycle,
+                            cwd: cwd.to_string(),
+                            target: ReclaimCacheTarget {
+                                item: i.id.clone(),
+                                path: cwd.to_string(),
+                            },
                         },
                     ));
                 }
@@ -1018,31 +1075,182 @@ impl Tx<'_> {
         }
         idle_worktrees.sort_by_key(|(u, _)| *u);
         ended_scratch.sort_by_key(|(u, _)| *u);
-        Ok((
-            DiskReclaimRequest {
-                worktrees_root: self.cfg().worktrees.to_string_lossy().into_owned(),
-                git_projects,
-                closed_worktrees,
-                idle_worktrees: idle_worktrees.into_iter().map(|(_, t)| t).collect(),
-                ended_scratch: ended_scratch.into_iter().map(|(_, t)| t).collect(),
-                low_bytes: pol.low,
-            },
+        Ok(ReclaimPlan {
+            worktrees_root: self.cfg().worktrees.to_string_lossy().into_owned(),
+            low_bytes: pol.low,
+            closed_worktrees,
+            idle_worktrees: idle_worktrees.into_iter().map(|(_, t)| t).collect(),
+            ended_scratch: ended_scratch.into_iter().map(|(_, t)| t).collect(),
             extra_kept,
             backend_candidates,
+        })
+    }
+
+    /// Re-validates every candidate in `plan` under `Core::lock` immediately before calling
+    /// `disk_reclaim` so items reopened, rebound (`cwd`/`branch`/`repo`/`cycle`), or resumed while
+    /// earlier off-lock RPCs were running are never deleted or stripped of caches.
+    fn revalidate_reclaim_plan(
+        &self,
+        plan: ReclaimPlan,
+    ) -> Result<(DiskReclaimRequest, RevalidatedIdentities)> {
+        let pol = self.cfg().disk;
+        let at = now();
+        let mut git_projects = Vec::new();
+        for ws in self.db().workspace_ids()? {
+            for p in self.db().projects(&ws)? {
+                if p.kind == "git" && p.worktree {
+                    git_projects.push(p.path);
+                }
+            }
+        }
+
+        let mut closed_worktrees = Vec::with_capacity(plan.closed_worktrees.len());
+        let mut idle_worktrees = Vec::with_capacity(plan.idle_worktrees.len());
+        let mut ended_scratch = Vec::with_capacity(plan.ended_scratch.len());
+        let mut identities = RevalidatedIdentities::default();
+
+        for cand in plan.closed_worktrees {
+            let Some(item) = self.db().item(&cand.identity.item_id)? else {
+                continue;
+            };
+            let current = self.recorded_worktree_identity(&item)?;
+            if !item.is_closed() || current.as_ref() != Some(&cand.identity) {
+                tracing::info!(
+                    item = %cand.identity.item_id,
+                    expected_cycle = cand.identity.cycle,
+                    current_cycle = item.cycle,
+                    current_phase = %item.phase.as_str(),
+                    expected_branch = ?cand.identity.branch,
+                    current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
+                    expected_cwd = %cand.identity.cwd,
+                    current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
+                    expected_repo = %cand.identity.repo,
+                    current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
+                    "dropping stale closed_worktree before disk_reclaim after item identity changed"
+                );
+                continue;
+            }
+            let sessions = self.db().sessions_of_item(&item.id)?;
+            if sessions.iter().any(|s| self.busy(&s.id)) {
+                tracing::info!(
+                    item = %item.id,
+                    cycle = item.cycle,
+                    "dropping closed_worktree before disk_reclaim: session became busy"
+                );
+                continue;
+            }
+            let mut releasing = false;
+            for s in &sessions {
+                if self.rt().release(&s.id)? != crate::Released::Gone {
+                    releasing = true;
+                }
+            }
+            if releasing {
+                tracing::info!(
+                    item = %item.id,
+                    cycle = item.cycle,
+                    "dropping closed_worktree before disk_reclaim: session still releasing"
+                );
+                continue;
+            }
+            identities
+                .cycles
+                .insert(cand.identity.item_id.clone(), cand.identity.cycle);
+            identities
+                .closed
+                .insert(cand.identity.item_id.clone(), cand.identity);
+            closed_worktrees.push(cand.target);
+        }
+
+        for cand in plan.idle_worktrees {
+            let Some(item) = self.db().item(&cand.item_id)? else {
+                continue;
+            };
+            let sessions = self.db().sessions_of_item(&item.id)?;
+            let still_idle = !item.is_closed()
+                && item.cycle == cand.cycle
+                && item.cwd.as_deref() == Some(cand.cwd.as_str())
+                && self.under_root(&cand.cwd)
+                && at - item.updated >= pol.idle_ms
+                && !sessions.iter().any(|s| self.busy(&s.id));
+            if !still_idle {
+                tracing::info!(
+                    item = %cand.item_id,
+                    expected_cycle = cand.cycle,
+                    current_cycle = item.cycle,
+                    current_phase = %item.phase.as_str(),
+                    "dropping stale idle_worktree before disk_reclaim after item state changed"
+                );
+                continue;
+            }
+            identities.cycles.insert(cand.item_id, cand.cycle);
+            idle_worktrees.push(cand.target);
+        }
+
+        for cand in plan.ended_scratch {
+            let Some(item) = self.db().item(&cand.item_id)? else {
+                continue;
+            };
+            let sessions = self.db().sessions_of_item(&item.id)?;
+            let still_ended_scratch = item.is_closed()
+                && item.cycle == cand.cycle
+                && item.cwd.as_deref() == Some(cand.cwd.as_str())
+                && self.own_scratch(&item.id, &cand.cwd)
+                && self.db().project(item.project_id.as_deref())?.is_none()
+                && !sessions.iter().any(|s| self.busy(&s.id));
+            if !still_ended_scratch {
+                tracing::info!(
+                    item = %cand.item_id,
+                    expected_cycle = cand.cycle,
+                    current_cycle = item.cycle,
+                    current_phase = %item.phase.as_str(),
+                    "dropping stale ended_scratch before disk_reclaim after item state changed"
+                );
+                continue;
+            }
+            identities.cycles.insert(cand.item_id, cand.cycle);
+            ended_scratch.push(cand.target);
+        }
+
+        Ok((
+            DiskReclaimRequest {
+                worktrees_root: plan.worktrees_root,
+                git_projects,
+                closed_worktrees,
+                idle_worktrees,
+                ended_scratch,
+                low_bytes: plan.low_bytes,
+            },
+            identities,
         ))
     }
 
-    /// Re-validates a backend-owned closed worktree candidate after off-lock branch inspection and
-    /// dispatches cleanup to the Node backend if the item is still closed and idle.
+    /// Re-validates a backend-owned closed worktree candidate after off-lock branch inspection
+    /// against its full `(item_id, cycle, cwd, repo, branch)` snapshot and dispatches cleanup to
+    /// the Node backend only if every field and session state is unchanged.
     fn dispatch_reclaim_backend_candidate(
         &self,
         cand: &ReclaimBackendCandidate,
         keep_branch: bool,
     ) -> Result<BackendDispatch> {
-        let Some(item) = self.db().item(&cand.item_id)? else {
+        let Some(item) = self.db().item(&cand.identity.item_id)? else {
             return Ok(BackendDispatch::Skip);
         };
-        if !item.is_closed() || item.cycle != cand.cycle {
+        let current = self.recorded_worktree_identity(&item)?;
+        if !item.is_closed() || current.as_ref() != Some(&cand.identity) {
+            tracing::info!(
+                item = %cand.identity.item_id,
+                expected_cycle = cand.identity.cycle,
+                current_cycle = item.cycle,
+                current_phase = %item.phase.as_str(),
+                expected_branch = ?cand.identity.branch,
+                current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
+                expected_cwd = %cand.identity.cwd,
+                current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
+                expected_repo = %cand.identity.repo,
+                current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
+                "skipping stale backend reclaim candidate after item identity changed"
+            );
             return Ok(BackendDispatch::Skip);
         }
         let sessions = self.db().sessions_of_item(&item.id)?;
@@ -1056,8 +1264,8 @@ impl Tx<'_> {
         }
         match self.tidy_by_backend_with_branch(
             &item,
-            cand.branch.as_deref(),
-            &cand.cwd,
+            cand.identity.branch.as_deref(),
+            &cand.identity.cwd,
             keep_branch,
         ) {
             Ok(true) => Ok(BackendDispatch::Dispatched),
@@ -1141,8 +1349,27 @@ impl Tx<'_> {
 
     /// One timeline note per item for the space its caches freed.
     pub(crate) fn note_freed(&self, freed: &[steve_node_api::DiskFreed]) -> Result<()> {
+        self.note_freed_verified(freed, &HashMap::new())
+    }
+
+    fn note_freed_verified(
+        &self,
+        freed: &[steve_node_api::DiskFreed],
+        expected_cycles: &HashMap<String, i64>,
+    ) -> Result<()> {
         for f in freed.iter().filter(|f| f.bytes > 0) {
-            if self.db().item(&f.item)?.is_none() {
+            let Some(item) = self.db().item(&f.item)? else {
+                continue;
+            };
+            if let Some(&expected_cycle) = expected_cycles.get(&f.item)
+                && item.cycle != expected_cycle
+            {
+                tracing::info!(
+                    item = %f.item,
+                    expected_cycle,
+                    current_cycle = item.cycle,
+                    "skipping stale cache-freed note after item cycle changed"
+                );
                 continue;
             }
             let what = if f.caches.is_empty() {
@@ -1164,11 +1391,46 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn note_reclaim_outcomes(&self, resp: &DiskReclaimResponse) -> Result<()> {
+    fn matches_closed_reclaim_identity(
+        &self,
+        item: &crate::repo::Item,
+        expected: &HashMap<String, crate::worktrees::WorktreeIdentity>,
+    ) -> Result<bool> {
+        let Some(want) = expected.get(&item.id) else {
+            return Ok(false);
+        };
+        let current = self.recorded_worktree_identity(item)?;
+        let ok = item.is_closed() && current.as_ref() == Some(want);
+        if !ok {
+            tracing::info!(
+                item = %item.id,
+                expected_cycle = want.cycle,
+                current_cycle = item.cycle,
+                current_phase = %item.phase.as_str(),
+                expected_branch = ?want.branch,
+                current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
+                expected_cwd = %want.cwd,
+                current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
+                expected_repo = %want.repo,
+                current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
+                "skipping stale reclaim timeline note after item identity changed"
+            );
+        }
+        Ok(ok)
+    }
+
+    fn note_reclaim_outcomes(
+        &self,
+        resp: &DiskReclaimResponse,
+        expected_closed: &HashMap<String, crate::worktrees::WorktreeIdentity>,
+    ) -> Result<()> {
         for (item, branch) in &resp.deleted_branches {
             let Some(i) = self.db().item(item)? else {
                 continue;
             };
+            if !self.matches_closed_reclaim_identity(&i, expected_closed)? {
+                continue;
+            }
             let note = match i.cwd.as_deref().filter(|c| !c.is_empty()) {
                 Some(cwd) => crate::worktrees::WorktreeNote::RemovedMerged {
                     cwd: cwd.into(),
@@ -1181,7 +1443,10 @@ impl Tx<'_> {
             self.note_cleanup_once(item, &note)?;
         }
         for (item, cwd, branch, head) in &resp.kept_branches {
-            if self.db().item(item)?.is_none() {
+            let Some(i) = self.db().item(item)? else {
+                continue;
+            };
+            if !self.matches_closed_reclaim_identity(&i, expected_closed)? {
                 continue;
             }
             let note = if head.is_empty() {
@@ -1202,6 +1467,9 @@ impl Tx<'_> {
             let Some(i) = self.db().item(item)? else {
                 continue;
             };
+            if !self.matches_closed_reclaim_identity(&i, expected_closed)? {
+                continue;
+            }
             let cwd = i.cwd.as_deref().unwrap_or("");
             let note = crate::worktrees::WorktreeNote::RemovedBranchFailed {
                 cwd: cwd.into(),
@@ -1211,7 +1479,10 @@ impl Tx<'_> {
             self.note_cleanup_once(item, &note)?;
         }
         for (item, branch) in &resp.absent_deleted_branches {
-            if self.db().item(item)?.is_none() {
+            let Some(i) = self.db().item(item)? else {
+                continue;
+            };
+            if !self.matches_closed_reclaim_identity(&i, expected_closed)? {
                 continue;
             }
             let note = crate::worktrees::WorktreeNote::BranchDeleted {
@@ -1220,7 +1491,10 @@ impl Tx<'_> {
             self.note_cleanup_once(item, &note)?;
         }
         for (item, branch, err) in &resp.absent_branch_delete_failed {
-            if self.db().item(item)?.is_none() {
+            let Some(i) = self.db().item(item)? else {
+                continue;
+            };
+            if !self.matches_closed_reclaim_identity(&i, expected_closed)? {
                 continue;
             }
             let note = crate::worktrees::WorktreeNote::BranchDeleteFailed {
@@ -1233,6 +1507,9 @@ impl Tx<'_> {
             let Some(i) = self.db().item(&k.item)? else {
                 continue;
             };
+            if !self.matches_closed_reclaim_identity(&i, expected_closed)? {
+                continue;
+            }
             let cwd = i.cwd.as_deref().unwrap_or("");
             let note = if k.reason == "in_use" {
                 crate::worktrees::WorktreeNote::CleanupInUse { cwd: cwd.into() }

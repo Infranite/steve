@@ -371,6 +371,9 @@ impl DelegatedApprovalWorker {
                     model,
                     created_at: now,
                 };
+                self.core
+                    .git_before_decision_async(ws, &d.id, Some(d.revision), &choice)
+                    .await;
                 let settle_res = tokio::task::spawn_blocking({
                     let core = self.core.clone();
                     let ws = ws.to_owned();
@@ -379,7 +382,7 @@ impl DelegatedApprovalWorker {
                     let text = text.clone();
                     let record = record.clone();
                     move || {
-                        core.settle_delegated_decision(
+                        core.settle_delegated_decision_after_git(
                             &ws,
                             &id,
                             d.revision,

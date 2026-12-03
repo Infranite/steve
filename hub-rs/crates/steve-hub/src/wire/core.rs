@@ -287,6 +287,33 @@ impl super::node_runtime::NodeDomain for HubHost {
         let Some(core) = self.core.get().cloned() else {
             return;
         };
+        if let WorkspaceFact::Tidied {
+            item,
+            removed,
+            note,
+        } = fact
+        {
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn(async move {
+                        if let Err(e) = core
+                            .workspace_tidied_async(&item, removed, note.as_deref())
+                            .await
+                        {
+                            tracing::error!("workspace fact: {e}");
+                        }
+                    });
+                }
+                Err(_) => {
+                    std::thread::spawn(move || {
+                        if let Err(e) = core.workspace_tidied(&item, removed, note.as_deref()) {
+                            tracing::error!("workspace fact: {e}");
+                        }
+                    });
+                }
+            }
+            return;
+        }
         // where a worktree the local Node made is on this machine (a remote Node's never is)
         let dir = match &fact {
             WorkspaceFact::Prepared { view, .. } if view.branch.is_some() => {
@@ -331,11 +358,7 @@ impl super::node_runtime::NodeDomain for HubHost {
                         core.workspace_failed(&session, failure)
                     }
                 }
-                WorkspaceFact::Tidied {
-                    item,
-                    removed,
-                    note,
-                } => core.workspace_tidied(&item, removed, note.as_deref()),
+                WorkspaceFact::Tidied { .. } => unreachable!("handled above"),
             };
             if let Err(e) = r {
                 tracing::error!("workspace fact: {e}");
@@ -1435,13 +1458,11 @@ impl CoreDomain {
     }
 
     pub async fn disk_report(&self) -> BResult<Value> {
-        let c = self.core.clone();
-        let r = blocking(move || c.disk_report()).await?;
+        let r = self.core.disk_report_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
-        let c = self.core.clone();
-        let r = blocking(move || c.reclaim_workspaces()).await?;
+        let r = self.core.reclaim_workspaces_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn route(&self, ws: &str, text: &str) -> BResult<Option<Route>> {
@@ -1505,6 +1526,9 @@ impl CoreDomain {
         result: Option<Value>,
         actor: &str,
     ) -> BResult<Obj> {
+        if command == "finish" {
+            self.core.git_before_async(id).await;
+        }
         let (c, id, command, actor) = (
             self.core.clone(),
             id.to_string(),
@@ -1513,7 +1537,7 @@ impl CoreDomain {
         );
         to_obj(
             blocking(move || {
-                c.lifecycle_command(
+                c.lifecycle_command_after_git(
                     &id,
                     &command,
                     expected_cycle,
@@ -1562,8 +1586,10 @@ impl CoreDomain {
         blocking(move || c.dependency_wait(&id, expected_cycle, &resume, &reason)).await
     }
     pub async fn backfill_closed_worktrees(&self) -> BResult<steve_core::WorktreeBackfillReport> {
-        let c = self.core.clone();
-        blocking(move || c.backfill_closed_worktrees()).await
+        self.core
+            .backfill_closed_worktrees_async()
+            .await
+            .map_err(cerr)
     }
     pub async fn lifecycle_tick(&self) -> BResult<usize> {
         let c = self.core.clone();
@@ -1841,8 +1867,16 @@ impl CoreDomain {
         revision: Option<i64>,
         command: steve_core::DecisionCommand,
     ) -> BResult<Obj> {
+        if let steve_core::DecisionCommand::Resolve { ref choice, .. } = command {
+            self.core
+                .git_before_decision_async(&caller.ws, &id, revision, choice)
+                .await;
+        }
         let core = self.core.clone();
-        to_obj(blocking(move || core.decision_command(&caller, &id, revision, command)).await?)
+        to_obj(
+            blocking(move || core.decision_command_after_git(&caller, &id, revision, command))
+                .await?,
+        )
     }
     pub async fn drain(&self, token: &str, start: bool) -> BResult<Option<Obj>> {
         let (c, token) = (self.core.clone(), token.to_string());
@@ -2426,6 +2460,9 @@ impl steve_mcp::Backend for CoreMcp {
                         }
                     }
                 }
+                if let Some(item) = s.item_id.as_deref() {
+                    c.git_before_async(item).await;
+                }
                 tool(move || {
                     if !validated_wf_child && let Some(item) = s.item_id.as_deref() {
                         let goal = store.items().goal(item)?;
@@ -2479,7 +2516,7 @@ impl steve_mcp::Backend for CoreMcp {
                             });
                         }
                     }
-                    c.tool_deliver_with_result(
+                    c.tool_deliver_with_result_after_git(
                         &s,
                         &summary,
                         &outputs,
@@ -2502,7 +2539,12 @@ impl steve_mcp::Backend for CoreMcp {
         let observation = super::diagnostics::ToolObservation::new(&self.store, s, "steve_publish");
         let (c, s) = (self.core.clone(), s.clone());
         observation
-            .run(tool(move || c.tool_publish(&s, &branch, &summary)))
+            .run(async move {
+                if let Some(item) = s.item_id.as_deref() {
+                    c.git_before_async(item).await;
+                }
+                tool(move || c.tool_publish_after_git(&s, &branch, &summary)).await
+            })
             .await
     }
 }

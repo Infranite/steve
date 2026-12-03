@@ -724,4 +724,173 @@ async fn hanging_node_git_before_does_not_hold_core_lock_and_bounds_wait() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_before_async_clears_running_slot_when_future_is_cancelled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelOnceGit {
+        hang: AtomicBool,
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl NodeGit for CancelOnceGit {
+        fn on_node(&self, _item: &str) -> bool {
+            true
+        }
+        async fn facts(&self, _item: &str, _q: Ask) -> ApiResult<GitFacts> {
+            if self.hang.load(Ordering::SeqCst) {
+                self.entered.notify_waiters();
+                std::future::pending().await
+            }
+            Ok(GitFacts {
+                revision: steve_node_api::Revision::new("rev1").unwrap(),
+                head: "abc1234".into(),
+                branch: Some("steve/cancel".into()),
+                dirty: false,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![],
+            })
+        }
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &GitFacts,
+            _action: GitAction,
+        ) -> Applied {
+            Applied::Unknown("unused".into())
+        }
+    }
+
+    let k = Kit::new();
+    let port = Arc::new(CancelOnceGit {
+        hang: AtomicBool::new(true),
+        entered: tokio::sync::Notify::new(),
+    });
+    k.core.set_node_git(port.clone());
+
+    let i = k.item("run", "取消 git_before_async 释放 running 槽", None);
+    let entered = port.entered.notified();
+    let core = k.core.clone();
+    let item_id = i.clone();
+    let task = tokio::spawn(async move { core.git_before_async(&item_id).await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("git_before_async entered NodeGit::facts");
+    assert!(
+        k.core.tx().git_running(&i),
+        "expected running slot while RPC is in flight"
+    );
+
+    // Abort the in-flight Future mid-await: Drop guard must clear `running` promptly.
+    task.abort();
+    let _ = task.await;
+    steve_runtime::testkit::eventually_sync("running slot cleared after cancellation", || {
+        !k.core.tx().git_running(&i)
+    })
+    .await;
+
+    // A subsequent gather succeeds immediately instead of being wedged for 5 minutes.
+    port.hang.store(false, Ordering::SeqCst);
+    k.core.git_before_async(&i).await;
+    let tx = k.core.tx();
+    assert!(!tx.git_running(&i));
+    assert!(tx.git_fresh(&i));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_before_decision_async_skips_cross_workspace_stale_and_invalid_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingGit {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NodeGit for CountingGit {
+        fn on_node(&self, _item: &str) -> bool {
+            true
+        }
+        async fn facts(&self, _item: &str, _q: Ask) -> ApiResult<GitFacts> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GitFacts {
+                revision: steve_node_api::Revision::new("rev1").unwrap(),
+                head: "abc1234".into(),
+                branch: Some("steve/decision".into()),
+                dirty: false,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![],
+            })
+        }
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &GitFacts,
+            _action: GitAction,
+        ) -> Applied {
+            Applied::Unknown("unused".into())
+        }
+    }
+
+    let k = Kit::new();
+    let port = Arc::new(CountingGit {
+        calls: AtomicUsize::new(0),
+    });
+    k.core.set_node_git(port.clone());
+
+    let i = k.item("run", "决断前校验工作区与版本", None);
+    let did = k.decision(&i, None, "accept", "item", &["pass", "rework"]);
+    let d = k.db().decision(&did).unwrap().unwrap();
+
+    // Wrong workspace -> must not touch Node.
+    k.core
+        .git_before_decision_async("ws_other", &d.id, Some(d.revision), "pass")
+        .await;
+    assert_eq!(port.calls.load(Ordering::SeqCst), 0);
+
+    // Stale revision -> must not touch Node.
+    k.core
+        .git_before_decision_async(WS, &d.id, Some(d.revision + 1), "pass")
+        .await;
+    assert_eq!(port.calls.load(Ordering::SeqCst), 0);
+
+    // Invalid choice -> must not touch Node.
+    k.core
+        .git_before_decision_async(WS, &d.id, Some(d.revision), "bogus")
+        .await;
+    assert_eq!(port.calls.load(Ordering::SeqCst), 0);
+
+    // Valid open decision in the caller's workspace -> gathers once.
+    k.core
+        .git_before_decision_async(WS, &d.id, Some(d.revision), "pass")
+        .await;
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+
+    // Once resolved, repeated calls must not touch Node.
+    k.core
+        .store()
+        .store()
+        .write(|w| {
+            let mut rows = steve_store::DecisionRows(w);
+            rows.apply(
+                &d,
+                steve_store::decision_repo::DecisionChange::Resolve,
+                &json!({"choice": "pass"}),
+                None,
+            )
+        })
+        .unwrap();
+    k.core
+        .git_before_decision_async(WS, &d.id, None, "pass")
+        .await;
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+}
+
 /* ── what the goal asks to be shown (ST-57), for an item whose git is on a Node ── */

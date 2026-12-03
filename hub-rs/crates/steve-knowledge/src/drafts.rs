@@ -422,13 +422,14 @@ impl DraftTarget for SourceTarget {
         pre: Value,
     ) -> ApiResult<Plan> {
         if p.target_id.is_none() {
+            let parsed = parse_pre_plan_folder_checks(pre)?;
             return plan_ops(
                 &self.0,
                 r,
                 viewer,
                 raw,
                 &["kb_source.create"],
-                pre.as_object(),
+                parsed.as_ref(),
             );
         }
         self.plan(_store, r, viewer, p, raw)
@@ -774,7 +775,8 @@ impl DraftTarget for KnowledgeTarget {
         raw: Vec<Value>,
         pre: Value,
     ) -> ApiResult<Plan> {
-        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS, pre.as_object())
+        let parsed = parse_pre_plan_folder_checks(pre)?;
+        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS, parsed.as_ref())
     }
 
     fn plan(
@@ -811,6 +813,30 @@ impl DraftTarget for KnowledgeTarget {
     }
 }
 
+/// Typed outcome of a pre-plan Node folder path check passed between `DraftTarget::pre_plan`
+/// and `DraftTarget::plan_with_context`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum PrePlanFolderCheck {
+    Ok { path: String },
+    Err { reason: String },
+}
+
+/// Collection of pre-probed folder paths keyed by expanded path string.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PrePlanFolderChecks {
+    paths: std::collections::HashMap<String, PrePlanFolderCheck>,
+}
+
+fn parse_pre_plan_folder_checks(pre: Value) -> ApiResult<Option<PrePlanFolderChecks>> {
+    if pre.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(pre)
+        .map(Some)
+        .map_err(|e| ApiError::Internal(format!("invalid pre_plan folder checks: {e}")))
+}
+
 /// Pre-probes folder paths for any `kb_source.create` operations asynchronously *before*
 /// `changes::draft` opens a SQLite read transaction, so Node path checks never run inside
 /// `store.read` or invoke `block_in_place`.
@@ -822,7 +848,7 @@ async fn pre_plan_folder_creates(
     if !allowed.contains(&"kb_source.create") {
         return Ok(Value::Null);
     }
-    let mut probed = Map::new();
+    let mut probed = PrePlanFolderChecks::default();
     for op in raw {
         if op_name(op) != "kb_source.create" {
             continue;
@@ -832,7 +858,7 @@ async fn pre_plan_folder_creates(
             continue;
         }
         let expanded = expand_home(kb, &said);
-        if probed.contains_key(&expanded) {
+        if probed.paths.contains_key(&expanded) {
             continue;
         }
         let entry = match folder::check_path_via_node_async(
@@ -842,12 +868,14 @@ async fn pre_plan_folder_creates(
         )
         .await?
         {
-            Ok(path) => json!({ "ok": path.to_string_lossy() }),
-            Err(why) => json!({ "err": why }),
+            Ok(path) => PrePlanFolderCheck::Ok {
+                path: path.to_string_lossy().into_owned(),
+            },
+            Err(reason) => PrePlanFolderCheck::Err { reason },
         };
-        probed.insert(expanded, entry);
+        probed.paths.insert(expanded, entry);
     }
-    Ok(Value::Object(probed))
+    serde_json::to_value(probed).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// Plans the creating operations `allowed` on this target; others are “（没认出）” lines.
@@ -857,7 +885,7 @@ fn plan_ops(
     viewer: &Viewer,
     raw: Vec<Value>,
     allowed: &[&str],
-    pre: Option<&Map<String, Value>>,
+    pre: Option<&PrePlanFolderChecks>,
 ) -> ApiResult<Plan> {
     let mut plan = Plan::default();
     for op in raw {
@@ -939,7 +967,7 @@ fn plan_create(
     r: &mut impl steve_store::Read,
     viewer: &Viewer,
     op: &Value,
-    pre: Option<&Map<String, Value>>,
+    pre: Option<&PrePlanFolderChecks>,
 ) -> ApiResult<Planned> {
     let said = op.get("path").and_then(text_of).unwrap_or_default();
     if said.is_empty() {
@@ -963,20 +991,9 @@ fn plan_create(
             )],
         ))
     };
-    let checked = match pre.and_then(|m| m.get(&raw)) {
-        Some(v) => {
-            if let Some(ok) = v.get("ok").and_then(Value::as_str) {
-                Ok(std::path::PathBuf::from(ok))
-            } else if let Some(err) = v.get("err").and_then(Value::as_str) {
-                Err(err.to_string())
-            } else {
-                folder::check_path_via_node(
-                    kb,
-                    &raw,
-                    steve_store::knowledge::SourceRole::Knowledge,
-                )?
-            }
-        }
+    let checked = match pre.and_then(|m| m.paths.get(&raw)) {
+        Some(PrePlanFolderCheck::Ok { path }) => Ok(std::path::PathBuf::from(path)),
+        Some(PrePlanFolderCheck::Err { reason }) => Err(reason.clone()),
         None => {
             folder::check_path_via_node(kb, &raw, steve_store::knowledge::SourceRole::Knowledge)?
         }

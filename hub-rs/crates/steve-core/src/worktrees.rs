@@ -48,13 +48,21 @@ pub(crate) enum TidyOutcome {
     Failed,
 }
 
-/// Snapshot collected under `Core::lock` before running off-lock Node housekeeping RPCs for a
-/// closed item's worktree cleanup.
-pub(crate) struct TidyPlan {
+/// Complete worktree identity captured under `Core::lock` before an off-lock Node RPC so every
+/// re-entry can verify `(item_id, cycle, cwd, repo, branch)` are all unchanged before acting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeIdentity {
+    pub(crate) item_id: String,
     pub(crate) cycle: i64,
     pub(crate) cwd: String,
     pub(crate) repo: String,
     pub(crate) branch: Option<String>,
+}
+
+/// Snapshot collected under `Core::lock` before running off-lock Node housekeeping RPCs for a
+/// closed item's worktree cleanup.
+pub(crate) struct TidyPlan {
+    pub(crate) identity: WorktreeIdentity,
     pub(crate) backend_owned: bool,
 }
 
@@ -67,19 +75,15 @@ pub(crate) enum TidyPrep {
 /// Snapshot collected under `Core::lock` when `workspace_tidied` needs an off-lock `inspect_branch`
 /// RPC to record whether the branch was deleted or preserved.
 struct WorkspaceTidiedInspect {
-    cwd: String,
-    repo: String,
-    branch: String,
+    identity: WorktreeIdentity,
 }
 
 struct BackfillCandidate {
-    id: String,
+    identity: WorktreeIdentity,
     workspace_id: String,
-    cycle: i64,
     revision: i64,
     outcome: Option<String>,
     acceptance: Option<String>,
-    cwd: String,
     in_use: Option<bool>,
 }
 
@@ -125,14 +129,16 @@ impl Core {
 
     /// The item's worktree was given back by its backend (`removed`), or failed/kept with `detail`.
     /// Collects item metadata under a short `Core::lock`, runs any required `inspect_branch` Node
-    /// RPC off the lock with a bounded timeout, and re-acquires `Core::lock` to record the note.
+    /// RPC off the lock with a bounded timeout, and re-acquires `Core::lock` to verify identity and
+    /// record the note.
     pub fn workspace_tidied(&self, item: &str, removed: bool, detail: Option<&str>) -> Result<()> {
         let Some(inspect) = self.tx().prepare_workspace_tidied(item, removed, detail)? else {
             return Ok(());
         };
-        let inspected = self.inspect_branch(&inspect.repo, &inspect.branch);
+        let branch = inspect.identity.branch.as_deref().unwrap_or_default();
+        let inspected = self.inspect_branch(&inspect.identity.repo, branch);
         self.tx()
-            .apply_workspace_tidied_inspect(item, &inspect, inspected)
+            .apply_workspace_tidied_inspect(&inspect, inspected)
     }
 
     /// Native async counterpart to [`Self::workspace_tidied`] so async callers never invoke
@@ -146,10 +152,10 @@ impl Core {
         let this = self.clone();
         let item_owned = item.to_string();
         let detail_owned = detail.map(str::to_string);
-        let Some(inspect) = tokio::task::spawn_blocking(move || {
+        let Some(inspect) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
             this.tx()
                 .prepare_workspace_tidied(&item_owned, removed, detail_owned.as_deref())
-        })
+        }))
         .await
         .map_err(|e| {
             crate::error::CoreError::Msg(format!("workspace_tidied prepare task: {e}"))
@@ -157,58 +163,164 @@ impl Core {
         else {
             return Ok(());
         };
+        let branch = inspect.identity.branch.as_deref().unwrap_or_default();
         let inspected = self
-            .inspect_branch_async(&inspect.repo, &inspect.branch)
+            .inspect_branch_async(&inspect.identity.repo, branch)
             .await;
         let this = self.clone();
-        let item_owned = item.to_string();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(steve_i18n::carry(move || {
             this.tx()
-                .apply_workspace_tidied_inspect(&item_owned, &inspect, inspected)
-        })
+                .apply_workspace_tidied_inspect(&inspect, inspected)
+        }))
         .await
         .map_err(|e| crate::error::CoreError::Msg(format!("workspace_tidied apply task: {e}")))?
     }
 
-    /// One-time idempotent backfill for already-closed items whose worktree still exists on the
-    /// colocated Node. Once completed, a durable marker in `settings` prevents rescanning on
-    /// subsequent startups.
-    pub fn backfill_closed_worktrees(&self) -> Result<WorktreeBackfillReport> {
-        let store = self.store().store();
-        if store
+    fn collect_backfill_potential(&self) -> Result<Vec<BackfillCandidate>> {
+        let tx = self.tx();
+        let mut found = Vec::new();
+        for ws in tx.db().workspace_ids()? {
+            for item in tx.db().items_all(&ws)? {
+                if !item.is_closed() {
+                    continue;
+                }
+                let Some(identity) = tx.item_worktree_identity(&item)? else {
+                    continue;
+                };
+                found.push(BackfillCandidate {
+                    identity,
+                    workspace_id: item.workspace_id,
+                    revision: item.delivery_revision,
+                    outcome: item.outcome,
+                    acceptance: item.acceptance,
+                    in_use: None,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    fn prepare_backfill_candidate(&self, cand: &BackfillCandidate) -> Result<Option<bool>> {
+        let tx = self.tx();
+        let Some(item) = tx.db().item(&cand.identity.item_id)? else {
+            return Ok(None);
+        };
+        if !item.is_closed() || tx.item_worktree_identity(&item)? != Some(cand.identity.clone()) {
+            tracing::info!(
+                item = %cand.identity.item_id,
+                expected_cycle = cand.identity.cycle,
+                current_cycle = item.cycle,
+                current_phase = %item.phase.as_str(),
+                "backfill skipping closed worktree candidate after item identity changed"
+            );
+            return Ok(None);
+        }
+        let mut needs_outbox = false;
+        for session in tx.db().sessions_of_item(&cand.identity.item_id)? {
+            if tx.busy(&session.id) {
+                tx.stop_now(&session.id);
+                needs_outbox = true;
+            } else if tx.rt().release(&session.id)? != Released::Gone {
+                needs_outbox = true;
+            }
+        }
+        if !needs_outbox && cand.in_use == Some(true) {
+            tracing::warn!(
+                item = %cand.identity.item_id,
+                cwd = %cand.identity.cwd,
+                "backfill deferring worktree cleanup: external process still running in worktree"
+            );
+            metrics::counter!(
+                "steve_worktree_cleanup_total",
+                "backend" => "node",
+                "outcome" => "deferred",
+                "branch" => "kept"
+            )
+            .increment(1);
+            let note = WorktreeNote::CleanupInUse {
+                cwd: cand.identity.cwd.clone(),
+            };
+            let _ = tx.note_cleanup_once(&cand.identity.item_id, &note);
+            needs_outbox = true;
+        }
+        Ok(Some(needs_outbox))
+    }
+
+    fn enqueue_backfill_outbox(&self, cand: &BackfillCandidate) -> Result<()> {
+        let event = ItemLifecycle {
+            item_id: cand.identity.item_id.clone(),
+            cycle: cand.identity.cycle,
+            revision: cand.revision,
+            transition: "closed".into(),
+            phase: crate::cycle::CLOSED.as_str().into(),
+            outcome: cand.outcome.clone(),
+            acceptance: cand.acceptance.clone(),
+            reason: BACKFILL_REASON.into(),
+        };
+        self.store().store().write(|w| {
+            steve_store::outbox::append(
+                w,
+                &cand.workspace_id,
+                ITEM_LIFECYCLE,
+                ITEM_LIFECYCLE_V,
+                &serde_json::to_value(&event)?,
+            )?;
+            Ok::<_, crate::error::CoreError>(())
+        })
+    }
+
+    fn finish_backfill_report(&self, report: &WorktreeBackfillReport) -> Result<()> {
+        if report.cleaned > 0 {
+            metrics::counter!("steve_worktree_backfill_items_total", "result" => "cleaned")
+                .increment(report.cleaned as u64);
+        }
+        if report.enqueued > 0 {
+            metrics::counter!("steve_worktree_backfill_items_total", "result" => "enqueued")
+                .increment(report.enqueued as u64);
+        }
+        if report.failed > 0 {
+            metrics::counter!("steve_worktree_backfill_items_total", "result" => "failed")
+                .increment(report.failed as u64);
+        }
+        let detail = serde_json::to_value(report)?;
+        self.store()
+            .store()
             .settings()
-            .maintenance_done(CLOSED_WORKTREE_BACKFILL_KEY)?
-        {
+            .mark_maintenance_done(CLOSED_WORKTREE_BACKFILL_KEY, &detail)?;
+        tracing::info!(
+            scanned = report.scanned,
+            cleaned = report.cleaned,
+            enqueued = report.enqueued,
+            failed = report.failed,
+            "completed one-time closed worktree backfill"
+        );
+        Ok(())
+    }
+
+    /// Native async counterpart to [`Self::backfill_closed_worktrees`]: runs Node worktree
+    /// inspection and per-item cleanup natively off `Core::lock` and off blocking threads.
+    pub async fn backfill_closed_worktrees_async(&self) -> Result<WorktreeBackfillReport> {
+        let this = self.clone();
+        let skipped = tokio::task::spawn_blocking(move || {
+            this.store()
+                .store()
+                .settings()
+                .maintenance_done(CLOSED_WORKTREE_BACKFILL_KEY)
+        })
+        .await
+        .map_err(|e| crate::error::CoreError::Msg(format!("backfill check task: {e}")))??;
+        if skipped {
             return Ok(WorktreeBackfillReport {
                 skipped: true,
                 ..Default::default()
             });
         }
-        let potential = {
-            let tx = self.tx();
-            let mut found = Vec::new();
-            for ws in tx.db().workspace_ids()? {
-                for item in tx.db().items_all(&ws)? {
-                    if !item.is_closed() {
-                        continue;
-                    }
-                    let Some(cwd) = tx.item_worktree_dir(&item)? else {
-                        continue;
-                    };
-                    found.push(BackfillCandidate {
-                        id: item.id,
-                        workspace_id: item.workspace_id,
-                        cycle: item.cycle,
-                        revision: item.delivery_revision,
-                        outcome: item.outcome,
-                        acceptance: item.acceptance,
-                        cwd,
-                        in_use: None,
-                    });
-                }
-            }
-            found
-        };
+        let this = self.clone();
+        let potential = tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            this.collect_backfill_potential()
+        }))
+        .await
+        .map_err(|e| crate::error::CoreError::Msg(format!("backfill scan task: {e}")))??;
 
         let candidates: Vec<BackfillCandidate> = if potential.is_empty() {
             Vec::new()
@@ -216,13 +328,13 @@ impl Core {
             let targets: Vec<DiskInspectTarget> = potential
                 .iter()
                 .map(|c| DiskInspectTarget {
-                    item: c.id.clone(),
-                    path: c.cwd.clone(),
+                    item: c.identity.item_id.clone(),
+                    path: c.identity.cwd.clone(),
                     repo: String::new(),
                     branch: String::new(),
                 })
                 .collect();
-            let inspected = self.inspect_worktrees(targets)?;
+            let inspected = self.inspect_worktrees_async(targets).await?;
             let by_item: HashMap<String, (bool, Option<bool>)> = inspected
                 .entries
                 .into_iter()
@@ -231,7 +343,10 @@ impl Core {
             potential
                 .into_iter()
                 .filter_map(|mut c| {
-                    let (exists, in_use) = by_item.get(&c.id).copied().unwrap_or((false, None));
+                    let (exists, in_use) = by_item
+                        .get(&c.identity.item_id)
+                        .copied()
+                        .unwrap_or((false, None));
                     if !exists {
                         return None;
                     }
@@ -250,45 +365,18 @@ impl Core {
         };
 
         for cand in candidates {
-            let mut needs_outbox = false;
-            {
-                let tx = self.tx();
-                let Some(item) = tx.db().item(&cand.id)? else {
-                    continue;
-                };
-                if !item.is_closed() || item.cycle != cand.cycle {
-                    continue;
-                }
-                for session in tx.db().sessions_of_item(&cand.id)? {
-                    if tx.busy(&session.id) {
-                        tx.stop_now(&session.id);
-                        needs_outbox = true;
-                    } else if tx.rt().release(&session.id)? != Released::Gone {
-                        needs_outbox = true;
-                    }
-                }
-            }
-            if !needs_outbox && cand.in_use == Some(true) {
-                tracing::warn!(
-                    item = %cand.id,
-                    cwd = %cand.cwd,
-                    "backfill deferring worktree cleanup: external process still running in worktree"
-                );
-                metrics::counter!(
-                    "steve_worktree_cleanup_total",
-                    "backend" => "node",
-                    "outcome" => "deferred",
-                    "branch" => "kept"
-                )
-                .increment(1);
-                let note = WorktreeNote::CleanupInUse {
-                    cwd: cand.cwd.clone(),
-                };
-                let _ = self.tx().note_cleanup_once(&cand.id, &note);
-                needs_outbox = true;
-            }
+            let this = self.clone();
+            let (cand, prep) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                let res = this.prepare_backfill_candidate(&cand)?;
+                Ok::<_, crate::error::CoreError>((cand, res))
+            }))
+            .await
+            .map_err(|e| crate::error::CoreError::Msg(format!("backfill prepare task: {e}")))??;
+            let Some(mut needs_outbox) = prep else {
+                continue;
+            };
             if !needs_outbox {
-                match self.tidy_branch_outcome(&cand.id) {
+                match self.tidy_branch_outcome_async(&cand.identity.item_id).await {
                     Ok(TidyOutcome::Cleaned | TidyOutcome::Dispatched) => {
                         report.cleaned += 1;
                     }
@@ -301,8 +389,8 @@ impl Core {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            item = %cand.id,
-                            cwd = %cand.cwd,
+                            item = %cand.identity.item_id,
+                            cwd = %cand.identity.cwd,
                             error = %e,
                             "backfill worktree cleanup hit retryable error; enqueueing via outbox"
                         );
@@ -312,54 +400,118 @@ impl Core {
                 }
             }
             if needs_outbox {
-                let event = ItemLifecycle {
-                    item_id: cand.id.clone(),
-                    cycle: cand.cycle,
-                    revision: cand.revision,
-                    transition: "closed".into(),
-                    phase: crate::cycle::CLOSED.as_str().into(),
-                    outcome: cand.outcome.clone(),
-                    acceptance: cand.acceptance.clone(),
-                    reason: BACKFILL_REASON.into(),
-                };
-                store.write(|w| {
-                    steve_store::outbox::append(
-                        w,
-                        &cand.workspace_id,
-                        ITEM_LIFECYCLE,
-                        ITEM_LIFECYCLE_V,
-                        &serde_json::to_value(&event)?,
-                    )?;
-                    Ok::<_, crate::error::CoreError>(())
-                })?;
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || this.enqueue_backfill_outbox(&cand))
+                    .await
+                    .map_err(|e| {
+                        crate::error::CoreError::Msg(format!("backfill enqueue task: {e}"))
+                    })??;
                 report.enqueued += 1;
             }
         }
 
-        if report.cleaned > 0 {
-            metrics::counter!("steve_worktree_backfill_items_total", "result" => "cleaned")
-                .increment(report.cleaned as u64);
+        let this = self.clone();
+        let report_done = report.clone();
+        tokio::task::spawn_blocking(move || this.finish_backfill_report(&report_done))
+            .await
+            .map_err(|e| crate::error::CoreError::Msg(format!("backfill finish task: {e}")))??;
+        Ok(report)
+    }
+
+    /// One-time idempotent backfill for already-closed items whose worktree still exists on the
+    /// colocated Node. Once completed, a durable marker in `settings` prevents rescanning on
+    /// subsequent startups.
+    pub fn backfill_closed_worktrees(&self) -> Result<WorktreeBackfillReport> {
+        if self
+            .store()
+            .store()
+            .settings()
+            .maintenance_done(CLOSED_WORKTREE_BACKFILL_KEY)?
+        {
+            return Ok(WorktreeBackfillReport {
+                skipped: true,
+                ..Default::default()
+            });
         }
-        if report.enqueued > 0 {
-            metrics::counter!("steve_worktree_backfill_items_total", "result" => "enqueued")
-                .increment(report.enqueued as u64);
-        }
-        if report.failed > 0 {
-            metrics::counter!("steve_worktree_backfill_items_total", "result" => "failed")
-                .increment(report.failed as u64);
+        let potential = self.collect_backfill_potential()?;
+
+        let candidates: Vec<BackfillCandidate> = if potential.is_empty() {
+            Vec::new()
+        } else {
+            let targets: Vec<DiskInspectTarget> = potential
+                .iter()
+                .map(|c| DiskInspectTarget {
+                    item: c.identity.item_id.clone(),
+                    path: c.identity.cwd.clone(),
+                    repo: String::new(),
+                    branch: String::new(),
+                })
+                .collect();
+            let inspected = self.inspect_worktrees(targets)?;
+            let by_item: HashMap<String, (bool, Option<bool>)> = inspected
+                .entries
+                .into_iter()
+                .map(|m| (m.item, (m.exists, m.in_use)))
+                .collect();
+            potential
+                .into_iter()
+                .filter_map(|mut c| {
+                    let (exists, in_use) = by_item
+                        .get(&c.identity.item_id)
+                        .copied()
+                        .unwrap_or((false, None));
+                    if !exists {
+                        return None;
+                    }
+                    c.in_use = in_use;
+                    Some(c)
+                })
+                .collect()
+        };
+
+        let mut report = WorktreeBackfillReport {
+            skipped: false,
+            scanned: candidates.len(),
+            cleaned: 0,
+            enqueued: 0,
+            failed: 0,
+        };
+
+        for cand in candidates {
+            let Some(mut needs_outbox) = self.prepare_backfill_candidate(&cand)? else {
+                continue;
+            };
+            if !needs_outbox {
+                match self.tidy_branch_outcome(&cand.identity.item_id) {
+                    Ok(TidyOutcome::Cleaned | TidyOutcome::Dispatched) => {
+                        report.cleaned += 1;
+                    }
+                    Ok(TidyOutcome::Noop) => {}
+                    Ok(TidyOutcome::Failed) => {
+                        report.failed += 1;
+                    }
+                    Ok(TidyOutcome::Busy | TidyOutcome::DeferredInUse) => {
+                        needs_outbox = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            item = %cand.identity.item_id,
+                            cwd = %cand.identity.cwd,
+                            error = %e,
+                            "backfill worktree cleanup hit retryable error; enqueueing via outbox"
+                        );
+                        report.failed += 1;
+                        needs_outbox = true;
+                    }
+                }
+            }
+            if needs_outbox {
+                self.enqueue_backfill_outbox(&cand)?;
+                report.enqueued += 1;
+            }
         }
 
-        let detail = serde_json::to_value(&report)?;
-        store
-            .settings()
-            .mark_maintenance_done(CLOSED_WORKTREE_BACKFILL_KEY, &detail)?;
-        tracing::info!(
-            scanned = report.scanned,
-            cleaned = report.cleaned,
-            enqueued = report.enqueued,
-            failed = report.failed,
-            "completed one-time closed worktree backfill"
-        );
+        self.finish_backfill_report(&report)?;
         Ok(report)
     }
 }
@@ -572,6 +724,71 @@ impl Tx<'_> {
         Ok(None)
     }
 
+    /// Resolves the item's full `(item_id, cycle, cwd, repo, branch)` worktree identity using
+    /// [`Self::item_worktree_dir`].
+    pub(crate) fn item_worktree_identity(&self, item: &Item) -> Result<Option<WorktreeIdentity>> {
+        let Some(cwd) = self.item_worktree_dir(item)? else {
+            return Ok(None);
+        };
+        let repo = self
+            .db()
+            .project(item.project_id.as_deref())?
+            .map(|p| p.path)
+            .unwrap_or_default();
+        let branch = item.branch.clone().filter(|b| !b.is_empty());
+        Ok(Some(WorktreeIdentity {
+            item_id: item.id.clone(),
+            cycle: item.cycle,
+            cwd,
+            repo,
+            branch,
+        }))
+    }
+
+    /// Resolves the item's full `(item_id, cycle, cwd, repo, branch)` worktree identity only when
+    /// `item.cwd` is explicitly recorded under `cfg.worktrees` (matching reclaim scanning).
+    pub(crate) fn recorded_worktree_identity(
+        &self,
+        item: &Item,
+    ) -> Result<Option<WorktreeIdentity>> {
+        let Some(cwd) = item.cwd.as_deref().filter(|c| self.under_worktrees(c)) else {
+            return Ok(None);
+        };
+        let repo = self
+            .db()
+            .project(item.project_id.as_deref())?
+            .map(|p| p.path)
+            .unwrap_or_default();
+        let branch = item.branch.clone().filter(|b| !b.is_empty());
+        Ok(Some(WorktreeIdentity {
+            item_id: item.id.clone(),
+            cycle: item.cycle,
+            cwd: cwd.to_string(),
+            repo,
+            branch,
+        }))
+    }
+
+    fn workspace_tidied_identity(&self, item: &Item) -> Result<WorktreeIdentity> {
+        let cwd = self
+            .item_worktree_dir(item)?
+            .or_else(|| item.cwd.clone().filter(|c| !c.is_empty()))
+            .unwrap_or_else(|| self.cfg().worktrees.join(&item.id).to_string_lossy().into());
+        let repo = self
+            .db()
+            .project(item.project_id.as_deref())?
+            .map(|p| p.path)
+            .unwrap_or_default();
+        let branch = item.branch.clone().filter(|b| !b.is_empty());
+        Ok(WorktreeIdentity {
+            item_id: item.id.clone(),
+            cycle: item.cycle,
+            cwd,
+            repo,
+            branch,
+        })
+    }
+
     /// Appends a system timeline note on `item_id` unless an identical note is already recorded.
     pub(crate) fn note_cleanup_once(&self, item_id: &str, note: &WorktreeNote) -> Result<()> {
         let code = note.code();
@@ -744,7 +961,7 @@ impl Tx<'_> {
     }
 
     /// Phase 1 of [`Core::workspace_tidied`]: handles outcomes that need no Node RPC immediately
-    /// under `Core::lock`, or returns the `(cwd, repo, branch)` snapshot to inspect off the lock.
+    /// under `Core::lock`, or returns the full worktree identity snapshot to inspect off the lock.
     fn prepare_workspace_tidied(
         &self,
         item_id: &str,
@@ -754,12 +971,18 @@ impl Tx<'_> {
         let Some(i) = self.db().item(item_id)? else {
             return Ok(None);
         };
-        let cwd = self
-            .item_worktree_dir(&i)?
-            .or_else(|| i.cwd.clone().filter(|c| !c.is_empty()))
-            .unwrap_or_else(|| self.cfg().worktrees.join(item_id).to_string_lossy().into());
-        let project = self.db().project(i.project_id.as_deref())?;
-        let branch = i.branch.as_deref().filter(|b| !b.is_empty());
+        if !i.is_closed() {
+            tracing::info!(
+                item = item_id,
+                cycle = i.cycle,
+                phase = %i.phase.as_str(),
+                "ignoring stale workspace_tidied for non-closed item"
+            );
+            return Ok(None);
+        }
+        let identity = self.workspace_tidied_identity(&i)?;
+        let cwd = identity.cwd.clone();
+        let branch = identity.branch.as_deref();
 
         if !removed {
             let reason = detail
@@ -789,8 +1012,9 @@ impl Tx<'_> {
         }
 
         let partial_error = detail.map(str::trim).filter(|s| !s.is_empty());
-        match (project.as_ref(), branch) {
-            (Some(_), Some(branch)) if partial_error.is_some() => {
+        let has_repo = !identity.repo.is_empty();
+        match (has_repo, branch) {
+            (true, Some(branch)) if partial_error.is_some() => {
                 let err = partial_error.unwrap_or_default();
                 tracing::warn!(
                     item = item_id,
@@ -814,11 +1038,7 @@ impl Tx<'_> {
                 self.note_cleanup_once(item_id, &note)?;
                 Ok(None)
             }
-            (Some(p), Some(branch)) => Ok(Some(WorkspaceTidiedInspect {
-                cwd,
-                repo: p.path.clone(),
-                branch: branch.to_string(),
-            })),
+            (true, Some(_)) => Ok(Some(WorkspaceTidiedInspect { identity })),
             _ => {
                 tracing::info!(item = item_id, cwd = %cwd, "node removed worktree");
                 metrics::counter!(
@@ -835,19 +1055,37 @@ impl Tx<'_> {
         }
     }
 
-    /// Phase 3 of [`Core::workspace_tidied`]: re-verifies the item still exists and records the
+    /// Phase 3 of [`Core::workspace_tidied`]: re-verifies the item is still closed with the exact
+    /// same `(item_id, cycle, cwd, repo, branch)` identity captured in Phase 1 before recording the
     /// timeline note and metric from the off-lock `inspect_branch` result.
     fn apply_workspace_tidied_inspect(
         &self,
-        item_id: &str,
         inspect: &WorkspaceTidiedInspect,
         inspected: Option<(bool, Option<String>)>,
     ) -> Result<()> {
-        if self.db().item(item_id)?.is_none() {
+        let item_id = inspect.identity.item_id.as_str();
+        let Some(item) = self.db().item(item_id)? else {
+            return Ok(());
+        };
+        let current = self.workspace_tidied_identity(&item)?;
+        if !item.is_closed() || current != inspect.identity {
+            tracing::info!(
+                item = item_id,
+                expected_cycle = inspect.identity.cycle,
+                current_cycle = item.cycle,
+                current_phase = %item.phase.as_str(),
+                expected_branch = ?inspect.identity.branch,
+                current_branch = ?current.branch,
+                expected_cwd = %inspect.identity.cwd,
+                current_cwd = %current.cwd,
+                expected_repo = %inspect.identity.repo,
+                current_repo = %current.repo,
+                "discarding stale workspace_tidied inspect after item identity changed"
+            );
             return Ok(());
         }
-        let cwd = &inspect.cwd;
-        let branch = inspect.branch.as_str();
+        let cwd = &inspect.identity.cwd;
+        let branch = inspect.identity.branch.as_deref().unwrap_or_default();
         let (note, outcome, branch_label) = match inspected {
             Some((_, Some(h))) => {
                 tracing::info!(

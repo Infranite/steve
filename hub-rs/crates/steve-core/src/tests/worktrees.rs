@@ -853,3 +853,536 @@ async fn hanging_tidy_branch_backend_inspect_and_workspace_tidied_do_not_hold_co
         "expected fallback unmerged_no_sha note after inspect_branch timeout, got {rows:?}"
     );
 }
+
+struct RecordingHousekeeping {
+    inspect_entered: tokio::sync::Notify,
+    inspect_release: tokio::sync::Notify,
+    reclaim_entered: tokio::sync::Notify,
+    reclaim_release: tokio::sync::Notify,
+    pause_inspect: std::sync::atomic::AtomicBool,
+    pause_reclaim: std::sync::atomic::AtomicBool,
+    inspect_merged: std::sync::atomic::AtomicBool,
+    reclaim_requests: std::sync::Mutex<Vec<steve_node_api::DiskReclaimRequest>>,
+    reclaim_response: std::sync::Mutex<Option<steve_node_api::DiskReclaimResponse>>,
+}
+
+impl RecordingHousekeeping {
+    fn new(pause_inspect: bool, pause_reclaim: bool, inspect_merged: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inspect_entered: tokio::sync::Notify::new(),
+            inspect_release: tokio::sync::Notify::new(),
+            reclaim_entered: tokio::sync::Notify::new(),
+            reclaim_release: tokio::sync::Notify::new(),
+            pause_inspect: std::sync::atomic::AtomicBool::new(pause_inspect),
+            pause_reclaim: std::sync::atomic::AtomicBool::new(pause_reclaim),
+            inspect_merged: std::sync::atomic::AtomicBool::new(inspect_merged),
+            reclaim_requests: std::sync::Mutex::new(Vec::new()),
+            reclaim_response: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
+    async fn disk_inspect(
+        &self,
+        req: steve_node_api::DiskInspectRequest,
+    ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
+        if self.pause_inspect.load(std::sync::atomic::Ordering::SeqCst) {
+            self.inspect_entered.notify_waiters();
+            self.inspect_release.notified().await;
+        }
+        let merged = self
+            .inspect_merged
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let entries = req
+            .entries
+            .into_iter()
+            .map(|e| steve_node_api::DiskEntryMeasure {
+                item: e.item,
+                exists: true,
+                bytes: 0,
+                cache_bytes: 0,
+                caches: vec![],
+                in_use: Some(false),
+                branch_merged: Some(merged),
+                branch_head: if merged {
+                    None
+                } else {
+                    Some("deadbeef".into())
+                },
+            })
+            .collect();
+        Ok(steve_node_api::DiskInspectResponse {
+            free: None,
+            total: None,
+            git: None,
+            trash: 0,
+            entries,
+            scratch: vec![],
+            orphans: vec![],
+        })
+    }
+
+    async fn disk_reclaim(
+        &self,
+        req: steve_node_api::DiskReclaimRequest,
+    ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
+        self.reclaim_requests.lock().unwrap().push(req);
+        if self.pause_reclaim.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reclaim_entered.notify_waiters();
+            self.reclaim_release.notified().await;
+        }
+        let resp = self.reclaim_response.lock().unwrap().clone().unwrap_or(
+            steve_node_api::DiskReclaimResponse {
+                free_before: None,
+                free_after: None,
+                freed: vec![],
+                removed: vec![],
+                kept: vec![],
+                deleted_branches: vec![],
+                kept_branches: vec![],
+                branch_delete_failed: vec![],
+                absent_deleted_branches: vec![],
+                absent_branch_delete_failed: vec![],
+            },
+        );
+        Ok(resp)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclaim_revalidates_before_disk_reclaim_dropping_reopened_and_busy_items() {
+    use std::time::Duration;
+
+    let hk = RecordingHousekeeping::new(true, false, true);
+    let k = Kit::with_housekeeping(hk.clone(), |c| {
+        c.disk = DiskPolicy {
+            low: 1 << 30,
+            floor: 1 << 20,
+            idle_ms: 0,
+        };
+    });
+    {
+        let mut st = k.rt.st();
+        st.makes_worktrees = true;
+        st.binds_worktrees = true;
+    }
+
+    let (_, p) = project(&k);
+
+    // item_a: backend-owned closed worktree -> pauses reclaim in off-lock inspect_branch.
+    let item_a = k.item("done", "收尾", Some(&p));
+    let wt_a = k.core.config().worktrees.join(&item_a);
+    k.db()
+        .item_patch(
+            &item_a,
+            patch![cwd: wt_a.to_string_lossy().to_string(), branch: "steve/item-a"],
+        )
+        .unwrap();
+    let s_a = k.session(&item_a, "ended");
+    k.rt.st().node_made.insert(s_a);
+
+    // item_b: non-backend closed worktree -> queued into closed_worktrees during Lock 1.
+    let item_b = k.item("done", "收尾", Some(&p));
+    let wt_b = k.core.config().worktrees.join(&item_b);
+    k.db()
+        .item_patch(
+            &item_b,
+            patch![cwd: wt_b.to_string_lossy().to_string(), branch: "steve/item-b"],
+        )
+        .unwrap();
+
+    // item_idle: open idle worktree -> queued into idle_worktrees during Lock 1.
+    let item_idle = k.item("run", "执行", Some(&p));
+    let wt_idle = k.core.config().worktrees.join(&item_idle);
+    k.db()
+        .item_patch(
+            &item_idle,
+            patch![cwd: wt_idle.to_string_lossy().to_string(), branch: "steve/item-idle"],
+        )
+        .unwrap();
+    let s_idle = k.session(&item_idle, "idle");
+
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("reclaim entered inspect_branch for item_a");
+
+    // While reclaim is paused off lock:
+    // 1. Reopen item_b into active cycle 2.
+    let b_row = k.db().item(&item_b).unwrap().unwrap();
+    let reopened = k
+        .core
+        .lifecycle_command(
+            &item_b,
+            "new_cycle",
+            b_row.cycle,
+            b_row.cas_revision,
+            None,
+            Some("reopen during reclaim"),
+            None,
+            "me",
+        )
+        .expect("reopen item_b");
+    assert_eq!(reopened.cycle, 2);
+    assert!(!reopened.is_closed());
+    // 2. Mark item_idle's session busy.
+    k.rt.st().turning.insert(s_idle);
+
+    // Release inspect_branch and let reclaim finish.
+    hk.inspect_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), reclaim_task)
+        .await
+        .expect("reclaim joined")
+        .expect("task ok")
+        .expect("reclaim ok");
+
+    let reqs = hk.reclaim_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "expected one disk_reclaim call");
+    assert!(
+        !reqs[0].closed_worktrees.iter().any(|t| t.item == item_b),
+        "reopened active item_b must NEVER be sent in closed_worktrees: {:?}",
+        reqs[0].closed_worktrees
+    );
+    assert!(
+        !reqs[0].idle_worktrees.iter().any(|t| t.item == item_idle),
+        "now-busy item_idle must NEVER be sent in idle_worktrees: {:?}",
+        reqs[0].idle_worktrees
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tidy_branch_and_reclaim_abort_backend_dispatch_when_branch_cwd_or_repo_changes() {
+    use std::time::Duration;
+
+    // 1. tidy_branch_outcome_async: branch changes from merged -> unmerged while off lock.
+    let hk = RecordingHousekeeping::new(true, false, true);
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    {
+        let mut st = k.rt.st();
+        st.makes_worktrees = true;
+        st.binds_worktrees = true;
+    }
+    let (_, p) = project(&k);
+    let item_c = k.item("done", "收尾", Some(&p));
+    let wt_c = k.core.config().worktrees.join(&item_c);
+    k.db()
+        .item_patch(
+            &item_c,
+            patch![cwd: wt_c.to_string_lossy().to_string(), branch: "steve/merged"],
+        )
+        .unwrap();
+    let s_c = k.session(&item_c, "ended");
+    k.rt.st().node_made.insert(s_c);
+
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let item_c_id = item_c.clone();
+    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c_id).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("tidy_branch entered inspect_branch");
+
+    // Mutate branch to unmerged while inspect_branch (which will return merged=true) is in flight.
+    k.db()
+        .item_patch(&item_c, patch![branch: "steve/unmerged"])
+        .unwrap();
+    hk.inspect_release.notify_waiters();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
+        .await
+        .expect("tidy task joined")
+        .expect("task ok")
+        .expect("tidy ok");
+    assert_eq!(
+        outcome,
+        crate::worktrees::TidyOutcome::Noop,
+        "stale branch identity must abort tidy_branch cleanly as Noop"
+    );
+    assert!(
+        k.rt.st().tidies.is_empty(),
+        "must NEVER dispatch keep_branch=false after branch changed: {:?}",
+        k.rt.st().tidies
+    );
+    assert!(
+        hk.reclaim_requests.lock().unwrap().is_empty(),
+        "must NOT fall through to disk_reclaim with stale plan"
+    );
+
+    // 2. reclaim_workspaces_async: repo changes while backend candidate is in inspect_branch.
+    let p2 = k
+        .db()
+        .project_create(
+            WS,
+            "G2",
+            "",
+            &k.home().join("repo-alt").to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap()
+        .id;
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("reclaim entered inspect_branch");
+
+    // Change project binding (repo path) while inspect_branch is paused.
+    k.db()
+        .item_patch(&item_c, patch![project_id: p2.as_str()])
+        .unwrap();
+    hk.inspect_release.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(2), reclaim_task)
+        .await
+        .expect("reclaim joined")
+        .expect("task ok")
+        .expect("reclaim ok");
+    assert!(
+        k.rt.st().tidies.is_empty(),
+        "must NOT dispatch tidy after repo changed"
+    );
+    let reqs = hk.reclaim_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0].closed_worktrees.iter().any(|t| t.item == item_c),
+        "changed backend candidate must NOT fall back into closed_worktrees"
+    );
+    drop(reqs);
+
+    // 3. tidy_branch_outcome_async: cwd changes while backend candidate is in inspect_branch.
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let item_c_id = item_c.clone();
+    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c_id).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("tidy_branch entered inspect_branch for cwd test");
+
+    let alt_wt = k.core.config().worktrees.join(format!("{item_c}-alt"));
+    k.db()
+        .item_patch(&item_c, patch![cwd: alt_wt.to_string_lossy().to_string()])
+        .unwrap();
+    hk.inspect_release.notify_waiters();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
+        .await
+        .expect("tidy_branch cwd task joined")
+        .expect("task ok")
+        .expect("tidy ok");
+    assert_eq!(
+        outcome,
+        crate::worktrees::TidyOutcome::Noop,
+        "stale cwd identity must abort tidy_branch cleanly as Noop"
+    );
+    assert!(
+        k.rt.st().tidies.is_empty(),
+        "must NOT dispatch tidy after cwd changed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
+    use std::time::Duration;
+
+    // 1. workspace_tidied_async: item reopened to cycle 2 while inspect_branch is paused.
+    let hk = RecordingHousekeeping::new(true, true, true);
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    let (_, p) = project(&k);
+
+    let item_d = k.item("done", "收尾", Some(&p));
+    let wt_d = k.core.config().worktrees.join(&item_d);
+    k.db()
+        .item_patch(
+            &item_d,
+            patch![cwd: wt_d.to_string_lossy().to_string(), branch: "steve/item-d"],
+        )
+        .unwrap();
+
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let item_d_id = item_d.clone();
+    let tidied_task =
+        tokio::spawn(async move { core.workspace_tidied_async(&item_d_id, true, None).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("workspace_tidied entered inspect_branch");
+
+    let d_row = k.db().item(&item_d).unwrap().unwrap();
+    let d_reopened = k
+        .core
+        .lifecycle_command(
+            &item_d,
+            "new_cycle",
+            d_row.cycle,
+            d_row.cas_revision,
+            None,
+            Some("reopen during workspace_tidied"),
+            None,
+            "me",
+        )
+        .expect("reopen item_d");
+    assert_eq!(d_reopened.cycle, 2);
+
+    hk.inspect_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), tidied_task)
+        .await
+        .expect("workspace_tidied joined")
+        .expect("task ok")
+        .expect("workspace_tidied ok");
+
+    let tl_d = k.db().timeline(&item_d).unwrap();
+    assert!(
+        !tl_d.iter().any(|e| e
+            .code
+            .as_deref()
+            .is_some_and(|c| c.starts_with("core.worktree."))),
+        "stale cycle-1 workspace_tidied must not pollute cycle-2 timeline: {tl_d:?}"
+    );
+
+    // 2. tidy_branch_outcome_async: item reopened to cycle 2 while disk_reclaim is paused.
+    let item_e = k.item("done", "收尾", Some(&p));
+    let wt_e = k.core.config().worktrees.join(&item_e);
+    k.db()
+        .item_patch(
+            &item_e,
+            patch![cwd: wt_e.to_string_lossy().to_string(), branch: "steve/item-e"],
+        )
+        .unwrap();
+    *hk.reclaim_response.lock().unwrap() = Some(steve_node_api::DiskReclaimResponse {
+        free_before: None,
+        free_after: None,
+        freed: vec![steve_node_api::DiskFreed {
+            item: item_e.clone(),
+            caches: vec!["target".into()],
+            bytes: 1024,
+        }],
+        removed: vec![item_e.clone()],
+        kept: vec![],
+        deleted_branches: vec![(item_e.clone(), "steve/item-e".into())],
+        kept_branches: vec![],
+        branch_delete_failed: vec![],
+        absent_deleted_branches: vec![],
+        absent_branch_delete_failed: vec![],
+    });
+
+    let entered = hk.reclaim_entered.notified();
+    let core = k.core.clone();
+    let item_e_id = item_e.clone();
+    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&item_e_id).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("tidy_branch entered disk_reclaim");
+
+    let e_row = k.db().item(&item_e).unwrap().unwrap();
+    let e_reopened = k
+        .core
+        .lifecycle_command(
+            &item_e,
+            "new_cycle",
+            e_row.cycle,
+            e_row.cas_revision,
+            None,
+            Some("reopen during disk_reclaim"),
+            None,
+            "me",
+        )
+        .expect("reopen item_e");
+    assert_eq!(e_reopened.cycle, 2);
+
+    hk.reclaim_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), tidy_task)
+        .await
+        .expect("tidy_branch joined")
+        .expect("task ok")
+        .expect("tidy_branch ok");
+
+    let tl_e = k.db().timeline(&item_e).unwrap();
+    assert!(
+        !tl_e.iter().any(|e| e
+            .code
+            .as_deref()
+            .is_some_and(|c| c.starts_with("core.worktree."))),
+        "stale cycle-1 tidy_branch reclaim must not pollute cycle-2 timeline: {tl_e:?}"
+    );
+    assert!(
+        !tl_e.iter().any(|e| e.text.contains("回收了可重建的缓存")),
+        "stale cycle-1 cache freed note must not pollute cycle-2 timeline: {tl_e:?}"
+    );
+
+    // 3. reclaim_workspaces_async: item reopened to cycle 2 while final disk_reclaim is paused.
+    let item_f = k.item("done", "收尾", Some(&p));
+    let wt_f = k.core.config().worktrees.join(&item_f);
+    k.db()
+        .item_patch(
+            &item_f,
+            patch![cwd: wt_f.to_string_lossy().to_string(), branch: "steve/item-f"],
+        )
+        .unwrap();
+    *hk.reclaim_response.lock().unwrap() = Some(steve_node_api::DiskReclaimResponse {
+        free_before: None,
+        free_after: None,
+        freed: vec![steve_node_api::DiskFreed {
+            item: item_f.clone(),
+            caches: vec!["target".into()],
+            bytes: 2048,
+        }],
+        removed: vec![item_f.clone()],
+        kept: vec![],
+        deleted_branches: vec![(item_f.clone(), "steve/item-f".into())],
+        kept_branches: vec![],
+        branch_delete_failed: vec![],
+        absent_deleted_branches: vec![],
+        absent_branch_delete_failed: vec![],
+    });
+
+    let entered = hk.reclaim_entered.notified();
+    let core = k.core.clone();
+    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("reclaim_workspaces entered disk_reclaim");
+
+    let f_row = k.db().item(&item_f).unwrap().unwrap();
+    let f_reopened = k
+        .core
+        .lifecycle_command(
+            &item_f,
+            "new_cycle",
+            f_row.cycle,
+            f_row.cas_revision,
+            None,
+            Some("reopen during reclaim_workspaces disk_reclaim"),
+            None,
+            "me",
+        )
+        .expect("reopen item_f");
+    assert_eq!(f_reopened.cycle, 2);
+
+    hk.reclaim_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), reclaim_task)
+        .await
+        .expect("reclaim_workspaces joined")
+        .expect("task ok")
+        .expect("reclaim_workspaces ok");
+
+    let tl_f = k.db().timeline(&item_f).unwrap();
+    assert!(
+        !tl_f.iter().any(|e| e
+            .code
+            .as_deref()
+            .is_some_and(|c| c.starts_with("core.worktree."))),
+        "stale cycle-1 reclaim_workspaces outcome must not pollute cycle-2 timeline: {tl_f:?}"
+    );
+    assert!(
+        !tl_f.iter().any(|e| e.text.contains("回收了可重建的缓存")),
+        "stale cycle-1 reclaim_workspaces cache note must not pollute cycle-2 timeline: {tl_f:?}"
+    );
+}

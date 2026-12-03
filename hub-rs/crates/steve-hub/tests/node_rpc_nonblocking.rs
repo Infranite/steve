@@ -464,23 +464,30 @@ async fn hanging_housekeeping_rpcs_do_not_stall_snapshot_or_ws_heartbeat() {
             .expect("tidy_branch ok");
     }
 
-    // 2. Core::workspace_tidied (HubHost::workspace_changed path) hangs on inspect_branch off lock.
+    // 2. Core::workspace_tidied_async (production HubHost::workspace_changed Tidied path) hangs
+    //    on inspect_branch natively off lock and off blocking threads.
     {
         let entered = hk.inspect_entered.notified();
         let core = env.domain.core.clone();
         let id = item_tidied.clone();
-        let task = tokio::task::spawn_blocking(move || core.workspace_tidied(&id, true, None));
+        let task = tokio::spawn(async move { core.workspace_tidied_async(&id, true, None).await });
         tokio::time::timeout(Duration::from_secs(2), entered)
             .await
-            .expect("workspace_tidied entered disk_inspect");
-        env.assert_responsive_during("workspace_tidied", &ws_node, &ws_conn, ws_gen, HOLD_WINDOW)
-            .await;
+            .expect("workspace_tidied_async entered disk_inspect");
+        env.assert_responsive_during(
+            "workspace_tidied_async",
+            &ws_node,
+            &ws_conn,
+            ws_gen,
+            HOLD_WINDOW,
+        )
+        .await;
         hk.inspect_release.notify_waiters();
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .expect("workspace_tidied joined")
+            .expect("workspace_tidied_async joined")
             .expect("task ok")
-            .expect("workspace_tidied ok");
+            .expect("workspace_tidied_async ok");
     }
 
     // 3. GET /api/system/workspaces (disk_report) hangs without stalling snapshot or WS heartbeats.
@@ -645,13 +652,23 @@ async fn hanging_remote_node_git_rpc_over_ws_does_not_stall_snapshot_or_ws_heart
     .expect("bind session to hung node");
     rt.prompt(&session.id, "prepare workspace", "me", &[])
         .expect("prompt to trigger workspace prepare");
-    eventually_sync("session workspace bound on hung node", || {
-        env.store
-            .read(|r| steve_store::node_sessions::placements::latest_bound(r, &item.id))
-            .ok()
-            .flatten()
-            .is_some()
-    })
+    eventually_sync(
+        "session workspace bound and prompt settled on hung node",
+        || {
+            let bound = env
+                .store
+                .read(|r| steve_store::node_sessions::placements::latest_bound(r, &item.id))
+                .ok()
+                .flatten()
+                .is_some();
+            let settled = db
+                .item(&item.id)
+                .ok()
+                .flatten()
+                .is_some_and(|i| i.cas_revision >= 2);
+            bound && settled
+        },
+    )
     .await;
 
     // Configure git_gather_timeout slightly above HOLD_WINDOW so we verify BOTH responsiveness
@@ -663,18 +680,39 @@ async fn hanging_remote_node_git_rpc_over_ws_does_not_stall_snapshot_or_ws_heart
         git_timeout,
     );
 
+    // Send a real HTTP POST /api/items/{id}/lifecycle (command = "finish") so the full production
+    // request path (`api/items.rs` -> `wire/core.rs::lifecycle_command` -> `Core::git_before_async`
+    // -> remote Node WS `GIT_INSPECT`) is exercised while the Node link hangs.
+    let live_item = db.item(&item.id).expect("read item").expect("item exists");
     let entered = git_entered.notified();
-    let core = env.domain.core.clone();
-    let item_id = item.id.clone();
+    let http = env.http.clone();
+    let url = format!("{}/api/items/{}/lifecycle", env.base, item.id);
+    let cookie = env.cookie.clone();
+    let body = json!({
+        "command": "finish",
+        "expected_cycle": live_item.cycle,
+        "expected_revision": live_item.cas_revision,
+    });
     let started = Instant::now();
-    let git_task = tokio::spawn(async move { core.git_before_async(&item_id).await });
+    let git_req = tokio::spawn(async move {
+        let r = http
+            .post(url)
+            .header("cookie", cookie)
+            .json(&body)
+            .send()
+            .await
+            .expect("lifecycle finish req");
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        (status, text)
+    });
 
     tokio::time::timeout(Duration::from_secs(3), entered)
         .await
-        .expect("git_before_async sent real GIT_INSPECT over WebSocket");
+        .expect("POST /api/items/:id/lifecycle sent real GIT_INSPECT over WebSocket");
 
     env.assert_responsive_during(
-        "git_before_async over WS",
+        "POST /api/items/:id/lifecycle (git_before_async over WS)",
         &healthy_id,
         &healthy_conn,
         healthy_gen,
@@ -682,13 +720,17 @@ async fn hanging_remote_node_git_rpc_over_ws_does_not_stall_snapshot_or_ws_heart
     )
     .await;
 
-    tokio::time::timeout(Duration::from_secs(2), git_task)
+    let (status, resp_body) = tokio::time::timeout(Duration::from_secs(2), git_req)
         .await
-        .expect("git_before_async timed out cleanly at git_gather_timeout")
+        .expect("lifecycle finish timed out cleanly at git_gather_timeout")
         .expect("task ok");
+    assert_eq!(
+        status, 200,
+        "expected 200 after bounded git timeout on finish: {resp_body}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "git_before_async took {:?}",
+        "POST /api/items/:id/lifecycle took {:?}",
         started.elapsed()
     );
 }
