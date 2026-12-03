@@ -105,6 +105,7 @@ export default {
     hover: "{{name}} · {{kind}}",
     disambiguated: "{{name}}（{{extra}}）",
     delegatedApproval: "替我审批",
+    preauthorizedApproval: "预授权",
   },
   imageViewer: {
     zoomIn: "放大",

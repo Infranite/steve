@@ -1,14 +1,21 @@
 //! Workspace permission policy is a workspace-scoped CAS, independent of Bot and item settings.
 
 use sea_query::{Expr, ExprTrait, OnConflict, Query};
-use steve_types::{ApprovalMode, ApprovalPolicy, AutonomyEvent};
+use steve_types::{ApprovalMode, ApprovalPolicy, AutonomyEvent, RoutinePreauthorizations};
 
 use crate::{Members, Read, Result, StoreError, W};
 
 pub fn policy(r: &mut impl Read, ws: &str) -> Result<ApprovalPolicy> {
     Ok(r.one(
         Query::select()
-            .columns(["mode", "revision", "actor"])
+            .columns([
+                "mode",
+                "revision",
+                "actor",
+                "preauth_public_repo_push",
+                "preauth_plugin_repo_merge",
+                "preauth_plugin_install",
+            ])
             .from("approval_policies")
             .and_where(Expr::col("workspace_id").eq(ws)),
         |r| {
@@ -17,6 +24,11 @@ pub fn policy(r: &mut impl Read, ws: &str) -> Result<ApprovalPolicy> {
                 .ok_or_else(|| StoreError::Conflict("invalid stored permission mode".into()))?;
             Ok(ApprovalPolicy {
                 mode,
+                preauthorized: RoutinePreauthorizations {
+                    public_repo_push: r.get::<i64>(3)? != 0,
+                    plugin_repo_merge: r.get::<i64>(4)? != 0,
+                    plugin_install: r.get::<i64>(5)? != 0,
+                },
                 revision: r.get(1)?,
                 actor: Some(r.get::<String>(2)?.into()),
             })
@@ -35,6 +47,7 @@ pub fn set(
     actor: &str,
     expected: i64,
     mode: ApprovalMode,
+    preauthorized: RoutinePreauthorizations,
 ) -> Result<ApprovalPolicy> {
     if !owner(w, ws, actor)? {
         return Err(StoreError::Rejected(
@@ -47,27 +60,46 @@ pub fn set(
             "permission policy changed; reload before updating".into(),
         ));
     }
-    if before.mode == mode {
+    if before.mode == mode && before.preauthorized == preauthorized {
         return Ok(before);
     }
     let next = ApprovalPolicy {
         mode,
+        preauthorized: preauthorized.clone(),
         revision: expected + 1,
         actor: Some(actor.into()),
     };
     w.exec(
         Query::insert()
             .into_table("approval_policies")
-            .columns(["workspace_id", "mode", "revision", "actor"])
+            .columns([
+                "workspace_id",
+                "mode",
+                "revision",
+                "actor",
+                "preauth_public_repo_push",
+                "preauth_plugin_repo_merge",
+                "preauth_plugin_install",
+            ])
             .values_panic([
                 ws.into(),
                 mode.as_str().into(),
                 next.revision.into(),
                 actor.into(),
+                i64::from(preauthorized.public_repo_push).into(),
+                i64::from(preauthorized.plugin_repo_merge).into(),
+                i64::from(preauthorized.plugin_install).into(),
             ])
             .on_conflict(
                 OnConflict::column("workspace_id")
-                    .update_columns(["mode", "revision", "actor"])
+                    .update_columns([
+                        "mode",
+                        "revision",
+                        "actor",
+                        "preauth_public_repo_push",
+                        "preauth_plugin_repo_merge",
+                        "preauth_plugin_install",
+                    ])
                     .to_owned(),
             ),
     )?;

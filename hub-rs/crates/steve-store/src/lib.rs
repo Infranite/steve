@@ -44,6 +44,7 @@ pub use contract::delegated_approval;
 pub use contract::feishu_registration;
 pub use contract::notifications as notification_repo;
 pub use contract::notify;
+pub use contract::plugin_install_effects;
 pub use contract::reply_basis;
 pub use contract::{
     Accounts, AuthSessions, ConnRow, ConnectionBrief, HealthState, MatchRule, MatchRules, NewParty,

@@ -33,6 +33,7 @@ export type ActorResolveContext = {
   fallbackName?: string
   systemName?: string
   delegatedApprovalName?: string
+  preauthorizedApprovalName?: string
 }
 
 const SAFE_URL = /^(https?:\/\/|\/|data:image\/)/i
@@ -143,6 +144,14 @@ export function resolveActor(rawId: string | null | undefined, ctx: ActorResolve
       id,
       seed: id,
       name: ctx.names?.[id] || ctx.delegatedApprovalName || systemLabel,
+    }
+  }
+  if (id === "steve:preauthorized") {
+    return {
+      kind: "system",
+      id,
+      seed: id,
+      name: ctx.names?.[id] || ctx.preauthorizedApprovalName || systemLabel,
     }
   }
   return { kind: "system", id, name: ctx.names?.[id] || ctx.fallbackName || id }

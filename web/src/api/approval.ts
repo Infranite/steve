@@ -7,6 +7,8 @@ import type {
   DelegatedApprovalOutcome,
   DelegatedApprovalView,
   PermissionPolicyView,
+  PreauthorizedActionClass,
+  RoutinePreauthorizations,
   SessionPermissionView,
 } from "@/gen"
 
@@ -17,6 +19,8 @@ export type {
   DelegatedApprovalOutcome,
   DelegatedApprovalView,
   PermissionPolicyView,
+  PreauthorizedActionClass,
+  RoutinePreauthorizations,
   SessionPermissionView,
 }
 
@@ -24,6 +28,8 @@ export const approvalApi = {
   getPolicy: (signal?: AbortSignal) => modReq<PermissionPolicyView>("GET", "/permission-policy", undefined, signal),
   setPolicy: (mode: ApprovalMode, revision: number, confirmed = false) =>
     modReq<PermissionPolicyView>("PUT", "/permission-policy", { mode, revision, ...(confirmed ? { confirmed: true } : {}) }),
+  setPreauthorized: (preauthorized: RoutinePreauthorizations, revision: number) =>
+    modReq<PermissionPolicyView>("PUT", "/permission-policy", { preauthorized, revision }),
   getDelegated: (signal?: AbortSignal) =>
     modReq<DelegatedApprovalView>("GET", "/permission-policy/delegated", undefined, signal),
   setDelegated: (body: {

@@ -1674,6 +1674,66 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
     }
 
+    // 19. plugin_install (module)
+    {
+        covered_modules.insert("plugin_install".into());
+        let d = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "plugin_install".into(),
+                subject_id: "library/echo".into(),
+                item_id: Some(item_id.clone()),
+                question: String::new(),
+                draft: Some(json!({"store": "library", "plugin": "echo"}).to_string()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "bot".into(),
+                question_template: Some(steve_types::DecisionPrompt::InstallPlugin {
+                    store: "library".into(),
+                    plugin: "echo".into(),
+                    version: None,
+                }),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:plugin_install:1".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        // Non-owner cannot approve plugin installation.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &member,
+            &d.id,
+            d.revision,
+            "yes",
+            "",
+            "plugin_install non-owner",
+        );
+        // Invalid choice is refused cleanly.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            d.revision,
+            "bogus",
+            "",
+            "plugin_install invalid",
+        );
+        // Owner can reject cleanly; replay and conflicting choice behave canonically.
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            "no",
+            "yes",
+            "plugin_install",
+        );
+    }
+
     assert_eq!(
         covered_modules, registered,
         "every registered module decision subject must have a contract test"
