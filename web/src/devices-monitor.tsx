@@ -21,6 +21,7 @@ import {
 import { cn } from "cn"
 import { HubError } from "@/api"
 import { systemApi } from "@/api/system"
+import type { HealthWatchSnapshot } from "@/gen/HealthWatchSnapshot"
 import { KpiChart } from "@/components/affect/kpi-chart-clean"
 import { EmptyState } from "@/components/affect/empty-state-clean"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
@@ -60,6 +61,7 @@ import {
 import { useT } from "@/i18n"
 import { date, longDur, msDur } from "@/i18n/format"
 import { Meter, type Tone } from "@/panel"
+import { st } from "@/store"
 import { Notice, go } from "@/ui"
 
 const POLL_MS = 60_000
@@ -153,6 +155,9 @@ export function MonitorTab() {
   const { views, health: defaultHealth, replaceHealth } = useDevices()
   const [win, setWin] = useState<HealthWindow>("15m")
   const [data, setData] = useState<HubHealth | null>(() => defaultHealth)
+  const [watchSnap, setWatchSnap] = useState<HealthWatchSnapshot | null>(null)
+  const [watchBusy, setWatchBusy] = useState(false)
+  const [watchError, setWatchError] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [forbidden, setForbidden] = useState(false)
@@ -165,12 +170,23 @@ export function MonitorTab() {
   }, [win, defaultHealth, data])
 
   const load = useCallback(async (target: HealthWindow) => {
+    if (!st.owner) {
+      setForbidden(true)
+      setData(null)
+      setWatchSnap(null)
+      setError("")
+      return
+    }
     const seq = ++seqRef.current
     setBusy(true)
     try {
-      const next = await systemApi.health(target)
+      const [next, hw] = await Promise.all([
+        systemApi.health(target),
+        systemApi.healthWatch().catch(() => null),
+      ])
       if (seq !== seqRef.current) return
       setData(next)
+      if (hw) setWatchSnap(hw)
       if (target === "15m") replaceHealth(next)
       setError("")
       setForbidden(false)
@@ -187,6 +203,19 @@ export function MonitorTab() {
       if (seq === seqRef.current) setBusy(false)
     }
   }, [replaceHealth])
+
+  const runHealthWatchNow = useCallback(async () => {
+    setWatchBusy(true)
+    setWatchError("")
+    try {
+      const next = await systemApi.checkHealthWatch()
+      setWatchSnap(next)
+    } catch (e) {
+      setWatchError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setWatchBusy(false)
+    }
+  }, [])
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -406,6 +435,136 @@ export function MonitorTab() {
               )
             })}
           </div>
+        </DCard>
+      )}
+
+      {/* 2b. Automatic Reclaim Audit Trail (B-24 Class ⑤: who / what / why) */}
+      {watchSnap && (
+        <DCard
+          icon={<ShieldCheckIcon />}
+          title={t("devices:monitor.reclaimAudit.title")}
+          sub={t("devices:monitor.reclaimAudit.sub")}
+          action={(
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={watchBusy}
+              onClick={() => void runHealthWatchNow()}
+              data-monitor-reclaim-recheck
+            >
+              <RefreshCwIcon className={cn("size-3.5", watchBusy && "animate-spin")} />
+              {t("devices:monitor.reclaimAudit.recheck")}
+            </Button>
+          )}
+          data-monitor-reclaim-audit
+        >
+          {watchError && (
+            <div className="border-t border-border/70 px-5 py-3">
+              <Notice role="alert" tone="attention" data-monitor-reclaim-error>
+                {watchError}
+              </Notice>
+            </div>
+          )}
+          {watchSnap.recent_reclaims.length === 0 ? (
+            <div className="px-5 pb-5">
+              <EmptyState bare icon={<ShieldCheckIcon />} title={t("devices:monitor.reclaimAudit.empty")} />
+            </div>
+          ) : (
+            <>
+              <div className="hidden overflow-x-auto border-t border-border/70 sm:block">
+                <table className="w-full border-collapse text-left type-callout">
+                  <thead>
+                    <tr className="border-b border-border/70 type-footnote text-muted-foreground">
+                      <th className="py-2.5 pl-5 pr-3 font-medium">{t("devices:monitor.reclaimAudit.colTime")}</th>
+                      <th className="px-3 py-2.5 font-medium">{t("devices:monitor.reclaimAudit.colWho")}</th>
+                      <th className="px-3 py-2.5 font-medium">{t("devices:monitor.reclaimAudit.colWhat")}</th>
+                      <th className="px-3 py-2.5 font-medium">{t("devices:monitor.reclaimAudit.colWhy")}</th>
+                      <th className="py-2.5 pl-3 pr-5 text-right font-medium">{t("devices:monitor.reclaimAudit.colOutcome")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/50">
+                    {watchSnap.recent_reclaims.map((rec) => {
+                      const who = rec.actor === "hub.health_watch"
+                        ? t("devices:monitor.reclaimAudit.actorHealthWatch")
+                        : rec.actor
+                      return (
+                        <tr key={rec.id} data-reclaim-audit-row={rec.id}>
+                          <td className="whitespace-nowrap py-2.5 pl-5 pr-3 type-footnote tabular-nums text-muted-foreground">
+                            {date(rec.reclaimed_at, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-foreground">{who}</td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Chip>{t(`devices:monitor.reclaimAudit.kind.${rec.kind}`)}</Chip>
+                              {rec.pgid != null && <span className="font-mono text-xs text-muted-foreground">PGID {rec.pgid}</span>}
+                              <span className="max-w-xs truncate font-mono text-xs text-foreground" title={rec.target}>{rec.target}</span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-foreground">{t(`devices:monitor.reclaimAudit.reason.${rec.reason}`)}</span>
+                              {rec.item_id && (
+                                <button
+                                  type="button"
+                                  className="font-mono text-xs text-blue hover:underline"
+                                  onClick={() => go(`#/items/${encodeURIComponent(rec.item_id!)}`)}
+                                >
+                                  {rec.item_id}
+                                </button>
+                              )}
+                            </div>
+                            {rec.error && <p className="mt-0.5 text-xs text-destructive">{rec.error}</p>}
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 pl-3 pr-5 text-right">
+                            <Badge tone={rec.outcome === "reclaimed" ? "success" : "danger"} size="sm" dot>
+                              {t(`devices:monitor.reclaimAudit.outcome.${rec.outcome}`)}
+                            </Badge>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="divide-y divide-border/70 border-t border-border/70 sm:hidden">
+                {watchSnap.recent_reclaims.map((rec) => {
+                  const who = rec.actor === "hub.health_watch"
+                    ? t("devices:monitor.reclaimAudit.actorHealthWatch")
+                    : rec.actor
+                  return (
+                    <div key={rec.id} className="flex flex-col gap-1.5 px-5 py-3" data-reclaim-audit-card={rec.id}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="type-footnote tabular-nums text-muted-foreground">
+                          {who} · {date(rec.reclaimed_at, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                        </span>
+                        <Badge tone={rec.outcome === "reclaimed" ? "success" : "danger"} size="sm" dot>
+                          {t(`devices:monitor.reclaimAudit.outcome.${rec.outcome}`)}
+                        </Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Chip>{t(`devices:monitor.reclaimAudit.kind.${rec.kind}`)}</Chip>
+                        {rec.pgid != null && <span className="font-mono text-xs text-muted-foreground">PGID {rec.pgid}</span>}
+                        <span className="min-w-0 truncate font-mono text-xs text-foreground">{rec.target}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
+                        <span>{t(`devices:monitor.reclaimAudit.reason.${rec.reason}`)}</span>
+                        {rec.item_id && (
+                          <button
+                            type="button"
+                            className="font-mono text-xs text-blue hover:underline"
+                            onClick={() => go(`#/items/${encodeURIComponent(rec.item_id!)}`)}
+                          >
+                            {rec.item_id}
+                          </button>
+                        )}
+                      </div>
+                      {rec.error && <p className="text-xs text-destructive">{rec.error}</p>}
+                    </div>
+                  )
+                })}
+              </div>
+            </>
+          )}
         </DCard>
       )}
 

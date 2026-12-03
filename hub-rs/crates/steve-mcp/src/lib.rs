@@ -82,6 +82,8 @@ pub struct FileDeliveryArgs {
 pub struct AskHint {
     pub recommended: Option<String>,
     pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_fault_key: Option<String>,
 }
 
 /// A check the agent ran (`steve_deliver`).
@@ -132,6 +134,7 @@ pub trait Backend: Send + Sync + 'static {
         s: &Self::Session,
         action: String,
         detail: String,
+        health_fault_key: Option<String>,
     ) -> impl Future<Output = Result<(), ToolError>> + Send;
 
     /// `unfinished`: plan steps (exact text) the agent deliberately left open; absent when not sent.
@@ -246,11 +249,15 @@ struct AskArgs {
     recommended: Option<String>,
     #[serde(default)]
     why: Option<String>,
+    #[serde(default)]
+    health_fault_key: Option<String>,
 }
 #[derive(Deserialize)]
 struct ApprovalArgs {
     action: String,
     detail: String,
+    #[serde(default)]
+    health_fault_key: Option<String>,
 }
 #[derive(Deserialize)]
 struct DeliverArgs {
@@ -300,6 +307,7 @@ pub async fn run<B: Backend>(
             let hint = AskHint {
                 recommended: a.recommended,
                 why: a.why,
+                health_fault_key: a.health_fault_key,
             };
             b.ask(s, a.question, a.options, hint)
                 .await
@@ -307,7 +315,7 @@ pub async fn run<B: Backend>(
         }
         tools::REQUEST_APPROVAL => {
             let a: ApprovalArgs = parse(args)?;
-            b.request_approval(s, a.action, a.detail)
+            b.request_approval(s, a.action, a.detail, a.health_fault_key)
                 .await
                 .map(|_| format!("Approval requested. {END}"))
         }

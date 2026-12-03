@@ -3299,3 +3299,140 @@ fn migration_158_upgrades_subscribed_calendars_and_adds_color_set() {
     assert_eq!(updated.color.as_deref(), Some("#10b981"));
     assert!(updated.color_set);
 }
+
+#[test]
+fn migration_163_adds_decision_kind_and_indexes_memory_entries() {
+    let before = db::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("CREATE TABLE memory_entries_new"))
+        .expect("163.sql registered");
+    let (_dir, path) = at_version(before);
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "INSERT INTO kb_sources (id, workspace_id, kind, name, config, visibility, level, role, write_mode, created_by, created, updated)
+             VALUES ('ks_mem', 'default', 'folder', 'Context', '{}', 'private', 'reasoning', 'memory', 'direct_write', 'u1', 1, 1);
+             INSERT INTO memory_entries (id, workspace_id, source_id, rel_path, block_anchor, content_sha256, kind, created_at, updated_at)
+             VALUES ('me_old', 'default', 'ks_mem', 'me.md', 'blk_1', 'sha1', 'rule', 1, 1);
+             INSERT INTO memory_evidence (id, workspace_id, entry_id, origin_kind, episode_key, created_at)
+             VALUES ('mev_old', 'default', 'me_old', 'chat', 'chat:1', 1);
+             INSERT INTO observations (id, workspace_id, kind, target_rel_path, proposed_text, content_sha256, origin_class, source_tier, created_at, updated_at, expires_at)
+             VALUES ('obs_old', 'default', 'fact', 'people/a.md', 'fact', 'sha2', 'implicit_pattern', 1, 1, 1, 9999);
+             INSERT INTO mems (id, workspace_id, kind, text, source_type, writer, created_by, created, updated)
+             VALUES ('mm_old', 'default', 'fact', 'legacy', 'me', 'me', 'u1', 1, 1);
+             INSERT INTO mem_about (mem_id, workspace_id, object_type, object_id)
+             VALUES ('mm_old', 'default', 'party', 'ct_1');
+             INSERT INTO mem_ranges (mem_id, workspace_id, conv, first_id, last_id, first_at, last_at)
+             VALUES ('mm_old', 'default', 'space:s1', 'm1', 'm2', 10, 20);",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
+
+    store
+        .write(|tx| {
+            let entry = steve_store::knowledge::MemoryEntries(tx).insert(
+                &steve_store::knowledge::NewMemoryEntry {
+                    id: Some("me_dec"),
+                    workspace_id: "default",
+                    source_id: "ks_mem",
+                    doc_id: None,
+                    rel_path: "projects/p1.md",
+                    block_anchor: "blk_dec",
+                    obsidian_id: None,
+                    heading_path: "Decisions",
+                    line_start: 5,
+                    line_end: 5,
+                    content_sha256: "sha_dec",
+                    simhash: 0,
+                    bigram_fingerprint: "",
+                    kind: steve_store::knowledge::MemoryKind::Decision,
+                    subject_type: "project",
+                    subject_id: "p1",
+                    scope_hint: "architecture",
+                    confidence_tier: steve_store::knowledge::ConfidenceTier::Verified,
+                    origin_class: steve_store::knowledge::OriginClass::OwnerExplicit,
+                    source_tier: steve_store::knowledge::SourceTrustTier::Tier1Owner,
+                    episode_count: 1,
+                    correction_count: 0,
+                    has_conflict: false,
+                    level: steve_store::base::Level::Reasoning,
+                    visibility: &steve_store::base::Visibility::Private,
+                    pinned: false,
+                    status: steve_store::knowledge::EntryStatus::Active,
+                    verified_at: Some(100),
+                    created_by: "u1",
+                    now: 100,
+                },
+            )?;
+            assert_eq!(entry.kind, steve_store::knowledge::MemoryKind::Decision);
+
+            let obs = steve_store::knowledge::Observations(tx).insert(
+                &steve_store::knowledge::NewObservation {
+                    workspace_id: "default",
+                    kind: steve_store::knowledge::MemoryKind::Decision,
+                    subject_type: "project",
+                    subject_id: "p1",
+                    scope_hint: "architecture",
+                    target_rel_path: "projects/p1.md",
+                    proposed_text: "Use WAL mode for SQLite",
+                    why: "Durability",
+                    content_sha256: "sha_obs_dec",
+                    simhash: 0,
+                    bigram_fingerprint: "",
+                    origin_class: steve_store::knowledge::OriginClass::ImplicitPattern,
+                    source_tier: steve_store::knowledge::SourceTrustTier::Tier2Indirect,
+                    episode_key: "ep:1",
+                    evidence: steve_store::knowledge::ObservationEvidenceRef {
+                        origin_kind: "digest".into(),
+                        origin_id: "pkt_1".into(),
+                        origin_label: "space:s1".into(),
+                        episode_key: "ep:1".into(),
+                        quote_hash: "qh".into(),
+                    },
+                    level: steve_store::base::Level::Reasoning,
+                    visibility: &steve_store::base::Visibility::Private,
+                    created_by: "u1",
+                    now: 100,
+                    expires_at: 9999,
+                },
+            )?;
+            assert_eq!(obs.kind, steve_store::knowledge::MemoryKind::Decision);
+
+            // `MemoryIndex` now indexes file-backed `me_*` entries without FK failure.
+            assert!(tx.memory_index().exists("default", "me_dec")?);
+            let range = steve_store::MemoryRange {
+                conv: "space:s1".into(),
+                first_id: "m10".into(),
+                last_id: "m12".into(),
+                first_at: 100,
+                last_at: 120,
+            };
+            let added = tx.memory_index().add(
+                "default",
+                "me_dec",
+                vec![("space".into(), "s1".into())],
+                Some(&range),
+                Some("pkt_1"),
+                200,
+            )?;
+            assert_eq!(added.about.len(), 1);
+            assert!(added.range.is_some());
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    store
+        .fixture_read(|c| {
+            assert_eq!(count(c, "SELECT count(*) FROM pragma_foreign_key_check"), 0);
+            assert_eq!(count(c, "SELECT count(*) FROM memory_entries"), 2);
+            assert_eq!(count(c, "SELECT count(*) FROM memory_evidence"), 1);
+            assert_eq!(count(c, "SELECT count(*) FROM observations"), 2);
+            assert_eq!(count(c, "SELECT count(*) FROM mem_about"), 2);
+            assert_eq!(count(c, "SELECT count(*) FROM mem_ranges"), 2);
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+}

@@ -118,7 +118,7 @@ export const LEVEL_DOT: Record<string, string> = { public: "done", conclusion: "
 export const VIS: [string, string][] = lazy([() => ["private", t("api:vis.private")], () => ["workspace", t("api:vis.workspace")]])
 export const visLabel = (v: string) => VIS.find((x) => x[0] === v)?.[1] ?? (v.startsWith("team:") ? t("api:vis.team") : v.startsWith("space:") ? t("api:vis.space") : v)
 export const MEM_KINDS: [string, string][] = lazy([
-  () => ["fact", t("api:memKind.fact")], () => ["preference", t("api:memKind.preference")], () => ["rule", t("api:memKind.rule")], () => ["event", t("api:memKind.event")], () => ["summary", t("api:memKind.summary")],
+  () => ["fact", t("api:memKind.fact")], () => ["decision", t("api:memKind.decision")], () => ["preference", t("api:memKind.preference")], () => ["rule", t("api:memKind.rule")], () => ["event", t("api:memKind.event")], () => ["summary", t("api:memKind.summary")],
 ])
 export const memKind = (k: string) => MEM_KINDS.find((x) => x[0] === k)?.[1] ?? k
 export const LONG_TERM = ["preference", "rule"]

@@ -132,6 +132,7 @@ pub(crate) fn measure(roots: &[Root], sessions: u32) -> NodeVitals {
                     free: space.free,
                     total: space.total,
                     inodes_free: space.inodes_free,
+                    volume_id: space.volume_id,
                 })
             })
             .collect(),

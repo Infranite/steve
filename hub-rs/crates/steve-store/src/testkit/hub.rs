@@ -37,6 +37,20 @@ pub fn set_user_role(store: &Store, user: &str, role: &str) -> Result<()> {
     })
 }
 
+pub fn seed_custom_workspaces(store: &Store, ids: &[&str], at: i64) -> Result<()> {
+    store.write(|w| {
+        for id in ids {
+            w.exec(
+                Query::insert()
+                    .into_table("workspaces")
+                    .columns(["id", "name", "created"])
+                    .values_panic([(*id).into(), (*id).into(), at.into()]),
+            )?;
+        }
+        Ok(())
+    })
+}
+
 pub fn refuse_metadata_updates(store: &Store) -> Result<()> {
     store.write(|w| {
         use crate::contract::Q;

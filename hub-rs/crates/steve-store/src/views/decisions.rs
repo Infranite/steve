@@ -80,7 +80,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         // Bot creation / placement decisions
         "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
         // Failures & stalls
-        "stall" | "turn_stall" | "session_start" => true,
+        "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
         "flow_step" | "flow_run" => true,
         _ => false,

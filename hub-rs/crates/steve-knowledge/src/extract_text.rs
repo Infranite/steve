@@ -70,6 +70,10 @@ pub struct FrontMatter {
     pub subject_id: Option<String>,
     /// Optional `steve.pinned` flag for priority context assembly.
     pub pinned: Option<bool>,
+    /// True when the file represents an open-world entity not yet linked to a contact/project record.
+    pub unresolved_entity: Option<bool>,
+    /// Display name of an open-world entity when `unresolved_entity: true`.
+    pub entity_name: Option<String>,
 }
 
 /// Normalized text of one document.
@@ -78,6 +82,11 @@ pub struct Extracted {
     pub text: String,
     pub kind: TextKind,
     pub front: FrontMatter,
+    /// Number of leading lines occupied by YAML front matter (0 for non-Markdown/no front matter).
+    pub front_lines: i64,
+    /// Original UTF-8 Markdown source when `kind == TextKind::Markdown`, so memory reconciliation
+    /// computes the exact same line ranges and `doc_sha` as direct writes.
+    pub raw_markdown: Option<String>,
 }
 
 /// Picks the extractor from the sniffed mime type; docx is recognised by content
@@ -113,6 +122,8 @@ pub fn extract(format: Format, bytes: &[u8]) -> Result<Extracted, ExtractError> 
         text: normalize(&text),
         kind: TextKind::Plain,
         front: FrontMatter::default(),
+        front_lines: 0,
+        raw_markdown: None,
     };
     match format {
         Format::Markdown => Ok(markdown(&String::from_utf8_lossy(bytes))),
@@ -274,10 +285,14 @@ fn docx(bytes: &[u8]) -> Result<String, ExtractError> {
 /// Markdown: front matter out (its fields returned), wiki links resolved, then normalized.
 pub fn markdown(src: &str) -> Extracted {
     let (front, body) = split_front_matter(src);
+    let prefix_bytes = src.len().saturating_sub(body.len());
+    let front_lines = src[..prefix_bytes].matches('\n').count() as i64;
     Extracted {
         text: normalize(&wiki_links(body)),
         kind: TextKind::Markdown,
         front,
+        front_lines,
+        raw_markdown: Some(src.to_string()),
     }
 }
 
@@ -382,6 +397,15 @@ fn parse_front(yaml: &str) -> FrontMatter {
             "title" if !value.is_empty() => fm.title = Some(unquote(value)),
             "subject_type" if !value.is_empty() => fm.subject_type = Some(unquote(value)),
             "subject_id" if !value.is_empty() => fm.subject_id = Some(unquote(value)),
+            "entity_name" if !value.is_empty() => fm.entity_name = Some(unquote(value)),
+            "unresolved_entity" => {
+                let v = unquote(value);
+                if v == "true" {
+                    fm.unresolved_entity = Some(true);
+                } else if v == "false" {
+                    fm.unresolved_entity = Some(false);
+                }
+            }
             "tags" => {
                 if let Some(list) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
                     list.split(',').for_each(|v| push_tag(&mut fm, v));
@@ -416,6 +440,8 @@ fn set_steve(fm: &mut FrontMatter, key: &str, v: &str) {
         "visibility" if !v.is_empty() => fm.visibility = Some(v),
         "pinned" if v == "true" => fm.pinned = Some(true),
         "pinned" if v == "false" => fm.pinned = Some(false),
+        "unresolved_entity" if v == "true" => fm.unresolved_entity = Some(true),
+        "unresolved_entity" if v == "false" => fm.unresolved_entity = Some(false),
         _ => {}
     }
 }
@@ -684,6 +710,8 @@ mod tests {
             text: text.into(),
             kind: TextKind::Plain,
             front: FrontMatter::default(),
+            front_lines: 0,
+            raw_markdown: None,
         }
     }
 

@@ -97,6 +97,7 @@ api GET /kb/candidates/expired
 api GET /kb/changes
 api GET /kb/docs
 api GET /kb/docs/x
+api GET /kb/memory/diagnostics
 api GET /kb/mems
 api GET /kb/proposals
 api GET /kb/providers

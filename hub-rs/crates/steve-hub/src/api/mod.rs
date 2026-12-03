@@ -89,6 +89,8 @@ pub struct Inner {
     pub jobs: Arc<crate::jobs::Tasks>,
     /// The read projection (views, snapshots, patches), on the modules' store.
     pub projection: Option<Arc<crate::projection::Projection>>,
+    /// Unified deterministic health watch & silent-failure alert engine (B-24).
+    pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
 }
 
 fn runtime_routes(inner: &Inner) -> crate::projection::RuntimeRoutes {
@@ -137,6 +139,7 @@ impl AppState {
             oidc: None,
             presence: Default::default(),
             projection: None,
+            health_watch: None,
         }))
     }
 
@@ -274,6 +277,19 @@ impl AppState {
         match Arc::try_unwrap(self.0) {
             Ok(mut inner) => {
                 inner.workspaces = workspaces;
+                AppState(Arc::new(inner))
+            }
+            Err(shared) => AppState(shared),
+        }
+    }
+
+    pub fn with_health_watch(
+        self,
+        health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
+    ) -> Self {
+        match Arc::try_unwrap(self.0) {
+            Ok(mut inner) => {
+                inner.health_watch = health_watch;
                 AppState(Arc::new(inner))
             }
             Err(shared) => AppState(shared),
@@ -624,6 +640,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         deliveries::routes,
         updates::routes,
         misc::routes,
+        crate::health_watch::routes,
         node_env::routes,
         files::routes,
         avatar::routes,
