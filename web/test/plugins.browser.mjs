@@ -8,6 +8,7 @@
 // optional-field-blank connect flow, and overflow-free layout at 1280 and 390 in light and dark mode.
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
+import { compareSemver } from "../src/plugins-model.ts"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
@@ -30,7 +31,11 @@ const plugin = (p) => ({
 })
 const ocean = { id: "ocean", name: { en: "Ocean", "zh-CN": "海洋" }, kind: "accent", tokens: { light: { primary: "#0b6bc0" }, dark: { primary: "#4aa3f0" } } }
 
-function view(owner) {
+function view(owner, state = {}) {
+  const imVersion = state.imVersion ?? "0.1.0"
+  const imPrevious = state.imPrevious ?? "0.0.9"
+  const imCompanionConfigured = state.imCompanionConfigured ?? false
+  const sharedSyncInstalled = state.sharedSyncInstalled ?? true
   return {
     target: "aarch64-apple-darwin",
     owner,
@@ -66,20 +71,22 @@ function view(owner) {
             ],
             has_companion: true,
             version: "0.2.0",
-            latest: "0.2.0",
+            latest: "0.3.0-incompatible",
             homepage: "https://example.org/provider",
-            update: true,
+            update: imVersion !== "0.2.0",
             config: [
               { key: "address", label: "Gateway", required: true, secret: false },
               { key: "token", label: "Token", required: true, secret: true },
             ],
             versions: [
+              { version: "0.3.0-incompatible", released_at: Date.now() - 43_200_000, protocol: 2, min_hub: "0.99.0", changelog: text("Future hub only", "需要更新版 Hub"), compatible: false, available: true, has_companion: true },
               { version: "0.2.0", released_at: Date.now() - 86_400_000, protocol: 1, min_hub: "0.28.0", changelog: text("Improve reconnection", "优化断线重连"), compatible: true, available: true, has_companion: true },
               { version: "0.1.0", released_at: Date.now() - 7 * 86_400_000, protocol: 1, changelog: text("Initial release", "首个版本"), compatible: true, available: true, has_companion: true },
+              { version: "0.0.9", released_at: Date.now() - 14 * 86_400_000, protocol: 1, changelog: text("Early build", "早期版本"), compatible: false, available: false, has_companion: true },
             ],
             installed: {
-              version: "0.1.0",
-              previous_version: "0.0.9",
+              version: imVersion,
+              previous_version: imPrevious,
               installed: 1,
               has_companion: true,
               config: [
@@ -89,8 +96,9 @@ function view(owner) {
               companion: {
                 id: "example-gw",
                 scope: "shared",
-                configured: false,
+                configured: imCompanionConfigured,
                 config: [{ key: "upstream_key", label: "Upstream key", required: true, secret: true }],
+                ...(imCompanionConfigured ? { status: { state: "running", pid: 999 } } : {}),
               },
             },
             connections: [
@@ -113,6 +121,24 @@ function view(owner) {
               config: [{ key: "token", label: "Token", required: true, secret: true }],
               companion: { id: "cal-daemon", scope: "per_instance", configured: true, config: [] },
             },
+          }),
+          plugin({
+            id: "shared-sync",
+            name: "Shared Sync",
+            summary: text("Shared daemon without connections", "无活跃连接的共享伴生插件"),
+            kind: "driver",
+            has_companion: true,
+            version: "1.0.0",
+            installed: sharedSyncInstalled
+              ? {
+                  version: "1.0.0",
+                  previous_version: null,
+                  installed: 1,
+                  has_companion: true,
+                  config: [],
+                  companion: { id: "shared-sync-gw", scope: "shared", configured: true, config: [], status: { state: "running", pid: 777 } },
+                }
+              : null,
           }),
           plugin({
             id: "ocean",
@@ -161,7 +187,8 @@ const themes = {
 }
 
 const errors = []
-const open = async ({ width = 1440, theme = "light", owner = true } = {}) => {
+const open = async ({ width = 1440, theme = "light", owner = true, vaultInitialized = true } = {}) => {
+  const state = { imVersion: "0.1.0", imPrevious: "0.0.9", imCompanionConfigured: false, sharedSyncInstalled: true }
   const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 }, reducedMotion: "reduce", colorScheme: theme })
   page.on("pageerror", (e) => errors.push(e.message))
   const calls = []
@@ -169,27 +196,60 @@ const open = async ({ width = 1440, theme = "light", owner = true } = {}) => {
   await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
     const r = route.request()
     const u = new URL(r.url())
+    const body = r.method() === "POST" || r.method() === "PUT" ? r.postDataJSON() : undefined
     calls.push({
       method: r.method(),
       path: u.pathname,
       search: u.search,
-      ...(r.method() === "POST" || r.method() === "PUT" ? { body: r.postDataJSON() } : {}),
+      ...(body !== undefined ? { body } : {}),
     })
-    const json = (body) => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) })
+    const json = (data, status = 200) =>
+      route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) })
     if (u.pathname === "/api/shell") return
-    if (u.pathname === "/api/plugins") return json(view(owner))
+    if (u.pathname === "/api/plugins") return json(view(owner, state))
     if (u.pathname === "/api/plugins/themes") return json(themes)
-    if (u.pathname === "/api/vault/status") return json({ initialized: true, keychain: "ok", kek_version: 1, passkeys: 0, rotating: false })
+    if (u.pathname === "/api/vault/status") {
+      return json(
+        vaultInitialized
+          ? { initialized: true, keychain: "ok", kek_version: 1, passkeys: 0, rotating: false }
+          : { initialized: false, keychain: "uninitialized", kek_version: 0, passkeys: 0, rotating: false },
+      )
+    }
     if (u.pathname === "/api/accounts") {
       return json([{ id: "a1", system: { id: "example", name: "Example", kind: "im" }, party: { id: "me", name: "Lee", type: "person", is_me: true }, kind: "user", handle: "lee", display_name: "Lee · Example", verified: true, confidence: 1, source: "", source_label: "", connection: { id: "c1" }, vault_items: [], revision: 1 }])
     }
     if (u.pathname === "/api/plugins/stores" && r.method() === "POST") return json({ id: "corp-private", private: true })
     if (u.pathname.endsWith("/refresh")) return json({ id: "infranite-steve-extensions", checked: Date.now(), error: null })
-    if (r.method() === "PUT" && u.pathname.endsWith("/companion")) return json({ id: "example-gw", scope: "shared", configured: true, config: [], status: { state: "running", pid: 999 } })
+    if (r.method() === "PUT" && u.pathname.endsWith("/companion")) {
+      if (u.pathname.includes("/example-im/")) state.imCompanionConfigured = true
+      return json({ id: "example-gw", scope: "shared", configured: true, config: [], status: { state: "running", pid: 999 } })
+    }
+    if (r.method() === "POST" && u.pathname === "/api/plugins/installed/local/example-im/rollback") {
+      if (body?.version) {
+        const cmp = compareSemver(body.version, state.imVersion)
+        if (cmp === null || cmp >= 0) {
+          return json({ error: "rollback version must be older than the currently installed version" }, 400)
+        }
+      }
+      const next = body?.version ?? state.imPrevious
+      state.imPrevious = state.imVersion
+      state.imVersion = next
+      return json({ version: state.imVersion, previous_version: state.imPrevious, installed: Date.now() })
+    }
+    if (r.method() === "POST" && u.pathname === "/api/plugins/installed/local/example-im") {
+      const next = body?.version ?? "0.2.0"
+      state.imPrevious = state.imVersion
+      state.imVersion = next
+      return json({ version: state.imVersion, previous_version: state.imPrevious, installed: Date.now() })
+    }
     if (r.method() === "POST" && u.pathname.endsWith("/rollback")) return json({ version: "0.0.9", previous_version: "0.1.0", installed: Date.now() })
     if (r.method() === "POST" && u.pathname.startsWith("/api/plugins/installed/")) return json({ version: "0.3.0", installed: Date.now() })
+    if (r.method() === "DELETE" && u.pathname === "/api/plugins/installed/local/shared-sync") {
+      state.sharedSyncInstalled = false
+      return json({ ok: true })
+    }
     if (r.method() === "DELETE" && u.pathname.startsWith("/api/plugins/installed/")) return json({ ok: true })
-    return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
+    return json({ error: "fixture" }, 404)
   })
   await page.goto(base + `/test/fixtures/settings-panes.html${theme === "dark" ? "?theme=dark" : ""}#/settings/plugins`)
   await page.locator("[data-plugins]").waitFor()
@@ -211,6 +271,8 @@ try {
     assert.match(await im.locator("[data-plugin-update-row]").innerText(), /0\.2\.0/)
     assert.match(await im.locator("[data-plugin-update-row]").innerText(), /优化断线重连/)
     assert.equal(await im.locator('[data-plugin-companion="example-gw"][data-companion-state="unconfigured"]').count(), 1)
+    // S4-2: Installed card hides internal companion id and PID
+    assert.equal((await im.locator('[data-plugin-companion="example-gw"]').innerText()).includes("example-gw"), false)
     assert.equal(
       await page.locator('[data-plugin-down="i1"] [data-plugin-down-link]').getAttribute("data-plugin-down-link"),
       "#/integrations/connections/c1",
@@ -225,10 +287,61 @@ try {
     const calendar = page.locator('[data-plugins-installed] [data-plugin="calendar"]')
     assert.equal(await calendar.locator('[data-plugin-destination="integrations"]').count(), 1)
 
-    /* Owner configures shared companion daemon via PUT /companion */
+    /* B1 + S3-1 + S3-4: Detail sheet single companion CTA, directional version switch (install vs rollback), and single-overlay uninstall */
+    await im.locator("[data-plugin-detail]").click()
+    const sheet = page.locator('[data-plugin-detail-sheet="example-im"]')
+    await sheet.waitFor()
+    assert.equal(await sheet.locator("[data-plugin-detail-enable-companion]").count(), 1)
+    assert.equal(await sheet.locator('[data-plugin-detail-companion] button').count(), 0, "S3-1: no duplicate enable button inside companion panel")
+    assert.equal(await sheet.locator('[data-plugin-detail-connection="c1"]').count(), 1)
+    assert.equal(await sheet.locator("[data-plugin-capabilities]").count(), 1)
+    assert.equal(await sheet.locator("[data-plugin-config-preview]").count(), 1)
+    assert.equal(await sheet.locator('[data-plugin-version-row="0.2.0"]').count(), 1)
+
+    // B1: Clicking newer version (0.2.0) calls POST /installed/... (upgrade), NEVER /rollback
+    const switch020 = sheet.locator('[data-plugin-version-switch="0.2.0"]')
+    assert.equal(await switch020.getAttribute("data-plugin-version-action"), "upgrade")
+    await switch020.click()
+    await sheet.locator('[data-plugin-version-row="0.2.0"] [data-plugin-version-switch]').waitFor({ state: "detached" })
+    assert.deepEqual(
+      calls.find((c) => c.method === "POST" && c.path === "/api/plugins/installed/local/example-im"),
+      { method: "POST", path: "/api/plugins/installed/local/example-im", search: "", body: { version: "0.2.0" } },
+    )
+
+    // B1: Clicking older version (0.1.0) calls POST .../rollback { version: "0.1.0" }
+    const switch010 = sheet.locator('[data-plugin-version-switch="0.1.0"]')
+    assert.equal(await switch010.getAttribute("data-plugin-version-action"), "rollback")
+    await switch010.click()
+    await sheet.locator('[data-plugin-version-row="0.1.0"] [data-plugin-version-switch]').waitFor({ state: "detached" })
+    assert.deepEqual(
+      calls.find((c) => c.method === "POST" && c.path === "/api/plugins/installed/local/example-im/rollback"),
+      { method: "POST", path: "/api/plugins/installed/local/example-im/rollback", search: "", body: { version: "0.1.0" } },
+    )
+
+    // B1: Post-rollback previous_version (0.2.0 > 0.1.0) is labeled "切回 v0.2.0" (not 回滚) and row action upgrades via install
+    assert.match(await sheet.locator("[data-plugin-rollback]").innerText(), /切回 v0\.2\.0/)
+    assert.equal(await sheet.locator('[data-plugin-version-switch="0.2.0"]').getAttribute("data-plugin-version-action"), "upgrade")
+    await sheet.locator('[data-plugin-version-switch="0.2.0"]').click()
+    await sheet.locator('[data-plugin-version-row="0.2.0"] [data-plugin-version-switch]').waitFor({ state: "detached" })
+    // Roll back once more via header button to leave im at 0.1.0 for companion & card tests
+    await sheet.locator("[data-plugin-rollback]").click()
+    await sheet.locator('[data-plugin-version-row="0.1.0"] [data-plugin-version-switch]').waitFor({ state: "detached" })
+
+    /* S3-4: Uninstall from detail sheet closes the sheet first (no double overlay) */
+    await sheet.locator("[data-plugin-detail-uninstall]").click()
+    await sheet.waitFor({ state: "detached" })
+    const blockedDlg = page.locator('[data-plugin-uninstall-dialog="example-im"]')
+    await blockedDlg.waitFor()
+    assert.equal(await blockedDlg.locator("[data-plugin-uninstall-blocked]").count(), 1)
+    assert.equal(await blockedDlg.locator("[data-plugin-uninstall-confirm]").isDisabled(), true)
+    await blockedDlg.locator('[data-slot="alert-dialog-cancel"]').click()
+    await blockedDlg.waitFor({ state: "detached" })
+
+    /* Owner configures shared companion daemon via PUT /companion (S4-1: no internal companion id in dialog copy) */
     await im.locator("[data-plugin-companion-configure]").click()
     const compDlg = page.locator('[data-plugin-companion-dialog="example-gw"]')
     await compDlg.waitFor()
+    assert.equal((await compDlg.innerText()).includes("example-gw"), false)
     const keyField = compDlg.locator('[data-companion-field="upstream_key"]')
     assert.equal(await keyField.getAttribute("type"), "password")
     await keyField.fill("fixture-secret")
@@ -238,43 +351,38 @@ try {
       calls.find((c) => c.method === "PUT" && c.path === "/api/plugins/installed/local/example-im/companion"),
       { method: "PUT", path: "/api/plugins/installed/local/example-im/companion", search: "", body: { config: { upstream_key: "fixture-secret" } } },
     )
-
-    /* Detail sheet: capabilities, read-only config preview, version history, rollback */
+    // S4-2: Card remains quiet (no PID), while Detail Sheet exposes companion id + PID
+    await im.locator('[data-plugin-companion="example-gw"][data-companion-state="running"]').waitFor()
+    assert.equal((await im.locator('[data-plugin-companion="example-gw"]').innerText()).includes("PID"), false)
     await im.locator("[data-plugin-detail]").click()
-    const sheet = page.locator('[data-plugin-detail-sheet="example-im"]')
     await sheet.waitFor()
-    assert.equal(await sheet.locator("[data-plugin-detail-enable-companion]").count(), 1)
-    assert.equal(await sheet.locator('[data-plugin-detail-connection="c1"]').count(), 1)
-    assert.equal(await sheet.locator("[data-plugin-capabilities]").count(), 1)
-    assert.equal(await sheet.locator("[data-plugin-config-preview]").count(), 1)
-    assert.equal(await sheet.locator('[data-plugin-version-row="0.2.0"]').count(), 1)
-    await sheet.locator("[data-plugin-rollback]").click()
-    await page.waitForSelector('[data-plugin-detail-sheet="example-im"] [data-plugin-rollback]:not([disabled])')
-    assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/plugins/installed/local/example-im/rollback"))
-
-    /* Uninstall dialog on connected plugin: blocked by active connection */
-    await sheet.locator("[data-plugin-detail-uninstall]").click()
-    const blockedDlg = page.locator('[data-plugin-uninstall-dialog="example-im"]')
-    await blockedDlg.waitFor()
-    assert.equal(await blockedDlg.locator("[data-plugin-uninstall-blocked]").count(), 1)
-    assert.equal(await blockedDlg.locator("[data-plugin-uninstall-confirm]").isDisabled(), true)
-    await blockedDlg.locator('[data-slot="alert-dialog-cancel"]').click()
-    await blockedDlg.waitFor({ state: "detached" })
+    assert.match(await sheet.locator('[data-plugin-detail-companion]').innerText(), /example-gw/)
+    assert.equal(await sheet.locator('[data-plugin-detail-companion-pid]').innerText(), "PID 999")
     await sheet.locator('[data-slot="sheet-close"]').click()
     await sheet.waitFor({ state: "detached" })
 
-    /* Uninstall dialog on unconnected companion plugin: explicit impact & purge_data checkbox */
+    /* S2: per_instance companion uninstall omits purge checkbox; shared companion uninstall forwards ?purge_data=true */
     await calendar.locator("[data-plugin-more]").click()
     await page.locator("[data-plugin-uninstall]").click()
-    const unDlg = page.locator('[data-plugin-uninstall-dialog="calendar"]')
+    const perInstDlg = page.locator('[data-plugin-uninstall-dialog="calendar"]')
+    await perInstDlg.waitFor()
+    assert.equal(await perInstDlg.locator("[data-plugin-uninstall-impact]").count(), 1)
+    assert.equal(await perInstDlg.locator("[data-plugin-uninstall-purge]").count(), 0, "S2: per_instance has no purge checkbox")
+    await perInstDlg.locator('[data-slot="alert-dialog-cancel"]').click()
+    await perInstDlg.waitFor({ state: "detached" })
+
+    const sharedSync = page.locator('[data-plugins-installed] [data-plugin="shared-sync"]')
+    await sharedSync.locator("[data-plugin-more]").click()
+    await page.locator("[data-plugin-uninstall]").click()
+    const unDlg = page.locator('[data-plugin-uninstall-dialog="shared-sync"]')
     await unDlg.waitFor()
-    assert.equal(await unDlg.locator("[data-plugin-uninstall-impact]").count(), 1)
+    assert.equal(await unDlg.locator("[data-plugin-uninstall-purge]").count(), 1)
     await unDlg.locator("[data-plugin-uninstall-purge]").check()
     await unDlg.locator("[data-plugin-uninstall-confirm]").click()
     await unDlg.waitFor({ state: "detached" })
     assert.ok(
-      calls.some((c) => c.method === "DELETE" && c.path === "/api/plugins/installed/local/calendar" && c.search === "?purge_data=true"),
-      "purge_data=true is forwarded on uninstall",
+      calls.some((c) => c.method === "DELETE" && c.path === "/api/plugins/installed/local/shared-sync" && c.search === "?purge_data=true"),
+      "purge_data=true is forwarded on shared companion uninstall",
     )
 
     /* Themes registered/refused on open */
@@ -297,6 +405,28 @@ try {
       calls.filter((c) => c.path.endsWith("/refresh")).map((c) => c.path),
       ["/api/plugins/stores/infranite-steve-extensions/refresh"],
     )
+
+    /* S1-2: Store card shows compatible p.version (0.2.0), not incompatible p.latest (0.3.0-incompatible) */
+    assert.equal(await store.locator('[data-plugin="example-im"] [data-plugin-version]').innerText(), "v0.2.0")
+
+    /* S6-4: Store search, kind filter, source filter, and reset */
+    await store.locator("[data-plugins-search]").fill("dusk")
+    assert.equal(await store.locator('[data-plugin="dusk"]').count(), 1)
+    assert.equal(await store.locator('[data-plugin="later"]').count(), 0)
+    await store.locator('[data-store-filter="provider"]').click()
+    await store.locator("[data-plugins-no-matches]").waitFor()
+    await store.locator("[data-plugins-reset-filters]").click()
+    await store.locator('[data-plugin="later"]').waitFor()
+    await store.locator('[data-store-filter="theme"]').click()
+    assert.equal(await store.locator('[data-plugin="dusk"]').count(), 1)
+    assert.equal(await store.locator('[data-plugin="example-im"]').count(), 0)
+    await store.locator('[data-store-filter="all"]').click()
+    await store.locator("[data-plugins-store-filter]").click()
+    await page.getByRole("option", { name: "本地插件" }).click()
+    await store.locator('[data-store-catalog="infranite-steve-extensions"]').waitFor({ state: "detached" })
+    await store.locator("[data-plugins-store-filter]").click()
+    await page.getByRole("option", { name: "全部来源" }).click()
+    await store.locator('[data-store-catalog="infranite-steve-extensions"]').waitFor()
 
     const beforeThemes = calls.filter((c) => c.path === "/api/plugins/themes").length
     await store.locator('[data-plugin="dusk"] [data-plugin-install]').click()
@@ -349,10 +479,39 @@ try {
     await page.close()
   }
 
+  /* S5-1 + S6-2: Uninitialized Vault blocks private library token & companion setup cleanly */
+  {
+    const { page, calls } = await open({ owner: true, vaultInitialized: false })
+    await page.locator('[data-plugin="example-im"] [data-plugin-companion-configure]').click()
+    await page.locator('[data-plugin-companion-dialog="no-vault"]').waitFor()
+    assert.equal(await page.locator("[data-go-enable-vault]").count(), 1)
+    await page.locator('[data-plugin-companion-dialog="no-vault"] button').first().click()
+    await page.locator('[data-plugin-companion-dialog="no-vault"]').waitFor({ state: "detached" })
+
+    await page.locator('[data-plugins-tab="sources"]').click()
+    await page.locator("[data-plugin-add-auth-toggle]").click()
+    await page.locator("[data-plugin-add-no-vault]").waitFor()
+    assert.equal(await page.locator("[data-plugin-add-no-vault] [data-go-enable-vault]").count(), 1)
+    await page.locator("[data-plugin-add-address]").fill("https://plugins.example.org/private.json")
+    await page.locator("[data-plugin-add-token]").fill("secret-token")
+    assert.equal(await page.locator("[data-plugin-add-go]").isDisabled(), true)
+    assert.equal(calls.filter((c) => c.method === "POST" || c.method === "PUT").length, 0)
+    await page.close()
+  }
+
   /* #/integrations: Hub-managed provider plugin shared-companion prerequisite + optional-blank connect */
-  const openIntegrations = async ({ width = 1280, theme = "light", owner = true, initialConfigured = false } = {}) => {
+  const openIntegrations = async ({
+    width = 1280,
+    theme = "light",
+    owner = true,
+    initialConfigured = false,
+    vaultInitialized = true,
+    failCalOnce = false,
+  } = {}) => {
     let companionConfigured = initialConfigured
     let connected = false
+    let calConnected = false
+    let shouldFailCal = failCalOnce
     const calls = []
     const page = await browser.newPage({
       locale: "zh-CN",
@@ -404,6 +563,35 @@ try {
               },
               connections: connected
                 ? [{ instance: "inst_1", connection: "con_plugin_1", status: { state: "running" } }]
+                : [],
+            }),
+            plugin({
+              id: "cal-sync",
+              name: text("Cal Sync", "日历同步插件"),
+              summary: text("Per-instance calendar connector", "按连接运行的日历插件"),
+              kind: "provider",
+              platform: "cal-sync",
+              platform_name: text("Cal Sync", "日历同步"),
+              identities: ["self", "bot"],
+              has_companion: true,
+              version: "1.0.0",
+              installed: {
+                version: "1.0.0",
+                installed: 1,
+                has_companion: true,
+                config: [
+                  { key: "api_key", label: text("API key", "访问密钥"), required: true, secret: true },
+                  { key: "endpoint_note", label: text("Server note", "服务备注"), required: false, secret: false },
+                ],
+                companion: {
+                  id: "cal-sidecar",
+                  scope: "per_instance",
+                  configured: true,
+                  config: [{ key: "poll_url", label: text("Poll URL", "轮询地址"), required: true, secret: false }],
+                },
+              },
+              connections: calConnected
+                ? [{ instance: "inst_cal_1", connection: "con_cal_1", status: { state: "running" } }]
                 : [],
             }),
           ],
@@ -462,6 +650,38 @@ try {
               },
             ]
           : []),
+        ...(calConnected
+          ? [
+              {
+                id: "cal-sync",
+                name: "日历同步",
+                status: "supported",
+                adapters: [],
+                areas: [{ area: "channel", state: "supported" }],
+                connections: [
+                  {
+                    id: "con_cal_1",
+                    account_id: "acc_cal_1",
+                    adapter: "ext_ws",
+                    adapter_name: "External channel",
+                    provider: "cal-sync",
+                    provider_name: "日历同步",
+                    plugin_id: "cal-sync",
+                    identity: "bot",
+                    name: "日历机器人",
+                    handle: "cal:bot_1",
+                    status: "ok",
+                    installed: true,
+                    health: { last_ok: Date.now() - 5_000, last_error: "", error_at: 0 },
+                    last_sync: Date.now() - 5_000,
+                    caps: ["msg.receive"],
+                    available_caps: ["msg.receive"],
+                    capabilities: [{ area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] }],
+                  },
+                ],
+              },
+            ]
+          : []),
       ],
       installations: [],
     })
@@ -479,7 +699,11 @@ try {
       if (u.pathname === "/api/connections/integrations") return json(integrationsPayload())
       if (u.pathname === "/api/plugins") return json(pluginsPayload())
       if (u.pathname === "/api/vault/status") {
-        return json({ initialized: true, keychain: "ok", kek_version: 1, passkeys: 0, rotating: false })
+        return json(
+          vaultInitialized
+            ? { initialized: true, keychain: "ok", kek_version: 1, passkeys: 0, rotating: false }
+            : { initialized: false, keychain: "uninitialized", kek_version: 0, passkeys: 0, rotating: false },
+        )
       }
       if (r.method() === "PUT" && u.pathname === "/api/plugins/installed/private-lib/bridge-im/companion") {
         companionConfigured = true
@@ -498,6 +722,14 @@ try {
         }
         connected = true
         return json({ instance: "inst_1", connection: "con_plugin_1" })
+      }
+      if (r.method() === "POST" && u.pathname === "/api/plugins/installed/private-lib/cal-sync/connect") {
+        if (shouldFailCal) {
+          shouldFailCal = false
+          return json({ error: "upstream rate limit" }, 500)
+        }
+        calConnected = true
+        return json({ instance: "inst_cal_1", connection: "con_cal_1" })
       }
       if (u.pathname === "/api/channels") return json({ accounts: [] })
       if (u.pathname === "/api/connections") return json([])
@@ -530,7 +762,7 @@ try {
     await page.close()
   }
 
-  /* Owner enables zero-field shared companion from #/integrations, then connects with optional fields left blank */
+  /* Owner enables zero-field shared companion directly from #/integrations row (auto-continues to connect) */
   {
     const { page, calls } = await openIntegrations({ owner: true, initialConfigured: false })
     assert.equal(
@@ -538,16 +770,16 @@ try {
       1,
       "overview must fetch /api/plugins once",
     )
+    // S3-2: Owner sees only "Enable companion" on unconfigured shared-companion row (no duplicate "+ Connect")
     assert.equal(await page.locator('[data-integrations-plugin-companion="bridge-im"]').count(), 1)
-    await page.locator('[data-integrations-plugin-connect="bridge-im"]').click()
-    await page.locator('[data-plugin-connect-dialog="companion-required"]').waitFor()
-    assert.equal(calls.filter((c) => c.path.endsWith("/connect")).length, 0)
+    assert.equal(await page.locator('[data-integrations-plugin-connect="bridge-im"]').count(), 0)
+    await page.locator('[data-integrations-plugin-companion="bridge-im"]').click()
 
-    /* Transition smoothly into zero-field CompanionConfigDialog */
-    await page.locator("[data-plugin-connect-enable-companion]").click()
+    /* Transition directly into zero-field CompanionConfigDialog (S4-1: no internal id exposed) */
     const compDlg = page.locator('[data-plugin-companion-dialog="bridge-gateway"]')
     await compDlg.waitFor()
     assert.equal(await compDlg.locator("[data-companion-no-fields]").count(), 1)
+    assert.equal((await compDlg.innerText()).includes("bridge-gateway"), false)
     await compDlg.locator("[data-plugin-companion-save]").click()
     await compDlg.waitFor({ state: "detached" })
     assert.deepEqual(
@@ -555,10 +787,12 @@ try {
       { method: "PUT", path: "/api/plugins/installed/private-lib/bridge-im/companion", body: { config: {} } },
     )
 
-    /* Connect dialog opens automatically with optional fields blank and submit enabled */
+    /* Connect dialog opens automatically with optional fields blank, submit enabled, and no raw endpoint/id (S4-1) */
     const connDlg = page.locator('[data-plugin-connect-dialog="bridge-im"]')
     await connDlg.waitFor()
     assert.equal(await connDlg.locator("[data-plugin-connect-companion-ready]").count(), 1)
+    assert.equal((await connDlg.innerText()).includes("18440"), false)
+    assert.equal((await connDlg.innerText()).includes("bridge-gateway"), false)
     assert.equal(await connDlg.locator("[data-plugin-optional-hint]").count(), 1)
     assert.equal(await connDlg.locator('[data-plugin-field="gateway_url"]').inputValue(), "")
     assert.equal(await connDlg.locator('[data-plugin-field="gateway_token"]').inputValue(), "")
@@ -586,6 +820,51 @@ try {
     await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/example`)
     await page.locator('[data-provider-page="example"] [data-provider-plugins]').waitFor()
     assert.equal(await page.locator('[data-provider-plugins] [data-integrations-plugin="bridge-im"]').count(), 1)
+    await page.close()
+  }
+
+  /* S1-1 + S6-3: Non-shared plugin hides shared-companion optional hint, supports bot identity + per_instance fields + error retention */
+  {
+    const { page, calls } = await openIntegrations({ owner: true, initialConfigured: true, failCalOnce: true })
+    await page.locator('[data-integrations-plugin-connect="cal-sync"]').click()
+    const calDlg = page.locator('[data-plugin-connect-dialog="cal-sync"]')
+    await calDlg.waitFor()
+    assert.equal(await calDlg.locator("[data-plugin-optional-hint]").count(), 0, "S1-1: non-shared plugin omits shared companion hint")
+    assert.equal((await calDlg.innerText()).includes("cal-sidecar"), false)
+
+    await calDlg.locator('[data-plugin-identity-opt="bot"]').click()
+    await calDlg.locator('[data-plugin-field="api_key"]').fill("cal-secret")
+    await calDlg.locator('[data-plugin-companion-field="poll_url"]').fill("https://cal.example/ics")
+    await calDlg.locator("[data-plugin-connect-submit]").click()
+    await calDlg.locator("[data-plugin-connect-error]").waitFor()
+    assert.match(await calDlg.locator("[data-plugin-connect-error]").innerText(), /upstream rate limit/)
+    assert.equal(await calDlg.locator('[data-plugin-field="api_key"]').inputValue(), "cal-secret")
+    assert.equal(await calDlg.locator('[data-plugin-companion-field="poll_url"]').inputValue(), "https://cal.example/ics")
+
+    await calDlg.locator("[data-plugin-connect-submit]").click()
+    await page.locator('[data-connection-detail="con_cal_1"]').waitFor()
+    assert.deepEqual(
+      calls.filter((c) => c.method === "POST" && c.path === "/api/plugins/installed/private-lib/cal-sync/connect").at(-1),
+      {
+        method: "POST",
+        path: "/api/plugins/installed/private-lib/cal-sync/connect",
+        body: {
+          config: { api_key: "cal-secret" },
+          identity: "bot",
+          companion_config: { poll_url: "https://cal.example/ics" },
+        },
+      },
+    )
+    await page.close()
+  }
+
+  /* S6-2: Uninitialized Vault blocks PluginConnectDialog cleanly with zero connect requests */
+  {
+    const { page, calls } = await openIntegrations({ owner: true, initialConfigured: true, vaultInitialized: false })
+    await page.locator('[data-integrations-plugin-connect="cal-sync"]').click()
+    await page.locator('[data-plugin-connect-dialog="no-vault"]').waitFor()
+    assert.equal(await page.locator("[data-go-enable-vault]").count(), 1)
+    assert.equal(calls.filter((c) => c.path.endsWith("/connect")).length, 0)
     await page.close()
   }
 

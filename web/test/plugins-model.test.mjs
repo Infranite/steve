@@ -179,31 +179,76 @@ test("companion health, runtime polling, and attention items roll up accurately"
   assert.equal(indicators.sourcesTroubles, 1)
 })
 
-test("versionHistory, latestChangelog, and canSwitchVersion enforce compatibility and cached rollback", () => {
+test("parseSemver and compareSemver follow SemVer 2.0.0 precedence without regexes", () => {
+  assert.deepEqual(m.parseSemver("1.2.3"), { major: 1, minor: 2, patch: 3, prerelease: [] })
+  assert.equal(m.parseSemver("01.2.3"), null)
+  assert.equal(m.parseSemver("1.2"), null)
+  assert.equal(m.parseSemver("1.2.3-"), null)
+  assert.equal(m.parseSemver("1.2.3-01"), null)
+  assert.equal(m.parseSemver("1.2.3+"), null)
+
+  assert.equal(m.compareSemver("0.2.0", "0.1.0"), 1)
+  assert.equal(m.compareSemver("0.1.0", "0.2.0"), -1)
+  assert.equal(m.compareSemver("0.10.0", "0.2.0"), 1)
+  assert.equal(m.compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta"), -1)
+  assert.equal(m.compareSemver("1.0.0-rc.1", "1.0.0"), -1)
+  assert.equal(m.compareSemver("1.0.0+build.1", "1.0.0+build.2"), 0)
+  assert.equal(m.compareSemver("invalid", "1.0.0"), null)
+})
+
+test("versionHistory, latestChangelog, canSwitchVersion, and previousVersionAction enforce direction and compatibility", () => {
   const p = makePlugin({
     id: "bridge",
     version: "0.3.0",
-    latest: "0.3.0",
+    latest: "0.4.0",
     update: true,
     installed: { version: "0.2.0", previous_version: "0.1.0", installed: 1, config: [] },
     versions: [
+      { version: "0.4.0", protocol: 2, compatible: false, available: true, changelog: { en: "Future", "zh-CN": "未来版本" } },
       { version: "0.3.0", protocol: 1, compatible: true, available: true, changelog: { en: "Fix reconnect", "zh-CN": "修复断线重连" } },
       { version: "0.2.0", protocol: 1, compatible: true, available: true, changelog: "Initial" },
       { version: "0.1.0", protocol: 1, compatible: false, available: false, changelog: "Legacy" },
-      { version: "0.4.0", protocol: 2, compatible: false, available: true, changelog: "Future" },
     ],
   })
 
+  // S1-2: latestChangelog follows latest compatible p.version, not incompatible p.latest
   assert.equal(m.latestChangelog(p, "zh-CN"), "修复断线重连")
   assert.equal(m.latestChangelog(p, "fr"), "Fix reconnect")
 
-  // Owner: current -> null, newer compatible -> rollback/switch, cached previous -> rollback even when marked incompatible, uncached incompatible -> null
-  assert.equal(m.canSwitchVersion(p, p.versions[0], true), "rollback")
-  assert.equal(m.canSwitchVersion(p, p.versions[1], true), null)
-  assert.equal(m.canSwitchVersion(p, p.versions[2], true), "rollback")
-  assert.equal(m.canSwitchVersion(p, p.versions[3], true), null)
+  // Owner: newer incompatible -> null, newer compatible -> upgrade, current -> null, older cached -> rollback
+  assert.equal(m.canSwitchVersion(p, p.versions[0], true), null)
+  assert.equal(m.canSwitchVersion(p, p.versions[1], true), "upgrade")
+  assert.equal(m.canSwitchVersion(p, p.versions[2], true), null)
+  assert.equal(m.canSwitchVersion(p, p.versions[3], true), "rollback")
+  assert.deepEqual(m.previousVersionAction(p), { version: "0.1.0", direction: "rollback" })
   // Member never gets switch actions
-  assert.equal(m.canSwitchVersion(p, p.versions[0], false), null)
+  assert.equal(m.canSwitchVersion(p, p.versions[1], false), null)
+
+  // Post-rollback: previous_version is newer than current installed version
+  const afterRollback = makePlugin({
+    id: "bridge",
+    version: "0.3.0",
+    installed: { version: "0.1.0", previous_version: "0.2.0", installed: 1, config: [] },
+    versions: [
+      { version: "0.2.0", protocol: 1, compatible: true, available: true },
+      { version: "0.1.0", protocol: 1, compatible: true, available: true },
+    ],
+  })
+  assert.equal(m.canSwitchVersion(afterRollback, afterRollback.versions[0], true), "upgrade")
+  assert.deepEqual(m.previousVersionAction(afterRollback), { version: "0.2.0", direction: "restore" })
+
+  // Cached newer version that is no longer available in store index uses parameterless restore_cached
+  const cachedUnlisted = makePlugin({
+    id: "bridge",
+    version: "0.1.0",
+    installed: { version: "0.1.0", previous_version: "0.2.0", installed: 1, config: [] },
+    versions: [
+      { version: "0.2.0", protocol: 1, compatible: false, available: false },
+      { version: "0.1.0", protocol: 1, compatible: true, available: true },
+    ],
+  })
+  assert.equal(m.canSwitchVersion(cachedUnlisted, cachedUnlisted.versions[0], true), "restore_cached")
+  assert.deepEqual(m.previousVersionAction(cachedUnlisted), { version: "0.2.0", direction: "restore" })
 
   // Uninstalled fallback version history when versions array is absent does not fabricate a protocol number
   const legacy = makePlugin({ id: "plain", version: "1.0.0", versions: undefined })
@@ -212,7 +257,7 @@ test("versionHistory, latestChangelog, and canSwitchVersion enforce compatibilit
   assert.equal(m.canSwitchVersion(legacy, m.versionHistory(legacy)[0], true), "install")
 })
 
-test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, and companion data purge", () => {
+test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, and shared-only companion data purge", () => {
   const connected = makePlugin({
     id: "bridge",
     installed: {
@@ -231,6 +276,22 @@ test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, 
   assert.equal(impact.previousVersion, "0.1.0")
   assert.equal(impact.removesVaultSecrets, true)
   assert.equal(impact.canPurgeCompanionData, true)
+
+  const perInstance = makePlugin({
+    id: "cal",
+    installed: {
+      version: "1.0.0",
+      installed: 1,
+      config: [],
+      has_companion: true,
+      companion: { id: "cal-worker", scope: "per_instance", configured: true, config: [] },
+    },
+  })
+  const perInstImpact = m.summarizeUninstallImpact(perInstance)
+  assert.ok(perInstImpact)
+  assert.equal(perInstImpact.hasCompanion, true)
+  assert.equal(perInstImpact.removesVaultSecrets, false)
+  assert.equal(perInstImpact.canPurgeCompanionData, false)
 
   const theme = makePlugin({
     id: "ocean",

@@ -2,7 +2,7 @@
  * 任务/会议与审批) rather than vendor. Each account connection projects into the domains it actually serves and opens
  * the same single-connection detail page (#/integrations/connections/:id?focus=<domain>).
  * Routes: #/integrations, #/integrations/connections/:id, #/integrations/:provider. */
-import { useMemo, useRef, useState } from "react"
+import { useMemo, useState } from "react"
 import {
   ArrowUpRightIcon,
   CalendarIcon,
@@ -25,7 +25,9 @@ import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Badge } from "@/components/affect/badge-clean"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
 import { lang, t as tr, useT } from "@/i18n"
-import { useHubQuery } from "@/data/use-hub-query"
+import { hubQueryKey, useHubQuery } from "@/data/use-hub-query"
+import { qc } from "@/data/sync"
+import { report } from "@/accounts/load"
 import { ConnectDialog } from "@/accounts/dialogs"
 import { pluginsApi, type PluginsView } from "@/api/plugins"
 import { CompanionConfigDialog, PluginConnectDialog } from "@/plugins-dialogs"
@@ -97,6 +99,7 @@ const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
 const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
 const PLUGIN_EVENTS = ["connection"] as const
+const PLUGINS_QUERY_KEY = ["integrations", "plugins"] as const
 
 type LiftedDisconnect = { req: DisconnectRequest; afterDone?: () => void }
 type PluginModal =
@@ -109,17 +112,15 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   const isConnectionDetail = id === "connections" && Boolean(sub)
   const needsPlugins = !isConnectionDetail
   const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
-  const hasProviderPluginsRef = useRef(false)
-  const P = useHubQuery(["integrations", "plugins"], () => pluginsApi.list().catch(() => null), {
+  const P = useHubQuery(PLUGINS_QUERY_KEY, () => pluginsApi.list(), {
     events: PLUGIN_EVENTS,
     enabled: needsPlugins,
-    filter: () => hasProviderPluginsRef.current,
+    filter: () => installedProviderPlugins(qc.getQueryData<PluginsView>(hubQueryKey(PLUGINS_QUERY_KEY))).length > 0,
   })
   const [leave, setLeave] = useState<LiftedDisconnect | null>(null)
   const [pluginModal, setPluginModal] = useState<PluginModal | null>(null)
   const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
   const pluginsView = P.data ?? null
-  hasProviderPluginsRef.current = installedProviderPlugins(pluginsView).length > 0
   const pluginOwner = Boolean(pluginsView?.owner)
   const modalEntry = pluginModal ? findPluginEntry(pluginsView, pluginModal.storeId, pluginModal.pluginId) : null
 
@@ -164,8 +165,20 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           const next: PluginModal | null = pluginModal.thenConnect
             ? { kind: "connect", storeId: modalEntry.store.id, pluginId: modalEntry.plugin.id }
             : null
-          await Promise.all([P.reload(), L.reload()])
-          setPluginModal(next)
+          const [freshPlugins] = await Promise.all([
+            pluginsApi.list().then(
+              (v) => {
+                P.set(v)
+                return v
+              },
+              (e) => {
+                report(e)
+                return null
+              },
+            ),
+            L.reload(),
+          ])
+          setPluginModal(freshPlugins ? next : null)
         }}
       />
     ) : null
@@ -197,7 +210,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           x={L.data}
           plugins={pluginsView}
           onConnectPlugin={openPluginConnect}
-          onConfigureCompanion={(e) => openPluginCompanion(e, false)}
+          onConfigureCompanion={(e) => openPluginCompanion(e, true)}
         />
         {disconnectModal}
         {pluginModalNode}
@@ -236,9 +249,13 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           plugins={platformPlugins}
           pluginOwner={pluginOwner}
           onConnectPlugin={openPluginConnect}
-          onConfigureCompanion={(e) => openPluginCompanion(e, false)}
+          onConfigureCompanion={(e) => openPluginCompanion(e, true)}
           onDisconnect={(req) => setLeave({ req })}
         />
+      ) : P.loading ? (
+        <Page title={t("integrations:page.title")} back={back} max={720}>
+          <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
+        </Page>
       ) : platformPlugins.length > 0 ? (
         <Page
           title={resolvePluginText(platformPlugins[0].plugin.platform_name, lang()) || providerId}
@@ -253,9 +270,13 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
               showManageLink
               dataAttr="provider"
               onConnect={openPluginConnect}
-              onConfigureCompanion={(e) => openPluginCompanion(e, false)}
+              onConfigureCompanion={(e) => openPluginCompanion(e, true)}
             />
           </div>
+        </Page>
+      ) : P.error ? (
+        <Page title={t("integrations:page.title")} back={back}>
+          <Empty title={P.error.message} />
         </Page>
       ) : (
         <Page title={t("integrations:page.title")} back={back}>
@@ -704,13 +725,9 @@ function InstalledPluginsSection({
           const subParts = [
             platformLabel,
             summary,
-            needsCompanion
-              ? t(
-                  owner
-                    ? "integrations:plugins.companionNeededOwnerHint"
-                    : "integrations:plugins.companionNeededOtherHint",
-                )
-              : plugin.connections.length > 0
+            needsCompanion && !owner
+              ? t("integrations:plugins.companionNeededOtherHint")
+              : !needsCompanion && plugin.connections.length > 0
                 ? t("integrations:page.connectedN", { count: plugin.connections.length })
                 : "",
           ].filter(Boolean)
@@ -744,7 +761,7 @@ function InstalledPluginsSection({
               data-integrations-plugin-store={store.id}
             >
               <div className="flex flex-wrap items-center justify-end gap-1.5">
-                {needsCompanion && owner && (
+                {needsCompanion && owner ? (
                   <Button
                     size="xs"
                     variant="default"
@@ -757,19 +774,20 @@ function InstalledPluginsSection({
                     <CpuIcon className="size-3.5" aria-hidden />
                     {t("pages:plugins.enableCompanion")}
                   </Button>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={(ev) => {
+                      ev.stopPropagation()
+                      onConnect(entry)
+                    }}
+                    data-integrations-plugin-connect={plugin.id}
+                  >
+                    <PlusIcon className="size-3.5" />
+                    {t("integrations:view.add")}
+                  </Button>
                 )}
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={(ev) => {
-                    ev.stopPropagation()
-                    onConnect(entry)
-                  }}
-                  data-integrations-plugin-connect={plugin.id}
-                >
-                  <PlusIcon className="size-3.5" />
-                  {t("integrations:view.add")}
-                </Button>
               </div>
             </Row>
           )

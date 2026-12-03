@@ -96,7 +96,7 @@ test("useHubQuery routes Unauthenticated to sign-in without exposing an error st
   assert.equal(h.emitted, 1)
 })
 
-test("useHubQuery only reads lazy ctx.signal when the fetcher accepts a signal parameter", async () => {
+test("useHubQuery only reads lazy ctx.signal when abortable is explicitly enabled", async () => {
   const baseQuery = {
     data: undefined,
     error: null,
@@ -118,13 +118,19 @@ test("useHubQuery only reads lazy ctx.signal when the fetcher accepts a signal p
     return ctx
   }
 
+  // Default (abortable omitted / false): never reads ctx.signal even if fn accepts an argument.
   const h0 = harness(baseQuery, 1)
-  h0.exports.useHubQuery(["no-signal"], async () => "ok")
+  h0.exports.useHubQuery(["no-signal"], async (sig) => sig ?? "ok")
   assert.equal(await h0.lastQueryOpts.queryFn(makeCtx()), "ok")
   assert.equal(reads, 0)
 
+  const hFalse = harness(baseQuery, 1)
+  hFalse.exports.useHubQuery(["abort-false"], async (sig) => sig ?? "ok", { abortable: false })
+  assert.equal(await hFalse.lastQueryOpts.queryFn(makeCtx()), "ok")
+  assert.equal(reads, 0)
+
   const h1 = harness(baseQuery, 1)
-  h1.exports.useHubQuery(["with-signal"], async (signal) => signal)
+  h1.exports.useHubQuery(["with-signal"], async (signal) => signal, { abortable: true })
   assert.equal(await h1.lastQueryOpts.queryFn(makeCtx()), ac.signal)
   assert.equal(reads, 1)
 })

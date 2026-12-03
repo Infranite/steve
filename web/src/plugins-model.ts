@@ -79,6 +79,114 @@ export type PluginVersionDisplay = Omit<PluginVersionSummary, "protocol"> & {
   protocol: number | null
 }
 
+export type VersionSwitchAction = "install" | "upgrade" | "rollback" | "restore_cached" | null
+export type PreviousVersionAction = { version: string; direction: "rollback" | "restore" }
+
+type SemverPrereleaseId = { numeric: true; raw: string } | { numeric: false; raw: string }
+
+export type ParsedSemver = {
+  major: number
+  minor: number
+  patch: number
+  prerelease: SemverPrereleaseId[]
+}
+
+const isAsciiDigit = (code: number): boolean => code >= 48 && code <= 57
+const isSemverIdentChar = (code: number): boolean =>
+  isAsciiDigit(code) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45
+
+function isValidIdentString(part: string): boolean {
+  if (!part.length) return false
+  for (let i = 0; i < part.length; i++) {
+    if (!isSemverIdentChar(part.charCodeAt(i))) return false
+  }
+  return true
+}
+
+function isAllDigits(part: string): boolean {
+  if (!part.length) return false
+  for (let i = 0; i < part.length; i++) {
+    if (!isAsciiDigit(part.charCodeAt(i))) return false
+  }
+  return true
+}
+
+function parseCoreInt(part: string): number | null {
+  if (!isAllDigits(part)) return null
+  if (part.length > 1 && part.charCodeAt(0) === 48) return null
+  const n = Number(part)
+  return Number.isSafeInteger(n) ? n : null
+}
+
+/** Parse a SemVer 2.0.0 string (`major.minor.patch[-prerelease][+build]`) without regex. */
+export function parseSemver(raw: string): ParsedSemver | null {
+  if (!raw) return null
+  const plusIdx = raw.indexOf("+")
+  if (plusIdx >= 0) {
+    const buildStr = raw.slice(plusIdx + 1)
+    if (!buildStr.length) return null
+    for (const part of buildStr.split(".")) {
+      if (!isValidIdentString(part)) return null
+    }
+  }
+  const withoutBuild = plusIdx >= 0 ? raw.slice(0, plusIdx) : raw
+  const dashIdx = withoutBuild.indexOf("-")
+  const coreStr = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild
+  const preStr = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1) : null
+
+  const coreParts = coreStr.split(".")
+  if (coreParts.length !== 3) return null
+  const major = parseCoreInt(coreParts[0])
+  const minor = parseCoreInt(coreParts[1])
+  const patch = parseCoreInt(coreParts[2])
+  if (major === null || minor === null || patch === null) return null
+
+  const prerelease: SemverPrereleaseId[] = []
+  if (preStr !== null) {
+    if (!preStr.length) return null
+    for (const part of preStr.split(".")) {
+      if (!isValidIdentString(part)) return null
+      if (isAllDigits(part)) {
+        if (part.length > 1 && part.charCodeAt(0) === 48) return null
+        prerelease.push({ numeric: true, raw: part })
+      } else {
+        prerelease.push({ numeric: false, raw: part })
+      }
+    }
+  }
+  return { major, minor, patch, prerelease }
+}
+
+function compareSemverId(a: SemverPrereleaseId, b: SemverPrereleaseId): -1 | 0 | 1 {
+  if (a.numeric && b.numeric) {
+    if (a.raw.length !== b.raw.length) return a.raw.length < b.raw.length ? -1 : 1
+    return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0
+  }
+  if (a.numeric !== b.numeric) return a.numeric ? -1 : 1
+  return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0
+}
+
+/** Compare two SemVer 2.0.0 strings per SemVer precedence rules; returns null if either is invalid. */
+export function compareSemver(aRaw: string, bRaw: string): -1 | 0 | 1 | null {
+  const a = parseSemver(aRaw)
+  const b = parseSemver(bRaw)
+  if (!a || !b) return null
+  if (a.major !== b.major) return a.major < b.major ? -1 : 1
+  if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1
+  if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1
+  const aPre = a.prerelease
+  const bPre = b.prerelease
+  if (aPre.length === 0 && bPre.length === 0) return 0
+  if (aPre.length === 0) return 1
+  if (bPre.length === 0) return -1
+  const len = Math.min(aPre.length, bPre.length)
+  for (let i = 0; i < len; i++) {
+    const cmp = compareSemverId(aPre[i], bPre[i])
+    if (cmp !== 0) return cmp
+  }
+  return aPre.length < bPre.length ? -1 : aPre.length > bPre.length ? 1 : 0
+}
+
 const KIND_ORDER: readonly PluginKindGroupKey[] = ["provider", "driver", "theme", "other"]
 
 /** Polling cadence (ms) while a plugin instance or companion daemon is starting or backing off. */
@@ -444,11 +552,11 @@ export function countTabIndicators(view: PluginsView): TabIndicators {
   }
 }
 
-/** Extract the latest release changelog note for a plugin, if provided by the store index. */
+/** Extract the latest compatible release changelog note for a plugin, if provided by the store index. */
 export function latestChangelog(plugin: Plugin, locale: string): string {
   const versions = plugin.versions ?? []
   if (!versions.length) return ""
-  const target = plugin.latest || plugin.version
+  const target = plugin.version
   const match = versions.find((v) => v.version === target) ?? versions[0]
   return resolvePluginText(match?.changelog, locale)
 }
@@ -469,20 +577,35 @@ export function versionHistory(plugin: Plugin): PluginVersionDisplay[] {
   ]
 }
 
-/** Determine whether the owner can switch/install a specific version row in the detail sheet. */
+/** Determine the direction and action for switching/installing a specific version row in the detail sheet. */
 export function canSwitchVersion(
   plugin: Plugin,
   target: Pick<PluginVersionSummary, "version" | "compatible" | "available">,
   owner: boolean,
-): "install" | "rollback" | null {
+): VersionSwitchAction {
   if (!owner) return null
   if (!plugin.installed) {
     return target.compatible && target.available ? "install" : null
   }
   if (target.version === plugin.installed.version) return null
+  const cmp = compareSemver(target.version, plugin.installed.version)
+  if (cmp === null || cmp === 0) return null
   const isCachedPrevious = plugin.installed.previous_version === target.version
-  if (isCachedPrevious || (target.compatible && target.available)) return "rollback"
-  return null
+  if (cmp > 0) {
+    if (target.compatible && target.available) return "upgrade"
+    return isCachedPrevious ? "restore_cached" : null
+  }
+  return isCachedPrevious || (target.compatible && target.available) ? "rollback" : null
+}
+
+/** Describe the quick previous-version switch action so post-rollback restorations are never labeled as rollbacks. */
+export function previousVersionAction(plugin: Plugin): PreviousVersionAction | null {
+  const inst = plugin.installed
+  const prev = inst?.previous_version
+  if (!inst || !prev || prev === inst.version) return null
+  const cmp = compareSemver(prev, inst.version)
+  if (cmp === null || cmp === 0) return null
+  return { version: prev, direction: cmp > 0 ? "restore" : "rollback" }
 }
 
 /** Summarize everything an uninstall will stop, delete, or keep before the owner confirms. */
@@ -502,7 +625,7 @@ export function summarizeUninstallImpact(plugin: Plugin): UninstallImpact | null
     companionId: inst.companion?.id ?? null,
     companionScope,
     removesVaultSecrets: companionScope === "shared",
-    canPurgeCompanionData: hasCompanion,
+    canPurgeCompanionData: companionScope === "shared",
   }
 }
 

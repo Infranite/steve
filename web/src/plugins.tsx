@@ -61,6 +61,7 @@ import { SegmentedControl, type SegmentOption } from "@/components/affect/segmen
 import { go, Section, Panel, Row, Empty, Notice, Meta, StatusDot, Loading, Chevron } from "@/ui"
 import { Unauthenticated } from "@/api"
 import { accountsApi, type RAccount } from "@/api/accounts"
+import { vaultApi } from "@/api/vault"
 import {
   pluginsApi,
   type Plugin,
@@ -99,6 +100,7 @@ import {
   pluginDestination,
   pluginEntryKey,
   pluginHealth,
+  previousVersionAction,
   resolvePluginText,
   storeInstalledCount,
   summarizeCompanion,
@@ -441,8 +443,14 @@ export function PluginsSettingsPane() {
         mine={mine}
         onClose={() => setDetailRef(null)}
         changed={changed}
-        onRequestUninstall={(e) => setModal({ kind: "uninstall", storeId: e.store.id, pluginId: e.plugin.id })}
-        onRequestCompanion={(e) => setModal({ kind: "companion", storeId: e.store.id, pluginId: e.plugin.id })}
+        onRequestUninstall={(e) => {
+          setDetailRef(null)
+          setModal({ kind: "uninstall", storeId: e.store.id, pluginId: e.plugin.id })
+        }}
+        onRequestCompanion={(e) => {
+          setDetailRef(null)
+          setModal({ kind: "companion", storeId: e.store.id, pluginId: e.plugin.id })
+        }}
       />
 
       {modal?.kind === "uninstall" && modalEntry?.plugin.installed && (
@@ -544,6 +552,20 @@ function InstalledTab({
   )
 }
 
+function switchPreviousVersion(
+  s: PluginStore,
+  p: Plugin,
+  action: NonNullable<ReturnType<typeof previousVersionAction>>,
+) {
+  if (action.direction === "restore") {
+    const listed = p.versions?.find((v) => v.version === action.version)
+    if (listed?.compatible && listed.available) {
+      return pluginsApi.install(s.id, p.id, action.version)
+    }
+  }
+  return pluginsApi.rollback(s.id, p.id)
+}
+
 function InstalledCard({
   entry,
   v,
@@ -577,6 +599,7 @@ function InstalledCard({
       : healthBadgeSpec(rawHealth)
   const companion = summarizeCompanion(p)
   const changelog = latestChangelog(p, lang())
+  const prevAction = previousVersionAction(p)
 
   const runUpgrade = async () => {
     setBusy(true)
@@ -594,12 +617,12 @@ function InstalledCard({
   }
 
   const runQuickRollback = async () => {
-    if (!inst.previous_version) return
+    if (!prevAction) return
     setBusy(true)
     setActionErr("")
     try {
-      await pluginsApi.rollback(s.id, p.id)
-      toast(t("pages:plugins.rolledBack", { name, version: inst.previous_version }))
+      await switchPreviousVersion(s, p, prevAction)
+      toast(t("pages:plugins.rolledBack", { name, version: prevAction.version }))
       await changed()
     } catch (err) {
       if (err instanceof Unauthenticated) report(err)
@@ -680,10 +703,15 @@ function InstalledCard({
                     {t(inst.companion.configured ? "pages:plugins.reconfigureCompanion" : "pages:plugins.enableCompanion")}
                   </DropdownMenuItem>
                 )}
-                {inst.previous_version && (
+                {prevAction && (
                   <DropdownMenuItem disabled={busy} onClick={() => void runQuickRollback()} data-plugin-rollback-quick>
                     <RotateCcwIcon />
-                    {t("pages:plugins.rollbackTo", { version: inst.previous_version })}
+                    {t(
+                      prevAction.direction === "restore"
+                        ? "pages:plugins.restoreVersionTo"
+                        : "pages:plugins.rollbackTo",
+                      { version: prevAction.version },
+                    )}
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuSeparator />
@@ -775,7 +803,6 @@ function CompanionRow({
       <span className="inline-flex flex-wrap items-center gap-1.5">
         <StatusDot s={DOT[companion.state] ?? "idle"} />
         <span>{t(`pages:plugins.state.${companion.state}`)}</span>
-        {companion.pid != null && <span className="font-mono text-tertiary">PID {companion.pid}</span>}
       </span>
     )
 
@@ -786,7 +813,6 @@ function CompanionRow({
           <span className="inline-flex flex-wrap items-center gap-1.5">
             <CpuIcon className="size-3.5 text-muted-foreground" aria-hidden />
             <span>{t("pages:plugins.companionLabel")}</span>
-            <span className="font-mono type-footnote text-muted-foreground">{companion.id}</span>
             <Badge variant="secondary" size="sm">
               {scopeLabel}
             </Badge>
@@ -823,7 +849,6 @@ function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
     return (
       <IntegrationRow
         title={t("pages:plugins.noActiveConnections")}
-        hint={t("pages:plugins.connectInIntegrationsHint")}
         data-plugin-connections="0"
       >
         <Button size="sm" variant="outline" onClick={() => go("#/integrations")} data-plugin-destination="integrations">
@@ -886,10 +911,7 @@ function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
           </div>
         )
       })}
-      <IntegrationRow
-        title={t("pages:plugins.manageInIntegrations")}
-        hint={t("pages:plugins.connectInIntegrationsHint")}
-      >
+      <IntegrationRow title={t("pages:plugins.manageInIntegrations")}>
         <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => go("#/integrations")} data-plugin-destination="integrations">
           {t("pages:plugins.toIntegrations")}
           <ArrowUpRightIcon className="size-3.5" aria-hidden />
@@ -1186,7 +1208,7 @@ function StorePluginCard({
   const canUpdate = canUpgradePlugin(p, v.owner)
   const caps = p.capabilities ?? []
   const note = latestChangelog(p, lang())
-  const latestVer = p.latest || p.version
+  const compatVer = p.version
 
   const installOrUpdate = async () => {
     const label = p.installed ? t("pages:plugins.updated", { name }) : t("pages:plugins.installed", { name })
@@ -1220,7 +1242,7 @@ function StorePluginCard({
             {p.installed ? (
               canUpdate ? (
                 <Badge tone="warning" size="sm">
-                  {t("pages:plugins.upgradable", { version: latestVer })}
+                  {t("pages:plugins.upgradable", { version: compatVer })}
                 </Badge>
               ) : (
                 <Badge tone="success" size="sm">
@@ -1265,7 +1287,7 @@ function StorePluginCard({
       <CardFooter>
         <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
           <span className="font-mono" data-plugin-version>
-            v{latestVer}
+            v{compatVer}
           </span>
           {why && (
             <span className="truncate text-attention" data-plugin-why={p.unsupported ? "unsupported" : "unavailable"}>
@@ -1349,8 +1371,6 @@ function SourcesTab({ v, reload }: { v: PluginsView; reload: () => Promise<void>
 
   return (
     <div className="flex flex-col gap-6" data-plugins-sources>
-      <Notice tone="info">{t("pages:plugins.syncScheduleNote")}</Notice>
-
       <Section label={`${t("pages:plugins.librariesSection")} · ${stores.length}`}>
         {stores.length > 0 ? (
           <Panel>
@@ -1490,12 +1510,32 @@ function AddStore({ reload }: { reload: () => Promise<void> }) {
   const [address, setAddress] = useState("")
   const [token, setToken] = useState("")
   const [showAuth, setShowAuth] = useState(false)
+  const [noVault, setNoVault] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState("")
 
+  useEffect(() => {
+    if (!showAuth) {
+      setNoVault(false)
+      return
+    }
+    let active = true
+    vaultApi.status().then(
+      (x) => {
+        if (active) setNoVault(!x.initialized)
+      },
+      () => {},
+    )
+    return () => {
+      active = false
+    }
+  }, [showAuth])
+
+  const vaultBlocked = showAuth && token.trim().length > 0 && noVault
+
   const submit = async () => {
     const addr = address.trim()
-    if (!addr || busy) return
+    if (!addr || busy || vaultBlocked) return
     setBusy(true)
     setErr("")
     try {
@@ -1537,7 +1577,12 @@ function AddStore({ reload }: { reload: () => Promise<void> }) {
             disabled={busy}
             data-plugin-add-address
           />
-          <Button type="submit" variant="outline" disabled={busy || !address.trim()} data-plugin-add-go>
+          <Button
+            type="submit"
+            variant="outline"
+            disabled={busy || !address.trim() || vaultBlocked}
+            data-plugin-add-go
+          >
             {busy ? <Spinner className="size-4" /> : t("pages:plugins.add")}
           </Button>
         </div>
@@ -1558,25 +1603,37 @@ function AddStore({ reload }: { reload: () => Promise<void> }) {
         </div>
 
         {showAuth && (
-          <Field>
-            <FieldLabel htmlFor="plugin-store-token">
-              {t("pages:plugins.authTokenLabel")}
-              <LockIcon className="ml-1 inline size-3 text-muted-foreground" aria-hidden />
-            </FieldLabel>
-            <Input
-              id="plugin-store-token"
-              type="password"
-              className="font-mono"
-              value={token}
-              onChange={(ev) => setToken(ev.target.value)}
-              placeholder={t("pages:plugins.authTokenPlaceholder")}
-              autoComplete="off"
-              spellCheck={false}
-              disabled={busy}
-              data-plugin-add-token
-            />
-            <FieldDescription>{t("pages:plugins.authTokenHint")}</FieldDescription>
-          </Field>
+          <div className="flex flex-col gap-3">
+            {noVault && (
+              <Notice
+                tone="attention"
+                data-plugin-add-no-vault
+                action={
+                  <Button size="xs" variant="outline" onClick={() => go("#/vault")} data-go-enable-vault>
+                    {t("accounts:connect.enableVault")}
+                  </Button>
+                }
+              >
+                {t("accounts:connect.noVault")}
+              </Notice>
+            )}
+            <Field>
+              <FieldLabel htmlFor="plugin-store-token">{t("pages:plugins.authTokenLabel")}</FieldLabel>
+              <Input
+                id="plugin-store-token"
+                type="password"
+                className="font-mono"
+                value={token}
+                onChange={(ev) => setToken(ev.target.value)}
+                placeholder={t("pages:plugins.authTokenPlaceholder")}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                data-plugin-add-token
+              />
+              <FieldDescription>{t("pages:plugins.authTokenHint")}</FieldDescription>
+            </Field>
+          </div>
         )}
 
         {err && (
@@ -1641,6 +1698,7 @@ function PluginDetailSheet({
       : ""
   const canInstall = canInstallPlugin(p, v.owner)
   const canUpdate = canUpgradePlugin(p, v.owner)
+  const prevAction = previousVersionAction(p)
 
   const runAction = async (key: string, fn: () => Promise<unknown>, okToast: string) => {
     setBusyKey(key)
@@ -1716,7 +1774,7 @@ function PluginDetailSheet({
                   data-plugin-detail-install
                 >
                   {busyKey === "install" ? <Spinner className="size-3.5" /> : <DownloadIcon className="size-3.5" />}
-                  {t("pages:plugins.installVersion", { version: p.latest || p.version })}
+                  {t("pages:plugins.installVersion", { version: p.version })}
                 </Button>
               ) : why ? (
                 <Badge tone="warning" size="md">
@@ -1749,7 +1807,7 @@ function PluginDetailSheet({
                   </Badge>
                 )}
 
-                {v.owner && inst.previous_version && (
+                {v.owner && prevAction && (
                   <Button
                     size="sm"
                     variant="outline"
@@ -1757,8 +1815,8 @@ function PluginDetailSheet({
                     onClick={() =>
                       void runAction(
                         "rollback-prev",
-                        () => pluginsApi.rollback(s.id, p.id),
-                        t("pages:plugins.rolledBack", { name, version: inst.previous_version! }),
+                        () => switchPreviousVersion(s, p, prevAction),
+                        t("pages:plugins.rolledBack", { name, version: prevAction.version }),
                       )
                     }
                     data-plugin-rollback
@@ -1768,7 +1826,12 @@ function PluginDetailSheet({
                     ) : (
                       <RotateCcwIcon className="size-3.5" />
                     )}
-                    {t("pages:plugins.rollbackTo", { version: inst.previous_version })}
+                    {t(
+                      prevAction.direction === "restore"
+                        ? "pages:plugins.restoreVersionTo"
+                        : "pages:plugins.rollbackTo",
+                      { version: prevAction.version },
+                    )}
                   </Button>
                 )}
 
@@ -1879,13 +1942,13 @@ function PluginDetailSheet({
                 <h4 className="type-footnote font-medium text-muted-foreground">
                   {t("pages:plugins.sectionCompanion")}
                 </h4>
-                {v.owner && companion?.scope === "shared" && (
+                {v.owner && companion?.scope === "shared" && companion.configured && (
                   <Button
                     size="xs"
-                    variant={companion.configured ? "outline" : "default"}
+                    variant="outline"
                     onClick={() => onRequestCompanion(entry)}
                   >
-                    {t(companion.configured ? "pages:plugins.reconfigure" : "pages:plugins.enableCompanion")}
+                    {t("pages:plugins.reconfigure")}
                   </Button>
                 )}
               </div>
@@ -1893,11 +1956,22 @@ function PluginDetailSheet({
                 <Panel>
                   <Row
                     title={companion.id}
-                    sub={t(
-                      companion.scope === "shared"
-                        ? "pages:plugins.companionScopeSharedSub"
-                        : "pages:plugins.companionScopePerInstanceSub",
-                    )}
+                    sub={
+                      <span className="flex flex-col gap-0.5">
+                        <span>
+                          {t(
+                            companion.scope === "shared"
+                              ? "pages:plugins.companionScopeSharedSub"
+                              : "pages:plugins.companionScopePerInstanceSub",
+                          )}
+                        </span>
+                        {companion.pid != null && (
+                          <span className="font-mono text-tertiary" data-plugin-detail-companion-pid>
+                            PID {companion.pid}
+                          </span>
+                        )}
+                      </span>
+                    }
                   >
                     <Badge
                       tone={
@@ -2063,20 +2137,29 @@ function PluginDetailSheet({
                               () =>
                                 switchAction === "rollback"
                                   ? pluginsApi.rollback(s.id, p.id, ver.version)
-                                  : pluginsApi.install(s.id, p.id, ver.version),
-                              switchAction === "rollback"
-                                ? t("pages:plugins.rolledBack", { name, version: ver.version })
-                                : t("pages:plugins.installed", { name }),
+                                  : switchAction === "restore_cached"
+                                    ? pluginsApi.rollback(s.id, p.id)
+                                    : pluginsApi.install(s.id, p.id, ver.version),
+                              switchAction === "upgrade"
+                                ? t("pages:plugins.updated", { name })
+                                : switchAction === "install"
+                                  ? t("pages:plugins.installed", { name })
+                                  : t("pages:plugins.rolledBack", { name, version: ver.version }),
                             )
                           }
                           data-plugin-version-switch={ver.version}
+                          data-plugin-version-action={switchAction}
                         >
                           {rowBusy ? (
                             <Spinner className="size-3" />
-                          ) : switchAction === "rollback" ? (
-                            t("pages:plugins.switchVersion")
-                          ) : (
+                          ) : switchAction === "upgrade" ? (
+                            t("pages:plugins.update")
+                          ) : switchAction === "install" ? (
                             t("pages:plugins.install")
+                          ) : switchAction === "rollback" ? (
+                            t("pages:plugins.rollback")
+                          ) : (
+                            t("pages:plugins.switchVersion")
                           )}
                         </Button>
                       )}

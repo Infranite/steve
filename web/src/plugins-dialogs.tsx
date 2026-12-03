@@ -174,7 +174,7 @@ export function CompanionConfigDialog({
       <DialogContent className="sm:max-w-[480px]" data-plugin-companion-dialog={comp.id}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{t("pages:plugins.companionConfigSub", { id: comp.id })}</DialogDescription>
+          <DialogDescription>{t("pages:plugins.companionConfigSub")}</DialogDescription>
         </DialogHeader>
         <form
           className="contents"
@@ -280,7 +280,7 @@ export function PluginConnectDialog({
             <DialogDescription>
               {t(
                 owner ? "integrations:plugins.companionRequiredOwner" : "integrations:plugins.companionRequiredOther",
-                { name, id: comp?.id ?? "" },
+                { name },
               )}
             </DialogDescription>
           </DialogHeader>
@@ -338,7 +338,8 @@ export function PluginConnectDialog({
   }
 
   const filled = arePluginFieldsSatisfied(fields, vals) && arePluginFieldsSatisfied(compFields, compVals)
-  const hasOptionalFields = fields.some((f) => !f.required)
+  const showSharedCompanionOptionalNote =
+    comp?.scope === "shared" && fields.some((f) => !f.required)
   const sharedCompanionUnhealthy =
     comp?.scope === "shared" &&
     comp.configured &&
@@ -389,7 +390,7 @@ export function PluginConnectDialog({
               ) : undefined
             }
           >
-            {t("integrations:plugins.companionNotRunning", { id: comp.id })}
+            {t("integrations:plugins.companionNotRunning")}
           </Notice>
         )}
 
@@ -399,8 +400,7 @@ export function PluginConnectDialog({
             data-plugin-connect-companion-ready
           >
             <CpuIcon className="size-3.5 shrink-0" aria-hidden />
-            <span>{t("integrations:plugins.companionReadyNote", { id: comp.id })}</span>
-            {comp.endpoint && <span className="break-all font-mono text-tertiary">{comp.endpoint}</span>}
+            <span>{t("integrations:plugins.companionReadyNote")}</span>
           </div>
         )}
 
@@ -439,7 +439,7 @@ export function PluginConnectDialog({
               />
             )}
 
-            {hasOptionalFields && (
+            {showSharedCompanionOptionalNote && (
               <p className="type-footnote text-muted-foreground" data-plugin-optional-hint>
                 {t("integrations:plugins.optionalFieldsNote")}
               </p>
@@ -448,7 +448,7 @@ export function PluginConnectDialog({
             {compFields.length > 0 && (
               <div className="flex flex-col gap-3 border-t border-border/60 pt-3">
                 <p className="type-footnote font-medium text-muted-foreground">
-                  {t("integrations:plugins.perInstanceCompanionFields", { id: comp?.id ?? "" })}
+                  {t("integrations:plugins.perInstanceCompanionFields")}
                 </p>
                 <PluginFieldList
                   fields={compFields}
