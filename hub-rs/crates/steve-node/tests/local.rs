@@ -421,21 +421,33 @@ impl T {
     }
 }
 
-/// Waits until the operation is finished; returns its final state.
+/// Waits on durable journal commit notifications until `op` reaches a finished state; returns its
+/// final state. Bounded by the shared test deadline [`steve_runtime::testkit::EVENTUALLY`].
 async fn finished(n: &LocalNode, op: &str) -> Observed {
-    let t0 = Instant::now();
-    loop {
-        let r = n.operation(OperationId::new(op).unwrap()).await.unwrap();
+    let op_id = OperationId::new(op).unwrap();
+    let committed = n.journal_committed();
+    let observed = Mutex::new(None);
+    let diagnostic = steve_runtime::testkit::on_timeout(|| async {
+        let receipt = n.operation(op_id.clone()).await;
+        let heads = n.streams().await;
+        format!(
+            "operation finished within {:?}: op={op}, receipt={receipt:?}, streams={heads:?}",
+            steve_runtime::testkit::EVENTUALLY
+        )
+    });
+    steve_runtime::testkit::eventually_notified(diagnostic, &committed, || async {
+        let r = n.operation(op_id.clone()).await.unwrap();
         if r.state.is_finished() {
-            return r.state;
+            *observed.lock().unwrap() = Some(r.state);
+            return true;
         }
-        assert!(
-            t0.elapsed() < Duration::from_secs(15),
-            "{op}: {:?}",
-            r.state
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        false
+    })
+    .await;
+    observed
+        .into_inner()
+        .unwrap()
+        .expect("operation finished after journal commit notification")
 }
 
 fn ok(s: &Observed) -> bool {
@@ -2957,16 +2969,23 @@ async fn open_again(t: &T) -> LocalNode {
     }
 }
 
+/// Waits on durable journal commit notifications until every stream's produced events are
+/// acknowledged (and their finished command bodies compacted in the same commit). Bounded by the
+/// shared test deadline [`steve_runtime::testkit::EVENTUALLY`].
 async fn all_acknowledged(n: &LocalNode) {
-    let t0 = Instant::now();
-    loop {
+    let committed = n.journal_committed();
+    let diagnostic = steve_runtime::testkit::on_timeout(|| async {
+        let heads = n.streams().await;
+        format!(
+            "all journal streams acknowledged within {:?}: streams={heads:?}",
+            steve_runtime::testkit::EVENTUALLY
+        )
+    });
+    steve_runtime::testkit::eventually_notified(diagnostic, &committed, || async {
         let heads = n.streams().await.unwrap();
-        if !heads.is_empty() && heads.iter().all(|h| h.acknowledged == h.produced) {
-            return;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(15), "{heads:?}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        !heads.is_empty() && heads.iter().all(|h| h.acknowledged == h.produced)
+    })
+    .await;
 }
 
 /// A deleted journal (the node home made again) is a new journal: its streams get another epoch
@@ -3238,16 +3257,30 @@ async fn a_full_disk_stops_new_work_but_not_stopping_or_the_end() {
     n.shutdown().await;
 }
 
+/// Ample synthetic free disk space (`1 TiB`) before forcing high-water admission refusal.
+const AMPLE_FREE_BYTES: u64 = 1 << 40;
+/// Number of padded turns buffered while the sink refuses delivery so live journal bytes exceed
+/// [`MIN_UNCOMPACTED_JOURNAL_BYTES`] without violating the 1 MiB single-command body cap.
+const COMPACTION_TURN_COUNT: usize = 4;
+/// Padding per turn (just under the 1 MiB single-command body limit).
+const COMPACTION_PAD_BYTES: usize = 900_000;
+/// Lower bound on live SQLite journal bytes after committing `COMPACTION_TURN_COUNT` unacked turns.
+const MIN_UNCOMPACTED_JOURNAL_BYTES: u64 = (COMPACTION_TURN_COUNT * COMPACTION_PAD_BYTES) as u64;
+/// Extra headroom fraction (`used / 8`, giving limit = `9/8 * used`) so low water
+/// (`Storage::default().low_water`% of limit = `0.9 * used`) stays below `used` before compaction
+/// (exercising hysteresis) and above post-ack live usage after compaction.
+const HYSTERESIS_HEADROOM_DIVISOR: u64 = 8;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_ack_compacts_the_journal_under_low_water_and_work_is_taken_again() {
     let t = T::new(&[]);
-    let free = Arc::new(AtomicU64::new(1 << 40));
+    let free = Arc::new(AtomicU64::new(AMPLE_FREE_BYTES));
     // the Hub takes nothing for now: events and command bodies stay in the journal
     t.sink.set_failing(true);
     let n = t.node_with_free(&free);
     ready(&n, "s_1").await;
-    let pad = "x".repeat(900_000);
-    for i in 1..=4 {
+    let pad = "x".repeat(COMPACTION_PAD_BYTES);
+    for i in 1..=COMPACTION_TURN_COUNT {
         let op = format!("op_t{i}");
         let text = format!("@say {i}\n{pad}");
         n.start_turn(now_cmd(
@@ -3258,10 +3291,9 @@ async fn the_ack_compacts_the_journal_under_low_water_and_work_is_taken_again() 
         .unwrap();
         assert!(ok(&finished(&n, &op).await));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let db = rusqlite::Connection::open(t.home.join("node.sqlite3")).unwrap();
     let (file, used) = journal_sizes(&db);
-    assert!(used > 3_600_000, "{used}");
+    assert!(used > MIN_UNCOMPACTED_JOURNAL_BYTES, "{used}");
     // high-water: the filesystem's room past the reserve is just what the journal uses
     free.store(RESERVE - (file - used), Ordering::SeqCst);
     let r = n
@@ -3278,24 +3310,29 @@ async fn the_ack_compacts_the_journal_under_low_water_and_work_is_taken_again() 
         ))
         .await;
     assert!(!exhausted(&r), "control keeps its margin: {r:?}");
-    // a little room again, but usage is still above 80% of the limit: still refused
-    free.store(RESERVE - (file - used) + used / 8, Ordering::SeqCst);
+    // a little room again, but usage is still above low water of the limit: still refused
+    let headroom = used / HYSTERESIS_HEADROOM_DIVISOR;
+    free.store(RESERVE - (file - used) + headroom, Ordering::SeqCst);
     let r = n
         .start_turn(now_cmd("op_t5", turn("s_1", "t_5", "a_5", "hello")))
         .await;
     assert!(exhausted(&r), "hysteresis: {r:?}");
-    // the Hub takes the events: the ack drops them and the finished turns' bodies
+    // the Hub takes the events: the ack drops them and the finished turns' bodies atomically
     t.sink.set_failing(false);
     all_acknowledged(&n).await;
     let specs = spec_ops(&db);
-    // the cancel finished at accept with no stream of its own: its body goes too
+    // the cancel finished at accept and its OperationChanged stream is acknowledged: its body goes too
     assert!(
         specs.is_empty(),
         "finished and acknowledged bodies are compacted: {specs:?}"
     );
-    // the limit is used * 9/8 now, so low water (80%) is 0.9 * used
+    // the limit is `used + headroom` now; low water uses the exact same percentage as `admit()`
+    let low_water_bytes = (used + headroom) / 100 * u64::from(Storage::default().low_water);
     let (_, after) = journal_sizes(&db);
-    assert!(after * 10 < used * 9, "{after} of {used}");
+    assert!(
+        after < low_water_bytes,
+        "compacted journal bytes {after} must drop below low-water {low_water_bytes} (before={used})"
+    );
     n.start_turn(now_cmd("op_t5", turn("s_1", "t_5", "a_5", "@say again")))
         .await
         .unwrap();

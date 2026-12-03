@@ -44,6 +44,7 @@ struct Metrics {
     limit: AtomicU64,
     alarm: Alarm,
     commits: AtomicU64,
+    committed: Arc<tokio::sync::Notify>,
 }
 
 /// One journal alarm: low bits are capacity/failure, high bits count lost windows.
@@ -240,6 +241,12 @@ impl Journal {
             self.metrics.file.load(Ordering::Acquire),
             self.metrics.commits.load(Ordering::Relaxed),
         )
+    }
+
+    /// Notification fired after every committed durable write transaction (state changes,
+    /// event flushes, delivery acknowledgements, and compaction).
+    pub fn committed(&self) -> Arc<tokio::sync::Notify> {
+        self.metrics.committed.clone()
     }
 
     /// A lost accepted window remains a failure even after capacity recovers.
@@ -757,6 +764,7 @@ impl Writer {
             if let Some(wake) = &self.wake {
                 wake.notify_one();
             }
+            self.metrics.committed.notify_waiters();
         }
         Ok(r)
     }

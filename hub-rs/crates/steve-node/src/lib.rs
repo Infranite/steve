@@ -1703,6 +1703,13 @@ impl LocalNode {
         self.0.j.cap_pages(pages)
     }
 
+    /// Tests: notification fired whenever a durable journal write transaction commits
+    /// (operation state transitions, event flushes, delivery acknowledgements, and compaction).
+    #[doc(hidden)]
+    pub fn journal_committed(&self) -> Arc<tokio::sync::Notify> {
+        self.0.j.committed()
+    }
+
     /// Where events go and where attachments come from (the Hub). Starts delivering what is waiting.
     pub fn connect(&self, sink: Arc<dyn EventSink>, files: Option<Arc<dyn HubFiles>>) {
         *self.0.sink.lock().unwrap() = Some(sink);
