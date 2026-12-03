@@ -338,8 +338,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/161.sql"),
     // 162: indexes for channel presence and supersession lookups (#939).
     include_str!("../migrations/162.sql"),
-    // 163: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
-    include_str!("../migrations/163.sql"),
+    // 164: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
+    include_str!("../migrations/164.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
