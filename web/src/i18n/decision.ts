@@ -100,5 +100,47 @@ export function decisionText(said: Said): string {
     case "workflow_budget_exhausted": return t("views:decision.workflowBudgetExhausted", { scope: prompt.scope, used: prompt.used, limit: prompt.limit })
     case "workflow_review_blocked": return t("views:decision.workflowReviewBlocked", { reason: prompt.reason })
     case "workflow_single_session_override": return t("views:decision.workflowSingleSessionOverride")
+    case "health_alert": {
+      const d = prompt.detail
+      switch (d.kind) {
+        case "channel_inbound_silent":
+          return t("views:decision.healthAlert.title.channelInboundSilent", { name: d.name, hours: d.silent_hours })
+        case "channel_disconnected":
+          return t("views:decision.healthAlert.title.channelDisconnected", { name: d.name })
+        case "channel_outbound_failures":
+          return t("views:decision.healthAlert.title.channelOutboundFailures", { name: d.name, count: d.consecutive_failures })
+        case "disk_low": {
+          const node = d.local ? t("views:decision.healthAlert.localHost") : d.node_name
+          const freeGb = (d.free_bytes / (1024 * 1024 * 1024))
+          const freeStr = freeGb >= 100 ? freeGb.toFixed(0) : freeGb.toFixed(1)
+          return d.below_floor
+            ? t("views:decision.healthAlert.title.diskFloor", { node, volume: d.mount_display, freeGb: freeStr })
+            : t("views:decision.healthAlert.title.diskLow", { node, volume: d.mount_display, freeGb: freeStr })
+        }
+        case "node_outdated": {
+          const node = d.local ? t("views:decision.healthAlert.localHost") : d.node_name
+          return t("views:decision.healthAlert.title.nodeOutdated", {
+            node,
+            nodeVersion: d.node_version,
+            hubVersion: d.hub_version,
+          })
+        }
+        case "node_offline": {
+          const node = d.local ? t("views:decision.healthAlert.localHost") : d.node_name
+          return t("views:decision.healthAlert.title.nodeOffline", { node, minutes: d.offline_mins })
+        }
+        case "orphan_resources":
+          return d.process_count === 0 && d.launch_agent_count > 0
+            ? t("views:decision.healthAlert.title.orphanResourcesAgentsOnly", {
+                agents: d.launch_agent_count,
+              })
+            : t("views:decision.healthAlert.title.orphanResources", {
+                processes: d.process_count,
+                agents: d.launch_agent_count,
+              })
+        case "plugin_credential":
+          return t("views:decision.healthAlert.title.pluginCredential", { name: d.name })
+      }
+    }
   }
 }

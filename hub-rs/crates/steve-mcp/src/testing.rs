@@ -50,6 +50,9 @@ impl Backend for Recorder {
         if let Some(w) = hint.why {
             v["why"] = w.into();
         }
+        if let Some(k) = hint.health_fault_key {
+            v["health_fault_key"] = k.into();
+        }
         self.rec(format!("{s} ask {v}"))
     }
     async fn request_approval(
@@ -57,11 +60,13 @@ impl Backend for Recorder {
         s: &String,
         action: String,
         detail: String,
+        health_fault_key: Option<String>,
     ) -> Result<(), ToolError> {
-        self.rec(format!(
-            "{s} request_approval {}",
-            serde_json::json!({"action": action, "detail": detail})
-        ))
+        let mut v = serde_json::json!({"action": action, "detail": detail});
+        if let Some(k) = health_fault_key {
+            v["health_fault_key"] = k.into();
+        }
+        self.rec(format!("{s} request_approval {v}"))
     }
     async fn deliver(
         &self,

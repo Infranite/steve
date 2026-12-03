@@ -13,6 +13,7 @@ install! { install(reg, cx) [vault] => [plugins, vault] {
     if vars(crate::plugins::AUTO_SYNC_VAR).as_deref().map(str::trim) == Some("off") {
         plugins.set_auto_sync(false);
     }
+    plugins.set_owned_procs_dir(cx.data_dir.join(steve_runtime::process::OWNED_PROCS_SUBDIR));
     {
         let p = plugins.clone();
         crate::metrics::set_plugin_pids(move || p.running_pids());

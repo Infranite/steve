@@ -2576,25 +2576,62 @@ pub fn post_notice_with_code(
     post_host_line: bool,
     at: i64,
 ) -> Result<ThreadNotice> {
-    let causal_key = if kind == "release" {
+    let release_key = if kind == "release" {
         item_id.map(|id| format!("release:{id}"))
     } else {
         None
     };
+    post_notice_with_causal_key(
+        w,
+        ws,
+        kind,
+        level,
+        text,
+        code,
+        params,
+        item_id,
+        release_key.as_deref(),
+        post_host_line,
+        at,
+    )
+}
 
-    // A later release notice for the same item supersedes prior open release failure notices
-    // and emits WorkEvent::Message for their conversation lines in the same transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn post_notice_with_causal_key(
+    w: &mut W<'_>,
+    ws: &str,
+    kind: &str,
+    level: &str,
+    text: &str,
+    code: Option<&str>,
+    params: Option<&Value>,
+    item_id: Option<&str>,
+    explicit_causal_key: Option<&str>,
+    post_host_line: bool,
+    at: i64,
+) -> Result<ThreadNotice> {
+    let causal_key = explicit_causal_key.map(str::to_owned).or_else(|| {
+        if kind == "release" {
+            item_id.map(|id| format!("release:{id}"))
+        } else {
+            None
+        }
+    });
+
+    // A later notice with the same causal_key supersedes prior open notices and emits
+    // WorkEvent::Message for their notification & conversation lines in the same transaction.
     if let Some(ref key) = causal_key {
-        let superseded: Vec<(String, Option<String>)> = w.all(
-            Query::select()
-                .columns(["id", "host_message_id"])
-                .from("thread_notices")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("causal_key").eq(key.as_str()))
-                .and_where(Expr::col("level").eq("fail"))
-                .and_where(Expr::col("closed_at").is_null()),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let mut q = Query::select();
+        q.columns(["id", "host_message_id"])
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(key.as_str()))
+            .and_where(Expr::col("closed_at").is_null());
+        if kind == "release" {
+            q.and_where(Expr::col("level").eq("fail"));
+        }
+        let superseded: Vec<(String, Option<String>)> =
+            w.all(&q, |r| Ok((r.get(0)?, r.get(1)?)))?;
         for (old_id, host_mid) in superseded {
             w.exec(
                 Query::update()
@@ -2610,6 +2647,11 @@ pub fn post_notice_with_code(
                     space: MAIN_SPACE.into(),
                 }));
             }
+            w.emit(DomainEvent::from(WorkEvent::Message {
+                id: old_id.into(),
+                ws: ws.into(),
+                space: "notify".into(),
+            }));
         }
     }
 
@@ -2773,6 +2815,101 @@ pub fn close_notice(
         }));
     }
     Ok(inserted > 0)
+}
+
+/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
+/// corresponding notification/main-space events in the same transaction.
+pub fn close_open_notices_by_causal_key(
+    w: &mut W<'_>,
+    ws: &str,
+    causal_key: &str,
+    closed_by: &str,
+    at: i64,
+) -> Result<u64> {
+    let open: Vec<(String, Option<String>)> = w.all(
+        Query::select()
+            .columns(["id", "host_message_id"])
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .and_where(Expr::col("closed_at").is_null()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut closed = 0u64;
+    for (id, host_mid) in open {
+        let n = w.exec(
+            Query::update()
+                .table("thread_notices")
+                .value("closed_at", at)
+                .value("closed_by", closed_by)
+                .and_where(Expr::col("id").eq(&id))
+                .and_where(Expr::col("closed_at").is_null()),
+        )?;
+        if n == 0 {
+            continue;
+        }
+        closed += 1;
+        if let Some(mid) = host_mid {
+            w.emit(DomainEvent::from(WorkEvent::Message {
+                id: mid.into(),
+                ws: ws.into(),
+                space: MAIN_SPACE.into(),
+            }));
+        }
+        w.emit(DomainEvent::from(WorkEvent::Message {
+            id: id.into(),
+            ws: ws.into(),
+            space: "notify".into(),
+        }));
+    }
+    Ok(closed)
+}
+
+/// Closes pre-B-24 open disk notices (`causal_key IS NULL`) once disk space has recovered.
+pub fn close_legacy_disk_notices(w: &mut W<'_>, ws: &str, at: i64) -> Result<u64> {
+    let open: Vec<(String, Option<String>)> = w.all(
+        Query::select()
+            .columns(["id", "host_message_id"])
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").is_null())
+            .and_where(Expr::col("kind").eq("disk"))
+            .and_where(Expr::col("code").is_in([
+                "hub.notice.disk_low",
+                "hub.notice.disk_floor",
+                "hub.node.disk_low",
+            ]))
+            .and_where(Expr::col("closed_at").is_null()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut closed = 0u64;
+    for (id, host_mid) in open {
+        let n = w.exec(
+            Query::update()
+                .table("thread_notices")
+                .value("closed_at", at)
+                .value("closed_by", "recovered")
+                .and_where(Expr::col("id").eq(&id))
+                .and_where(Expr::col("closed_at").is_null()),
+        )?;
+        if n == 0 {
+            continue;
+        }
+        closed += 1;
+        if let Some(mid) = host_mid {
+            w.emit(DomainEvent::from(WorkEvent::Message {
+                id: mid.into(),
+                ws: ws.into(),
+                space: MAIN_SPACE.into(),
+            }));
+        }
+        w.emit(DomainEvent::from(WorkEvent::Message {
+            id: id.into(),
+            ws: ws.into(),
+            space: "notify".into(),
+        }));
+    }
+    Ok(closed)
 }
 
 pub fn list_notices(r: &mut impl Read, ws: &str, limit: i64) -> Result<Vec<ThreadNotice>> {

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """cut-release.py unit and end-to-end checks on throwaway repositories: no network, fake `gh`."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,10 +12,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 
 CUT = Path(__file__).resolve().parent / "cut-release.py"
 ENV = dict(
-    {k: v for k, v in os.environ.items() if k not in ("STEVE_GH", "GH_REPO")},
+    {k: v for k, v in os.environ.items() if k not in ("STEVE_GH", "GH_REPO", "STEVE_GITHUB_STATUS_URL")},
     GIT_AUTHOR_NAME="t",
     GIT_AUTHOR_EMAIL="t@example.com",
     GIT_COMMITTER_NAME="t",
@@ -204,20 +207,67 @@ def load_module(name="cut_release"):
     return mod
 
 
+def status_payload(
+    *,
+    actions="operational",
+    indicator="none",
+    description="All Systems Operational",
+    incidents=(),
+    extra_components=(),
+):
+    components = []
+    if actions is not None:
+        components.append({"name": "Actions", "status": actions})
+    components.extend(extra_components)
+    payload = {
+        "status": {"indicator": indicator, "description": description},
+        "components": components,
+        "incidents": list(incidents),
+    }
+    return payload
+
+
+def set_status(
+    *,
+    actions="operational",
+    indicator="none",
+    description="All Systems Operational",
+    incidents=(),
+    extra_components=(),
+    raw=None,
+):
+    payload = (
+        raw
+        if raw is not None
+        else status_payload(
+            actions=actions,
+            indicator=indicator,
+            description=description,
+            incidents=incidents,
+            extra_components=extra_components,
+        )
+    )
+    Path(ENV["FAKE_STATUS_FILE"]).write_text(json.dumps(payload), encoding="utf-8")
+
+
 def fake_gh(tmp):
     bin_ = Path(tmp, "bin")
     bin_.mkdir()
     gh = bin_ / "gh"
     gh.write_text(FAKE_GH.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1))
     gh.chmod(0o755)
+    status_file = Path(tmp, "githubstatus.json")
     ENV.update(
         PATH=f"{bin_}{os.pathsep}{ENV['PATH']}",
         FAKE_GH_CI=str(Path(tmp, "ci.json")),
         FAKE_GH_LOG=str(Path(tmp, "gh.log")),
         FAKE_GH_ORIGIN=str(Path(tmp, "origin.git")),
         FAKE_GH_PRS=str(Path(tmp, "prs.json")),
+        FAKE_STATUS_FILE=str(status_file),
+        STEVE_GITHUB_STATUS_URL=status_file.as_uri(),
     )
     set_ci(conclusion="success")
+    set_status()
 
 
 def set_ci(**state):
@@ -314,6 +364,39 @@ class FakeClock:
 
     def __exit__(self, *_exc):
         self._mod.monotonic, self._mod.sleep = self._saved
+        self._saved = None
+        return False
+
+
+class FakeStatusEndpoint:
+    """Override only `cut-release.py`'s module-level `status_opener` with a scripted sequence of
+    responses (dicts, Exception instances, or zero-arg callables returning one)."""
+
+    def __init__(self, mod, responses):
+        assert responses, "FakeStatusEndpoint requires at least one response"
+        self._mod = mod
+        self._responses = list(responses)
+        self.requests = []
+        self._saved = None
+
+    def open(self, req, timeout=None):
+        idx = len(self.requests)
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        self.requests.append((url, timeout))
+        item = self._responses[min(idx, len(self._responses) - 1)]
+        if callable(item):
+            item = item()
+        if isinstance(item, BaseException):
+            raise item
+        return io.BytesIO(json.dumps(item).encode("utf-8"))
+
+    def __enter__(self):
+        self._saved = self._mod.status_opener
+        self._mod.status_opener = self.open
+        return self
+
+    def __exit__(self, *_exc):
+        self._mod.status_opener = self._saved
         self._saved = None
         return False
 
@@ -1144,7 +1227,9 @@ def integration_checks():
         # In-process checks: interrupted tag push recovery even when a higher-bump commit lands later.
         m = load_module("cut_release_proc")
         saved_env = dict(os.environ)
-        os.environ.update({k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k == "PATH"})
+        os.environ.update(
+            {k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k in ("PATH", "STEVE_GITHUB_STATUS_URL")}
+        )
         try:
             # GH_PLACES discovery when PATH has no gh.
             saved_path, saved_places = os.environ.get("PATH"), m.GH_PLACES
@@ -1900,7 +1985,9 @@ def ci_appear_and_reuse_checks():
         assert m.CI_APPEAR == 300 and m.CI_APPEAR_RETRIES == 1
 
         saved_env = dict(os.environ)
-        os.environ.update({k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k == "PATH"})
+        os.environ.update(
+            {k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k in ("PATH", "STEVE_GITHUB_STATUS_URL")}
+        )
 
         def set_prs_json(data):
             Path(ENV["FAKE_GH_PRS"]).write_text(json.dumps(data))
@@ -2124,6 +2211,476 @@ def ci_appear_and_reuse_checks():
             os.environ.update(saved_env)
 
 
+def github_status_outage_checks():
+    """Verify GitHub Status API parsing, --dry-run commit+health summary, pre-cut & mid-CI outage
+    suspension, and automatic recovery/resume on the exact same open PR using FakeClock(m)."""
+    with tempfile.TemporaryDirectory(prefix="steve-cut-outage-") as tmp:
+        fake_gh(tmp)
+        origin, a = setup(tmp)
+        m = load_module("cut_release_outage")
+
+        # 1. Status parser unit matrix.
+        st_ok = m.parse_github_status(status_payload())
+        assert st_ok.healthy and not st_ok.degraded and "Actions: operational" in st_ok.summary(), st_ok
+
+        # Unrelated component outage (GitHub Pages) while Actions is operational stays healthy.
+        st_pages = m.parse_github_status(
+            status_payload(
+                actions="operational",
+                indicator="major",
+                description="Partial System Outage",
+                extra_components=[{"name": "GitHub Pages", "status": "major_outage"}],
+            )
+        )
+        assert st_pages.healthy and not st_pages.degraded, st_pages
+
+        # Actions degraded with active + resolved incidents reports only the active Actions incident.
+        st_deg = m.parse_github_status(
+            status_payload(
+                actions="major_outage",
+                indicator="major",
+                description="Major Service Outage",
+                incidents=[
+                    {"name": "Old resolved incident", "status": "resolved", "shortlink": "https://stspg.io/old"},
+                    {
+                        "name": "Incident with GitHub Actions",
+                        "status": "investigating",
+                        "shortlink": "https://stspg.io/act123",
+                        "components": [{"name": "Actions"}],
+                    },
+                ],
+            )
+        )
+        assert st_deg.degraded and not st_deg.healthy, st_deg
+        assert "Actions: major_outage" in st_deg.summary() and "Incident with GitHub Actions" in st_deg.summary(), st_deg.summary()
+        assert "https://stspg.io/act123" in st_deg.summary() and "Old resolved" not in st_deg.summary(), st_deg.summary()
+
+        # Minimal /api/v2/status.json fallback without `components`.
+        assert m.parse_github_status({"status": {"indicator": "none", "description": "All Systems Operational"}}).healthy
+        st_min_deg = m.parse_github_status({"status": {"indicator": "critical", "description": "Critical Outage"}})
+        assert st_min_deg.degraded and "critical" in st_min_deg.summary(), st_min_deg
+
+        # S2/S3: Explicit component status enumeration — all known degraded statuses map to "degraded",
+        # while unknown/unrecognized Actions status values map to "unknown" (never falsely suspending).
+        for deg_val in m.GITHUB_COMPONENT_DEGRADED_STATUSES:
+            st_enum = m.parse_github_status(status_payload(actions=deg_val, indicator="minor"))
+            assert st_enum.degraded and st_enum.actions_status == deg_val, (deg_val, st_enum)
+        for unk_val in ("unknown", "future_unrecognized_status"):
+            st_unk = m.parse_github_status(status_payload(actions=unk_val, indicator="major"))
+            assert st_unk.state == "unknown" and not st_unk.degraded and not st_unk.healthy, (unk_val, st_unk)
+
+        # S2: Incident matching uses ONLY structured component id / component name fields — never free-text
+        # `"actions"` substring matching on the incident title.
+        st_struct = m.parse_github_status(
+            {
+                "status": {"indicator": "major", "description": "Major Service Outage"},
+                "components": [
+                    {"id": "comp_actions_1", "name": "Actions", "status": "major_outage"},
+                    {"id": "comp_pages_1", "name": "GitHub Pages", "status": "partial_outage"},
+                ],
+                "incidents": [
+                    {
+                        "name": "Actions keyword trap on unrelated service",
+                        "status": "investigating",
+                        "shortlink": "https://stspg.io/trap",
+                        "components": [{"id": "comp_pages_1", "name": "GitHub Pages"}],
+                    },
+                    {
+                        "name": "Workflow execution backlog",
+                        "status": "investigating",
+                        "shortlink": "https://stspg.io/real",
+                        "component_ids": ["comp_actions_1"],
+                    },
+                ],
+            }
+        )
+        assert st_struct.degraded, st_struct
+        assert "Workflow execution backlog" in st_struct.summary(), st_struct.summary()
+        assert "Actions keyword trap" not in st_struct.summary(), st_struct.summary()
+
+        # Malformed payload -> unknown (never crashes).
+        assert m.parse_github_status(["not", "a", "dict"]).state == "unknown"
+        ok("GitHub status parser distinguishes Actions health, unknown statuses, structured component incidents, and fallback payloads")
+
+        # 2. CLI validation for --outage-wait.
+        r = cut(a, "cut", "--skip-ci", "--outage-wait", "60")
+        assert r.returncode == 1 and "--outage-wait cannot be combined with --skip-ci" in r.stderr, r
+        r = cut(a, "cut", "--outage-wait", "-1")
+        assert r.returncode == 1 and "--outage-wait must be non-negative" in r.stderr, r
+
+        # 3. --dry-run reports which commit would be released and GitHub health across all states.
+        commit(a, {"src/s1.txt": "1\n"}, "fix(core): wait out GitHub outages")
+        head1 = git(a, "rev-parse", "HEAD")
+        git(a, "push", "-q", "origin", "main")
+
+        set_status(actions="operational", indicator="none", description="All Systems Operational")
+        r = cut(a, "cut", "--dry-run")
+        assert r.returncode == 0 and "# Steve v0.2.25" in r.stdout, r
+        assert f"would release v0.2.25 at {head1[:7]}" in r.stderr and "wait out GitHub outages" in r.stderr, r.stderr
+        assert "GitHub status: healthy (Actions: operational)" in r.stderr, r.stderr
+
+        # Degraded status via explicit --status-url still exits 0 on --dry-run and displays incident.
+        deg_file = Path(tmp, "degraded.json")
+        deg_file.write_text(
+            json.dumps(
+                status_payload(
+                    actions="major_outage",
+                    indicator="major",
+                    description="Major Service Outage",
+                    incidents=[
+                        {
+                            "name": "Incident with GitHub Actions",
+                            "status": "investigating",
+                            "shortlink": "https://stspg.io/act123",
+                        }
+                    ],
+                )
+            ),
+            encoding="utf-8",
+        )
+        r = cut(a, "cut", "--dry-run", "--status-url", deg_file.as_uri())
+        assert r.returncode == 0 and "# Steve v0.2.25" in r.stdout, r
+        assert f"would release v0.2.25 at {head1[:7]}" in r.stderr, r.stderr
+        assert "GitHub status: degraded (Actions: major_outage)" in r.stderr and "Incident with GitHub Actions" in r.stderr, r.stderr
+
+        # Unreachable status endpoint -> unknown (does not break --dry-run).
+        r = cut(a, "cut", "--dry-run", "--status-url", Path(tmp, "missing-status.json").as_uri())
+        assert r.returncode == 0 and f"would release v0.2.25 at {head1[:7]}" in r.stderr and "GitHub status: unknown" in r.stderr, r
+
+        # --offline skips GitHub status check entirely.
+        r = cut(a, "cut", "--dry-run", "--offline")
+        assert r.returncode == 0 and f"would release v0.2.25 at {head1[:7]}" in r.stderr and "GitHub status: skipped (--offline)" in r.stderr, r
+
+        # --range preview also reports target commit and status.
+        r = cut(a, "cut", "--dry-run", "--range", "v0.2.24..HEAD", "--offline")
+        assert r.returncode == 0 and f"would release v0.2.25 at {head1[:7]}" in r.stderr and "from v0.2.24..HEAD" in r.stderr, r
+        ok("--dry-run shows target commit and GitHub health for healthy, degraded, unknown, offline, and --range")
+
+        saved_env = dict(os.environ)
+        os.environ.update(
+            {k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k in ("PATH", "STEVE_GITHUB_STATUS_URL")}
+        )
+        try:
+            healthy_json = status_payload(actions="operational", indicator="none")
+            degraded_json = status_payload(
+                actions="major_outage",
+                indicator="major",
+                description="Major Service Outage",
+                incidents=[{"name": "Incident with GitHub Actions", "status": "investigating"}],
+            )
+            partial_json = status_payload(actions="partial_outage", indicator="minor", description="Partial Outage")
+
+            # 4. Pre-cut outage (degraded -> partial -> transient unknown blip -> recovered):
+            #    suspends before opening any PR, does NOT resume on unknown blip, refreshes origin on
+            #    recovery (picking up a commit that landed during the outage), then cuts cleanly.
+            def land_commit_and_recover():
+                commit(a, {"src/s2.txt": "2\n"}, "feat(release): resume after outage recovery")
+                git(a, "push", "-q", "origin", "main")
+                return healthy_json
+
+            set_ci(conclusion="success", release_pr={"conclusion": "success"})
+            before_prs = len(prs())
+            err_buf = io.StringIO()
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        degraded_json,
+                        partial_json,
+                        urllib.error.URLError("statuspage hiccup"),
+                        land_commit_and_recover,
+                        healthy_json,
+                    ],
+                ) as ep,
+                contextlib.redirect_stderr(err_buf),
+            ):
+                assert m.cut(a, "main", None, None, False, status_url="https://status.example/summary.json") == "0.3.0"
+            stderr_text = err_buf.getvalue()
+            assert "suspending cutting release until Actions recovers" in stderr_text, stderr_text
+            assert "GitHub Actions recovered" in stderr_text, stderr_text
+            assert clock.sleeps == [60, 60, 60], clock.sleeps
+            assert len(prs()) == before_prs + 1 and list(prs().values())[-1]["reopens"] == 0
+            assert all(u == "https://status.example/summary.json" for u, _ in ep.requests), ep.requests
+            assert "resume after outage recovery" in git(origin, "show", "v0.3.0:docs/releases/0.3.0.md")
+            ok("pre-cut outage suspends through degraded + unknown blip, refreshes origin on recovery, and cuts v0.3.0")
+
+            # 5. Mid-CI outage on open release PR (healthy -> degraded -> recovered):
+            #    PR opens while healthy, Actions degrades while `no run yet` (past ci_appear=60 if
+            #    outage time were wrongly counted!), suspends WITHOUT closing or reopening the PR,
+            #    and automatically resumes and merges the exact same PR once Actions recovers.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s3.txt": "3\n"}, "fix(core): keep open release PR during outage")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"none": True})
+
+            def recover_and_pass_pr_ci():
+                set_ci(conclusion="success", release_pr={"conclusion": "success"})
+                return healthy_json
+
+            before_prs = len(prs())
+            calls_before = len(gh_calls())
+            err_buf = io.StringIO()
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check: healthy
+                        healthy_json,  # notes_ci poll 1 (t=0, no run yet -> sleep 30s)
+                        degraded_json,  # notes_ci poll 2 (t=30, Actions degraded -> suspend!)
+                        degraded_json,  # outage poll 1 (t=90, still degraded -> sleep 60s)
+                        recover_and_pass_pr_ci,  # outage poll 2 (t=150, Actions recovered -> resume!)
+                        healthy_json,
+                    ],
+                ),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.3.1"
+            stderr_text = err_buf.getvalue()
+            assert "keeping release pull request #" in stderr_text and "not closing or reopening" in stderr_text, stderr_text
+            assert "GitHub Actions recovered" in stderr_text and "resuming release pull request #" in stderr_text, stderr_text
+            assert clock.sleeps == [30, 60, 60], clock.sleeps
+            assert len(prs()) == before_prs + 1, "must keep and merge the single open PR"
+            pr_rec = list(prs().values())[-1]
+            assert pr_rec["state"] == "MERGED" and pr_rec["reopens"] == 0, pr_rec
+            new_calls = gh_calls()[calls_before:]
+            assert not any(c.startswith(("pr close ", "pr reopen ")) for c in new_calls), new_calls
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("mid-CI healthy -> degraded -> recovered suspends without closing/reopening PR and merges the same PR")
+
+            # 6. Mid-CI outage with GitHub API HTTP 502 while Actions is degraded:
+            #    suspends on outage instead of aborting, then resumes and merges the same PR on recovery.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s4.txt": "4\n"}, "fix(core): survive gh api 502 during Actions outage")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"status": "queued", "conclusion": None})
+
+            def trigger_api_outage():
+                set_ci(down=True)
+                return healthy_json
+
+            def restore_api_and_ci():
+                set_ci(conclusion="success", release_pr={"conclusion": "success"})
+                return healthy_json
+
+            before_prs = len(prs())
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check
+                        trigger_api_outage,  # notes_ci poll 1 (queued -> sleep 30s; next ci_runs hits down=True)
+                        degraded_json,  # status check after ci_runs raised Refused -> suspend!
+                        restore_api_and_ci,  # outage poll 1 -> recovered & API back!
+                        healthy_json,
+                    ],
+                ),
+            ):
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.3.2"
+            assert clock.sleeps == [30, 60], clock.sleeps
+            assert len(prs()) == before_prs + 1 and list(prs().values())[-1]["reopens"] == 0
+            ok("gh api failure during Actions outage suspends and automatically resumes on recovery")
+
+            # 7. Prolonged outage exceeding outage_wait leaves release PR open (PendingReleasePr, 0 reopens);
+            #    next cut after recovery automatically reuses and merges that exact same open PR.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s5.txt": "5\n"}, "fix(core): keep open PR when outage_wait expires")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"none": True})
+            before_prs = len(prs())
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(m, [healthy_json, degraded_json, degraded_json, degraded_json]),
+            ):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=120, status_poll=60)
+                    raise AssertionError("cut succeeded while Actions stayed degraded")
+                except m.PendingReleasePr as e:
+                    assert "left open on release/v0.3.3" in str(e) and "Actions: major_outage" in str(e), e
+            assert clock.sleeps == [60, 60], clock.sleeps
+            assert len(prs()) == before_prs + 1
+            pr_num, pr_rec = list(prs().items())[-1]
+            assert pr_rec["state"] == "OPEN" and pr_rec["reopens"] == 0, pr_rec
+            assert git(origin, "branch", "--list", "release/v0.3.3") != ""
+
+            # Next cut starts while Actions is still degraded for 1 poll, then recovers and reuses PR #pr_num!
+            def recover_existing_pr():
+                set_ci(conclusion="success", release_pr={"conclusion": "success"})
+                return healthy_json
+
+            err_buf = io.StringIO()
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(m, [degraded_json, recover_existing_pr, healthy_json]),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=300, status_poll=60) == "0.3.3"
+            assert f"reusing open release pull request #{pr_num}" in err_buf.getvalue(), err_buf.getvalue()
+            assert clock.sleeps == [60], clock.sleeps
+            assert len(prs()) == before_prs + 1 and prs()[pr_num]["state"] == "MERGED" and prs()[pr_num]["reopens"] == 0
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("outage_wait expiry leaves PR open without reopens; next cut waits out recovery and resumes same PR")
+
+            # 8. Mid-ci_gate outage on main push run pauses appear_elapsed so recovery finishes cleanly.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s6.txt": "6\n"}, "fix(core): pause ci_gate appear timer during outage")
+            head6 = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(commits={head6: {"none": True}}, release_pr={"conclusion": "success"})
+
+            def recover_main_push_ci():
+                set_ci(commits={head6: {"conclusion": "success"}}, release_pr={"conclusion": "success"})
+                return healthy_json
+
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check
+                        healthy_json,  # ci_gate poll 1 (t=0, no push run yet -> sleep 30s)
+                        degraded_json,  # ci_gate poll 2 (t=30, Actions degraded -> suspend!)
+                        degraded_json,  # outage poll 1 (t=90)
+                        recover_main_push_ci,  # outage poll 2 (t=150 > ci_appear=60 -> recovered!)
+                        healthy_json,
+                    ],
+                ),
+            ):
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.3.4"
+            assert clock.sleeps == [30, 60, 60], clock.sleeps
+            assert git(origin, "tag", "-l", "v0.3.4") == "v0.3.4"
+            ok("ci_gate suspends on mid-wait Actions outage without burning ci_appear budget")
+
+            # 9. S3: outage_wait=0 fails fast with 0 sleeps (Refused pre-cut; PendingReleasePr post-PR keeping PR open).
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s7.txt": "7\n"}, "fix(core): fast-exit when outage_wait is zero")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"none": True})
+            before_prs = len(prs())
+            with FakeClock(m) as clock, FakeStatusEndpoint(m, [degraded_json]):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=0, status_poll=60)
+                    raise AssertionError("cut with outage_wait=0 succeeded while degraded")
+                except m.Refused as e:
+                    assert not isinstance(e, m.PendingReleasePr), e
+                    assert "after suspending 0s" in str(e), e
+            assert clock.sleeps == [], clock.sleeps
+            assert len(prs()) == before_prs, "pre-cut outage_wait=0 must not open a PR"
+
+            with FakeClock(m) as clock, FakeStatusEndpoint(m, [healthy_json, degraded_json]):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=0, status_poll=60)
+                    raise AssertionError("mid-CI cut with outage_wait=0 succeeded while degraded")
+                except m.PendingReleasePr as e:
+                    assert "after suspending 0s" in str(e) and "left open on release/v0.3.5" in str(e), e
+            assert clock.sleeps == [], clock.sleeps
+            assert len(prs()) == before_prs + 1
+            pr_num_0, pr_rec_0 = list(prs().items())[-1]
+            assert pr_rec_0["state"] == "OPEN" and pr_rec_0["reopens"] == 0, pr_rec_0
+            assert git(origin, "branch", "--list", "release/v0.3.5") != ""
+
+            # 10. B1: KeyboardInterrupt (Ctrl-C) during outage suspension leaves the open release PR and
+            #     release/vX.Y.Z branch intact, cleans up temporary git worktrees, exits 130 cleanly in
+            #     main(), and allows the next `cut` to reuse the exact same PR.
+            calls_before = len(gh_calls())
+            err_buf = io.StringIO()
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check: healthy -> reuses PR #pr_num_0
+                        degraded_json,  # notes_ci poll 1 -> enters outage wait, sleeps 60s
+                        KeyboardInterrupt(),  # operator hits Ctrl-C on next status poll!
+                    ],
+                ),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = m.main(
+                    [
+                        "--repo",
+                        str(a),
+                        "cut",
+                        "--branch",
+                        "main",
+                        "--ci-wait",
+                        "600",
+                        "--ci-appear",
+                        "60",
+                        "--outage-wait",
+                        "300",
+                    ]
+                )
+            stderr_text = err_buf.getvalue()
+            assert rc == m.EXIT_INTERRUPTED == 130, (rc, stderr_text)
+            assert f"interrupted; release pull request #{pr_num_0} left open on release/v0.3.5" in stderr_text, stderr_text
+            assert "Traceback" not in stderr_text, stderr_text
+            assert clock.sleeps == [60], clock.sleeps
+            assert prs()[pr_num_0]["state"] == "OPEN" and prs()[pr_num_0]["reopens"] == 0, prs()[pr_num_0]
+            assert git(origin, "branch", "--list", "release/v0.3.5") != ""
+            new_calls = gh_calls()[calls_before:]
+            assert not any(c.startswith("pr close ") for c in new_calls), new_calls
+            wt_lines = [l for l in git(a, "worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+            assert len(wt_lines) == 1, f"temporary worktree leaked after interrupt: {wt_lines}"
+
+            # Recovering after Ctrl-C reuses exact same PR #pr_num_0 with 0 reopens.
+            set_ci(conclusion="success", release_pr={"conclusion": "success"})
+            err_buf = io.StringIO()
+            with FakeClock(m), FakeStatusEndpoint(m, [healthy_json]), contextlib.redirect_stderr(err_buf):
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.3.5"
+            assert f"reusing open release pull request #{pr_num_0}" in err_buf.getvalue(), err_buf.getvalue()
+            assert prs()[pr_num_0]["state"] == "MERGED" and prs()[pr_num_0]["reopens"] == 0
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("outage_wait=0 fails fast and KeyboardInterrupt preserves open PR, branch, worktree cleanup, exit 130, and resume")
+
+            # 11. S1: Shared OutageBudget strictly caps total suspension across release_base/ci_gate -> release_pr/notes_ci.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s8.txt": "8\n"}, "fix(core): cap outage_wait budget across all cut phases")
+            head8 = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(commits={head8: {"none": True}}, release_pr={"none": True})
+
+            def recover_base_ci_for_budget():
+                set_ci(commits={head8: {"conclusion": "success"}}, release_pr={"none": True})
+                return healthy_json
+
+            before_prs = len(prs())
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check (0s)
+                        degraded_json,  # release_base -> ci_gate poll 1: degraded -> sleep 60s (used=60)
+                        recover_base_ci_for_budget,  # ci_gate outage poll 1: recovered -> base CI passes!
+                        degraded_json,  # release_pr -> notes_ci poll 1: degraded -> sleep ONLY remaining 60s (used=120)
+                        degraded_json,  # notes_ci outage poll 1: still degraded, rem=0 -> PendingReleasePr!
+                    ],
+                ),
+            ):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=120, status_poll=60)
+                    raise AssertionError("cut exceeded shared cross-phase outage_wait=120 budget")
+                except m.PendingReleasePr as e:
+                    assert "after suspending 120s" in str(e) and "left open on release/v0.3.6" in str(e), e
+            assert clock.sleeps == [60, 60] and sum(clock.sleeps) == 120, clock.sleeps
+            assert len(prs()) == before_prs + 1
+            pr_num_budget, pr_rec_budget = list(prs().items())[-1]
+            assert pr_rec_budget["state"] == "OPEN" and pr_rec_budget["reopens"] == 0, pr_rec_budget
+            ok("shared OutageBudget strictly caps total outage suspension across release_base and release_pr")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+
 if __name__ == "__main__":
     fake_clock_subprocess_isolation_checks()
     unit_checks()
@@ -2132,4 +2689,5 @@ if __name__ == "__main__":
     upgrade_dedupe_and_integration_checks()
     protocol_bump_lint_checks()
     ci_appear_and_reuse_checks()
+    github_status_outage_checks()
     print("All cut-release checks passed")

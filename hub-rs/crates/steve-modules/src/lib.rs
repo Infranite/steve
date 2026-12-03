@@ -77,6 +77,43 @@ pub struct Registry {
     outbound: Option<Box<dyn outbound::OutboundCheck>>,
     digests: Vec<Box<dyn DigestNotes>>,
     bot_deleted: Vec<Box<dyn BotDeleted>>,
+    file_memory_ops: Option<Box<dyn FileMemoryOps>>,
+}
+
+/// Port registered by `steve-knowledge` for file-backed `me_*` memory operations (reading prose
+/// from disk when FTS chunks are absent, atomic text/metadata edits with FTS sync, and atomic disk
+/// deletion with anchor archival and tombstones). Keeps `steve-modules` decoupled from
+/// `steve-knowledge`.
+pub trait FileMemoryOps: Send + Sync {
+    fn read_entry_text(
+        &self,
+        r: &mut steve_store::R<'_>,
+        entry: &steve_store::knowledge::MemoryEntryRow,
+    ) -> ApiResult<Option<String>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_entry(
+        &self,
+        tx: &mut steve_store::W<'_>,
+        viewer: &Viewer,
+        actor: &str,
+        entry: &steve_store::knowledge::MemoryEntryRow,
+        text: Option<&str>,
+        level: Option<steve_store::base::Level>,
+        status: Option<steve_store::knowledge::EntryStatus>,
+        visibility: Option<&Visibility>,
+        pinned: Option<bool>,
+        now: i64,
+    ) -> ApiResult<(steve_store::knowledge::MemoryEntryRow, String)>;
+
+    fn delete_entry(
+        &self,
+        tx: &mut steve_store::W<'_>,
+        viewer: &Viewer,
+        actor: &str,
+        entry: &steve_store::knowledge::MemoryEntryRow,
+        now: i64,
+    ) -> ApiResult<()>;
 }
 
 /// A module that keeps references to Bots (channel personas, flow `bot` nodes): steve-core calls
@@ -195,6 +232,20 @@ impl Registry {
         assert!(self.outbound.is_none(), "outbound check registered twice");
         self.outbound = Some(c);
         self
+    }
+
+    /// File-backed memory operations (one, from steve-knowledge).
+    pub fn file_memory_ops(&mut self, ops: Box<dyn FileMemoryOps>) -> &mut Self {
+        assert!(
+            self.file_memory_ops.is_none(),
+            "file memory ops registered twice"
+        );
+        self.file_memory_ops = Some(ops);
+        self
+    }
+
+    pub fn get_file_memory_ops(&self) -> Option<&dyn FileMemoryOps> {
+        self.file_memory_ops.as_deref()
     }
 
     /// A module's reaction to a deleted Bot.

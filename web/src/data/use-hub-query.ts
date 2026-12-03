@@ -22,6 +22,9 @@ export type HubQueryOptions = {
   staleTimeMs?: number
   /** When false, the query does not execute. Defaults to true. */
   enabled?: boolean
+  /** Pass TanStack Query's AbortSignal to `fn` so unmount/refetch cancels in-flight HTTP calls.
+   * Defaults to `false` so non-abortable fetchers preserve in-flight requests across React StrictMode double-mounts. */
+  abortable?: boolean
 }
 
 export type HubQuery<T> = {
@@ -50,7 +53,7 @@ export function useHubQuery<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   options: HubQueryOptions = {},
 ): HubQuery<T> {
-  const { events = EMPTY_EVENTS, filter, debounceMs = 150, live = true, pollMs, staleTimeMs = 0, enabled = true } = options
+  const { events = EMPTY_EVENTS, filter, debounceMs = 150, live = true, pollMs, staleTimeMs = 0, enabled = true, abortable = false } = options
   const fullKey = hubQueryKey(key)
   const fnRef = useRef(fn)
   fnRef.current = fn
@@ -59,9 +62,9 @@ export function useHubQuery<T>(
 
   const q = useQuery<T, Error>({
     queryKey: fullKey,
-    queryFn: async ({ signal }) => {
+    queryFn: async (ctx) => {
       try {
-        return await fnRef.current(signal)
+        return await (abortable ? fnRef.current(ctx.signal) : (fnRef.current as () => Promise<T>)())
       } catch (e) {
         if (e instanceof Unauthenticated) {
           st.login = e.login ?? "/auth/login"

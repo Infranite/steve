@@ -859,14 +859,14 @@ impl Core {
         ))
     }
 
-    /// At boot, then every ten minutes: a reclaim pass; when it leaves the disk below the floor, the
-    /// workspaces hear of it once (again only after it was above `low` in between).
+    /// At boot, then every ten minutes: reclaim build caches of finished and idle items.
+    /// Per-volume disk low-watermark alerting and auto-recovery belong exclusively to Hub's
+    /// unified health watch (`health.watch`).
     pub fn watch_workspaces(self) -> steve_runtime::Task {
         let clock = self
             .modules()
             .map(|m| m.clock.clone())
             .unwrap_or_else(|| std::sync::Arc::new(steve_runtime::SystemClock));
-        let warned = std::sync::Arc::new(std::sync::Mutex::new(Pressure::Ok));
         steve_runtime::every(
             "core.workspaces",
             clock,
@@ -874,9 +874,7 @@ impl Core {
             steve_runtime::FirstRun::Immediate,
             move || {
                 let this = self.clone();
-                let warned = warned.clone();
                 async move {
-                    let mut level = *warned.lock().unwrap_or_else(|e| e.into_inner());
                     let r = match this.reclaim_workspaces_async().await {
                         Ok(r) => r,
                         Err(CoreError::NoNodeAvailable(why)) => {
@@ -891,32 +889,6 @@ impl Core {
                     if r.freed_bytes() > 0 {
                         tracing::info!("reclaimed {}", human(r.freed_bytes()));
                     }
-                    let pol = this.config().disk;
-                    match r.free_after.map(|f| pol.pressure(f)) {
-                        Some(Pressure::Floor) if level != Pressure::Floor => {
-                            level = Pressure::Floor;
-                            let free = r.free_after.unwrap_or(0);
-                            let c = this.clone();
-                            match tokio::task::spawn_blocking(move || c.warn_floor(free)).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => tracing::error!("disk notice {e}"),
-                                Err(e) => tracing::error!("disk notice task {e}"),
-                            }
-                        }
-                        Some(Pressure::Low) if level == Pressure::Ok => {
-                            level = Pressure::Low;
-                            let free = r.free_after.unwrap_or(0);
-                            let c = this.clone();
-                            match tokio::task::spawn_blocking(move || c.warn_low(free)).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => tracing::error!("disk notice {e}"),
-                                Err(e) => tracing::error!("disk notice task {e}"),
-                            }
-                        }
-                        Some(Pressure::Ok) => level = Pressure::Ok,
-                        _ => {}
-                    }
-                    *warned.lock().unwrap_or_else(|e| e.into_inner()) = level;
                 }
             },
         )
@@ -925,60 +897,6 @@ impl Core {
     /// At boot, then every ten minutes: a reclaim pass; runs forever.
     pub async fn run_workspace_watch(self) {
         self.watch_workspaces().await;
-    }
-
-    fn warn_low(&self, free: u64) -> Result<()> {
-        let t = self.tx();
-        let free_s = human(free);
-        let low_s = human(self.config().disk.low);
-        let floor_s = human(self.config().disk.floor);
-        let text = format!(
-            "Only {free_s} of disk left (warning line {low_s}): Steve reclaimed the build caches of finished and idle items. Below {floor_s} new items won't get a workspace for now; see what takes the space in Settings · Data · Workspaces and disk."
-        );
-        let params = serde_json::json!({
-            "free": free_s,
-            "low": low_s,
-            "floor": floor_s,
-        });
-        for ws in t.db().workspace_ids()? {
-            steve_store::notify::notify_with_code(
-                t.db().store(),
-                &ws,
-                "disk",
-                "info",
-                &text,
-                "hub.notice.disk_low",
-                &params,
-                None,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn warn_floor(&self, free: u64) -> Result<()> {
-        let t = self.tx();
-        let free_s = human(free);
-        let floor_s = human(self.config().disk.floor);
-        let text = format!(
-            "Only {free_s} of disk left, below the {floor_s} needed to start work: Steve reclaimed what build caches it could, and new items won't get a workspace for now. Free up disk space, or see what takes it in Settings · Data · Workspaces and disk."
-        );
-        let params = serde_json::json!({
-            "free": free_s,
-            "floor": floor_s,
-        });
-        for ws in t.db().workspace_ids()? {
-            steve_store::notify::notify_with_code(
-                t.db().store(),
-                &ws,
-                "disk",
-                "warn",
-                &text,
-                "hub.notice.disk_floor",
-                &params,
-                None,
-            )?;
-        }
-        Ok(())
     }
 }
 

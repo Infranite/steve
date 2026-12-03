@@ -1078,6 +1078,21 @@ pub async fn decision_resolve(
     if req.revision.is_some_and(|r| r <= 0) {
         return Err(ApiError::Invalid(vec!["revision".into()]));
     }
+    if let Some(done) = crate::health_watch::handle_decision_resolve(
+        &st,
+        &c,
+        &id,
+        req.revision,
+        &req.choice,
+        &req.text,
+    )
+    .await?
+    {
+        if let Some(revision) = done.get("revision").and_then(Value::as_i64) {
+            crate::access::note_via(&st, &id, revision, &c);
+        }
+        return ok(Value::Object(done));
+    }
     let command = steve_core::DecisionCommand::Resolve {
         choice: req.choice,
         text: req.text,

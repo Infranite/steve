@@ -60,6 +60,7 @@ fn org_kind_label(k: &str) -> &str {
 fn mem_kind_label(k: &str) -> &str {
     match k {
         "fact" => "事实",
+        "decision" => "决定",
         "preference" => "偏好",
         "rule" => "规则",
         "event" => "事件",
@@ -195,16 +196,40 @@ fn card(
         limit: CARD_MEMS,
         ..MemFilter::usable()
     };
-    let mems: Vec<CardMem> = Memories(c)
+    let mut mem_rows: Vec<(CardMem, i64)> = Memories(c)
         .about(viewer, &ObjRef::new(PARTY, &p.id), &f)?
         .into_iter()
-        .map(|m| CardMem {
-            id: m.id,
-            kind: m.kind,
-            text: m.text,
-            level: m.level,
+        .map(|m| {
+            (
+                CardMem {
+                    id: m.id,
+                    kind: m.kind,
+                    text: m.text,
+                    level: m.level,
+                },
+                m.updated,
+            )
         })
         .collect();
+    for (fm, updated) in super::memory::file_mems_for_party(c, viewer, &p.id, false)? {
+        if !mem_rows
+            .iter()
+            .any(|(x, _)| x.id == fm.id || x.text == fm.text)
+        {
+            mem_rows.push((
+                CardMem {
+                    id: fm.id,
+                    kind: fm.kind,
+                    text: fm.text,
+                    level: fm.level,
+                },
+                updated,
+            ));
+        }
+    }
+    mem_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    mem_rows.truncate(CARD_MEMS as usize);
+    let mems: Vec<CardMem> = mem_rows.into_iter().map(|(m, _)| m).collect();
     let mut lines = vec![header(c, viewer, &p, roles)?];
     if p.kind == "team" {
         let names = member_names(c, viewer, &p)?;

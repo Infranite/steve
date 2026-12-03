@@ -24,9 +24,11 @@ use steve_store::knowledge::{
 use steve_store::{Contacts, ItemEvidence, Members, Read, References, W};
 use tokio::sync::Semaphore;
 
-use crate::candidates::{MAX_PER_ORIGIN, NewCandidate, Origin, OriginKind};
+use crate::candidates::{
+    MAX_MEMORY_PER_ORIGIN, MAX_PROPOSALS_PER_ORIGIN, NewCandidate, Origin, OriginKind,
+};
 use crate::ingest::{IngestItem, IngestOutcome, ingest_in, resolve_subject};
-use crate::memory_file::read_entry_text_from_disk;
+use crate::memory_file::{read_entry_text_from_disk, unresolved_subject_id};
 use crate::policy::{
     DEFAULT_SILENT_WRITE_LEVEL, NEAR_DUPLICATE_MIN_SIMILARITY, is_external_blocked,
 };
@@ -58,15 +60,17 @@ pub const TAG_EXTERNAL_RECEIVED: &str = "[EXTERNAL_RECEIVED]";
 pub const TAG_AGENT_SUMMARY: &str = "[AGENT_SUMMARY]";
 pub const TAG_OWNER_REWORK: &str = "[OWNER_REWORK]";
 
-const BASE_KINDS: [&str; 5] = [
+const BASE_KINDS: [&str; 6] = [
     "fact",
+    "decision",
     "preference",
     "rule",
     KIND_PROPOSAL,
     KIND_SKILL_PROPOSAL,
 ];
-const ALL_KINDS: [&str; 6] = [
+const ALL_KINDS: [&str; 7] = [
     "fact",
+    "decision",
     "preference",
     "rule",
     KIND_PROPOSAL,
@@ -179,6 +183,12 @@ impl Names {
                 n.keys.push((a.trim().to_lowercase(), r.clone(), entity));
             }
         }
+        if !viewer.is_service() && !n.keys.iter().any(|(k, _, _)| k == "me") {
+            let me_ref = ObjRef::new("me", "me");
+            n.keys
+                .push(("me".into(), me_ref.clone(), EntityKind::Person));
+            n.keys.push(("我".into(), me_ref, EntityKind::Person));
+        }
         for p in References(c).projects(&viewer.ws)? {
             let label = if p.has_repo {
                 "project(git)"
@@ -242,11 +252,30 @@ impl Names {
         self.resolve_entity(name).map(|(r, _)| r)
     }
 
-    fn prompt_lines(&self) -> String {
-        self.entries
-            .iter()
+    fn prompt_lines(&self, source_text: &str) -> String {
+        let haystack = collapse_ws_lower(source_text);
+        let mut matched: Vec<usize> = Vec::new();
+        let mut rest: Vec<usize> = Vec::new();
+        for (idx, (name, _, obj, _)) in self.entries.iter().enumerate() {
+            let direct_hit = entity_mentioned_in_normalized(&haystack, name);
+            let alias_hit = !direct_hit
+                && self.keys.iter().any(|(k, r, _)| {
+                    r == obj && k != "me" && entity_mentioned_in_normalized(&haystack, k)
+                });
+            if direct_hit || alias_hit {
+                matched.push(idx);
+            } else {
+                rest.push(idx);
+            }
+        }
+        matched
+            .into_iter()
+            .chain(rest)
             .take(MAX_NAMES)
-            .map(|(name, label, _, _)| format!("- {name} ({label})"))
+            .map(|idx| {
+                let (name, label, _, _) = &self.entries[idx];
+                format!("- {name} ({label})")
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -273,7 +302,7 @@ pub struct Task<'a> {
 /// The extraction prompt enforcing the single hard admission criterion ("changes agent behavior in
 /// another different task", default NOOP).
 pub fn prompt(label: &str, text: &str, similar: &[Similar], names: &Names, task: Task) -> String {
-    let names = names.prompt_lines();
+    let names = names.prompt_lines(text);
     let similar = if similar.is_empty() {
         "(none)".to_string()
     } else {
@@ -289,7 +318,7 @@ pub fn prompt(label: &str, text: &str, similar: &[Similar], names: &Names, task:
     let (event_kind, event_line) = if task.events {
         (
             "|event",
-            "\n6. Dates & commitments (kind = event): explicit dates, deadlines, or ongoing handoffs that will change future scheduling/replies. basis = explicit.",
+            "\n5. event (scope = person|organization|project): explicit dates, deadlines, milestones, or external commitments that affect future scheduling or follow-ups (`basis = explicit`; `why` required, `when` optional). Example: \"Committed to deliver the Q3 migration plan to Acme by Friday\".",
         )
     } else {
         ("", "")
@@ -297,18 +326,18 @@ pub fn prompt(label: &str, text: &str, similar: &[Similar], names: &Names, task:
     format!(
         "{PROMPT_HEAD}\n\
         Source: {label}.\n\
-        HARD ADMISSION CRITERION (default NOOP): output an item ONLY if it will change what an agent does in ANOTHER DIFFERENT task.\n\
-        If an item is a one-off debugging step, single-task fix, status update, meeting chatter, or restatement of the current goal, DO NOT output it (return {{\"items\":[]}}).\n\
-        Never infer owner preferences or rules from [AGENT_SUMMARY] or [EXTERNAL_RECEIVED] blocks.\n\n\
-        Allowed categories (at most {MAX_PER_ORIGIN} items):\n\
-        1. preference / rule (scope = person): enduring owner preference or standing rule that applies across future tasks. Must provide explicit `when` (scope) and `why` (how it changes future behavior).\n\
-        2. fact (scope = person|organization|project): stable fact, role, or relationship attached to an existing entity in Known Names.\n\
-        3. agents_proposal (scope = codebase): repository-specific engineering constraint, build/test rule, or architecture convention for a `project(git)` repository (routed to AGENTS.md Propose).\n\
-        4. skill_proposal (scope = skill): cross-repository reusable Bot workflow or troubleshooting methodology (routed to SKILL.md Propose).{event_line}\n\n\
-        Known Names (use exact name or id in `about`; never invent names):\n{names}\n\n\
+        HARD ADMISSION CRITERION (default NOOP): output an item ONLY if it will matter or change what an agent does in ANOTHER DIFFERENT task.\n\
+        If an item is a one-off debugging step, single-task fix, status chatter, or bare restatement of the current goal, DO NOT output it (return {{\"items\":[]}}).\n\
+        Never infer owner preferences, rules, decisions, facts, or events from [AGENT_SUMMARY] or [EXTERNAL_RECEIVED] blocks.\n\n\
+        Allowed categories (at most {MAX_MEMORY_PER_ORIGIN} memories and {MAX_PROPOSALS_PER_ORIGIN} codebase/skill proposals):\n\
+        1. preference / rule (scope = person): enduring owner preference or standing rule that applies across future tasks. Must provide explicit `when` (scope) and `why` (how it changes future behavior). Example: \"All external emails to Acme must be written in English\" (rule); \"Lead review summaries with blocking risks before nits\" (preference).\n\
+        2. decision (scope = project|organization|person): key architectural, product, or business decision AND its rationale (`why` required, `when` optional; `basis = explicit` when directly decided by the owner). Example: \"Project Atlas stores memory prose in plain Markdown files instead of SQLite blobs so the owner can inspect and edit directly\".\n\
+        3. fact (scope = person|organization|project): durable role, ownership, relationship, or background context about a person, organization, or project (`why` required, `when` optional; `basis = explicit` when stated by the owner). Example: \"Sarah Chen leads platform procurement at Acme\".\n\
+        4. agents_proposal (scope = codebase) / skill_proposal (scope = skill): repository-specific engineering constraint for a `project(git)` in Known Names (routed to AGENTS.md Propose), or cross-repo reusable Bot methodology (routed to SKILL.md Propose).{event_line}\n\n\
+        Known Names (prefer exact name or id in `about`; for a fact, decision, or event about the owner themselves set `about` to [\"me\"]; for a person, organization, or project explicitly named in Source text that is not yet listed below, put its exact name from Source text in `about` so it can be filed as an unresolved entity; `codebase` proposals still require an existing `project(git)`):\n{names}\n\n\
         Existing active/buffered memories (set `dup_of` if duplicate, `conflicts` if replacing):\n{similar}\n\n\
         Source text:\n<<<\n{text}\n>>>\n\n\
-        Return strict JSON only: {{\"items\":[{{\"changes_future_behavior\":true,\"kind\":\"preference|rule|fact|{KIND_PROPOSAL}|{KIND_SKILL_PROPOSAL}{event_kind}\",\"scope\":\"person|organization|project|codebase|skill\",\"text\":\"one clear actionable sentence\",\"when\":\"concrete future scope\",\"why\":\"how this changes agent behavior in another different task\",\"basis\":\"explicit|repeated|verified\",\"evidence\":[\"verbatim quote from source\"],\"about\":[\"Name\"],\"level\":\"public|conclusion|reasoning|never\",\"dup_of\":null,\"conflicts\":null}}]}}"
+        Return strict JSON only: {{\"items\":[{{\"changes_future_behavior\":true,\"kind\":\"preference|rule|decision|fact|{KIND_PROPOSAL}|{KIND_SKILL_PROPOSAL}{event_kind}\",\"scope\":\"person|organization|project|codebase|skill\",\"text\":\"one clear actionable sentence\",\"when\":\"concrete future scope (required for rule/preference)\",\"why\":\"how this changes agent behavior or decisions in another different task\",\"basis\":\"explicit|repeated|verified\",\"evidence\":[\"verbatim quote from source\"],\"about\":[\"Name\"],\"level\":\"public|conclusion|reasoning|never\",\"dup_of\":null,\"conflicts\":null}}]}}"
     )
 }
 
@@ -487,12 +516,122 @@ fn quoted(quote: &str, source_norm: &str) -> bool {
     !pieces.is_empty() && pieces.iter().all(|p| source_norm.contains(p.as_str()))
 }
 
+/// Collapses runs of whitespace into single spaces and lowercases without stripping punctuation,
+/// preserving natural word/token boundaries for deterministic entity verification.
+fn collapse_ws_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+const MIN_UNRESOLVED_CJK_CHARS: usize = 2;
+const MIN_UNRESOLVED_ASCII_CHARS: usize = 3;
+const TAG_ITEM_GOAL: &str = "[ITEM_GOAL]";
+const TAG_OWNER_PREFIX: &str = "[OWNER_";
+
+fn entity_mentioned_in_normalized(haystack: &str, name: &str) -> bool {
+    let needle = collapse_ws_lower(name);
+    if needle.is_empty() || haystack.is_empty() {
+        return false;
+    }
+    let has_non_ascii_alnum = needle.chars().any(|c| !c.is_ascii() && c.is_alphanumeric());
+    let alnum_len = needle.chars().filter(|c| c.is_alphanumeric()).count();
+    if has_non_ascii_alnum {
+        if alnum_len < MIN_UNRESOLVED_CJK_CHARS {
+            return false;
+        }
+    } else if alnum_len < MIN_UNRESOLVED_ASCII_CHARS {
+        return false;
+    }
+
+    let first_is_ascii_alnum = needle
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let last_is_ascii_alnum = needle
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = !first_is_ascii_alnum
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let right_ok = !last_is_ascii_alnum
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+/// Deterministic boundary-aware check verifying that an unresolved open-world entity `name`
+/// genuinely appears in `source`:
+/// - Non-ASCII / CJK names require at least [`MIN_UNRESOLVED_CJK_CHARS`] alphanumeric characters
+///   (rejecting single-character collisions such as `"会"` inside `"会议"`).
+/// - Pure-ASCII names require at least [`MIN_UNRESOLVED_ASCII_CHARS`] alphanumeric characters AND
+///   ASCII-alphanumeric word boundaries on any ASCII-alphanumeric start/end (rejecting `"ai"`
+///   inside `"container"`).
+pub(crate) fn entity_mentioned_with_boundary(source: &str, name: &str) -> bool {
+    let haystack = collapse_ws_lower(source);
+    entity_mentioned_in_normalized(&haystack, name)
+}
+
+fn strip_exact_tag<'a>(line: &'a str, tag: &str) -> &'a str {
+    line.trim_start()
+        .strip_prefix(tag)
+        .map(str::trim_start)
+        .unwrap_or(line)
+}
+
+fn strip_owner_tag(line: &str) -> &str {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix(TAG_ITEM_GOAL) {
+        return rest.trim_start();
+    }
+    if t.starts_with(TAG_OWNER_PREFIX)
+        && let Some(end) = t.find(']')
+    {
+        return t[end + 1..].trim_start();
+    }
+    line
+}
+
 #[derive(Debug, Default)]
 struct TaggedSections {
     owner_norm: String,
     external_norm: String,
     rework_norm: String,
     non_agent_norm: String,
+    owner_raw: String,
+    non_agent_raw: String,
     has_external_tags: bool,
     has_agent_summary: bool,
 }
@@ -511,6 +650,8 @@ fn parse_tagged_sections(source: &str) -> TaggedSections {
     let mut external = String::new();
     let mut rework = String::new();
     let mut non_agent = String::new();
+    let mut owner_raw = String::new();
+    let mut non_agent_raw = String::new();
     let mut has_external = false;
     let mut has_agent = false;
 
@@ -523,6 +664,13 @@ fn parse_tagged_sections(source: &str) -> TaggedSections {
             owner.push('\n');
             non_agent.push_str(line);
             non_agent.push('\n');
+            let body = strip_exact_tag(line, TAG_OWNER_SENT);
+            if !body.is_empty() {
+                owner_raw.push_str(body);
+                owner_raw.push('\n');
+                non_agent_raw.push_str(body);
+                non_agent_raw.push('\n');
+            }
             continue;
         }
         if t.starts_with(TAG_EXTERNAL_RECEIVED) {
@@ -532,6 +680,11 @@ fn parse_tagged_sections(source: &str) -> TaggedSections {
             external.push('\n');
             non_agent.push_str(line);
             non_agent.push('\n');
+            let body = strip_exact_tag(line, TAG_EXTERNAL_RECEIVED);
+            if !body.is_empty() {
+                non_agent_raw.push_str(body);
+                non_agent_raw.push('\n');
+            }
             continue;
         }
         if t.starts_with(TAG_AGENT_SUMMARY) {
@@ -547,26 +700,46 @@ fn parse_tagged_sections(source: &str) -> TaggedSections {
             rework.push('\n');
             non_agent.push_str(line);
             non_agent.push('\n');
+            let body = strip_exact_tag(line, TAG_OWNER_REWORK);
+            if !body.is_empty() {
+                owner_raw.push_str(body);
+                owner_raw.push('\n');
+                non_agent_raw.push_str(body);
+                non_agent_raw.push('\n');
+            }
             continue;
         }
-        if t.starts_with("[OWNER_") || t.starts_with("[ITEM_GOAL]") {
+        if t.starts_with(TAG_OWNER_PREFIX) || t.starts_with(TAG_ITEM_GOAL) {
             mode = Mode::Owner;
             owner.push_str(line);
             owner.push('\n');
             non_agent.push_str(line);
             non_agent.push('\n');
+            let body = strip_owner_tag(line);
+            if !body.is_empty() {
+                owner_raw.push_str(body);
+                owner_raw.push('\n');
+                non_agent_raw.push_str(body);
+                non_agent_raw.push('\n');
+            }
             continue;
         }
         match mode {
             Mode::Default => {
                 non_agent.push_str(line);
                 non_agent.push('\n');
+                non_agent_raw.push_str(line);
+                non_agent_raw.push('\n');
             }
             Mode::Owner => {
                 owner.push_str(line);
                 owner.push('\n');
                 non_agent.push_str(line);
                 non_agent.push('\n');
+                owner_raw.push_str(line);
+                owner_raw.push('\n');
+                non_agent_raw.push_str(line);
+                non_agent_raw.push('\n');
             }
             Mode::Rework => {
                 owner.push_str(line);
@@ -575,12 +748,18 @@ fn parse_tagged_sections(source: &str) -> TaggedSections {
                 rework.push('\n');
                 non_agent.push_str(line);
                 non_agent.push('\n');
+                owner_raw.push_str(line);
+                owner_raw.push('\n');
+                non_agent_raw.push_str(line);
+                non_agent_raw.push('\n');
             }
             Mode::External => {
                 external.push_str(line);
                 external.push('\n');
                 non_agent.push_str(line);
                 non_agent.push('\n');
+                non_agent_raw.push_str(line);
+                non_agent_raw.push('\n');
             }
             Mode::AgentSummary => {}
         }
@@ -591,6 +770,8 @@ fn parse_tagged_sections(source: &str) -> TaggedSections {
         external_norm: norm(&external),
         rework_norm: norm(&rework),
         non_agent_norm: norm(&non_agent),
+        owner_raw,
+        non_agent_raw,
         has_external_tags: has_external,
         has_agent_summary: has_agent,
     }
@@ -667,12 +848,13 @@ pub fn check(r: &Raw, source: &str, task: Task, known: &[String]) -> Result<Vec<
         return Err(Dropped::Shape);
     }
     // Single hard criterion: default is NOOP unless explicitly marked as changing future behavior
-    // with a concrete `why` (and `when` scope for personal memories).
+    // with a concrete `why` (and `when` scope for standing rules/preferences).
     if !r.changes_future_behavior || r.why.trim().is_empty() {
         return Err(Dropped::NoopNoFutureChange);
     }
     let is_proposal_scope = matches!(scope, ExtractScope::Codebase | ExtractScope::Skill);
-    if !is_proposal_scope && r.when.trim().is_empty() {
+    let requires_when = matches!(r.kind.as_str(), "rule" | "preference");
+    if !is_proposal_scope && requires_when && r.when.trim().is_empty() {
         return Err(Dropped::NoopNoFutureChange);
     }
     if r.dup_of.is_some() {
@@ -691,13 +873,18 @@ pub fn check(r: &Raw, source: &str, task: Task, known: &[String]) -> Result<Vec<
     let sections = parse_tagged_sections(source);
     if !is_proposal_scope
         && sections.has_agent_summary
-        && matches!(r.kind.as_str(), "preference" | "rule")
         && !quotes.iter().any(|q| quoted(q, &sections.non_agent_norm))
     {
         return Err(Dropped::AgentSummaryNotOwner);
     }
-    let explicit_basis = r.basis.eq_ignore_ascii_case("explicit");
-    if !explicit_basis || !matches!(r.kind.as_str(), "rule" | "preference") {
+    let explicit_basis =
+        r.basis.eq_ignore_ascii_case("explicit") || r.basis.eq_ignore_ascii_case("verified");
+    if !explicit_basis
+        || !matches!(
+            r.kind.as_str(),
+            "rule" | "preference" | "decision" | "fact" | "event"
+        )
+    {
         for g in task.goals {
             let g_norm = norm(g);
             if contained(&r.text, &g_norm) >= RESTATES_GOAL_THRESHOLD
@@ -729,6 +916,7 @@ fn record_produced(kind: &'static str) {
 fn kind_metric(kind: &str) -> &'static str {
     match kind {
         "fact" => "fact",
+        "decision" => "decision",
         "preference" => "preference",
         "rule" => "rule",
         "event" => "event",
@@ -755,10 +943,6 @@ pub fn select(
     let sections = parse_tagged_sections(source);
 
     for r in raw {
-        if out.candidates.len() + out.proposals.len() >= MAX_PER_ORIGIN {
-            record_drop(&mut out, Dropped::CapReached, &r.text);
-            continue;
-        }
         let quotes = match check(&r, source, task, known) {
             Ok(q) => q,
             Err(why) => {
@@ -767,17 +951,30 @@ pub fn select(
             }
         };
         let scope = r.scope.expect("validated by check");
-        let mut resolved: Vec<(ObjRef, EntityKind)> = Vec::new();
-        for name in &r.about {
-            if let Some((x, kind)) = names.resolve_entity(name)
-                && !resolved.iter().any(|(r, _)| r == &x)
-            {
-                resolved.push((x, kind));
+        let is_proposal_scope = matches!(scope, ExtractScope::Codebase | ExtractScope::Skill);
+        if is_proposal_scope {
+            if out.proposals.len() >= MAX_PROPOSALS_PER_ORIGIN {
+                record_drop(&mut out, Dropped::CapReached, &r.text);
+                continue;
             }
-        }
-        if !r.about.is_empty() && resolved.is_empty() {
-            record_drop(&mut out, Dropped::UnresolvedAbout, &r.text);
+        } else if out.candidates.len() >= MAX_MEMORY_PER_ORIGIN {
+            record_drop(&mut out, Dropped::CapReached, &r.text);
             continue;
+        }
+
+        let mut resolved: Vec<(ObjRef, EntityKind)> = Vec::new();
+        let mut unresolved_names: Vec<String> = Vec::new();
+        for name in &r.about {
+            if let Some((x, kind)) = names.resolve_entity(name) {
+                if !resolved.iter().any(|(r, _)| r == &x) {
+                    resolved.push((x, kind));
+                }
+            } else {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !unresolved_names.iter().any(|u| u == trimmed) {
+                    unresolved_names.push(trimmed.to_string());
+                }
+            }
         }
 
         // Cross-repo Bot methodology -> SKILL.md proposal (Propose mode, never personal memory).
@@ -850,37 +1047,7 @@ pub fn select(
             continue;
         }
 
-        // Personal / entity memory scope resolution.
-        let has_matching = resolved.iter().any(|(_, k)| scope.matches(*k));
-        let (about, targets_me) = if has_matching {
-            let me_ref = names.resolve("me");
-            let objs: Vec<ObjRef> = resolved
-                .into_iter()
-                .filter(|(_, k)| k.is_fact_subject())
-                .map(|(r, _)| r)
-                .collect();
-            let is_me = me_ref.as_ref().is_some_and(|mr| objs.first() == Some(mr));
-            (objs, is_me)
-        } else if scope == ExtractScope::Person
-            && r.about.is_empty()
-            && matches!(r.kind.as_str(), "preference" | "rule")
-        {
-            let objs = names
-                .resolve_entity("me")
-                .map(|(r, _)| vec![r])
-                .unwrap_or_default();
-            (objs, true)
-        } else {
-            let why = if r.about.is_empty() {
-                Dropped::MissingAbout
-            } else {
-                Dropped::UnresolvedAbout
-            };
-            record_drop(&mut out, why, &r.text);
-            continue;
-        };
-
-        // Determine effective trust tier from tagged source sections (never trust LLM self-claim).
+        // Determine effective trust tier from tagged source sections first (never trust LLM self-claim).
         let (eff_tier, eff_origin) = if sections.has_external_tags {
             let in_owner = quotes.iter().all(|q| quoted(q, &sections.owner_norm));
             let in_external = quotes.iter().any(|q| quoted(q, &sections.external_norm));
@@ -897,8 +1064,73 @@ pub fn select(
             (source_tier, origin_class)
         };
 
+        // For unresolved open-world entity verification, NEVER inspect `[AGENT_SUMMARY]`, and on
+        // external-tagged sources only inspect `[OWNER_SENT]` when promoting as `Tier1Owner`.
+        let entity_verify_src =
+            if sections.has_external_tags && eff_tier == SourceTrustTier::Tier1Owner {
+                sections.owner_raw.as_str()
+            } else {
+                sections.non_agent_raw.as_str()
+            };
+
+        // Personal / entity memory scope resolution (open-world for Person / Organization / Project).
+        let has_matching = resolved.iter().any(|(_, k)| scope.matches(*k));
+        let (about, targets_me, unresolved_subject) = if has_matching {
+            let me_ref = names.resolve("me");
+            let objs: Vec<ObjRef> = resolved
+                .into_iter()
+                .filter(|(_, k)| k.is_fact_subject())
+                .map(|(r, _)| r)
+                .collect();
+            let is_me = me_ref.as_ref().is_some_and(|mr| objs.first() == Some(mr));
+            (objs, is_me, None)
+        } else if let Some(raw_name) = unresolved_names
+            .iter()
+            .find(|n| entity_mentioned_with_boundary(entity_verify_src, n))
+        {
+            let stype = match scope {
+                ExtractScope::Person => "party",
+                ExtractScope::Project => "project",
+                ExtractScope::Organization => "org",
+                ExtractScope::Codebase | ExtractScope::Skill => unreachable!(),
+            };
+            (
+                Vec::new(),
+                false,
+                Some((
+                    stype.to_string(),
+                    unresolved_subject_id(raw_name),
+                    raw_name.clone(),
+                )),
+            )
+        } else if scope == ExtractScope::Project
+            && r.about.is_empty()
+            && let Some(pid) = task.project
+        {
+            (vec![ObjRef::new("project", pid)], false, None)
+        } else if scope == ExtractScope::Person
+            && r.about.is_empty()
+            && matches!(r.kind.as_str(), "preference" | "rule")
+        {
+            let objs = names
+                .resolve_entity("me")
+                .map(|(r, _)| vec![r])
+                .unwrap_or_default();
+            (objs, true, None)
+        } else {
+            let why = if r.about.is_empty() {
+                Dropped::MissingAbout
+            } else {
+                Dropped::UnresolvedAbout
+            };
+            record_drop(&mut out, why, &r.text);
+            continue;
+        };
+
         let mem_kind = MemoryKind::parse(&r.kind).unwrap_or(MemoryKind::Fact);
-        let subject_type = if targets_me || about.is_empty() {
+        let subject_type = if let Some((ref st, _, _)) = unresolved_subject {
+            st.as_str()
+        } else if targets_me || about.is_empty() {
             "me"
         } else {
             about[0].kind.as_str()
@@ -917,10 +1149,19 @@ pub fn select(
             continue;
         }
         let metric_kind = kind_metric(&r.kind);
-        let is_explicit_rule = r.basis.eq_ignore_ascii_case("explicit")
+        let is_explicit_basis =
+            r.basis.eq_ignore_ascii_case("explicit") || r.basis.eq_ignore_ascii_case("verified");
+        let is_explicit_statement = is_explicit_basis
             && eff_tier == SourceTrustTier::Tier1Owner
-            && matches!(mem_kind, MemoryKind::Rule | MemoryKind::Preference);
-        let eff_origin = if is_explicit_rule && eff_origin == OriginClass::ImplicitPattern {
+            && matches!(
+                mem_kind,
+                MemoryKind::Rule
+                    | MemoryKind::Preference
+                    | MemoryKind::Decision
+                    | MemoryKind::Fact
+                    | MemoryKind::Event
+            );
+        let eff_origin = if is_explicit_statement && eff_origin == OriginClass::ImplicitPattern {
             OriginClass::OwnerExplicit
         } else {
             eff_origin
@@ -929,6 +1170,7 @@ pub fn select(
             kind: r.kind,
             text: r.text,
             about,
+            unresolved_subject,
             level: r
                 .level
                 .unwrap_or(default_level)
@@ -941,7 +1183,7 @@ pub fn select(
             changes_future_behavior: true,
             origin_class: eff_origin,
             source_tier: eff_tier,
-            is_explicit_rule,
+            is_explicit_rule: is_explicit_statement,
         });
         record_produced(metric_kind);
     }
@@ -1028,13 +1270,21 @@ pub async fn run(
     let origin = origin.clone();
     let policy = kb.folder_policy().clone();
     let now = m.clock.now();
-    m.blocking(move |m| {
-        m.store.write(|tx| {
-            let rep = commit_in(tx, &policy, &origin, &prepared, now)?;
-            Ok(rep.outcomes)
+    let ws_for_synth = origin.ws.clone();
+    let outcomes = m
+        .blocking(move |m| {
+            m.store.write(|tx| {
+                let rep = commit_in(tx, &policy, &origin, &prepared, now)?;
+                Ok(rep.outcomes)
+            })
         })
-    })
-    .await
+        .await?;
+    if outcomes.iter().any(|o| o.is_written())
+        && let Err(e) = crate::synthesis::maybe_refresh_ws_overviews(m, &ws_for_synth, now).await
+    {
+        tracing::warn!(ws = %ws_for_synth, "kb.extract: overview refresh failed: {e}");
+    }
+    Ok(outcomes)
 }
 
 /// Retrieval, model work and deterministic filtering outside the write lock.
@@ -1169,8 +1419,10 @@ pub(crate) fn commit_in(
     let mut report = CommitReport::default();
     for c in &prepared.candidates {
         let kind = MemoryKind::parse(&c.kind).unwrap_or(MemoryKind::Fact);
-        let (subject_type, subject_id, subject_name) =
-            resolve_subject(tx, &origin.ws, &origin.user, &c.about)?;
+        let (subject_type, subject_id, subject_name) = match &c.unresolved_subject {
+            Some((st, sid, name)) => (st.clone(), sid.clone(), name.clone()),
+            None => resolve_subject(tx, &origin.ws, &origin.user, &c.about)?,
+        };
         let item = IngestItem {
             kind,
             subject_type,
@@ -1192,6 +1444,7 @@ pub(crate) fn commit_in(
             actor: origin.writer.clone(),
             created_by: origin.user.clone(),
             is_explicit_rule: c.is_explicit_rule,
+            enforce_auto_ceiling: true,
         };
         let outcome = ingest_in(tx, policy, &origin.ws, &item, now)?;
         report.outcomes.push(outcome);
@@ -1475,5 +1728,34 @@ Also Sarah Chen is now VP of Procurement at Acme.
             check(&pref, item_src, Task::default(), &[]),
             Err(Dropped::AgentSummaryNotOwner)
         );
+    }
+
+    #[test]
+    fn prompt_lines_uses_word_boundaries_instead_of_substrings() {
+        let mut entries = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..MAX_NAMES {
+            let name = format!("Filler Person {i:02}");
+            let obj = ObjRef::new("party", &format!("ct_fill_{i:02}"));
+            keys.push((name.to_lowercase(), obj.clone(), EntityKind::Person));
+            entries.push((name, "person", obj, EntityKind::Person));
+        }
+        for (id, name) in [("ct_ai", "Ai"), ("ct_bob", "Bob"), ("ct_lin", "林思远")] {
+            let obj = ObjRef::new("party", id);
+            keys.push((name.to_lowercase(), obj.clone(), EntityKind::Person));
+            entries.push((name.into(), "person", obj, EntityKind::Person));
+        }
+        let names = Names { entries, keys };
+
+        // Substrings "ai" in "container" and "bob" in "kabob" must NOT boost those contacts into
+        // the top MAX_NAMES, while an actual mention of "林思远" MUST be boosted.
+        let lines = names.prompt_lines("Check the container and kabob order with 林思远.");
+        assert!(lines.contains("- 林思远 (person)"), "{lines}");
+        assert!(!lines.contains("- Ai (person)"), "{lines}");
+        assert!(!lines.contains("- Bob (person)"), "{lines}");
+
+        // Exact word-bounded mention of "Bob" MUST boost Bob into the top MAX_NAMES.
+        let lines_bob = names.prompt_lines("Please ask Bob to review the PR.");
+        assert!(lines_bob.contains("- Bob (person)"), "{lines_bob}");
     }
 }

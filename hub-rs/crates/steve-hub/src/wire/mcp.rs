@@ -44,6 +44,7 @@ impl steve_mcp::Backend for McpBackend {
         _s: &Session,
         _action: String,
         _detail: String,
+        _health_fault_key: Option<String>,
     ) -> Result<(), ToolError> {
         not_wired("steve_request_approval")
     }

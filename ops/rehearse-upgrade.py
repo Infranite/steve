@@ -68,6 +68,10 @@ NODE_FILE_ACCESS_SOCKET_REL = "data/node/services/node-file-access.sock"
 
 DEFAULT_SERVICE_LABEL = "io.github.infranite.steve.hub"
 REHEARSAL_LABEL_PREFIX = "io.github.infranite.steve-rehearsal-"
+REHEARSAL_LEASES_SUBDIR = "rehearsal-leases"
+ENV_REHEARSAL_LEASE_DIR = "STEVE_REHEARSAL_LEASE_DIR"
+MACOS_PROC_PIDTBSDINFO = 3
+USECS_PER_SEC = 1_000_000
 
 # Canonical ASCII API enum values validated against hub-rs contracts by ops/test-rehearse-upgrade.py.
 AUTH_CLIENT_KIND = "cli"
@@ -783,6 +787,92 @@ def process_is_alive(pid: int) -> bool:
         return True
 
 
+class _MacProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def kernel_start_time(pid: int) -> int | None:
+    """Return OS kernel start timestamp matching `steve_runtime::process::start_time`."""
+    if pid <= 1:
+        return None
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        libc.proc_pidinfo.restype = ctypes.c_int
+        info = _MacProcBsdInfo()
+        size = ctypes.sizeof(info)
+        if libc.proc_pidinfo(pid, MACOS_PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
+            return None
+        return int(info.pbi_start_tvsec) * USECS_PER_SEC + int(info.pbi_start_tvusec)
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                return None
+            fields = stat_text[rparen + 2 :].split()
+            ticks = int(fields[19])
+            btime: int | None = None
+            for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("btime "):
+                    btime = int(line.split()[1])
+                    break
+            hz = os.sysconf("SC_CLK_TCK")
+            if btime is None or hz <= 0:
+                return None
+            return btime * hz + ticks
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
+def resolve_rehearsal_lease_dir() -> Path | None:
+    """Return the structured rehearsal-lease directory, or None when no operator STEVE_HOME exists."""
+    override = os.environ.get(ENV_REHEARSAL_LEASE_DIR, "").strip()
+    if override:
+        return Path(override)
+    raw_home = os.environ.get("STEVE_HOME", "").strip()
+    steve_home = Path(raw_home) if raw_home else (Path.home().resolve() / ".steve")
+    try:
+        st = steve_home.lstat()
+    except OSError:
+        return None
+    # Never create ~/.steve on clean machines (would change snapshot_operator_state).
+    if not (steve_home.is_dir() and not steve_home.is_symlink()):
+        return None
+    _ = st
+    return steve_home / REHEARSAL_LEASES_SUBDIR
+
+
 def process_belongs_to_home(
     pid: int, home: Path, *, require_local_node: bool = True
 ) -> tuple[bool, str]:
@@ -1110,6 +1200,87 @@ class RehearsalRunner:
     def service_unit_path(self) -> Path:
         return Path.home().resolve() / ".config/systemd/user" / f"{self.label}.service"
 
+    def _rehearsal_lease_path(self) -> Path | None:
+        lease_dir = resolve_rehearsal_lease_dir()
+        if lease_dir is None:
+            return None
+        return lease_dir / f"rehearsal-{self.run_id}.json"
+
+    def _sync_rehearsal_lease(self) -> None:
+        """Write/refresh structured OwnedProcessRecord lease so HealthWatch protects live rehearsals
+        and reclaims leftovers cleanly ONLY after this driver process exits unexpectedly."""
+        lease_path = self._rehearsal_lease_path()
+        if lease_path is None:
+            return
+        driver_pid = os.getpid()
+        driver_started = kernel_start_time(driver_pid)
+        if driver_started is None:
+            return
+        svc_file = self.service_plist_path() if self.platform_key == "macos" else self.service_unit_path()
+        node_pid = 0
+        node_pgid = 0
+        node_started = 0
+        pid_file = self.home / "data/node/service.pid"
+        if pid_file.is_file():
+            try:
+                first = pid_file.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+                if first and first[0].strip().isdigit():
+                    candidate_pid = int(first[0].strip())
+                    started = kernel_start_time(candidate_pid)
+                    if started is not None and candidate_pid > 1:
+                        node_pid = candidate_pid
+                        try:
+                            node_pgid = os.getpgid(candidate_pid)
+                        except OSError:
+                            node_pgid = candidate_pid
+                        node_started = started
+            except OSError:
+                pass
+        payload = {
+            "record_id": f"rehearsal-{self.run_id}",
+            "owner_kind": "upgrade_rehearsal",
+            "pgid": node_pgid,
+            "leader_pid": node_pid,
+            "leader_started": node_started,
+            "command_summary": f"upgrade-rehearsal:{self.label}",
+            "state": "active",
+            "item_id": None,
+            "session_id": None,
+            "plugin_id": None,
+            "node_incarnation": None,
+            "service_unit": {
+                "label": self.label,
+                "unit_path": str(svc_file),
+            },
+            "lease_owner_pid": driver_pid,
+            "lease_owner_started": driver_started,
+            "created_at": int(time.time() * 1000),
+        }
+        try:
+            lease_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = lease_path.with_name(f".{lease_path.name}.{driver_pid}.tmp")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            os.replace(tmp_path, lease_path)
+        except OSError:
+            pass
+
+    def _remove_rehearsal_lease(self) -> None:
+        lease_path = self._rehearsal_lease_path()
+        if lease_path is None:
+            return
+        try:
+            lease_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def active_cli(self) -> Path | None:
         installed_cli = self.home / "current/bin/steve"
         if installed_cli.is_file() and os.access(installed_cli, os.X_OK):
@@ -1317,6 +1488,7 @@ class RehearsalRunner:
             raise RehearsalError(f"setup completed without creating service definition: {svc_file}")
 
         added_keys = append_isolated_env(self.home / "steve.env", self._isolated_env_additions())
+        self._sync_rehearsal_lease()
         return (
             f"setup {self.prev.version} ok (workaround={workaround_applied}, user={user}, token_len={len(token)})",
             {
@@ -1350,6 +1522,7 @@ class RehearsalRunner:
         status_report = parse_json_output(status_proc.stdout, "steve hub status")
         if status_report.get("service", {}).get("running") is not True:
             raise RehearsalError(f"service not running after start: {status_report}")
+        self._sync_rehearsal_lease()
         return (
             f"started {self.prev.version} on {self.api_base}",
             {"health_version": health.get("version"), "node": health.get("node")},
@@ -1570,9 +1743,9 @@ class RehearsalRunner:
         raise RehearsalError(f"linux supervisor upgrade timed out after {self.args.timeout}s")
 
     def _step_upgrade(self) -> tuple[str, dict[str, object]]:
-        if self.platform_key == "macos":
-            return self._upgrade_macos()
-        return self._upgrade_linux()
+        res = self._upgrade_macos() if self.platform_key == "macos" else self._upgrade_linux()
+        self._sync_rehearsal_lease()
+        return res
 
     def _wait_local_node_linked(self, expected_version: str | None, timeout: float) -> dict[str, object]:
         deadline = time.monotonic() + timeout
@@ -1830,9 +2003,9 @@ class RehearsalRunner:
         )
 
     def _step_rollback(self) -> tuple[str, dict[str, object]]:
-        if self.platform_key == "macos":
-            return self._rollback_macos()
-        return self._rollback_linux()
+        res = self._rollback_macos() if self.platform_key == "macos" else self._rollback_linux()
+        self._sync_rehearsal_lease()
+        return res
 
     def _step_verify_rollback(self) -> tuple[str, dict[str, object]]:
         assert self.prev is not None
@@ -2002,6 +2175,7 @@ class RehearsalRunner:
 
         if errors:
             raise RehearsalError("; ".join(errors))
+        self._remove_rehearsal_lease()
         self.cleanup_ok = True
         details: dict[str, object] = {"sandbox_removed": True}
         if notes:

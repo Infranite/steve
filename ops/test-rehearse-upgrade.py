@@ -2622,6 +2622,57 @@ enum SampleCat {
         self.assertEqual(list(work_dir.iterdir()), [])
         self._assert_no_recorded_processes_alive(min_nodes=1, min_hubs=1)
 
+    def test_rehearsal_lease_writes_kernel_identity_and_cleans_up(self) -> None:
+        started = REH.kernel_start_time(os.getpid())
+        self.assertIsNotNone(started)
+        assert started is not None
+        self.assertGreater(started, 0)
+        self.assertIsNone(REH.kernel_start_time(0))
+
+        # On a machine without ~/.steve, default lease dir returns None (never alters operator baseline).
+        clean_home = self.root / "no-steve-home"
+        clean_home.mkdir()
+        with patch.dict(
+            os.environ,
+            {"HOME": str(clean_home), "STEVE_HOME": "", REH.ENV_REHEARSAL_LEASE_DIR: ""},
+            clear=False,
+        ):
+            self.assertIsNone(REH.resolve_rehearsal_lease_dir())
+
+        # With STEVE_REHEARSAL_LEASE_DIR set, _sync_rehearsal_lease writes valid OwnedProcessRecord
+        # JSON carrying live driver PID + kernel start_time, and _remove_rehearsal_lease deletes it.
+        lease_dir = self.root / "leases"
+        work_dir = self.root / "work-lease"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.fake_home),
+                    REH.ENV_REHEARSAL_LEASE_DIR: str(lease_dir),
+                },
+                clear=False,
+            ),
+            patch.object(REH, "detect_target", return_value=("macos", "aarch64-apple-darwin")),
+        ):
+            args = REH.parse_args(
+                ["--from", "0.22.0", "--candidate", "0.23.0", "--work-dir", str(work_dir)]
+            )
+            runner = REH.RehearsalRunner(args)
+            try:
+                runner._sync_rehearsal_lease()
+                lease_path = lease_dir / f"rehearsal-{runner.run_id}.json"
+                self.assertTrue(lease_path.is_file())
+                rec = json.loads(lease_path.read_text(encoding="utf-8"))
+                self.assertEqual(rec["owner_kind"], "upgrade_rehearsal")
+                self.assertEqual(rec["lease_owner_pid"], os.getpid())
+                self.assertEqual(rec["lease_owner_started"], started)
+                self.assertEqual(rec["service_unit"]["label"], runner.label)
+                runner._remove_rehearsal_lease()
+                self.assertFalse(lease_path.exists())
+            finally:
+                if runner.sandbox.exists():
+                    shutil.rmtree(runner.sandbox)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -369,11 +369,127 @@ fn read_service(home: &Path) -> (Option<u32>, Option<String>) {
     }
 }
 
+/// The running local service Node's PID from `service.pid`, when that process is still alive.
+pub(crate) fn active_pid(home: &Path) -> Option<u32> {
+    read_service(home).0.filter(|p| pid_alive(*p))
+}
+
 /// The running local service Node's version from `service.pid`, when that process is still alive.
 pub(crate) fn running_version(home: &Path) -> Option<String> {
     let (pid, built) = read_service(home);
     pid.filter(|p| pid_alive(*p))?;
     built
+}
+
+fn owned_procs_dir(svc: &crate::nodes::NodeService) -> PathBuf {
+    svc.fleet
+        .data_dir()
+        .join(steve_runtime::process::OWNED_PROCS_SUBDIR)
+}
+
+#[cfg(unix)]
+fn local_node_record_id(pid: u32, started: u64) -> String {
+    format!("local-node-{pid}-{started}")
+}
+
+/// Registers a freshly spawned or observed local service Node in the structured process registry.
+fn register_local_node_record(
+    owned_procs_dir: &Path,
+    pid: u32,
+    state: steve_runtime::process::OwnedProcessState,
+) {
+    #[cfg(unix)]
+    {
+        if steve_runtime::process::pgid_of(pid) != Some(pid) {
+            tracing::debug!(
+                pid,
+                "skipping local Node owned-process registration because pid is not its own PGID leader"
+            );
+            return;
+        }
+        let Some(started) = steve_runtime::process::start_time(pid) else {
+            return;
+        };
+        let registry = steve_runtime::process::OwnedProcessRegistry::new(owned_procs_dir);
+        let rec = steve_runtime::process::OwnedProcessRecord {
+            record_id: local_node_record_id(pid, started),
+            owner_kind: steve_runtime::process::OwnedProcessKind::LocalNode,
+            pgid: pid,
+            leader_pid: pid,
+            leader_started: started,
+            command_summary: "steve-node --local-node".to_owned(),
+            state,
+            item_id: None,
+            session_id: None,
+            plugin_id: None,
+            node_incarnation: None,
+            service_unit: None,
+            lease_owner_pid: None,
+            lease_owner_started: None,
+            created_at: crate::nodes::now(),
+        };
+        if let Err(e) = registry.write(&rec) {
+            tracing::warn!(pid, error = %e, "failed to write local Node owned-process record");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (owned_procs_dir, pid, state);
+    }
+}
+
+/// Synchronizes the structured owned-process registry for the colocated local service Node:
+/// updates `Active` / `Draining` state for the observed `(pid, start_time)` so HealthWatch never
+/// reclaims a live or draining local Node during rolling upgrades, and prunes dead or PID-reused
+/// stale `LocalNode` records.
+fn sync_local_node_registry(
+    owned_procs_dir: &Path,
+    obs: &SuperviseObservation,
+    want_draining: bool,
+) {
+    #[cfg(unix)]
+    {
+        let registry = steve_runtime::process::OwnedProcessRegistry::new(owned_procs_dir);
+        let desired = if want_draining {
+            steve_runtime::process::OwnedProcessState::Draining
+        } else {
+            steve_runtime::process::OwnedProcessState::Active
+        };
+        let active_identity = obs.pid.and_then(|pid| {
+            let started = steve_runtime::process::start_time(pid)?;
+            Some((pid, started))
+        });
+        if let Some((pid, started)) = active_identity {
+            let id = local_node_record_id(pid, started);
+            match registry.update_state(&id, desired) {
+                Ok(true) => {}
+                Ok(false) => register_local_node_record(owned_procs_dir, pid, desired),
+                Err(e) => {
+                    tracing::warn!(pid, error = %e, "failed to update local Node owned-process state");
+                }
+            }
+        }
+        for rec in registry.list() {
+            if rec.owner_kind != steve_runtime::process::OwnedProcessKind::LocalNode {
+                continue;
+            }
+            if active_identity == Some((rec.leader_pid, rec.leader_started)) {
+                continue;
+            }
+            let stale_reused_pid = steve_runtime::process::start_time(rec.leader_pid)
+                .is_some_and(|live| live != rec.leader_started);
+            if stale_reused_pid
+                || steve_runtime::process::group_state(rec.pgid, rec.leader_pid, rec.leader_started)
+                    == steve_runtime::process::GroupState::Gone
+            {
+                registry.remove(&rec.record_id);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (owned_procs_dir, obs, want_draining);
+    }
 }
 
 fn send_sigterm(pid: u32) -> std::io::Result<()> {
@@ -623,6 +739,7 @@ fn apply_updating_status(
         crate::nodes::now(),
         &svc.store,
     );
+    sync_local_node_registry(&owned_procs_dir(svc), obs, want_draining);
 }
 
 pub(crate) fn refresh_updating_status(
@@ -653,10 +770,11 @@ fn supervise_round(
     let cap_reached = consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS && !signaled;
     apply_updating_status(&mut obs, svc, runtime, version, signaled, cap_reached);
     let force_switch = svc.local_status.force_switch_requested();
+    let owned_dir = owned_procs_dir(svc);
     let (action, cap_reached_after) = {
         let mut guard = state.lock().unwrap();
         let action = supervise_step(&mut guard, obs, version, force_switch, send_sigterm, || {
-            spawn(home)
+            spawn(home, &owned_dir)
         });
         (
             action,
@@ -740,7 +858,7 @@ fn keep_running_task(
 
 /// `steve-node --local-node`, detached from the Hub: its own session, and its own systemd scope
 /// when the Hub runs under systemd, so the Hub's service stopping leaves it running.
-fn spawn(home: &Path) -> std::io::Result<()> {
+fn spawn(home: &Path, owned_procs_dir: &Path) -> std::io::Result<()> {
     let exe = if let Some(bin) = std::env::var_os("STEVE_NODE_BIN").filter(|v| !v.is_empty()) {
         PathBuf::from(bin)
     } else {
@@ -783,13 +901,19 @@ fn spawn(home: &Path) -> std::io::Result<()> {
     } else {
         steve_runtime::process::DetachedCommand::new(&exe)
     };
-    cmd.arg("--local-node");
+    cmd.arg("--local-node")
+        .env(steve_runtime::process::ENV_OWNED_PROCS_DIR, owned_procs_dir);
     let pid = steve_runtime::process::spawn_detached(
         &cmd,
         steve_runtime::process::DetachedStdio::Null,
         steve_runtime::process::DetachedStdio::File(&log),
         steve_runtime::process::DetachedStdio::File(&log),
     )?;
+    register_local_node_record(
+        owned_procs_dir,
+        pid,
+        steve_runtime::process::OwnedProcessState::Active,
+    );
     tracing::info!(
         pid,
         exe = %exe.display(),
@@ -1985,5 +2109,104 @@ mod tests {
             assert_eq!(log[0].as_ref().map(|u| u.switching), Some(false));
             assert_eq!(log[1], None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_node_registry_keys_by_start_time_and_requires_pgid_leader() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owned_dir = dir.path().join(steve_runtime::process::OWNED_PROCS_SUBDIR);
+        let registry = steve_runtime::process::OwnedProcessRegistry::new(&owned_dir);
+
+        // 1. Non-PGID-leader child (spawned without process_group(0)) MUST NOT be registered.
+        let mut non_leader = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let non_leader_pid = non_leader.id();
+        register_local_node_record(
+            &owned_dir,
+            non_leader_pid,
+            steve_runtime::process::OwnedProcessState::Active,
+        );
+        assert!(
+            registry.list().is_empty(),
+            "non-PGID-leader process must not be registered for -pgid reclaim"
+        );
+        let _ = non_leader.kill();
+        let _ = non_leader.wait();
+
+        // 2. Isolated PGID leader registers under `local-node-{pid}-{started}`, transitions
+        // Active -> Draining, and prunes a stale older-start_time record sharing the same PID.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut leader = cmd.spawn().unwrap();
+        let pid = leader.id();
+        let started = steve_runtime::process::start_time(pid).unwrap();
+        let stale_id = local_node_record_id(pid, started.saturating_sub(1));
+        registry
+            .write(&steve_runtime::process::OwnedProcessRecord {
+                record_id: stale_id.clone(),
+                owner_kind: steve_runtime::process::OwnedProcessKind::LocalNode,
+                pgid: pid,
+                leader_pid: pid,
+                leader_started: started.saturating_sub(1),
+                command_summary: "steve-node --local-node".into(),
+                state: steve_runtime::process::OwnedProcessState::Active,
+                item_id: None,
+                session_id: None,
+                plugin_id: None,
+                node_incarnation: None,
+                service_unit: None,
+                lease_owner_pid: None,
+                lease_owner_started: None,
+                created_at: 1,
+            })
+            .unwrap();
+
+        let obs = SuperviseObservation {
+            linked: true,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: false,
+            running_turns: 0,
+            pid: Some(pid),
+            built: Some("0.23.0".into()),
+        };
+        sync_local_node_registry(&owned_dir, &obs, true);
+
+        let expected_id = local_node_record_id(pid, started);
+        let recs = registry.list();
+        assert_eq!(
+            recs.len(),
+            1,
+            "stale same-pid record must be pruned: {recs:?}"
+        );
+        assert_eq!(recs[0].record_id, expected_id);
+        assert_eq!(
+            recs[0].state,
+            steve_runtime::process::OwnedProcessState::Draining
+        );
+
+        let _ = leader.kill();
+        let _ = leader.wait();
     }
 }

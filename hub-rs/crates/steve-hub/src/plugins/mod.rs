@@ -330,6 +330,8 @@ struct Inner {
     /// [`Plugins::usage_hook`]'s `on_disconnect` destroys Vault secrets inside the SQLite write
     /// transaction without scanning `instances/` on disk.
     conn_secrets: std::sync::RwLock<BTreeMap<String, Vec<SecretRef>>>,
+    /// Structured owned-process registry directory (`<data_dir>/owned-procs`) for HealthWatch.
+    owned_procs_dir: RwLock<Option<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -510,6 +512,7 @@ impl Plugins {
             store,
             vault,
             conn_secrets: std::sync::RwLock::new(BTreeMap::new()),
+            owned_procs_dir: RwLock::new(None),
         }));
         for inst in plugins.instances() {
             plugins.record_instance_secret(&inst);
@@ -590,6 +593,22 @@ impl Plugins {
     /// The target this Hub installs artifacts for.
     pub fn target(&self) -> &str {
         &self.0.target
+    }
+
+    pub fn set_owned_procs_dir(&self, dir: PathBuf) {
+        *self
+            .0
+            .owned_procs_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
+    fn owned_procs_dir(&self) -> Option<PathBuf> {
+        self.0
+            .owned_procs_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn stores_file(&self) -> PathBuf {
@@ -2141,6 +2160,7 @@ impl Plugins {
             }),
             on_crash_alert: Some(on_crash_alert),
             on_stop: Some(on_stop),
+            owned_procs_dir: self.owned_procs_dir(),
         }
     }
 
@@ -3134,6 +3154,7 @@ impl Plugins {
             }),
             on_crash_alert: Some(on_crash_alert),
             on_stop: None,
+            owned_procs_dir: self.owned_procs_dir(),
         }
     }
 
@@ -3671,6 +3692,17 @@ impl Plugins {
     /// for process resource metrics.
     pub fn running_pids(&self) -> Vec<(String, u32)> {
         self.0.runner.running_pids()
+    }
+
+    /// Every supervised child PID currently running or draining in a stop/restart transition
+    /// (for HealthWatch orphan protection).
+    pub fn supervised_pids(&self) -> Vec<u32> {
+        self.0.runner.supervised_pids()
+    }
+
+    /// System vault handle shared by this plugin manager (used by health watch credential audits).
+    pub fn vault(&self) -> steve_modules::vault::Vault {
+        self.0.vault.clone()
     }
 
     /// Brings the processes in line with the instances and companion daemons on disk:

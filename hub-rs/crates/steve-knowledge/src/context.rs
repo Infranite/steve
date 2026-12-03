@@ -232,16 +232,17 @@ pub fn owner_personal_mems(
         None
     };
 
-    let mut me_hits = match me_party.as_deref() {
-        Some(me) => anchor_mems(
-            c,
-            viewer,
-            &[ObjRef::new("party", me)],
-            L1_ME_MAX_CHARS,
-            multi_member,
-            now,
-        )?,
-        None => Vec::new(),
+    let mut me_anchors = Vec::new();
+    if !viewer.is_service() {
+        me_anchors.push(ObjRef::new("me", "me"));
+    }
+    if let Some(me) = me_party.as_deref() {
+        me_anchors.push(ObjRef::new("party", me));
+    }
+    let mut me_hits = if me_anchors.is_empty() {
+        Vec::new()
+    } else {
+        anchor_mems(c, viewer, &me_anchors, L1_ME_MAX_CHARS, multi_member, now)?
     };
     for (i, h) in me_hits.iter_mut().enumerate() {
         h.n = i + 1;
@@ -427,19 +428,20 @@ pub fn chat_context(
 ) -> ApiResult<Option<ChatKnowledge>> {
     let query = query_text(text);
     let multi_member = Members::new(c).count(&viewer.ws)? > 1;
-    let mut rules = Vec::new();
+    let mut me_anchors = Vec::new();
+    if !viewer.is_service() {
+        me_anchors.push(ObjRef::new("me", "me"));
+    }
     if !viewer.user.is_empty()
         && let Some(me) = Contacts::new(c).user_party(&viewer.ws, &viewer.user)?
     {
-        rules = anchor_mems(
-            c,
-            viewer,
-            &[ObjRef::new("party", &me)],
-            L1_ME_MAX_CHARS,
-            multi_member,
-            now,
-        )?;
+        me_anchors.push(ObjRef::new("party", &me));
     }
+    let rules = if me_anchors.is_empty() {
+        Vec::new()
+    } else {
+        anchor_mems(c, viewer, &me_anchors, L1_ME_MAX_CHARS, multi_member, now)?
+    };
     let mut q = Query::new(kb.store(), viewer, &query, Purpose::Chat);
     q.k = CHAT_K;
     q.now = now;

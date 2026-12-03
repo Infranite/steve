@@ -1,6 +1,6 @@
 //! Sample each reachable machine into the Hub's telemetry recorder.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,9 +20,7 @@ pub fn task(
     store: Store,
     local: Option<Arc<dyn Node>>,
     svc: Option<Arc<NodeService>>,
-    low: u64,
 ) -> steve_runtime::Task {
-    let warned = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
     steve_runtime::every(
         "nodes.vitals",
         Arc::new(steve_runtime::SystemClock),
@@ -32,7 +30,6 @@ pub fn task(
             let store = store.clone();
             let local = local.clone();
             let svc = svc.clone();
-            let warned = warned.clone();
             async move {
                 let sample_store = store.clone();
                 let approval = tokio::task::spawn_blocking(move || {
@@ -47,23 +44,13 @@ pub fn task(
                     }
                 }
                 sample_once(local.as_ref(), svc.as_ref()).await;
-                if svc.is_some() {
-                    let mut guard = warned.lock().await;
-                    let prev = std::mem::take(&mut *guard);
-                    *guard = warn_low_disks(store, prev, low).await;
-                }
             }
         },
     )
 }
 
-pub async fn sample(
-    store: Store,
-    local: Option<Arc<dyn Node>>,
-    svc: Option<Arc<NodeService>>,
-    low: u64,
-) {
-    task(store, local, svc, low).await;
+pub async fn sample(store: Store, local: Option<Arc<dyn Node>>, svc: Option<Arc<NodeService>>) {
+    task(store, local, svc).await;
 }
 
 /// Ask in parallel, then capture the recorder's minute snapshot.
@@ -124,57 +111,6 @@ pub async fn sample_once(local: Option<&Arc<dyn Node>>, svc: Option<&Arc<NodeSer
             .collect(),
     )
     .await;
-}
-
-/// Warn once per low-disk episode on a remote Node. The Hub already watches its own disk.
-async fn warn_low_disks(store: Store, mut warned: HashSet<String>, low: u64) -> HashSet<String> {
-    tokio::task::spawn_blocking(move || {
-        let Ok(nodes) = store.read(|r| steve_store::nodes::list_live(r)) else {
-            return warned;
-        };
-        let since = super::now() - 5 * 60 * 1000;
-        for node in nodes.into_iter().filter(|node| !node.local) {
-            let Some(latest) = metrics::latest_node(&node.node_id, since) else {
-                continue;
-            };
-            let Some(free) = latest
-                .roots
-                .iter()
-                .map(|root| root.free)
-                .min()
-                .filter(|free| *free < low)
-            else {
-                warned.remove(&node.node_id);
-                continue;
-            };
-            if warned.insert(node.node_id) {
-                let free_s = steve_core::workspace::human(free);
-                let text = format!(
-                    "Device “{}” has only {free_s} left on its project disk. Free some space on that machine, or check it on the devices page.",
-                    node.name
-                );
-                let params = serde_json::json!({
-                    "name": node.name,
-                    "free": free_s,
-                });
-                if let Err(e) = steve_store::notify::notify_with_code(
-                    &store,
-                    steve_store::WS,
-                    "disk",
-                    "info",
-                    &text,
-                    "hub.node.disk_low",
-                    &params,
-                    None,
-                ) {
-                    tracing::error!("node disk notice: {e}");
-                }
-            }
-        }
-        warned
-    })
-    .await
-    .unwrap_or_default()
 }
 
 /// `GET /api/vitals`: the Hub's own Node, and the remote Nodes the caller paired.

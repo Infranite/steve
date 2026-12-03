@@ -179,8 +179,13 @@ pub async fn extract_day(
     };
     let windows = split_chat_windows(&text, CHAT_WINDOW_MAX_CHARS, CHAT_WINDOW_OVERLAP_LINES);
     let mut prepared_all = extract::Prepared::default();
+    let task = extract::Task {
+        goals: &[],
+        events: true,
+        project: None,
+    };
     for win in windows {
-        let p = extract::prepare(m, kb, &origin, &win, None, extract::Task::default()).await?;
+        let p = extract::prepare(m, kb, &origin, &win, None, task).await?;
         prepared_all.extend(p);
     }
     let mark = format!("extract:chat:{day}");
@@ -190,7 +195,9 @@ pub async fn extract_day(
         .blocking(move |m| commit_extraction(m, &policy, &origin, &prepared_all, &mark, now, || {}))
         .await?;
     // Event-driven overview refresh: 0 model calls unless dirty thresholds are crossed.
-    let _ = crate::synthesis::maybe_refresh_ws_overviews(m, &ws_for_synth, now).await;
+    if let Err(e) = crate::synthesis::maybe_refresh_ws_overviews(m, &ws_for_synth, now).await {
+        tracing::warn!(ws = %ws_for_synth, "kb.chat: overview refresh failed: {e}");
+    }
     Ok(outcomes)
 }
 
@@ -321,6 +328,7 @@ mod tests {
             text: "Never deploy on Fridays".into(),
             evidence: "Never deploy on Fridays".into(),
             about: vec![],
+            unresolved_subject: None,
             level: Level::Reasoning,
             supersedes: None,
             why: "Avoids weekend production incidents".into(),

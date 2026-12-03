@@ -66,7 +66,7 @@ fn reference(ws: &str, mem: &str) -> Expr {
 
 impl<C: Read> MemoryIndex<'_, C> {
     pub fn exists(&mut self, ws: &str, mem: &str) -> Result<bool> {
-        Ok(self
+        let in_mems = self
             .0
             .one(
                 Query::select()
@@ -75,17 +75,45 @@ impl<C: Read> MemoryIndex<'_, C> {
                     .and_where(memory(ws, mem)),
                 |_| Ok(()),
             )?
+            .is_some();
+        if in_mems {
+            return Ok(true);
+        }
+        Ok(self
+            .0
+            .one(
+                Query::select()
+                    .column("id")
+                    .from("memory_entries")
+                    .and_where(memory(ws, mem))
+                    .and_where(Expr::col("status").ne("deleted")),
+                |_| Ok(()),
+            )?
             .is_some())
     }
 
     pub fn visible(&mut self, viewer: &Viewer, mem: &str) -> Result<bool> {
+        if let Some(sees) = self.0.one(
+            Query::select()
+                .columns(["visibility", "created_by"])
+                .from("mems")
+                .and_where(memory(&viewer.ws, mem)),
+            |row| {
+                let visibility: String = row.get(0)?;
+                let author: String = row.get(1)?;
+                Ok(viewer.sees(&Visibility::from_db(&visibility), &author))
+            },
+        )? {
+            return Ok(sees);
+        }
         Ok(self
             .0
             .one(
                 Query::select()
                     .columns(["visibility", "created_by"])
-                    .from("mems")
-                    .and_where(memory(&viewer.ws, mem)),
+                    .from("memory_entries")
+                    .and_where(memory(&viewer.ws, mem))
+                    .and_where(Expr::col("status").ne("deleted")),
                 |row| {
                     let visibility: String = row.get(0)?;
                     let author: String = row.get(1)?;
@@ -230,14 +258,38 @@ impl MemoryIndex<'_, W<'_>> {
                 added.range = Some(r.clone());
             }
         }
-        self.0.exec(
+        let updated = self.0.exec(
             Query::update()
                 .table("mems")
                 .value("updated", now)
                 .and_where(memory(ws, mem)),
         )?;
+        if updated == 0 {
+            self.0.exec(
+                Query::update()
+                    .table("memory_entries")
+                    .value("updated_at", now)
+                    .and_where(memory(ws, mem)),
+            )?;
+        }
         emit(self.0, ws, mem);
         Ok(added)
+    }
+
+    /// Removes all `mem_about` and `mem_ranges` rows for one memory id (used when deleting a
+    /// file-backed `me_*` entry).
+    pub fn remove_all(&mut self, ws: &str, mem: &str) -> Result<()> {
+        self.0.exec(
+            Query::delete()
+                .from_table("mem_about")
+                .and_where(reference(ws, mem)),
+        )?;
+        self.0.exec(
+            Query::delete()
+                .from_table("mem_ranges")
+                .and_where(reference(ws, mem)),
+        )?;
+        Ok(())
     }
 
     /// Removes the original links after `can_unlink` succeeds in the same transaction.
@@ -272,7 +324,7 @@ fn emit(w: &mut W<'_>, ws: &str, mem: &str) {
     }));
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct VisibleMemory {
     pub id: String,
     pub text: String,
@@ -314,8 +366,9 @@ impl<C: Read> MemoryIndex<'_, C> {
         obj: &ObjRef,
         limit: u64,
     ) -> Result<Vec<VisibleMemory>> {
-        self.0.all(
+        let mut out: Vec<(VisibleMemory, i64)> = self.0.all(
             visible_query(viewer)
+                .column(("mems", "updated"))
                 .inner_join(
                     "mem_about",
                     Expr::col(("mem_about", "mem_id")).equals(("mems", "id")),
@@ -325,8 +378,62 @@ impl<C: Read> MemoryIndex<'_, C> {
                 .and_where(Expr::col(("mem_about", "object_id")).eq(obj.id.as_str()))
                 .order_by(("mems", "updated"), Order::Desc)
                 .limit(limit),
-            memory_row,
-        )
+            |r| Ok((memory_row(r)?, r.get(3)?)),
+        )?;
+        let mut file_q = Query::select();
+        file_q
+            .columns([
+                ("memory_entries", "id"),
+                ("kb_chunks", "text"),
+                ("memory_entries", "status"),
+                ("memory_entries", "visibility"),
+                ("memory_entries", "created_by"),
+                ("memory_entries", "updated_at"),
+            ])
+            .from("memory_entries")
+            .inner_join(
+                "mem_about",
+                Expr::col(("mem_about", "mem_id")).equals(("memory_entries", "id")),
+            )
+            .inner_join(
+                "kb_chunks",
+                Expr::col(("kb_chunks", "obj_id"))
+                    .equals(("memory_entries", "id"))
+                    .and(Expr::col(("kb_chunks", "obj_type")).eq("memory_entry"))
+                    .and(Expr::col(("kb_chunks", "seq")).eq(0_i64)),
+            )
+            .and_where(Expr::col(("memory_entries", "workspace_id")).eq(viewer.ws.as_str()))
+            .and_where(Expr::col(("memory_entries", "status")).eq("active"))
+            .and_where(Expr::col(("memory_entries", "kind")).ne("overview"))
+            .and_where(Expr::col(("mem_about", "workspace_id")).eq(viewer.ws.as_str()))
+            .and_where(Expr::col(("mem_about", "object_type")).eq(obj.kind.as_str()))
+            .and_where(Expr::col(("mem_about", "object_id")).eq(obj.id.as_str()))
+            .order_by(("memory_entries", "updated_at"), Order::Desc)
+            .limit(limit);
+        if viewer.is_service() {
+            file_q.and_where(Expr::col(("memory_entries", "visibility")).eq("workspace"));
+        }
+        for (vm, vis, author, updated) in self.0.all(&file_q, |r| {
+            Ok((
+                VisibleMemory {
+                    id: r.get(0)?,
+                    text: r.get(1)?,
+                    status: "confirmed".into(),
+                },
+                r.get::<String>(3)?,
+                r.get::<String>(4)?,
+                r.get::<i64>(5)?,
+            ))
+        })? {
+            if viewer.sees(&Visibility::from_db(&vis), &author)
+                && !out.iter().any(|(x, _)| x.id == vm.id)
+            {
+                out.push((vm, updated));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        out.truncate(limit as usize);
+        Ok(out.into_iter().map(|(m, _)| m).collect())
     }
 
     pub fn search(
@@ -338,7 +445,7 @@ impl<C: Read> MemoryIndex<'_, C> {
     ) -> Result<Vec<(VisibleMemory, f64)>> {
         let dialect = self.0.db().dialect();
         let score = dialect.fulltext_score("kb_fts");
-        self.0.all(
+        let mut out: Vec<(VisibleMemory, f64)> = self.0.all(
             visible_query(viewer)
                 .expr(score.clone())
                 .inner_join(
@@ -359,10 +466,61 @@ impl<C: Read> MemoryIndex<'_, C> {
                     .gt(now)),
                 )
                 .and_where(dialect.fulltext_match("kb_fts", text))
-                .order_by_expr(score.into(), Order::Asc)
+                .order_by_expr(score.clone().into(), Order::Asc)
                 .limit(limit),
             |r| Ok((memory_row(r)?, r.get(3)?)),
-        )
+        )?;
+        let mut file_q = Query::select();
+        file_q
+            .columns([
+                ("memory_entries", "id"),
+                ("kb_chunks", "text"),
+                ("memory_entries", "visibility"),
+                ("memory_entries", "created_by"),
+            ])
+            .expr(score.clone())
+            .from("memory_entries")
+            .inner_join(
+                "kb_chunks",
+                Expr::col(("kb_chunks", "obj_id"))
+                    .equals(("memory_entries", "id"))
+                    .and(Expr::col(("kb_chunks", "obj_type")).eq("memory_entry")),
+            )
+            .inner_join(
+                "kb_fts",
+                Expr::col(("kb_fts", "rowid")).equals(("kb_chunks", "id")),
+            )
+            .and_where(Expr::col(("memory_entries", "workspace_id")).eq(viewer.ws.as_str()))
+            .and_where(Expr::col(("memory_entries", "status")).eq("active"))
+            .and_where(Expr::col(("memory_entries", "kind")).ne("overview"))
+            .and_where(Expr::col(("memory_entries", "level")).ne("never"))
+            .and_where(dialect.fulltext_match("kb_fts", text))
+            .order_by_expr(score.into(), Order::Asc)
+            .limit(limit);
+        if viewer.is_service() {
+            file_q.and_where(Expr::col(("memory_entries", "visibility")).eq("workspace"));
+        }
+        for (vm, vis, author, sc) in self.0.all(&file_q, |r| {
+            Ok((
+                VisibleMemory {
+                    id: r.get(0)?,
+                    text: r.get(1)?,
+                    status: "confirmed".into(),
+                },
+                r.get::<String>(2)?,
+                r.get::<String>(3)?,
+                r.get::<f64>(4)?,
+            ))
+        })? {
+            if viewer.sees(&Visibility::from_db(&vis), &author)
+                && !out.iter().any(|(x, _)| x.id == vm.id)
+            {
+                out.push((vm, sc));
+            }
+        }
+        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        out.truncate(limit as usize);
+        Ok(out)
     }
 }
 
@@ -407,7 +565,34 @@ impl<C: Read> MemoryIndex<'_, C> {
         if viewer.is_service() {
             q.and_where(Expr::col("visibility").eq("workspace"));
         }
-        self.0.one(&q, |r| r.get(0))
+        if let Some(st) = self.0.one(&q, |r| r.get::<String>(0))? {
+            return Ok(Some(st));
+        }
+        let mut fq = Query::select();
+        fq.columns(["status", "visibility", "created_by"])
+            .from("memory_entries")
+            .and_where(memory(&viewer.ws, id))
+            .and_where(Expr::col("status").ne("deleted"));
+        if viewer.is_service() {
+            fq.and_where(Expr::col("visibility").eq("workspace"));
+        }
+        let row = self.0.one(&fq, |r| {
+            Ok((
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+            ))
+        })?;
+        Ok(row.and_then(|(status, vis, author)| {
+            if !viewer.sees(&Visibility::from_db(&vis), &author) {
+                return None;
+            }
+            Some(if status == "active" {
+                "confirmed".into()
+            } else {
+                status
+            })
+        }))
     }
 
     /// Outer `None` means the memory is not awaiting an answer.
