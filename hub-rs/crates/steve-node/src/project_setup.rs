@@ -3,11 +3,12 @@
 //! roots and never touches sensitive host or Steve control directories.
 
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::io::{self, Read as _};
+use std::ffi::{CStr, CString, OsStr};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -158,10 +159,9 @@ impl DirBoundary {
         false
     }
 
-    /// Most specific access level granted by operator-configured `roots.json` covering `canon`.
-    /// When two roots map to the exact same canonical path, `ReadOnly` wins (fail-closed).
-    pub fn configured_access(&self, canon: &Path) -> Option<RootAccess> {
-        let mut best: Option<(usize, RootAccess)> = None;
+    /// Most specific configured root covering `canon` and its access level (`ReadOnly` wins on tie).
+    pub fn configured_root_covering(&self, canon: &Path) -> Option<(PathBuf, RootAccess)> {
+        let mut best: Option<(usize, PathBuf, RootAccess)> = None;
         for root in &self.configured_roots {
             let Ok(r_canon) = root.path.canonicalize() else {
                 continue;
@@ -170,20 +170,29 @@ impl DirBoundary {
                 continue;
             }
             let depth = r_canon.components().count();
-            match best {
-                None => best = Some((depth, root.access)),
-                Some((prev_depth, _)) if depth > prev_depth => {
-                    best = Some((depth, root.access));
+            match &best {
+                None => best = Some((depth, r_canon, root.access)),
+                Some((prev_depth, _, _)) if depth > *prev_depth => {
+                    best = Some((depth, r_canon, root.access));
                 }
-                Some((prev_depth, prev_access)) if depth == prev_depth => {
-                    if prev_access == RootAccess::ReadWrite && root.access == RootAccess::ReadOnly {
-                        best = Some((depth, RootAccess::ReadOnly));
-                    }
+                Some((prev_depth, _, prev_access))
+                    if depth == *prev_depth
+                        && *prev_access == RootAccess::ReadWrite
+                        && root.access == RootAccess::ReadOnly =>
+                {
+                    best = Some((depth, r_canon, RootAccess::ReadOnly));
                 }
                 _ => {}
             }
         }
-        best.map(|(_, access)| access)
+        best.map(|(_, path, access)| (path, access))
+    }
+
+    /// Most specific access level granted by operator-configured `roots.json` covering `canon`.
+    /// When two roots map to the exact same canonical path, `ReadOnly` wins (fail-closed).
+    pub fn configured_access(&self, canon: &Path) -> Option<RootAccess> {
+        self.configured_root_covering(canon)
+            .map(|(_, access)| access)
     }
 
     /// Enforce read boundary for a canonical directory/file path.
@@ -533,9 +542,233 @@ pub fn browse_dir_in(raw: &str, boundary: &DirBoundary) -> ApiResult<BrowseDirRe
     Ok(out)
 }
 
+fn open_dir_step_nofollow(parent_fd: libc::c_int, name: &OsStr) -> io::Result<OwnedFd> {
+    let c =
+        CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn open_canonical_dir_nofollow(canon: &Path) -> io::Result<OwnedFd> {
+    let root_c = CString::new("/").expect("static cstr");
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    for comp in canon.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                cur = open_dir_step_nofollow(cur.as_raw_fd(), seg)?;
+            }
+            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+    Ok(cur)
+}
+
+/// Safely open canonical directory `canon` by walking from `/` through the trusted configured root
+/// using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` at every component. The returned
+/// descriptor is pinned to the verified directory inode so subsequent reads, `mkdirat`, and
+/// `renameat` calls cannot race with parent-directory symlink swaps (Copilot #4761169945/#4761169991).
+fn open_dir_confined(
+    canon: &Path,
+    boundary: &DirBoundary,
+    check_write: bool,
+    check_sensitive: bool,
+) -> ApiResult<OwnedFd> {
+    if !canon.is_absolute() {
+        return Err(Error::new(Code::Forbidden, "path must be absolute"));
+    }
+    if check_write {
+        boundary.check_write(canon)?;
+    } else {
+        boundary.check_read(canon)?;
+        if check_sensitive && boundary.is_sensitive_path(canon) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "path is inside a protected or sensitive directory",
+            ));
+        }
+    }
+    let map_open_err = |e: io::Error, path: &Path| -> Error {
+        match e.raw_os_error() {
+            Some(libc::ELOOP) => Error::new(
+                Code::Forbidden,
+                "symlink encountered along checked directory path",
+            ),
+            Some(libc::ENOTDIR) => Error::new(
+                Code::Invalid,
+                format!("ENOTDIR: not a directory, scandir '{}'", path.display()),
+            ),
+            _ => Error::new(
+                Code::Internal,
+                fs_error_detail(&e, "open", &path.to_string_lossy()),
+            ),
+        }
+    };
+    if boundary.host_ops {
+        return open_canonical_dir_nofollow(canon).map_err(|e| map_open_err(e, canon));
+    }
+    let (root_canon, access) = boundary.configured_root_covering(canon).ok_or_else(|| {
+        Error::new(
+            Code::Forbidden,
+            "path is outside configured roots on this node",
+        )
+    })?;
+    if check_write && access != RootAccess::ReadWrite {
+        return Err(Error::new(
+            Code::Forbidden,
+            "path is inside a read-only root on this node",
+        ));
+    }
+    let mut cur_fd =
+        open_canonical_dir_nofollow(&root_canon).map_err(|e| map_open_err(e, &root_canon))?;
+    let rel = canon.strip_prefix(&root_canon).map_err(|_| {
+        Error::new(
+            Code::Forbidden,
+            "path is outside configured roots on this node",
+        )
+    })?;
+    let mut cur_path = root_canon;
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(Error::new(Code::Forbidden, "invalid path component"));
+        };
+        cur_path.push(seg);
+        if boundary.is_sensitive_path(&cur_path) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "path is inside a protected or sensitive directory",
+            ));
+        }
+        cur_fd = open_dir_step_nofollow(cur_fd.as_raw_fd(), seg)
+            .map_err(|e| map_open_err(e, &cur_path))?;
+    }
+    Ok(cur_fd)
+}
+
+fn is_real_git_entry_at(dir_fd: &OwnedFd) -> bool {
+    let name = CString::new(".git").expect("static cstr");
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let mode = st.st_mode & libc::S_IFMT;
+    mode == libc::S_IFDIR || mode == libc::S_IFREG
+}
+
+fn read_dir_names_at(dir_fd: &OwnedFd) -> io::Result<Vec<String>> {
+    let dup_fd = unsafe { libc::dup(dir_fd.as_raw_fd()) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    unsafe { libc::rewinddir(dirp) };
+    let mut names = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let raw = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = raw.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(String::from_utf8_lossy(bytes).into_owned());
+    }
+    unsafe { libc::closedir(dirp) };
+    Ok(names)
+}
+
+fn open_regular_file_at(dir_fd: &OwnedFd, name: &str) -> io::Result<Option<std::fs::File>> {
+    let c =
+        CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ELOOP | libc::EISDIR | libc::ENOTDIR)
+        ) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Ok(None);
+    }
+    Ok(Some(std::fs::File::from(owned)))
+}
+
+fn entry_exists_at(dir_fd: &OwnedFd, name: &str) -> Result<bool, SetupError> {
+    let c = CString::new(name.as_bytes()).map_err(|_| SetupError::DirectoryName)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(SetupError::Filesystem)
+        }
+    }
+}
+
 /// Inspect a host directory for project registration or AI description drafting, enforcing `boundary`.
-/// Symlinked README files are skipped (opened with `O_NOFOLLOW`), reads are capped at
-/// [`README_READ_MAX_BYTES`], and `.git` is inspected via `symlink_metadata`.
+/// Traverses from the trusted root via `O_NOFOLLOW` directory descriptors so parent swaps cannot
+/// escape the root; symlinked README files are skipped, reads are capped at [`README_READ_MAX_BYTES`],
+/// and `.git` is inspected via `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
 pub fn describe_dir_in(
     raw: &str,
     with_readme: bool,
@@ -574,30 +807,38 @@ pub fn describe_dir_in(
             "path is inside a protected or sensitive directory",
         ));
     }
-    let is_dir = canon.is_dir();
     let out_path = canon.to_string_lossy().into_owned();
-    let git = is_dir && is_real_git_entry(&canon);
-    if !with_readme {
-        return Ok(DescribeDirResponse {
-            resolved_path: out_path,
-            exists: true,
-            is_dir,
-            git,
-            files: vec![],
-            readmes: vec![],
-        });
-    }
+    let is_dir = canon.is_dir();
     if !is_dir {
+        if !with_readme {
+            return Ok(DescribeDirResponse {
+                resolved_path: out_path,
+                exists: true,
+                is_dir: false,
+                git: false,
+                files: vec![],
+                readmes: vec![],
+            });
+        }
         return Err(Error::new(
             Code::Invalid,
             format!("ENOTDIR: not a directory, scandir '{out_path}'"),
         ));
     }
-    let mut names: Vec<String> = std::fs::read_dir(&canon)
-        .map_err(|e| Error::new(Code::Internal, fs_error_detail(&e, "scandir", &out_path)))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let dir_fd = open_dir_confined(&canon, boundary, false, with_readme)?;
+    let git = is_real_git_entry_at(&dir_fd);
+    if !with_readme {
+        return Ok(DescribeDirResponse {
+            resolved_path: out_path,
+            exists: true,
+            is_dir: true,
+            git,
+            files: vec![],
+            readmes: vec![],
+        });
+    }
+    let mut names = read_dir_names_at(&dir_fd)
+        .map_err(|e| Error::new(Code::Internal, fs_error_detail(&e, "scandir", &out_path)))?;
     names.sort();
     let files: Vec<String> = names
         .into_iter()
@@ -606,26 +847,14 @@ pub fn describe_dir_in(
         .collect();
     let mut readmes = vec![];
     for f in README_FILES {
-        let fp = canon.join(f);
-        let Ok(meta) = std::fs::symlink_metadata(&fp) else {
+        let Some(file) = open_regular_file_at(&dir_fd, f).map_err(|e| {
+            Error::new(
+                Code::Internal,
+                fs_error_detail(&e, "open", &canon.join(f).to_string_lossy()),
+            )
+        })?
+        else {
             continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&fp)
-        {
-            Ok(file) => file,
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => continue,
-            Err(e) => {
-                return Err(Error::new(
-                    Code::Internal,
-                    fs_error_detail(&e, "open", &fp.to_string_lossy()),
-                ));
-            }
         };
         let mut text = Vec::new();
         file.take(README_READ_MAX_BYTES as u64)
@@ -633,7 +862,7 @@ pub fn describe_dir_in(
             .map_err(|e| {
                 Error::new(
                     Code::Internal,
-                    fs_error_detail(&e, "read", &fp.to_string_lossy()),
+                    fs_error_detail(&e, "read", &canon.join(f).to_string_lossy()),
                 )
             })?;
         readmes.push((
@@ -766,19 +995,29 @@ impl SetupManager {
         }
         let parent_expanded = expand(&req.parent);
         let directory = req.directory.clone();
+        let dir_for_dest = directory.clone();
         let boundary_for_dest = boundary.clone();
-        let target =
-            tokio::task::spawn_blocking(move || -> ApiResult<Result<PathBuf, SetupError>> {
-                match destination(Path::new(&parent_expanded), &directory) {
+        let resolved = tokio::task::spawn_blocking(
+            move || -> ApiResult<Result<(PathBuf, Arc<OwnedFd>), SetupError>> {
+                match destination(Path::new(&parent_expanded), &dir_for_dest) {
                     Ok(target) => {
+                        let parent = target.parent().ok_or_else(|| {
+                            Error::new(Code::Forbidden, "invalid project setup parent")
+                        })?;
                         if !boundary_for_dest.host_ops {
-                            let parent = target.parent().ok_or_else(|| {
-                                Error::new(Code::Forbidden, "invalid project setup parent")
-                            })?;
                             boundary_for_dest.check_write(parent)?;
                         }
                         boundary_for_dest.check_write(&target)?;
-                        Ok(Ok(target))
+                        // Open and retain a directory descriptor to `parent` via O_NOFOLLOW
+                        // traversal so directory creation and post-clone publication operate
+                        // strictly relative to this verified inode (no symlink TOCTOU).
+                        let parent_fd = open_dir_confined(parent, &boundary_for_dest, true, true)?;
+                        match entry_exists_at(&parent_fd, &dir_for_dest) {
+                            Ok(true) => return Ok(Err(SetupError::Conflict)),
+                            Ok(false) => {}
+                            Err(e) => return Ok(Err(e)),
+                        }
+                        Ok(Ok((target, Arc::new(parent_fd))))
                     }
                     Err(error) => {
                         if !boundary_for_dest.host_ops {
@@ -797,11 +1036,12 @@ impl SetupManager {
                         Ok(Err(error))
                     }
                 }
-            })
-            .await
-            .map_err(|e| Error::new(Code::Internal, e.to_string()))??;
-        let target = match target {
-            Ok(p) => p,
+            },
+        )
+        .await
+        .map_err(|e| Error::new(Code::Internal, e.to_string()))??;
+        let (target, parent_fd) = match resolved {
+            Ok(pair) => pair,
             Err(error) => {
                 let st = ProjectSetupStatus {
                     operation: op,
@@ -828,10 +1068,13 @@ impl SetupManager {
 
         match req.mode {
             ProjectSetupMode::Empty => {
-                let target_for_create = target.clone();
-                let res = tokio::task::spawn_blocking(move || create_empty(&target_for_create))
-                    .await
-                    .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+                let parent_for_create = parent_fd.clone();
+                let dir_name = directory.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    create_empty_in(&parent_for_create, &dir_name)
+                })
+                .await
+                .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
                 let st = match res {
                     Ok(()) => ProjectSetupStatus {
                         operation: op,
@@ -889,10 +1132,12 @@ impl SetupManager {
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| Error::later(Code::Busy, "too many concurrent clones"))?;
-                let target_for_stage = target.clone();
-                let staging = tokio::task::spawn_blocking(move || Staging::new(&target_for_stage))
-                    .await
-                    .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+                let node_home_for_stage = boundary.node_home.clone();
+                let staging = tokio::task::spawn_blocking(move || {
+                    Staging::new_in_node_staging(&node_home_for_stage)
+                })
+                .await
+                .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
                 let staging = match staging {
                     Ok(s) => s,
                     Err(error) => {
@@ -931,11 +1176,14 @@ impl SetupManager {
                         .await;
                     let final_res = match clone_res {
                         Ok(()) => {
-                            let target_pub = target.clone();
-                            tokio::task::spawn_blocking(move || staging.publish(&target_pub))
-                                .await
-                                .map_err(|_| SetupError::Filesystem)
-                                .and_then(|r| r)
+                            let parent_pub = parent_fd.clone();
+                            let dir_pub = directory.clone();
+                            tokio::task::spawn_blocking(move || {
+                                staging.publish_into(&parent_pub, &dir_pub)
+                            })
+                            .await
+                            .map_err(|_| SetupError::Filesystem)
+                            .and_then(|r| r)
                         }
                         Err(e) => Err(e),
                     };
@@ -992,8 +1240,184 @@ pub fn destination(parent: &Path, name: &str) -> Result<PathBuf, SetupError> {
     }
 }
 
-pub fn create_empty(path: &Path) -> Result<(), SetupError> {
-    std::fs::create_dir(path).map_err(fs_error)
+pub fn create_empty_in(parent_fd: &OwnedFd, dir_name: &str) -> Result<(), SetupError> {
+    let name_c = CString::new(dir_name.as_bytes()).map_err(|_| SetupError::DirectoryName)?;
+    let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name_c.as_ptr(), 0o777) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(fs_error(io::Error::last_os_error()))
+    }
+}
+
+fn exclusive_rename_at(
+    src_dir_fd: libc::c_int,
+    src_path: &OsStr,
+    dst_dir_fd: libc::c_int,
+    dst_name: &OsStr,
+) -> io::Result<()> {
+    let src = CString::new(src_path.as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dst = CString::new(dst_name.as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            src_dir_fd,
+            src.as_ptr(),
+            dst_dir_fd,
+            dst.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            src_dir_fd,
+            src.as_ptr(),
+            dst_dir_fd,
+            dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let result = -1;
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn remove_tree_at(parent_fd: &OwnedFd, name: &OsStr) {
+    let Ok(name_c) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            name_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return;
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        if let Ok(dir_fd) = open_dir_step_nofollow(parent_fd.as_raw_fd(), name)
+            && let Ok(entries) = read_dir_names_at(&dir_fd)
+        {
+            for child in entries {
+                remove_tree_at(&dir_fd, OsStr::new(&child));
+            }
+        }
+        unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name_c.as_ptr(), libc::AT_REMOVEDIR) };
+    } else {
+        unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name_c.as_ptr(), 0) };
+    }
+}
+
+/// Recursively copy a completed checkout from protected `<node_home>/staging/` into a pinned
+/// destination directory descriptor using strictly `*at` / `O_NOFOLLOW` syscalls, preserving file
+/// permissions and symlinks without following them.
+fn copy_dir_tree_into(src_dir: &Path, dst_dir_fd: &OwnedFd) -> io::Result<()> {
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_c = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            let mode = (meta.permissions().mode() & 0o777) | 0o700;
+            if unsafe {
+                libc::mkdirat(
+                    dst_dir_fd.as_raw_fd(),
+                    name_c.as_ptr(),
+                    mode as libc::mode_t,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let child_fd = open_dir_step_nofollow(dst_dir_fd.as_raw_fd(), &name)?;
+            copy_dir_tree_into(&src_path, &child_fd)?;
+        } else if ft.is_symlink() {
+            let link_target = std::fs::read_link(&src_path)?;
+            let target_c = CString::new(link_target.as_os_str().as_bytes())
+                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            if unsafe {
+                libc::symlinkat(target_c.as_ptr(), dst_dir_fd.as_raw_fd(), name_c.as_ptr())
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        } else if ft.is_file() {
+            let mode = (meta.permissions().mode() & 0o777) as libc::c_uint;
+            let fd = unsafe {
+                libc::openat(
+                    dst_dir_fd.as_raw_fd(),
+                    name_c.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut dst_file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut src_file = std::fs::File::open(&src_path)?;
+            io::copy(&mut src_file, &mut dst_file)?;
+            dst_file.flush()?;
+            // Ensure executable/permission bits survive process umask cleanly.
+            let _ = unsafe { libc::fchmod(dst_file.as_raw_fd(), (mode as libc::mode_t) & 0o777) };
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported special file in staged checkout",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Cross-filesystem safe publication relative to pinned `parent_fd`: copies the finished checkout
+/// into an exclusive temporary sibling inside `parent_fd` and atomically publishes via
+/// `RENAME_EXCL` / `RENAME_NOREPLACE`, cleaning up the temporary sibling on any error.
+fn publish_copy_into(
+    src_repo: &Path,
+    parent_fd: &OwnedFd,
+    dir_name: &str,
+) -> Result<(), SetupError> {
+    let tmp_name = format!(".steve-publish-{}", uuid::Uuid::new_v4().simple());
+    let tmp_c = CString::new(tmp_name.as_bytes()).map_err(|_| SetupError::Filesystem)?;
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0o700) } != 0 {
+        return Err(fs_error(io::Error::last_os_error()));
+    }
+    let publish_res = (|| -> io::Result<()> {
+        let tmp_fd = open_dir_step_nofollow(parent_fd.as_raw_fd(), OsStr::new(&tmp_name))?;
+        copy_dir_tree_into(src_repo, &tmp_fd)?;
+        let _ = unsafe { libc::fchmod(tmp_fd.as_raw_fd(), 0o755) };
+        drop(tmp_fd);
+        exclusive_rename_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new(&tmp_name),
+            parent_fd.as_raw_fd(),
+            OsStr::new(dir_name),
+        )
+    })();
+    if let Err(e) = publish_res {
+        remove_tree_at(parent_fd, OsStr::new(&tmp_name));
+        return Err(fs_error(e));
+    }
+    Ok(())
 }
 
 fn fs_error(e: io::Error) -> SetupError {
@@ -1026,48 +1450,46 @@ pub struct Staging {
 }
 
 impl Staging {
-    pub fn new(target: &Path) -> Result<Self, SetupError> {
+    /// Allocate a clone staging tree strictly inside `NODE_PROTECTED` `<node_home>/staging/` so
+    /// concurrent sandboxed sessions sharing the Node's OS UID can never observe or tamper with an
+    /// in-flight checkout or `.git/config` (Copilot #4761170057).
+    pub fn new_in_node_staging(node_home: &Path) -> Result<Self, SetupError> {
+        if node_home.as_os_str().is_empty() {
+            return Err(SetupError::Filesystem);
+        }
+        let staging_root = crate::workspace::ensure_protected_node_subdir(
+            node_home,
+            crate::workspace::NODE_STAGING_DIR,
+        )
+        .map_err(|_| SetupError::Filesystem)?;
+        Self::new_in(&staging_root)
+    }
+
+    pub fn new_in(staging_root: &Path) -> Result<Self, SetupError> {
         let tmp = tempfile::Builder::new()
             .prefix(".steve-clone-")
-            .tempdir_in(target.parent().ok_or(SetupError::Filesystem)?)
+            .tempdir_in(staging_root)
             .map_err(|_| SetupError::Filesystem)?;
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700));
         let repo = tmp.path().join("repo");
         Ok(Self { tmp, repo })
     }
 
-    /// Publish a complete checkout. Ordinary rename can replace an empty directory on Unix;
-    /// never fall back to it, even on a filesystem that does not support exclusive rename.
-    pub fn publish(self, target: &Path) -> Result<(), SetupError> {
-        let src =
-            CString::new(self.repo.as_os_str().as_bytes()).map_err(|_| SetupError::Filesystem)?;
-        let dst =
-            CString::new(target.as_os_str().as_bytes()).map_err(|_| SetupError::Filesystem)?;
-        #[cfg(target_os = "macos")]
-        let result = unsafe {
-            libc::renameatx_np(
-                libc::AT_FDCWD,
-                src.as_ptr(),
-                libc::AT_FDCWD,
-                dst.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        };
-        #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                src.as_ptr(),
-                libc::AT_FDCWD,
-                dst.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let result = -1;
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(fs_error(io::Error::last_os_error()))
+    /// Publish a complete checkout relative to the pinned `parent_fd` inode using exclusive rename
+    /// (`RENAME_EXCL` / `RENAME_NOREPLACE`), falling back to FD-pinned copy + exclusive rename
+    /// when `<node_home>/staging/` resides on a different filesystem (`EXDEV`).
+    pub fn publish_into(self, parent_fd: &OwnedFd, dir_name: &str) -> Result<(), SetupError> {
+        match exclusive_rename_at(
+            libc::AT_FDCWD,
+            self.repo.as_os_str(),
+            parent_fd.as_raw_fd(),
+            OsStr::new(dir_name),
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                publish_copy_into(&self.repo, parent_fd, dir_name)
+            }
+            Err(e) => Err(fs_error(e)),
         }
     }
 
@@ -1343,31 +1765,146 @@ mod tests {
     #[test]
     fn publication_and_empty_creation_do_not_replace_a_late_directory() {
         let d = tempfile::tempdir().unwrap();
-        let target = destination(d.path(), "project").unwrap();
-        let staged = Staging::new(&target).unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let node_home = root.join("node");
+        let work = root.join("work");
+        std::fs::create_dir_all(&node_home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let target = destination(&work, "project").unwrap();
+        let parent_fd = open_canonical_dir_nofollow(&work).unwrap();
+
+        let staged = Staging::new_in_node_staging(&node_home).unwrap();
         let tmp = staged.tmp.path().to_path_buf();
+        // Staging tree must live inside protected `<node_home>/staging/`, never beside `target`.
+        assert!(
+            tmp.starts_with(node_home.join("staging")),
+            "staging must be under node_home/staging: {tmp:?}"
+        );
         std::fs::create_dir(&staged.repo).unwrap();
         std::fs::write(staged.repo.join("README"), "clone").unwrap();
         assert!(!target.exists());
         std::fs::create_dir(&target).unwrap();
         let inode = target.metadata().unwrap().ino();
-        assert_eq!(staged.publish(&target), Err(SetupError::Conflict));
+        assert_eq!(
+            staged.publish_into(&parent_fd, "project"),
+            Err(SetupError::Conflict)
+        );
         assert!(!tmp.exists());
-        assert_eq!(create_empty(&target), Err(SetupError::Conflict));
+        assert_eq!(
+            create_empty_in(&parent_fd, "project"),
+            Err(SetupError::Conflict)
+        );
         assert_eq!(target.metadata().unwrap().ino(), inode);
         assert_eq!(target.read_dir().unwrap().count(), 0);
 
         std::fs::remove_dir(&target).unwrap();
-        let staged = Staging::new(&target).unwrap();
+        let staged = Staging::new_in_node_staging(&node_home).unwrap();
         let tmp = staged.tmp.path().to_path_buf();
         std::fs::create_dir(&staged.repo).unwrap();
         std::fs::write(staged.repo.join("README"), "clone").unwrap();
-        staged.publish(&target).unwrap();
+        staged.publish_into(&parent_fd, "project").unwrap();
         assert!(!tmp.exists());
         assert_eq!(
             std::fs::read_to_string(target.join("README")).unwrap(),
             "clone"
         );
+    }
+
+    #[test]
+    fn parent_fd_pins_publication_and_creation_against_parent_symlink_swap() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let node_home = root.join("node");
+        let allowed_root = root.join("allowed");
+        let real_parent = allowed_root.join("sub");
+        let moved_parent = allowed_root.join("sub-moved");
+        let outside_victim = root.join("outside-victim");
+        for dir in [&node_home, &real_parent, &outside_victim] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let boundary = DirBoundary {
+            host_ops: false,
+            configured_roots: vec![crate::workspace::Root {
+                id: RootId::new("r1").unwrap(),
+                display: "allowed".into(),
+                path: allowed_root.clone(),
+                access: RootAccess::ReadWrite,
+            }],
+            steve_home: root.join("steve"),
+            node_home: node_home.clone(),
+            user_home: root.join("user"),
+        };
+        let parent_fd = open_dir_confined(&real_parent, &boundary, true, true).unwrap();
+
+        // Attacker swaps `allowed/sub` with a symlink to `outside_victim` after authorization.
+        std::fs::rename(&real_parent, &moved_parent).unwrap();
+        symlink(&outside_victim, &real_parent).unwrap();
+
+        // Both empty creation and staged clone publication MUST land inside the originally opened
+        // inode (`moved_parent`), NEVER following the swapped symlink into `outside_victim`.
+        create_empty_in(&parent_fd, "empty-proj").unwrap();
+        assert!(moved_parent.join("empty-proj").is_dir());
+        assert!(!outside_victim.join("empty-proj").exists());
+
+        let staged = Staging::new_in_node_staging(&node_home).unwrap();
+        std::fs::create_dir(&staged.repo).unwrap();
+        std::fs::write(staged.repo.join("hello.txt"), "pinned").unwrap();
+        staged.publish_into(&parent_fd, "cloned-proj").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(moved_parent.join("cloned-proj/hello.txt")).unwrap(),
+            "pinned"
+        );
+        assert!(!outside_victim.join("cloned-proj").exists());
+    }
+
+    #[test]
+    fn cross_filesystem_publish_copy_into_preserves_tree_and_refuses_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let src = root.join("staged-repo");
+        let dst_parent = root.join("dst-parent");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+        std::fs::write(src.join("README.md"), "hello").unwrap();
+        std::fs::write(src.join("bin/tool"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(src.join("bin/tool"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        symlink("README.md", src.join("LINK")).unwrap();
+
+        let parent_fd = open_canonical_dir_nofollow(&dst_parent).unwrap();
+        publish_copy_into(&src, &parent_fd, "proj").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst_parent.join("proj/README.md")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst_parent.join("proj/bin/tool"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read_link(dst_parent.join("proj/LINK")).unwrap(),
+            PathBuf::from("README.md")
+        );
+
+        // Second publish to same name fails with Conflict and cleans up `.steve-publish-*`.
+        assert_eq!(
+            publish_copy_into(&src, &parent_fd, "proj"),
+            Err(SetupError::Conflict)
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_parent)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".steve-publish-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
     }
 
     #[test]

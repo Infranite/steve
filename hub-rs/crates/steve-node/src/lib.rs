@@ -1318,8 +1318,9 @@ impl PermissionContext {
     }
 
     fn head_of(&self, dir: &Path) -> ApiResult<Option<String>> {
-        workspace::untrusted_head_of(
+        workspace::untrusted_head_of_within(
             dir,
+            Some(&self.roots),
             Some(&self.confine),
             Some((&self.steve_home, &self.node_home)),
             Some(&self.user_home),
@@ -4857,13 +4858,43 @@ impl WorkspaceExecutor for LocalNode {
 
     async fn disk_inspect(&self, q: DiskInspectRequest) -> ApiResult<DiskInspectResponse> {
         self.require_host_ops("disk_inspect")?;
-        blocking(move || Ok(housekeeping::disk_inspect(&q))).await
+        let confine = self.0.confine.clone();
+        let steve_home = self.0.cfg.acp.steve_home.clone();
+        let node_home = self.0.cfg.home.clone();
+        let user_home = self.0.cfg.acp.user_home.clone();
+        blocking(move || {
+            Ok(housekeeping::disk_inspect_in(
+                &q,
+                workspace::HostGitContext {
+                    confine: Some(&confine),
+                    homes: Some((&steve_home, &node_home)),
+                    user_home: Some(&user_home),
+                    roots: None,
+                },
+            ))
+        })
+        .await
     }
 
     async fn disk_reclaim(&self, q: DiskReclaimRequest) -> ApiResult<DiskReclaimResponse> {
         self.require_host_ops("disk_reclaim")?;
         self.0.ceiling().check_exec()?;
-        blocking(move || Ok(housekeeping::disk_reclaim(&q))).await
+        let confine = self.0.confine.clone();
+        let steve_home = self.0.cfg.acp.steve_home.clone();
+        let node_home = self.0.cfg.home.clone();
+        let user_home = self.0.cfg.acp.user_home.clone();
+        blocking(move || {
+            Ok(housekeeping::disk_reclaim_in(
+                &q,
+                workspace::HostGitContext {
+                    confine: Some(&confine),
+                    homes: Some((&steve_home, &node_home)),
+                    user_home: Some(&user_home),
+                    roots: None,
+                },
+            ))
+        })
+        .await
     }
 
     async fn mcp_stdio_list(&self, server: McpStdioServer) -> ApiResult<Vec<McpStdioTool>> {

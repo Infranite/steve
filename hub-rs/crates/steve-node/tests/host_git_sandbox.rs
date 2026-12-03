@@ -306,20 +306,49 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
     std::fs::write(&mirror_secret, "MIRROR_SECRET\n").unwrap();
     std::fs::write(&ssh_secret, "SSH_SECRET\n").unwrap();
 
+    let probe_shadow = staging_dir.join(".steve-git-audit-probe");
+    let sibling_shadow = staging_dir.join(".steve-git-audit-sibling");
+    std::fs::create_dir_all(&probe_shadow).unwrap();
+    std::fs::create_dir_all(&sibling_shadow).unwrap();
+    let probe_shadow_cfg = probe_shadow.join("config");
+    let sibling_shadow_cfg = sibling_shadow.join("config");
+    std::fs::write(&probe_shadow_cfg, "[core]\n\tbare = false\n").unwrap();
+    std::fs::write(&sibling_shadow_cfg, "SIBLING_STAGING_SECRET\n").unwrap();
+
     // Deterministic policy assertions always run (even inside nested agent sandboxes).
+    // Include ancestor directories (`tmp.path()` and `user_home`) to verify neither Seatbelt nor
+    // Bubblewrap ever reopens `control/`, `mirrors/`, sibling `staging/`, or `~/.ssh/`.
+    let tmp_canon = tmp.path().canonicalize().unwrap();
     let sb = readonly_host_git_seatbelt_profile(
         Some((&steve_home, &node_home)),
         Some(&user_home),
         &[
+            tmp_canon.clone(),
+            user_home.clone(),
             repo.clone(),
             control_dir.clone(),
             mirrors_dir.clone(),
             staging_dir.clone(),
         ],
+        Some(&probe_shadow),
     )
     .expect("seatbelt profile");
     assert!(sb.contains("(deny network*)"));
     assert!(sb.contains("(deny file-write*)"));
+    assert!(
+        !sb.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            tmp_canon.display()
+        )),
+        "ancestor of node_home must never be reopened in Seatbelt: {sb}"
+    );
+    assert!(
+        !sb.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            user_home.display()
+        )),
+        "ancestor of ~/.ssh must never be reopened in Seatbelt: {sb}"
+    );
     assert!(sb.contains(&format!(
         "(subpath \"{}\")",
         steve_confine::canonical_path(&control_dir).display()
@@ -338,7 +367,13 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
         Some(&plan),
         Some((&steve_home, &node_home)),
         Some(&user_home),
-        &[repo.clone(), control_dir.clone()],
+        &[
+            tmp_canon.clone(),
+            user_home.clone(),
+            repo.clone(),
+            control_dir.clone(),
+        ],
+        Some(&probe_shadow),
         Some(&repo),
         PathBuf::from("git"),
         vec!["status".into()],
@@ -349,6 +384,12 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
         .collect();
     assert!(bwrap_strs.iter().any(|s| s == "--unshare-net"));
     assert!(bwrap_strs.windows(2).any(|w| w == ["--ro-bind", "/"]));
+    assert!(
+        !bwrap_strs
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == tmp_canon.to_string_lossy()),
+        "ancestor of node_home must never be --ro-bind in bwrap: {bwrap_strs:?}"
+    );
     assert!(
         bwrap_strs
             .windows(2)
@@ -381,11 +422,13 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
     }
 
     let repo_canon = repo.canonicalize().unwrap();
+    let readable_with_ancestors = vec![tmp_canon.clone(), user_home.clone(), repo_canon.clone()];
     let run_confined = |script: &str| {
         let (prog, args) = confine.wrap_readonly_host_git(
             PathBuf::from("/bin/sh"),
             vec!["-c".into(), script.into()],
-            std::slice::from_ref(&repo_canon),
+            &readable_with_ancestors,
+            Some(&probe_shadow),
             Some(&repo_canon),
             Some(&user_home),
         );
@@ -396,16 +439,30 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
             .expect("spawn confined child")
     };
 
-    // 1. Writing inside the workspace must fail.
+    // 1. Writing inside the workspace or the exposed shadow dir must fail.
     let pwn = repo_canon.join("sandbox-write-pwn");
     let out = run_confined(&format!("touch '{}' 2>&1", pwn.display()));
     assert!(!out.status.success(), "sandbox must deny writes in repo");
     assert!(!pwn.exists(), "sandbox must not create file");
+    let out = run_confined(&format!(
+        "printf pwn > '{}' 2>&1",
+        probe_shadow_cfg.display()
+    ));
+    assert!(
+        !out.status.success(),
+        "sandbox must deny writes in shadow dir"
+    );
 
-    // 2. Reading control/project-roots.json, mirrors/, and ~/.ssh must fail or yield no secret.
+    // 2. Reading control/project-roots.json, mirrors/, sibling staging/, and ~/.ssh must fail or
+    //    yield no secret EVEN though `readable` included ancestor directories `tmp_canon`/`user_home`.
     for (label, target, secret) in [
         ("control", &control_file, "CONTROL_SECRET"),
         ("mirrors", &mirror_secret, "MIRROR_SECRET"),
+        (
+            "sibling_staging",
+            &sibling_shadow_cfg,
+            "SIBLING_STAGING_SECRET",
+        ),
         ("ssh", &ssh_secret, "SSH_SECRET"),
     ] {
         let out = run_confined(&format!("cat '{}' 2>&1", target.display()));
@@ -415,6 +472,14 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
             "sandbox leaked {label} secret: {stdout}"
         );
     }
+
+    // 2b. Reading the single probe shadow config succeeds.
+    let out = run_confined(&format!("cat '{}' 2>&1", probe_shadow_cfg.display()));
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("bare = false"),
+        "single probe shadow dir should be readable: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 3. Legitimate read-only git status works inside the real OS sandbox.
     let out = run_confined("GIT_OPTIONAL_LOCKS=0 git status --porcelain");
@@ -850,6 +915,471 @@ async fn b2_b4_b5_and_gate8_sf1_remote_project_ops_boundary_control_plane_and_li
     assert_eq!(
         node.project_setup_start(start_cmd).await.unwrap_err().code,
         Code::Forbidden
+    );
+
+    node.shutdown().await;
+}
+
+/// Regression for #809-B2 (shadow dir under `<node_home>/staging/`), #809-B4 (submodule clean
+/// filter RCE), #809-S1 (split-index checkout), #809-S2 (subdirectory HEAD discovery bounded by
+/// allowed root), and #809-F1 (`classify_remote_git_error` does not misclassify `command not found`).
+#[test]
+fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = root.join("node");
+    let user_home = root.join("user");
+    std::fs::create_dir_all(&steve_home).unwrap();
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+
+    // 1. Submodule clean-filter RCE (non-vacuous): unguarded `git status` executes the submodule's
+    //    `filter.evil.clean`, whereas `untrusted_dirty_check` and `fingerprint_in` block it.
+    let sub_src = root.join("sub-src");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    git_ok(&sub_src, &["init", "-q"]);
+    std::fs::write(sub_src.join("f.txt"), "aaaa\n").unwrap();
+    std::fs::write(sub_src.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    git_ok(&sub_src, &["add", "."]);
+    git_ok(&sub_src, &["commit", "-q", "-m", "sub init"]);
+
+    let sup = root.join("super");
+    std::fs::create_dir_all(&sup).unwrap();
+    git_ok(&sup, &["init", "-q"]);
+    git_ok(
+        &sup,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_src.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git_ok(&sup, &["commit", "-q", "-m", "add sub"]);
+
+    let sub_marker = root.join("submodule-rce-marker");
+    git_ok(
+        &sup.join("sub"),
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}'; cat", sub_marker.display()),
+        ],
+    );
+    // Same byte length forces Git to hash through the clean filter when inspecting the submodule.
+    std::fs::write(sup.join("sub/f.txt"), "bbbb\n").unwrap();
+
+    // Non-vacuity control: raw `git status --porcelain` triggers submodule RCE.
+    git_ok(&sup, &["status", "--porcelain"]);
+    assert!(
+        sub_marker.exists(),
+        "control failed: raw git status did not trigger submodule clean filter"
+    );
+    std::fs::remove_file(&sub_marker).unwrap();
+
+    // Guarded probes MUST NOT trigger the submodule clean filter.
+    let homes = (steve_home.as_path(), node_home.as_path());
+    let _ = workspace::untrusted_dirty_check(&sup, None, Some(homes), Some(&user_home)).unwrap();
+    assert!(
+        !sub_marker.exists(),
+        "untrusted_dirty_check executed submodule filter.evil.clean!"
+    );
+    assert!(
+        workspace::fingerprint_in(&sup, None, Some(homes), Some(&user_home)).is_some(),
+        "fingerprint_in must succeed on repo with submodule"
+    );
+    assert!(
+        !sub_marker.exists(),
+        "fingerprint_in executed submodule filter.evil.clean!"
+    );
+    // Verify `<node_home>/staging` was created by AuditedShadowGitDir under node_home (B2).
+    assert!(node_home.join("staging").is_dir());
+
+    // 2. Split-index checkout regression (#809-S1).
+    let split_repo = root.join("split-repo");
+    init_repo(&split_repo);
+    git_ok(&split_repo, &["update-index", "--split-index"]);
+    let has_shared = std::fs::read_dir(split_repo.join(".git"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("sharedindex."));
+    assert!(has_shared, "expected git to create a sharedindex.* file");
+    assert!(
+        !workspace::untrusted_dirty_check(&split_repo, None, Some(homes), Some(&user_home))
+            .unwrap(),
+        "clean split-index repo must report clean"
+    );
+    assert!(
+        workspace::fingerprint_in(&split_repo, None, Some(homes), Some(&user_home)).is_some(),
+        "fingerprint_in must succeed on split-index repo"
+    );
+    std::fs::write(split_repo.join("tracked.txt"), "modified-split\n").unwrap();
+    assert!(
+        workspace::untrusted_dirty_check(&split_repo, None, Some(homes), Some(&user_home)).unwrap(),
+        "dirty split-index repo must report dirty"
+    );
+
+    // 3. Subdirectory HEAD discovery bounded by allowed root (#809-S2).
+    let mono = root.join("monorepo");
+    let expected_head = init_repo(&mono);
+    let sub_pkg = mono.join("packages/app");
+    std::fs::create_dir_all(&sub_pkg).unwrap();
+    let wide_roots = vec![workspace::Root {
+        id: RootId::new("r_wide").unwrap(),
+        display: "root".into(),
+        path: root.clone(),
+        access: RootAccess::ReadWrite,
+    }];
+    let head = workspace::untrusted_head_of_within(
+        &sub_pkg,
+        Some(&wide_roots),
+        None,
+        Some(homes),
+        Some(&user_home),
+        std::time::Duration::from_secs(10),
+        64 * 1024,
+    )
+    .unwrap();
+    assert_eq!(head.as_deref(), Some(expected_head.as_str()));
+    // Pinning root to `packages/app` prevents climbing outside the allowed root.
+    let narrow_roots = vec![workspace::Root {
+        id: RootId::new("r_narrow").unwrap(),
+        display: "app".into(),
+        path: sub_pkg.clone(),
+        access: RootAccess::ReadWrite,
+    }];
+    let bounded_head = workspace::untrusted_head_of_within(
+        &sub_pkg,
+        Some(&narrow_roots),
+        None,
+        Some(homes),
+        Some(&user_home),
+        std::time::Duration::from_secs(10),
+        64 * 1024,
+    )
+    .unwrap();
+    assert_eq!(bounded_head, None);
+
+    // 4. `classify_remote_git_error` must not misclassify `ssh: command not found` as missing branch.
+    let err = workspace::classify_remote_git_error("sh: 1: ssh: command not found");
+    assert!(
+        !err.to_string().contains("git remote branch not found"),
+        "{err}"
+    );
+}
+
+/// Regression for #809-B3: `Commands::read` (`LocalNode::git_facts`) and `housekeeping::disk_reclaim`
+/// MUST both route read-only inspections through `AuditedShadowGitDir` + OS sandbox so a dirty
+/// tracked file with `.gitattributes` + `[filter "evil"].clean` never executes on the host.
+#[tokio::test]
+async fn commands_read_and_housekeeping_block_filter_clean_rce() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = root.join("node");
+    let user_home = root.join("user");
+    let worktrees_root = root.join("worktrees");
+    let repo = root.join("repo");
+    for d in [&steve_home, &node_home, &user_home, &worktrees_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    init_repo(&repo);
+    std::fs::write(repo.join("secret.txt"), "aaaa\n").unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "add filtered file"]);
+
+    let wt = worktrees_root.join("wt-1");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "steve/test-b3",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let wt_clean = worktrees_root.join("wt-clean");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "steve/test-b3-clean",
+            wt_clean.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let marker = root.join("b3-filter-rce-marker");
+    git_ok(
+        &repo,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}'; cat", marker.display()),
+        ],
+    );
+    // Modify tracked file in both repo and linked worktree with same byte size.
+    std::fs::write(repo.join("secret.txt"), "bbbb\n").unwrap();
+    std::fs::write(wt.join("secret.txt"), "cccc\n").unwrap();
+
+    // Non-vacuity control on the linked worktree: raw `git status` fires the filter.
+    git_ok(&wt, &["status", "--porcelain"]);
+    assert!(
+        marker.exists(),
+        "control failed: filter.evil.clean did not fire"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // Prepare a dirty submodule repo and a split-index repo under `root` to verify `LocalNode::git_facts`
+    // (`Status` + `Fingerprint`) handles both safely without invoking submodule clean filters.
+    let sub_src = root.join("b3-sub-src");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    git_ok(&sub_src, &["init", "-q"]);
+    std::fs::write(sub_src.join("f.txt"), "aaaa\n").unwrap();
+    std::fs::write(sub_src.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    git_ok(&sub_src, &["add", "."]);
+    git_ok(&sub_src, &["commit", "-q", "-m", "sub init"]);
+
+    let sup = root.join("b3-super");
+    std::fs::create_dir_all(&sup).unwrap();
+    git_ok(&sup, &["init", "-q"]);
+    git_ok(
+        &sup,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_src.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git_ok(&sup, &["commit", "-q", "-m", "add sub"]);
+    let sub_marker = root.join("b3-sub-filter-rce-marker");
+    git_ok(
+        &sup.join("sub"),
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}'; cat", sub_marker.display()),
+        ],
+    );
+    std::fs::write(sup.join("sub/f.txt"), "bbbb\n").unwrap();
+    git_ok(&sup, &["status", "--porcelain"]);
+    assert!(
+        sub_marker.exists(),
+        "control failed: submodule filter.evil.clean did not fire"
+    );
+    std::fs::remove_file(&sub_marker).unwrap();
+
+    let split_repo = root.join("b3-split");
+    init_repo(&split_repo);
+    git_ok(&split_repo, &["update-index", "--split-index"]);
+
+    // 1. `LocalNode::git_facts` (`Commands::read` + `GitRead::Status` + `GitRead::Fingerprint`)
+    //    must report dirty and compute a fingerprint WITHOUT firing `filter.evil.clean`.
+    let node = LocalNode::open(NodeConfig {
+        node: NodeId::new("local").unwrap(),
+        home: node_home.clone(),
+        acp: steve_acp::AcpConfig {
+            declared: Default::default(),
+            adapters: Default::default(),
+            node: "node".into(),
+            claude_executable: "claude".into(),
+            claude_config_dir: None,
+            steve_home: steve_home.clone(),
+            codex_home: user_home.join(".codex"),
+            user_home: user_home.clone(),
+            version: "test".into(),
+        },
+        roots: vec![workspace::Root {
+            id: RootId::new("r1").unwrap(),
+            display: "root".into(),
+            path: root.clone(),
+            access: RootAccess::ReadWrite,
+        }],
+        capacity: Capacity {
+            sessions: 1,
+            jobs: 0,
+            execs: 1,
+        },
+        storage: Storage::default(),
+        ceiling: PolicyCeiling::unlimited(),
+    })
+    .unwrap();
+    node.enable_host_ops();
+    let prepare_existing = |op_name: &'static str,
+                            grant_name: &'static str,
+                            resource: &'static str,
+                            rel: &'static str| {
+        let node = &node;
+        async move {
+            let t = now_ms();
+            let op_id = OperationId::new(op_name).unwrap();
+            let _ = node
+                .prepare_workspace(Command {
+                    id: op_id.clone(),
+                    issued_at: Timestamp(t),
+                    accept_before: Timestamp(t + 60_000),
+                    grant: GrantId::new(grant_name).unwrap(),
+                    body: Prepare {
+                        resource: resource.into(),
+                        kind: PrepareKind::Existing {
+                            dir: RootPath {
+                                root: RootId::new("r1").unwrap(),
+                                rel: RelPath::new(rel).unwrap(),
+                            },
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+            loop {
+                let receipt = node.operation(op_id.clone()).await.unwrap();
+                match receipt.state {
+                    Observed::Finished {
+                        result: Some(OperationResult::Workspace(view)),
+                        ..
+                    } => break view.workspace,
+                    Observed::Finished { error, .. } => {
+                        panic!("prepare_workspace finished without workspace: {error:?}")
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        }
+    };
+
+    let ws_ref = prepare_existing("op-prep-b3", "g-prep-b3", "p-b3", "repo").await;
+    let facts = node
+        .git_facts(GitQuery {
+            workspace: ws_ref,
+            fetch: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitRead::Status, GitRead::Fingerprint],
+            heads_only: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !marker.exists(),
+        "git_facts (Commands::read/Fingerprint) fired filter.evil.clean!"
+    );
+    assert!(matches!(facts.reads[0].answer, GitAnswer::Status { .. }));
+    assert!(matches!(
+        facts.reads[1].answer,
+        GitAnswer::Fingerprint { .. }
+    ));
+
+    // Submodule `git_facts` (`Status` + `Fingerprint`) must not trigger submodule clean filter.
+    let sub_ws = prepare_existing("op-prep-b3-sub", "g-prep-b3-sub", "p-b3-sub", "b3-super").await;
+    let sub_facts = node
+        .git_facts(GitQuery {
+            workspace: sub_ws,
+            fetch: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitRead::Status, GitRead::Fingerprint],
+            heads_only: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !sub_marker.exists(),
+        "git_facts fired submodule filter.evil.clean!"
+    );
+    assert!(matches!(
+        sub_facts.reads[0].answer,
+        GitAnswer::Status { .. }
+    ));
+    assert!(matches!(
+        sub_facts.reads[1].answer,
+        GitAnswer::Fingerprint { .. }
+    ));
+
+    // Split-index `git_facts` (`Status` + `Fingerprint`) must succeed cleanly.
+    let split_ws = prepare_existing(
+        "op-prep-b3-split",
+        "g-prep-b3-split",
+        "p-b3-split",
+        "b3-split",
+    )
+    .await;
+    let split_facts = node
+        .git_facts(GitQuery {
+            workspace: split_ws,
+            fetch: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitRead::Status, GitRead::Fingerprint],
+            heads_only: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        split_facts.reads[0].answer,
+        GitAnswer::Status { .. }
+    ));
+    assert!(matches!(
+        split_facts.reads[1].answer,
+        GitAnswer::Fingerprint { .. }
+    ));
+
+    // 2. `LocalNode::disk_reclaim` (`housekeeping::tidy_worktree`) must keep the dirty worktree
+    //    as `REASON_DIRTY` and cleanly remove + prune `wt_clean` WITHOUT firing `filter.evil.clean`.
+    let reclaim = node
+        .disk_reclaim(DiskReclaimRequest {
+            worktrees_root: worktrees_root.to_string_lossy().into_owned(),
+            low_bytes: 0,
+            git_projects: vec![repo.to_string_lossy().into_owned()],
+            closed_worktrees: vec![
+                ReclaimClosedTarget {
+                    item: "item-b3".into(),
+                    path: wt.to_string_lossy().into_owned(),
+                    repo: repo.to_string_lossy().into_owned(),
+                    branch: "steve/test-b3".into(),
+                    keep_unmerged: true,
+                },
+                ReclaimClosedTarget {
+                    item: "item-b3-clean".into(),
+                    path: wt_clean.to_string_lossy().into_owned(),
+                    repo: repo.to_string_lossy().into_owned(),
+                    branch: "steve/test-b3-clean".into(),
+                    keep_unmerged: true,
+                },
+            ],
+            idle_worktrees: vec![],
+            ended_scratch: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(
+        !marker.exists(),
+        "housekeeping disk_reclaim fired filter.evil.clean!"
+    );
+    assert_eq!(reclaim.removed, vec!["item-b3-clean"], "{reclaim:?}");
+    assert!(!wt_clean.exists(), "clean worktree should be removed");
+    assert!(
+        !repo.join(".git/worktrees/wt-clean").exists(),
+        "clean worktree admin entry should be pruned"
+    );
+    assert_eq!(reclaim.kept.len(), 1, "{reclaim:?}");
+    assert_eq!(
+        reclaim.kept[0].reason,
+        steve_node::housekeeping::REASON_DIRTY
     );
 
     node.shutdown().await;
