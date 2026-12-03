@@ -5,6 +5,7 @@
 //! | `GET /plugins` | anyone signed in | libraries, their plugins, what is installed, the caller's own connections |
 //! | `GET /plugins/themes` | anyone signed in | the manifests of the installed theme plugins |
 //! | `POST /plugins/stores` `{address, auth_token?}` | owner | add a public or private library (its v2 index is read first) |
+//! | `POST /plugins/stores/reset` | owner | reset an unreadable plugin library list file (`stores.json`) so libraries can be re-added |
 //! | `POST /plugins/stores/{store}/refresh` | owner | read its index again |
 //! | `DELETE /plugins/stores/{store}` | owner | remove a library nothing is installed from |
 //! | `POST /plugins/installed/{store}/{plugin}` `{version?}` | owner | install or upgrade to the latest compatible (or named) version |
@@ -36,6 +37,11 @@ impl IntoResponse for Refused {
         match self {
             Refused::NotFound(msg) => ApiError::Json(404, msg),
             Refused::Rule(status, msg) => ApiError::Json(status, msg),
+            Refused::Coded(status, code, msg) => {
+                let st = axum::http::StatusCode::from_u16(status)
+                    .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                return (st, Json(json!({"error": msg, "code": code}))).into_response();
+            }
             Refused::Connection(e) => return e.into_response(),
         }
         .into_response()
@@ -47,6 +53,7 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
         .route("/plugins", get(list))
         .route("/plugins/themes", get(themes))
         .route("/plugins/stores", post(add_store))
+        .route("/plugins/stores/reset", post(reset_stores))
         .route("/plugins/stores/{store}", delete(remove_store))
         .route("/plugins/stores/{store}/refresh", post(refresh))
         .route(
@@ -92,9 +99,7 @@ async fn list(
     Extension(cx): Extension<Ctx>,
     who: Caller,
 ) -> Result<Json<Value>, Refused> {
-    p.list(&who, is_owner(&cx))
-        .map(Json)
-        .map_err(|e| Refused::Rule(500, format!("{e:#}")))
+    p.list(&who, is_owner(&cx)).map(Json)
 }
 
 async fn themes(Extension(p): Extension<Plugins>, _who: Caller) -> Result<Json<Value>, Refused> {
@@ -129,9 +134,23 @@ async fn refresh(
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
     let rec = p.refresh(&who, &store).await?;
-    Ok(Json(
-        json!({"id": rec.id, "checked": rec.checked, "error": rec.error}),
-    ))
+    Ok(Json(json!({
+        "id": rec.id,
+        "checked": rec.checked,
+        "error": rec.error,
+        "error_code": rec.error_code,
+        "needs_refresh": rec.needs_refresh,
+    })))
+}
+
+async fn reset_stores(
+    Extension(p): Extension<Plugins>,
+    Extension(cx): Extension<Ctx>,
+    who: Caller,
+) -> Result<Json<Value>, Refused> {
+    owner(&cx)?;
+    let reset = p.reset_stores(&who).await?;
+    Ok(Json(json!({"ok": true, "reset": reset})))
 }
 
 async fn remove_store(

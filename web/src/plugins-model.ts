@@ -496,7 +496,7 @@ export function hasUnsettledRuntime(view: PluginsView): boolean {
 export function collectAttentionItems(view: PluginsView): AttentionItems {
   const downConnections: AttentionItems["downConnections"] = []
   const downCompanions: AttentionItems["downCompanions"] = []
-  const failedStores = orderedStores(view.stores).filter((s) => Boolean(s.error || s.failed))
+  const failedStores = orderedStores(view.stores).filter((s) => Boolean(s.error || s.error_code || s.failed))
 
   for (const { store, plugin } of flattenStorePlugins(view)) {
     if (!plugin.installed) continue

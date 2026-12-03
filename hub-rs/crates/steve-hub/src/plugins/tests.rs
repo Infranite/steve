@@ -562,6 +562,8 @@ async fn private_store_rejects_local_dir_auth_token_and_cleans_vault_on_remove()
         added: now(),
         checked: Some(now()),
         error: None,
+        error_code: None,
+        needs_refresh: false,
         etag: Some("\"v1\"".into()),
         private: true,
         auth_item: Some(item_id.clone()),
@@ -1927,6 +1929,8 @@ async fn remove_store_destroys_vault_before_updating_stores_json_and_propagates_
         added: now(),
         checked: None,
         error: None,
+        error_code: None,
+        needs_refresh: false,
         etag: None,
         private: true,
         auth_item: Some(item_id.clone()),
@@ -2008,6 +2012,8 @@ async fn sync_stores_does_not_hold_change_lock_during_http_request() {
         added: now(),
         checked: None,
         error: None,
+        error_code: None,
+        needs_refresh: true,
         etag: None,
         private: false,
         auth_item: None,
@@ -5396,6 +5402,425 @@ cat >/dev/null
             .join("plugins/instances/inst_uninstalled/companion/data/gw.cache")
             .is_file()
     );
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh() {
+    use axum::body::{Body as AxumBody, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let stale_dir =
+        library_with_versions(home.path(), "stale-lib", &[("0.1.0", b"#!/bin/sh\ncat\n")]);
+    let healthy_dir = library_with_versions(
+        home.path(),
+        "healthy-lib",
+        &[("0.2.0", b"#!/bin/sh\ncat\n")],
+    );
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+    let owner = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+
+    p.add_store(&owner, stale_dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.add_store(&owner, healthy_dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&owner, "stale-lib", "echo", Some("0.1.0"))
+        .await
+        .unwrap();
+
+    // Seed an older-version cached `index` (missing `latest`) with a stale ETag and checked timestamp
+    // on `stale-lib`, while leaving the sibling `healthy-lib` entry valid.
+    let mut raw: Vec<Value> = read_json(&p.stores_file()).unwrap();
+    for entry in &mut raw {
+        if entry["id"] == "stale-lib" {
+            let obj = entry.as_object_mut().unwrap();
+            obj.insert("checked".into(), json!(1700000000000u64));
+            obj.insert("etag".into(), json!("\"v1-stale-etag\""));
+            obj.insert("error".into(), Value::Null);
+            obj.insert("error_code".into(), Value::Null);
+            obj.insert("needs_refresh".into(), json!(false));
+            obj.insert(
+                "index".into(),
+                json!({
+                    "store": index::STORE_FORMAT,
+                    "name": "Legacy Cached Store",
+                    "updated_at": 1700000000000u64,
+                    "plugins": [{
+                        "id": "echo",
+                        "kind": "provider",
+                        "name": "Echo",
+                        "summary": "Legacy cached entry without latest"
+                    }]
+                }),
+            );
+        }
+    }
+    write_json(&p.stores_file(), &raw).unwrap();
+    let before_disk = std::fs::read_to_string(p.stores_file()).unwrap();
+
+    let app = api::routes(p.clone(), conns).with_state(modules);
+    async fn call_json(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        role: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req.body(AxumBody::from(bytes)).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!(role));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&raw).unwrap();
+        (status, val)
+    }
+
+    // `GET /plugins` must return 200 with structured cache-discard metadata and keep both
+    // the sibling valid library AND installed plugins working.
+    let (status, body) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("stores_error").is_none(), "{body}");
+
+    // Strict read-only GET contract: reading stores with a stale cache must not mutate stores.json.
+    assert_eq!(
+        std::fs::read_to_string(p.stores_file()).unwrap(),
+        before_disk
+    );
+
+    let stores = body["stores"].as_array().unwrap();
+    let stale_view = stores.iter().find(|s| s["id"] == "stale-lib").unwrap();
+    let healthy_view = stores.iter().find(|s| s["id"] == "healthy-lib").unwrap();
+    assert_eq!(stale_view["needs_refresh"], true);
+    assert!(stale_view["checked"].is_null());
+    assert_eq!(stale_view["error_code"], "stale_index_cache");
+    let stale_err = stale_view["error"].as_str().unwrap();
+    assert!(stale_err.contains("latest"), "{stale_err}");
+    assert!(
+        !stale_err.contains(steve_home.to_string_lossy().as_ref()),
+        "{stale_err}"
+    );
+    // Installed plugin remains surfaced on the Plugins page even while catalog cache is dropped.
+    let stale_plugins = stale_view["plugins"].as_array().unwrap();
+    assert_eq!(stale_plugins.len(), 1, "{stale_view}");
+    assert_eq!(stale_plugins[0]["id"], "echo");
+    assert_eq!(stale_plugins[0]["listed"], false);
+    assert_eq!(stale_plugins[0]["installed"]["version"], "0.1.0");
+    // Sibling library stays intact with its full v2 catalog.
+    assert_eq!(healthy_view["needs_refresh"], false);
+    assert!(healthy_view["error_code"].is_null());
+    assert_eq!(healthy_view["plugins"][0]["listed"], true);
+
+    // Loaded store record must also drop stale `etag` and `checked` so a refresh fetches cleanly.
+    let loaded = p.stores().unwrap();
+    let stale_rec = loaded.iter().find(|s| s.id == "stale-lib").unwrap();
+    assert!(stale_rec.index.is_none());
+    assert!(stale_rec.etag.is_none());
+    assert!(stale_rec.checked.is_none());
+    assert!(stale_rec.needs_refresh);
+    assert_eq!(stale_rec.error_code, Some(StoreErrorCode::StaleIndexCache));
+
+    // Non-owners also get HTTP 200 with structured `error_code` and `failed: true`, without
+    // exposing owner- diagnostic `error` or `address` fields.
+    let (status, member_view) = call_json(app.clone(), "GET", "/plugins", "member", None).await;
+    assert_eq!(status, StatusCode::OK, "{member_view}");
+    let member_stale = member_view["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "stale-lib")
+        .unwrap();
+    assert_eq!(member_stale["needs_refresh"], true);
+    assert_eq!(member_stale["error_code"], "stale_index_cache");
+    assert_eq!(member_stale["failed"], true);
+    assert!(member_stale.get("error").is_none(), "{member_stale}");
+    assert!(member_stale.get("address").is_none(), "{member_stale}");
+
+    // Refreshing repopulates the v2 index and clears `needs_refresh`, `error`, and `error_code`.
+    let (status, refreshed) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/stores/stale-lib/refresh",
+        "owner",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(refreshed["needs_refresh"], false);
+    assert!(refreshed["error"].is_null());
+    assert!(refreshed["error_code"].is_null());
+    assert!(refreshed["checked"].is_number());
+
+    let (status, after) = call_json(app, "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let stale_after = after["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "stale-lib")
+        .unwrap();
+    assert_eq!(stale_after["needs_refresh"], false);
+    assert!(stale_after["error"].is_null());
+    assert!(stale_after["error_code"].is_null());
+    assert_eq!(stale_after["plugins"][0]["id"], "echo");
+    assert_eq!(stale_after["plugins"][0]["listed"], true);
+
+    // Also verify HTTP conditional sync never sends stale ETag after cache discard, and
+    // `sync_stores(true)` picks up `needs_refresh = true` libraries automatically.
+    let v2_body = std::fs::read(stale_dir.join(index::INDEX_FILE)).unwrap();
+    let seen_if_none_match = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let seen_clone = Arc::clone(&seen_if_none_match);
+    let http_srv = axum::Router::new().route(
+        "/steve-store.json",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let seen = Arc::clone(&seen_clone);
+            let body = v2_body.clone();
+            async move {
+                let inm = headers
+                    .get(axum::http::header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                seen.lock().unwrap().push(inm);
+                ([(axum::http::header::ETAG, "\"fresh-v2\"")], body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, http_srv).await;
+    });
+    let mut with_http: Vec<Value> = read_json(&p.stores_file()).unwrap();
+    with_http.push(json!({
+        "id": "remote-stale",
+        "address": format!("http://127.0.0.1:{port}/steve-store.json"),
+        "added": 1700000000000u64,
+        "checked": 1700000000000u64,
+        "error": null,
+        "etag": "\"stale-v1-etag\"",
+        "private": false,
+        "auth_item": null,
+        "auth_ws": null,
+        "index": { "store": 1, "name": "Old Remote", "updated_at": 1, "plugins": [] }
+    }));
+    write_json(&p.stores_file(), &with_http).unwrap();
+
+    let before_sync = p.stores().unwrap();
+    let remote_pre = before_sync.iter().find(|s| s.id == "remote-stale").unwrap();
+    assert!(remote_pre.needs_refresh);
+    assert!(remote_pre.etag.is_none());
+    assert_eq!(remote_pre.error_code, Some(StoreErrorCode::StaleIndexCache));
+    assert!(
+        remote_pre
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("format 1")),
+        "{remote_pre:?}"
+    );
+
+    p.sync_stores(true).await;
+    srv_handle.abort();
+
+    let req_headers = seen_if_none_match.lock().unwrap().clone();
+    assert_eq!(
+        req_headers,
+        vec![None],
+        "stale ETag must not be sent after cache discard"
+    );
+    let after_sync = p.stores().unwrap();
+    let remote = after_sync.iter().find(|s| s.id == "remote-stale").unwrap();
+    assert!(!remote.needs_refresh);
+    assert!(remote.error.is_none());
+    assert!(remote.error_code.is_none());
+    assert_eq!(remote.etag.as_deref(), Some("\"fresh-v2\""));
+    assert_eq!(remote.index.as_ref().unwrap().plugins[0].id, "echo");
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn invalid_store_list_stays_strict_and_owner_can_reset_without_500_or_path_leak() {
+    use axum::body::{Body as AxumBody, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let valid_dir = library(home.path(), "0.1.0");
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store.clone(), vault).unwrap();
+
+    // Verify strict library-list invariants fail explicitly instead of silently dropping entries.
+    for bad in [
+        "{bad json",
+        r#"[{"id":"lib"}]"#,
+        r#"[{"id":"../bad","address":"https://plugins.example/a.json","added":1}]"#,
+        r#"[{"id":"dup","address":"https://plugins.example/a.json","added":1},{"id":"dup","address":"https://plugins.example/b.json","added":2}]"#,
+        r#"[{"id":"priv","address":"https://plugins.example/a.json","added":1,"private":true}]"#,
+        r#"[{"id":"half","address":"https://plugins.example/a.json","added":1,"auth_item":"vi_1"}]"#,
+    ] {
+        let err = parse_stores_json(bad.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, StoresFileError::InvalidList { .. }),
+            "expected InvalidList for {bad}: {err:?}"
+        );
+    }
+
+    write_private(&p.stores_file(), b"{bad json").unwrap();
+    let app = api::routes(p.clone(), conns).with_state(modules);
+
+    async fn call_json(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        role: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req.body(AxumBody::from(bytes)).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!(role));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&raw).unwrap();
+        (status, val)
+    }
+
+    // `GET /plugins` returns 200 with structured `stores_error` (detail only for owner, never paths).
+    let (status, owner_view) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{owner_view}");
+    assert!(owner_view["stores"].as_array().unwrap().is_empty());
+    assert_eq!(owner_view["stores_error"]["code"], STORE_LIST_INVALID_CODE);
+    assert!(owner_view["stores_error"]["detail"].is_string());
+    assert!(
+        !owner_view
+            .to_string()
+            .contains(steve_home.to_string_lossy().as_ref())
+    );
+
+    let (status, member_view) = call_json(app.clone(), "GET", "/plugins", "member", None).await;
+    assert_eq!(status, StatusCode::OK, "{member_view}");
+    assert_eq!(member_view["stores_error"]["code"], STORE_LIST_INVALID_CODE);
+    assert!(
+        member_view["stores_error"].get("detail").is_none(),
+        "{member_view}"
+    );
+
+    // Mutating library endpoints refuse with 409 `invalid_store_list` rather than clobbering `stores.json`.
+    let (status, add_err) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/stores",
+        "owner",
+        Some(json!({"address": valid_dir})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{add_err}");
+    assert_eq!(add_err["code"], STORE_LIST_INVALID_CODE);
+    assert_eq!(
+        std::fs::read_to_string(p.stores_file()).unwrap(),
+        "{bad json"
+    );
+
+    // Non-owner cannot reset the library list.
+    let (status, _) = call_json(app.clone(), "POST", "/plugins/stores/reset", "member", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(p.stores_file().exists());
+
+    // Owner reset removes broken `stores.json`, writes an audit entry, and restores healthy `/plugins`.
+    let (status, reset_res) =
+        call_json(app.clone(), "POST", "/plugins/stores/reset", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{reset_res}");
+    assert_eq!(reset_res, json!({"ok": true, "reset": true}));
+    assert!(!p.stores_file().exists());
+
+    let entries = audit_entries(&store, "default");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, "plugin.store.reset");
+
+    let (status, healthy_after) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{healthy_after}");
+    assert!(healthy_after.get("stores_error").is_none());
+
+    // Valid `stores.json` refuses reset with 409 so normal removal / Vault cleanup cannot be bypassed.
+    let (status, added) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/stores",
+        "owner",
+        Some(json!({"address": valid_dir})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let (status, reset_refused) =
+        call_json(app, "POST", "/plugins/stores/reset", "owner", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reset_refused}");
 
     p.stop_all().await;
 }

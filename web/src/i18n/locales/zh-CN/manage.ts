@@ -796,6 +796,7 @@ export default {
       plugin_store_add: "添加插件库",
       plugin_store_remove: "移除插件库",
       plugin_store_refresh: "刷新插件库",
+      plugin_store_reset: "重置插件库列表",
       plugin_install: "安装插件",
       plugin_upgrade: "升级插件",
       plugin_rollback: "回滚插件",

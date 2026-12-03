@@ -690,13 +690,19 @@ fn check_companion(c: &CompanionSpec, at: &dyn Fn(&str) -> String) -> Result<()>
     check_fields(&c.config, at)
 }
 
-/// Reads a v2 store index, refusing one this Hub cannot be sure it understands. A plugin of an
-/// unknown kind is kept (and listed as needing a newer Steve); a malformed index is refused whole.
+/// Reads a v2 store index from JSON bytes, refusing one this Hub cannot be sure it understands.
+/// A plugin of an unknown kind is kept (and listed as needing a newer Steve); a malformed index is
+/// refused whole.
 pub fn parse(bytes: &[u8]) -> Result<Index> {
     if bytes.len() > MAX_INDEX_BYTES {
         bail!("the index is larger than 1 MiB")
     }
     let head: serde_json::Value = serde_json::from_slice(bytes).context("the index is not JSON")?;
+    parse_value(head)
+}
+
+/// Validates and decodes an already-parsed v2 store index JSON value without accepting v1 fields.
+pub fn parse_value(head: serde_json::Value) -> Result<Index> {
     match head.get("store").and_then(serde_json::Value::as_u64) {
         Some(v) if v == u64::from(STORE_FORMAT) => {}
         Some(v) => bail!("the index is format {v}; this Steve reads format {STORE_FORMAT}"),
