@@ -44,22 +44,30 @@ const CONCURRENT_PERSONAS_REQUESTS: usize = 8;
 struct HangingNode {
     base: Arc<FakeNode>,
     hang: AtomicBool,
-    probe_entered: tokio::sync::Notify,
-    build_entered: tokio::sync::Notify,
+    probe_entries: tokio::sync::watch::Sender<u64>,
+    build_entries: tokio::sync::watch::Sender<u64>,
 }
 
 impl HangingNode {
     fn new(base: Arc<FakeNode>) -> Arc<Self> {
+        let (probe_entries, _) = tokio::sync::watch::channel(0);
+        let (build_entries, _) = tokio::sync::watch::channel(0);
         Arc::new(Self {
             base,
             hang: AtomicBool::new(false),
-            probe_entered: tokio::sync::Notify::new(),
-            build_entered: tokio::sync::Notify::new(),
+            probe_entries,
+            build_entries,
         })
     }
 
     fn set_hang(&self, hang: bool) {
         self.hang.store(hang, Ordering::SeqCst);
+    }
+
+    fn subscribe_probe_entered(&self) -> (tokio::sync::watch::Receiver<u64>, u64) {
+        let rx = self.probe_entries.subscribe();
+        let seen = *rx.borrow();
+        (rx, seen)
     }
 }
 
@@ -183,7 +191,7 @@ impl Discovery for HangingNode {
 
     async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
         if self.hang.load(Ordering::SeqCst) {
-            self.probe_entered.notify_waiters();
+            self.probe_entries.send_modify(|count| *count += 1);
             std::future::pending::<()>().await;
         }
         self.base.probe(fresh).await
@@ -191,7 +199,7 @@ impl Discovery for HangingNode {
 
     async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
         if self.hang.load(Ordering::SeqCst) {
-            self.build_entered.notify_waiters();
+            self.build_entries.send_modify(|count| *count += 1);
             std::future::pending::<()>().await;
         }
         self.base.probe_build().await
@@ -576,12 +584,13 @@ async fn hanging_remote_node_link_stays_bounded_marks_stale_and_records_probe_me
 
     // ── Phase 2: remote Node link hangs indefinitely on `probe` and `probe_build` ──
     hub.hanging.set_hang(true);
+    let (mut probe_entered, probe_entries_before) = hub.hanging.subscribe_probe_entered();
 
     let app_for_harness = hub.app.clone();
     let port_for_harness = hub.port;
     let cookie_for_harness = hub.cookie.clone();
     let remote_for_harness = hub.remote_id.clone();
-    let harness_req = tokio::spawn(async move {
+    let mut harness_req = tokio::spawn(async move {
         let started = Instant::now();
         let (status, _, body) = send_req_raw(
             &app_for_harness,
@@ -602,9 +611,15 @@ async fn hanging_remote_node_link_stays_bounded_marks_stale_and_records_probe_me
         (started.elapsed(), res)
     });
 
-    tokio::time::timeout(Duration::from_secs(1), hub.hanging.probe_entered.notified())
-        .await
-        .expect("hanging harness probe entered");
+    tokio::select! {
+        biased;
+        res = probe_entered.wait_for(|&count| count > probe_entries_before) => {
+            res.expect("probe entry watch channel stays open");
+        }
+        early = &mut harness_req => {
+            panic!("harness refresh completed before entering hanging probe: {early:?}");
+        }
+    }
 
     let tx_before_personas = hub.store.write_tx_count();
     let personas_start = Instant::now();
@@ -847,7 +862,8 @@ async fn concurrent_personas_with_hanging_node_keeps_snapshot_and_ws_heartbeat_w
 
     // Arm the remote Node to hang and launch hanging remote probes.
     hub.hanging.set_hang(true);
-    let hanging_harness = {
+    let (mut probe_entered, probe_entries_before) = hub.hanging.subscribe_probe_entered();
+    let mut hanging_harness = {
         let (app, port, cookie, remote) = (
             hub.app.clone(),
             hub.port,
@@ -870,9 +886,15 @@ async fn concurrent_personas_with_hanging_node_keeps_snapshot_and_ws_heartbeat_w
         let (upgrades, remote) = (hub.upgrades.clone(), hub.remote_id.clone());
         tokio::spawn(async move { upgrades.look(&remote).await })
     };
-    tokio::time::timeout(Duration::from_secs(1), hub.hanging.probe_entered.notified())
-        .await
-        .expect("hanging probe entered");
+    tokio::select! {
+        biased;
+        res = probe_entered.wait_for(|&count| count > probe_entries_before) => {
+            res.expect("probe entry watch channel stays open");
+        }
+        early = &mut hanging_harness => {
+            panic!("harness refresh completed before entering hanging probe: {early:?}");
+        }
+    }
 
     // Hold the SQLite writer lock for 500 ms (2x WS_DEAD_AFTER) on a separate OS thread.
     // If `/api/personas` acquired `Store::writer` on async worker threads (as in 0.23.0), both
