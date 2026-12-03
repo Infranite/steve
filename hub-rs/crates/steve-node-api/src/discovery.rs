@@ -542,6 +542,10 @@ impl Capabilities {
         self.has_feature(FEATURE_POLICY_CONTROL)
     }
 
+    pub fn supports_repo_access_check(&self) -> bool {
+        self.has_feature(FEATURE_REPO_ACCESS_CHECK)
+    }
+
     /// True when the Node permits owner-initiated project directory operations (`browse_dir`,
     /// `describe_dir`, `register_root`, `unregister_root`, `project_setup_*`), either via
     /// colocated host mode or live `policy.json` `"exec": true` on a remote Node.
@@ -573,6 +577,9 @@ pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
 /// The Node supports live policy inspection, hot reload, and Hub-proposed policy change requests
 /// requiring local host confirmation.
 pub const FEATURE_POLICY_CONTROL: &str = "policy-control-v1";
+/// The Node implements deterministic per-Node repository/directory access verification
+/// (`workspace.check_repo_access`).
+pub const FEATURE_REPO_ACCESS_CHECK: &str = "repo-access-check-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

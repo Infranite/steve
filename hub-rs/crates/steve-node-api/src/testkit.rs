@@ -174,6 +174,10 @@ struct State {
     /// What the next execs print, in order (then: exit 0, no output).
     exec_answers: std::collections::VecDeque<ExecResult>,
     history: Vec<(HistoryEntry, HistoryLocation)>,
+    /// Optional custom responder for [`WorkspaceExecutor::check_repo_access`].
+    repo_access: Option<
+        Arc<dyn Fn(CheckRepoAccessRequest) -> ApiResult<CheckRepoAccessResponse> + Send + Sync>,
+    >,
 }
 
 /// What the inbox makes of a command before it is decided.
@@ -341,6 +345,19 @@ impl FakeNode {
 
     pub fn set_features(&self, features: Vec<String>) {
         self.st().features = features;
+    }
+
+    /// Install a deterministic handler for [`WorkspaceExecutor::check_repo_access`].
+    pub fn set_repo_access_handler<F>(&self, f: F)
+    where
+        F: Fn(CheckRepoAccessRequest) -> ApiResult<CheckRepoAccessResponse> + Send + Sync + 'static,
+    {
+        self.st().repo_access = Some(Arc::new(f));
+    }
+
+    /// Clear any custom [`WorkspaceExecutor::check_repo_access`] handler.
+    pub fn clear_repo_access_handler(&self) {
+        self.st().repo_access = None;
     }
 
     /// Whether the minimal upgrade probe says this Node can switch its release.
@@ -2305,6 +2322,23 @@ impl WorkspaceExecutor for FakeNode {
         _q: UnregisterRootRequest,
     ) -> ApiResult<UnregisterRootResponse> {
         Ok(UnregisterRootResponse { removed: true })
+    }
+    async fn check_repo_access(
+        &self,
+        q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        let handler = self.st().repo_access.clone();
+        if let Some(f) = handler {
+            return f(q);
+        }
+        match q.target {
+            RepoAccessTarget::Directory { path, require_git } => {
+                Ok(CheckRepoAccessResponse::verified_dir(path, require_git))
+            }
+            RepoAccessTarget::RemoteGit { branch, .. } => {
+                Ok(CheckRepoAccessResponse::verified_remote(branch))
+            }
+        }
     }
 }
 

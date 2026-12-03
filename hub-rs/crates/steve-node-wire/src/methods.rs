@@ -125,6 +125,7 @@ rpc_table! {
     MCP_STDIO_LIST = "mcp.stdio_list": HubToNode Control Long false;
     MCP_STDIO_CALL = "mcp.stdio_call": HubToNode Control Long false;
     MCP_STDIO_SWEEP = "mcp.stdio_sweep": HubToNode Control Read false;
+    WORKSPACE_CHECK_REPO_ACCESS = "workspace.check_repo_access": HubToNode Control Read false;
     // Discovery
     HARNESS_PROBE = "harness.probe": HubToNode Control Read false;
     HARNESS_INSTALL = "harness.install": HubToNode Control Command true;

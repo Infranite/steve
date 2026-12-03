@@ -583,3 +583,55 @@ async fn project_ops_gate_toggles_live_and_keeps_host_only_rpcs_forbidden() {
             .removed
     );
 }
+
+#[tokio::test]
+async fn repo_access_check_is_capability_gated_and_round_trips_over_wire() {
+    let fake = FakeNode::new("n_repo_access");
+    let w = wire(fake.clone(), 1);
+    let req = CheckRepoAccessRequest {
+        target: RepoAccessTarget::Directory {
+            path: "/srv/repos/demo".into(),
+            require_git: true,
+        },
+    };
+    // Without FEATURE_REPO_ACCESS_CHECK, RemoteNode fails closed with Unsupported without calling the peer.
+    let err = w
+        .remote
+        .check_repo_access(req.clone())
+        .await
+        .expect_err("older node without capability must fail closed");
+    assert_eq!(err.code, Code::Unsupported);
+
+    // Once advertised on a fresh link, check_repo_access round-trips cleanly.
+    fake.set_features(vec![FEATURE_REPO_ACCESS_CHECK.into()]);
+    let w2 = wire(fake.clone(), 2);
+    let resp = w2
+        .remote
+        .check_repo_access(req)
+        .await
+        .expect("verified directory access");
+    assert_eq!(resp.outcome, RepoAccessOutcome::Verified);
+    assert_eq!(resp.resolved_path.as_deref(), Some("/srv/repos/demo"));
+    assert!(resp.is_git);
+
+    // Custom denial outcome round-trips verbatim.
+    fake.set_repo_access_handler(|_| {
+        Ok(CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::AuthFailed,
+            "authentication required",
+        ))
+    });
+    let denied = w2
+        .remote
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::RemoteGit {
+                remote_url: "https://github.com/org/private.git".into(),
+                branch: Some("main".into()),
+            },
+        })
+        .await
+        .expect("denied response");
+    assert_eq!(denied.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(denied.reason, Some(RepoAccessFailureCode::AuthFailed));
+    assert_eq!(denied.detail.as_deref(), Some("authentication required"));
+}

@@ -71,9 +71,12 @@ pub use orchestration::{
 };
 pub use placement::*;
 pub use projects::{
+    PROJECT_NODE_ACCESS_ALERT_OPTIONS, PROJECT_NODE_ACCESS_ALERT_SUBJECT,
+    PROJECT_NODE_BINDING_PROPOSAL_OPTIONS, PROJECT_NODE_BINDING_PROPOSAL_SUBJECT,
     ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding, ProjectNodeBindingMode,
     ProjectNodeBindingStatus, ProjectNodeBindingsResponse, ProjectNodeCandidate,
-    PruneProjectNodeBindingsResponse, UpsertProjectNodeBindingRequest,
+    ProposeProjectNodeBindingRequest, PruneProjectNodeBindingsResponse,
+    UpsertProjectNodeBindingRequest,
 };
 pub use raw::RawJson;
 pub use stream::StreamControl;

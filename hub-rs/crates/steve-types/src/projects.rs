@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DecisionId, Millis, NodeId, ProjectId, WorkspaceId};
 
+/// Decision `subject_type` for periodic/manual repository access verification alerts.
+pub const PROJECT_NODE_ACCESS_ALERT_SUBJECT: &str = "project_node_access_alert";
+/// Decision `subject_type` for Steve/API-proposed Project <-> Node bindings awaiting owner confirmation.
+pub const PROJECT_NODE_BINDING_PROPOSAL_SUBJECT: &str = "project_node_binding_proposal";
+/// Allowed owner action choices on a [`PROJECT_NODE_ACCESS_ALERT_SUBJECT`] decision card.
+pub const PROJECT_NODE_ACCESS_ALERT_OPTIONS: [&str; 2] = ["recheck", "unbind"];
+/// Allowed owner action choices on a [`PROJECT_NODE_BINDING_PROPOSAL_SUBJECT`] decision card.
+pub const PROJECT_NODE_BINDING_PROPOSAL_OPTIONS: [&str; 2] = ["confirm", "reject"];
+
 /// Lifecycle state of a Project <-> Node binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,4 +254,18 @@ pub struct UpsertProjectNodeBindingRequest {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub path: Option<String>,
+}
+
+/// Request body for `POST /api/projects/{id}/nodes/{node_id}/propose`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ProposeProjectNodeBindingRequest {
+    pub mode: ProjectNodeBindingMode,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub reason: Option<String>,
 }
