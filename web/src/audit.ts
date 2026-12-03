@@ -15,6 +15,9 @@ export const actionKey = (action: string) => action.replaceAll(".", "_")
  *  (`party.create` of an `org`) for that type, then for itself */
 export function actionKeys(e: AuditEntry): string[] {
   const key = actionKey(e.action), type = e.detail?.type
+  if (e.action === "preauthorized.public_repo_push" && e.detail?.action === "push_branch_pr_open_failed") {
+    return ["preauthorized_public_repo_push_pr_failed", key]
+  }
   return typeof type === "string" && /^[a-z_]+$/.test(type) ? [`${key}_${type}`, key] : [key]
 }
 

@@ -1973,6 +1973,7 @@ async fn github_tools_are_listed_for_github_project_sessions() {
     assert!(plain_tools.iter().all(|t| {
         t["name"] != "steve_github_read"
             && t["name"] != "steve_github_open_pr"
+            && t["name"] != "steve_github_merge_pr"
             && t["name"] != "steve_github_open_issue"
     }));
 
@@ -2093,6 +2094,12 @@ async fn github_tools_are_listed_for_github_project_sessions() {
     assert!(
         gh_tools
             .iter()
+            .any(|t| t["name"] == "steve_github_merge_pr"),
+        "expected steve_github_merge_pr in {gh_tools:?}"
+    );
+    assert!(
+        gh_tools
+            .iter()
             .any(|t| t["name"] == "steve_github_open_issue"),
         "expected steve_github_open_issue in {gh_tools:?}"
     );
@@ -2118,6 +2125,7 @@ async fn github_tools_are_listed_for_github_project_sessions() {
         archived_tools.iter().all(|t| {
             t["name"] != "steve_github_read"
                 && t["name"] != "steve_github_open_pr"
+                && t["name"] != "steve_github_merge_pr"
                 && t["name"] != "steve_github_open_issue"
         }),
         "archived project must not expose GitHub tools: {archived_tools:?}"
@@ -2145,6 +2153,9 @@ async fn github_tools_are_listed_for_github_project_sessions() {
                 .any(|t| t["name"] == "steve_github_open_pr")
             && restored_tools
                 .iter()
+                .any(|t| t["name"] == "steve_github_merge_pr")
+            && restored_tools
+                .iter()
                 .any(|t| t["name"] == "steve_github_open_issue"),
         "restored active project should re-expose GitHub tools: {restored_tools:?}"
     );
@@ -2157,6 +2168,7 @@ async fn github_tools_are_listed_for_github_project_sessions() {
         revoked_tools.iter().all(|t| {
             t["name"] != "steve_github_read"
                 && t["name"] != "steve_github_open_pr"
+                && t["name"] != "steve_github_merge_pr"
                 && t["name"] != "steve_github_open_issue"
         }),
         "revoked connection must not expose GitHub tools: {revoked_tools:?}"

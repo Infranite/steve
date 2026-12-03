@@ -185,6 +185,12 @@ impl GitHubEnv {
     }
 }
 
+/// Deterministic lookup of whether a linked GitHub repository (`owner/name`) is configured as a
+/// plugin library store on this Hub.
+pub trait PluginRepos: Send + Sync {
+    fn is_plugin_repo(&self, full_name: &str) -> bool;
+}
+
 /// The GitHub module's service. Cheap to clone.
 #[derive(Clone)]
 pub struct GitHub(Arc<Inner>);
@@ -207,6 +213,8 @@ struct Inner {
     sessions: RwLock<Option<Arc<dyn SessionSink>>>,
     /// Items' git on their Nodes ([`push::GitNodes`]); none: the Hub's own git.
     git_nodes: RwLock<Option<Arc<dyn push::GitNodes>>>,
+    /// Configured plugin library repositories for deterministic `PluginRepoMerge` checks.
+    plugin_repos: RwLock<Option<Arc<dyn PluginRepos>>>,
     /// Settle delay before running an Issue triage model call (default: [`automation::ISSUE_TRIAGE_SETTLE_DELAY`]).
     issue_triage_settle_delay: RwLock<std::time::Duration>,
 }
@@ -234,8 +242,29 @@ impl GitHub {
             effect_wake: Default::default(),
             sessions: RwLock::new(None),
             git_nodes: RwLock::new(None),
+            plugin_repos: RwLock::new(None),
             issue_triage_settle_delay: RwLock::new(automation::ISSUE_TRIAGE_SETTLE_DELAY),
         }))
+    }
+
+    /// Registers the deterministic lookup of configured plugin library repositories.
+    pub fn set_plugin_repos(&self, repos: Arc<dyn PluginRepos>) {
+        *self
+            .0
+            .plugin_repos
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(repos);
+    }
+
+    /// Returns `true` strictly when `full_name` (`owner/name`) matches a configured plugin store
+    /// repository. Fails closed (`false`) when no lookup is wired.
+    pub fn is_plugin_repo(&self, full_name: &str) -> bool {
+        self.0
+            .plugin_repos
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|p| p.is_plugin_repo(full_name))
     }
 
     /// Overrides the Issue triage settle delay (e.g. shorter or zero in tests).

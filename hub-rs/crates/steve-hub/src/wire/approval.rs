@@ -201,12 +201,20 @@ mod tests {
     }
 
     fn set_policy(store: &Store, owner: &str, mode: ApprovalMode) {
-        let rev = store
+        let cur = store
             .read(|r| steve_store::approval::policy(r, "default"))
-            .unwrap()
-            .revision;
+            .unwrap();
         store
-            .write(|w| steve_store::approval::set(w, "default", owner, rev, mode))
+            .write(|w| {
+                steve_store::approval::set(
+                    w,
+                    "default",
+                    owner,
+                    cur.revision,
+                    mode,
+                    cur.preauthorized,
+                )
+            })
             .unwrap();
     }
 

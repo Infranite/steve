@@ -325,6 +325,7 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/{o}/{r}/rules/branches/{*b}", get(branch_rules))
         .route("/repos/{o}/{r}/pulls", get(list_pulls).post(create_pull))
         .route("/repos/{o}/{r}/pulls/{n}", get(get_pull))
+        .route("/repos/{o}/{r}/pulls/{n}/reviews", get(list_pull_reviews))
         .route("/repos/{o}/{r}/compare/{range}", get(get_compare))
         .route("/repos/{o}/{r}/pulls/{n}/merge", put(merge_pull))
         .route("/repos/{o}/{r}/git/refs/heads/{*b}", delete(delete_ref))
@@ -842,6 +843,30 @@ async fn merge_pull(
     ok(
         200,
         json!({"sha": merge_sha, "merged": true, "message": "Pull Request successfully merged"}),
+    )
+}
+
+async fn list_pull_reviews(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, n)): Path<(String, String, u64)>,
+    Query(q): Q,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    let _ = find_pull(&w, &full, n)?;
+    let rows = w
+        .pull_reviews
+        .get(&(full.clone(), n))
+        .cloned()
+        .unwrap_or_default();
+    paginate(
+        &w,
+        &format!("/repos/{full}/pulls/{n}/reviews"),
+        &q,
+        rows,
+        None,
     )
 }
 

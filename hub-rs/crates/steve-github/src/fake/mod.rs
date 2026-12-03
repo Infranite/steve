@@ -187,6 +187,36 @@ impl FakeGitHub {
         })
     }
 
+    pub fn set_repo_private(&self, repo: &str, private: bool) {
+        self.with(|w| {
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.private = private;
+            }
+        });
+    }
+
+    pub fn set_repo_default_branch(&self, repo: &str, default_branch: &str) {
+        self.with(|w| {
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.default_branch = default_branch.to_owned();
+            }
+        });
+    }
+
+    pub fn add_pull_review(&self, repo: &str, number: u64, login: &str, state: &str) {
+        self.with(|w| {
+            let id = w.id();
+            w.pull_reviews
+                .entry((repo.to_owned(), number))
+                .or_default()
+                .push(serde_json::json!({
+                    "id": id,
+                    "user": { "login": login, "type": "User" },
+                    "state": state,
+                }));
+        });
+    }
+
     pub fn issue(&self, repo: &str, number: u64) -> Option<Issue> {
         self.with(|w| {
             w.issues

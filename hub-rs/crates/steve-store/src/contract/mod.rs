@@ -74,6 +74,7 @@ pub mod operations;
 pub mod parties;
 mod party_rows;
 mod passkey_rows;
+pub mod plugin_install_effects;
 #[cfg(test)]
 mod postgres;
 mod project_rows;

@@ -25,7 +25,7 @@ use steve_store::{Item, NewDecision};
 use steve_types::{DecisionPrompt, OutboundDisclosureWarning};
 
 use crate::GitHub;
-use crate::accept::{self, ISSUE_OPEN, OPTIONS, PR_OPEN};
+use crate::accept::{self, ISSUE_OPEN, OPTIONS, PR_MERGE, PR_OPEN};
 use crate::adapters::{github_app, github_pat};
 use crate::comment::{self, BODY_MAX, Target};
 use crate::repos::check_state;
@@ -34,11 +34,13 @@ use crate::sync::latest_checks;
 use steve_store::github::CheckRow;
 use steve_store::github::PrRow;
 use steve_store::github::RepoRow;
+use steve_types::{BotActionKind, PreauthorizationVerdict, PreauthorizedActionClass};
 
 pub const STATUS: &str = "steve_github_status";
 pub const CI_LOG: &str = "steve_github_ci_log";
 pub const COMMENT: &str = "steve_github_comment";
 pub const OPEN_PR: &str = "steve_github_open_pr";
+pub const MERGE_PR: &str = "steve_github_merge_pr";
 pub const OPEN_ISSUE: &str = "steve_github_open_issue";
 
 /// The answer when the session's item has nothing to do with GitHub, verbatim.
@@ -97,7 +99,7 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         }),
         json!({
             "name": OPEN_PR,
-            "description": "Ask the user to open a pull request from this item's branch before the item is accepted, for example to run CI or get a review.",
+            "description": "Push this item's branch and open a pull request. Public repositories run directly when workspace pre-authorization allows `public_repo_push`; otherwise requests owner approval.",
             "inputSchema": schema(
                 json!({
                     "title": {"type": "string"},
@@ -105,6 +107,16 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
                     "draft": {"type": "boolean", "description": "default true"}
                 }),
                 &["title", "body"],
+            )
+        }),
+        json!({
+            "name": MERGE_PR,
+            "description": "Merge a ready pull request linked to this item (requires passing checks, clean mergeable state, and no requested changes). Configured plugin repositories run directly when workspace pre-authorization allows `plugin_repo_merge`; otherwise requests owner approval.",
+            "inputSchema": schema(
+                json!({
+                    "number": {"type": "number", "description": "Optional pull request number; defaults to this item's open pull request"}
+                }),
+                &[],
             )
         }),
         json!({
@@ -133,7 +145,10 @@ pub fn tools() -> &'static [Value] {
 
 /// Is `name` one of this module's tools?
 pub fn handles(name: &str) -> bool {
-    matches!(name, STATUS | CI_LOG | COMMENT | OPEN_PR | OPEN_ISSUE)
+    matches!(
+        name,
+        STATUS | CI_LOG | COMMENT | OPEN_PR | MERGE_PR | OPEN_ISSUE
+    )
 }
 
 /// Tools that only read (safe to auto-allow in the harness, like steve-acp's `OWN_TOOLS`). The
@@ -316,6 +331,7 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
             ("body", true, "string"),
             ("draft", false, "boolean"),
         ],
+        MERGE_PR => &[("number", false, "number")],
         OPEN_ISSUE => &[
             ("title", true, "string"),
             ("body", true, "string"),
@@ -354,9 +370,13 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
                 .unwrap_or_default();
             open_issue(gh, cx, &l, s(args, "title"), s(args, "body"), labels).await
         }
+        MERGE_PR => {
+            let number = args.get("number").and_then(Value::as_f64);
+            merge_pr(gh, cx, &l, number).await
+        }
         _ => {
             let draft = args.get("draft").and_then(Value::as_bool).unwrap_or(true);
-            open_pr(gh, cx, &l, s(args, "title"), s(args, "body"), draft)
+            open_pr(gh, cx, &l, s(args, "title"), s(args, "body"), draft).await
         }
     };
     if let Err(e) = &r {
@@ -694,8 +714,10 @@ async fn comment_tool(
     gh.agent_comment(&m, cx, t, body).await
 }
 
-/// `steve_github_open_pr`: a `gh_pr_open` decision; Steve pushes and opens after your yes.
-fn open_pr(
+/// `steve_github_open_pr`: pushes a non-default branch and opens a PR directly when workspace
+/// pre-authorization allows `public_repo_push` on a public repository; otherwise opens a
+/// `gh_pr_open` owner approval card.
+async fn open_pr(
     gh: &GitHub,
     cx: &McpCx,
     l: &Linked,
@@ -726,6 +748,92 @@ fn open_pr(
     }
     let body = body.trim();
     let ws = cx.ws.clone();
+    let policy = gh
+        .store()
+        .read(|c| steve_store::approval::policy(c, &ws))
+        .map_err(internal)?;
+    // Verify live repository visibility and default branch directly from GitHub API before
+    // considering public-repo pre-authorization (fail closed to the approval card if unavailable,
+    // private, or targeting the live default branch).
+    let public_repo = if policy.preauthorized.public_repo_push {
+        match gh.refresh_live_repo_visibility(&ws, r).await {
+            Ok((live_private, live_default_branch)) => {
+                !live_private && branch != live_default_branch
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %r.full_name,
+                    error = %err,
+                    "live repo visibility check failed; falling back to gh_pr_open approval card"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let verdict = policy
+        .preauthorized
+        .evaluate(BotActionKind::PushBranch { public_repo });
+    if verdict == PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PublicRepoPush) {
+        let ready = gh
+            .store()
+            .read(|c| {
+                if steve_store::item_repo::open_cycle(c, &ws, &l.item.id)?.is_none() {
+                    return Ok::<_, ApiError>(Err("The item cycle is already closed.".to_string()));
+                }
+                if steve_store::github::has_open_pr_from(c, &r.id, branch)? {
+                    return Ok(Err(format!(
+                        "A pull request from {branch} is already open."
+                    )));
+                }
+                if steve_store::decision_repo::open_for(c, &ws, PR_OPEN, &l.item.id)?.is_some() {
+                    return Ok(Err(
+                        "The user has not answered the earlier request to open a pull request yet."
+                            .to_string(),
+                    ));
+                }
+                Ok(Ok(()))
+            })
+            .map_err(internal)?;
+        ready?;
+        match gh
+            .preauthorized_push_and_open(
+                &ws,
+                &l.item.id,
+                l.item.cycle,
+                cx.session_id.as_deref(),
+                r,
+                branch,
+                &title,
+                body,
+                draft,
+            )
+            .await
+        {
+            Ok(pr) => {
+                let kind = if pr.draft { "draft PR" } else { "PR" };
+                return Ok(ToolOut {
+                    text: format!(
+                        "Pre-authorized (public_repo_push): pushed branch {branch} to {} and opened {kind} #{}: {}",
+                        r.full_name, pr.number, pr.url
+                    ),
+                    awaiting_approval: false,
+                });
+            }
+            Err(err) => {
+                if !err.pushed_and_traced {
+                    metrics::counter!(
+                        "steve_preauthorized_actions_total",
+                        "class" => PreauthorizedActionClass::PublicRepoPush.as_str(),
+                        "outcome" => "failed",
+                    )
+                    .increment(1);
+                }
+                return Err(format!("Failed to push branch and open PR: {}", err.fail));
+            }
+        }
+    }
     let draft_text = format!("{title}\n\n{body}");
     let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
         draft_text.as_bytes(),
@@ -787,6 +895,180 @@ fn open_pr(
         })
         .map_err(internal)?;
     opened?;
+    metrics::counter!(
+        "steve_preauthorized_actions_total",
+        "class" => PreauthorizedActionClass::PublicRepoPush.as_str(),
+        "outcome" => "approval_card",
+    )
+    .increment(1);
+    Ok(ToolOut {
+        text: format!("Approval requested. {END}"),
+        awaiting_approval: true,
+    })
+}
+
+/// `steve_github_merge_pr`: merges a ready pull request belonging to this item directly when its
+/// repository is a configured plugin store repository and workspace pre-authorization allows
+/// `plugin_repo_merge`; otherwise opens a `gh_pr_merge` owner approval card.
+async fn merge_pr(
+    gh: &GitHub,
+    cx: &McpCx,
+    l: &Linked,
+    number: Option<f64>,
+) -> Result<ToolOut, String> {
+    let ws = cx.ws.clone();
+    let requested: Option<i64> = match number {
+        None => None,
+        Some(n) if n.is_finite() && n.fract() == 0.0 && n >= 1.0 && n <= (i64::MAX as f64) => {
+            Some(n as i64)
+        }
+        Some(_) => {
+            return Err("MCP error -32602: expected positive integer at number".into());
+        }
+    };
+    // Strictly scope to pull requests belonging to the current item (never merge unrelated PRs).
+    let target: Option<(RepoRow, PrRow)> = match requested {
+        Some(n) => l
+            .prs
+            .iter()
+            .find(|(_, p)| p.number == n && p.item_id.as_deref() == Some(l.item.id.as_str()))
+            .map(|(r, p)| (r.clone(), p.clone())),
+        None => l
+            .prs
+            .iter()
+            .find(|(_, p)| p.state == "open" && p.item_id.as_deref() == Some(l.item.id.as_str()))
+            .map(|(r, p)| (r.clone(), p.clone())),
+    };
+    let Some((r, pr)) = target else {
+        return Err(match requested {
+            Some(n) => format!("No pull request #{n} is associated with this item."),
+            None => "This item has no open pull request to merge.".into(),
+        });
+    };
+    if !r.enabled {
+        return Err(format!(
+            "Repository {} is disabled; re-enable it before merging.",
+            r.full_name
+        ));
+    }
+    if !accept::merge_ready(&pr) {
+        return Err(format!(
+            "PR #{} ({}) is not ready to merge (must be open, non-draft, passing checks, no requested changes, and cleanly mergeable).",
+            pr.number, r.full_name
+        ));
+    }
+    let policy = gh
+        .store()
+        .read(|c| steve_store::approval::policy(c, &ws))
+        .map_err(internal)?;
+    let plugin_repo = gh.is_plugin_repo(&r.full_name);
+    let verdict = policy
+        .preauthorized
+        .evaluate(BotActionKind::MergePullRequest { plugin_repo });
+    if verdict == PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginRepoMerge)
+    {
+        match gh
+            .preauthorized_merge_pr(&ws, &l.item.id, cx.session_id.as_deref(), &r, &pr)
+            .await
+        {
+            Ok(sha) => {
+                return Ok(ToolOut {
+                    text: format!(
+                        "Pre-authorized (plugin_repo_merge): merged {} PR #{} ({})",
+                        r.full_name,
+                        pr.number,
+                        sha7(&sha)
+                    ),
+                    awaiting_approval: false,
+                });
+            }
+            Err(f) => {
+                metrics::counter!(
+                    "steve_preauthorized_actions_total",
+                    "class" => PreauthorizedActionClass::PluginRepoMerge.as_str(),
+                    "outcome" => "failed",
+                )
+                .increment(1);
+                return Err(format!("Failed to merge PR #{}: {f}", pr.number));
+            }
+        }
+    }
+    let requested_by = if cx.bot_id.is_empty() {
+        "bot".to_owned()
+    } else {
+        cx.bot_id.clone()
+    };
+    let opened = gh
+        .store()
+        .write(|tx| {
+            if steve_store::item_repo::open_cycle(tx, &ws, &l.item.id)?.is_none() {
+                return Ok(Err("The item cycle is already closed.".to_string()));
+            }
+            let Some(cur_pr) =
+                steve_store::github::pr_get(tx, &pr.id)?.filter(|p| p.workspace_id == ws)
+            else {
+                return Ok(Err("Pull request no longer exists.".to_string()));
+            };
+            if cur_pr.item_id.as_deref() != Some(l.item.id.as_str()) {
+                return Ok(Err(
+                    "Pull request is no longer associated with this item.".to_string(),
+                ));
+            }
+            if cur_pr.head_sha != pr.head_sha || !accept::merge_ready(&cur_pr) {
+                return Ok(Err(steve_i18n::t!("github.pr.new_commits")));
+            }
+            if let Some(existing) = steve_store::decision_repo::open_for(tx, &ws, PR_MERGE, &pr.id)?
+            {
+                if existing.draft == cur_pr.head_sha {
+                    return Ok(Err(
+                        "The user has not answered the earlier request to merge this pull request yet."
+                            .to_string(),
+                    ));
+                }
+                steve_store::DecisionRows(tx).settle(
+                    &existing.id,
+                    &json!({"reason": "pull_request_head_changed"}),
+                    steve_store::decision_repo::DecisionChange::Expire,
+                    None,
+                )?;
+            }
+            let settled = steve_store::decision_repo::settled_count(
+                tx,
+                &ws,
+                PR_MERGE,
+                &pr.id,
+                DecisionKind::Approve.code(),
+            )?;
+            steve_store::DecisionRows(tx).open(&NewDecision {
+                workspace_id: ws.clone(),
+                kind: DecisionKind::Approve.code().into(),
+                subject_type: PR_MERGE.into(),
+                subject_id: pr.id.clone(),
+                item_id: cur_pr.item_id.clone(),
+                session_id: cx.session_id.clone(),
+                question: String::new(),
+                draft: Some(cur_pr.head_sha.clone()),
+                options: Some(OPTIONS.map(String::from).to_vec()),
+                requested_by: requested_by.clone(),
+                question_template: Some(DecisionPrompt::MergePullRequest {
+                    number: cur_pr.number,
+                    repo: r.full_name.clone(),
+                }),
+                source: Some(steve_store::DecisionSource::Revision {
+                    revision: format!("pr_merge:{}:{}:{settled}", pr.id, cur_pr.head_sha),
+                }),
+                wait: None,
+            })?;
+            Ok::<_, ApiError>(Ok(()))
+        })
+        .map_err(internal)?;
+    opened?;
+    metrics::counter!(
+        "steve_preauthorized_actions_total",
+        "class" => PreauthorizedActionClass::PluginRepoMerge.as_str(),
+        "outcome" => "approval_card",
+    )
+    .increment(1);
     Ok(ToolOut {
         text: format!("Approval requested. {END}"),
         awaiting_approval: true,
@@ -1028,11 +1310,15 @@ mod tests {
     }
 
     #[test]
-    fn all_five_tools_are_listed() {
+    fn all_six_tools_are_listed() {
         let names: Vec<&str> = tools().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, [STATUS, CI_LOG, COMMENT, OPEN_PR, OPEN_ISSUE]);
+        assert_eq!(
+            names,
+            [STATUS, CI_LOG, COMMENT, OPEN_PR, MERGE_PR, OPEN_ISSUE]
+        );
         assert!(names.iter().all(|n| handles(n)));
         assert!(!handles("steve_update"));
+        assert!(!READ_ONLY.contains(&MERGE_PR));
         assert!(!READ_ONLY.contains(&OPEN_ISSUE));
     }
 }
