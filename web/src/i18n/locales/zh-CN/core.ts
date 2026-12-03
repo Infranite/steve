@@ -673,6 +673,8 @@ export default {
     draftNotSent: "尚未发送",
     originalMessage: "原消息",
     originalExcerpt: "原消息摘录",
+    expandOriginal: "展开完整原文",
+    collapseOriginal: "收起原文",
     noReplyDraft: "还没有回复草稿",
     replyHistory: "查看前面的对话",
     starredContact: "⭐ 星标联系人",

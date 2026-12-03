@@ -1,11 +1,13 @@
-/* Provider-aware "Open in <app>" button and menu label (./open-link.ts).
+/* Provider-aware "Open in <app>" button and menu label (./open-link.ts), plus primary
+ * "View conversation in Steve" jump links for channel decision cards.
  * Uses `provider` from the Hub's open-link contract; falls back to recognizing Feishu/Lark URLs
  * only when older payloads omit `open_provider`, and otherwise renders a generic source-app label. */
-import { ExternalLinkIcon } from "lucide-react"
+import { ExternalLinkIcon, MessagesSquareIcon } from "lucide-react"
 import { cn } from "cn"
 import { Button } from "@/components/ui/button"
 import { t as tr, useT } from "@/i18n"
 import { openable } from "@/channels/open-link"
+import { conversationMessageHref } from "@/channels/conversation-link"
 import { useQuery } from "@tanstack/react-query"
 import { api } from "@/api"
 import { qc, scopeKey } from "@/data/sync"
@@ -76,4 +78,42 @@ export function OpenInSourceApp({ url, provider, className, compact }: {
 export function MessageOpenInSourceApp({ message, provider, className }: { message?: string; provider?: string | null; className?: string }) {
   const { data } = useQuery({ queryKey: ["detail", scopeKey(), "open-url", message], queryFn: () => api.messageOpenUrl(message!), enabled: !!message, staleTime: 5 * 60_000 }, qc)
   return <OpenInSourceApp url={data?.url} provider={data?.provider ?? provider} className={className} />
+}
+
+/** Primary action link that opens a channel conversation inside Steve and anchors to the target message. */
+export function OpenInSteveConversation({ spaceId, messageId, className }: {
+  spaceId?: string | null
+  messageId?: string | null
+  className?: string
+}) {
+  const t = useT()
+  const trimmed = spaceId?.trim()
+  if (!trimmed) return null
+  const href = conversationMessageHref(trimmed, messageId)
+  return (
+    <Button size="xs" variant="outline" className={cn("shrink-0", className)} nativeButton={false}
+      render={<a href={href} />} data-open-in-steve data-open-in-steve-space={trimmed} data-open-in-steve-message={messageId || undefined}>
+      <MessagesSquareIcon /><span>{t("channels:word.openInSteve")}</span>
+    </Button>
+  )
+}
+
+/** Conversation jump actions on channel decision cards: primary Steve conversation link + secondary source-app link. */
+export function ChannelConversationLinks({ spaceId, messageId, openMessageId, openUrl, openProvider, className }: {
+  spaceId?: string | null
+  messageId?: string | null
+  openMessageId?: string
+  openUrl?: string | null
+  openProvider?: string | null
+  className?: string
+}) {
+  const secondary = openUrl
+    ? <OpenInSourceApp url={openUrl} provider={openProvider} />
+    : <MessageOpenInSourceApp message={openMessageId} provider={openProvider} />
+  return (
+    <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden", className)} data-channel-links>
+      <OpenInSteveConversation spaceId={spaceId} messageId={messageId} />
+      {secondary}
+    </div>
+  )
 }

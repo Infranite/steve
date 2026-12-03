@@ -19,7 +19,7 @@ import { createWebServerSupervisor, runBrowserSuite, TEST_LIMIT_MS } from "./sup
  * CI-measured per-test duration ceiling (seconds) for SMOKE.
  * Basis: GitHub Actions `ubuntu-22.04` (4 vCPU, jobs=4) run 46972381735 (every EXTENDED test measured
  * directly on CI; SMOKE promotion thresholds from run 46863113868).
- * Tests < 30 s on CI stay in SMOKE (73 tests, run in CI's `web` job);
+ * Tests < 30 s on CI stay in SMOKE (74 tests, run in CI's `web` job);
  * tests >= 30 s on CI move to EXTENDED (33 tests, packed across EXTENDED_SHARDS parallel runners using
  * deterministic LPT weighted bin-packing so shard totals stay within MAX_SHARD_IMBALANCE_S).
  */
@@ -49,6 +49,7 @@ export const SMOKE = Object.freeze([
   "connections-by-domain",
   "debug",
   "decision-ask-markdown",
+  "decision-im-context",
   "delivery-isolation",
   "delivery-offers",
   "devices",

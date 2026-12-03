@@ -7,7 +7,7 @@ import { Markdown } from "@/components/markdown"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon, SquareIcon } from "lucide-react"
-import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordPage, type SkipDetail } from "@/api/conversations"
+import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordBeforeCursor, type SkipDetail } from "@/api/conversations"
 import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
@@ -28,19 +28,30 @@ const RECORD_PAGE = 100, RECORD_KEEP = 500
 export const READ_EV = "steve-conversation-read"
 
 /** one IM conversation, its messages as the chat renders them plus what only IM turns have, and its full record (#243):
- *  every message of the chat you may see, newest page first, older pages on demand. Showing it moves your read marker. */
-export function useConversation(space: string | undefined) {
-  type Data = { badge: ConvBadge; msgs: Msg[]; raw: Map<string, ConvMessage>; records: ConvRecord[]; next: RecordPage["next"] }
+ *  every message of the chat you may see, newest page first (or centered around `focusMessage` when anchored from a
+ *  decision card), with older and newer pages on demand. Showing up to the newest end moves your read marker. */
+export function useConversation(space: string | undefined, focusMessage?: string) {
+  type Data = {
+    badge: ConvBadge
+    msgs: Msg[]
+    raw: Map<string, ConvMessage>
+    records: ConvRecord[]
+    next: RecordBeforeCursor | null
+    newer: RecordAfterCursor | null
+    aroundMissing: boolean
+    anchoredTo?: string
+  }
+  const focus = focusMessage?.trim() || undefined
   const workspace = st.workspace?.id, hub = hubBase()
   const scope = JSON.stringify([hub, workspace, space])
-  const [state, setState] = useState<{ scope: string; data?: Data | null; error: boolean; loading: boolean; older: boolean }>({ scope, error: false, loading: !!space, older: false })
+  const [state, setState] = useState<{ scope: string; data?: Data | null; error: boolean; loading: boolean; older: boolean; newer: boolean }>({ scope, error: false, loading: !!space, older: false, newer: false })
   const request = useRef(0), current = useRef(scope), kept = useRef(RECORD_PAGE), marked = useRef({ scope, at: 0 })
   current.current = scope
   /* what is on screen now, for a reload whose record failed */
   const shown = useRef<{ scope: string; data?: Data | null }>(state); shown.current = state
   const active = useCallback((id: number) => id === request.current && current.current === scope && st.workspace?.id === workspace && hubBase() === hub, [scope, workspace, hub])
   const markRead = useCallback((d: Data) => {
-    if (!space) return
+    if (!space || d.newer) return
     const at = shownUpTo(d.msgs, d.records)
     if (marked.current.scope !== scope) marked.current = { scope, at: 0 }
     if (!at || at <= marked.current.at) return
@@ -50,25 +61,39 @@ export function useConversation(space: string | undefined) {
   const load = useCallback(() => {
     const id = ++request.current
     if (!space) return
-    setState(old => ({ scope, data: old.scope === scope ? old.data : undefined, error: false, loading: true, older: false }))
+    setState(old => ({ scope, data: old.scope === scope ? old.data : undefined, error: false, loading: true, older: false, newer: false }))
     if (current.current !== scope) kept.current = RECORD_PAGE
     /* the record only adds to the conversation: when it fails, what was shown of it stays and the turns still load */
-    const record = conversationsApi.record(space, undefined, Math.min(RECORD_KEEP, kept.current)).then((r) => ({ ok: true as const, r }), () => ({ ok: false as const }))
+    const recordReq = focus
+      ? conversationsApi.recordAround(space, focus)
+      : conversationsApi.record(space, undefined, Math.min(RECORD_KEEP, kept.current))
+    const record = recordReq.then((r) => ({ ok: true as const, r }), () => ({ ok: false as const }))
     Promise.all([conversationsApi.messages(space), record]).then(([r, rec]) => {
       if (!active(id)) return
       const before = shown.current?.scope === scope ? shown.current.data : undefined
       const records = rec.ok ? rec.r?.records ?? [] : before?.records ?? []
       const next = rec.ok ? (rec.r?.has_more ? rec.r.next : null) : before?.next ?? null
-      const data: Data = { badge: r.conversation, msgs: r.messages.map(msgOf), raw: new Map(r.messages.map((m) => [m.id, m])), records, next }
-      setState({ scope, data, error: false, loading: false, older: false })
+      const newer = rec.ok ? (rec.r?.has_newer ? rec.r.newer ?? null : null) : before?.newer ?? null
+      const aroundMissing = !!focus && rec.ok && rec.r?.around_found === false
+      const data: Data = {
+        badge: r.conversation,
+        msgs: r.messages.map(msgOf),
+        raw: new Map(r.messages.map((m) => [m.id, m])),
+        records,
+        next,
+        newer,
+        aroundMissing,
+        anchoredTo: focus,
+      }
+      setState({ scope, data, error: false, loading: false, older: false, newer: false })
       markRead(data)
     }).catch((e) => {
       if (!active(id)) return
       // Other failures are retryable and retain the loaded messages.
-      if (e instanceof HubError && e.status === 404) setState({ scope, data: null, error: false, loading: false, older: false })
-      else setState(old => ({ scope, data: old.scope === scope ? old.data : undefined, error: true, loading: false, older: false }))
+      if (e instanceof HubError && e.status === 404) setState({ scope, data: null, error: false, loading: false, older: false, newer: false })
+      else setState(old => ({ scope, data: old.scope === scope ? old.data : undefined, error: true, loading: false, older: false, newer: false }))
     })
-  }, [space, scope, active, markRead])
+  }, [space, scope, focus, active, markRead])
   /** the page before the oldest record shown */
   const older = useCallback(() => {
     const d = state.scope === scope ? state.data : undefined
@@ -86,13 +111,47 @@ export function useConversation(space: string | undefined) {
       })
     }).catch(() => { if (active(id)) setState(old => ({ ...old, older: false })) })
   }, [space, scope, state, active])
+  /** the page after the newest record shown when viewing a historical anchored slice */
+  const loadNewer = useCallback(() => {
+    const d = state.scope === scope ? state.data : undefined
+    if (!space || !d?.newer || state.newer) return
+    const id = request.current
+    setState(old => ({ ...old, newer: true }))
+    conversationsApi.recordAfter(space, d.newer).then((rec) => {
+      if (!active(id)) return
+      let updatedForRead: Data | null = null
+      setState(old => {
+        if (old.scope !== scope || !old.data) return { ...old, newer: false }
+        const have = new Set(old.data.records.map((r) => r.id))
+        const records = [...old.data.records, ...(rec?.records ?? []).filter((r) => !have.has(r.id))]
+        const nextNewer = rec?.has_newer ? rec.newer ?? null : null
+        const nextData: Data = { ...old.data, records, newer: nextNewer }
+        if (!nextNewer) updatedForRead = nextData
+        return { ...old, newer: false, data: nextData }
+      })
+      if (updatedForRead) markRead(updatedForRead)
+    }).catch(() => { if (active(id)) setState(old => ({ ...old, newer: false })) })
+  }, [space, scope, state, active, markRead])
   useEffect(() => { load(); return () => { request.current++ } }, [load])
+  const liveReload = useCallback(() => {
+    if (shown.current?.scope === scope && shown.current.data?.newer) return
+    load()
+  }, [scope, load])
   /* a chat message's event names its space (`sp_…`), the conversation is `chan:sp_…` */
-  useHubEvents(["message", "chan_message"], load, 250, { filter: (e) =>
+  useHubEvents(["message", "chan_message"], liveReload, 250, { filter: (e) =>
     !!space && (e.type === "message" ? e.space === space : matchesSpace(e as { space_id?: string }, space.replace(/^chan:/, ""))) })
   // Hide the previous scope immediately, before the new effect starts its request.
   const mine = state.scope === scope
-  return { data: mine ? state.data : undefined, error: mine && state.error, loading: mine ? state.loading : !!space, reload: load, older, loadingOlder: mine && state.older }
+  return {
+    data: mine ? state.data : undefined,
+    error: mine && state.error,
+    loading: mine ? state.loading : !!space,
+    reload: load,
+    older,
+    loadingOlder: mine && state.older,
+    loadNewer,
+    loadingNewer: mine && state.newer,
+  }
 }
 
 /** The channel accounts you see, for the switcher and the list's filter. */
@@ -353,6 +412,24 @@ export function OlderRecords({ more, loading, onMore }: { more: boolean; loading
     <div className="-mb-4 flex min-h-5 justify-center type-footnote text-tertiary" data-record-older={loading ? "loading" : "more"}>
       {loading ? <span className="flex items-center gap-2"><LoaderIcon className="size-3.5 animate-spin" />{t("pages:chat.loadingOlder")}</span>
         : <button type="button" className="hover:text-foreground" onClick={onMore}>{t("thread:record.older")}</button>}
+    </div>
+  )
+}
+
+/** bottom of an anchored historical slice: load newer messages or jump back to the latest end */
+export function NewerRecords({ more, loading, onMore, onJumpLatest }: {
+  more: boolean; loading: boolean; onMore: () => void; onJumpLatest: () => void
+}) {
+  const t = useT()
+  if (!more) return null
+  return (
+    <div className="mt-5 flex flex-wrap items-center justify-center gap-2 type-footnote text-tertiary" data-record-newer={loading ? "loading" : "more"}>
+      {loading
+        ? <span className="flex items-center gap-2"><LoaderIcon className="size-3.5 animate-spin" />{t("thread:record.loadingNewer")}</span>
+        : <>
+          <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={onMore} data-record-newer-more>{t("thread:record.newer")}</Button>
+          <Button size="xs" variant="outline" onClick={onJumpLatest} data-jump-latest>{t("thread:record.jumpLatest")}</Button>
+        </>}
     </div>
   )
 }

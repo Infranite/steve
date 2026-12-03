@@ -13,6 +13,7 @@ export default {
     saveRules: "Save rules",
     rulesSaved: "Rules saved",
     feishu: "Feishu",
+    openInSteve: "View conversation in Steve",
     openInFeishu: "Open in Feishu",
     openInProvider: "Open in {{provider}}",
     openInSourceApp: "Open in source app",
