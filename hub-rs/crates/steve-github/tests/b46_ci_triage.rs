@@ -195,6 +195,43 @@ async fn settle_all(h: &H) {
     }
 }
 
+const TEST_CI_WORKFLOW_YAML: &str = r#"
+jobs:
+  web:
+    timeout-minutes: 20
+  rust-build-linux:
+    name: rust-build (ubuntu-22.04)
+    timeout-minutes: 45
+  rust-build-macos:
+    name: rust-build (macos-15)
+    timeout-minutes: 60
+  rust-test-linux:
+    name: rust-test (ubuntu-22.04, ${{ matrix.shard }}/${{ matrix.shards }})
+    needs: [rust-build-linux]
+    timeout-minutes: 45
+  rust-test-macos:
+    name: rust-test (macos-15, ${{ matrix.shard }}/${{ matrix.shards }})
+    needs: [rust-build-macos]
+    timeout-minutes: 45
+  rust-linux:
+    name: rust (ubuntu-22.04)
+    needs: [rust-build-linux, rust-test-linux]
+    timeout-minutes: 5
+  rust-macos:
+    name: rust (macos-15)
+    needs: [rust-build-macos, rust-test-macos]
+    timeout-minutes: 5
+  test:
+    name: CI gate
+    needs: [web, rust-build-linux, rust-build-macos, rust-test-linux, rust-test-macos, rust-linux, rust-macos]
+    timeout-minutes: 5
+"#;
+
+fn install_ci_workflow(h: &H, sha: &str) {
+    h.fake
+        .set_repo_file(REPO, sha, ".github/workflows/ci.yml", TEST_CI_WORKFLOW_YAML);
+}
+
 async fn emit_suite_completed(h: &H, sha: &str, branch: &str) {
     let payload = json!({
         "action": "completed",
@@ -364,7 +401,7 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     h.fake.set_check_annotations(
         job3,
         vec![json!({
-            "path": ".github/workflows/ci.yml",
+            "path": ".github",
             "annotation_level": "failure",
             "title": "",
             "message": "Failed to download action: HTTP status 618"
@@ -791,6 +828,7 @@ async fn b46_unacquired_macos_runner_with_ci_gate_is_suppressed_with_zero_cards(
     //    was skipped, Linux jobs succeeded, and `if: always()` `CI gate` exited 1 (`failure`).
     //    Must be treated as non-failure: ZERO proposal items and ZERO rerun cards!
     let sha1 = defaults::BASE_SHA;
+    install_ci_workflow(&h, sha1);
     let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
     h.fake.set_check_steps(web1, &["Checkout", "Run web"]);
     let mac1 = h
@@ -829,6 +867,7 @@ async fn b46_unacquired_macos_runner_with_ci_gate_is_suppressed_with_zero_cards(
             r.branches.insert("main".into(), sha2.into());
         }
     });
+    install_ci_workflow(&h, sha2);
     let web2 = h.fake.set_check(REPO, sha2, "web", Some("success"));
     h.fake.set_check_steps(web2, &["Run web"]);
     let mac2 = h
@@ -862,6 +901,7 @@ async fn b46_unacquired_macos_runner_with_ci_gate_is_suppressed_with_zero_cards(
             r.branches.insert("main".into(), sha3.into());
         }
     });
+    install_ci_workflow(&h, sha3);
     let web3 = h.fake.set_check(REPO, sha3, "web", Some("failure"));
     h.fake.set_check_steps(web3, &["Checkout", "npm run check"]);
     let mac3 = h
@@ -1337,12 +1377,13 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
         .set_branch_required_checks(REPO, "main", &["CI gate"]);
 
     // Repro / Issues #903 & #962: In GitHub Actions, a job that ran steps and exceeded
-    // `timeout-minutes` ends with `conclusion = "cancelled"`, non-empty `steps`, and a
-    // `"The job has exceeded the maximum execution time of 45m0s"` platform annotation, while
-    // `if: always()` `CI gate` fails and `workflow_run.conclusion` is `"failure"`.
+    // workflow `timeout-minutes` (45m) ends with `conclusion = "cancelled"`, non-empty `steps`,
+    // and elapsed runtime >= `timeout-minutes`, while `if: always()` `CI gate` fails and
+    // `workflow_run.conclusion` is `"failure"`.
     // Steve must include the timed-out job in `failed` alongside `CI gate` and classify it as
     // `Infrastructure` + `RerunFailedJobs` (opening 1 `gh_ci_rerun` card and 0 code-fix items).
     let sha1 = defaults::BASE_SHA;
+    install_ci_workflow(&h, sha1);
     let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
     h.fake.set_check_steps(web1, &["Checkout", "npm test"]);
     let hung1 = h.fake.set_check(
@@ -1353,15 +1394,7 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     );
     h.fake
         .set_check_steps(hung1, &["Set up job", "Checkout", "Run cargo test"]);
-    h.fake.set_check_annotations(
-        hung1,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 45m0s"
-        })],
-    );
+    h.fake.set_check_duration(hung1, 45 * 60 + 12);
     let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate1, &["Require every job"]);
     h.fake.set_check_annotations(
@@ -1440,16 +1473,12 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
             .and_then(|c| c.conclusion.as_deref()),
         Some("failure")
     );
-    assert!(
-        open[0]
-            .draft
-            .contains("The job has exceeded the maximum execution time of 45m0s"),
-        "raw proposal evidence must retain the timeout annotation: {}",
-        open[0].draft
-    );
+    let draft1: Value = serde_json::from_str(&open[0].draft).expect("draft JSON");
+    assert_eq!(draft1["infra_reasons"], json!(["job_timeout"]));
+    assert_eq!(draft1["suggested_action"], json!("rerun_failed_jobs"));
 
     // Mixed run: one unacquired macOS job (`steps = []`, `"not acquired by Runner"`) + one
-    // step-running timed-out/cancelled Linux job (`steps` non-empty) + failing `CI gate` ->
+    // step-running timed-out/cancelled Linux job (`steps` non-empty, 45m05s >= 45m) + failing `CI gate` ->
     // `scripts/rerun-unacquired.py` refuses unacquired-only, so Steve opens a 2nd `gh_ci_rerun`
     // card (`Infrastructure` / `RerunFailedJobs`) including `rust-test (ubuntu-22.04, 1/4)`.
     let sha2 = "dddddddddddddddddddddddddddddddddddddddd";
@@ -1458,6 +1487,7 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
             r.branches.insert("main".into(), sha2.into());
         }
     });
+    install_ci_workflow(&h, sha2);
     let mac2 = h
         .fake
         .set_check(REPO, sha2, "rust-build (macos-15)", Some("cancelled"));
@@ -1478,15 +1508,7 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     );
     h.fake
         .set_check_steps(hung2, &["Checkout", "Run cargo test"]);
-    h.fake.set_check_annotations(
-        hung2,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job running on runner GitHub Actions 19 has exceeded the maximum execution time of 45 minutes."
-        })],
-    );
+    h.fake.set_check_duration(hung2, 45 * 60 + 5);
     let gate2 = h.fake.set_check(REPO, sha2, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate2, &["Require every job"]);
     let run2 = h.fake.run_of(gate2).expect("run2");
@@ -1534,10 +1556,11 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
         .set_branch_required_checks(REPO, "main", &["CI gate"]);
 
     // 1) Out-of-order `check_run.completed` for `CI gate` ONLY (before `rust-test` is written to
-    //    `gh_checks`): `sync.rs` fetches `/actions/runs/{rid}/jobs?filter=latest` and the sibling
-    //    timeout annotation, includes `rust-test (ubuntu-22.04, 4/4)` in `failed`, classifies as
-    //    `Timeout` + `Investigate`, and deduplicates the subsequent `workflow_run.completed`.
+    //    `gh_checks`): `sync.rs` fetches `/actions/runs/{rid}/jobs?filter=latest` + workflow YAML
+    //    `timeout-minutes` (45m), includes `rust-test (ubuntu-22.04, 4/4)` in `failed`, classifies
+    //    as `Infrastructure` + `RerunFailedJobs`, and deduplicates the subsequent `workflow_run.completed`.
     let sha1 = defaults::BASE_SHA;
+    install_ci_workflow(&h, sha1);
     let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
     h.fake.set_check_steps(web1, &["Checkout", "npm test"]);
     let hung1 = h.fake.set_check(
@@ -1548,15 +1571,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     );
     h.fake
         .set_check_steps(hung1, &["Set up job", "Checkout", "Run cargo test"]);
-    h.fake.set_check_annotations(
-        hung1,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 45m0s"
-        })],
-    );
+    h.fake.set_check_duration(hung1, 45 * 60 + 10);
     let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate1, &["Require every job"]);
     let run1 = h.fake.run_of(gate1).expect("run1");
@@ -1605,11 +1620,8 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
         failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]
     );
-    assert!(
-        open[0]
-            .draft
-            .contains("The job has exceeded the maximum execution time of 45m0s")
-    );
+    let draft_ooo: Value = serde_json::from_str(&open[0].draft).expect("ooo draft");
+    assert_eq!(draft_ooo["infra_reasons"], json!(["job_timeout"]));
 
     // Subsequent `workflow_run.completed` produces the identical identity -> 0 duplicate cards.
     let wf1 = json!({
@@ -1651,6 +1663,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
             r.branches.insert("main".into(), sha2.into());
         }
     });
+    install_ci_workflow(&h, sha2);
     let web2 = h.fake.set_check(REPO, sha2, "web", Some("success"));
     h.fake.set_check_steps(web2, &["Checkout", "npm test"]);
     let hung2 = h.fake.set_check(
@@ -1661,15 +1674,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     );
     h.fake
         .set_check_steps(hung2, &["Set up job", "Checkout", "Run cargo test"]);
-    h.fake.set_check_annotations(
-        hung2,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 45m0s"
-        })],
-    );
+    h.fake.set_check_duration(hung2, 45 * 60 + 10);
     let run2 = h.fake.run_of(hung2).expect("run2");
     h.fake
         .set_run_state(run2, "completed", Some("cancelled"), 1);
@@ -1736,6 +1741,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
             r.branches.insert("main".into(), sha3.into());
         }
     });
+    install_ci_workflow(&h, sha3);
     let web3 = h.fake.set_check(REPO, sha3, "web", Some("failure"));
     h.fake.set_check_steps(web3, &["Checkout", "npm test"]);
     h.fake.set_check_annotations(
@@ -1755,15 +1761,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     );
     h.fake
         .set_check_steps(hung3, &["Set up job", "Checkout", "Run cargo test"]);
-    h.fake.set_check_annotations(
-        hung3,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 45m0s"
-        })],
-    );
+    h.fake.set_check_duration(hung3, 45 * 60 + 10);
     let gate3 = h.fake.set_check(REPO, sha3, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate3, &["Require every job"]);
     let run3 = h.fake.run_of(gate3).expect("run3");
@@ -1801,6 +1799,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     .await;
     assert_eq!(s, 200, "{c}");
     let pr_sha = "1212121212121212121212121212121212121212";
+    install_ci_workflow(&h, pr_sha);
     let pr_no = h
         .fake
         .open_pr(
@@ -1823,15 +1822,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     );
     h.fake
         .set_check_steps(pr_hung, &["Set up job", "Checkout", "Run cargo test"]);
-    h.fake.set_check_annotations(
-        pr_hung,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 45m0s"
-        })],
-    );
+    h.fake.set_check_duration(pr_hung, 45 * 60 + 10);
     let pr_gate = h.fake.set_check(REPO, pr_sha, "CI gate", Some("failure"));
     h.fake.set_check_steps(pr_gate, &["Require every job"]);
     let pr_run = h.fake.run_of(pr_gate).expect("pr_run");
@@ -1900,24 +1891,17 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     h.fake
         .set_branch_required_checks(REPO, "main", &["CI gate"]);
 
-    // 1) Self-hosted macOS `rust-build (macos-15)` cancelled due to 60m timeout + failing `CI gate`:
-    //    must open 1 `gh_ci_rerun` card (Infrastructure + RerunFailedJobs) naming both `CI gate`
-    //    and `rust-build (macos-15)`, and ZERO code-fix items.
+    // 1) Self-hosted macOS `rust-build (macos-15)` cancelled due to 60m timeout (60m53s elapsed) +
+    //    failing `CI gate`: opens 1 `gh_ci_rerun` card (Infrastructure + RerunFailedJobs) naming both
+    //    `CI gate` and `rust-build (macos-15)`, and ZERO code-fix items.
     let sha_to = defaults::BASE_SHA;
+    install_ci_workflow(&h, sha_to);
     let build_to = h
         .fake
         .set_check(REPO, sha_to, "rust-build (macos-15)", Some("cancelled"));
     h.fake
         .set_check_steps(build_to, &["Checkout", "Compile, archive Rust tests"]);
-    h.fake.set_check_annotations(
-        build_to,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 1h0m0s"
-        })],
-    );
+    h.fake.set_check_duration(build_to, 3653);
     let gate_to = h.fake.set_check(REPO, sha_to, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate_to, &["Require every job"]);
     let run_to = h.fake.run_of(gate_to).expect("run_to");
@@ -1954,6 +1938,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
             r.branches.insert("main".into(), sha_to_wf_cancelled.into());
         }
     });
+    install_ci_workflow(&h, sha_to_wf_cancelled);
     let build_to_wc = h.fake.set_check(
         REPO,
         sha_to_wf_cancelled,
@@ -1962,15 +1947,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     );
     h.fake
         .set_check_steps(build_to_wc, &["Checkout", "Compile, archive Rust tests"]);
-    h.fake.set_check_annotations(
-        build_to_wc,
-        vec![json!({
-            "path": ".github",
-            "annotation_level": "failure",
-            "title": "",
-            "message": "The job has exceeded the maximum execution time of 1h0m0s"
-        })],
-    );
+    h.fake.set_check_duration(build_to_wc, 3653);
     let gate_to_wc = h
         .fake
         .set_check(REPO, sha_to_wf_cancelled, "CI gate", Some("failure"));
@@ -2034,19 +2011,21 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
         vec!["CI gate", "rust-build (macos-15)"]
     );
 
-    // 2) Manual cancel on upstream `rust-build (macos-15)` + `if: always()` failing `CI gate`
-    //    (even when GitHub reports `workflow_run.conclusion = "failure"`): must open 0 cards!
+    // 2) Manual cancel on upstream `rust-build (macos-15)` (17m46s << 60m) + `if: always()` failing
+    //    `CI gate` (even when GitHub reports `workflow_run.conclusion = "failure"`): must open 0 cards!
     let sha_man = "2121212121212121212121212121212121212121";
     h.fake.with(|w| {
         if let Some(r) = w.repos.get_mut(REPO) {
             r.branches.insert("main".into(), sha_man.into());
         }
     });
+    install_ci_workflow(&h, sha_man);
     let build_man = h
         .fake
         .set_check(REPO, sha_man, "rust-build (macos-15)", Some("cancelled"));
     h.fake
         .set_check_steps(build_man, &["Checkout", "Compile, archive Rust tests"]);
+    h.fake.set_check_duration(build_man, 1066);
     h.fake.set_check_annotations(
         build_man,
         vec![json!({
@@ -2079,6 +2058,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
             r.branches.insert("main".into(), sha_code.into());
         }
     });
+    install_ci_workflow(&h, sha_code);
     let test_a1 = h
         .fake
         .set_check(REPO, sha_code, "rust-test (macos-15, 1/1)", Some("failure"));
@@ -2279,5 +2259,231 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
         h.flow_core.created().len(),
         2,
         "changed failed job set on the same head_sha must be distinguished as a separate proposal"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_structured_workflow_yaml_drives_timeout_step_timeout_and_custom_dag() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["All checks passed", "unit-suite"]);
+
+    let custom_yaml = r#"
+jobs:
+  compile-app:
+    timeout-minutes: 30
+  summary-checks:
+    needs: [compile-app]
+  unit-suite:
+    timeout-minutes: 15
+  final-gate:
+    name: All checks passed
+    needs: [compile-app, summary-checks, unit-suite]
+"#;
+    let default_timeout_yaml = r#"
+jobs:
+  slow-job:
+    runs-on: ubuntu-latest
+  final-gate:
+    name: All checks passed
+    needs: [slow-job]
+"#;
+
+    // 1) Custom workflow YAML `.github/workflows/verify.yml`: `compile-app` cancelled at 30m15s with
+    //    ZERO annotations -> opens 1 `gh_ci_rerun` card (`Infrastructure` + `RerunFailedJobs`).
+    let sha1 = defaults::BASE_SHA;
+    h.fake
+        .set_repo_file(REPO, sha1, ".github/workflows/verify.yml", custom_yaml);
+    let c1 = h
+        .fake
+        .set_check(REPO, sha1, "compile-app", Some("cancelled"));
+    h.fake.set_check_steps(c1, &["Checkout", "Build"]);
+    h.fake.set_check_duration(c1, 30 * 60 + 15);
+    let g1 = h
+        .fake
+        .set_check(REPO, sha1, "All checks passed", Some("failure"));
+    h.fake.set_check_steps(g1, &["Verify"]);
+    let r1 = h.fake.run_of(g1).expect("r1");
+    h.fake
+        .set_run_workflow_path(r1, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r1, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha1, "main").await;
+
+    assert!(h.flow_core.created().is_empty());
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: f1,
+        category: cat1,
+        suggested_action: act1,
+        ..
+    }) = &open[0].question_template
+    else {
+        panic!("expected CiFailureProposal");
+    };
+    assert_eq!(*cat1, CiFailureCategory::Infrastructure);
+    assert_eq!(*act1, CiSuggestedAction::RerunFailedJobs);
+    assert_eq!(
+        f1.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["All checks passed", "compile-app"]
+    );
+
+    // 2) B1 + B2 + B3 end-to-end: `compile-app` cancelled at only 12m00s (< 30m) EVEN WITH a
+    //    misleading `"has exceeded the maximum execution time of 30m0s"` annotation + downstream
+    //    cancelled `summary-checks` (`needs: [compile-app]`) + failing `All checks passed` ->
+    //    suppressed completely (still 1 card, 0 items)!
+    let sha2 = "4141414141414141414141414141414141414141";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    h.fake
+        .set_repo_file(REPO, sha2, ".github/workflows/verify.yml", custom_yaml);
+    let c2 = h
+        .fake
+        .set_check(REPO, sha2, "compile-app", Some("cancelled"));
+    h.fake.set_check_steps(c2, &["Checkout", "Build"]);
+    h.fake.set_check_duration(c2, 12 * 60);
+    h.fake.set_check_annotations(
+        c2,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 30m0s"
+        })],
+    );
+    let s2 = h
+        .fake
+        .set_check(REPO, sha2, "summary-checks", Some("cancelled"));
+    h.fake.set_check_steps(s2, &["Summarize"]);
+    let g2 = h
+        .fake
+        .set_check(REPO, sha2, "All checks passed", Some("failure"));
+    h.fake.set_check_steps(g2, &["Verify"]);
+    let r2 = h.fake.run_of(g2).expect("r2");
+    h.fake
+        .set_run_workflow_path(r2, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r2, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha2, "main").await;
+
+    assert!(
+        h.flow_core.created().is_empty(),
+        "manual cancel with misleading timeout phrase + downstream cancelled aggregator must suppress"
+    );
+    assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 1);
+
+    // 3) B2 timestamp-fallback removal end-to-end: independent required check `unit-suite`
+    //    (`needs: []`) started AFTER unrelated cancelled `compile-app` completed and failed ->
+    //    MUST NOT be suppressed; opens 1 code-fix proposal item!
+    let sha3 = "4242424242424242424242424242424242424242";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha3.into());
+        }
+    });
+    h.fake
+        .set_repo_file(REPO, sha3, ".github/workflows/verify.yml", custom_yaml);
+    let base_t = 1_793_448_000;
+    let c3 = h
+        .fake
+        .set_check(REPO, sha3, "compile-app", Some("cancelled"));
+    h.fake.set_check_steps(c3, &["Checkout"]);
+    h.fake.set_check_times(c3, base_t, Some(base_t + 300));
+    let u3 = h.fake.set_check(REPO, sha3, "unit-suite", Some("failure"));
+    h.fake.set_check_steps(u3, &["Run unit tests"]);
+    h.fake.set_check_times(u3, base_t + 400, Some(base_t + 500));
+    h.fake.set_check_annotations(
+        u3,
+        vec![json!({
+            "path": "src/lib.rs",
+            "annotation_level": "failure",
+            "title": "test failed",
+            "message": "assertion failed"
+        })],
+    );
+    let r3 = h.fake.run_of(u3).expect("r3");
+    h.fake
+        .set_run_workflow_path(r3, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r3, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha3, "main").await;
+
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "independent failing check starting after cancelled job must NEVER be suppressed"
+    );
+
+    // 4) SF2 end-to-end: step-level `conclusion = "timed_out"` at 5m (< 30m job timeout) with zero
+    //    annotations -> opens 2nd `gh_ci_rerun` card!
+    let sha4 = "4343434343434343434343434343434343434343";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha4.into());
+        }
+    });
+    h.fake
+        .set_repo_file(REPO, sha4, ".github/workflows/verify.yml", custom_yaml);
+    let c4 = h
+        .fake
+        .set_check(REPO, sha4, "compile-app", Some("cancelled"));
+    h.fake
+        .set_check_steps_with_conclusions(c4, &[("Checkout", "success"), ("Smoke", "timed_out")]);
+    h.fake.set_check_duration(c4, 300);
+    let g4 = h
+        .fake
+        .set_check(REPO, sha4, "All checks passed", Some("failure"));
+    h.fake.set_check_steps(g4, &["Verify"]);
+    let r4 = h.fake.run_of(g4).expect("r4");
+    h.fake
+        .set_run_workflow_path(r4, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r4, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha4, "main").await;
+
+    let open4 = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(
+        open4.len(),
+        2,
+        "step-level timed_out must open a rerun card"
+    );
+
+    // 5) Default omitted `timeout-minutes` (360m): `.github/workflows/default-timeout.yml`
+    //    cancelled at 360m + 2s -> opens 3rd `gh_ci_rerun` card!
+    let sha5 = "4444444444444444444444444444444444444444";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha5.into());
+        }
+    });
+    h.fake.set_repo_file(
+        REPO,
+        sha5,
+        ".github/workflows/default-timeout.yml",
+        default_timeout_yaml,
+    );
+    let c5 = h.fake.set_check(REPO, sha5, "slow-job", Some("cancelled"));
+    h.fake.set_check_steps(c5, &["Run long test"]);
+    h.fake.set_check_duration(c5, 360 * 60 + 2);
+    let g5 = h
+        .fake
+        .set_check(REPO, sha5, "All checks passed", Some("failure"));
+    h.fake.set_check_steps(g5, &["Verify"]);
+    let r5 = h.fake.run_of(g5).expect("r5");
+    h.fake
+        .set_run_workflow_path(r5, ".github/workflows/default-timeout.yml");
+    h.fake.set_run_state(r5, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha5, "main").await;
+
+    let open5 = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(
+        open5.len(),
+        3,
+        "default omitted 360m timeout-minutes must classify elapsed >= 360m as timeout rerun"
+    );
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "step-timeout and default-360m timeout must not open code-fix items"
     );
 }

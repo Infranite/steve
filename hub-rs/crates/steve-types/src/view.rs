@@ -597,6 +597,9 @@ impl CiFailureIdentity {
 impl DecisionPrompt {
     /// Canonical structured deduplication identity `(repo, head_sha, sorted failed job names)`
     /// for a [`DecisionPrompt::CiFailureProposal`].
+    ///
+    /// Returns `None` when `repo` or the normalized failed job list is empty so proposals without
+    /// concrete failed jobs never collide under an empty identity.
     pub fn ci_failure_identity(&self) -> Option<CiFailureIdentity> {
         let Self::CiFailureProposal {
             repo,
@@ -621,6 +624,9 @@ impl DecisionPrompt {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        if repo_norm.is_empty() || failed_jobs.is_empty() {
+            return None;
+        }
         Some(CiFailureIdentity {
             repo: repo_norm,
             head_sha: sha_norm,
@@ -1043,5 +1049,37 @@ mod tests {
         );
         assert_ne!(d1.ci_failure_identity(), d2.ci_failure_identity());
         assert_ne!(d1.ci_failure_dedupe_key(), d2.ci_failure_dedupe_key());
+
+        let empty_jobs = proposal(
+            "acme/repo",
+            Some("abc"),
+            &[],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(empty_jobs.ci_failure_identity(), None);
+        assert_eq!(empty_jobs.ci_failure_dedupe_key(), None);
+        assert_eq!(empty_jobs.merge_ci_failure(&p1), None);
+
+        let blank_jobs = proposal(
+            "acme/repo",
+            Some("abc"),
+            &["  ", ""],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(blank_jobs.ci_failure_identity(), None);
+
+        let blank_repo = proposal(
+            "   ",
+            Some("abc"),
+            &["build"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(blank_repo.ci_failure_identity(), None);
     }
 }

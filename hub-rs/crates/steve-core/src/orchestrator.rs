@@ -2251,19 +2251,33 @@ impl Tx<'_> {
                     steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
                     let merged_draft =
                         merge_ci_proposal_draft(&open.draft, &escalated_draft, &merged_prompt);
-                    steve_store::DecisionRows(w).update_template_and_draft(
+                    let updated = steve_store::DecisionRows(w).update_template_and_draft(
                         &open.id,
                         &merged_prompt,
                         &merged_draft,
                         &open.options,
                     )?;
+                    if updated {
+                        metrics::counter!(
+                            "steve_github_ci_dedupe_total",
+                            "subject" => "item",
+                            "outcome" => "merged"
+                        )
+                        .increment(1);
+                        return Ok(CreateItemTxOutcome::MergedOpen(item_id));
+                    }
+                    tracing::warn!(
+                        decision_id = %open.id,
+                        item_id = %item_id,
+                        ws,
+                        "ci failure item proposal merge skipped: decision no longer open"
+                    );
                     metrics::counter!(
                         "steve_github_ci_dedupe_total",
                         "subject" => "item",
-                        "outcome" => "merged"
+                        "outcome" => "skipped_not_open"
                     )
                     .increment(1);
-                    return Ok(CreateItemTxOutcome::MergedOpen(item_id));
                 }
                 if let Some(settled) = matching.iter().find(|d| {
                     matches!(
