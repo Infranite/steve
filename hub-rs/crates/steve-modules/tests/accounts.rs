@@ -895,9 +895,27 @@ async fn cards_keep_only_the_last_four_digits() {
     let a = fixtures::sole_handle(t.store()).unwrap();
     let (h, d) = (a.0, a.1);
     assert_eq!((h.as_str(), d.as_str()), ("card:4821:bank", "•••• 4821"));
-    // the full number is nowhere in the database
+    // The full card number (in any formatting) and its non-last-4 digit runs must never appear
+    // anywhere in the database (accounts, handles, audit, revisions). Check 8+ digit runs and
+    // spaced/hyphenated pairs rather than an isolated 4-digit fragment that can collide with
+    // generated IDs or timestamps.
     let dump = fixtures::account_storage_text(t.store()).unwrap();
-    assert!(!dump.contains("6225") && !dump.contains("88123456"));
+    for forbidden in [
+        "6225881234564821",
+        "6225 8812 3456 4821",
+        "6225-8812-3456-4821",
+        "62258812",
+        "88123456",
+        "34564821",
+        "6225 8812",
+        "8812 3456",
+        "3456 4821",
+    ] {
+        assert!(
+            !dump.contains(forbidden),
+            "card number fragment {forbidden:?} leaked into account storage dump: {dump}"
+        );
+    }
     let (s, _) = req(
         &r,
         &me(),

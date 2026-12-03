@@ -383,9 +383,16 @@ jobs:
       CARGO_PROFILE_TEST_STRIP: 'symbols'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # `actions/setup-python@v5` unconditionally hardcodes `/Users/runner/hostedtoolcache` on macOS
+      # and invokes `sudo installer -pkg ... -target /`; hosted macOS uses it, while self-hosted
+      # macOS selects a verified local Python 3.13+ interpreter without sudo or system writes.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         with:
           python-version: '3.13'
+      - name: Select local Python 3.13+ on self-hosted macOS runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
+        run: sh scripts/setup-self-hosted-python.sh
       # The `scripts` job's checks, on macOS, before compiling: they need nothing built and fail within a minute.
       - name: Boundary and release scripts (macOS)
         run: sh scripts/ci-script-checks.sh
@@ -676,12 +683,19 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         with:
           python-version: '3.13'
+      - name: Select local Python 3.13+ on self-hosted macOS runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
+        run: sh scripts/setup-self-hosted-python.sh
       - name: Free unused disk space on hosted macOS runner
         if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         run: python3 scripts/free-hosted-macos-disk.py
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          AGENT_TOOLSDIRECTORY: ${{ runner.tool_cache }}
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec

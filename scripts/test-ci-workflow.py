@@ -637,6 +637,64 @@ class CiWorkflowTests(unittest.TestCase):
         gate = extract_job_block(self.text, "test")
         self.assertNotIn("macos-watchdog", gate)
 
+    def test_self_hosted_macos_uses_local_python_and_runner_tool_cache_for_node(self):
+        script_checks = (CI_WORKFLOW.parents[2] / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/test-setup-self-hosted-python.py", script_checks)
+
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        cases = (
+            ("ci.yml", self.text, "rust-build-macos", CI_WORKFLOW,
+             "needs.rust-plan.outputs.macos_self_hosted != 'true'",
+             "needs.rust-plan.outputs.macos_self_hosted == 'true'"),
+            ("ci.yml", self.text, "rust-test-macos", CI_WORKFLOW,
+             "needs.rust-plan.outputs.macos_self_hosted != 'true'",
+             "needs.rust-plan.outputs.macos_self_hosted == 'true'"),
+            ("release.yml", release_text, "build", RELEASE_WORKFLOW,
+             "!matrix.self_hosted",
+             "matrix.self_hosted"),
+        )
+        for wf_label, wf_text, job_name, wf_path, hosted_cond, self_hosted_cond in cases:
+            with self.subTest(workflow=wf_label, job=job_name):
+                body = extract_job_block(wf_text, job_name, wf_path)
+                # `actions/setup-python@v5` hardcodes `/Users/runner/hostedtoolcache` and runs `sudo installer`
+                # on macOS, so every self-hosted-capable job must skip it on self-hosted macOS and invoke
+                # `scripts/setup-self-hosted-python.sh` instead.
+                self.assertRegex(
+                    body,
+                    rf"(?m)^      - uses: actions/setup-python@[0-9a-f]+ # v5\n"
+                    rf"        if: \$\{{\{{ {re.escape(hosted_cond)} \}}\}}\n"
+                    rf"        with:\n"
+                    rf"          python-version: '3\.13'$",
+                    f"{wf_label} `{job_name}` must skip actions/setup-python on self-hosted macOS",
+                )
+                self.assertRegex(
+                    body,
+                    rf"(?m)^      - name: Select local Python 3\.13\+ on self-hosted macOS runner\n"
+                    rf"        if: \$\{{\{{ {re.escape(self_hosted_cond)} \}}\}}\n"
+                    rf"        run: sh scripts/setup-self-hosted-python\.sh$",
+                    f"{wf_label} `{job_name}` must select verified local Python 3.13+ on self-hosted macOS",
+                )
+
+        # `rust-test-macos` runs `actions/setup-node`, which extracts tarballs without sudo into
+        # `RUNNER_TOOL_CACHE`; pin both toolcache env vars to `${{ runner.tool_cache }}`.
+        test_macos = extract_job_block(self.text, "rust-test-macos")
+        self.assertRegex(
+            test_macos,
+            r"(?m)^      - uses: actions/setup-node@[0-9a-f]+ # v4\n"
+            r"        env:\n"
+            r"          RUNNER_TOOL_CACHE: \$\{\{ runner\.tool_cache \}\}\n"
+            r"          AGENT_TOOLSDIRECTORY: \$\{\{ runner\.tool_cache \}\}\n"
+            r"        with:\n"
+            r"          node-version: '24'$",
+        )
+
+        # `rust-macos` runs on Ubuntu and `apple` stays on hosted `macos-15`; neither runs on self-hosted macOS.
+        self.assertIn("runs-on: ubuntu-22.04", extract_job_block(self.text, "rust-macos"))
+        apple = extract_job_block(self.text, "apple")
+        self.assertIn("runs-on: macos-15", apple)
+        self.assertNotIn("actions/setup-python", apple)
+        self.assertNotIn("actions/setup-node", apple)
+
     def _assert_watchdog_timeout_exceeds_max_runtime(self, watchdog_body, default_max_runtime_s, label):
         timeout_match = re.search(r"^\s+timeout-minutes:\s*(\d+)\b", watchdog_body, re.MULTILINE)
         self.assertIsNotNone(timeout_match, f"timeout-minutes missing in {label} macos-watchdog")
