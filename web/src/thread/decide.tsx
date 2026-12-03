@@ -13,9 +13,10 @@ import { Input } from "@/components/ui/input"
 import { TextArea } from "@/components/affect/text-area-clean"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { OutContext } from "@/channels/out-context"
+import { targetConversationMessage } from "@/channels/conversation-link"
 import { handoffContent } from "@/channels/handoff-content"
 import { HandoffPreview, ReplyDraft } from "@/channels/reply-preview"
-import { MessageOpenInSourceApp } from "@/channels/open-in-app"
+import { ChannelConversationLinks } from "@/channels/open-in-app"
 import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
@@ -90,12 +91,37 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
   </span>
 }
 
+/** Outbound context + primary Steve conversation jump + secondary source-app link, sharing one context read. */
+function ChannelDetailContext({ w }: { w: Wait }) {
+  const [ctx, setCtx] = useState<ROutContext | "loading" | "unavailable">(() => (w.subjectId ? "loading" : "unavailable"))
+  useEffect(() => {
+    if (!w.subjectId) { setCtx("unavailable"); return }
+    let live = true
+    setCtx("loading")
+    outContext(w.subjectId).then((x) => { if (live) setCtx(x) }, () => { if (live) setCtx("unavailable") })
+    return () => { live = false }
+  }, [w.subjectId])
+  const ready = typeof ctx === "object" ? ctx : null
+  return <>
+    <OutContext context={ctx} />
+    <ChannelConversationLinks
+      spaceId={ready?.space.id ?? w.space}
+      messageId={targetConversationMessage(ready, w.subjectId)}
+      openMessageId={w.subjectId}
+      openUrl={ready?.open_url}
+      openProvider={ready?.open_provider}
+    />
+  </>
+}
+
 /** what the question is about: the conversation a reply goes to, the draft, the agent still working */
-function Detail({ w, extra, reply = false }: { w: Wait; extra?: ReactNode; reply?: boolean }) {
+function Detail({ w, extra, reply = false, ownChannelLinks = false }: { w: Wait; extra?: ReactNode; reply?: boolean; ownChannelLinks?: boolean }) {
   const t = useT()
   return <>
-    {w.subject === "chan_message" && (w.type === "approve" || w.type === "fail") && <OutContext id={w.subjectId} />}
-    {w.subject === "chan_message" && <MessageOpenInSourceApp message={w.subjectId} className="-ml-2 self-start" />}
+    {w.subject === "chan_message" && (w.type === "approve" || w.type === "fail") && <ChannelDetailContext w={w} />}
+    {w.subject === "chan_message" && w.type !== "approve" && w.type !== "fail" && !ownChannelLinks && (
+      <ChannelConversationLinks spaceId={w.space} messageId={w.subjectId} openMessageId={w.subjectId} />
+    )}
     {w.subject === "session_start" && w.subjectId && <Button variant="outline" size="sm" data-session-config={w.subjectId} onClick={() => { const id = w.subjectId; if (id) void import("@/manage").then(({ editBot }) => editBot(id)) }}>{t("core:card.fixBotConfig")}</Button>}
     {/* the draft's headings are text: a "## 交付" never outranks the question above it */}
     {w.prompt?.code === "ci_failure_proposal"
@@ -351,7 +377,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     const words = (WORDS_OPTIONS[w.subject] ?? []).find((o) => w.options.includes(o)), withWords = WITH_WORDS[w.subject] ?? []
     const [head, ...rest] = w.q.split("\n")
     const channel = w.subject === "chan_message"
-    const detail = <Detail w={{ ...w, draft: undefined }} extra={channel ? <HandoffPreview key={w.decision} question={w.q} draft={w.draft} /> : <>
+    const detail = <Detail w={{ ...w, draft: undefined }} ownChannelLinks={channel} extra={channel ? <HandoffPreview key={w.decision} question={w.q} draft={w.draft} subjectId={w.subjectId} spaceId={w.space} /> : <>
       {rest.length > 0 && <div className="whitespace-pre-line type-footnote text-muted-foreground" data-card-context>{rest.join("\n")}</div>}
       {w.draft && <div className="flex flex-col gap-1" data-card-draft><span className="type-footnote text-muted-foreground">{tr("core:card.candidateDraft")}</span><div className="break-words whitespace-pre-line">{w.draft}</div></div>}
     </>} />
@@ -409,7 +435,7 @@ export function ChannelApproval({ i, w, showItem }: { i: Item; w: Wait; showItem
   const busy = busyOf(w) && !channelAnswer(w)
   const risk: ApprovalRisk = ready?.space.external ? "high" : ready?.as_you ? "medium" : "low"
   return <ApprovalCard
-    className="steve-ap anim-in"
+    className="steve-ap steve-ap-channel anim-in"
     icon={<SendIcon className="size-4" />}
     risk={ready ? risk : undefined}
     title={w.q}
@@ -418,7 +444,13 @@ export function ChannelApproval({ i, w, showItem }: { i: Item; w: Wait; showItem
     preview={<div className="flex min-w-0 flex-col gap-2">
       {w.escalated && <div><Pill tone="attention" data-draft-escalated>{t("channels:reply.escalated")}</Pill></div>}
       <OutContext context={ctx} />
-      <MessageOpenInSourceApp message={w.subjectId} provider={ready?.open_provider} className="-ml-2 self-start" />
+      <ChannelConversationLinks
+        spaceId={ready?.space.id ?? w.space}
+        messageId={targetConversationMessage(ready, w.subjectId)}
+        openMessageId={w.subjectId}
+        openUrl={ready?.open_url}
+        openProvider={ready?.open_provider}
+      />
       {w.busy && <div role="status" className="flex items-center gap-1.5 type-footnote text-muted-foreground" data-agent-busy><span className="size-1.5 rounded-full bg-blue dot-running" aria-hidden />{t("core:card.agentBusy")}</div>}
       {st.pendingActions.has("decision:" + w.decision) && !channelAnswer(w) && <div role="status" className="type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}
     </div>}

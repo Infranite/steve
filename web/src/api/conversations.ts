@@ -47,7 +47,18 @@ export type Handling = { state: HandlingState; label: string; reason: string; er
 /** one message of a channel conversation's record: received ones say what Steve did with them, sent ones their send state;
  *  `turn`: the conversation message that already shows it */
 export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null } }
-export type RecordPage = { records: ConvRecord[]; has_more: boolean; next: { before: number; before_id: string } | null }
+export type RecordBeforeCursor = { before: number; before_id: string }
+export type RecordAfterCursor = { after: number; after_id: string }
+export type RecordAroundFallback = "missing" | "purged"
+export type RecordPage = {
+  records: ConvRecord[]
+  has_more: boolean
+  next: RecordBeforeCursor | null
+  has_newer?: boolean
+  newer?: RecordAfterCursor | null
+  around_found?: boolean
+  around_reason?: RecordAroundFallback | null
+}
 /** an entry of the channel switcher: a channel account you see and how many of its conversations have new messages */
 export type ChannelEntry = { connection: string; name: string; provider: string; mode: "bot" | "self"; status: string; conversations: number; unread: number }
 
@@ -62,7 +73,11 @@ export const conversationsApi = {
   /** the channel switcher */
   channels: () => modReq<{ channels: ChannelEntry[] }>("GET", "/conversations/channels").then((r) => r.channels),
   /** a page of the record, oldest first */
-  record: (space: string, before?: RecordPage["next"], limit = 100) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?limit=${limit}${before ? `&before=${before.before}&before_id=${e(before.before_id)}` : ""}`),
+  record: (space: string, before?: RecordBeforeCursor | null, limit = 100) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?limit=${limit}${before ? `&before=${before.before}&before_id=${e(before.before_id)}` : ""}`),
+  /** a context window of the record centered on a specific message, oldest first */
+  recordAround: (space: string, messageId: string, limit?: number) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?around=${e(messageId)}${limit ? `&limit=${limit}` : ""}`),
+  /** a newer page of the record strictly after the given cursor, oldest first */
+  recordAfter: (space: string, after: RecordAfterCursor, limit = 100) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?limit=${limit}&after=${after.after}&after_id=${e(after.after_id)}`),
   read: (space: string, at: number) => modReq("POST", `/conversations/${e(space)}/read`, { at }),
   stop: (space: string, body?: { turn?: string; message_id?: string }) => modReq<StopConversationRes>("POST", `/conversations/${e(space)}/stop`, body ?? {}),
   preference: (space: string, closed: boolean) => modReq("PATCH", `/conversations/${e(space)}/preferences`, { closed }),

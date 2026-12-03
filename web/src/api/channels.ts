@@ -229,6 +229,7 @@ export type SendRecoveryInfo = {
 export const sendAuthorizationUrl = (id: string) => "/api/chan-messages/" + e(id) + "/authorization"
 export const sendAuthorization = (id: string) => modReq<Proposal>("POST", sendAuthorizationUrl(id).slice(4), {})
 export type ROutContext = {
+  direction?: "in" | "out"
   space: { id: string; name: string; kind: string; external: boolean; member_count?: number }
   recipient?: { space_id: string; space_name: string; kind: string; member_count: number; has_external: boolean; reply_to_sender?: string | null }
   speaker?: { as_you: boolean; mode: "self" | "bot" | string; name: string }
@@ -240,6 +241,6 @@ export type ROutContext = {
   open_url?: string | null
   open_provider?: string | null
   reply_to: { id: string; sender: string; text: string | null; at: number } | null
-  before: { sender: string; text: string | null; at: number }[]
+  before: { id?: string; sender: string; text: string | null; at: number }[]
 }
 export const outContext = (id: string) => get<ROutContext>(`/chan-messages/${e(id)}/context`)

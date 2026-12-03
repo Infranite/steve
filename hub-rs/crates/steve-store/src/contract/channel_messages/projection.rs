@@ -102,6 +102,15 @@ pub fn get(r: &mut impl Read, id: &str) -> Result<Option<Message>> {
     r.one(select().and_where(Expr::col(("m", "id")).eq(id)), decode)
 }
 
+pub fn get_in_space(r: &mut impl Read, space: &str, id: &str) -> Result<Option<Message>> {
+    r.one(
+        select()
+            .and_where(Expr::col(("m", "space_id")).eq(space))
+            .and_where(Expr::col(("m", "id")).eq(id)),
+        decode,
+    )
+}
+
 pub fn page(
     r: &mut impl Read,
     space: &str,
@@ -127,6 +136,29 @@ pub fn page(
         None => {}
     }
     q.order_by_columns([(("m", "created"), Order::Desc), (("m", "id"), Order::Desc)])
+        .limit(limit);
+    r.all(&q, decode)
+}
+
+/// Messages strictly after `(after_time, after_id)` in `space`, oldest first.
+pub fn page_after(
+    r: &mut impl Read,
+    space: &str,
+    after_time: i64,
+    after_id: &str,
+    limit: u64,
+) -> Result<Vec<Message>> {
+    let mut q = select();
+    let created = Expr::col(("m", "created"));
+    let id = Expr::col(("m", "id"));
+    q.and_where(Expr::col(("m", "space_id")).eq(space));
+    q.and_where(
+        created
+            .clone()
+            .gt(after_time)
+            .or(created.eq(after_time).and(id.gt(after_id))),
+    );
+    q.order_by_columns([(("m", "created"), Order::Asc), (("m", "id"), Order::Asc)])
         .limit(limit);
     r.all(&q, decode)
 }

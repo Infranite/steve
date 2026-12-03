@@ -34,6 +34,10 @@ use crate::{ChannelResult, Channels, messages, spaces};
 pub const RECORD_PAGE: usize = 100;
 /// The most messages one record request may ask for.
 pub const RECORD_MAX: usize = 500;
+/// Context messages loaded before the anchored message for `around` lookups when no `limit` is set.
+pub const RECORD_AROUND_BEFORE: usize = 15;
+/// Context messages loaded after the anchored message for `around` lookups when no `limit` is set.
+pub const RECORD_AROUND_AFTER: usize = 15;
 /// How far back a message still counts as new: a space never opened in 对话 does not count its
 /// whole history.
 pub const UNREAD_HORIZON_MS: i64 = 7 * 24 * 3_600_000;
@@ -196,12 +200,17 @@ pub fn handling(f: &Facts) -> Handling {
     Handling::None
 }
 
-/// `GET /conversations/:space/record`: before the message `(before, before_id)`; `limit` messages
-/// (default [`RECORD_PAGE`], at most [`RECORD_MAX`]).
+/// `GET /conversations/:space/record`:
+/// - default / `before`+`before_id`: up to `limit` messages strictly before `(before, before_id)`, oldest first;
+/// - `after`+`after_id`: up to `limit` messages strictly after `(after, after_id)`, oldest first;
+/// - `around`: centered window around message `around` (before + target + after, oldest first).
 #[derive(Debug, Default, Deserialize)]
 pub struct RecordQuery {
     pub before: Option<i64>,
     pub before_id: Option<String>,
+    pub after: Option<i64>,
+    pub after_id: Option<String>,
+    pub around: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -468,8 +477,48 @@ fn received(
     }))
 }
 
-/// `GET /conversations/:space/record`: a page of the space's record, oldest first, and the cursor of
-/// the page before it (`next`, `null` at the start).
+/// Matches `imTimeline`'s purged-message predicate: retention-cleared rows fold out of the chat
+/// timeline and cannot be anchored individually.
+fn is_purged_record(m: &messages::ChanMessage) -> bool {
+    m.purged.is_some() || (m.text.is_none() && m.attachments.as_array().is_none_or(Vec::is_empty))
+}
+
+fn hydrate_records(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    viewer: &Viewer,
+    space: &str,
+    page: &[messages::ChanMessage],
+) -> ChannelResult<Vec<Value>> {
+    let t = turns(r, ws, space)?;
+    let mut out = Vec::with_capacity(page.len());
+    for m in page {
+        let mut v = serde_json::to_value(m).map_err(steve_modules::ApiError::from)?;
+        if m.direction == "in" {
+            v["turn"] = json!(t.turn_of.get(&m.id));
+            v["handling"] = received(r, ws, viewer, m, &t)?;
+        } else {
+            v["turn"] = json!(t.said_by.get(&m.id));
+            let (status, mut decision) =
+                out_state(r, ws, &m.id)?.unwrap_or_else(|| (m.status.clone(), None));
+            let error = if matches!(status.as_str(), "failed" | "blocked" | "unknown") {
+                if decision.is_none() {
+                    decision = open_fail(r, ws, &m.id)?;
+                }
+                out_error(r, ws, &m.id)?
+            } else {
+                None
+            };
+            v["out"] = json!({"status": status, "decision": decision, "error": error});
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// `GET /conversations/:space/record`: a page of the space's record, oldest first, with cursors
+/// for older (`next`) and newer (`newer`) pages. Supports `before`+`before_id`, `after`+`after_id`,
+/// or `around` (context window centered on a specific message).
 pub fn record(
     store: &Store,
     ws: &str,
@@ -483,45 +532,163 @@ pub fn record(
         if !(1..=RECORD_MAX).contains(&limit) {
             return Err(steve_modules::ApiError::invalid("limit"));
         }
-        let cursor = match (q.before, q.before_id.as_deref()) {
+        let before = match (q.before, q.before_id.as_deref()) {
             (Some(at), Some(id)) => Some((at, id)),
             (None, None) => None,
             _ => return Err(steve_modules::ApiError::invalid("before")),
         };
-        let mut page = messages::page_before(store, space, &viewer.user, cursor, limit + 1)?;
+        let after = match (q.after, q.after_id.as_deref()) {
+            (Some(at), Some(id)) => Some((at, id)),
+            (None, None) => None,
+            _ => return Err(steve_modules::ApiError::invalid("after")),
+        };
+        let around = match q.around.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(steve_modules::ApiError::invalid("around"));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if around.is_some() && (before.is_some() || after.is_some()) {
+            return Err(steve_modules::ApiError::invalid("around"));
+        }
+        if before.is_some() && after.is_some() {
+            return Err(steve_modules::ApiError::invalid("after"));
+        }
+
+        if let Some(anchor_id) = around {
+            let fallback_reason = match messages::get_in_space_on(r, space, anchor_id)? {
+                Some(anchor) if !is_purged_record(&anchor) => {
+                    metrics::counter!("steve_channel_record_around_total", "outcome" => "hit")
+                        .increment(1);
+                    let (before_limit, after_limit) = match q.limit {
+                        Some(lim) => {
+                            let surrounding = lim.saturating_sub(1);
+                            let b = surrounding / 2;
+                            (b, surrounding - b)
+                        }
+                        None => (RECORD_AROUND_BEFORE, RECORD_AROUND_AFTER),
+                    };
+                    let mut older = messages::page_before_on(
+                        r,
+                        space,
+                        Some((anchor.created, anchor.id.as_str())),
+                        before_limit + 1,
+                    )?;
+                    let has_more = older.len() > before_limit;
+                    older.truncate(before_limit);
+                    older.reverse();
+
+                    let mut later = messages::page_after_on(
+                        r,
+                        space,
+                        (anchor.created, anchor.id.as_str()),
+                        after_limit + 1,
+                    )?;
+                    let has_newer = later.len() > after_limit;
+                    later.truncate(after_limit);
+
+                    let mut page = Vec::with_capacity(older.len() + 1 + later.len());
+                    page.extend(older);
+                    page.push(anchor);
+                    page.extend(later);
+
+                    let out = hydrate_records(r, ws, viewer, space, &page)?;
+                    let next = if has_more {
+                        page.first()
+                            .map(|m| json!({"before": m.created, "before_id": m.id}))
+                    } else {
+                        None
+                    };
+                    let newer = if has_newer {
+                        page.last()
+                            .map(|m| json!({"after": m.created, "after_id": m.id}))
+                    } else {
+                        None
+                    };
+                    return Ok(json!({
+                        "records": out,
+                        "has_more": has_more,
+                        "next": next,
+                        "has_newer": has_newer,
+                        "newer": newer,
+                        "around_found": true,
+                    }));
+                }
+                Some(_) => {
+                    metrics::counter!("steve_channel_record_around_total", "outcome" => "purged")
+                        .increment(1);
+                    "purged"
+                }
+                None => {
+                    metrics::counter!("steve_channel_record_around_total", "outcome" => "miss")
+                        .increment(1);
+                    "missing"
+                }
+            };
+            let mut page = messages::page_before_on(r, space, None, limit + 1)?;
+            let has_more = page.len() > limit;
+            page.truncate(limit);
+            page.reverse();
+            let out = hydrate_records(r, ws, viewer, space, &page)?;
+            let next = if has_more {
+                page.first()
+                    .map(|m| json!({"before": m.created, "before_id": m.id}))
+            } else {
+                None
+            };
+            return Ok(json!({
+                "records": out,
+                "has_more": has_more,
+                "next": next,
+                "has_newer": false,
+                "newer": null,
+                "around_found": false,
+                "around_reason": fallback_reason,
+            }));
+        }
+
+        if let Some(after_cursor) = after {
+            let mut page = messages::page_after_on(r, space, after_cursor, limit + 1)?;
+            let has_newer = page.len() > limit;
+            page.truncate(limit);
+            let out = hydrate_records(r, ws, viewer, space, &page)?;
+            let newer = if has_newer {
+                page.last()
+                    .map(|m| json!({"after": m.created, "after_id": m.id}))
+            } else {
+                None
+            };
+            return Ok(json!({
+                "records": out,
+                "has_more": false,
+                "next": null,
+                "has_newer": has_newer,
+                "newer": newer,
+            }));
+        }
+
+        let mut page = messages::page_before_on(r, space, before, limit + 1)?;
         let has_more = page.len() > limit;
         page.truncate(limit);
         page.reverse();
-        let t = turns(r, ws, space)?;
-        let mut out = Vec::with_capacity(page.len());
-        for m in &page {
-            let mut v = serde_json::to_value(m).map_err(steve_modules::ApiError::from)?;
-            if m.direction == "in" {
-                v["turn"] = json!(t.turn_of.get(&m.id));
-                v["handling"] = received(r, ws, viewer, m, &t)?;
-            } else {
-                v["turn"] = json!(t.said_by.get(&m.id));
-                let (status, mut decision) =
-                    out_state(r, ws, &m.id)?.unwrap_or_else(|| (m.status.clone(), None));
-                let error = if matches!(status.as_str(), "failed" | "blocked" | "unknown") {
-                    if decision.is_none() {
-                        decision = open_fail(r, ws, &m.id)?;
-                    }
-                    out_error(r, ws, &m.id)?
-                } else {
-                    None
-                };
-                v["out"] = json!({"status": status, "decision": decision, "error": error});
-            }
-            out.push(v);
-        }
+        let out = hydrate_records(r, ws, viewer, space, &page)?;
         let next = if has_more {
             page.first()
                 .map(|m| json!({"before": m.created, "before_id": m.id}))
         } else {
             None
         };
-        Ok(json!({"records": out, "has_more": has_more, "next": next}))
+        Ok(json!({
+            "records": out,
+            "has_more": has_more,
+            "next": next,
+            "has_newer": false,
+            "newer": null,
+        }))
     })
 }
 

@@ -2158,6 +2158,7 @@ async fn the_record_shows_every_message_with_what_steve_did() {
         before: before.and_then(|n| n["before"].as_i64()),
         before_id: before.and_then(|n| n["before_id"].as_str().map(String::from)),
         limit: Some(2),
+        ..Default::default()
     };
     let mut seen = Vec::new();
     let mut next: Option<Value> = None;
