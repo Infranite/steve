@@ -253,7 +253,7 @@ impl Upserting<'_, '_> {
             pair,
             version,
             health,
-            available,
+            ..
         } = verified;
         let conns = self.conns;
         let tx = &mut *self.tx;
@@ -273,11 +273,23 @@ impl Upserting<'_, '_> {
         }
         let old = c.credential_item.replace(u.item.clone());
         c.status = "ok".into();
-        c.caps = pick_caps(&available, &u.caps, &c.caps);
         c.granted_scopes = u.scopes.clone();
         merge(&mut c.config, &config);
         put_key(&mut c.config, PAIR_KEY, pair);
         put_key(&mut c.config, CONFIG_VERSION_KEY, version);
+        let available = p.available_caps_for(&c.granted_scopes, &c.config);
+        let defaults = p.default_caps_for(&available, &c.config);
+        let before_caps = c.caps.clone();
+        if let Some(req) = &u.caps {
+            let (enabled, disabled) = apply_explicit_caps(&available, req, &c.disabled_caps);
+            c.caps = enabled;
+            c.disabled_caps = disabled;
+        } else if c.caps.is_empty() && c.disabled_caps.is_empty() {
+            c.caps = available;
+        } else {
+            c.caps = converge_caps(&available, &c.caps, &c.disabled_caps, &defaults);
+        }
+        record_caps_convergence("reconnect", &before_caps, &c.caps);
         c.health = health;
         ConnectionRows(tx).update(&c, now)?;
         // connected again: what it missed meanwhile is history, not news
@@ -320,6 +332,10 @@ impl Upserting<'_, '_> {
         let p = self.provider;
         let now = self.now;
         let ws = self.viewer.ws.as_str();
+        let (caps, disabled_caps) = match &u.caps {
+            Some(req) => apply_explicit_caps(&available, req, &[]),
+            None => (available, Vec::new()),
+        };
         let r = ConnRow {
             id: u.id.clone(),
             workspace_id: ws.into(),
@@ -327,7 +343,8 @@ impl Upserting<'_, '_> {
             adapter: p.id().into(),
             auth: p.auth().column().into(),
             granted_scopes: u.scopes.clone(),
-            caps: pick_caps(&available, &u.caps, &[]),
+            caps,
+            disabled_caps,
             credential_item: Some(u.item.clone()),
             status: "ok".into(),
             health,
@@ -423,21 +440,5 @@ impl Upserting<'_, '_> {
             },
         ));
         Ok(())
-    }
-}
-
-fn pick_caps(available: &[String], req: &Option<Vec<String>>, current: &[String]) -> Vec<String> {
-    match req {
-        Some(r) => available
-            .iter()
-            .filter(|c| r.contains(c))
-            .cloned()
-            .collect(),
-        None if current.is_empty() => available.to_vec(),
-        None => available
-            .iter()
-            .filter(|c| current.contains(c))
-            .cloned()
-            .collect(),
     }
 }

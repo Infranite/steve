@@ -62,7 +62,13 @@ await page.route("**/*", async (route) => {
   if (p === `/api/connections/${id}` && m === "GET") return route.fulfill({ json: connection() })
   if (p === `/api/connections/${id}` && m === "PATCH") {
     const body = req.postDataJSON()
-    if (Array.isArray(body?.caps)) caps = [...body.caps]
+    if (Array.isArray(body?.caps)) {
+      const avail = ["msg.receive", "msg.send_as_user"]
+      for (const code of body.caps) {
+        if (!avail.includes(code)) return route.fulfill({ status: 400, json: { error: `unavailable cap ${code}` } })
+      }
+      caps = [...body.caps]
+    }
     return route.fulfill({ json: connection() })
   }
   if (p === "/api/connections/adapters" && m === "GET") return route.fulfill({ json: [{ id: "ext_ws", system: "ext_ws", name: "External Chat", auth: "credential", caps: ["msg.receive", "msg.send_as_user"], device: false }] })
@@ -84,7 +90,8 @@ try {
     const localized = fixture + "?lang=" + lang
     for (const value of ["allowed", "restricted", "forbidden"]) {
       policyValue = value
-      caps = ["msg.receive"]
+      // Include a stale unavailable cap on the first scenario to prove #/accounts/:id filters via toggleSingleCap.
+      caps = value === "allowed" ? ["msg.receive", "cal.write"] : ["msg.receive"]
       await page.goto(localized + "#/accounts/" + account)
       await page.waitForFunction((l) => document.documentElement.lang === l, lang)
       await page.locator(`[data-service-write-policy="${value}"]`).waitFor()

@@ -648,3 +648,290 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
         .await;
     assert_eq!(s, 200, "{sync_on}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_opt_out() {
+    let fake = FakeExtWs::start().await.unwrap();
+    let now = steve_store::now();
+    fake.with(|w| {
+        w.platform = Some("feishu".into());
+        w.features = vec!["me".into(), "changes".into()];
+        w.connector = Some(json!({
+            "version": 2,
+            "id": "openlark-connector",
+            "profiles": [
+                { "id": "calendar.v1", "caps": ["cal.read"], "features": ["instances"] }
+            ]
+        }));
+        w.connector_results.insert(
+            "calendar.v1 cal.calendars.list".into(),
+            json!({"calendars":[{"id":"primary","name":"Feishu Primary","role":"owner"}]}),
+        );
+        w.connector_results.insert(
+            "calendar.v1 cal.events.list".into(),
+            json!({"events":[{"id":"ev_1","title":"Standup","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]}),
+        );
+    });
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (status, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let conn = created["id"].as_str().unwrap().to_string();
+
+    // Rewind the stored row to exact v0.22 production shape: caps still carry stale
+    // `msg.send_as_user`, lack `cal.read`, and `disabled_caps` is empty (owner never opted out).
+    store_fixture::set_connection_caps_raw(&e.db, &conn, &["msg.receive", "msg.send_as_user"], &[])
+        .unwrap();
+
+    // 1. Read paths immediately converge caps to a subset of available_caps with cal.read ON.
+    let (s, one) = e
+        .call("GET", &format!("/api/connections/{conn}"), None)
+        .await;
+    assert_eq!(s, 200, "{one}");
+    assert_eq!(one["caps"], json!(["msg.receive", "cal.read"]));
+    assert_eq!(one["available_caps"], json!(["msg.receive", "cal.read"]));
+
+    let (s, ig) = e.call("GET", "/api/connections/integrations", None).await;
+    assert_eq!(s, 200, "{ig}");
+    let ext_conn = ig["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["connections"].as_array().into_iter().flatten())
+        .find(|c| c["id"] == conn.as_str())
+        .expect("openlark-connector in integrations");
+    assert_eq!(ext_conn["caps"], json!(["msg.receive", "cal.read"]));
+    assert_eq!(
+        ext_conn["available_caps"],
+        json!(["msg.receive", "cal.read"])
+    );
+    assert_eq!(ext_conn["capabilities"][0]["area"], "calendar");
+    assert_eq!(ext_conn["capabilities"][0]["state"], "on");
+
+    // GET /api/calendar/sources returns the upgraded connection and sync works.
+    let (s, sources) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(s, 200, "{sources}");
+    let source_ids: Vec<&str> = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["connection_id"].as_str())
+        .collect();
+    assert_eq!(source_ids, vec![conn.as_str()], "{sources}");
+    let (s, synced) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{synced}");
+    assert_eq!(synced["calendars"][0]["name"], "Feishu Primary");
+
+    // 2. Write convergence via update_config (hello metadata update) persists converged caps in DB.
+    e.seams
+        .channels
+        .connections()
+        .update_config("default", &conn, |cfg| {
+            cfg["connector"]["profiles"][0]["features"] = json!(["instances", "changes"]);
+            true
+        })
+        .await;
+    assert_eq!(
+        store_fixture::connection_caps_raw(&e.db, &conn).unwrap(),
+        (
+            vec!["msg.receive".to_string(), "cal.read".to_string()],
+            Vec::<String>::new(),
+        )
+    );
+
+    // 3. Explicit owner opt-out turns calendar OFF and persists across config updates,
+    //    pause/resume, and credential reconnects.
+    let (s, patched_off) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"caps": ["msg.receive"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{patched_off}");
+    assert_eq!(patched_off["caps"], json!(["msg.receive"]));
+    assert_eq!(
+        store_fixture::connection_caps_raw(&e.db, &conn).unwrap(),
+        (
+            vec!["msg.receive".to_string()],
+            vec!["cal.read".to_string()],
+        )
+    );
+    let (s, sources_off) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(s, 200, "{sources_off}");
+    assert_eq!(sources_off, json!([]));
+
+    // Simulated hello metadata refresh must NOT re-enable owner-disabled cal.read.
+    e.seams
+        .channels
+        .connections()
+        .update_config("default", &conn, |cfg| {
+            cfg["connector"]["profiles"][0]["features"] = json!(["instances"]);
+            true
+        })
+        .await;
+    // Pause and resume must NOT re-enable cal.read.
+    assert_eq!(
+        e.call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"paused": true})),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        e.call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"paused": false})),
+        )
+        .await
+        .0,
+        200
+    );
+    // Reconnecting the same account without explicit caps must NOT re-enable cal.read.
+    let (s, reconnected) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(s, 200, "{reconnected}");
+    assert_eq!(reconnected["id"], conn);
+    let (s, still_off) = e
+        .call("GET", &format!("/api/connections/{conn}"), None)
+        .await;
+    assert_eq!(s, 200, "{still_off}");
+    assert_eq!(still_off["caps"], json!(["msg.receive"]));
+    assert_eq!(
+        e.call("GET", "/api/calendar/sources", None).await,
+        (200, json!([]))
+    );
+
+    // 4. Turning calendar back ON clears disabled_caps and restores sync.
+    let (s, back_on) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"caps": ["msg.receive", "cal.read"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{back_on}");
+    assert_eq!(back_on["caps"], json!(["msg.receive", "cal.read"]));
+    assert_eq!(
+        store_fixture::connection_caps_raw(&e.db, &conn).unwrap(),
+        (
+            vec!["msg.receive".to_string(), "cal.read".to_string()],
+            Vec::<String>::new(),
+        )
+    );
+    let (s, sources_back) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(s, 200, "{sources_back}");
+    assert_eq!(sources_back.as_array().unwrap().len(), 1);
+
+    // 5. Turning ALL caps off and reconnecting must never resurrect disabled capabilities.
+    let (s, all_off) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"caps": []})),
+        )
+        .await;
+    assert_eq!(s, 200, "{all_off}");
+    assert_eq!(all_off["caps"], json!([]));
+    let (s, reconnected_off) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(s, 200, "{reconnected_off}");
+    let (s, after_reconnect) = e
+        .call("GET", &format!("/api/connections/{conn}"), None)
+        .await;
+    assert_eq!(s, 200, "{after_reconnect}");
+    assert_eq!(after_reconnect["caps"], json!([]));
+    assert_eq!(
+        store_fixture::connection_caps_raw(&e.db, &conn).unwrap(),
+        (
+            Vec::<String>::new(),
+            vec!["cal.read".to_string(), "msg.receive".to_string()],
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_v1_with_empty_profile_caps_defaults_to_cal_read_source() {
+    let fake = FakeExtWs::start().await.unwrap();
+    let now = steve_store::now();
+    fake.with(|w| {
+        w.platform = Some("feishu".into());
+        w.features = vec!["me".into(), "changes".into()];
+        // `profile.caps: []` defaults to `cal.read` across ExtWs, migration 161, and ProfileSource.
+        w.connector = Some(json!({
+            "version": 2,
+            "id": "openlark-connector",
+            "profiles": [
+                { "id": "calendar.v1", "caps": [], "features": ["instances"] }
+            ]
+        }));
+        w.connector_results.insert(
+            "calendar.v1 cal.calendars.list".into(),
+            json!({"calendars":[{"id":"primary","name":"Implicit CalRead","role":"owner"}]}),
+        );
+        w.connector_results.insert(
+            "calendar.v1 cal.events.list".into(),
+            json!({"events":[{"id":"ev_imp","title":"Review","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]}),
+        );
+    });
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (status, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let conn = created["id"].as_str().unwrap();
+
+    let (s, one) = e
+        .call("GET", &format!("/api/connections/{conn}"), None)
+        .await;
+    assert_eq!(s, 200, "{one}");
+    assert_eq!(one["caps"], json!(["msg.receive", "cal.read"]));
+    assert_eq!(one["available_caps"], json!(["msg.receive", "cal.read"]));
+
+    let (s, sources) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(s, 200, "{sources}");
+    let source_ids: Vec<&str> = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["connection_id"].as_str())
+        .collect();
+    assert_eq!(
+        source_ids,
+        vec![conn],
+        "calendar.v1 with empty profile.caps must be exposed as a calendar source: {sources}"
+    );
+
+    let (s, synced) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{synced}");
+    assert_eq!(synced["calendars"][0]["name"], "Implicit CalRead");
+}

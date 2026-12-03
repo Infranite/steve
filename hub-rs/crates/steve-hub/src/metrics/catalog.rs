@@ -371,6 +371,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Channel media preparation outcomes. Labels: outcome (ok, cached, unsupported, failed, timeout).",
     ),
     MetricSpec::counter(
+        "steve_channel_message_context_requests_total",
+        Count,
+        "Decision-card context reads for inbound and outbound channel messages. Labels: direction (in, out, unknown), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_message_context_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of assembling channel decision-card message context.",
+    ),
+    MetricSpec::counter(
         "steve_channel_new_group_silent_total",
         Count,
         "Newly discovered bot groups initialized in default silent-record mode instead of opening an inbox ask card.",
@@ -379,6 +390,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_proactive_notify_total",
         Count,
         "Durable proactive completion/attention outbox admissions, recoveries, and deliveries. Labels: stage, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_record_around_total",
+        Count,
+        "Conversation record jumps anchored to a target message. Labels: outcome (hit, miss, purged).",
     ),
     MetricSpec::counter(
         "steve_channel_reply_splits_total",
@@ -459,6 +475,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_connection_upstream_revoke_total",
         Count,
         "Upstream credential revocation outcomes on connection disconnect. Labels: status (skipped, revoked, unsupported, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_connections_caps_converged_total",
+        Count,
+        "Connection capability adjustments applied during read/write convergence. Labels: path (read, update_config, reconnect, patch, refresh), action (pruned, default_enabled, both).",
     ),
     MetricSpec::histogram(
         "steve_connections_integrations_duration_seconds",

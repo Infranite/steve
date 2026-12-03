@@ -334,6 +334,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/159.sql"),
     // 160: persist provider-reported bot_count and live membership verification metadata on spaces.
     include_str!("../migrations/160.sql"),
+    // 161: track owner-disabled connection caps (`disabled_caps`) and converge existing ext_ws rows.
+    include_str!("../migrations/161.sql"),
     // 162: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
     include_str!("../migrations/162.sql"),
 ];
@@ -505,6 +507,9 @@ pub mod testkit {
                 let plan = plan_timezone_migration_159(&tx)?;
                 tx.execute_batch(sql)?;
                 apply_timezone_migration_159(&tx, &plan)?;
+            } else if v == 161 {
+                tx.execute_batch(sql)?;
+                converge_ext_ws_caps_migration_161(&tx)?;
             } else {
                 tx.execute_batch(sql)?;
             }
@@ -1204,6 +1209,301 @@ fn apply_timezone_migration_159(c: &Connection, plan: &TimezoneMigration159Plan)
     Ok(())
 }
 
+const KNOWN_CAPS_161: [&str; 12] = [
+    "msg.receive",
+    "msg.send",
+    "msg.send_as_user",
+    "mail.read",
+    "mail.draft",
+    "mail.send",
+    "cal.read",
+    "cal.write",
+    "directory.read",
+    "repo.read",
+    "repo.write",
+    "events",
+];
+
+fn area_of_cap_161(cap: &str) -> Option<&'static str> {
+    if cap == "msg.send_as_user" || cap == "im.send" || cap == "im.react" || cap == "im.recall" {
+        return Some("send_as_you");
+    }
+    match cap.split('.').next().unwrap_or("") {
+        "msg" | "im" => Some("channel"),
+        "mail" => Some("mail"),
+        "cal" | "calendar" => Some("calendar"),
+        "directory" => Some("directory"),
+        "repo" => Some("repo"),
+        "doc" | "docs" | "search" => Some("docs"),
+        "sheet" | "sheets" => Some("sheets"),
+        "task" | "tasks" => Some("tasks"),
+        "approval" | "approvals" => Some("approval"),
+        "minutes" | "meeting" | "meetings" | "okr" => Some("minutes"),
+        _ => None,
+    }
+}
+
+fn resource_area_161(resource: &str) -> Option<&'static str> {
+    match resource.to_ascii_lowercase().as_str() {
+        "document" | "doc" | "docs" | "wiki" | "drive" | "file" | "knowledge" => Some("docs"),
+        "sheet" | "sheets" | "spreadsheet" | "bitable" | "base" => Some("sheets"),
+        "calendar" | "event" | "events" => Some("calendar"),
+        "task" | "tasks" | "issue" | "issues" | "todo" => Some("tasks"),
+        "approval" | "approvals" => Some("approval"),
+        "minutes" | "meeting" | "meetings" | "okr" => Some("minutes"),
+        "mail" | "email" | "mailbox" => Some("mail"),
+        "contact" | "contacts" | "directory" | "user" | "department" | "org" => Some("directory"),
+        "repo" | "repository" | "pull_request" => Some("repo"),
+        "chat" | "message" | "channel" => Some("channel"),
+        _ => None,
+    }
+}
+
+/// Computes `(available_caps, default_on_caps)` for an `ext_ws` / `ext_ws.bot` row from its stored
+/// `config`, matching `ExtWs::available_caps_for` and `ExtWs::default_caps_for`.
+fn ext_ws_caps_contract_161(
+    adapter: &str,
+    config: &serde_json::Value,
+) -> (Vec<String>, Vec<String>) {
+    let is_bot = adapter == "ext_ws.bot";
+    let write_gate = if is_bot {
+        "msg.send"
+    } else {
+        "msg.send_as_user"
+    };
+    let base_caps = || vec!["msg.receive".to_string(), write_gate.to_string()];
+
+    let Some(manifest) = config
+        .get("connector")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return (base_caps(), Vec::new());
+    };
+    let version = manifest.get("version").and_then(serde_json::Value::as_u64);
+    let valid_id = manifest
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let profiles = manifest
+        .get("profiles")
+        .and_then(serde_json::Value::as_array);
+    if !matches!(version, Some(1 | 2))
+        || !valid_id
+        || (version == Some(1) && profiles.is_some_and(|p| !p.is_empty()))
+    {
+        return (base_caps(), Vec::new());
+    }
+
+    let mut derived: Vec<(&'static str, String)> = Vec::new();
+    let mut has_calendar_profile = false;
+    if let Some(profiles) = profiles {
+        for profile in profiles {
+            let Some(pid) = profile.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let caps: Vec<&str> = profile
+                .get("caps")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if pid == "calendar.v1" {
+                has_calendar_profile = true;
+                if caps.is_empty() {
+                    derived.push(("calendar", "cal.read".to_string()));
+                } else {
+                    for cap in caps {
+                        derived.push(("calendar", cap.to_string()));
+                    }
+                }
+                continue;
+            }
+            for cap in caps {
+                if let Some(area) = area_of_cap_161(cap) {
+                    derived.push((area, cap.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut has_write_op = false;
+    if let Some(ops) = manifest
+        .get("operations")
+        .and_then(serde_json::Value::as_array)
+    {
+        for op in ops {
+            let annotations = op.get("annotations");
+            let read_only = annotations
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let as_you = annotations
+                .and_then(|a| a.get("steve"))
+                .and_then(|s| s.get("asYou"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(!read_only);
+            if is_bot && as_you {
+                continue;
+            }
+            if !read_only {
+                has_write_op = true;
+            }
+            let suffix = if read_only { "read" } else { "write" };
+            if let Some(resources) = annotations
+                .and_then(|a| a.get("steve"))
+                .and_then(|s| s.get("resources"))
+                .and_then(serde_json::Value::as_array)
+            {
+                for r in resources.iter().filter_map(serde_json::Value::as_str) {
+                    if let Some(area) = resource_area_161(r) {
+                        derived.push((area, format!("{area}.{suffix}")));
+                    }
+                }
+            }
+        }
+    }
+
+    let has_non_channel = derived.iter().any(|(area, _)| *area != "channel");
+    let messaging = config
+        .get("channel_messaging")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(!has_non_channel);
+    let mut available = if messaging || has_write_op {
+        base_caps()
+    } else {
+        vec!["msg.receive".to_string()]
+    };
+    for (_, cap) in &derived {
+        if KNOWN_CAPS_161.contains(&cap.as_str())
+            && !available.iter().any(|existing| existing == cap)
+        {
+            available.push(cap.clone());
+        }
+    }
+    let defaults = if has_calendar_profile && available.iter().any(|c| c == "cal.read") {
+        vec!["cal.read".to_string()]
+    } else {
+        Vec::new()
+    };
+    (available, defaults)
+}
+
+/// One-time v161 convergence of pre-existing `ext_ws` / `ext_ws.bot` rows:
+/// - Prunes any stored capability outside the connection's `available_caps` (e.g. stale
+///   `msg.send_as_user` on read-only calendar connectors written before v0.23.0).
+/// - Enables default-on profile capabilities (e.g. `calendar.v1` -> `cal.read`) when the owner
+///   never had that capability enabled and explicitly patched it off (checked against `audit`).
+/// - Records explicit owner opt-outs in `connections.disabled_caps` so future reads/reconnects
+///   never re-enable capabilities the owner turned off.
+fn converge_ext_ws_caps_migration_161(c: &Connection) -> Result<()> {
+    let has_audit = has_table(c, "audit")?;
+    let rows: Vec<(String, String, String, String)> = {
+        let mut st = c.prepare(
+            "SELECT id, adapter, caps, config
+             FROM connections
+             WHERE adapter IN ('ext_ws', 'ext_ws.bot')
+             ORDER BY id ASC",
+        )?;
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+
+    for (id, adapter, raw_caps, raw_config) in rows {
+        let stored_caps: Vec<String> = serde_json::from_str(&raw_caps).unwrap_or_default();
+        let config: serde_json::Value = serde_json::from_str(&raw_config)
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let (available, defaults) = ext_ws_caps_contract_161(&adapter, &config);
+
+        let mut audit_caps: Vec<(String, Vec<String>)> = Vec::new();
+        if has_audit {
+            let mut st = c.prepare(
+                "SELECT action, detail
+                 FROM audit
+                 WHERE target = ?1 AND action IN ('connection.create', 'connection.patch')
+                 ORDER BY id ASC",
+            )?;
+            let entries = st.query_map([&id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for entry in entries {
+                let (action, detail) = entry?;
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&detail)
+                    && let Some(arr) = val.get("caps").and_then(serde_json::Value::as_array)
+                {
+                    let caps = arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(String::from)
+                        .collect();
+                    audit_caps.push((action, caps));
+                }
+            }
+        }
+
+        let mut disabled: Vec<String> = Vec::new();
+        for def_cap in &defaults {
+            let currently_missing = !stored_caps.iter().any(|c| c == def_cap);
+            let previously_enabled = audit_caps
+                .iter()
+                .any(|(_, caps)| caps.iter().any(|c| c == def_cap));
+            let explicitly_patched_off = audit_caps
+                .iter()
+                .rev()
+                .find(|(action, _)| action == "connection.patch")
+                .is_some_and(|(_, caps)| !caps.iter().any(|c| c == def_cap));
+            if currently_missing && previously_enabled && explicitly_patched_off {
+                disabled.push(def_cap.clone());
+            }
+        }
+        if stored_caps.is_empty()
+            && audit_caps
+                .iter()
+                .rev()
+                .find(|(action, _)| action == "connection.patch")
+                .is_some_and(|(_, caps)| caps.is_empty())
+        {
+            for cap in &available {
+                if !disabled.iter().any(|d| d == cap) {
+                    disabled.push(cap.clone());
+                }
+            }
+        }
+        disabled.sort();
+        disabled.dedup();
+
+        let converged: Vec<String> = available
+            .iter()
+            .filter(|cap| {
+                !disabled.iter().any(|d| d == *cap)
+                    && (stored_caps.iter().any(|s| s == *cap) || defaults.iter().any(|d| d == *cap))
+            })
+            .cloned()
+            .collect();
+
+        if converged != stored_caps || !disabled.is_empty() {
+            c.execute(
+                "UPDATE connections SET caps = ?1, disabled_caps = ?2 WHERE id = ?3",
+                rusqlite::params![
+                    serde_json::to_string(&converged)?,
+                    serde_json::to_string(&disabled)?,
+                    id,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// The migrations after `cur` and the version row, in one transaction. IMMEDIATE: another process
 /// (the upgrade supervisor) may open the same file, and the write lock is taken up front, where the
 /// busy timeout applies, instead of at the first write.
@@ -1230,6 +1530,11 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
             let plan = plan_timezone_migration_159(&tx)?;
             tx.execute_batch(m)?;
             apply_timezone_migration_159(&tx, &plan)?;
+            continue;
+        }
+        if i == 160 {
+            tx.execute_batch(m)?;
+            converge_ext_ws_caps_migration_161(&tx)?;
             continue;
         }
         tx.execute_batch(m)?;

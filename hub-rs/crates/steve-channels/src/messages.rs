@@ -369,6 +369,48 @@ pub fn page_before(
     )
 }
 
+/// One projected message within `space` on an existing read snapshot.
+pub(crate) fn get_in_space_on(
+    r: &mut impl Read,
+    space: &str,
+    id: &str,
+) -> ChannelResult<Option<ChanMessage>> {
+    projection::get_in_space(r, space, id)?
+        .map(|row| projected(r, row))
+        .transpose()
+}
+
+/// Messages strictly before `(created, id)` (all when `None`), newest first, on an existing read snapshot.
+pub(crate) fn page_before_on(
+    r: &mut impl Read,
+    space: &str,
+    before: Option<(i64, &str)>,
+    limit: usize,
+) -> ChannelResult<Vec<ChanMessage>> {
+    projection::page(
+        r,
+        space,
+        before.map(|(time, id)| Before::Message(time, id)),
+        limit as u64,
+    )?
+    .into_iter()
+    .map(|row| projected(r, row))
+    .collect()
+}
+
+/// Messages strictly after `(created, id)` in `space`, oldest first, on an existing read snapshot.
+pub(crate) fn page_after_on(
+    r: &mut impl Read,
+    space: &str,
+    after: (i64, &str),
+    limit: usize,
+) -> ChannelResult<Vec<ChanMessage>> {
+    projection::page_after(r, space, after.0, after.1, limit as u64)?
+        .into_iter()
+        .map(|row| projected(r, row))
+        .collect()
+}
+
 fn project_page(
     store: &Store,
     space: &str,

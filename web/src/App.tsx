@@ -74,6 +74,7 @@ import { Robot } from "@/robot"
 import { SteveLogo } from "@/components/steve-logo"
 import { syncPluginThemes } from "@/plugin-themes"
 import { HoldBanner, LocalNodeBanner } from "@/hold-banner"
+import { parseImRouteSegment } from "@/channels/conversation-link"
 const StatsRoute = lazyView(() => import("@/stats/page").then((m) => ({ default: m.StatsRoute })))
 const TodosView = lazyView(() => import("@/todos/page").then((m) => ({ default: m.TodosView })))
 const TodoRoute = lazyView(() => import("@/todos/page").then((m) => ({ default: m.TodoRoute })))
@@ -300,7 +301,10 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     a === "publications" ? <MyDeliveriesView /> :
     a === "more" ? <MoreView /> :
     (a === "c" && b) || a === "im"
-      ? <ImPage space={a === "c" && b ? decodeURIComponent(b) : undefined} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
+      ? (() => {
+        const target = a === "c" && b ? parseImRouteSegment(b) : undefined
+        return <ImPage space={target?.space} focusMessage={target?.messageId} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
+      })()
       : <ChatView />
   const insetRoute =
     (a === "c" && b) || a === "im" ? "im"

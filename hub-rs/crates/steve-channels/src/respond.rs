@@ -484,9 +484,13 @@ impl Channels {
         // your `/bot` is answered in your web conversation instead.
         if plan.mode == Mode::Own
             && matches!(plan.act, Act::Reply | Act::Draft)
-            && !self
-                .store()
-                .read(|r| spaces::can_send_as_you(r, &plan.connection_id))?
+            && !self.store().read(|r| {
+                let row = steve_store::Connections(r).get(&plan.connection_id)?;
+                Ok::<_, steve_store::StoreError>(row.is_some_and(|row| {
+                    row.status != "revoked"
+                        && self.connections().has_cap(&row, spaces::SEND_AS_USER_CAP)
+                }))
+            })?
         {
             return self.respond_without_grant(plan, r).await;
         }

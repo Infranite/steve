@@ -263,8 +263,12 @@ test("atomic capability toggles never silently grant write caps when re-enabling
   assert.deepEqual(afterOn, ["repo.read"])
   assert.equal(afterOn.includes("repo.write"), false)
 
-  // Un-available capability codes are rejected.
+  // Un-available capability codes are rejected, and stale unavailable codes are pruned.
   assert.deepEqual(toggleSingleCap(["cal.read"], ["cal.read"], "cal.write", true), ["cal.read"])
+  assert.deepEqual(
+    toggleSingleCap(["msg.receive", "msg.send_as_user"], ["msg.receive", "cal.read"], "cal.read", true),
+    ["msg.receive", "cal.read"],
+  )
 })
 
 test("Feishu bot missing only directory scopes badges directory without badging healthy IM", () => {

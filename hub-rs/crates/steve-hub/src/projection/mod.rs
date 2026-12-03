@@ -862,6 +862,7 @@ mod tests {
                     auth: "oauth".into(),
                     granted_scopes: vec![],
                     caps: vec![],
+                    disabled_caps: vec![],
                     credential_item: None,
                     status: "ok".into(),
                     health: HealthState::default(),

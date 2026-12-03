@@ -342,3 +342,32 @@ pub fn ready_local_session(path: &std::path::Path, item: &str) -> Result<Option<
         )
         .optional()?)
 }
+
+pub fn set_connection_caps_raw(
+    path: &Path,
+    connection_id: &str,
+    caps: &[&str],
+    disabled_caps: &[&str],
+) -> Result<()> {
+    super::api::writable(path)?.execute(
+        "UPDATE connections SET caps=?1, disabled_caps=?2 WHERE id=?3",
+        rusqlite::params![
+            serde_json::to_string(caps)?,
+            serde_json::to_string(disabled_caps)?,
+            connection_id,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn connection_caps_raw(path: &Path, connection_id: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let (caps, disabled): (String, String) = super::inspect_database(path)?.query_row(
+        "SELECT caps, disabled_caps FROM connections WHERE id=?1",
+        [connection_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((
+        serde_json::from_str(&caps).unwrap_or_default(),
+        serde_json::from_str(&disabled).unwrap_or_default(),
+    ))
+}

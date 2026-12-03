@@ -1,12 +1,13 @@
 import { updateChat } from "../../src/data/live"
-import { fixtureItem, fixtureWorkspace, seedItems, seedMessages } from "./view-data"
+import { fixtureItem, fixtureWorkspace, seedDecisions, seedItems, seedMessages } from "./view-data"
 import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import "../../src/index.css"
 import { ChatView } from "../../src/chat-view"
 import ImPage from "../../src/channels/im"
+import { parseImRouteSegment } from "../../src/channels/conversation-link"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
-import { st, emit, useStore, hubSubs, type Msg, type Bot, type Item } from "../../src/store"
+import { st, emit, useStore, hubSubs, type Msg, type Bot, type Item, type Wait } from "../../src/store"
 
 document.documentElement.classList.toggle("dark", matchMedia("(prefers-color-scheme: dark)").matches)
 const now = Date.now()
@@ -55,19 +56,23 @@ function Fixture() {
       emit()
     }
     const switchConv = (e: Event) => setConv((e as CustomEvent<string>).detail)
+    const seedOpenDecisions = (e: Event) => seedDecisions((e as CustomEvent<Wait[]>).detail)
     window.addEventListener("fixture-refresh", refresh)
     window.addEventListener("fixture-scope", switchScope)
     window.addEventListener("fixture-conversation", switchConv)
-    return () => { window.removeEventListener("fixture-refresh", refresh); window.removeEventListener("fixture-scope", switchScope); window.removeEventListener("fixture-conversation", switchConv) }
+    window.addEventListener("fixture-seed-decisions", seedOpenDecisions)
+    return () => { window.removeEventListener("fixture-refresh", refresh); window.removeEventListener("fixture-scope", switchScope); window.removeEventListener("fixture-conversation", switchConv); window.removeEventListener("fixture-seed-decisions", seedOpenDecisions) }
   }, [])
   /* a channel's page follows its own links (#/c/<space>, #/im, #/im/<connection>) without remounting */
   const [hash, setHash] = useState(location.hash)
   useEffect(() => { const sync = () => setHash(location.hash); window.addEventListener("hashchange", sync); return () => window.removeEventListener("hashchange", sync) }, [])
   const c = /^#\/c\/(.+)$/.exec(hash)
   const im = /^#\/im(?:\/(.*))?$/.exec(hash)
-  const page = c ? <ImPage space={decodeURIComponent(c[1])} />
+  const searchFocus = new URLSearchParams(location.search).get("m") ?? undefined
+  const parsedC = c ? parseImRouteSegment(c[1]) : null
+  const page = parsedC ? <ImPage space={parsedC.space} focusMessage={parsedC.messageId} />
     : im ? <ImPage connection={decodeURIComponent(im[1] ?? "")} />
-    : conv ? <ImPage space={conv} /> : <ChatView />
+    : conv ? <ImPage space={conv} focusMessage={searchFocus} /> : <ChatView />
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{page}</main></SidebarProvider>
 }
 createRoot(document.getElementById("root")!).render(<Fixture />)

@@ -126,11 +126,24 @@ pub fn clear_pair(store: &Store, id: &str) -> Result<usize> {
 }
 
 pub fn unregister_adapter(store: &Store, id: &str) -> Result<()> {
+    set_adapter(store, id, "test_gone")
+}
+
+pub fn set_adapter(store: &Store, id: &str, adapter: &str) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute(
-            "UPDATE connections SET adapter = 'test_gone' WHERE id = ?",
-            [id],
+            "UPDATE connections SET adapter = ?1 WHERE id = ?2",
+            rusqlite::params![adapter, id],
         )?;
         Ok::<_, crate::StoreError>(())
+    })
+}
+
+pub fn raw_caps_and_disabled(store: &Store, id: &str) -> Result<(Vec<String>, Vec<String>)> {
+    store.read(|r| {
+        let row = crate::Connections(r)
+            .get(id)?
+            .ok_or_else(|| crate::StoreError::Storage(format!("missing connection {id}")))?;
+        Ok((row.caps, row.disabled_caps))
     })
 }

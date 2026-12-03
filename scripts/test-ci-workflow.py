@@ -593,6 +593,8 @@ class CiWorkflowTests(unittest.TestCase):
 
         plan = extract_job_block(self.text, "rust-plan")
         self.assertIn("scripts/select-macos-runner.py --mode ci --allowed-ref refs/heads/main", plan)
+        self.assertIn("actions: read", plan)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", plan)
         for key in ("macos_runs_on", "macos_self_hosted", "macos_shard_count", "macos_shards"):
             self.assertIn(f"{key}:", plan)
         for var in ("MACOS_RUNNER_STATUS", "MACOS_RUNNER_DISABLED", "MACOS_RUNNER_LABELS"):
@@ -635,6 +637,64 @@ class CiWorkflowTests(unittest.TestCase):
         gate = extract_job_block(self.text, "test")
         self.assertNotIn("macos-watchdog", gate)
 
+    def test_self_hosted_macos_uses_local_python_and_runner_tool_cache_for_node(self):
+        script_checks = (CI_WORKFLOW.parents[2] / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/test-setup-self-hosted-python.py", script_checks)
+
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        cases = (
+            ("ci.yml", self.text, "rust-build-macos", CI_WORKFLOW,
+             "needs.rust-plan.outputs.macos_self_hosted != 'true'",
+             "needs.rust-plan.outputs.macos_self_hosted == 'true'"),
+            ("ci.yml", self.text, "rust-test-macos", CI_WORKFLOW,
+             "needs.rust-plan.outputs.macos_self_hosted != 'true'",
+             "needs.rust-plan.outputs.macos_self_hosted == 'true'"),
+            ("release.yml", release_text, "build", RELEASE_WORKFLOW,
+             "!matrix.self_hosted",
+             "matrix.self_hosted"),
+        )
+        for wf_label, wf_text, job_name, wf_path, hosted_cond, self_hosted_cond in cases:
+            with self.subTest(workflow=wf_label, job=job_name):
+                body = extract_job_block(wf_text, job_name, wf_path)
+                # `actions/setup-python@v5` hardcodes `/Users/runner/hostedtoolcache` and runs `sudo installer`
+                # on macOS, so every self-hosted-capable job must skip it on self-hosted macOS and invoke
+                # `scripts/setup-self-hosted-python.sh` instead.
+                self.assertRegex(
+                    body,
+                    rf"(?m)^      - uses: actions/setup-python@[0-9a-f]+ # v5\n"
+                    rf"        if: \$\{{\{{ {re.escape(hosted_cond)} \}}\}}\n"
+                    rf"        with:\n"
+                    rf"          python-version: '3\.13'$",
+                    f"{wf_label} `{job_name}` must skip actions/setup-python on self-hosted macOS",
+                )
+                self.assertRegex(
+                    body,
+                    rf"(?m)^      - name: Select local Python 3\.13\+ on self-hosted macOS runner\n"
+                    rf"        if: \$\{{\{{ {re.escape(self_hosted_cond)} \}}\}}\n"
+                    rf"        run: sh scripts/setup-self-hosted-python\.sh$",
+                    f"{wf_label} `{job_name}` must select verified local Python 3.13+ on self-hosted macOS",
+                )
+
+        # `rust-test-macos` runs `actions/setup-node`, which extracts tarballs without sudo into
+        # `RUNNER_TOOL_CACHE`; pin both toolcache env vars to `${{ runner.tool_cache }}`.
+        test_macos = extract_job_block(self.text, "rust-test-macos")
+        self.assertRegex(
+            test_macos,
+            r"(?m)^      - uses: actions/setup-node@[0-9a-f]+ # v4\n"
+            r"        env:\n"
+            r"          RUNNER_TOOL_CACHE: \$\{\{ runner\.tool_cache \}\}\n"
+            r"          AGENT_TOOLSDIRECTORY: \$\{\{ runner\.tool_cache \}\}\n"
+            r"        with:\n"
+            r"          node-version: '24'$",
+        )
+
+        # `rust-macos` runs on Ubuntu and `apple` stays on hosted `macos-15`; neither runs on self-hosted macOS.
+        self.assertIn("runs-on: ubuntu-22.04", extract_job_block(self.text, "rust-macos"))
+        apple = extract_job_block(self.text, "apple")
+        self.assertIn("runs-on: macos-15", apple)
+        self.assertNotIn("actions/setup-python", apple)
+        self.assertNotIn("actions/setup-node", apple)
+
     def _assert_watchdog_timeout_exceeds_max_runtime(self, watchdog_body, default_max_runtime_s, label):
         timeout_match = re.search(r"^\s+timeout-minutes:\s*(\d+)\b", watchdog_body, re.MULTILINE)
         self.assertIsNotNone(timeout_match, f"timeout-minutes missing in {label} macos-watchdog")
@@ -653,6 +713,8 @@ class CiWorkflowTests(unittest.TestCase):
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         plan = extract_job_block(release_text, "plan", RELEASE_WORKFLOW)
         self.assertIn("scripts/select-macos-runner.py --mode release --allowed-ref-prefix refs/tags/v", plan)
+        self.assertIn("actions: read", plan)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", plan)
         self.assertIn("release_matrix:", plan)
 
         watchdog = extract_job_block(release_text, "macos-watchdog", RELEASE_WORKFLOW)
@@ -829,6 +891,68 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn(pw_key, extended)
         self.assertIn("if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}", extended)
         self.assertNotIn("actions/cache/save@", extended)
+
+    def test_hosted_macos_disk_headroom_and_archive_cleanup(self):
+        script_checks = (CI_WORKFLOW.parents[2] / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/test-free-hosted-macos-disk.py", script_checks)
+
+        # Hosted macOS disk cleanup runs ONLY in `rust-build-macos` and `rust-test-macos`,
+        # strictly gated off self-hosted runners, and never in `apple` (which needs Xcode/simulators)
+        # or Linux Rust jobs.
+        for mac_job in ("rust-build-macos", "rust-test-macos"):
+            body = extract_job_block(self.text, mac_job)
+            self.assertRegex(
+                body,
+                r"(?m)^      - name: Free unused disk space on hosted macOS runner\n"
+                r"        if: \$\{\{ needs\.rust-plan\.outputs\.macos_self_hosted != 'true' \}\}\n"
+                r"        run: python3 scripts/free-hosted-macos-disk\.py$",
+                f"{mac_job} must reclaim hosted macOS disk space and skip on self-hosted runners",
+            )
+        for non_cleanup_job in ("apple", "rust-build-linux", "rust-test-linux"):
+            self.assertNotIn(
+                "scripts/free-hosted-macos-disk.py",
+                extract_job_block(self.text, non_cleanup_job),
+                f"{non_cleanup_job} must not run hosted macOS disk cleanup",
+            )
+
+        # macOS matches Linux `debug = 0` + `strip = symbols` to shrink target/ and test binaries.
+        build_macos = extract_job_block(self.text, "rust-build-macos")
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", build_macos)
+        self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", build_macos)
+        self.assertIn("CARGO_PROFILE_DEV_STRIP: 'symbols'", build_macos)
+        self.assertIn("CARGO_PROFILE_TEST_STRIP: 'symbols'", build_macos)
+
+        # Archive and repack temp live in runner.temp, workspace binaries are cleaned BEFORE repack on
+        # hosted macOS, df -h is logged around archive/repack, and the archive is deleted before cache save.
+        self.assertIn("ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst", build_macos)
+        self.assertIn("path: ${{ runner.temp }}/rust-test-archive.tar.zst", build_macos)
+        self.assertGreaterEqual(build_macos.count('df -h . "${RUNNER_TEMP:-/tmp}"'), 4)
+
+        archive_pos = build_macos.index("cargo nextest archive")
+        doctest_pos = build_macos.index("cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc")
+        clean_before_repack_pos = build_macos.index("- name: Keep only dependency artifacts before repacking and caching")
+        repack_pos = build_macos.index('python3 scripts/slim-nextest-archive.py repack "$ARCHIVE_FILE"')
+        upload_pos = build_macos.index("- name: Upload compiled Rust test archive")
+        rm_archive_pos = build_macos.index("- name: Remove uploaded test archive before saving cache")
+        cache_save_pos = build_macos.index("uses: actions/cache/save@", upload_pos)
+
+        self.assertLess(archive_pos, doctest_pos)
+        self.assertLess(doctest_pos, clean_before_repack_pos)
+        self.assertLess(clean_before_repack_pos, repack_pos)
+        self.assertLess(repack_pos, upload_pos)
+        self.assertLess(upload_pos, rm_archive_pos)
+        self.assertLess(rm_archive_pos, cache_save_pos)
+
+        # Even if doctests fail after rust-build succeeds, workspace artifacts must still be cleaned
+        # before actions/cache/save runs.
+        clean_step = build_macos[clean_before_repack_pos:repack_pos]
+        self.assertIn("!cancelled()", clean_step)
+        self.assertIn("needs.rust-plan.outputs.macos_self_hosted != 'true'", clean_step)
+        self.assertIn("steps.rust-build.outcome == 'success'", clean_step)
+
+        rm_step = build_macos[rm_archive_pos:cache_save_pos]
+        self.assertIn("if: ${{ always() }}", rm_step)
+        self.assertIn('rm -f "$ARCHIVE_FILE"', rm_step)
 
 
 if __name__ == "__main__":

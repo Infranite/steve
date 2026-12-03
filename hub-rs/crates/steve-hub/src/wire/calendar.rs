@@ -31,7 +31,7 @@ impl ProfileCall for ProfileSource {
         let manifest = self.0.catalog(cx).await.map_err(SourceError::Transient)?;
         Ok(manifest
             .and_then(|m| m.profiles.into_iter().find(|p| p.id == PROFILE))
-            .filter(|p| p.caps.iter().any(|c| c == "cal.read"))
+            .filter(|p| p.caps.is_empty() || p.caps.iter().any(|c| c == "cal.read"))
             .map(|p| Features(p.features.into_iter().collect())))
     }
 

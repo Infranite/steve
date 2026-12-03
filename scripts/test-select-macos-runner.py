@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 
 sys.dont_write_bytecode = True
 
@@ -210,6 +211,215 @@ class SelectMacosRunnerTests(unittest.TestCase):
         )
         self.assertFalse(bad.self_hosted)
         self.assertEqual(bad.reason, sel.SelectionReason.INVALID_LABELS)
+
+    def test_queued_main_run_stays_fresh_against_run_created_at(self) -> None:
+        # Mirrors run 47031099114: status checked 56 s before run creation, then job waited
+        # ~11 min in the main concurrency queue before `rust-plan` started.
+        run_created = 1_796_270_013.0  # 2026-12-03T03:53:33Z
+        checked_at = 1_796_269_957.0   # 56 s before run creation
+        job_now = 1_796_270_665.0      # 708 s after checked_at (652 s queue wait)
+
+        without_ref = sel.select_macos_runner(
+            event_name="push",
+            ref="refs/heads/main",
+            allowed_ref="refs/heads/main",
+            status_raw=status_json(online=True, busy=False, checked_at=checked_at),
+            now=job_now,
+        )
+        self.assertFalse(without_ref.self_hosted)
+        self.assertEqual(without_ref.reason, sel.SelectionReason.STATUS_STALE)
+
+        with_ref = sel.select_macos_runner(
+            event_name="push",
+            ref="refs/heads/main",
+            allowed_ref="refs/heads/main",
+            status_raw=status_json(online=True, busy=False, checked_at=checked_at),
+            reference_time=run_created,
+            now=job_now,
+        )
+        self.assertTrue(with_ref.self_hosted)
+        self.assertEqual(with_ref.reason, sel.SelectionReason.SELF_HOSTED_ONLINE)
+        self.assertEqual(with_ref.age_seconds, 56.0)
+        self.assertEqual(with_ref.wall_age_seconds, 708.0)
+        self.assertIn("at run creation", with_ref.detail)
+        self.assertIn("queue_wait=652s", with_ref.detail)
+
+    def test_stale_at_run_creation_absolute_cap_and_ref_future_skew_fail_closed(self) -> None:
+        run_created = NOW - 600.0
+
+        # Stale already when the run was created (> 300 s before run_created).
+        stale_at_create = sel.select_macos_runner(
+            event_name="push",
+            ref="refs/heads/main",
+            allowed_ref="refs/heads/main",
+            status_raw=status_json(online=True, checked_at=run_created - sel.STATUS_MAX_AGE_SECONDS - 1),
+            reference_time=run_created,
+            now=NOW,
+        )
+        self.assertFalse(stale_at_create.self_hosted)
+        self.assertEqual(stale_at_create.reason, sel.SelectionReason.STATUS_STALE)
+        self.assertIn("stale at run creation", stale_at_create.detail)
+
+        # Fresh at run creation (50 s old), but waited past the 30-min absolute wall-clock cap.
+        old_run_created = NOW - sel.STATUS_ABSOLUTE_MAX_AGE_SECONDS + 49.0
+        exceeded_cap = sel.select_macos_runner(
+            event_name="push",
+            ref="refs/heads/main",
+            allowed_ref="refs/heads/main",
+            status_raw=status_json(online=True, checked_at=old_run_created - 50.0),
+            reference_time=old_run_created,
+            now=NOW,
+        )
+        self.assertFalse(exceeded_cap.self_hosted)
+        self.assertEqual(exceeded_cap.reason, sel.SelectionReason.STATUS_STALE)
+        self.assertIn("absolute age cap", exceeded_cap.detail)
+
+        # Exact 30-min wall-clock boundary stays eligible when fresh at run creation.
+        boundary_run_created = NOW - sel.STATUS_ABSOLUTE_MAX_AGE_SECONDS + 50.0
+        at_cap = sel.select_macos_runner(
+            event_name="push",
+            ref="refs/heads/main",
+            allowed_ref="refs/heads/main",
+            status_raw=status_json(online=True, checked_at=boundary_run_created - 50.0),
+            reference_time=boundary_run_created,
+            now=NOW,
+        )
+        self.assertTrue(at_cap.self_hosted)
+        self.assertEqual(at_cap.wall_age_seconds, float(sel.STATUS_ABSOLUTE_MAX_AGE_SECONDS))
+
+        # Status timestamp far ahead of run_created fails closed even if `now` has caught up.
+        future_vs_create = sel.select_macos_runner(
+            event_name="push",
+            ref="refs/heads/main",
+            allowed_ref="refs/heads/main",
+            status_raw=status_json(
+                online=True,
+                checked_at=run_created + sel.STATUS_MAX_FUTURE_SKEW_SECONDS + 1,
+            ),
+            reference_time=run_created,
+            now=NOW,
+        )
+        self.assertFalse(future_vs_create.self_hosted)
+        self.assertEqual(future_vs_create.reason, sel.SelectionReason.STATUS_FUTURE_SKEW)
+
+    def test_parse_timestamp_formats(self) -> None:
+        self.assertEqual(sel.parse_timestamp("2026-12-03T03:53:33Z"), 1_796_270_013.0)
+        self.assertEqual(sel.parse_timestamp("2026-12-03T11:53:33+08:00"), 1_796_270_013.0)
+        self.assertEqual(sel.parse_timestamp("1796270013"), 1_796_270_013.0)
+        self.assertEqual(sel.parse_timestamp(1_796_270_013), 1_796_270_013.0)
+        for bad in (None, "", "   ", True, float("nan"), float("inf"), "2026-12-03T03:53:33", "not-a-ts"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(sel.parse_timestamp(bad))
+
+    def test_cli_fetches_run_created_at_from_github_api_with_retry_and_fallback(self) -> None:
+        class FakeResponse(io.BytesIO):
+            def __enter__(self) -> FakeResponse:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                self.close()
+
+        calls: list[tuple[str, str | None]] = []
+        sleeps: list[float] = []
+
+        def flaky_opener(req: object, timeout: float = 0) -> FakeResponse:
+            calls.append((req.full_url, req.get_header("Authorization")))  # type: ignore[attr-defined]
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", hdrs=None, fp=None)  # type: ignore[attr-defined]
+            return FakeResponse(json.dumps({"created_at": "2026-12-03T03:53:33Z"}).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "gh_output.txt"
+            env = {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "Infranite/steve",
+                "GITHUB_RUN_ID": "47031099114",
+                "GITHUB_TOKEN": "tok-123",
+                "MACOS_RUNNER_STATUS": status_json(online=True, busy=False, checked_at=1_796_269_957),
+                "GITHUB_OUTPUT": str(out_file),
+            }
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = sel.main(
+                    ["--mode", "ci", "--allowed-ref", "refs/heads/main", "--now", "1796270665"],
+                    env=env,
+                    opener=flaky_opener,
+                    sleep=sleeps.append,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[0],
+                ("https://api.github.com/repos/Infranite/steve/actions/runs/47031099114", "Bearer tok-123"),
+            )
+            self.assertEqual(sleeps, [sel.RUN_API_RETRY_DELAY_SECONDS])
+            parsed = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(parsed["macos_self_hosted"], "true")
+            self.assertEqual(parsed["macos_reason"], "self_hosted_online")
+
+            # Explicit `--reference-time` avoids API call altogether.
+            calls.clear()
+            out_file2 = Path(tmp) / "gh_output2.txt"
+            env2 = dict(env, GITHUB_OUTPUT=str(out_file2))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc2 = sel.main(
+                    [
+                        "--mode",
+                        "ci",
+                        "--allowed-ref",
+                        "refs/heads/main",
+                        "--reference-time",
+                        "2026-12-03T03:53:33Z",
+                        "--now",
+                        "1796270665",
+                    ],
+                    env=env2,
+                    opener=flaky_opener,
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(calls, [])
+            parsed2 = dict(line.split("=", 1) for line in out_file2.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(parsed2["macos_self_hosted"], "true")
+
+            # Untrusted PR, rerun attempt, and kill switch never hit the GitHub API.
+            for label, override in (
+                ("pr", {"GITHUB_EVENT_NAME": "pull_request"}),
+                ("rerun", {"GITHUB_RUN_ATTEMPT": "2"}),
+                ("disabled", {"MACOS_RUNNER_DISABLED": "1"}),
+            ):
+                with self.subTest(no_api=label):
+                    calls.clear()
+                    env_skip = dict(env, **override)
+                    env_skip.pop("GITHUB_OUTPUT", None)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_skip = sel.main(
+                            ["--mode", "ci", "--allowed-ref", "refs/heads/main", "--now", "1796270665"],
+                            env=env_skip,
+                            opener=flaky_opener,
+                        )
+                    self.assertEqual(rc_skip, 0)
+                    self.assertEqual(calls, [])
+
+            # API failure falls back softly to `now` (fail-closed when queued > 5 min).
+            def failing_opener(req: object, timeout: float = 0) -> object:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", hdrs=None, fp=None)  # type: ignore[attr-defined]
+
+            out_file3 = Path(tmp) / "gh_output3.txt"
+            env3 = dict(env, GITHUB_OUTPUT=str(out_file3))
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+                rc3 = sel.main(
+                    ["--mode", "ci", "--allowed-ref", "refs/heads/main", "--now", "1796270665"],
+                    env=env3,
+                    opener=failing_opener,
+                )
+            self.assertEqual(rc3, 0)
+            self.assertIn("HTTP 403", err_buf.getvalue())
+            parsed3 = dict(line.split("=", 1) for line in out_file3.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(parsed3["macos_self_hosted"], "false")
+            self.assertEqual(parsed3["macos_reason"], "status_stale")
 
 
 if __name__ == "__main__":

@@ -620,6 +620,17 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         self.available_caps(granted_scopes)
     }
 
+    /// Capabilities that default to enabled whenever they are present in `available` and not
+    /// explicitly disabled by the owner (`connections.disabled_caps`).
+    ///
+    /// Defaults to empty so existing connections never silently gain new capabilities (especially
+    /// write capabilities) unless the provider explicitly marks a profile capability default-on
+    /// (e.g. `ext_ws` declaring `calendar.v1` defaults `cal.read` on).
+    fn default_caps_for(&self, available: &[String], config: &Value) -> Vec<String> {
+        let _ = (available, config);
+        Vec::new()
+    }
+
     /// How it appears on the 接入 page: its provider, whose identity a connection is, and the
     /// capability areas it supports today or plans. Default: provider = [`Self::system`], one
     /// supported area per cap family of [`Self::caps`].

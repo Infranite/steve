@@ -15,7 +15,8 @@ export default {
     rulesSaved: "已保存规则",
     feishu: "飞书",
     sourceApp: "原应用",
-    /* opens the chat (or message) in its platform client: desktop on a computer, the app on a phone */
+    /* opens the chat (or message) in Steve's IM view or in its platform client */
+    openInSteve: "在 Steve 中查看会话",
     openInFeishu: "在飞书中打开",
     openInProvider: "在 {{provider}} 中打开",
     openInSourceApp: "在原应用中打开",

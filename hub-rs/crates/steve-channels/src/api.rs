@@ -11,7 +11,7 @@
 //! | `GET /spaces/:id/avatar` | raster image bytes of a space's proxied avatar ([`crate::avatars`]); errors `{error, reason}` |
 //! | `GET /parties/:id/avatar` | raster image bytes of a contact's proxied avatar ([`crate::avatars`]); errors `{error, reason}` |
 //! | `GET /chan-messages/:id/resources/:n?download=1` | the bytes of attachment `n` (an image or file of an inbound message in a space you see; [`crate::media`]); errors `{error, reason}` |
-//! | `GET /chan-messages/:id/context` | what an outbound message answers, for its approval card: `{space, as_you, text, reply_to?, before[]}` |
+//! | `GET /chan-messages/:id/context` | context for a channel decision card (inbound handoff or outbound draft): `{direction, space, as_you, text, reply_to?, before[]}` |
 //! | `GET /chan-messages/:id/open-url` | `{url}`: the link that opens it (or its chat) in its platform's own client, `null` when there is none or its space is not yours |
 
 use axum::extract::{Path, Query};
@@ -217,36 +217,72 @@ fn sender_name(
         .unwrap_or_else(|| "某人".into()))
 }
 
-/// `GET /chan-messages/:id/context`: an outbound message with what it answers (the message it
-/// replies to and the three before it), where it goes and as whom, so its approval card says what
-/// you are approving.
+/// Preceding messages returned alongside the original message on a channel decision card.
+const CONTEXT_BEFORE_LIMIT: u64 = 3;
+
+/// `GET /chan-messages/:id/context`: full context for a channel decision card — either an outbound
+/// draft/failed send (`direction = "out"`) with the message it replies to, or an inbound handoff
+/// message (`direction = "in"`) with its own full untruncated text — plus up to
+/// [`CONTEXT_BEFORE_LIMIT`] preceding messages, audience/speaker info, and source-app open links.
 async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    use std::time::Instant;
     use steve_store::{channel_message_repo::approval_context as repo, channel_personas};
+
+    let started = Instant::now();
     let v = viewer(&ch, &who)?;
     let store = ch.store();
-    let out = store.read(|db| -> ApiResult<Value> {
-        let draft = repo::draft(db, &id)?.ok_or_else(|| ApiError::not_found("消息"))?;
-        let s = steve_store::channel_spaces::rows::get_in_workspace(db, &v.ws, &draft.space_id)?
-            .ok_or_else(|| ApiError::not_found("空间"))?;
+    let res = store.read(|db| -> ApiResult<(String, Value)> {
+        if steve_store::Members::new(db)
+            .role(&v.ws, &v.user)?
+            .is_none()
+        {
+            return Err(ApiError::not_found("消息"));
+        }
+        let Some(subject) = repo::subject(db, &v.ws, &id)? else {
+            return Err(ApiError::not_found("消息"));
+        };
+        let s = steve_store::channel_spaces::rows::get_in_workspace(db, &v.ws, &subject.space_id)?
+            .ok_or_else(|| ApiError::not_found("消息"))?;
         let space = spaces::out(db, &s)?;
-        let as_you = draft.on_behalf == "proxy"
-            || (draft.persona_id.is_none()
-                && spaces::identities(db, &s.id)?
-                    .iter()
-                    .any(|i| i.connection_id == s.connection_id && i.mode == spaces::Mode::Own));
-        let persona = match &draft.persona_id {
-            Some(id) => channel_personas::name(db, id)?,
+        let is_out = subject.direction == "out";
+        let mut own_identity = || -> ApiResult<bool> {
+            Ok(spaces::identities(db, &s.id)?
+                .iter()
+                .any(|i| i.connection_id == s.connection_id && i.mode == spaces::Mode::Own))
+        };
+        let as_you = if is_out {
+            subject.on_behalf == "proxy" || (subject.persona_id.is_none() && own_identity()?)
+        } else {
+            own_identity()?
+        };
+        let persona = match &subject.persona_id {
+            Some(pid) => channel_personas::name(db, pid)?,
             None => None,
         };
-        let replied = match draft.reply_to.as_deref() {
-            Some(reference) => repo::replied_to(db, &s.id, reference)?,
-            None => None,
+        let original = if is_out {
+            let direct = match subject.reply_to.as_deref() {
+                Some(reference) => repo::replied_to(db, &s.id, reference)?,
+                None => None,
+            };
+            match direct {
+                Some(msg) => Some(msg),
+                None => repo::source_of(db, &v.ws, &s.id, &subject.id)?,
+            }
+        } else {
+            Some(subject.as_message())
         };
         let mut before = Vec::new();
         let mut reply_to_sender: Option<String> = None;
-        let reply = match replied {
+        let mut link_ext_id = subject.external_id.clone();
+        let reply = match original {
             Some(replied) => {
-                for msg in repo::preceding(db, &s.id, &replied, 3)?.into_iter().rev() {
+                if link_ext_id.is_none() {
+                    link_ext_id = replied.external_id.clone();
+                }
+                for msg in repo::preceding(db, &s.id, &replied, CONTEXT_BEFORE_LIMIT)?
+                    .into_iter()
+                    .rev()
+                {
                     let name = if msg.out {
                         "Steve".to_string()
                     } else {
@@ -256,7 +292,12 @@ async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiR
                             msg.sender_account_id.as_deref(),
                         )?
                     };
-                    before.push(json!({"sender": name, "text": msg.text, "at": msg.created}));
+                    let text = crate::media::present(db, &msg.id)
+                        .map(|(t, _)| t)
+                        .unwrap_or(msg.text);
+                    before.push(
+                        json!({"id": msg.id, "sender": name, "text": text, "at": msg.created}),
+                    );
                 }
                 let sender = sender_name(
                     db,
@@ -264,17 +305,20 @@ async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiR
                     replied.sender_account_id.as_deref(),
                 )?;
                 reply_to_sender = Some(sender.clone());
+                let text = crate::media::present(db, &replied.id)
+                    .map(|(t, _)| t)
+                    .unwrap_or(replied.text);
                 Some(json!({
                     "id": replied.id,
                     "sender": sender,
-                    "text": replied.text,
+                    "text": text,
                     "at": replied.created,
                 }))
             }
             None => None,
         };
         let ai_mark = if as_you {
-            if draft.on_behalf == "proxy" {
+            if is_out && subject.on_behalf == "proxy" {
                 spaces::channel_settings(db, &v.ws, &s.connection_id)?
                     .map(|cs| crate::rules::Trigger::from_value(&cs.trigger).mark)
                     .unwrap_or(true)
@@ -284,63 +328,98 @@ async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiR
         } else {
             false
         };
-        let composed = steve_store::channel_message_repo::outbound::composer_result(db, &id)?;
-        let why = composed["why"]
-            .as_str()
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                composed["reason"]
-                    .as_str()
-                    .and_then(crate::decide::Reason::parse)
-                    .map(|r| r.label().to_string())
-            })
-            .or_else(|| (draft.on_behalf == "proxy").then(|| "按你的触发词代发".into()));
-        let basis_row = crate::basis::of_message(db, &v.ws, &id)?;
-        let disclosure = basis_row.map(|b| {
+        let (why, disclosure, burst_id) = if is_out {
+            let composed = steve_store::channel_message_repo::outbound::composer_result(db, &id)?;
+            let why = composed["why"]
+                .as_str()
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    composed["reason"]
+                        .as_str()
+                        .and_then(crate::decide::Reason::parse)
+                        .map(|r| r.label().to_string())
+                })
+                .or_else(|| (subject.on_behalf == "proxy").then(|| "按你的触发词代发".into()));
+            let basis_row = crate::basis::of_message(db, &v.ws, &id)?;
+            let disclosure = basis_row.map(|b| {
+                json!({
+                    "verdict": b.verdict,
+                    "spans": b.spans,
+                })
+            });
+            let burst_id = steve_store::channel_message_repo::outbound::burst_id_of(db, &id)?;
+            (why, disclosure, burst_id)
+        } else {
+            (None, None, None)
+        };
+        let open = match crate::open_link::message_link(db, &s, link_ext_id.as_deref())? {
+            Some(link) => Some(link),
+            None => crate::open_link::space_link(db, &s)?,
+        };
+        let dir = if is_out { "out" } else { "in" };
+        Ok((
+            dir.to_string(),
             json!({
-                "verdict": b.verdict,
-                "spans": b.spans,
-            })
-        });
-        let burst_id = steve_store::channel_message_repo::outbound::burst_id_of(db, &id)?;
-        let open = crate::open_link::space_link(db, &s)?;
-        Ok(json!({
-            "space": {
-                "id": s.id,
-                "name": space.title,
-                "kind": s.kind,
-                "external": s.has_external,
-                "member_count": space.member_count,
-            },
-            "recipient": {
-                "space_id": s.id,
-                "space_name": space.title,
-                "kind": s.kind,
-                "member_count": space.member_count,
-                "has_external": s.has_external,
-                "reply_to_sender": reply_to_sender,
-            },
-            "speaker": {
+                "direction": dir,
+                "space": {
+                    "id": s.id,
+                    "name": space.title,
+                    "kind": s.kind,
+                    "external": s.has_external,
+                    "member_count": space.member_count,
+                },
+                "recipient": {
+                    "space_id": s.id,
+                    "space_name": space.title,
+                    "kind": s.kind,
+                    "member_count": space.member_count,
+                    "has_external": s.has_external,
+                    "reply_to_sender": reply_to_sender,
+                },
+                "speaker": {
+                    "as_you": as_you,
+                    "mode": if as_you { "self" } else { "bot" },
+                    "name": persona.as_deref().unwrap_or(if as_you { "你本人" } else { "Bot" }),
+                },
                 "as_you": as_you,
-                "mode": if as_you { "self" } else { "bot" },
-                "name": persona.as_deref().unwrap_or(if as_you { "你本人" } else { "Bot" }),
-            },
-            "as_you": as_you,
-            "persona": persona,
-            "text": draft.text,
-            "ai_mark": ai_mark,
-            "why": why,
-            "disclosure": disclosure,
-            "burst_id": burst_id,
-            "open_url": open.as_ref().map(|l| l.url.as_str()),
-            "open_provider": open.as_ref().map(|l| l.provider.as_str()),
-            "reply_to": reply,
-            "before": before,
-        }))
-    })?;
-    Ok(Json(out))
+                "persona": persona,
+                "text": if is_out { subject.text } else { None },
+                "ai_mark": ai_mark,
+                "why": why,
+                "disclosure": disclosure,
+                "burst_id": burst_id,
+                "open_url": open.as_ref().map(|l| l.url.as_str()),
+                "open_provider": open.as_ref().map(|l| l.provider.as_str()),
+                "reply_to": reply,
+                "before": before,
+            }),
+        ))
+    });
+    metrics::histogram!("steve_channel_message_context_seconds")
+        .record(started.elapsed().as_secs_f64());
+    match res {
+        Ok((dir, out)) => {
+            let dir_label: &'static str = if dir == "out" { "out" } else { "in" };
+            metrics::counter!(
+                "steve_channel_message_context_requests_total",
+                "direction" => dir_label,
+                "outcome" => "ok"
+            )
+            .increment(1);
+            Ok(Json(out))
+        }
+        Err(err) => {
+            metrics::counter!(
+                "steve_channel_message_context_requests_total",
+                "direction" => "unknown",
+                "outcome" => "error"
+            )
+            .increment(1);
+            Err(err)
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

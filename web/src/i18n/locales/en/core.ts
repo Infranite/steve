@@ -690,6 +690,8 @@ export default {
     draftNotSent: "Not sent",
     originalMessage: "Original message",
     originalExcerpt: "Original message excerpt",
+    expandOriginal: "Show full message",
+    collapseOriginal: "Show less",
     noReplyDraft: "No reply draft yet",
     replyHistory: "View earlier conversation",
     starredContact: "⭐ Starred contact",
