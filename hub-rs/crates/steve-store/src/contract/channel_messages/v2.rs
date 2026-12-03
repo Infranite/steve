@@ -502,7 +502,9 @@ pub fn upsert_v2_reaction(w: &mut W<'_>, r: &UpsertReactionV2<'_>) -> Result<()>
 /// reactions (across BOTH inbound and outbound messages) for `ids`.
 ///
 /// Historical rows with `content_json IS NULL` are deterministically projected as
-/// [`MessageContent::plain`] over their stored `text`.
+/// [`MessageContent::plain`] over their stored `text`. Rows already purged by retention
+/// (`purged IS NOT NULL`) always project as empty `MessageContent::plain("")` with
+/// `has_stored_content = false` even if legacy `content_json` has not been scrubbed yet.
 pub fn load_v2_by_ids(
     r: &mut impl Read,
     ids: &[String],
@@ -526,6 +528,7 @@ pub fn load_v2_by_ids(
                 "edited_at",
                 "deleted_at",
                 "delete_reason",
+                "purged",
             ])
             .from("chan_messages")
             .and_where(Expr::col("id").in_subquery(id_subquery)),
@@ -539,14 +542,19 @@ pub fn load_v2_by_ids(
             let edited_at: Option<i64> = row.get(6)?;
             let deleted_at: Option<i64> = row.get(7)?;
             let delete_reason_raw: Option<String> = row.get(8)?;
-            let (content, has_stored_content) = match content_json.as_deref() {
-                Some(raw) if !raw.trim().is_empty() => {
-                    match serde_json::from_str::<MessageContent>(raw) {
-                        Ok(parsed) => (parsed, true),
-                        Err(_) => (MessageContent::plain(text.unwrap_or_default()), false),
+            let purged: Option<i64> = row.get(9)?;
+            let (content, has_stored_content) = if purged.is_some() {
+                (MessageContent::plain(""), false)
+            } else {
+                match content_json.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        match serde_json::from_str::<MessageContent>(raw) {
+                            Ok(parsed) => (parsed, true),
+                            Err(_) => (MessageContent::plain(text.unwrap_or_default()), false),
+                        }
                     }
+                    _ => (MessageContent::plain(text.unwrap_or_default()), false),
                 }
-                _ => (MessageContent::plain(text.unwrap_or_default()), false),
             };
             Ok(StoredMessageV2 {
                 id,

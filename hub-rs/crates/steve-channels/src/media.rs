@@ -245,10 +245,14 @@ fn blocked(r: &Source, a: &Value) -> Option<MediaError> {
     if !matches!(r.status.as_str(), "received" | "sent") {
         return Some(MediaError::Recalled);
     }
+    let downloadable = a.get("downloadable").and_then(Value::as_bool);
     match a["kind"].as_str() {
         Some("folder") => return Some(MediaError::Folder),
-        Some("sticker") => return Some(MediaError::Sticker),
+        Some("sticker") if downloadable != Some(true) => return Some(MediaError::Sticker),
         _ => {}
+    }
+    if downloadable == Some(false) {
+        return Some(MediaError::Unsupported);
     }
     if a["key"].as_str().is_none_or(str::is_empty) {
         return Some(MediaError::NoKey);
@@ -258,6 +262,99 @@ fn blocked(r: &Source, a: &Value) -> Option<MediaError> {
 
 fn is_resource(a: &Value) -> bool {
     matches!(a["type"].as_str(), Some("image" | "file"))
+}
+
+/// Projects `channel.v2` [`steve_channel_api::ContentBlock`] attachments and card link actions
+/// into the `chan_messages.attachments` array contract consumed by [`present`],
+/// [`fetch_for_viewer`], and [`crate::decide::action_link`]:
+/// - `MediaKind::Image` -> `{"type": "image", "key": asset_id, ...}`
+/// - `MediaKind::File | Audio | Video | Sticker` ->
+///   `{"type": "file", "kind": kind.code(), "key": asset_id, ...}`
+/// - `ContentBlock::Card` with `CardAction::Link` ->
+///   `{"type": "card", "title": ..., "blocks": [{"t": "buttons", "items": [...]}]}`
+///
+/// Traverses blocks in deterministic pre-order DFS matching
+/// [`steve_channel_api::MessageContent::attachments`] (bounded by
+/// [`steve_channel_api::MAX_CONTENT_NESTING_DEPTH`]) so media entries align 1:1 with inline
+/// `ContentBlock::Attachment` nodes in the Web renderer.
+pub fn collect_v2_attachments(blocks: &[steve_channel_api::ContentBlock]) -> Vec<Value> {
+    fn walk(blocks: &[steve_channel_api::ContentBlock], depth: usize, out: &mut Vec<Value>) {
+        if depth > steve_channel_api::MAX_CONTENT_NESTING_DEPTH {
+            return;
+        }
+        for block in blocks {
+            match block {
+                steve_channel_api::ContentBlock::Attachment { attachment } => {
+                    let mut obj = serde_json::Map::new();
+                    match attachment.kind {
+                        steve_channel_api::MediaKind::Image => {
+                            obj.insert("type".into(), json!("image"));
+                        }
+                        kind => {
+                            obj.insert("type".into(), json!("file"));
+                            obj.insert("kind".into(), json!(kind.code()));
+                        }
+                    }
+                    obj.insert("key".into(), json!(attachment.asset_id.as_str()));
+                    obj.insert("name".into(), json!(attachment.name));
+                    obj.insert("mime".into(), json!(attachment.mime));
+                    obj.insert("size_bytes".into(), json!(attachment.size_bytes));
+                    obj.insert("downloadable".into(), json!(attachment.downloadable));
+                    out.push(Value::Object(obj));
+                }
+                steve_channel_api::ContentBlock::List { items, .. } => {
+                    for item in items {
+                        walk(item, depth + 1, out);
+                    }
+                }
+                steve_channel_api::ContentBlock::BlockQuote { blocks } => {
+                    walk(blocks, depth + 1, out);
+                }
+                steve_channel_api::ContentBlock::Card { card } => {
+                    walk(&card.body, depth + 1, out);
+                    let link_items: Vec<Value> = card
+                        .actions
+                        .iter()
+                        .filter_map(|act| match act {
+                            steve_channel_api::CardAction::Link { label, url }
+                                if !url.trim().is_empty() =>
+                            {
+                                Some(json!({
+                                    "text": label,
+                                    "url": url,
+                                    "disabled": false,
+                                    "callback": false,
+                                }))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !link_items.is_empty() {
+                        out.push(json!({
+                            "type": "card",
+                            "title": card.header.as_ref().map(|h| h.title.as_str()),
+                            "blocks": [{"t": "buttons", "items": link_items}],
+                        }));
+                    }
+                }
+                steve_channel_api::ContentBlock::ForwardedBundle { bundle } => {
+                    for item in &bundle.items {
+                        walk(&item.content.blocks, depth + 1, out);
+                    }
+                }
+                steve_channel_api::ContentBlock::Paragraph { .. }
+                | steve_channel_api::ContentBlock::Heading { .. }
+                | steve_channel_api::ContentBlock::CodeBlock { .. }
+                | steve_channel_api::ContentBlock::Divider
+                | steve_channel_api::ContentBlock::SharedObject { .. }
+                | steve_channel_api::ContentBlock::Footer { .. }
+                | steve_channel_api::ContentBlock::Unsupported { .. } => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, 0, &mut out);
+    out
 }
 
 /// The key of a stored resource entry naming the `connections.adapter` its `key` belongs to.
@@ -291,6 +388,7 @@ fn public_entry(msg: &str, i: usize, a: &Value, why: Option<MediaError>) -> Valu
     let mut o = a.as_object().cloned().unwrap_or_default();
     o.remove("key");
     o.remove(ADAPTER_STAMP);
+    o.remove("downloadable");
     o.entry("source").or_insert(json!("message"));
     if a["type"] == "file" {
         o.entry("kind").or_insert(json!("file"));
@@ -331,10 +429,10 @@ pub(crate) fn present_source(db: &mut impl Read, r: &Source) -> (Option<String>,
         .map(|(i, a)| {
             if !is_resource(a) {
                 let mut public = a.clone();
-                if public.get("reference_id").is_some() {
-                    if let Some(o) = public.as_object_mut() {
-                        o.remove("key");
-                    }
+                if let Some(o) = public.as_object_mut() {
+                    o.remove("key");
+                    o.remove(ADAPTER_STAMP);
+                    o.remove("downloadable");
                 }
                 return public;
             }
@@ -363,8 +461,14 @@ pub fn resources_of(attachments: &Value) -> Vec<ResourceRef> {
         .enumerate()
         .filter(|(_, a)| is_resource(a))
         .filter(|(_, a)| {
-            !matches!(a["kind"].as_str(), Some("folder" | "sticker"))
-                && a["key"].as_str().is_some_and(|k| !k.is_empty())
+            let downloadable = a.get("downloadable").and_then(Value::as_bool);
+            if downloadable == Some(false) {
+                return false;
+            }
+            let kind = a["kind"].as_str();
+            let blocked_kind =
+                kind == Some("folder") || (kind == Some("sticker") && downloadable != Some(true));
+            !blocked_kind && a["key"].as_str().is_some_and(|k| !k.is_empty())
         })
         .map(|(i, a)| ResourceRef {
             index: i,
@@ -699,5 +803,102 @@ mod tests {
         let r = resources_of(&a);
         assert_eq!(r.iter().map(|x| x.index).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(r[1].file_kind.as_deref(), Some("video"));
+    }
+
+    #[test]
+    fn collect_v2_attachments_normalizes_media_kinds_and_preserves_card_links() {
+        use steve_channel_api::{
+            ActionId, AssetId, AttachmentRef, CardAction, CardActionStyle, CardHeader, CardTone,
+            ContentBlock, MediaKind, SemanticCard,
+        };
+
+        let att = |id: &str, kind: MediaKind, name: &str, downloadable: bool| AttachmentRef {
+            asset_id: AssetId::new(id),
+            kind,
+            downloadable,
+            name: Some(name.into()),
+            mime: None,
+            size_bytes: Some(42),
+            width: None,
+            height: None,
+            duration_ms: None,
+            is_voice_note: false,
+            transcript: None,
+            caption: None,
+        };
+
+        let blocks = vec![
+            ContentBlock::Attachment {
+                attachment: att("a.img", MediaKind::Image, "shot.png", true),
+            },
+            ContentBlock::Attachment {
+                attachment: att("a.aud", MediaKind::Audio, "voice.ogg", true),
+            },
+            ContentBlock::Attachment {
+                attachment: att("a.vid", MediaKind::Video, "demo.mp4", true),
+            },
+            ContentBlock::Attachment {
+                attachment: att("a.stk_dl", MediaKind::Sticker, "wave.webp", true),
+            },
+            ContentBlock::Attachment {
+                attachment: att("a.stk_no", MediaKind::Sticker, "pack.webp", false),
+            },
+            ContentBlock::Card {
+                card: SemanticCard {
+                    header: Some(CardHeader {
+                        title: "Deploy Ready".into(),
+                        subtitle: None,
+                        tone: CardTone::Info,
+                    }),
+                    body: vec![ContentBlock::Attachment {
+                        attachment: att("a.doc", MediaKind::File, "notes.pdf", true),
+                    }],
+                    fields: vec![],
+                    actions: vec![
+                        CardAction::Button {
+                            action_id: ActionId::new("approve"),
+                            label: "Approve".into(),
+                            style: CardActionStyle::Primary,
+                            disabled: false,
+                        },
+                        CardAction::Link {
+                            label: "Open Pipeline".into(),
+                            url: "https://ci.example.test/runs/99".into(),
+                        },
+                    ],
+                    footer: None,
+                },
+            },
+        ];
+
+        let collected = collect_v2_attachments(&blocks);
+        assert_eq!(collected.len(), 7);
+        assert_eq!(collected[0]["type"], "image");
+        assert_eq!(collected[1]["type"], "file");
+        assert_eq!(collected[1]["kind"], "audio");
+        assert_eq!(collected[2]["type"], "file");
+        assert_eq!(collected[2]["kind"], "video");
+        assert_eq!(collected[3]["type"], "file");
+        assert_eq!(collected[3]["kind"], "sticker");
+        assert_eq!(collected[3]["downloadable"], true);
+        assert_eq!(collected[4]["type"], "file");
+        assert_eq!(collected[4]["kind"], "sticker");
+        assert_eq!(collected[4]["downloadable"], false);
+        assert_eq!(collected[5]["type"], "file");
+        assert_eq!(collected[5]["kind"], "file");
+        assert_eq!(collected[6]["type"], "card");
+
+        // CardAction::Link is visible to decide::action_link (runtime S7).
+        assert_eq!(
+            crate::decide::action_link(&Value::Array(collected.clone())).as_deref(),
+            Some("https://ci.example.test/runs/99")
+        );
+
+        // Downloadable audio/video/sticker/image/file are all fetchable; non-downloadable sticker is skipped.
+        let fetchable = resources_of(&Value::Array(collected));
+        assert_eq!(
+            fetchable.iter().map(|x| x.index).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 5]
+        );
     }
 }

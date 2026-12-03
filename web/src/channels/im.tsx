@@ -397,10 +397,6 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
   const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
   const [stoppingTurn, setStoppingTurn] = useState(false)
-  const stopLiveTurn = useCallback(() => {
-    setStoppingTurn(true)
-    void conversationsApi.stop(space).catch(() => {}).finally(() => setStoppingTurn(false))
-  }, [space])
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(true), fromEnd = useRef(0), prepending = useRef(false)
   const lastTop = useRef(0), lastHeight = useRef(0)
@@ -510,6 +506,18 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
       }
     }
   }, [space, reload])
+  const stopLiveTurn = useCallback(async () => {
+    setStopError("")
+    setStoppingTurn(true)
+    try {
+      await conversationsApi.stop(space)
+      if (alive.current) reload()
+    } catch (e) {
+      if (alive.current) setStopError(e instanceof Error ? e.message : tr("thread:record.stopFailed"))
+    } finally {
+      if (alive.current) setStoppingTurn(false)
+    }
+  }, [space, reload])
   const close = async () => {
     const hash = location.hash
     setClosing(true); setCloseError("")
@@ -558,9 +566,9 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
             )
             const stoppable = x.k === "msg" && canStopHandling(h)
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
-            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
+            return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
-          {data && <SpaceLiveSteps space={space} memory={memory} onStop={stopLiveTurn} stopping={stoppingTurn} />}
+          {data && <SpaceLiveSteps space={space} memory={memory} onStop={() => void stopLiveTurn()} stopping={stoppingTurn} />}
           {data && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
       </div>
@@ -575,6 +583,17 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
   const t = useT()
   if (item.k === "day") return <div className="my-5 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{dayLabel(item.at)}</span><span className="h-px flex-1 bg-border/70" /></div>
   if (item.k === "purged") return <p className="my-3 text-center type-footnote text-tertiary" title={`${clock(item.first)}–${clock(item.last)}`} data-im-purged={item.count}>{t("thread:conv.purged", { count: item.count })}</p>
+  if (item.k === "system") {
+    const { r } = item
+    return (
+      <div className="my-3 flex flex-col items-center gap-0.5 px-4 text-center" data-msg={r.id} data-im-system-notice>
+        <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full bg-muted/45 px-3 py-1 type-footnote text-muted-foreground">
+          <ChannelMessageBody message={r} provider={r.open_provider ?? provider} />
+          <time className="shrink-0 tabular-nums text-tertiary" dateTime={new Date(r.created).toISOString()}>{clock(r.created)}</time>
+        </div>
+      </div>
+    )
+  }
   const { r, mine, head, asYou } = item
   const name = r.sender.name || t("thread:who.someone")
   const href = openable(r.open_url)

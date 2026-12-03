@@ -4,6 +4,8 @@ import { avatarSrc, hasUploadedAvatar } from "@/actor"
 
 export const MAX_SPACE_AVATAR_URL_CHARS = 2048
 
+const SPACE_AVATAR_PREFIX = "/api/spaces/"
+const SPACE_AVATAR_SUFFIX = "/avatar"
 const SPACE_AVATAR_API_RE = /^\/api\/spaces\/[A-Za-z0-9._-]+\/avatar$/
 const CONTROL_OR_SPACE_RE = /[\u0000-\u001f\u007f\s]/
 
@@ -40,14 +42,17 @@ export type ResolvedSpaceAvatar =
     }
   | { kind: "group"; name: string; src?: string; seed: string }
 
-/** Strict allowlist: accepts ONLY same-origin Hub-proxied `/api/spaces/:id/avatar` routes. */
+/** Strict allowlist: accepts ONLY same-origin Hub-proxied `/api/spaces/:id/avatar` routes (rejects dot segments). */
 export function safeSpaceAvatarUrl(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > MAX_SPACE_AVATAR_URL_CHARS || CONTROL_OR_SPACE_RE.test(trimmed)) {
     return undefined
   }
-  return SPACE_AVATAR_API_RE.test(trimmed) ? trimmed : undefined
+  if (!SPACE_AVATAR_API_RE.test(trimmed)) return undefined
+  const spaceId = trimmed.slice(SPACE_AVATAR_PREFIX.length, -SPACE_AVATAR_SUFFIX.length)
+  if (spaceId === "." || spaceId === "..") return undefined
+  return trimmed
 }
 
 function seedFromAvatar(avatar: unknown): string | undefined {

@@ -160,6 +160,14 @@ export function SpaceView({ id }: { id: string }) {
 
 function Msg({ m, spaceId, provider, bot, me }: { m: ChanMessage; spaceId: string; provider?: string | null; bot?: string; me: boolean }) {
   const t = useT()
+  if (m.kind === "system_notice") {
+    return (
+      <div className="my-1.5 flex items-center justify-center gap-1.5 rounded-full bg-muted/45 px-3 py-1 text-center type-footnote text-muted-foreground" data-msg={m.id} data-space-system-notice>
+        <ChannelMessageBody message={m} provider={provider} />
+        <span className="shrink-0 tabular-nums text-tertiary">{tm(m.created)}</span>
+      </div>
+    )
+  }
   const out = m.direction === "out"
   return (
     <div className={cn("-mx-3 flex gap-2.5 rounded-xl px-3 py-2.5", out && "bg-muted/60")} data-msg={m.id}>

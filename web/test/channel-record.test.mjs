@@ -206,3 +206,37 @@ test("canStopHandling allows stopping active channel work but excludes outbox-pe
   assert.equal(canStopHandling(null), false)
   assert.equal(canStopHandling(undefined), false)
 })
+
+test("system_notice renders as a centered system timeline entry and resets adjacent sender runs (B4)", () => {
+  const sys = (id, at, text, extra = {}) => ({
+    id,
+    created: at,
+    direction: "in",
+    on_behalf: "none",
+    persona_id: null,
+    text,
+    kind: "system_notice",
+    attachments: [],
+    purged: null,
+    sender: { name: "", party_id: null },
+    ...extra,
+  })
+  const items = imTimeline([
+    im("m1", DAY, "ann"),
+    sys("s1", DAY + 30_000, "Alice 加入了群聊"),
+    im("m2", DAY + 60_000, "ann"),
+    sys("s2", DAY + 90_000, null, {
+      content_v2: {
+        blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Bob 修改了群名称" }] }],
+        plain_fallback: "Bob 修改了群名称",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+    im("m3", DAY + 120_000, "", { sender: { name: "", party_id: null } }),
+  ], ME)
+
+  assert.deepEqual(
+    items.map((x) => (x.k === "msg" ? `${x.r.id}:${x.head ? "head" : "-"}` : x.k === "system" ? `sys:${x.r.id}` : x.k)),
+    ["day", "m1:head", "sys:s1", "m2:head", "sys:s2", "m3:head"],
+  )
+})

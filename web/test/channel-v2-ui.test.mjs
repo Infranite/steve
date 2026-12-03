@@ -65,17 +65,28 @@ const messageBodyMod = loadTs("../src/channels/message-body.tsx", {
   "@/channels/content-blocks": contentBlocksMod,
   "@/channels/attachment-placeholder": {
     isAttachmentPlaceholder: () => false,
-    isRenderedMedia: () => false,
+    isRenderedMedia: (a) => !!a && (a.type === "image" || a.type === "file"),
   },
   "@/channels/message-resource": {
-    MessageResource: () => null,
+    MessageResource: ({ url, name, image, unavailable }) =>
+      React.createElement("div", {
+        "data-message-resource": image ? "image" : "file",
+        "data-res-url": url ?? "",
+        "data-res-unavailable": unavailable ?? "",
+      }, name),
     downloadChannelResource: () => {},
     readChannelImageUrl: async () => null,
   },
-  "@/channels/open-in-app": { providerAppName: () => "Feishu" },
+  "@/channels/open-in-app": {
+    providerAppName: (provider) => {
+      if (!provider) return ""
+      if (provider === "feishu") return "Feishu"
+      return provider
+    },
+  },
   "@/channels/rich-text": { formatRichText: (s) => s, isRichText: () => false },
   "@/components/image-viewer": { ImageViewer: () => null },
-  "@/i18n": { useT: () => (k) => k },
+  "@/i18n": { useT: () => (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k) },
   "@/ui": { Disclosure: ({ children }) => React.createElement("div", null, children) },
 })
 
@@ -235,4 +246,146 @@ test("ChannelMessageBody handles system_notice, edited_at, deleted_at, and legac
   )
   assert.match(deletedHtml, /data-message-recalled/)
   assert.doesNotMatch(deletedHtml, /Gone/)
+})
+
+test("ReactionPills renders structured EmojiRef and strips custom: prefix without exposing storage keys (B2)", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_rx",
+        text: "Shipped!",
+        status: "sent",
+        purged: null,
+        reactions: [
+          {
+            actor: { name: "Alice", party_id: "p_a" },
+            emoji: "custom:THUMBSUP",
+            emoji_ref: { kind: "custom", key: "THUMBSUP", shortcode: "thumbsup" },
+            origin: "manual",
+            at: 100,
+          },
+          {
+            actor: { name: "Bob", party_id: "p_b" },
+            emoji: "custom:THUMBSUP",
+            emoji_ref: { kind: "custom", key: "THUMBSUP", shortcode: "thumbsup" },
+            origin: "manual",
+            at: 101,
+          },
+          {
+            actor: { name: "Carol", party_id: "p_c" },
+            emoji: "🎉",
+            emoji_ref: { kind: "unicode", glyph: "🎉" },
+            origin: "manual",
+            at: 102,
+          },
+          {
+            actor: { name: "Dave", party_id: "p_d" },
+            emoji: "custom:WAVE",
+            origin: "manual",
+            at: 103,
+          },
+        ],
+      },
+    }),
+  )
+  assert.match(html, /data-message-reactions/)
+  assert.match(html, /data-reaction-label=":thumbsup:"/)
+  assert.match(html, />2</)
+  assert.match(html, /data-reaction-label="🎉"/)
+  assert.match(html, /data-reaction-label=":WAVE:"/)
+  assert.doesNotMatch(html, /custom:THUMBSUP/)
+  assert.doesNotMatch(html, /custom:WAVE/)
+})
+
+test("ChannelMessageBody renders v2 attachments once inline in document order with proxy URLs (B3)", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_att",
+        text: "Look at these",
+        status: "received",
+        purged: null,
+        content_v2: {
+          blocks: [
+            { type: "paragraph", inlines: [{ type: "text", text: "First image:" }] },
+            {
+              type: "attachment",
+              attachment: { asset_id: "a.1", kind: "image", downloadable: true, name: "arch.png", is_voice_note: false, caption: "Architecture" },
+            },
+            { type: "paragraph", inlines: [{ type: "text", text: "Voice note:" }] },
+            {
+              type: "attachment",
+              attachment: { asset_id: "a.2", kind: "audio", downloadable: true, name: "note.ogg", is_voice_note: true, transcript: "Deploy at 3pm" },
+            },
+            {
+              type: "attachment",
+              attachment: { asset_id: "a.3", kind: "sticker", downloadable: false, name: "pack.webp", is_voice_note: false },
+            },
+          ],
+          plain_fallback: "Look at these",
+          provenance: { fidelity: { kind: "full" } },
+        },
+        attachments: [
+          { type: "image", name: "arch.png", url: "/api/chan-messages/cm_att/resources/0" },
+          { type: "file", kind: "audio", name: "note.ogg", url: "/api/chan-messages/cm_att/resources/1" },
+          { type: "file", kind: "sticker", name: "pack.webp", unavailable: "sticker" },
+        ],
+      },
+    }),
+  )
+  // Exactly 3 MessageResource nodes (zero duplicate bottom attachments, zero static AttachmentCard placeholders).
+  assert.equal((html.match(/data-message-resource=/g) ?? []).length, 3)
+  assert.equal((html.match(/data-v2-attachment=/g) ?? []).length, 0)
+  assert.match(html, /data-res-url="\/api\/chan-messages\/cm_att\/resources\/0"/)
+  assert.match(html, /data-res-url="\/api\/chan-messages\/cm_att\/resources\/1"/)
+  assert.match(html, /data-res-unavailable="channels:unavailable\.sticker:/)
+  assert.match(html, /Architecture/)
+  assert.match(html, /Deploy at 3pm/)
+  // Document order preserved: First image -> arch.png -> Voice note -> note.ogg
+  assert.ok(html.indexOf("First image:") < html.indexOf("arch.png"))
+  assert.ok(html.indexOf("arch.png") < html.indexOf("Voice note:"))
+  assert.ok(html.indexOf("Voice note:") < html.indexOf("note.ogg"))
+})
+
+test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content_v2 over legacy card (S4)", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_s4",
+        text: "Build Card",
+        status: "received",
+        purged: null,
+        content_v2: {
+          blocks: [
+            {
+              type: "card",
+              card: {
+                header: { title: "V2 Build Card", tone: "info" },
+                actions: [{ kind: "link", label: "Open Build", url: "https://ci.example/1" }],
+              },
+            },
+            {
+              type: "unsupported",
+              unsupported: { platform_type: "encrypted", category: "encrypted", title: "Encrypted message" },
+            },
+          ],
+          plain_fallback: "V2 Build Card",
+          provenance: { fidelity: { kind: "full" } },
+        },
+        attachments: [
+          {
+            type: "card",
+            title: "Legacy Card Should Not Win",
+            blocks: [{ t: "buttons", items: [{ text: "Open Build", url: "https://ci.example/1", disabled: false, callback: false }] }],
+          },
+        ],
+      },
+    }),
+  )
+  assert.match(html, /data-v2-card/)
+  assert.match(html, /V2 Build Card/)
+  assert.doesNotMatch(html, /data-message-card/)
+  assert.doesNotMatch(html, /Legacy Card Should Not Win/)
+  assert.match(html, /channels:word\.sourceApp/)
+  assert.doesNotMatch(html, /channels:word\.feishu/)
 })

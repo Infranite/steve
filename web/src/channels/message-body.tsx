@@ -1,13 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { ChartNoAxesColumnIcon, ExternalLinkIcon, ImageIcon, SquarePenIcon } from "lucide-react"
 import { cardLink } from "@/channels/card-link"
-import { ContentBlocks } from "@/channels/content-blocks"
+import { collectContentAttachments, ContentBlocks, emojiLabel } from "@/channels/content-blocks"
 import { isAttachmentPlaceholder, isRenderedMedia } from "@/channels/attachment-placeholder"
 import { downloadChannelResource, MessageResource, readChannelImageUrl } from "@/channels/message-resource"
 import { providerAppName } from "@/channels/open-in-app"
 import { formatRichText, isRichText } from "@/channels/rich-text"
 import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import type { ChanMessage, ChanReaction } from "@/api/channels"
+import type { AttachmentRef } from "@/gen/channel-v2/AttachmentRef"
 import { useT } from "@/i18n"
 
 const CardMarkdown = lazy(() => import("@/channels/card-markdown"))
@@ -83,21 +84,43 @@ function Card({ card, text, app }: { card: CardAttachment; text: string | null; 
   </section>
 }
 
+const CUSTOM_EMOJI_PREFIX = "custom:"
+
+function formatReactionLabel(r: Pick<ChanReaction, "emoji" | "emoji_ref">): string {
+  if (r.emoji_ref) return emojiLabel(r.emoji_ref)
+  const raw = r.emoji?.trim() ?? ""
+  if (!raw) return ""
+  if (raw.startsWith(CUSTOM_EMOJI_PREFIX)) {
+    const inner = raw.slice(CUSTOM_EMOJI_PREFIX.length).trim()
+    return inner ? `:${inner}:` : ""
+  }
+  return raw
+}
+
+function reactionGroupKey(r: Pick<ChanReaction, "emoji" | "emoji_ref">, label: string): string {
+  if (r.emoji_ref) {
+    return r.emoji_ref.kind === "unicode" ? `u:${r.emoji_ref.glyph}` : `c:${r.emoji_ref.key}`
+  }
+  return `s:${label}`
+}
+
 function ReactionPills({ reactions }: { reactions?: ChanReaction[] }) {
   if (!reactions?.length) return null
-  const grouped = new Map<string, string[]>()
+  const grouped = new Map<string, { label: string; names: string[] }>()
   for (const r of reactions) {
-    if (!r.emoji) continue
-    const names = grouped.get(r.emoji) ?? []
-    if (r.actor?.name && !names.includes(r.actor.name)) names.push(r.actor.name)
-    grouped.set(r.emoji, names)
+    const label = formatReactionLabel(r)
+    if (!label) continue
+    const key = reactionGroupKey(r, label)
+    const entry = grouped.get(key) ?? { label, names: [] }
+    if (r.actor?.name && !entry.names.includes(r.actor.name)) entry.names.push(r.actor.name)
+    grouped.set(key, entry)
   }
   if (!grouped.size) return null
   return (
     <div className="flex flex-wrap gap-1 pt-0.5" data-message-reactions>
-      {[...grouped.entries()].map(([emoji, names]) => (
-        <span key={emoji} title={names.join(", ")} className="inline-flex items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
-          <span>{emoji}</span>
+      {[...grouped.entries()].map(([key, { label, names }]) => (
+        <span key={key} title={names.join(", ")} data-reaction-label={label} className="inline-flex items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
+          <span>{label}</span>
           {names.length > 1 && <span className="tabular-nums">{names.length}</span>}
         </span>
       ))}
@@ -155,45 +178,92 @@ export function ChannelMessageBody({ message: m, provider }: {
       })),
     [imageEntries, previewMap],
   )
+  const hasV2Blocks = !!m.content_v2?.blocks?.length
+  const v2MediaBinding = useMemo(() => {
+    const byRef = new Map<AttachmentRef, number>()
+    const consumed = new Set<number>()
+    if (!hasV2Blocks || !m.content_v2) return { byRef, consumed }
+    const mediaIndices: number[] = []
+    attachments.forEach((a, i) => {
+      if (isRenderedMedia(a)) mediaIndices.push(i)
+    })
+    const refs = collectContentAttachments(m.content_v2)
+    for (let k = 0; k < refs.length && k < mediaIndices.length; k++) {
+      const attIndex = mediaIndices[k]
+      byRef.set(refs[k], attIndex)
+      consumed.add(attIndex)
+    }
+    return { byRef, consumed }
+  }, [hasV2Blocks, m.content_v2, attachments])
   if (m.purged || m.text === null) return <p className="type-body text-muted-foreground" data-message-purged>{t("channels:body.purged")}</p>
   if (m.status === "recalled" || m.deleted_at != null) return <p className="type-body text-muted-foreground" data-message-recalled>{t("channels:body.recalled")}</p>
-  const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.feishu")
+  const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.sourceApp")
   if (m.kind === "system_notice") {
     return <div className="flex min-w-0 flex-col gap-1 type-footnote text-muted-foreground" data-message-system-notice>
-      {m.content_v2?.blocks?.length ? <ContentBlocks content={m.content_v2} app={app} /> : <span className="whitespace-pre-wrap break-words">{m.text}</span>}
+      {hasV2Blocks ? <ContentBlocks content={m.content_v2!} app={app} /> : <span className="whitespace-pre-wrap break-words">{m.text}</span>}
     </div>
   }
-  const card = attachments.find((a): a is CardAttachment => a.type === "card")
+  const card = hasV2Blocks ? undefined : attachments.find((a): a is CardAttachment => a.type === "card")
   const media = attachments.filter(isRenderedMedia)
-  const hasV2Blocks = !card && !!m.content_v2?.blocks?.length
   /* suppress only known stand-in placeholders ("[image]", "[图片]", etc.) when their attachment is rendered */
   const text = m.text && !card && isAttachmentPlaceholder(m.text, media) ? null : m.text
   const rich = !card && !hasV2Blocks && !!text && isRichText(text)
   const galleryIndexByAtt = new Map(imageEntries.map((entry, idx) => [entry.attIndex, idx]))
+  const renderMediaAt = (i: number, meta?: Pick<AttachmentRef, "caption" | "transcript">) => {
+    const a = attachments[i]
+    if (!a || !isRenderedMedia(a)) return null
+    const expected = `/api/chan-messages/${encodeURIComponent(m.id)}/resources/${i}`
+    const url = a.url === expected ? expected : undefined
+    const name = a.name || t(
+      a.type === "image"
+        ? "channels:body.image"
+        : a.kind === "audio"
+          ? "channels:body.audio"
+          : a.kind === "video"
+            ? "channels:body.video"
+            : a.kind === "sticker"
+              ? "channels:body.sticker"
+              : "channels:body.file",
+    )
+    const why = unavailableKey(a.unavailable)
+    const galleryPos = galleryIndexByAtt.get(i)
+    const node = (
+      <MessageResource
+        key={`${m.id}:${i}`}
+        url={url}
+        name={name}
+        image={a.type === "image"}
+        unavailable={why ? t(why, { app }) : undefined}
+        onPreview={galleryPos !== undefined ? () => setViewerIndex(galleryPos) : undefined}
+        onPreviewReady={galleryPos !== undefined ? (u) => setPreviewFor(i, u) : undefined}
+      />
+    )
+    if (!meta?.caption && !meta?.transcript) return node
+    return (
+      <div key={`${m.id}:${i}`} className="flex min-w-0 flex-col gap-1">
+        {node}
+        {meta.caption && <div className="px-1 type-footnote text-muted-foreground">{meta.caption}</div>}
+        {meta.transcript && <div className="px-1 type-footnote text-foreground/80">{meta.transcript}</div>}
+      </div>
+    )
+  }
   return <div className="flex min-w-0 max-w-full flex-col gap-2" data-channel-body>
-    {card ? <Card card={card} text={m.text} app={app} />
-      : hasV2Blocks ? <ContentBlocks content={m.content_v2!} app={app} />
+    {hasV2Blocks ? (
+      <ContentBlocks
+        content={m.content_v2!}
+        app={app}
+        renderAttachment={(att) => {
+          const idx = v2MediaBinding.byRef.get(att)
+          return idx !== undefined ? renderMediaAt(idx, att) : null
+        }}
+      />
+    ) : card ? <Card card={card} text={m.text} app={app} />
       : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(text ?? "")} /></div>
       : text ? <div className="whitespace-pre-wrap break-words type-body">{text}</div>
       : !media.length && <p className="type-body text-muted-foreground">{m.status === "draft" ? t("channels:body.draftEmpty") : t("channels:body.noText")}</p>}
     {attachments.map((a, i) => {
-      if (!isRenderedMedia(a)) return null
-      const expected = `/api/chan-messages/${encodeURIComponent(m.id)}/resources/${i}`
-      const url = a.url === expected ? expected : undefined
-      const name = a.name || t(a.type === "image" ? "channels:body.image" : a.kind === "audio" ? "channels:body.audio" : a.kind === "video" ? "channels:body.video" : "channels:body.file")
-      const why = unavailableKey(a.unavailable)
-      const galleryPos = galleryIndexByAtt.get(i)
-      return (
-        <MessageResource
-          key={`${m.id}:${i}`}
-          url={url}
-          name={name}
-          image={a.type === "image"}
-          unavailable={why ? t(why, { app }) : undefined}
-          onPreview={galleryPos !== undefined ? () => setViewerIndex(galleryPos) : undefined}
-          onPreviewReady={galleryPos !== undefined ? (u) => setPreviewFor(i, u) : undefined}
-        />
-      )
+      if (!isRenderedMedia(a) || v2MediaBinding.consumed.has(i)) return null
+      return renderMediaAt(i)
     })}
     {viewerItems.length > 0 && (
       <ImageViewer
