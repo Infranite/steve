@@ -222,7 +222,8 @@ fn merge_memberships(
 }
 
 /// Merges `from` into `into` inside `tx` and returns the merge id. Both must be active contacts of
-/// the viewer's workspace, visible to them, not the same, and `from` not “我”.
+/// the viewer's workspace, visible to them, not the same, and neither `from` nor `into` may be
+/// “我” (merging into “我” requires [`merge_tx_confirmed`]).
 pub fn merge_tx(
     tx: &mut W<'_>,
     hooks: &[Arc<dyn PartyHooks>],
@@ -230,6 +231,35 @@ pub fn merge_tx(
     actor: &str,
     from_id: &str,
     into_id: &str,
+) -> ApiResult<String> {
+    merge_tx_inner(tx, hooks, viewer, actor, from_id, into_id, false)
+}
+
+/// Confirmed merge path allowing `into` to be “我”.
+///
+/// MUST ONLY be called from an explicit human-confirmed or OAuth-self-proven flow:
+/// - manual `POST /contacts/:id/merge` (`merge`)
+/// - human-approved `party_merge` decision resolution (`PartyMerge::resolve`)
+/// - OAuth-verified self identity claim (`accounts::claim::claim_self`)
+pub fn merge_tx_confirmed(
+    tx: &mut W<'_>,
+    hooks: &[Arc<dyn PartyHooks>],
+    viewer: &Viewer,
+    actor: &str,
+    from_id: &str,
+    into_id: &str,
+) -> ApiResult<String> {
+    merge_tx_inner(tx, hooks, viewer, actor, from_id, into_id, true)
+}
+
+fn merge_tx_inner(
+    tx: &mut W<'_>,
+    hooks: &[Arc<dyn PartyHooks>],
+    viewer: &Viewer,
+    actor: &str,
+    from_id: &str,
+    into_id: &str,
+    allow_into_me: bool,
 ) -> ApiResult<String> {
     let ws = viewer.ws.as_str();
     let from = own_contact(tx, viewer, from_id)?;
@@ -240,6 +270,11 @@ pub fn merge_tx(
     if from.is_me() {
         return Err(ApiError::rule(steve_i18n::t!(
             "modules.merge.self_into_other"
+        )));
+    }
+    if into.is_me() && !allow_into_me {
+        return Err(ApiError::rule(steve_i18n::t!(
+            "modules.merge.into_me_unconfirmed"
         )));
     }
     if from.status != "active" || into.status != "active" {
@@ -659,7 +694,7 @@ pub fn merge(
     let (from, into) = (me_or(id, &me).to_string(), me_or(&b.into, &me).to_string());
     let merge_id = m
         .store
-        .write(|tx| merge_tx(tx, &ports.hooks, &viewer, &who.me, &from, &into))?;
+        .write(|tx| merge_tx_confirmed(tx, &ports.hooks, &viewer, &who.me, &from, &into))?;
     let into = m.store.read::<_, steve_store::StoreError>(|r| {
         Ok(
             svc::own_party_in(r, &viewer, &into, "contact", "联系人", false)
@@ -885,7 +920,7 @@ impl DecisionHandler for PartyMerge {
                 // Marked first so that merge_tx leaves this decision to the dispatcher.
                 set_proposal(tx, &d.subject_id, "merged")?;
                 let viewer = Viewer::bare(&ws, cx.actor);
-                let id = merge_tx(tx, &self.hooks, &viewer, cx.actor, &from, &into)?;
+                let id = merge_tx_confirmed(tx, &self.hooks, &viewer, cx.actor, &from, &into)?;
                 result["merge_id"] = json!(id);
             }
             _ => set_proposal(tx, &d.subject_id, "rejected")?,

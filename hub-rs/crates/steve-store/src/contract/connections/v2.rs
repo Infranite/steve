@@ -240,3 +240,35 @@ pub fn update_capabilities(
     )?;
     Ok(changed > 0)
 }
+
+/// Cleans up orphaned `channel_tenant` handles and `org_domains` on `org_party_id` once the last
+/// workspace connection bound to that enterprise tenant is permanently disconnected.
+pub fn cleanup_orphaned_tenant_org(w: &mut W<'_>, ws: &str, org_party_id: &str) -> Result<bool> {
+    let still_bound: i64 = w
+        .one(
+            Query::select()
+                .expr(Expr::col("id").count())
+                .from("connections")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("org_party_id").eq(org_party_id)),
+            |row| row.get(0),
+        )?
+        .unwrap_or(0);
+    if still_bound > 0 {
+        return Ok(false);
+    }
+    w.exec(
+        Query::delete()
+            .from_table("accounts")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("party_id").eq(org_party_id))
+            .and_where(Expr::col("system_id").eq("channel_tenant")),
+    )?;
+    w.exec(
+        Query::delete()
+            .from_table("org_domains")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("org_id").eq(org_party_id)),
+    )?;
+    Ok(true)
+}

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use steve_channel_api::{
     AssetId, ChannelError, ChannelErrorCode, ErrorScope, MessageLocator, RetryDirective,
+    is_valid_path_segment_id,
 };
 use steve_node_wire::tls::{self, Trust};
 
@@ -145,6 +146,12 @@ impl WsEndpoint {
         locator: &MessageLocator,
         asset_id: &AssetId,
     ) -> Result<url::Url, ChannelError> {
+        if !is_valid_path_segment_id(asset_id.as_str()) {
+            return Err(ChannelError::invalid_field(
+                "asset_id",
+                "invalid_path_segment",
+            ));
+        }
         let mut u = url::Url::parse(&self.media_origin())
             .map_err(|_| ChannelError::invalid_field("url", "media_origin"))?;
         u.path_segments_mut()
@@ -189,4 +196,33 @@ fn is_loopback_or_test_host(host: &str) -> bool {
         || low.ends_with(".test")
         || low.ends_with(".example")
         || low == "example.com"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_channel_api::RemoteSpaceId;
+
+    #[test]
+    fn media_download_url_rejects_dot_segments_and_separators() {
+        let ep = WsEndpoint::parse("ws://127.0.0.1:9000/ws", None).expect("loopback ws");
+        let loc = MessageLocator {
+            space_id: RemoteSpaceId::new("sp_1"),
+            source_id: None,
+            platform_id: None,
+        };
+        let ok_url = ep
+            .media_download_url(&loc, &AssetId::new("a.c.sp_1.key123"))
+            .expect("valid asset id");
+        assert_eq!(ok_url.path(), "/v2/media/a.c.sp_1.key123");
+
+        for bad in [
+            ".", "..", "../admin", "a/b", "a\\b", "a?x=1", "a#frag", "a%2fb",
+        ] {
+            let err = ep
+                .media_download_url(&loc, &AssetId::new(bad))
+                .expect_err("must reject invalid asset_id path segment");
+            assert_eq!(err.code, ChannelErrorCode::InvalidRequest, "for {bad:?}");
+        }
+    }
 }

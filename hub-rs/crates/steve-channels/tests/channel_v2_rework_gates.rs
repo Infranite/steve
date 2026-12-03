@@ -1430,9 +1430,7 @@ async fn s7_lifecycle_edge_cases_ttls_unnamed_tools_attachments_and_thread_appen
         "safe https CardAction::Link must be collected in card buttons: {atts:?}"
     );
     assert!(
-        !serde_json::to_string(atts)
-            .unwrap()
-            .contains("javascript:"),
+        !serde_json::to_string(atts).unwrap().contains("javascript:"),
         "unsafe javascript: CardAction::Link must be dropped: {atts:?}"
     );
 

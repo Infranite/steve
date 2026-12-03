@@ -34,7 +34,7 @@ const spaceAvatarMod = loadTs("../src/channels/space-avatar.ts", {
   "@/actor": actorMod,
 })
 
-const { safeSpaceAvatarUrl, resolveSpaceAvatar } = spaceAvatarMod
+const { safeSpaceAvatarUrl, safePartyAvatarUrl, sameOriginPartyAvatar, resolveSpaceAvatar } = spaceAvatarMod
 
 const affectAvatarMod = loadTs("../src/components/affect/avatar-clean.tsx", {
   react: React,
@@ -120,6 +120,25 @@ test("safeSpaceAvatarUrl enforces strict same-origin Hub proxy allowlist and rej
   assert.equal(safeSpaceAvatarUrl("/api/spaces/./avatar"), undefined)
   assert.equal(safeSpaceAvatarUrl("/api/spaces/../other/avatar"), undefined)
   assert.equal(safeSpaceAvatarUrl("/api/files/f_1"), undefined)
+
+  // B6: same-origin party avatar allowlist & IM contact avatar sanitization
+  assert.equal(safePartyAvatarUrl("/api/parties/ct_123/avatar"), "/api/parties/ct_123/avatar")
+  assert.equal(safePartyAvatarUrl("/api/parties/../avatar"), undefined)
+  assert.equal(safePartyAvatarUrl("/api/parties/./avatar"), undefined)
+  assert.equal(safePartyAvatarUrl("//evil.example/a.png"), undefined)
+  assert.equal(safePartyAvatarUrl("https://evil.example/a.png"), undefined)
+  assert.deepEqual(
+    sameOriginPartyAvatar({ url: "/api/parties/ct_1/avatar", seed: "s1" }),
+    { url: "/api/parties/ct_1/avatar", seed: "s1" },
+  )
+  assert.deepEqual(
+    sameOriginPartyAvatar({ url: "https://evil.example/tracker.png", seed: "s1" }),
+    { seed: "s1" },
+  )
+  assert.deepEqual(
+    sameOriginPartyAvatar({ file: "f_up", url: "https://evil.example/ignored.png", seed: "s1" }),
+    { file: "f_up", seed: "s1" },
+  )
 })
 
 test("resolveSpaceAvatar enforces self_chat, same-origin DM precedence, and proxied group URLs", () => {

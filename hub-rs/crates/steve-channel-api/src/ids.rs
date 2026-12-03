@@ -177,6 +177,19 @@ pub fn is_valid_opaque_id(value: &str) -> bool {
         && value.bytes().all(|b| b >= 0x20 && b != 0x7f)
 }
 
+/// Validates an opaque identifier that is placed directly into a single URL path segment (such as
+/// `/v2/media/{asset_id}` or proxied avatar asset IDs): must satisfy [`is_valid_opaque_id`],
+/// must not be `.` or `..`, and must not contain whitespace, path separators (`/`, `\`),
+/// query/fragment delimiters (`?`, `#`), or percent escapes (`%`).
+pub fn is_valid_path_segment_id(value: &str) -> bool {
+    is_valid_opaque_id(value)
+        && value != "."
+        && value != ".."
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+}
+
 /// Validates a resumable stream position token (`1..=1024` bytes, no ASCII control chars).
 pub fn is_valid_sync_cursor(value: &str) -> bool {
     !value.is_empty()
@@ -488,5 +501,30 @@ mod tests {
         assert!(!is_valid_opaque_id("fp:dept_forbidden"));
         let p = PrincipalRef::human("u_1", "Ada").with_name_source(NameResolutionSource::Directory);
         assert_eq!(p.name_source, Some(NameResolutionSource::Directory));
+    }
+
+    #[test]
+    fn path_segment_id_rejects_dot_segments_and_separators() {
+        assert!(is_valid_path_segment_id("a.c.oc_1.a2V5"));
+        assert!(is_valid_path_segment_id("img_v3_001-ok"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../admin",
+            "a/b",
+            "a\\b",
+            "a?b=1",
+            "a#frag",
+            "a%2fb",
+            "has space",
+            "fp:reserved",
+            "ctrl\nchar",
+        ] {
+            assert!(
+                !is_valid_path_segment_id(bad),
+                "expected path segment rejection for {bad:?}"
+            );
+        }
     }
 }

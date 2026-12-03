@@ -7,6 +7,9 @@ export const MAX_SPACE_AVATAR_URL_CHARS = 2048
 const SPACE_AVATAR_PREFIX = "/api/spaces/"
 const SPACE_AVATAR_SUFFIX = "/avatar"
 const SPACE_AVATAR_API_RE = /^\/api\/spaces\/[A-Za-z0-9._-]+\/avatar$/
+const PARTY_AVATAR_PREFIX = "/api/parties/"
+const PARTY_AVATAR_SUFFIX = "/avatar"
+const PARTY_AVATAR_API_RE = /^\/api\/parties\/[A-Za-z0-9._-]+\/avatar$/
 const CONTROL_OR_SPACE_RE = /[\u0000-\u001f\u007f\s]/
 
 export type SpaceAvatarCounterpart = {
@@ -55,6 +58,35 @@ export function safeSpaceAvatarUrl(raw: unknown): string | undefined {
   return trimmed
 }
 
+/** Strict allowlist: accepts ONLY same-origin Hub-proxied `/api/parties/:id/avatar` routes (rejects dot segments). */
+export function safePartyAvatarUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_SPACE_AVATAR_URL_CHARS || CONTROL_OR_SPACE_RE.test(trimmed)) {
+    return undefined
+  }
+  if (!PARTY_AVATAR_API_RE.test(trimmed)) return undefined
+  const partyId = trimmed.slice(PARTY_AVATAR_PREFIX.length, -PARTY_AVATAR_SUFFIX.length)
+  if (partyId === "." || partyId === "..") return undefined
+  return trimmed
+}
+
+/** Filters an IM contact/sender avatar to Hub-uploaded `file` or same-origin `/api/parties/:id/avatar` only. */
+export function sameOriginPartyAvatar(avatar: unknown): unknown {
+  const seed = seedFromAvatar(avatar)
+  if (hasUploadedAvatar(avatar)) {
+    const file = ((avatar as { file: string }).file).trim()
+    return seed ? { file, seed } : { file }
+  }
+  const url = avatar && typeof avatar === "object"
+    ? safePartyAvatarUrl((avatar as { url?: unknown }).url)
+    : undefined
+  if (url) {
+    return seed ? { url, seed } : { url }
+  }
+  return seed ? { seed } : {}
+}
+
 function seedFromAvatar(avatar: unknown): string | undefined {
   if (!avatar || typeof avatar !== "object") return undefined
   const raw = (avatar as { seed?: unknown }).seed
@@ -88,8 +120,12 @@ export function resolveSpaceAvatar(input: SpaceAvatarInput): ResolvedSpaceAvatar
     const cp = input.counterpart
     const name = cp?.name?.trim() || baseName
     const uploadedSrc = hasUploadedAvatar(cp?.avatar) ? avatarSrc(cp?.avatar) : undefined
+    const partySrc = cp?.avatar && typeof cp.avatar === "object"
+      ? safePartyAvatarUrl((cp.avatar as { url?: unknown }).url)
+      : undefined
     const spaceSrc = safeSpaceAvatarUrl(input.avatar_url)
-    const src = uploadedSrc ?? spaceSrc
+    const proxySrc = partySrc ?? spaceSrc
+    const src = uploadedSrc ?? proxySrc
     const seed = seedFromAvatar(cp?.avatar) || cp?.party_id || spaceKey || name
     return {
       kind: "dm",
@@ -98,7 +134,7 @@ export function resolveSpaceAvatar(input: SpaceAvatarInput): ResolvedSpaceAvatar
       seed,
       isBot: !!cp?.is_bot,
       partyId: cp?.party_id ?? null,
-      avatar: sameOriginCounterpartAvatar(cp?.avatar, spaceSrc),
+      avatar: sameOriginCounterpartAvatar(cp?.avatar, proxySrc),
     }
   }
 

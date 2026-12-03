@@ -659,7 +659,8 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             assert_eq!(claimed.len(), 1);
             assert_eq!(claimed[0].status, ProactiveOutboxStatus::Inflight);
             assert_eq!(recover_inflight(w, base + 300)?, (0, 0));
-            let t_rec = base + 200 + steve_store::channel_proactive_outbox::PROACTIVE_INFLIGHT_LEASE_MS;
+            let t_rec =
+                base + 200 + steve_store::channel_proactive_outbox::PROACTIVE_INFLIGHT_LEASE_MS;
             let (requeued, expired) = recover_inflight(w, t_rec)?;
             assert_eq!((requeued, expired), (1, 0));
             assert_eq!(

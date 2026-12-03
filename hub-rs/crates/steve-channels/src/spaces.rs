@@ -1107,9 +1107,16 @@ pub fn dm_party(
             || party
                 .as_ref()
                 .is_some_and(|p| p.kind == "bot" || p.contact_kind.as_deref() == Some("bot"));
+        let is_v2 = s.system_id == crate::adapters::ext_ws::SYSTEM
+            || steve_store::channel_spaces::v2::is_v2_space(
+                r,
+                &s.workspace_id,
+                &s.id,
+                &s.connection_id,
+            )?;
         let avatar = party
             .as_ref()
-            .map(|p| p.avatar.clone())
+            .map(|p| sanitize_counterpart_avatar(&p.avatar, is_v2))
             .unwrap_or_else(|| Value::Object(Default::default()));
         return Ok((
             Some(Counterpart {
@@ -1145,6 +1152,34 @@ pub fn dm_party(
                 || n == account_name.trim()
                 || n == party.name.trim()),
     ))
+}
+
+/// For `channel.v2` spaces, strips any legacy external `https://` `avatar.url` so browsers only
+/// ever receive Hub-uploaded `file` refs or same-origin `/api/parties/{id}/avatar` proxy paths.
+fn sanitize_counterpart_avatar(raw: &Value, is_v2: bool) -> Value {
+    if !is_v2 {
+        return raw.clone();
+    }
+    let Some(map) = raw.as_object() else {
+        return Value::Object(Default::default());
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(file) = map.get("file") {
+        out.insert("file".to_owned(), file.clone());
+    }
+    if let Some(seed) = map.get("seed") {
+        out.insert("seed".to_owned(), seed.clone());
+    }
+    if let Some(url) = map.get("url").and_then(Value::as_str) {
+        let trimmed = url.trim();
+        if let Some(rest) = trimmed.strip_prefix("/api/parties/")
+            && let Some(party_id) = rest.strip_suffix("/avatar")
+            && crate::avatars::is_valid_avatar_asset_id(party_id)
+        {
+            out.insert("url".to_owned(), Value::String(trimmed.to_owned()));
+        }
+    }
+    Value::Object(out)
 }
 
 /// The name used in cards, notices and conversation metadata, as in the space list. A provider

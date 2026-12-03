@@ -1078,6 +1078,24 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
 #[tokio::test(flavor = "multi_thread")]
 async fn enterprise_tenant_binds_org_domains_and_bounded_directory_self_context() {
     let h = setup();
+    // Grant `directory.read` on the connection per B9 capability gating.
+    let caps_json = serde_json::to_string(&[
+        "msg.receive",
+        "msg.send",
+        "msg.send_as_user",
+        v2_session::DIRECTORY_READ_CAP,
+    ])
+    .unwrap();
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::testkit::sqlite_writer(w).execute(
+                "UPDATE connections SET caps = ?1 WHERE id = ?2",
+                [caps_json.as_str(), h.con.as_str()],
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("enable directory.read cap");
     let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     let bound =
         v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))

@@ -1,35 +1,38 @@
-//! Group and DM space avatar persistence and authenticated proxy download (`channel.v2`).
+//! Space and contact avatar persistence and authenticated proxy download (`channel.v2`).
 //!
 //! Security model (fail-closed, zero external URL blocklist):
 //! - Steve Hub core is platform-agnostic and NEVER forwards arbitrary external third-party URLs
-//!   from `SpaceMetadata.avatar_url` to browsers (preventing SSRF, browser IP/tracking-pixel
-//!   leaks, non-standard ports, and internal DNS probes).
-//! - Space avatars are served exclusively from the same-origin authenticated Hub proxy endpoint
-//!   `/api/spaces/{id}/avatar`, backed by the validated opaque `channel.v2` `avatar_asset_id`
-//!   (such as gateway media refs `a.c.<chat>.<key>` / `a.u.<user>.<key>`) fetched through the
-//!   space's bound [`steve_channel_api::ChannelDriver::download_media`].
-//! - Proxied downloads enforce workspace membership + space visibility before AND after fetching,
-//!   bound concurrency/timeout/size, and magic-byte sniff the response to allow ONLY raster image
-//!   types (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) — failing closed on SVG/HTML.
+//!   from `SpaceMetadata.avatar_url` or `PrincipalRef.avatar_url` to browsers (preventing SSRF,
+//!   browser IP/tracking-pixel leaks, non-standard ports, and internal DNS probes).
+//! - Space avatars are served exclusively from `/api/spaces/{id}/avatar` and `channel.v2` contact
+//!   avatars from `/api/parties/{id}/avatar`, backed by validated opaque `channel.v2`
+//!   `avatar_asset_id` values fetched through the bound [`steve_channel_api::ChannelDriver::download_media`].
+//! - Proxied downloads enforce workspace membership + visibility (`mode=self` space owner isolation
+//!   for spaces; `Viewer::sees` + connection ownership for contacts) before AND after fetching,
+//!   bound concurrency/timeout/size with in-memory TTL/LRU caching and singleflight coalescing,
+//!   and magic-byte sniff the response to allow ONLY raster image types
+//!   (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) — failing closed on SVG/HTML.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use steve_channel_api::{
     AssetId, ChannelError, ChannelErrorCode, MediaDownloadReq, MessageLocator, RemoteSpaceId,
-    SpaceMetadata, is_valid_opaque_id,
+    SpaceMetadata, is_valid_path_segment_id,
 };
 use steve_store::base::Viewer;
 use steve_store::channel_spaces::v2::{self as space_v2, SpaceV2Meta, SpaceV2MetaUpdate};
-use steve_store::{W, channel_spaces, settings};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use steve_store::{W, channel_spaces, connections, settings};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{ChannelResult, Channels};
 
-/// Maximum accepted byte size of one proxied space avatar download (2 MiB).
+/// Maximum accepted byte size of one proxied avatar download (2 MiB).
 pub const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum wall-clock time for a single proxied space avatar download.
+/// Maximum wall-clock time for a single proxied avatar download.
 pub const AVATAR_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent proxied avatar fetches across one Hub instance.
@@ -38,19 +41,137 @@ pub const AVATAR_PER_HUB_CONCURRENCY: usize = 8;
 /// Maximum time an avatar fetch waits for a Hub concurrency slot before returning `busy`.
 pub const AVATAR_QUEUE_WAIT: Duration = Duration::from_secs(5);
 
+/// Maximum number of raster avatars retained in the bounded Hub in-memory cache.
+pub const AVATAR_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Maximum total payload bytes retained in the bounded Hub in-memory cache (32 MiB).
+pub const AVATAR_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// In-memory TTL for cached proxied avatars (5 minutes, aligned with browser `Cache-Control`).
+pub const AVATAR_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// `Cache-Control: private, max-age=...` lifetime emitted by avatar proxy endpoints.
+pub const AVATAR_HTTP_MAX_AGE_SECS: u32 = 300;
+
 static AVATAR_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(AVATAR_PER_HUB_CONCURRENCY)));
 
-/// True when `raw` is a valid opaque `channel.v2` [`AssetId`] safe for URL path segments
-/// (no whitespace, path separators, query/fragment delimiters, or percent escapes).
-pub fn is_valid_avatar_asset_id(raw: &str) -> bool {
-    is_valid_opaque_id(raw)
-        && !raw
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AvatarCacheKey {
+    ws: String,
+    connection_id: String,
+    remote_space_id: String,
+    asset_id: String,
 }
 
-/// Validates a proxied avatar [`AssetId`] using the `channel.v2` opaque identifier contract.
+#[derive(Debug, Clone)]
+struct CachedAvatar {
+    avatar: FetchedAvatar,
+    stored_at: Instant,
+}
+
+#[derive(Default)]
+struct AvatarCache {
+    entries: HashMap<AvatarCacheKey, CachedAvatar>,
+    order: VecDeque<AvatarCacheKey>,
+    total_bytes: usize,
+}
+
+impl AvatarCache {
+    fn get(&mut self, key: &AvatarCacheKey) -> Option<FetchedAvatar> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.stored_at.elapsed() >= AVATAR_CACHE_TTL);
+        if expired {
+            self.remove(key);
+            return None;
+        }
+        let avatar = self.entries.get(key)?.avatar.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(avatar)
+    }
+
+    fn insert(&mut self, key: AvatarCacheKey, avatar: FetchedAvatar) {
+        let size = avatar.bytes.len();
+        if size > AVATAR_CACHE_MAX_BYTES {
+            return;
+        }
+        self.remove(&key);
+        while (self.entries.len() >= AVATAR_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(size) > AVATAR_CACHE_MAX_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.avatar.bytes.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            CachedAvatar {
+                avatar,
+                stored_at: Instant::now(),
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &AvatarCacheKey) {
+        if let Some(prev) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.avatar.bytes.len());
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
+}
+
+type InflightTx = Arc<watch::Sender<Option<Result<FetchedAvatar, AvatarError>>>>;
+
+static AVATAR_CACHE: LazyLock<Mutex<AvatarCache>> =
+    LazyLock::new(|| Mutex::new(AvatarCache::default()));
+
+static AVATAR_INFLIGHT: LazyLock<Mutex<HashMap<AvatarCacheKey, InflightTx>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct InflightGuard {
+    key: AvatarCacheKey,
+    tx: InflightTx,
+    settled: bool,
+}
+
+impl InflightGuard {
+    fn settle(&mut self, result: Result<FetchedAvatar, AvatarError>) {
+        self.settled = true;
+        lock_mutex(&AVATAR_INFLIGHT).remove(&self.key);
+        let _ = self.tx.send(Some(result));
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            lock_mutex(&AVATAR_INFLIGHT).remove(&self.key);
+            let _ = self.tx.send(Some(Err(AvatarError::Provider)));
+        }
+    }
+}
+
+/// True when `raw` is a valid opaque `channel.v2` [`AssetId`] safe for URL path segments
+/// (no `.`, `..`, whitespace, path separators, query/fragment delimiters, or percent escapes).
+pub fn is_valid_avatar_asset_id(raw: &str) -> bool {
+    is_valid_path_segment_id(raw)
+}
+
+/// Validates a proxied avatar [`AssetId`] using the `channel.v2` path-segment identifier contract.
 pub fn sanitize_avatar_asset_id(raw: Option<&AssetId>) -> Option<String> {
     let trimmed = raw?.as_str().trim();
     is_valid_avatar_asset_id(trimmed).then(|| trimmed.to_owned())
@@ -59,6 +180,11 @@ pub fn sanitize_avatar_asset_id(raw: Option<&AssetId>) -> Option<String> {
 /// Relative same-origin Hub API path serving a space's proxied raster avatar bytes.
 pub fn space_avatar_api_url(space_id: &str) -> String {
     format!("/api/spaces/{space_id}/avatar")
+}
+
+/// Relative same-origin Hub API path serving a contact party's proxied raster avatar bytes.
+pub fn party_avatar_api_url(party_id: &str) -> String {
+    format!("/api/parties/{party_id}/avatar")
 }
 
 /// Resolves the browser-facing avatar URL for a space from its persisted `channel.v2` metadata.
@@ -103,7 +229,7 @@ pub fn sync_space_v2_metadata(
         .native_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.starts_with("https://"))
         .map(str::to_owned)
         .or_else(|| existing.and_then(|prev| prev.native_url));
 
@@ -218,6 +344,60 @@ struct AvatarPlan {
     candidate_connections: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConnectionRouteKey {
+    adapter: String,
+    platform: Option<String>,
+    realm: Option<String>,
+}
+
+fn connection_route_key(
+    db: &mut impl steve_store::Read,
+    ws: &str,
+    conn_id: &str,
+) -> steve_store::Result<Option<ConnectionRouteKey>> {
+    let Some(rc) = connections::lifecycle::get(db, conn_id)? else {
+        return Ok(None);
+    };
+    if rc.ws != ws {
+        return Ok(None);
+    }
+    let platform = rc
+        .config
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let realm = rc
+        .config
+        .get("realm")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Some(ConnectionRouteKey {
+        adapter: rc.adapter,
+        platform,
+        realm,
+    }))
+}
+
+fn connection_allows_viewer(
+    db: &mut impl steve_store::Read,
+    ws: &str,
+    viewer_user: &str,
+    conn_id: &str,
+    known_owner: Option<Option<&str>>,
+) -> steve_store::Result<bool> {
+    let owner = match known_owner {
+        Some(Some(u)) => Some(u.to_owned()),
+        Some(None) => None,
+        None => connections::lifecycle::personal_user(db, ws, conn_id)?,
+    };
+    Ok(owner.is_none() || owner.as_deref() == Some(viewer_user))
+}
+
 fn plan_space_avatar(
     ch: &Channels,
     viewer: &Viewer,
@@ -233,6 +413,82 @@ fn plan_space_avatar(
                 else {
                     return Ok(Err(AvatarError::NotFound));
                 };
+
+                // S4: Enforce `mode=self` personal space isolation via `space_identities.owner_user`.
+                // A space seen solely through personal connections belongs strictly to those owners;
+                // other workspace members receive 404 NotFound.
+                let receivers = channel_spaces::registration::receivers(db, &space.id)?;
+                let active_identities = channel_spaces::rows::identities(db, &space.id)?;
+                let mut owner_by_conn: HashMap<String, Option<String>> = HashMap::new();
+                for r in &receivers {
+                    owner_by_conn.insert(r.connection.clone(), r.user.clone());
+                }
+
+                let viewer_can_see_space = if !active_identities.is_empty() {
+                    let mut saw_allowed = false;
+                    for id in &active_identities {
+                        // S4: `space_identities.owner_user` is authoritative for `mode=self`
+                        // isolation regardless of whether the backing account row is marked
+                        // personal; when `owner_user` is NULL on a personal identity, fall back
+                        // to `connections::lifecycle::personal_user`.
+                        let resolved_owner = match owner_by_conn
+                            .get(&id.connection_id)
+                            .and_then(|o| o.as_deref())
+                        {
+                            Some(u) => Some(u.to_owned()),
+                            None if id.personal => connections::lifecycle::personal_user(
+                                db,
+                                &viewer.ws,
+                                &id.connection_id,
+                            )?,
+                            None => None,
+                        };
+                        if resolved_owner.is_none()
+                            || resolved_owner.as_deref() == Some(viewer.user.as_str())
+                        {
+                            saw_allowed = true;
+                            break;
+                        }
+                    }
+                    saw_allowed
+                } else if !receivers.is_empty() {
+                    let mut saw_allowed = false;
+                    for r in &receivers {
+                        let resolved_owner = match r.user.as_deref() {
+                            Some(u) => Some(u.to_owned()),
+                            None => connections::lifecycle::personal_user(
+                                db,
+                                &viewer.ws,
+                                &r.connection,
+                            )?,
+                        };
+                        if resolved_owner.is_none()
+                            || resolved_owner.as_deref() == Some(viewer.user.as_str())
+                        {
+                            saw_allowed = true;
+                            break;
+                        }
+                    }
+                    saw_allowed
+                } else {
+                    let fallback_conn = if !space.connection_id.is_empty() {
+                        Some(space.connection_id.as_str())
+                    } else if !space.via.is_empty() {
+                        Some(space.via.as_str())
+                    } else {
+                        None
+                    };
+                    match fallback_conn {
+                        Some(conn_id) => {
+                            connection_allows_viewer(db, &viewer.ws, &viewer.user, conn_id, None)?
+                        }
+                        None => true,
+                    }
+                };
+                if !viewer_can_see_space {
+                    return Ok(Err(AvatarError::NotFound));
+                }
+
                 let Some(meta) = space_v2::get_meta(db, &space.id)? else {
                     return Ok(Err(AvatarError::NotFound));
                 };
@@ -245,21 +501,143 @@ fn plan_space_avatar(
                 else {
                     return Ok(Err(AvatarError::NotFound));
                 };
+
+                // S4: Only route `space.external_id` + `avatar_asset_id` through connections that
+                // are (1) authorized for this viewer and (2) match the space's owning connection
+                // route (`adapter`, `platform`, `realm`) so opaque IDs are never sent to an
+                // unrelated connection.
+                let primary_conn = if !space.connection_id.is_empty() {
+                    Some(space.connection_id.as_str())
+                } else if !space.via.is_empty() {
+                    Some(space.via.as_str())
+                } else {
+                    None
+                };
+                let primary_route = match primary_conn {
+                    Some(cid) => connection_route_key(db, &viewer.ws, cid)?,
+                    None => None,
+                };
+
                 let mut candidate_connections = Vec::new();
                 if !space.connection_id.is_empty() {
-                    candidate_connections.push(space.connection_id.clone());
-                }
-                for id in channel_spaces::rows::identities(db, &space.id)? {
-                    if !id.connection_id.is_empty()
-                        && !candidate_connections.iter().any(|c| c == &id.connection_id)
-                    {
-                        candidate_connections.push(id.connection_id);
+                    let known_owner = owner_by_conn
+                        .get(&space.connection_id)
+                        .map(|o| o.as_deref());
+                    if connection_allows_viewer(
+                        db,
+                        &viewer.ws,
+                        &viewer.user,
+                        &space.connection_id,
+                        known_owner,
+                    )? {
+                        candidate_connections.push(space.connection_id.clone());
                     }
                 }
+                for id in active_identities {
+                    if id.connection_id.is_empty()
+                        || candidate_connections.iter().any(|c| c == &id.connection_id)
+                    {
+                        continue;
+                    }
+                    let known_owner = match owner_by_conn
+                        .get(&id.connection_id)
+                        .and_then(|o| o.as_deref())
+                    {
+                        Some(u) => Some(Some(u)),
+                        None if !id.personal => Some(None),
+                        None => None,
+                    };
+                    if !connection_allows_viewer(
+                        db,
+                        &viewer.ws,
+                        &viewer.user,
+                        &id.connection_id,
+                        known_owner,
+                    )? {
+                        continue;
+                    }
+                    if let Some(ref expected) = primary_route {
+                        let candidate_route =
+                            connection_route_key(db, &viewer.ws, &id.connection_id)?;
+                        if candidate_route.as_ref() != Some(expected) {
+                            continue;
+                        }
+                    }
+                    candidate_connections.push(id.connection_id);
+                }
+
                 Ok(Ok(AvatarPlan {
                     remote_space_id: space.external_id,
                     asset_id,
                     candidate_connections,
+                }))
+            },
+        )
+        .map_err(|_| AvatarError::Provider)?
+}
+
+fn plan_party_avatar(
+    ch: &Channels,
+    viewer: &Viewer,
+    party_id: &str,
+) -> Result<AvatarPlan, AvatarError> {
+    ch.store()
+        .read(
+            |db| -> steve_store::Result<Result<AvatarPlan, AvatarError>> {
+                if !settings::user_is_member(db, &viewer.ws, &viewer.user)? {
+                    return Ok(Err(AvatarError::NotFound));
+                }
+                let Some(party) = db.contacts().current_party(party_id)? else {
+                    return Ok(Err(AvatarError::NotFound));
+                };
+                if party.workspace_id != viewer.ws
+                    || party.status != "active"
+                    || !viewer.sees(&party.visibility, &party.created_by)
+                {
+                    return Ok(Err(AvatarError::NotFound));
+                }
+                let Some(asset_id) = party
+                    .avatar
+                    .get("asset_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| is_valid_avatar_asset_id(id))
+                    .map(str::to_owned)
+                else {
+                    return Ok(Err(AvatarError::NotFound));
+                };
+                let Some(connection_id) = party
+                    .avatar
+                    .get("connection_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return Ok(Err(AvatarError::NotFound));
+                };
+                let Some(rc) = connections::lifecycle::get(db, &connection_id)? else {
+                    return Ok(Err(AvatarError::Disconnected));
+                };
+                if rc.ws != viewer.ws {
+                    return Ok(Err(AvatarError::NotFound));
+                }
+                // Never allow another workspace member to drive downloads over a user's personal
+                // delegated connection.
+                if !connection_allows_viewer(db, &viewer.ws, &viewer.user, &connection_id, None)? {
+                    return Ok(Err(AvatarError::NotFound));
+                }
+                let remote_space_id = party
+                    .avatar
+                    .get("space_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                Ok(Ok(AvatarPlan {
+                    remote_space_id,
+                    asset_id,
+                    candidate_connections: vec![connection_id],
                 }))
             },
         )
@@ -276,9 +654,107 @@ async fn acquire_slot() -> Result<OwnedSemaphorePermit, AvatarError> {
     .map_err(|_| AvatarError::Busy)
 }
 
+async fn fetch_cached_or_singleflight(
+    ch: &Channels,
+    ws: &str,
+    plan: &AvatarPlan,
+) -> Result<FetchedAvatar, AvatarError> {
+    let (conn_id, bound) = plan
+        .candidate_connections
+        .iter()
+        .find_map(|cid| ch.drivers().get(cid).map(|b| (cid.clone(), b)))
+        .ok_or(AvatarError::Disconnected)?;
+
+    let cache_key = AvatarCacheKey {
+        ws: ws.to_owned(),
+        connection_id: conn_id,
+        remote_space_id: plan.remote_space_id.clone(),
+        asset_id: plan.asset_id.clone(),
+    };
+
+    if let Some(hit) = lock_mutex(&AVATAR_CACHE).get(&cache_key) {
+        return Ok(hit);
+    }
+
+    enum SingleflightRole {
+        Leader(InflightTx),
+        Follower(watch::Receiver<Option<Result<FetchedAvatar, AvatarError>>>),
+    }
+
+    let role = {
+        let mut inflight = lock_mutex(&AVATAR_INFLIGHT);
+        if let Some(existing) = inflight.get(&cache_key) {
+            SingleflightRole::Follower(existing.subscribe())
+        } else {
+            let (tx, _rx) = watch::channel(None);
+            let tx = Arc::new(tx);
+            inflight.insert(cache_key.clone(), Arc::clone(&tx));
+            SingleflightRole::Leader(tx)
+        }
+    };
+
+    let tx = match role {
+        SingleflightRole::Follower(mut rx) => {
+            let awaited = tokio::time::timeout(
+                AVATAR_FETCH_TIMEOUT + AVATAR_QUEUE_WAIT,
+                rx.wait_for(|v| v.is_some()),
+            )
+            .await
+            .map_err(|_| AvatarError::Timeout)?
+            .map_err(|_| AvatarError::Provider)?;
+            return awaited.clone().unwrap_or(Err(AvatarError::Provider));
+        }
+        SingleflightRole::Leader(tx) => tx,
+    };
+
+    let mut guard = InflightGuard {
+        key: cache_key.clone(),
+        tx,
+        settled: false,
+    };
+
+    let fetch_res = async {
+        let _slot = acquire_slot().await?;
+        let req = MediaDownloadReq {
+            locator: MessageLocator {
+                space_id: RemoteSpaceId::new(plan.remote_space_id.clone()),
+                source_id: None,
+                platform_id: None,
+            },
+            asset_id: AssetId::new(plan.asset_id.clone()),
+            max_bytes: MAX_AVATAR_BYTES,
+        };
+        let payload =
+            tokio::time::timeout(AVATAR_FETCH_TIMEOUT, bound.driver().download_media(req))
+                .await
+                .map_err(|_| AvatarError::Timeout)?
+                .map_err(|err| AvatarError::from_channel_error(&err))?;
+
+        if (payload.bytes.len() as u64) > MAX_AVATAR_BYTES {
+            return Err(AvatarError::TooLarge);
+        }
+        let mime = crate::media::sniff(&payload.bytes);
+        if !mime.starts_with("image/") {
+            return Err(AvatarError::InvalidImage);
+        }
+        Ok(FetchedAvatar {
+            bytes: payload.bytes,
+            mime,
+        })
+    }
+    .await;
+
+    if let Ok(ref fetched) = fetch_res {
+        lock_mutex(&AVATAR_CACHE).insert(cache_key, fetched.clone());
+    }
+    guard.settle(fetch_res.clone());
+    fetch_res
+}
+
 /// Proxies one space avatar via its bound `channel.v2` driver (`media.download`).
 ///
-/// Enforces workspace membership + space access before and after fetching, caps concurrency,
+/// Enforces workspace membership + `mode=self` space isolation before and after fetching,
+/// coalesces concurrent requests via singleflight + bounded LRU/TTL cache, caps concurrency,
 /// size, and wall-clock time, and fails closed unless the payload magic-sniffs as a raster image.
 pub async fn fetch_space_avatar(
     ch: &Channels,
@@ -303,44 +779,52 @@ async fn fetch_space_avatar_inner(
     space_id: &str,
 ) -> Result<FetchedAvatar, AvatarError> {
     let plan = plan_space_avatar(ch, viewer, space_id)?;
-    let bound = plan
-        .candidate_connections
-        .iter()
-        .find_map(|conn_id| ch.drivers().get(conn_id))
-        .ok_or(AvatarError::Disconnected)?;
-
-    let _slot = acquire_slot().await?;
-    let req = MediaDownloadReq {
-        locator: MessageLocator {
-            space_id: RemoteSpaceId::new(plan.remote_space_id.clone()),
-            source_id: None,
-            platform_id: None,
-        },
-        asset_id: AssetId::new(plan.asset_id.clone()),
-        max_bytes: MAX_AVATAR_BYTES,
-    };
-    let payload = tokio::time::timeout(AVATAR_FETCH_TIMEOUT, bound.driver().download_media(req))
-        .await
-        .map_err(|_| AvatarError::Timeout)?
-        .map_err(|err| AvatarError::from_channel_error(&err))?;
-
-    // Re-check visibility & asset binding after download so lost access fails closed.
+    let fetched = fetch_cached_or_singleflight(ch, &viewer.ws, &plan).await?;
+    // Re-check visibility & asset binding after download/cache hit so lost access fails closed.
     let rechecked = plan_space_avatar(ch, viewer, space_id)?;
     if rechecked.asset_id != plan.asset_id || rechecked.remote_space_id != plan.remote_space_id {
         return Err(AvatarError::NotFound);
     }
+    Ok(fetched)
+}
 
-    if (payload.bytes.len() as u64) > MAX_AVATAR_BYTES {
-        return Err(AvatarError::TooLarge);
+/// Proxies one `channel.v2` contact party avatar via its bound driver (`media.download`).
+///
+/// Shares the exact same security model as [`fetch_space_avatar`]: workspace membership +
+/// `Viewer::sees` + connection ownership before and after fetching, bounded cache + singleflight,
+/// size/timeout/concurrency caps, and magic-byte raster sniffing.
+pub async fn fetch_party_avatar(
+    ch: &Channels,
+    viewer: &Viewer,
+    party_id: &str,
+) -> Result<FetchedAvatar, AvatarError> {
+    let started = Instant::now();
+    let result = fetch_party_avatar_inner(ch, viewer, party_id).await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(err) => err.outcome_label(),
+    };
+    metrics::counter!("steve_channel_avatar_fetch_total", "outcome" => outcome).increment(1);
+    metrics::histogram!("steve_channel_avatar_fetch_seconds", "outcome" => outcome)
+        .record(started.elapsed().as_secs_f64());
+    result
+}
+
+async fn fetch_party_avatar_inner(
+    ch: &Channels,
+    viewer: &Viewer,
+    party_id: &str,
+) -> Result<FetchedAvatar, AvatarError> {
+    let plan = plan_party_avatar(ch, viewer, party_id)?;
+    let fetched = fetch_cached_or_singleflight(ch, &viewer.ws, &plan).await?;
+    // Re-check visibility & asset binding after download/cache hit so lost access fails closed.
+    let rechecked = plan_party_avatar(ch, viewer, party_id)?;
+    if rechecked.asset_id != plan.asset_id
+        || rechecked.candidate_connections != plan.candidate_connections
+    {
+        return Err(AvatarError::NotFound);
     }
-    let mime = crate::media::sniff(&payload.bytes);
-    if !mime.starts_with("image/") {
-        return Err(AvatarError::InvalidImage);
-    }
-    Ok(FetchedAvatar {
-        bytes: payload.bytes,
-        mime,
-    })
+    Ok(fetched)
 }
 
 #[cfg(test)]
@@ -351,7 +835,7 @@ mod tests {
     #[test]
     fn resolve_space_avatar_url_uses_hub_proxy_only_and_never_forwards_external_urls() {
         let with_asset = SpaceV2Meta {
-            avatar_asset_id: Some("a.c.oc_1.a2V5".into()),
+            avatar_asset_id: Some("asset_space_1".into()),
             native_url: None,
             external_boundary: ExternalBoundary::Unknown,
             members_complete: false,
@@ -369,14 +853,31 @@ mod tests {
         };
         assert_eq!(resolve_space_avatar_url("spc_1", Some(&url_only)), None);
 
-        let invalid_asset = SpaceV2Meta {
-            avatar_asset_id: Some("bad asset id with spaces".into()),
-            ..with_asset
-        };
-        assert_eq!(
-            resolve_space_avatar_url("spc_1", Some(&invalid_asset)),
-            None
-        );
+        for bad in [
+            ".",
+            "..",
+            "../admin",
+            "a/b",
+            "a\\b",
+            "a?b",
+            "a#b",
+            "a%2Fb",
+            "bad asset",
+        ] {
+            assert!(
+                !is_valid_avatar_asset_id(bad),
+                "avatar asset id {bad:?} must be rejected"
+            );
+            let invalid_asset = SpaceV2Meta {
+                avatar_asset_id: Some(bad.into()),
+                ..with_asset.clone()
+            };
+            assert_eq!(
+                resolve_space_avatar_url("spc_1", Some(&invalid_asset)),
+                None
+            );
+        }
         assert_eq!(resolve_space_avatar_url("spc_1", None), None);
+        assert_eq!(party_avatar_api_url("ct_1"), "/api/parties/ct_1/avatar");
     }
 }

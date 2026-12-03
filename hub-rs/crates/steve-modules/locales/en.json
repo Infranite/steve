@@ -159,6 +159,7 @@
   "modules.mentions.team": "Team · %{n} people",
   "modules.merge.already_merged": "This contact has already been merged",
   "modules.merge.already_split": "This merge has already been undone",
+  "modules.merge.into_me_unconfirmed": "Merging a contact into yourself requires explicit confirmation",
   "modules.merge.into_self": "Can't merge a contact into itself",
   "modules.merge.not_merged": "This contact is no longer merged",
   "modules.merge.proposal_handled": "This proposal has already been handled",

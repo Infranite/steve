@@ -1970,8 +1970,18 @@ impl Connections {
                 if let Some(item) = &rr.credential_item {
                     c.0.vault.destroy_item(tx, &rr.workspace_id, &w.me, item)?;
                 }
+                let v2_org_party_id =
+                    steve_store::connections::v2::load_state(tx, &rr.workspace_id, &rr.id)?
+                        .and_then(|s| s.org_party_id);
                 Accounts(tx).clear_connection_handles(&rr.id)?;
                 ConnectionRows(tx).delete(&rr.id)?;
+                if let Some(org_id) = v2_org_party_id.as_deref() {
+                    steve_store::connections::v2::cleanup_orphaned_tenant_org(
+                        tx,
+                        &rr.workspace_id,
+                        org_id,
+                    )?;
+                }
                 c.settle_decision(tx, &rr.workspace_id, &rr.id, json!({"disconnected": true}))?;
                 let mut audit_detail = serde_json::Map::from_iter([
                     ("adapter".into(), json!(rr.adapter)),

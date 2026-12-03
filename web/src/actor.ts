@@ -35,14 +35,23 @@ export type ActorResolveContext = {
   delegatedApprovalName?: string
 }
 
-const SAFE_URL = /^(https?:\/\/|\/|data:image\/)/i
+const SAFE_URL = /^(https?:\/\/|\/(?!\/)|data:image\/)/i
+const CONTROL_OR_SPACE = /[\u0000-\u001f\u007f\s]/
 
 /** Picture URL for an avatar ref: Hub-uploaded file takes precedence over a provider URL. */
 export function avatarSrc(a: unknown): string | undefined {
   if (!a || typeof a !== "object") return undefined
   const ref = a as { file?: unknown; url?: unknown }
   if (typeof ref.file === "string" && ref.file.trim()) return fileUrl(ref.file.trim())
-  if (typeof ref.url === "string" && SAFE_URL.test(ref.url.trim())) return ref.url.trim()
+  if (typeof ref.url === "string") {
+    const trimmed = ref.url.trim()
+    if (!trimmed || CONTROL_OR_SPACE.test(trimmed) || !SAFE_URL.test(trimmed)) return undefined
+    if (trimmed.startsWith("/api/parties/")) {
+      const m = /^\/api\/parties\/([A-Za-z0-9._-]+)\/avatar$/.exec(trimmed)
+      if (!m || m[1] === "." || m[1] === "..") return undefined
+    }
+    return trimmed
+  }
   return undefined
 }
 

@@ -867,6 +867,8 @@ pub struct Profile {
     pub handle: Option<HandleRef>,
     pub name: String,
     pub avatar_url: Option<String>,
+    /// Validated opaque `channel.v2` avatar asset identifier served via `/api/parties/{id}/avatar`.
+    pub avatar_asset_id: Option<String>,
     pub email: Option<String>,
     /// The provider's organization key (Feishu `tenant_key`).
     pub tenant_key: Option<String>,

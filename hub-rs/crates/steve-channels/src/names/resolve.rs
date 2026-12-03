@@ -478,11 +478,25 @@ impl Lookup<'_> {
                     });
                 }
             }
+            let avatar_asset = p
+                .avatar_asset_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty() && !inst.is_empty())
+                .map(|id| steve_modules::accounts::AvatarAsset {
+                    asset_id: id.trim().to_owned(),
+                    connection_id: inst.clone(),
+                    space_id: None,
+                });
             let e = Enrichment {
                 name: Some(p.name.clone()).filter(|n| !n.trim().is_empty()),
                 handles,
                 email: p.email.clone(),
-                avatar_url: p.avatar_url.clone(),
+                avatar_url: if avatar_asset.is_some() {
+                    None
+                } else {
+                    p.avatar_url.clone()
+                },
+                avatar_asset,
                 org_id,
                 dept: None,
                 title: p.title.clone(),

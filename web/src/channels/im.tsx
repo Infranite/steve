@@ -8,6 +8,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { cn } from "cn"
 import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon } from "lucide-react"
 import { ConversationAvatar } from "@/channels/space-bits"
+import { sameOriginPartyAvatar } from "@/channels/space-avatar"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState } from "@/api/conversations"
 import { partyActor } from "@/actor"
 import { ChannelMessageBody } from "@/channels/message-body"
@@ -602,7 +603,7 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       <div className={cn("group/im relative flex min-w-0 gap-2.5", mine ? "flex-row-reverse" : "flex-row")}>
         {!mine && <div className="w-8 shrink-0">{head && (r.direction === "out" && !r.sender.party_id
           ? <ActorAvatar actorId="steve" name={name} size={32} />
-          : <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: r.sender.avatar })} size={32} />)}</div>}
+          : <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: sameOriginPartyAvatar(r.sender.avatar) })} size={32} />)}</div>}
         <div className={cn("flex min-w-0 max-w-[min(640px,82%)] flex-col gap-1", mine ? "items-end" : "items-start")}>
           {head && <div className={cn("flex items-baseline gap-2 px-1 type-footnote", mine && "flex-row-reverse")} data-im-sender>
             {!mine && <span className="font-medium text-foreground/80">{name}</span>}

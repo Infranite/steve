@@ -64,8 +64,11 @@ enum End {
 #[async_trait]
 impl ConnectionHook for ExtWsHook {
     fn fingerprint(&self, s: &ConnState) -> String {
+        let mut caps = s.caps.clone();
+        caps.sort();
+        caps.dedup();
         format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             default_fingerprint(s),
             s.config
                 .get(provider::URL)
@@ -74,7 +77,8 @@ impl ConnectionHook for ExtWsHook {
             s.config
                 .get(provider::PIN)
                 .and_then(Value::as_str)
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            caps.join(","),
         )
     }
 

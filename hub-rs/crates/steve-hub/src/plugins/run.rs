@@ -48,6 +48,14 @@ const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 const DROP_REAP_POLL: Duration = Duration::from_millis(5);
 /// Interval between readiness probe attempts while waiting for a child to start serving.
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Poll interval for tightening a newly spawned plugin's Unix socket to `0600` (covers `reconcile`
+/// startup and `supervise` crash-restarts where macOS `posix_spawn` inherits the parent umask).
+#[cfg(unix)]
+const SOCKET_TIGHTEN_POLL: Duration = Duration::from_millis(25);
+/// Bounded window after each plugin spawn during which the Hub watches for the plugin's Unix
+/// socket to appear and tightens its permissions to `0600`.
+#[cfg(unix)]
+const SOCKET_TIGHTEN_WINDOW: Duration = Duration::from_secs(15);
 /// Per-attempt connection/response timeout for every readiness probe (`TcpPort`, `UnixSocket`, `Http`).
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum bytes read from an HTTP health probe status line (`HTTP/1.x 2xx`).
@@ -1022,12 +1030,53 @@ async fn end(mut child: PluginChild, stdin: Option<PluginStdin>) {
     }
 }
 
+/// Watches for a freshly spawned plugin's Unix socket to appear and tightens its permissions to
+/// `0600` (`reconcile` boot and `supervise` crash-restart paths never call `probe_once`, and macOS
+/// `posix_spawn` has no per-child `umask`).
+#[cfg(unix)]
+async fn tighten_plugin_socket_after_spawn(path: PathBuf, cancel: CancellationToken) {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let deadline = tokio::time::Instant::now() + SOCKET_TIGHTEN_WINDOW;
+    loop {
+        if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_socket()
+        {
+            crate::admin::tighten_owned_socket(&path);
+            if let Ok(after) = std::fs::symlink_metadata(&path)
+                && after.file_type().is_socket()
+                && (after.permissions().mode() & 0o777) == 0o600
+            {
+                return;
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(SOCKET_TIGHTEN_POLL) => {}
+        }
+    }
+}
+
 /// One run of the child process, to its exit; `None` when it was stopped instead.
 async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> Option<String> {
     let plan = match resolve_launch(spec) {
         Ok(plan) => plan,
         Err(e) => return Some(format!("not started: {e:#}")),
     };
+    #[cfg(unix)]
+    let plugin_sock = (spec.role == Role::Plugin)
+        .then(|| {
+            plan.env
+                .iter()
+                .find(|(k, _)| k == "STEVE_PLUGIN_SOCK")
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .flatten();
     let secrets = spec.secrets.clone();
     let prepared = match tokio::task::spawn_blocking(move || secrets()).await {
         Ok(Ok(prepared)) => prepared,
@@ -1041,6 +1090,16 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
     *lock(status) = Status::Running {
         pid: child.id().unwrap_or_default(),
     };
+    #[cfg(unix)]
+    let _tighten_guard = plugin_sock.as_ref().map(|sock| {
+        let cancel = stop.child_token();
+        let sock_bg = sock.clone();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tighten_plugin_socket_after_spawn(sock_bg, cancel_bg).await;
+        });
+        cancel.drop_guard()
+    });
     // Held here for as long as it runs: closing stdin is the contract signal that the Hub is
     // going away.
     let stdin = child.take_stdin();
@@ -1056,6 +1115,10 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
                 Err(e) => format!("not waited for: {e}"),
             }),
             _ = tidy.tick() => {
+                #[cfg(unix)]
+                if let Some(ref sock) = plugin_sock {
+                    crate::admin::tighten_owned_socket(sock);
+                }
                 if let Err(e) = log_file(&spec.dir, spec.role) {
                     tracing::debug!(id = %spec.id, "supervised log not looked at: {e}");
                 }
@@ -1531,11 +1594,29 @@ impl Runner {
         plugin: &str,
         within: Duration,
     ) -> Result<(), String> {
-        self.wait_ready(
+        let fixed = socket.to_path_buf();
+        self.ready_plugin_with(id, move || Some(fixed.clone()), plugin, within)
+            .await
+    }
+
+    /// Waits until a `channel.v2` provider plugin binds its dynamically resolved live socket
+    /// (`socket_of`) and answers a valid `hello` handshake (`protocol_version == 2`).
+    #[cfg(unix)]
+    pub async fn ready_plugin_with(
+        &self,
+        id: &str,
+        socket_of: impl Fn() -> Option<PathBuf>,
+        plugin: &str,
+        within: Duration,
+    ) -> Result<(), String> {
+        let plugin = plugin.to_owned();
+        self.wait_ready_with(
             id,
-            &ReadinessProbe::ChannelV2UnixSocket {
-                path: socket.to_path_buf(),
-                plugin: plugin.to_owned(),
+            move || {
+                socket_of().map(|path| ReadinessProbe::ChannelV2UnixSocket {
+                    path,
+                    plugin: plugin.clone(),
+                })
             },
             within,
         )
@@ -2240,5 +2321,31 @@ while :; do sleep 0.05; done
         let other = tempfile::tempdir().unwrap();
         let err = ensure_private_tree(root.path(), other.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn supervise_tightens_plugin_socket_to_0600_without_probe_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("reconciled.sock");
+        // Simulate a plugin spawned via `reconcile` or crash-restarted via `supervise` that creates
+        // its Unix socket with permissive `0755` permissions (e.g. macOS posix_spawn umask).
+        let exe = script(
+            dir.path(),
+            "python3 -c 'import os, socket, sys\np = os.environ[\"STEVE_PLUGIN_SOCK\"]\ntry:\n os.unlink(p)\nexcept FileNotFoundError:\n pass\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(p)\nos.chmod(p, 0o755)\ns.listen(1)\nsys.stdin.read()\n'",
+        );
+        let mut sp = spec(dir.path(), exe);
+        sp.listen = static_listen(&sock.display().to_string());
+        let runner = Runner::default();
+        runner.ensure(sp);
+        until(
+            "supervised plugin socket tightened to 0600 without probe_once",
+            || {
+                std::fs::symlink_metadata(&sock)
+                    .ok()
+                    .is_some_and(|m| (m.permissions().mode() & 0o777) == 0o600)
+            },
+        )
+        .await;
+        runner.stop_all().await;
     }
 }
