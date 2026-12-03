@@ -7,7 +7,7 @@ import { Markdown } from "@/components/markdown"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon, SquareIcon } from "lucide-react"
-import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordBeforeCursor, type SkipDetail } from "@/api/conversations"
+import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordAroundFallback, type RecordBeforeCursor, type SkipDetail } from "@/api/conversations"
 import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
@@ -38,7 +38,7 @@ export function useConversation(space: string | undefined, focusMessage?: string
     records: ConvRecord[]
     next: RecordBeforeCursor | null
     newer: RecordAfterCursor | null
-    aroundMissing: boolean
+    aroundFallback: RecordAroundFallback | null
     anchoredTo?: string
   }
   const focus = focusMessage?.trim() || undefined
@@ -74,7 +74,9 @@ export function useConversation(space: string | undefined, focusMessage?: string
       const records = rec.ok ? rec.r?.records ?? [] : before?.records ?? []
       const next = rec.ok ? (rec.r?.has_more ? rec.r.next : null) : before?.next ?? null
       const newer = rec.ok ? (rec.r?.has_newer ? rec.r.newer ?? null : null) : before?.newer ?? null
-      const aroundMissing = !!focus && rec.ok && rec.r?.around_found === false
+      const aroundFallback: RecordAroundFallback | null = !!focus && rec.ok && rec.r?.around_found === false
+        ? (rec.r.around_reason === "purged" ? "purged" : "missing")
+        : null
       const data: Data = {
         badge: r.conversation,
         msgs: r.messages.map(msgOf),
@@ -82,7 +84,7 @@ export function useConversation(space: string | undefined, focusMessage?: string
         records,
         next,
         newer,
-        aroundMissing,
+        aroundFallback,
         anchoredTo: focus,
       }
       setState({ scope, data, error: false, loading: false, older: false, newer: false })

@@ -7,7 +7,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
 import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon, UsersIcon } from "lucide-react"
-import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState } from "@/api/conversations"
+import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState, type RecordAroundFallback } from "@/api/conversations"
 import { partyActor } from "@/actor"
 import { ChannelMessageBody } from "@/channels/message-body"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
@@ -399,6 +399,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(!focusKey), fromEnd = useRef(0), prepending = useRef(false)
   const scrolledFocus = useRef<string | null>(null)
+  const [unresolvedFallback, setUnresolvedFallback] = useState<RecordAroundFallback | null>(null)
   const lastTop = useRef(0), lastHeight = useRef(0)
   const pinBottom = useCallback((el: HTMLDivElement) => {
     el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
@@ -421,26 +422,40 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     if (!el) return
     if (focusKey && scrolledFocus.current !== focusKey) {
       if (data && data.anchoredTo === focus) {
-        if (data.aroundMissing) {
+        if (data.aroundFallback) {
           scrolledFocus.current = focusKey
           stuck.current = true
+          setUnresolvedFallback(null)
           pinBottom(el)
-        } else {
-          const target = el.querySelector(`[data-msg="${CSS.escape(focus!)}"]`) as HTMLElement | null
-          if (target) {
-            stuck.current = false
-            const elRect = el.getBoundingClientRect()
-            const targetRect = target.getBoundingClientRect()
-            const targetTopInScroller = targetRect.top - elRect.top + el.scrollTop
-            const centered = targetTopInScroller - Math.max(0, (el.clientHeight - targetRect.height) / 2)
-            el.scrollTop = Math.max(0, Math.min(centered, el.scrollHeight - el.clientHeight))
-            lastTop.current = el.scrollTop
-            lastHeight.current = el.scrollHeight
-            fromEnd.current = el.scrollHeight - el.scrollTop
-            scrolledFocus.current = focusKey
-            return
-          }
+          return
         }
+        const target = el.querySelector(`[data-msg="${CSS.escape(focus!)}"]`) as HTMLElement | null
+        if (target) {
+          stuck.current = false
+          const elRect = el.getBoundingClientRect()
+          const targetRect = target.getBoundingClientRect()
+          const targetTopInScroller = targetRect.top - elRect.top + el.scrollTop
+          const centered = targetTopInScroller - Math.max(0, (el.clientHeight - targetRect.height) / 2)
+          el.scrollTop = Math.max(0, Math.min(centered, el.scrollHeight - el.clientHeight))
+          lastTop.current = el.scrollTop
+          lastHeight.current = el.scrollHeight
+          fromEnd.current = el.scrollHeight - el.scrollTop
+          scrolledFocus.current = focusKey
+          setUnresolvedFallback(null)
+          return
+        }
+        // Target row is absent from the rendered timeline (e.g. a purged record folded into a
+        // retention run, or an open draft rendered by <ConversationDraft> at the bottom): always
+        // settle `scrolledFocus` so earlier-page anchoring and auto-pin never stall.
+        scrolledFocus.current = focusKey
+        stuck.current = true
+        if (ownedDrafts.subjects.has(focus!)) {
+          setUnresolvedFallback(null)
+        } else {
+          const purged = data.records.some((r) => r.id === focus && (!!r.purged || (r.text === null && !r.attachments?.length)))
+          setUnresolvedFallback(purged ? "purged" : "missing")
+        }
+        pinBottom(el)
       }
       return
     }
@@ -453,6 +468,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
   }, [items, ownedDrafts, pinBottom, focusKey, focus, data])
   useEffect(() => {
     scrolledFocus.current = null
+    setUnresolvedFallback(null)
     stuck.current = !focusKey; prepending.current = false; lastTop.current = 0; lastHeight.current = 0
     const el = scroller.current, inner = el?.firstElementChild
     if (!el || !inner) return
@@ -542,6 +558,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     } catch (e) { setCloseError(e instanceof Error ? e.message : tr("thread:conv.saveFailed")) }
     finally { setClosing(false) }
   }
+  const focusFallback = data?.aroundFallback ?? unresolvedFallback
   return (
     <section className="flex min-w-0 flex-1 flex-col" aria-label={badge?.name} data-im-conversation={space}>
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border/60 px-3 sm:px-5" data-im-head>
@@ -559,6 +576,9 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
           </DropdownMenuContent>
         </DropdownMenu>}
       </div>
+      {focusFallback && <div role="status" className="shrink-0 border-b border-border/60 bg-muted/40 px-4 py-2 text-center type-footnote text-muted-foreground sm:px-6" data-im-focus-missing={focusFallback}>
+        {t(focusFallback === "purged" ? "thread:record.locatedPurged" : "thread:record.locatedMissing")}
+      </div>}
       {closeError && <p role="alert" className="px-4 pt-2 type-footnote text-destructive sm:px-6">{closeError}</p>}
       {stopError && <p role="alert" className="px-4 pt-2 type-footnote text-destructive sm:px-6" data-stop-error>{stopError}</p>}
       <div ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain" data-chat-scroll>
@@ -568,7 +588,6 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
             if (toggle && toggle.getAttribute("aria-expanded") !== "true") hold()
           }}>
           {data && <OlderRecords more={!!data.next} loading={loadingOlder} onMore={earlier} />}
-          {data?.aroundMissing && <div role="status" className="mb-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-center type-footnote text-muted-foreground" data-im-focus-missing>{t("thread:record.locatedMissing")}</div>}
           {loading && !data && <p role="status" className="flex items-center justify-center gap-2 py-6 type-callout text-muted-foreground" data-conv-loading><Spinner className="size-3.5" />{t("common:state.loading")}</p>}
           {error && <div role="alert" className="flex flex-wrap items-center justify-center gap-2 py-3 type-callout text-destructive" data-conv-error><span>{t("pages:chat.loadFailed")}</span><Button size="sm" variant="outline" onClick={reload} data-conv-retry>{t("common:action.retry")}</Button></div>}
           {!loading && !error && data === null && <div className="py-16 text-center type-body text-muted-foreground" data-conv-missing>{t("pages:chat.missing")}</div>}

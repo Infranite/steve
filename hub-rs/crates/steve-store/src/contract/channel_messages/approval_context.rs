@@ -34,7 +34,7 @@ impl Subject {
     }
 }
 
-pub fn subject(r: &mut impl Read, id: &str) -> Result<Option<Subject>> {
+pub fn subject(r: &mut impl Read, ws: &str, id: &str) -> Result<Option<Subject>> {
     r.one(
         Query::select()
             .columns([
@@ -51,6 +51,7 @@ pub fn subject(r: &mut impl Read, id: &str) -> Result<Option<Subject>> {
                 "external_id",
             ])
             .from("chan_messages")
+            .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("id").eq(id)),
         |row| {
             Ok(Subject {

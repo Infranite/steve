@@ -341,7 +341,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_record_around_total",
         Count,
-        "Conversation record jumps anchored to a target message. Labels: outcome (hit, miss).",
+        "Conversation record jumps anchored to a target message. Labels: outcome (hit, miss, purged).",
     ),
     MetricSpec::counter(
         "steve_channel_reply_splits_total",

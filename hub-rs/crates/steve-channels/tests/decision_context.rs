@@ -14,6 +14,7 @@ use steve_channels::fake::channel::FakeChannel;
 use steve_channels::{Channels, Inbound, SpaceKind, api};
 use steve_flow::testkit::FakeCore;
 use steve_flow::{FlowSetup, LinearExecutor};
+use steve_modules::Clock;
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::testkit::{ME, WS, call, caller};
 use steve_modules::vault::Vault;
@@ -22,6 +23,7 @@ use steve_store::base::Viewer;
 use tempfile::TempDir;
 
 const CHAT: &str = "oc_0000ctx0001";
+const CHAT_B: &str = "oc_0000ctx0002";
 
 struct H {
     env: TestEnv,
@@ -29,6 +31,7 @@ struct H {
     ch: Channels,
     api: Router,
     con: String,
+    fake: Arc<FakeChannel>,
 }
 
 fn setup() -> H {
@@ -70,30 +73,44 @@ fn setup() -> H {
         false,
         &[("ualice", "林知远"), ("ubob", "陈宁")],
     );
+    fake.space(
+        CHAT_B,
+        "另一个私密群",
+        SpaceKind::Group,
+        false,
+        &[("ualice", "林知远"), ("ubob", "陈宁")],
+    );
     H {
         env,
         _keys: keys,
         ch,
         api,
         con,
+        fake,
     }
 }
 
 impl H {
     async fn push(&self, ext_id: &str, sender: &str, text: &str) -> Inbound {
+        self.push_in(CHAT, ext_id, sender, text).await
+    }
+
+    async fn push_in(&self, chat: &str, ext_id: &str, sender: &str, text: &str) -> Inbound {
         self.env.clock.advance(1_000);
+        let mut msg = FakeChannel::message(chat, ext_id, sender, text);
+        msg.created = self.env.clock.now();
         self.ch
-            .on_inbound(
-                WS,
-                &self.con,
-                FakeChannel::message(CHAT, ext_id, sender, text),
-            )
+            .on_inbound(WS, &self.con, msg)
             .await
             .expect("inbound")
     }
 
     async fn get(&self, path: &str) -> (u16, Value) {
-        call(&self.api, Some(&caller(WS, ME)), "GET", path, None).await
+        self.get_as(WS, ME, path).await
+    }
+
+    async fn get_as(&self, ws: &str, user: &str, path: &str) -> (u16, Value) {
+        call(&self.api, Some(&caller(ws, user)), "GET", path, None).await
     }
 }
 
@@ -250,6 +267,7 @@ async fn record_around_returns_centered_context_window_and_newer_cursor() {
     )
     .expect("missing around falls back");
     assert_eq!(miss["around_found"], json!(false));
+    assert_eq!(miss["around_reason"], json!("missing"));
     assert_eq!(miss["has_newer"], json!(false));
     assert_eq!(miss["newer"], Value::Null);
     let miss_ids: Vec<&str> = miss["records"]
@@ -290,4 +308,182 @@ async fn record_around_returns_centered_context_window_and_newer_cursor() {
             "invalid query must fail: {bad:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn purged_anchor_falls_back_to_latest_with_purged_reason() {
+    let h = setup();
+    let mut ids = Vec::new();
+    let mut space_id = String::new();
+    let mut purge_cutoff = 0;
+    for i in 0..10 {
+        let res = h
+            .push(
+                &format!("p_{i:02}"),
+                "ualice",
+                &format!("保留期消息 {i:02}"),
+            )
+            .await;
+        if i == 2 {
+            purge_cutoff = h.env.clock.now() + 1;
+        }
+        space_id = res.space_id;
+        ids.push(res.message_id);
+    }
+
+    let now = h.env.clock.now() + 10_000;
+    let purged_count = h
+        .env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::retention::purge_before(w, WS, purge_cutoff, now, 50)
+        })
+        .expect("purge_before");
+    assert_eq!(purged_count, 3, "messages 0..=2 should be purged");
+
+    let viewer = Viewer::bare(WS, ME);
+    let conv = format!("chan:{space_id}");
+    let res = conv_record::record(
+        h.env.store(),
+        WS,
+        &viewer,
+        &conv,
+        &RecordQuery {
+            around: Some(ids[2].clone()),
+            limit: Some(4),
+            ..Default::default()
+        },
+    )
+    .expect("purged anchor falls back to latest");
+
+    assert_eq!(res["around_found"], json!(false));
+    assert_eq!(res["around_reason"], json!("purged"));
+    assert_eq!(res["has_newer"], json!(false));
+    assert_eq!(res["newer"], Value::Null);
+    let returned_ids: Vec<&str> = res["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    let expected_latest: Vec<&str> = ids[6..10].iter().map(String::as_str).collect();
+    assert_eq!(returned_ids, expected_latest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_and_record_around_enforce_workspace_member_and_space_isolation() {
+    let h = setup();
+    let msg_a1 = h.push_in(CHAT, "iso_a1", "ualice", "空间 A 第一条").await;
+    let msg_a2 = h.push_in(CHAT, "iso_a2", "ubob", "空间 A 第二条").await;
+    let msg_b = h
+        .push_in(CHAT_B, "iso_b1", "ualice", "空间 B 内部机密内容")
+        .await;
+    assert_ne!(msg_a1.space_id, msg_b.space_id);
+
+    // Create a second isolated workspace `ws_other` with an outsider user who is NOT a member of `WS`.
+    const OUTSIDER: &str = "usr_outsider";
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::Workspaces(w).insert("ws_other", "Other WS", 1)?;
+            steve_store::UserRows(w)
+                .insert(OUTSIDER, "ws_other", "outsider", "Outsider", "owner", 1)?;
+            steve_store::Members::new(w).add("ws_other", OUTSIDER, "owner", 1)
+        })
+        .expect("seed second workspace");
+
+    // 1. Cross-workspace GET /chan-messages/{id}/context returns the exact same 404 body as a
+    //    nonexistent id (no cross-workspace existence oracle).
+    let (st_missing, body_missing) = h
+        .get_as(
+            "ws_other",
+            OUTSIDER,
+            "/chan-messages/cm_does_not_exist/context",
+        )
+        .await;
+    let (st_cross_ws, body_cross_ws) = h
+        .get_as(
+            "ws_other",
+            OUTSIDER,
+            &format!("/chan-messages/{}/context", msg_a1.message_id),
+        )
+        .await;
+    assert_eq!(st_missing, 404);
+    assert_eq!(st_cross_ws, 404);
+    assert_eq!(
+        body_cross_ws, body_missing,
+        "cross-workspace message id must be indistinguishable from a nonexistent id"
+    );
+
+    // 2. Non-member caller on the target workspace gets the same 404 on /context and Err on record?around=.
+    let (st_non_member, body_non_member) = h
+        .get_as(
+            WS,
+            OUTSIDER,
+            &format!("/chan-messages/{}/context", msg_a1.message_id),
+        )
+        .await;
+    assert_eq!(st_non_member, 404);
+    assert_eq!(body_non_member, body_missing);
+
+    let conv_a = format!("chan:{}", msg_a1.space_id);
+    assert!(
+        conv_record::record(
+            h.env.store(),
+            WS,
+            &Viewer::bare(WS, OUTSIDER),
+            &conv_a,
+            &RecordQuery {
+                around: Some(msg_a1.message_id.clone()),
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "non-member must not read around records"
+    );
+    assert!(
+        conv_record::record(
+            h.env.store(),
+            "ws_other",
+            &Viewer::bare("ws_other", OUTSIDER),
+            &conv_a,
+            &RecordQuery {
+                around: Some(msg_a1.message_id.clone()),
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "other workspace must not read space A around records"
+    );
+
+    // 3. Cross-space around query within the same workspace must fall back to Space A's latest
+    //    messages without leaking Space B's message.
+    let cross_space = conv_record::record(
+        h.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conv_a,
+        &RecordQuery {
+            around: Some(msg_b.message_id.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("cross-space around falls back cleanly");
+    assert_eq!(cross_space["around_found"], json!(false));
+    assert_eq!(cross_space["around_reason"], json!("missing"));
+    let ids: Vec<&str> = cross_space["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![msg_a1.message_id.as_str(), msg_a2.message_id.as_str()]
+    );
+    assert!(
+        !cross_space.to_string().contains("空间 B 内部机密内容"),
+        "space B content must never appear in space A fallback"
+    );
+    let _ = &h.fake;
 }

@@ -106,9 +106,27 @@ const afterWindow = [
   rec("cm_a7", 35, "in", "陈宁", "更新消息：已同步值班表到发布看板。"),
 ]
 
-const latestWindow = [
-  rec("cm_latest_1", 10, "in", "王然", "最新同步：灰度配置已合入发布分支。"),
-  rec("cm_latest_2", 3, "in", "陈宁", "周五上午十点窗口已锁定，大家按清单推进。"),
+const latestWindow = Array.from({ length: 28 }, (_, i) =>
+  rec(
+    `cm_latest_${String(i + 1).padStart(2, "0")}`,
+    30 - i,
+    "in",
+    i % 2 === 0 ? "王然" : "陈宁",
+    i === 27
+      ? "周五上午十点窗口已锁定，大家按清单推进。"
+      : `最新同步第 ${i + 1} 条：发布窗口检查、监控巡检与值班交接进度确认。`,
+  ),
+)
+
+const olderWindow = [
+  rec("cm_older_01", 200, "in", "王然", "更早历史第 1 条：上一轮发布复盘记录。"),
+  rec("cm_older_02", 195, "in", "陈宁", "更早历史第 2 条：基线指标确认。"),
+]
+
+const purgedInlineWindow = [
+  ...latestWindow.slice(0, 6),
+  rec("cm_purged_inline", 18, "in", "李雷", null, { purged: now - 10 * min }),
+  ...latestWindow.slice(6),
 ]
 
 const assertNoOverflow = async (page, label) => {
@@ -209,11 +227,48 @@ try {
           return route.fulfill({
             json: {
               records: latestWindow,
+              has_more: true,
+              next: { before: latestWindow[0].created, before_id: latestWindow[0].id },
+              has_newer: false,
+              newer: null,
+              around_found: false,
+              around_reason: "missing",
+            },
+          })
+        }
+        if (around === "cm_purged") {
+          return route.fulfill({
+            json: {
+              records: latestWindow,
+              has_more: true,
+              next: { before: latestWindow[0].created, before_id: latestWindow[0].id },
+              has_newer: false,
+              newer: null,
+              around_found: false,
+              around_reason: "purged",
+            },
+          })
+        }
+        if (around === "cm_purged_inline") {
+          return route.fulfill({
+            json: {
+              records: purgedInlineWindow,
+              has_more: true,
+              next: { before: purgedInlineWindow[0].created, before_id: purgedInlineWindow[0].id },
+              has_newer: false,
+              newer: null,
+              around_found: true,
+            },
+          })
+        }
+        if (u.searchParams.get("before_id") === latestWindow[0].id) {
+          return route.fulfill({
+            json: {
+              records: olderWindow,
               has_more: false,
               next: null,
               has_newer: false,
               newer: null,
-              around_found: false,
             },
           })
         }
@@ -365,14 +420,65 @@ try {
     await applyTheme()
     await page.locator("[data-jump-latest]").waitFor()
     await page.locator("[data-jump-latest]").click()
-    await page.locator('[data-msg="cm_latest_2"]').waitFor()
+    await page.locator('[data-msg="cm_latest_28"]').waitFor()
     assert.equal(await page.evaluate(() => location.hash), "#/c/chan%3Asp_ops")
 
-    // Missing anchor falls back cleanly with a non-blocking notice.
+    // Missing anchor on a long overflowing conversation: pins to bottom while keeping fixed header banner visible in viewport.
     await page.goto(`${base}/test/fixtures/chat-layout.html#/c/chan%3Asp_ops?m=cm_missing`)
     await applyTheme()
-    await page.locator("[data-im-focus-missing]").waitFor()
-    await page.locator('[data-msg="cm_latest_2"]').waitFor()
+    const missingBanner = page.locator('[data-im-focus-missing="missing"]')
+    await missingBanner.waitFor()
+    await page.locator('[data-msg="cm_latest_28"]').waitFor()
+    await settle(page)
+    assert.ok((await missingBanner.innerText()).includes("未找到目标消息"))
+    const missingMetrics = await page.evaluate(() => {
+      const b = document.querySelector('[data-im-focus-missing="missing"]')?.getBoundingClientRect()
+      const s = document.querySelector("[data-chat-scroll]")
+      const sr = s?.getBoundingClientRect()
+      return b && s && sr
+        ? { top: b.top, bottom: b.bottom, height: b.height, scrollerTop: sr.top, scrollTop: s.scrollTop, scrollHeight: s.scrollHeight, clientHeight: s.clientHeight, innerHeight }
+        : null
+    })
+    assert.ok(missingMetrics, "missing banner and scroller present")
+    assert.ok(missingMetrics.scrollHeight > missingMetrics.clientHeight + 200, `long chat must overflow vertically: ${JSON.stringify(missingMetrics)}`)
+    assert.ok(missingMetrics.scrollTop > 100, `long chat must stay pinned near bottom: ${JSON.stringify(missingMetrics)}`)
+    assert.ok(
+      missingMetrics.top >= 0 && missingMetrics.bottom <= missingMetrics.innerHeight && missingMetrics.bottom <= missingMetrics.scrollerTop + 2,
+      `missing fallback banner must stay pinned above scroller in viewport at ${width}: ${JSON.stringify(missingMetrics)}`,
+    )
+    await assertNoOverflow(page, `im-fallback-missing-${width}-${theme}`)
+    if (shots) await page.screenshot({ path: `${shots}/im-fallback-missing-${width}-${theme}.png`, animations: "disabled" })
+
+    // Retention-expired (purged) anchor: shows purged notice in fixed header, pins bottom, and keeps OlderRecords scroll anchoring working.
+    await page.goto(`${base}/test/fixtures/chat-layout.html#/c/chan%3Asp_ops?m=cm_purged`)
+    await applyTheme()
+    const purgedBanner = page.locator('[data-im-focus-missing="purged"]')
+    await purgedBanner.waitFor()
+    await page.locator('[data-msg="cm_latest_28"]').waitFor()
+    await settle(page)
+    assert.ok((await purgedBanner.innerText()).includes("超过保留期限"))
+    const purgedBox = await purgedBanner.boundingBox()
+    assert.ok(purgedBox && purgedBox.y >= 0 && purgedBox.y + purgedBox.height <= 900, `purged banner visible in viewport: ${JSON.stringify(purgedBox)}`)
+    await assertNoOverflow(page, `im-fallback-purged-${width}-${theme}`)
+    if (shots) await page.screenshot({ path: `${shots}/im-fallback-purged-${width}-${theme}.png`, animations: "disabled" })
+
+    // Defensive client fallback when a purged row arrives inside an `around_found: true` payload:
+    // settles scrolledFocus, shows purged notice, pins to bottom, and does not break OlderRecords prepend anchoring.
+    await page.goto(`${base}/test/fixtures/chat-layout.html#/c/chan%3Asp_ops?m=cm_purged_inline`)
+    await applyTheme()
+    await page.locator('[data-im-focus-missing="purged"]').waitFor()
+    await page.locator('[data-msg="cm_latest_28"]').waitFor()
+    await settle(page)
+    const inlineBottom = await page.evaluate(() => {
+      const s = document.querySelector("[data-chat-scroll]")
+      return s ? { scrollTop: s.scrollTop, maxScroll: s.scrollHeight - s.clientHeight } : null
+    })
+    assert.ok(inlineBottom && inlineBottom.scrollTop > 100, `inline purged anchor must pin to bottom instead of freezing at 0: ${JSON.stringify(inlineBottom)}`)
+    await page.evaluate(() => { const s = document.querySelector("[data-chat-scroll]"); if (s) s.scrollTop = 0 })
+    await page.locator("[data-record-older] button").click()
+    await page.locator('[data-msg="cm_older_01"]').waitFor()
+    const afterPrependTop = await page.evaluate(() => document.querySelector("[data-chat-scroll]")?.scrollTop ?? 0)
+    assert.ok(afterPrependTop > 0, `OlderRecords prepend must preserve scroll anchor after purged fallback (got scrollTop=${afterPrependTop})`)
 
     assert.deepEqual(errors, [], `zero page errors at ${width} ${theme}`)
     await page.close()

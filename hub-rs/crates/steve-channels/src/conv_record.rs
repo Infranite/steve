@@ -477,6 +477,12 @@ fn received(
     }))
 }
 
+/// Matches `imTimeline`'s purged-message predicate: retention-cleared rows fold out of the chat
+/// timeline and cannot be anchored individually.
+fn is_purged_record(m: &messages::ChanMessage) -> bool {
+    m.purged.is_some() || (m.text.is_none() && m.attachments.as_array().is_none_or(Vec::is_empty))
+}
+
 fn hydrate_records(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -554,65 +560,75 @@ pub fn record(
         }
 
         if let Some(anchor_id) = around {
-            if let Some(anchor) = messages::get_in_space_on(r, space, anchor_id)? {
-                metrics::counter!("steve_channel_record_around_total", "outcome" => "hit")
-                    .increment(1);
-                let (before_limit, after_limit) = match q.limit {
-                    Some(lim) => {
-                        let surrounding = lim.saturating_sub(1);
-                        let b = surrounding / 2;
-                        (b, surrounding - b)
-                    }
-                    None => (RECORD_AROUND_BEFORE, RECORD_AROUND_AFTER),
-                };
-                let mut older = messages::page_before_on(
-                    r,
-                    space,
-                    Some((anchor.created, anchor.id.as_str())),
-                    before_limit + 1,
-                )?;
-                let has_more = older.len() > before_limit;
-                older.truncate(before_limit);
-                older.reverse();
+            let fallback_reason = match messages::get_in_space_on(r, space, anchor_id)? {
+                Some(anchor) if !is_purged_record(&anchor) => {
+                    metrics::counter!("steve_channel_record_around_total", "outcome" => "hit")
+                        .increment(1);
+                    let (before_limit, after_limit) = match q.limit {
+                        Some(lim) => {
+                            let surrounding = lim.saturating_sub(1);
+                            let b = surrounding / 2;
+                            (b, surrounding - b)
+                        }
+                        None => (RECORD_AROUND_BEFORE, RECORD_AROUND_AFTER),
+                    };
+                    let mut older = messages::page_before_on(
+                        r,
+                        space,
+                        Some((anchor.created, anchor.id.as_str())),
+                        before_limit + 1,
+                    )?;
+                    let has_more = older.len() > before_limit;
+                    older.truncate(before_limit);
+                    older.reverse();
 
-                let mut later = messages::page_after_on(
-                    r,
-                    space,
-                    (anchor.created, anchor.id.as_str()),
-                    after_limit + 1,
-                )?;
-                let has_newer = later.len() > after_limit;
-                later.truncate(after_limit);
+                    let mut later = messages::page_after_on(
+                        r,
+                        space,
+                        (anchor.created, anchor.id.as_str()),
+                        after_limit + 1,
+                    )?;
+                    let has_newer = later.len() > after_limit;
+                    later.truncate(after_limit);
 
-                let mut page = Vec::with_capacity(older.len() + 1 + later.len());
-                page.extend(older);
-                page.push(anchor);
-                page.extend(later);
+                    let mut page = Vec::with_capacity(older.len() + 1 + later.len());
+                    page.extend(older);
+                    page.push(anchor);
+                    page.extend(later);
 
-                let out = hydrate_records(r, ws, viewer, space, &page)?;
-                let next = if has_more {
-                    page.first()
-                        .map(|m| json!({"before": m.created, "before_id": m.id}))
-                } else {
-                    None
-                };
-                let newer = if has_newer {
-                    page.last()
-                        .map(|m| json!({"after": m.created, "after_id": m.id}))
-                } else {
-                    None
-                };
-                return Ok(json!({
-                    "records": out,
-                    "has_more": has_more,
-                    "next": next,
-                    "has_newer": has_newer,
-                    "newer": newer,
-                    "around_found": true,
-                }));
-            }
-            metrics::counter!("steve_channel_record_around_total", "outcome" => "miss")
-                .increment(1);
+                    let out = hydrate_records(r, ws, viewer, space, &page)?;
+                    let next = if has_more {
+                        page.first()
+                            .map(|m| json!({"before": m.created, "before_id": m.id}))
+                    } else {
+                        None
+                    };
+                    let newer = if has_newer {
+                        page.last()
+                            .map(|m| json!({"after": m.created, "after_id": m.id}))
+                    } else {
+                        None
+                    };
+                    return Ok(json!({
+                        "records": out,
+                        "has_more": has_more,
+                        "next": next,
+                        "has_newer": has_newer,
+                        "newer": newer,
+                        "around_found": true,
+                    }));
+                }
+                Some(_) => {
+                    metrics::counter!("steve_channel_record_around_total", "outcome" => "purged")
+                        .increment(1);
+                    "purged"
+                }
+                None => {
+                    metrics::counter!("steve_channel_record_around_total", "outcome" => "miss")
+                        .increment(1);
+                    "missing"
+                }
+            };
             let mut page = messages::page_before_on(r, space, None, limit + 1)?;
             let has_more = page.len() > limit;
             page.truncate(limit);
@@ -631,6 +647,7 @@ pub fn record(
                 "has_newer": false,
                 "newer": null,
                 "around_found": false,
+                "around_reason": fallback_reason,
             }));
         }
 

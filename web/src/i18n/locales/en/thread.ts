@@ -332,6 +332,7 @@ export default {
     jumpLatest: "Jump to latest",
     locatedMessage: "Located message",
     locatedMissing: "Target message not found; showing latest messages.",
+    locatedPurged: "This message is past retention; showing latest messages.",
     open: "Open…",
     inMain: "See it in {{name}}",
     skipInspect: "See why",

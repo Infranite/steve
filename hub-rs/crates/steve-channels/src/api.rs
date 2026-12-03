@@ -228,11 +228,17 @@ async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiR
     let v = viewer(&ch, &who)?;
     let store = ch.store();
     let res = store.read(|db| -> ApiResult<(String, Value)> {
-        let Some(subject) = repo::subject(db, &id)? else {
+        if steve_store::Members::new(db)
+            .role(&v.ws, &v.user)?
+            .is_none()
+        {
+            return Err(ApiError::not_found("消息"));
+        }
+        let Some(subject) = repo::subject(db, &v.ws, &id)? else {
             return Err(ApiError::not_found("消息"));
         };
         let s = steve_store::channel_spaces::rows::get_in_workspace(db, &v.ws, &subject.space_id)?
-            .ok_or_else(|| ApiError::not_found("空间"))?;
+            .ok_or_else(|| ApiError::not_found("消息"))?;
         let space = spaces::out(db, &s)?;
         let is_out = subject.direction == "out";
         let mut own_identity = || -> ApiResult<bool> {

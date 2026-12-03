@@ -323,6 +323,7 @@ export default {
     jumpLatest: "回到最新消息",
     locatedMessage: "已定位消息",
     locatedMissing: "未找到目标消息，已显示最新会话。",
+    locatedPurged: "该消息已超过保留期限，已显示最新会话。",
     open: "去处理…",
     inMain: "到 {{name}} 里看",
     skipInspect: "查看原因",

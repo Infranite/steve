@@ -49,6 +49,7 @@ export type Handling = { state: HandlingState; label: string; reason: string; er
 export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null } }
 export type RecordBeforeCursor = { before: number; before_id: string }
 export type RecordAfterCursor = { after: number; after_id: string }
+export type RecordAroundFallback = "missing" | "purged"
 export type RecordPage = {
   records: ConvRecord[]
   has_more: boolean
@@ -56,6 +57,7 @@ export type RecordPage = {
   has_newer?: boolean
   newer?: RecordAfterCursor | null
   around_found?: boolean
+  around_reason?: RecordAroundFallback | null
 }
 /** an entry of the channel switcher: a channel account you see and how many of its conversations have new messages */
 export type ChannelEntry = { connection: string; name: string; provider: string; mode: "bot" | "self"; status: string; conversations: number; unread: number }
