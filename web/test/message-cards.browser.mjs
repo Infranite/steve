@@ -18,6 +18,7 @@ try {
   assert.equal(await page.getByRole("link", { name: /已停用操作|恶意操作/ }).count(), 0)
   await page.getByText("卡片内图片请在飞书中查看", { exact: true }).waitFor()
   await page.getByText("文件夹请在飞书中打开", { exact: true }).waitFor()
+  await page.getByText("文件夹请在原应用中打开", { exact: true }).waitFor()
   assert.equal(await page.locator('img[src^="http"]').count(), 0)
   assert.equal(await page.locator('[data-card-table] tr').count(), 3)
   assert.equal(await page.getByText("折叠区正文", { exact: true }).isVisible(), false)
@@ -38,5 +39,5 @@ try {
   await page.getByText("消息已撤回", { exact: true }).waitFor()
   assert.equal(await page.getByText("项目进展", { exact: true }).count(), 0)
   assert.deepEqual(external, []); assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["schema 1", "schema 2", "markdown", "no duplicated text", "safe URL action", "callback readonly", "disabled action", "bad scheme", "card image fallback", "folder fallback", "URL binding", "table", "panel", "unknown fallback", "truncated notice", "390px layout", "desktop columns", "purged hides media", "recalled hides media"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["schema 1", "schema 2", "markdown", "no duplicated text", "safe URL action", "callback readonly", "disabled action", "bad scheme", "card image fallback", "folder fallback", "generic sourceApp fallback", "URL binding", "table", "panel", "unknown fallback", "truncated notice", "390px layout", "desktop columns", "purged hides media", "recalled hides media"] }))
 } finally { await browser.close() }

@@ -370,23 +370,6 @@ pub fn set_closed_plan(w: &mut W<'_>, item: &str, plan: Vec<crate::PlanStep>) ->
     Ok(())
 }
 
-pub(crate) fn progress_of_open_items(r: &mut impl Read) -> Result<Vec<(String, String, String)>> {
-    r.all(
-        Query::select()
-            .columns(["workspace_id", "id"])
-            .expr(Expr::cust("(SELECT text FROM timeline WHERE item_id=items.id AND kind='progress' ORDER BY id DESC LIMIT 1)"))
-            .from("items")
-            .and_where(Expr::col("phase").ne("closed")),
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get::<Option<String>>(2)?.unwrap_or_default(),
-            ))
-        },
-    )
-}
-
 pub struct RaisedItem {
     pub id: String,
     pub title: String,

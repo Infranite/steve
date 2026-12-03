@@ -152,22 +152,23 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     const grid = (ds: string[]) => <div className="flex min-w-0 flex-col gap-3"><TimeGrid days={ds} events={events} todos={todos} tz={zone} now={now} nav={view === "day" ? nav : gridNav} colors={colors} ready={ag.ready} /><Legend /></div>
     const agenda = <AgendaList days={days} events={events} todos={todos} tz={zone} now={now} nav={nav} colors={colors} />
     const strip = <WeekStrip days={daysOf("week", d)} today={today} start={d} nav={nav} />
+    const busy = !ag.ready && (ag.loading || !ag.error)
     if (mobile) body = (
-      <div className="flex flex-col gap-5" data-cal-view={view}>
+      <div className="flex flex-col gap-5" data-cal-view={view} data-cal-ready={ag.ready ? "true" : "false"} aria-busy={busy || undefined}>
         {view !== "three" && strip}
         {view === "agenda" ? <>{days.includes(today) && <DayCard s={sum} day={today} today={today} tz={zone} nav={nav} events={events} />}{next && <NextCard e={next} now={now} tz={zone} nav={nav} colors={colors} />}{agenda}</>
           : view === "day" ? <>{grid(days)}<DueList day={d} today={today} todos={dueOn} now={now} /></> : grid(days)}
       </div>
     )
     else if (view === "week" || view === "month") body = (
-      <div className={event ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" : "grid gap-6 lg:grid-cols-[224px_minmax(0,1fr)]"} data-cal-view={view}>
+      <div className={event ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" : "grid gap-6 lg:grid-cols-[224px_minmax(0,1fr)]"} data-cal-view={view} data-cal-ready={ag.ready ? "true" : "false"} aria-busy={busy || undefined}>
         {!event && <aside className="flex min-w-0 flex-col gap-6" data-cal-rail><MiniMonth key={d} day={d} today={today} shown={view === "week" ? days : [d]} nav={nav} /><SourcesRail sources={sources} colors={colors} hidden={hidden} onToggle={toggle} onColor={changeColor} now={now} /></aside>}
         {view === "week" ? grid(days) : <MonthGrid day={d} events={events} todos={todos} tz={zone} now={now} nav={gridNav} colors={colors} />}
         {panel}
       </div>
     )
     else body = (
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" data-cal-view={view}>
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" data-cal-view={view} data-cal-ready={ag.ready ? "true" : "false"} aria-busy={busy || undefined}>
         {view === "day" ? grid(days) : agenda}
         {panel || side}
       </div>

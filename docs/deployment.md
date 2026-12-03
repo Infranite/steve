@@ -64,7 +64,13 @@ means on, ignoring case and surrounding whitespace). Takeover counters must be u
 32-bit integers, and `STEVE_IDLE_RELEASE_MS` must be a nonnegative integer in range.
 `STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB` and `STEVE_WORKTREE_IDLE_HOURS` must be finite,
 nonnegative numbers within their byte/millisecond ranges. An explicitly configured disk
-low-water mark must not be below the floor. Run `steve-hub --check-config` in the service's
+low-water mark must not be below the floor. Unified Hub health-watch thresholds
+(`STEVE_HEALTH_WATCH_INTERVAL_SECS`, `STEVE_HEALTH_CHANNEL_SILENCE_HOURS`,
+`STEVE_HEALTH_CHANNEL_GRACE_HOURS`, `STEVE_HEALTH_CHANNEL_OUTBOUND_FAILS`,
+`STEVE_HEALTH_CHANNEL_OUTBOUND_WINDOW_HOURS`, `STEVE_HEALTH_DISK_HYSTERESIS_GB`,
+`STEVE_HEALTH_NODE_OFFLINE_MINS`, `STEVE_HEALTH_NODE_VERSION_GRACE_MINS`,
+`STEVE_HEALTH_ORPHAN_MIN_AGE_SECS` and `STEVE_HEALTH_ORPHAN_SCAN_EVERY_SWEEPS`) must be
+integers within their documented bounds. Run `steve-hub --check-config` in the service's
 environment before starting it.
 
 ## Homebrew installation
@@ -699,10 +705,11 @@ The plugin has 20 seconds to start listening when it is first connected. One tha
 
 **On disk**, everything is under `<home>/plugins` and readable without a running Hub:
 
-- `stores.json`: the libraries, their ETags, private Vault item references (`auth_item`, `auth_ws`—never plaintext tokens), and the v2 index last read from each;
-- `installed.lock.json`: backup-friendly lockfile of installed plugins, their `current`/`previous` versions, and SHA-256 digests;
-- `installed/<library>/<plugin>/`: `installed.json` beside up to two unpacked versions (`current` and cached `previous`);
-- `instances/<id>/`: `instance.json` (non-secret settings and Vault `secret_item` reference only—secrets and bearer tokens never touch disk), the plugin's `data/`, and `plugin.log` with what it wrote to standard output and error (started again once it passes 1 MiB). Look there first when a plugin does not start.
+- `stores.json`: the libraries, their ETags, private Vault item references (`auth_item`, `auth_ws`—never plaintext tokens), and the v2 index last read from each (included in state and full backups);
+- `installed.lock.json`: backup-friendly lockfile of installed plugins, their `current`/`previous` versions, and SHA-256 digests (included in state and full backups; after a restore, the Hub rehydrates missing SHA-256-verified packages from this lockfile in the background with bounded exponential backoff on transient outages);
+- `installed/<library>/<plugin>/`: `installed.json` beside up to two unpacked versions (`current` and cached `previous`; excluded from backups);
+- `instances/<id>/`: `instance.json` (non-secret settings and Vault `secret_item` reference only—secrets and bearer tokens never touch disk), the plugin's `data/` (included in full backups with consistent online SQLite snapshots and skipping live sockets), optional `companion/`, and `plugin.log` with what it wrote to standard output and error (started again once it passes 1 MiB; logs excluded from backups). Look there first when a plugin does not start.
+- `daemons/<library>/<plugin>/` (and `instances/<id>/companion/`): `daemon.json` (non-secret companion config and Vault `secret_item` reference, included in full backups), companion `data/`, and `companion.log` (excluded from backups). A companion's `data/` directory is excluded from backups by default (`companion.backup_data` defaults to `false` in `steve-store.json`) so upstream sync gateways whose local cache can be re-fetched never bloat backups; companions with irreplaceable local state opt in with `"backup_data": true`.
 
 ## Usage accounting and recovery
 

@@ -330,3 +330,39 @@ test("month view weeks, stepping, ISO week numbers, and layoutMonthWeek packing 
   assert.ok(wk4.cells[3].allEvents.some((e) => e.id === "overnight"))
   assert.ok(!wk4.cells[3].allEvents.some((e) => e.id === "cancelled"))
 })
+
+test("layoutMonth splits multi-day bars cleanly across month, year, and midnight boundaries", () => {
+  const leadCross = allDay("2026-10-29", "2026-11-03", { id: "lead_cross" })
+  const trailCross = allDay("2026-11-28", "2026-12-02", { id: "trail_cross" })
+  const exact48h = ev(at(16, 0), at(18, 0), { id: "exact_48h" })
+  const nov = layoutMonth([leadCross, trailCross, exact48h], [], "2026-11-18", TZ, NOW)
+  assert.equal(nov.length, 6)
+
+  const barIn = (weekIdx, id) => nov[weekIdx].bars.find((b) => b.e.id === id)
+  assert.deepEqual(
+    [barIn(0, "lead_cross").startCol, barIn(0, "lead_cross").span, barIn(0, "lead_cross").cutStart, barIn(0, "lead_cross").cutEnd],
+    [3, 4, false, true],
+  )
+  assert.deepEqual(
+    [barIn(1, "lead_cross").startCol, barIn(1, "lead_cross").span, barIn(1, "lead_cross").cutStart, barIn(1, "lead_cross").cutEnd],
+    [0, 2, true, false],
+  )
+  assert.deepEqual(
+    [barIn(3, "exact_48h").startCol, barIn(3, "exact_48h").span, barIn(3, "exact_48h").cutStart, barIn(3, "exact_48h").cutEnd],
+    [0, 2, false, false],
+  )
+  assert.deepEqual(
+    [barIn(4, "trail_cross").startCol, barIn(4, "trail_cross").span, barIn(4, "trail_cross").cutStart, barIn(4, "trail_cross").cutEnd],
+    [5, 2, false, true],
+  )
+  assert.deepEqual(
+    [barIn(5, "trail_cross").startCol, barIn(5, "trail_cross").span, barIn(5, "trail_cross").cutStart, barIn(5, "trail_cross").cutEnd],
+    [0, 3, true, false],
+  )
+
+  const crossYear = allDay("2026-12-30", "2027-01-02", { id: "cross_year" })
+  const dec = layoutMonth([crossYear], [], "2026-12-15", TZ, NOW)
+  assert.equal(dec.length, 5)
+  const decBar = dec[4].bars.find((b) => b.e.id === "cross_year")
+  assert.deepEqual([decBar.startCol, decBar.span, decBar.cutStart, decBar.cutEnd], [2, 4, false, false])
+})

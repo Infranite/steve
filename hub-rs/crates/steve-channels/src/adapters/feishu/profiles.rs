@@ -159,6 +159,7 @@ fn user_profile(u: &Value) -> Option<Profile> {
         handle: Some(handle),
         name: s(u, "name").trim().to_string(),
         avatar_url: avatar,
+        avatar_asset_id: None,
         email: opt(u, "enterprise_email").or_else(|| opt(u, "email")),
         tenant_key: None,
         directory: true,

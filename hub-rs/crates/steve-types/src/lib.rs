@@ -39,6 +39,7 @@ pub mod error;
 pub mod event;
 pub mod fact;
 pub mod gateway;
+pub mod health_watch;
 pub mod id;
 pub mod integrations;
 pub mod item_workbench;
@@ -64,6 +65,12 @@ pub use event::{
     BusEvent, DomainEvent, Envelope, LiveEvent, Notification, Scope, Scoped, WIRE_TYPES,
 };
 pub use fact::{AlarmFired, AlarmLine, DurableFact, MailDelivery, PrSupplement};
+pub use health_watch::{
+    HEALTH_ALERT, HealthAlertDetail, HealthAlertPrompt, HealthCredentialProblem,
+    HealthCredentialScope, HealthFaultClass, HealthOrphanDisposition, HealthOrphanItem,
+    HealthOrphanKind, HealthReclaimOutcome, HealthReclaimReason, HealthReclaimRecord,
+    HealthSeverity, HealthWatchSnapshot, HealthWatchThresholds,
+};
 pub use id::*;
 pub use orchestration::{
     STOP_REASON_STALL_NO_PROGRESS, STOP_REASON_STALL_REPEATED_FAILURE, StallBlocker,

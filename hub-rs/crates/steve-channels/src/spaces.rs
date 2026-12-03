@@ -858,6 +858,8 @@ pub struct SpaceOut {
     pub open_url: Option<String>,
     /// Platform id owning [`Self::open_url`] (e.g. `feishu`).
     pub open_provider: Option<String>,
+    /// Same-origin Hub-proxied space avatar URL (`/api/spaces/{id}/avatar`), when available.
+    pub avatar_url: Option<String>,
 }
 
 /// [`SpaceOut::voice`].
@@ -1105,9 +1107,16 @@ pub fn dm_party(
             || party
                 .as_ref()
                 .is_some_and(|p| p.kind == "bot" || p.contact_kind.as_deref() == Some("bot"));
+        let is_v2 = s.system_id == crate::adapters::ext_ws::SYSTEM
+            || steve_store::channel_spaces::v2::is_v2_space(
+                r,
+                &s.workspace_id,
+                &s.id,
+                &s.connection_id,
+            )?;
         let avatar = party
             .as_ref()
-            .map(|p| p.avatar.clone())
+            .map(|p| sanitize_counterpart_avatar(&p.avatar, is_v2))
             .unwrap_or_else(|| Value::Object(Default::default()));
         return Ok((
             Some(Counterpart {
@@ -1145,6 +1154,34 @@ pub fn dm_party(
     ))
 }
 
+/// For `channel.v2` spaces, strips any legacy external `https://` `avatar.url` so browsers only
+/// ever receive Hub-uploaded `file` refs or same-origin `/api/parties/{id}/avatar` proxy paths.
+pub(crate) fn sanitize_counterpart_avatar(raw: &Value, is_v2: bool) -> Value {
+    if !is_v2 {
+        return raw.clone();
+    }
+    let Some(map) = raw.as_object() else {
+        return Value::Object(Default::default());
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(file) = map.get("file") {
+        out.insert("file".to_owned(), file.clone());
+    }
+    if let Some(seed) = map.get("seed") {
+        out.insert("seed".to_owned(), seed.clone());
+    }
+    if let Some(url) = map.get("url").and_then(Value::as_str) {
+        let trimmed = url.trim();
+        if let Some(rest) = trimmed.strip_prefix("/api/parties/")
+            && let Some(party_id) = rest.strip_suffix("/avatar")
+            && crate::avatars::is_valid_avatar_asset_id(party_id)
+        {
+            out.insert("url".to_owned(), Value::String(trimmed.to_owned()));
+        }
+    }
+    Value::Object(out)
+}
+
 /// The name used in cards, notices and conversation metadata, as in the space list. A provider
 /// may name a DM after our own account: its other party, not that provider name, names the chat.
 /// This is display only; routing and authorization still use the stored space and connection ids.
@@ -1157,7 +1194,7 @@ pub(crate) fn display_title(r: &mut impl steve_store::Read, s: &SpaceRow) -> Cha
     Ok(title_of(s, counterpart.as_ref(), self_chat))
 }
 
-fn title_of(s: &SpaceRow, counterpart: Option<&Counterpart>, self_chat: bool) -> String {
+pub(crate) fn title_of(s: &SpaceRow, counterpart: Option<&Counterpart>, self_chat: bool) -> String {
     if self_chat {
         SELF_CHAT_TITLE.to_string()
     } else if let Some(p) = counterpart {
@@ -1253,6 +1290,8 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
     let effective_ai_mark = voice.as_ref().is_some_and(|v| v.mode == Mode::Own)
         && set.ai_mark.unwrap_or(account_ai_mark);
     let open = crate::open_link::space_link(r, s)?;
+    let v2_meta = steve_store::channel_spaces::v2::get_meta(r, &s.id)?;
+    let avatar_url = crate::avatars::resolve_space_avatar_url(&s.id, v2_meta.as_ref());
     Ok(SpaceOut {
         id: s.id.clone(),
         connection_id: s.connection_id.clone(),
@@ -1290,6 +1329,7 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
         conflicts,
         open_url: open.as_ref().map(|l| l.url.clone()),
         open_provider: open.map(|l| l.provider),
+        avatar_url,
     })
 }
 
@@ -1663,6 +1703,8 @@ impl steve_modules::contacts::SpacePort for Spaces {
 }
 
 /// The capability for sending as you.
+/// Capability code required for a Bot connection to send messages.
+pub const SEND_CAP: &str = "msg.send";
 pub const SEND_AS_USER_CAP: &str = "msg.send_as_user";
 
 /// Whether `connection` may send as you: its enabled caps include `msg.send_as_user` (the grant

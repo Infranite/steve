@@ -67,6 +67,10 @@ pub struct IngestItem {
     pub created_by: String,
     /// True when the owner explicitly stated a future-behavior rule/correction (fast-path).
     pub is_explicit_rule: bool,
+    /// When `true`, unconditionally enforces the `Level::Reasoning` disclosure ceiling inside
+    /// [`ingest_in`] even when `origin_class == OriginClass::OwnerExplicit`. Set `true` by all
+    /// silent/automatic writers (extraction, Digest, MCP tools, draft-diff).
+    pub enforce_auto_ceiling: bool,
 }
 
 /// Deterministic drop reasons recorded for telemetry and evaluation.
@@ -175,7 +179,11 @@ pub fn ingest_in(
             .increment(1);
         return Ok(IngestOutcome::Dropped(IngestDropReason::NoopNoFutureChange));
     }
-    if !is_owner_direct && (item.why.trim().is_empty() || item.scope_hint.trim().is_empty()) {
+    let requires_scope_hint = matches!(item.kind, MemoryKind::Rule | MemoryKind::Preference);
+    if !is_owner_direct
+        && (item.why.trim().is_empty()
+            || (requires_scope_hint && item.scope_hint.trim().is_empty()))
+    {
         metrics::counter!("steve_memory_writes_total", "mode" => "ingest", "result" => "noop")
             .increment(1);
         return Ok(IngestOutcome::Dropped(IngestDropReason::NoopNoFutureChange));
@@ -260,14 +268,14 @@ pub fn ingest_in(
         item.subject_name.trim().to_string()
     };
 
-    // Gate 5: Fast-path (explicit owner statement / high-signal owner rework rule) vs
-    // 3-gate observation buffer (must recur across independent episodes before silent write).
+    // Gate 5: Fast-path (explicit owner statement / high-signal owner rework) vs
+    // 3-gate observation buffer (implicit patterns & Tier 2/3 must recur across episodes).
     let is_fast_path = item.source_tier == SourceTrustTier::Tier1Owner
         && (item.origin_class == OriginClass::OwnerExplicit
             || (item.origin_class == OriginClass::OwnerRework
                 && item.is_explicit_rule
-                && !item.scope_hint.trim().is_empty()
-                && !item.why.trim().is_empty()));
+                && !item.why.trim().is_empty()
+                && (!requires_scope_hint || !item.scope_hint.trim().is_empty())));
 
     if !is_fast_path {
         let min_eps = settings.min_episodes_for(item.kind);
@@ -345,7 +353,12 @@ pub fn ingest_in(
             promote_min_episodes: min_eps,
         });
         let level = enforce_disclosure_ceiling(obs.level, true);
-        let source = memory_file::ensure_default_memory_source(tx, policy, ws, &item.actor, now)?;
+        let source_owner = if obs.created_by.is_empty() {
+            item.actor.as_str()
+        } else {
+            obs.created_by.as_str()
+        };
+        let source = memory_file::ensure_default_memory_source(tx, policy, ws, source_owner, now)?;
         let evidence = obs
             .evidence_refs
             .iter()
@@ -404,7 +417,7 @@ pub fn ingest_in(
     }
 
     // Fast-path silent write (Tier 1 Owner explicit statement or explicit owner rework rule).
-    let is_auto = item.origin_class != OriginClass::OwnerExplicit;
+    let is_auto = item.enforce_auto_ceiling || item.origin_class != OriginClass::OwnerExplicit;
     let level = enforce_disclosure_ceiling(item.requested_level, is_auto);
     let confidence_tier = compute_confidence(&ConfidenceInput {
         origin_class: item.origin_class,
@@ -419,7 +432,12 @@ pub fn ingest_in(
         is_explicit_rule: item.is_explicit_rule,
         promote_min_episodes: settings.min_episodes_for(item.kind),
     });
-    let source = memory_file::ensure_default_memory_source(tx, policy, ws, &item.actor, now)?;
+    let source_owner = if item.created_by.is_empty() {
+        item.actor.as_str()
+    } else {
+        item.created_by.as_str()
+    };
+    let source = memory_file::ensure_default_memory_source(tx, policy, ws, source_owner, now)?;
     let outcome = memory_file::apply_memory_add(
         tx,
         &source,
@@ -483,7 +501,9 @@ pub fn resolve_subject(
     let Some(first) = about.first() else {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     };
-    if first.kind == "party" && me_party.as_deref() == Some(first.id.as_str()) {
+    if (first.kind == "me" && first.id == "me")
+        || (first.kind == "party" && me_party.as_deref() == Some(first.id.as_str()))
+    {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     }
     let name = References(c)
@@ -568,11 +588,15 @@ pub fn remember_tool(
     let Some(kind) = MemoryKind::parse(&parsed.kind).filter(|k| {
         matches!(
             k,
-            MemoryKind::Fact | MemoryKind::Preference | MemoryKind::Rule
+            MemoryKind::Fact
+                | MemoryKind::Decision
+                | MemoryKind::Preference
+                | MemoryKind::Rule
+                | MemoryKind::Event
         )
     }) else {
         return Err(format!(
-            "MCP error -32602: Input validation error: Invalid arguments for tool {}: Invalid option: expected one of \"fact\"|\"preference\"|\"rule\" at kind",
+            "MCP error -32602: Input validation error: Invalid arguments for tool {}: Invalid option: expected one of \"fact\"|\"decision\"|\"preference\"|\"rule\"|\"event\" at kind",
             crate::candidates::REMEMBER
         ));
     };
@@ -666,6 +690,7 @@ pub fn remember_tool(
                 actor: cx.bot_id.clone(),
                 created_by: cx.user.clone(),
                 is_explicit_rule: true,
+                enforce_auto_ceiling: true,
             };
             ingest_in(tx, &policy, &cx.ws, &item, now)
         })
@@ -687,11 +712,11 @@ pub fn remember_contact_tool(
     let Some(kind) = MemoryKind::parse(&parsed.kind).filter(|k| {
         matches!(
             k,
-            MemoryKind::Fact | MemoryKind::Preference | MemoryKind::Event
+            MemoryKind::Fact | MemoryKind::Decision | MemoryKind::Preference | MemoryKind::Event
         )
     }) else {
         return Err(
-            "MCP error -32602: Input validation error: Invalid arguments for tool steve_contacts_remember: Invalid option: expected one of \"fact\"|\"preference\"|\"event\" at kind"
+            "MCP error -32602: Input validation error: Invalid arguments for tool steve_contacts_remember: Invalid option: expected one of \"fact\"|\"decision\"|\"preference\"|\"event\" at kind"
                 .into(),
         );
     };
@@ -759,6 +784,7 @@ pub fn remember_contact_tool(
                 actor: cx.bot_id.clone(),
                 created_by: cx.user.clone(),
                 is_explicit_rule: true,
+                enforce_auto_ceiling: true,
             };
             ingest_in(tx, &policy, &cx.ws, &item, now)
         })
@@ -768,6 +794,9 @@ pub fn remember_contact_tool(
 
 /// Unified entry point for `steve-digest` conversation digest chunks inside a write transaction.
 /// Uses the exact same [`ingest_in`] pipeline (zero Inbox confirmation cards, default `Level::Reasoning`).
+/// `source_tier` and `origin_class` are determined deterministically by the caller from message
+/// authorship (`mine` flag): owner-authored statements fast-path to disk while indirect/external
+/// messages buffer in `observations` and remain strictly subject to Tier 3 external isolation.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_digest_memory_in(
     tx: &mut W<'_>,
@@ -781,14 +810,24 @@ pub fn ingest_digest_memory_in(
     text: &str,
     evidence: &str,
     party_ids: &[String],
+    source_tier: SourceTrustTier,
+    origin_class: OriginClass,
     now: i64,
 ) -> ApiResult<IngestOutcome> {
-    let about: Vec<ObjRef> = party_ids
+    let me_party = if !user.is_empty() {
+        Contacts::new(tx).user_party(ws, user)?
+    } else {
+        None
+    };
+    let target_party = party_ids
         .iter()
-        .take(1)
-        .map(|id| ObjRef::new("party", id))
-        .collect();
+        .find(|id| me_party.as_deref() != Some(id.as_str()));
+    let about: Vec<ObjRef> = target_party
+        .map(|id| vec![ObjRef::new("party", id)])
+        .unwrap_or_default();
     let (subject_type, subject_id, subject_name) = resolve_subject(tx, ws, user, &about)?;
+    let is_explicit =
+        source_tier == SourceTrustTier::Tier1Owner && origin_class == OriginClass::OwnerExplicit;
     let item = IngestItem {
         kind,
         subject_type,
@@ -798,8 +837,8 @@ pub fn ingest_digest_memory_in(
         text: text.to_string(),
         why: "conversation_digest_signal".into(),
         changes_future_behavior: true,
-        origin_class: OriginClass::ImplicitPattern,
-        source_tier: SourceTrustTier::Tier2Indirect,
+        origin_class,
+        source_tier,
         origin_kind: "digest".into(),
         origin_id: packet_id.to_string(),
         origin_label: conv_label.to_string(),
@@ -809,7 +848,8 @@ pub fn ingest_digest_memory_in(
         visibility: Visibility::Private,
         actor: bot_id.to_string(),
         created_by: user.to_string(),
-        is_explicit_rule: false,
+        is_explicit_rule: is_explicit,
+        enforce_auto_ceiling: true,
     };
     ingest_in(tx, policy, ws, &item, now)
 }
@@ -980,6 +1020,7 @@ pub async fn submit_draft_diff_with_policy(
                     actor: "steve".into(),
                     created_by: user.clone(),
                     is_explicit_rule: false,
+                    enforce_auto_ceiling: true,
                 };
                 outcomes.push(ingest_in(tx, &policy, &ws, &item, now)?);
             }

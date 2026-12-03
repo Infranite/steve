@@ -503,6 +503,20 @@ export function ItemView({ id }: { id: string }) {
   const desktop = useDesktopLayout(DESKTOP_LG_BREAKPOINT_PX)
   const scroll = useRef<HTMLDivElement>(null)
   const itemComposer = useRef<ComposerHandle | null>(null)
+  const focusTimer = useRef<number | null>(null)
+  const cancelScheduledFocus = () => {
+    if (focusTimer.current !== null) {
+      window.clearTimeout(focusTimer.current)
+      focusTimer.current = null
+    }
+  }
+  const scheduleFocus = (fn: () => void, delayMs: number) => {
+    cancelScheduledFocus()
+    focusTimer.current = window.setTimeout(() => {
+      focusTimer.current = null
+      fn()
+    }, delayMs)
+  }
   const [target, setTarget] = useState<"auto" | "steer" | "new">("auto")
   const [editing, setEditing] = useState(false), [gtxt, setG] = useState("")
   const [confirmAction, setConfirmAction] = useState<ItemConfirmAction | null>(null)
@@ -520,6 +534,7 @@ export function ItemView({ id }: { id: string }) {
   const [mobilePreview, setMobilePreview] = useState<{ o: Out; focus?: string } | null>(null)
 
   useEffect(() => {
+    cancelScheduledFocus()
     setDebugOpen(false)
     setTitleEdit(false)
     setConfirmAction(null)
@@ -530,6 +545,7 @@ export function ItemView({ id }: { id: string }) {
     setMobilePropsOpen(false)
     setMobilePreview(null)
     setSelectedSid(null)
+    return cancelScheduledFocus
   }, [id])
 
   const i = useItemDetail(id)
@@ -668,22 +684,31 @@ export function ItemView({ id }: { id: string }) {
       setMobilePreview({ o, focus })
     }
   }
+  const focusReviewTarget = () => {
+    if (designReview) document.querySelector<HTMLTextAreaElement>("[data-design-feedback]")?.focus()
+    else itemComposer.current?.focus()
+  }
   const handleReviewOutput = () => {
+    cancelScheduledFocus()
     if (desktop) {
       wb.closeTab(wb.activeTab)
+      focusReviewTarget()
     } else {
       setMobilePreview(null)
       if (designReview) setMobileTab("live")
+      scheduleFocus(focusReviewTarget, REVIEW_CLOSE_FOCUS_DELAY_MS)
     }
-    window.setTimeout(() => {
-      if (designReview) document.querySelector<HTMLTextAreaElement>("[data-design-feedback]")?.focus()
-      else itemComposer.current?.focus()
-    }, REVIEW_CLOSE_FOCUS_DELAY_MS)
   }
   const handleAttachRef = (ref: ComposerRefAttachment) => {
+    cancelScheduledFocus()
     setComposerRef(ref)
-    if (!desktop) setMobileTab("live")
-    window.setTimeout(() => itemComposer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
+    if (!desktop) {
+      setMobileTab("live")
+      scheduleFocus(() => itemComposer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
+    } else {
+      // On desktop the composer is already mounted; focus synchronously so no delayed timer can steal focus back.
+      itemComposer.current?.focus()
+    }
   }
   const handleConfirmExecute = async (action: ItemConfirmAction) => {
     switch (action.kind) {

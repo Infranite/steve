@@ -6,13 +6,16 @@
  * and what Steve did with a message only when it changes something for you. Read here; said there. */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon, UsersIcon } from "lucide-react"
+import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon } from "lucide-react"
+import { ConversationAvatar } from "@/channels/space-bits"
+import { sameOriginPartyAvatar } from "@/channels/space-avatar"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState, type RecordAroundFallback } from "@/api/conversations"
 import { partyActor } from "@/actor"
 import { ChannelMessageBody } from "@/channels/message-body"
 import { activeFocusFallback, isOwnedDraftAnchor, isOwnedDraftRecord } from "@/channels/conversation-link"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
-import { ChatRail, RailToggle, StepsBlock, type ProcessMemory } from "@/chat2"
+import { ChatRail, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
+import { useSpaceLive } from "@/data/live"
 import { Hero } from "@/chat-view"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Badge } from "@/components/ui/badge"
@@ -318,13 +321,12 @@ function ConversationList({ connection, current, backHref, hidden, externalChang
 const ConversationRow = memo(function ConversationRow({ r, on, busy, onOpen, onClosed }: { r: ConvRow; on: boolean; busy: boolean; onOpen: () => void; onClosed: (closed: boolean) => void }) {
   const t = useT()
   const steveName = useShellSelector(() => st.bots.steve?.n ?? "Steve")
-  const I = r.dm ? UserIcon : UsersIcon
   const preview = r.closed ? null : conversationPreview(r, steveName)
   return (
     <div className={cn("group/row flex min-w-0 items-center rounded-lg pr-1.5 transition-colors", on ? "bg-accent" : "hover:bg-accent/60")} data-conversation-row={r.space} aria-current={on ? "true" : undefined}>
       <button type="button" disabled={busy} onClick={onOpen} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-2.5 pr-1 text-left disabled:opacity-60"
         aria-label={r.closed ? t("thread:conv.restoreOpen", { name: r.name }) : t("thread:conv.openNamed", { name: r.name })}>
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-tertiary" aria-hidden><I className="size-4" strokeWidth={1.75} /></span>
+        <ConversationAvatar b={r} size={36} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-baseline gap-2">
             <span className={cn("min-w-0 flex-1 truncate type-callout", r.unread ? "font-semibold text-foreground" : "font-medium text-foreground/90")}>{r.name}</span>
@@ -403,6 +405,8 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     return { ids, decisions }
   }, [visibleRecords])
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
+  const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
+  const [stoppingTurn, setStoppingTurn] = useState(false)
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(!focusKey), fromEnd = useRef(0), prepending = useRef(false)
   const scrolledFocus = useRef<string | null>(null)
@@ -472,7 +476,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
       lastHeight.current = el.scrollHeight
       prepending.current = false
     } else if (stuck.current) pinBottom(el)
-  }, [items, ownedDrafts, pinBottom, focusKey, focus, data])
+  }, [items, ownedDrafts, hasSpaceLive, pinBottom, focusKey, focus, data])
   useEffect(() => {
     scrolledFocus.current = null
     setUnresolvedFallback(null)
@@ -555,6 +559,18 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
       }
     }
   }, [space, reload])
+  const stopLiveTurn = useCallback(async () => {
+    setStopError("")
+    setStoppingTurn(true)
+    try {
+      await conversationsApi.stop(space)
+      if (alive.current) reload()
+    } catch (e) {
+      if (alive.current) setStopError(e instanceof Error ? e.message : tr("thread:record.stopFailed"))
+    } finally {
+      if (alive.current) setStoppingTurn(false)
+    }
+  }, [space, reload])
   const close = async () => {
     const hash = location.hash
     setClosing(true); setCloseError("")
@@ -570,6 +586,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     <section className="flex min-w-0 flex-1 flex-col" aria-label={badge?.name} data-im-conversation={space}>
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border/60 px-3 sm:px-5" data-im-head>
         {back && <Button variant="ghost" size="icon-sm" className="-ml-1 text-muted-foreground" aria-label={t("thread:conv.backToList")} onClick={() => (cameFromList ? history.back() : go(back))} data-im-back><ArrowLeftIcon /></Button>}
+        {badge && <ConversationAvatar b={badge} size={28} head />}
         <div className="flex min-w-0 flex-1 items-baseline gap-2">
           <span className="min-w-0 truncate type-headline" title={badge?.name}>{badge?.name}</span>
           {badge && <span className="shrink-0 type-footnote text-tertiary">{kindLabel(badge)}</span>}
@@ -607,9 +624,10 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
             const stoppable = x.k === "msg" && canStopHandling(h)
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
             const focused = x.k === "msg" && !!focus && x.r.id === focus
-            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
+            return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
           {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => go("#/c/" + encodeURIComponent(space))} />}
+          {data && !data.newer && <SpaceLiveSteps space={space} memory={memory} onStop={() => void stopLiveTurn()} stopping={stoppingTurn} />}
           {data && !data.newer && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
       </div>
@@ -624,6 +642,17 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
   const t = useT()
   if (item.k === "day") return <div className="my-5 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{dayLabel(item.at)}</span><span className="h-px flex-1 bg-border/70" /></div>
   if (item.k === "purged") return <p className="my-3 text-center type-footnote text-tertiary" title={`${clock(item.first)}–${clock(item.last)}`} data-im-purged={item.count}>{t("thread:conv.purged", { count: item.count })}</p>
+  if (item.k === "system") {
+    const { r } = item
+    return (
+      <div className="my-3 flex flex-col items-center gap-0.5 px-4 text-center" data-msg={r.id} data-im-system-notice>
+        <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full bg-muted/45 px-3 py-1 type-footnote text-muted-foreground">
+          <ChannelMessageBody message={r} provider={r.open_provider ?? provider} />
+          <time className="shrink-0 tabular-nums text-tertiary" dateTime={new Date(r.created).toISOString()}>{clock(r.created)}</time>
+        </div>
+      </div>
+    )
+  }
   const { r, mine, head, asYou } = item
   const name = r.sender.name || t("thread:who.someone")
   const href = openable(r.open_url)
@@ -633,7 +662,7 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       <div className={cn("group/im relative flex min-w-0 gap-2.5", mine ? "flex-row-reverse" : "flex-row")}>
         {!mine && <div className="w-8 shrink-0">{head && (r.direction === "out" && !r.sender.party_id
           ? <ActorAvatar actorId="steve" name={name} size={32} />
-          : <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: r.sender.avatar })} size={32} />)}</div>}
+          : <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: sameOriginPartyAvatar(r.sender.avatar) })} size={32} />)}</div>}
         <div className={cn("flex min-w-0 max-w-[min(640px,82%)] flex-col gap-1", mine ? "items-end" : "items-start")}>
           {(head || focused) && <div className={cn("flex flex-wrap items-baseline gap-2 px-1 type-footnote", mine && "flex-row-reverse")} data-im-sender>
             {head && !mine && <span className="font-medium text-foreground/80">{name}</span>}

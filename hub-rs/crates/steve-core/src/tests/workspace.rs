@@ -346,13 +346,10 @@ fn a_release_on_its_way_keeps_the_worktree_until_it_is_done() {
     k.rt.st()
         .release_answers
         .insert(s.clone(), crate::Released::Pending("op_release_1".into()));
-    assert!(
-        !k.core.tx().tidy_branch_now(&done).unwrap(),
-        "asked again later"
-    );
+    assert!(!k.core.tidy_branch_now(&done).unwrap(), "asked again later");
     assert!(wt.join("x.txt").exists(), "the worktree is kept");
     k.rt.st().release_answers.remove(&s);
-    assert!(k.core.tx().tidy_branch_now(&done).unwrap());
+    assert!(k.core.tidy_branch_now(&done).unwrap());
     steve_runtime::testkit::eventually_blocking(
         "The released worktree is reclaimed by Node housekeeping.",
         || !wt.exists(),
@@ -633,4 +630,113 @@ fn shared_disposable_predicate_preserves_reclaimer_depth_and_never_follows_links
         !found.contains(&nested_output),
         "only the workspace root's build namespace is reclaimed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_reclaim_and_disk_report_stay_off_core_lock_time_out_and_reset_guard() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct HungHk {
+        inspect_entered: tokio::sync::Notify,
+        reclaim_entered: tokio::sync::Notify,
+        reclaim_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl workspace::NodeHousekeeping for HungHk {
+        async fn disk_inspect(
+            &self,
+            _req: steve_node_api::DiskInspectRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
+            self.inspect_entered.notify_waiters();
+            std::future::pending().await
+        }
+
+        async fn disk_reclaim(
+            &self,
+            _req: steve_node_api::DiskReclaimRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
+            self.reclaim_calls.fetch_add(1, Ordering::SeqCst);
+            self.reclaim_entered.notify_waiters();
+            std::future::pending().await
+        }
+    }
+
+    let hk = Arc::new(HungHk {
+        inspect_entered: tokio::sync::Notify::new(),
+        reclaim_entered: tokio::sync::Notify::new(),
+        reclaim_calls: AtomicUsize::new(0),
+    });
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    let timeout = Duration::from_millis(180);
+    k.core.set_rpc_timeouts(timeout, timeout, timeout);
+
+    // 1. disk_report_async stays off Core::lock and times out with NoNodeAvailable.
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let report_task = tokio::spawn(async move { core.disk_report_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("disk_report entered disk_inspect");
+    let lock_start = Instant::now();
+    {
+        let _tx = k.core.tx();
+    }
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled during hung disk_report"
+    );
+    let err = tokio::time::timeout(Duration::from_secs(2), report_task)
+        .await
+        .expect("disk_report timed out")
+        .expect("task ok")
+        .expect_err("hung disk_report must fail");
+    assert!(matches!(err, crate::error::CoreError::NoNodeAvailable(_)));
+
+    // 2. reclaim_workspaces_async stays off Core::lock, deduplicates concurrent pass, times out,
+    //    and releases its single-flight guard so subsequent passes run.
+    let entered = hk.reclaim_entered.notified();
+    let core = k.core.clone();
+    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("reclaim_workspaces entered disk_reclaim");
+    let lock_start = Instant::now();
+    {
+        let _tx = k.core.tx();
+    }
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled during hung reclaim_workspaces"
+    );
+    let skipped = k.core.reclaim_workspaces_async().await.unwrap();
+    assert!(skipped.skipped, "second concurrent pass skips");
+
+    let err = tokio::time::timeout(Duration::from_secs(2), reclaim_task)
+        .await
+        .expect("reclaim timed out")
+        .expect("task ok")
+        .expect_err("hung reclaim must fail");
+    assert!(matches!(err, crate::error::CoreError::NoNodeAvailable(_)));
+
+    // 3. Cancellation / drop guard: aborting a hung reclaim pass still clears the flag.
+    let entered = hk.reclaim_entered.notified();
+    let core = k.core.clone();
+    let aborted_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("second reclaim pass entered after timeout cleared guard");
+    aborted_task.abort();
+    let _ = aborted_task.await;
+
+    let entered = hk.reclaim_entered.notified();
+    let core = k.core.clone();
+    let third_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("third reclaim pass entered after aborted pass dropped ReclaimGuard");
+    assert!(hk.reclaim_calls.load(Ordering::SeqCst) >= 3);
+    let _ = tokio::time::timeout(Duration::from_secs(2), third_task).await;
 }

@@ -288,6 +288,33 @@ impl super::node_runtime::NodeDomain for HubHost {
         let Some(core) = self.core.get().cloned() else {
             return;
         };
+        if let WorkspaceFact::Tidied {
+            item,
+            removed,
+            note,
+        } = fact
+        {
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn(async move {
+                        if let Err(e) = core
+                            .workspace_tidied_async(&item, removed, note.as_deref())
+                            .await
+                        {
+                            tracing::error!("workspace fact: {e}");
+                        }
+                    });
+                }
+                Err(_) => {
+                    std::thread::spawn(move || {
+                        if let Err(e) = core.workspace_tidied(&item, removed, note.as_deref()) {
+                            tracing::error!("workspace fact: {e}");
+                        }
+                    });
+                }
+            }
+            return;
+        }
         // where a worktree the local Node made is on this machine (a remote Node's never is)
         let dir = match &fact {
             WorkspaceFact::Prepared { view, .. } if view.branch.is_some() => {
@@ -332,11 +359,7 @@ impl super::node_runtime::NodeDomain for HubHost {
                         core.workspace_failed(&session, failure)
                     }
                 }
-                WorkspaceFact::Tidied {
-                    item,
-                    removed,
-                    note,
-                } => core.workspace_tidied(&item, removed, note.as_deref()),
+                WorkspaceFact::Tidied { .. } => unreachable!("handled above"),
             };
             if let Err(e) = r {
                 tracing::error!("workspace fact: {e}");
@@ -1080,6 +1103,9 @@ pub struct CoreDomain {
     pub nodes: Option<Arc<crate::nodes::NodeService>>,
     /// The connections' runs (long connections, pollers): stopped with the Hub.
     pub lifecycle: Option<steve_channels::lifecycle::ConnectionRuntime>,
+    /// Channel service handle used on graceful shutdown to terminalize active `channel.v2` Bot
+    /// live turns before closing connection lifecycles, background jobs, or plugin processes.
+    pub channels: Option<steve_channels::Channels>,
     /// Set when `thread_recover` failed at boot so `ready` retries and reports failure on `/healthz`
     /// instead of aborting startup before the Hub serves or the Node reconciles.
     pub thread_recover_failed: Arc<std::sync::atomic::AtomicBool>,
@@ -1232,6 +1258,7 @@ impl CoreDomain {
             routed,
             nodes: None,
             lifecycle: None,
+            channels: None,
             thread_recover_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
@@ -1329,6 +1356,21 @@ impl CoreDomain {
         Ok(())
     }
     pub async fn shutdown(&self) {
+        // Terminalize active channel.v2 Bot live turns BEFORE closing connection lifecycles,
+        // background jobs, or plugin processes so live IM cards receive `turns.close(Cancelled)`
+        // cleanly while drivers are still connected.
+        if let Some(ch) = &self.channels {
+            let closed = ch
+                .live_turns()
+                .shutdown_terminalize_all(ch.drivers(), Some(ch.store()), ch.now())
+                .await;
+            if closed > 0 {
+                tracing::info!(
+                    closed,
+                    "terminalized active channel.v2 live turns before Hub shutdown"
+                );
+            }
+        }
         let lifecycle = async {
             if let Some(rt) = &self.lifecycle {
                 rt.shutdown().await;
@@ -1436,13 +1478,11 @@ impl CoreDomain {
     }
 
     pub async fn disk_report(&self) -> BResult<Value> {
-        let c = self.core.clone();
-        let r = blocking(move || c.disk_report()).await?;
+        let r = self.core.disk_report_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
-        let c = self.core.clone();
-        let r = blocking(move || c.reclaim_workspaces()).await?;
+        let r = self.core.reclaim_workspaces_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn route(&self, ws: &str, text: &str) -> BResult<Option<Route>> {
@@ -1506,6 +1546,9 @@ impl CoreDomain {
         result: Option<Value>,
         actor: &str,
     ) -> BResult<Obj> {
+        if command == "finish" {
+            self.core.git_before_async(id).await;
+        }
         let (c, id, command, actor) = (
             self.core.clone(),
             id.to_string(),
@@ -1514,7 +1557,7 @@ impl CoreDomain {
         );
         to_obj(
             blocking(move || {
-                c.lifecycle_command(
+                c.lifecycle_command_after_git(
                     &id,
                     &command,
                     expected_cycle,
@@ -1563,8 +1606,10 @@ impl CoreDomain {
         blocking(move || c.dependency_wait(&id, expected_cycle, &resume, &reason)).await
     }
     pub async fn backfill_closed_worktrees(&self) -> BResult<steve_core::WorktreeBackfillReport> {
-        let c = self.core.clone();
-        blocking(move || c.backfill_closed_worktrees()).await
+        self.core
+            .backfill_closed_worktrees_async()
+            .await
+            .map_err(cerr)
     }
     pub async fn lifecycle_tick(&self) -> BResult<usize> {
         let c = self.core.clone();
@@ -1842,8 +1887,22 @@ impl CoreDomain {
         revision: Option<i64>,
         command: steve_core::DecisionCommand,
     ) -> BResult<Obj> {
+        if let steve_core::DecisionCommand::Resolve { ref choice, .. } = command {
+            self.core
+                .git_before_decision_async(
+                    steve_core::DecisionGitCaller::User(&caller),
+                    &id,
+                    revision,
+                    choice,
+                )
+                .await
+                .map_err(cerr)?;
+        }
         let core = self.core.clone();
-        to_obj(blocking(move || core.decision_command(&caller, &id, revision, command)).await?)
+        to_obj(
+            blocking(move || core.decision_command_after_git(&caller, &id, revision, command))
+                .await?,
+        )
     }
     pub async fn drain(&self, token: &str, start: bool) -> BResult<Option<Obj>> {
         let (c, token) = (self.core.clone(), token.to_string());
@@ -2321,12 +2380,13 @@ impl steve_mcp::Backend for CoreMcp {
         let (c, s) = (self.core.clone(), s.clone());
         observation
             .run(tool(move || {
-                c.tool_ask_with(
+                c.tool_ask_with_health_key(
                     &s,
                     &question,
                     &options,
                     hint.recommended.as_deref(),
                     hint.why.as_deref(),
+                    hint.health_fault_key.as_deref(),
                 )
             }))
             .await
@@ -2336,12 +2396,20 @@ impl steve_mcp::Backend for CoreMcp {
         s: &steve_store::Session,
         action: String,
         detail: String,
+        health_fault_key: Option<String>,
     ) -> ToolResult {
         let observation =
             super::diagnostics::ToolObservation::new(&self.store, s, "steve_request_approval");
         let (c, s) = (self.core.clone(), s.clone());
         observation
-            .run(tool(move || c.tool_request_approval(&s, &action, &detail)))
+            .run(tool(move || {
+                c.tool_request_approval_with_health_key(
+                    &s,
+                    &action,
+                    &detail,
+                    health_fault_key.as_deref(),
+                )
+            }))
             .await
     }
     async fn deliver(
@@ -2427,6 +2495,9 @@ impl steve_mcp::Backend for CoreMcp {
                         }
                     }
                 }
+                if let Some(item) = s.item_id.as_deref() {
+                    c.git_before_async(item).await;
+                }
                 tool(move || {
                     if !validated_wf_child && let Some(item) = s.item_id.as_deref() {
                         let goal = store.items().goal(item)?;
@@ -2480,7 +2551,7 @@ impl steve_mcp::Backend for CoreMcp {
                             });
                         }
                     }
-                    c.tool_deliver_with_result(
+                    c.tool_deliver_with_result_after_git(
                         &s,
                         &summary,
                         &outputs,
@@ -2503,7 +2574,12 @@ impl steve_mcp::Backend for CoreMcp {
         let observation = super::diagnostics::ToolObservation::new(&self.store, s, "steve_publish");
         let (c, s) = (self.core.clone(), s.clone());
         observation
-            .run(tool(move || c.tool_publish(&s, &branch, &summary)))
+            .run(async move {
+                if let Some(item) = s.item_id.as_deref() {
+                    c.git_before_async(item).await;
+                }
+                tool(move || c.tool_publish_after_git(&s, &branch, &summary)).await
+            })
             .await
     }
 }

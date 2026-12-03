@@ -7,13 +7,28 @@
 //! Adapter calls (`space_info`, `members`) are best effort, as in the inbound pipeline: a failure
 //! falls back to what the event says.
 
-use steve_store::channel_spaces::{members as member_repo, registration};
+use std::collections::HashSet;
+
+use steve_channel_api::{ExternalBoundary, MemberListReq, RemoteSpaceId, SpaceMetadata};
+use steve_store::channel_spaces::{members as member_repo, registration, v2 as space_v2};
 use steve_store::{Read, W};
 
-use crate::channel::{HandleRef, MemberInfo, SpaceEvent, SpaceInfo, SpaceKind};
+use crate::channel::{
+    HandleRef, MemberInfo, MemberSnapshot, SpaceEvent, SpaceInfo, SpaceKind, SpaceV2Snapshot,
+};
 use crate::inbound::{ConnFacts, facts_system, identify_with_aliases};
 use crate::spaces::{self, Mode, NewSpace, SpaceRow};
 use crate::{ChannelResult, Channels};
+
+/// Page size requested during full `channel.v2` member synchronization.
+pub const V2_MEMBER_SYNC_PAGE_LIMIT: u32 = 100;
+
+/// Maximum pages fetched during full `channel.v2` member synchronization; hitting this cap with a
+/// non-empty `next_page_token` fails closed (`members_complete = false`).
+pub const V2_MEMBER_SYNC_MAX_PAGES: usize = 20;
+
+/// Maximum member rows loaded in a single stale-member pruning pass after a complete v2 snapshot.
+const MEMBER_PRUNE_PAGE_LIMIT: u64 = 10_000;
 
 /// What [`Channels::on_space_event`] did. `None` from it: the space is not known and the event
 /// does not create it.
@@ -172,8 +187,8 @@ async fn described_members(
     cx: &steve_modules::accounts::connections::ConnCx,
     conn: &str,
     ext_id: &str,
-) -> Option<Vec<MemberInfo>> {
-    match adapter.members(cx, ext_id).await {
+) -> Option<MemberSnapshot> {
+    match adapter.members_snapshot(cx, ext_id).await {
         Ok(m) => Some(m),
         Err(e) => {
             tracing::warn!(conn, "channel space event: members failed: {e}");
@@ -192,19 +207,31 @@ impl Channels {
         conn_cx: Option<&steve_modules::accounts::connections::ConnCx>,
         ext_id: &str,
         with_members: bool,
-    ) -> (Option<SpaceInfo>, Option<Vec<MemberInfo>>, bool) {
+    ) -> (
+        Option<SpaceInfo>,
+        Option<SpaceMetadata>,
+        Option<MemberSnapshot>,
+        bool,
+    ) {
         let Some(a) = self.adapter(adapter) else {
-            return (None, None, false);
+            return (None, None, None, false);
         };
         let tracks_membership = a.features().membership_events;
         let Some(cx) = conn_cx else {
-            return (None, None, tracks_membership);
+            return (None, None, None, tracks_membership);
         };
-        let info = match a.space_info(cx, ext_id).await {
-            Ok(i) => Some(i),
+        let (info, v2_meta) = match a.space_info_v2(cx, ext_id).await {
+            Ok(Some(SpaceV2Snapshot { info, metadata })) => (Some(info), Some(metadata)),
+            Ok(None) => match a.space_info(cx, ext_id).await {
+                Ok(i) => (Some(i), None),
+                Err(e) => {
+                    tracing::warn!(conn, "channel space event: space_info failed: {e}");
+                    (None, None)
+                }
+            },
             Err(e) => {
-                tracing::warn!(conn, "channel space event: space_info failed: {e}");
-                None
+                tracing::warn!(conn, "channel space event: space_info_v2 failed: {e}");
+                (None, None)
             }
         };
         let members = if with_members && a.features().members {
@@ -212,7 +239,170 @@ impl Channels {
         } else {
             None
         };
-        (info, members, tracks_membership)
+        (info, v2_meta, members, tracks_membership)
+    }
+
+    /// Performs a full paginated `channel.v2` member & metadata sync for `(ws, conn, space_ext_id)`
+    /// and persists `members_complete`, `human_member_count`, `bot_count`, `external_boundary`, and
+    /// `membership_verified_conn` fail-closed.
+    ///
+    /// Returns `Ok(true)` only when full pagination completed (`complete == true` on every page and
+    /// not truncated at [`V2_MEMBER_SYNC_MAX_PAGES`]).
+    pub async fn sync_space_members_v2(
+        &self,
+        ws: &str,
+        conn: &str,
+        space_ext_id: &str,
+    ) -> ChannelResult<bool> {
+        let facts = self.facts(ws, conn)?;
+        let now = self.now();
+        let (meta, snapshot, tracks_membership) = if let Some(bound) = self.drivers().get(conn) {
+            let hello = bound.effective_hello();
+            let can_list = hello
+                .capabilities
+                .audience
+                .spec()
+                .is_some_and(|a| a.can_list_members);
+            let tracks = hello
+                .capabilities
+                .audience
+                .spec()
+                .is_some_and(|a| a.receives_membership_events);
+            let meta = match bound
+                .driver()
+                .get_space(&RemoteSpaceId::from(space_ext_id))
+                .await
+            {
+                Ok(m) if m.space_id.as_str() == space_ext_id => m,
+                Ok(_) => {
+                    tracing::warn!(
+                        conn,
+                        space = space_ext_id,
+                        "v2 member sync: space_id mismatch"
+                    );
+                    return Ok(false);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        conn,
+                        space = space_ext_id,
+                        "v2 member sync: get_space failed: {err}"
+                    );
+                    return Ok(false);
+                }
+            };
+            if !can_list {
+                return Ok(false);
+            }
+            let system_id = self.store().read(|r| facts_system(r, &facts.account_id))?;
+            let realm = hello.realm.as_str();
+            let mut members_out = Vec::new();
+            let mut page_token: Option<String> = None;
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            // `chat_members.v1` semantics: intermediate pages report `complete: false`; ONLY the
+            // terminal page (`next_page_token` absent/empty) establishes completeness via
+            // `page.complete`. Any error, repeating cursor, or page cap hit fails closed (`false`).
+            let mut complete = false;
+            for page_idx in 0..V2_MEMBER_SYNC_MAX_PAGES {
+                let page = match bound
+                    .driver()
+                    .list_members(MemberListReq {
+                        space_id: RemoteSpaceId::from(space_ext_id),
+                        limit: Some(V2_MEMBER_SYNC_PAGE_LIMIT),
+                        page_token: page_token.clone(),
+                    })
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        tracing::warn!(
+                            conn,
+                            space = space_ext_id,
+                            "v2 member sync: list_members failed: {err}"
+                        );
+                        complete = false;
+                        break;
+                    }
+                };
+                for m in page.members {
+                    if crate::inbound_v2::is_self_bot_principal(&hello, &m.principal) {
+                        continue;
+                    }
+                    let sender =
+                        crate::inbound_v2::principal_to_sender(&system_id, realm, &m.principal);
+                    members_out.push(MemberInfo {
+                        handle: sender.handle,
+                        aliases: sender.aliases,
+                        name: m
+                            .principal
+                            .display_name
+                            .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                        role: crate::inbound_v2::map_member_role(m.role).to_owned(),
+                        external: sender.external,
+                    });
+                }
+                match page
+                    .next_page_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    Some(tok) => {
+                        if !seen_tokens.insert(tok.to_owned())
+                            || page_idx + 1 >= V2_MEMBER_SYNC_MAX_PAGES
+                        {
+                            complete = false;
+                            break;
+                        }
+                        page_token = Some(tok.to_owned());
+                    }
+                    None => {
+                        complete = page.complete;
+                        break;
+                    }
+                }
+            }
+            (
+                meta,
+                MemberSnapshot {
+                    members: members_out,
+                    complete,
+                },
+                tracks,
+            )
+        } else {
+            let conn_cx = self.connections().cx(ws, conn).ok();
+            let (_, v2_meta, snap, tracks) = self
+                .describe(&facts.adapter, conn, conn_cx.as_ref(), space_ext_id, true)
+                .await;
+            let (Some(meta), Some(snap)) = (v2_meta, snap) else {
+                return Ok(false);
+            };
+            (meta, snap, tracks)
+        };
+
+        let store = self.store().clone();
+        let completed = store.write(|w| -> ChannelResult<bool> {
+            let Some(space) =
+                spaces::find_as(w, ws, conn, space_ext_id, facts.platform.as_deref())?
+            else {
+                return Ok(false);
+            };
+            let (members_complete, _) = reconcile_v2_member_snapshot(
+                w,
+                ws,
+                conn,
+                &facts,
+                &space,
+                &meta,
+                &snapshot,
+                tracks_membership,
+                false,
+                now,
+            )?;
+            Ok(members_complete)
+        })?;
+        Ok(completed)
     }
 
     /// Applies one space event received through connection `conn` of `ws`. `Ok(None)` when the
@@ -303,7 +493,7 @@ impl Channels {
         name: Option<String>,
         has_external: Option<bool>,
     ) -> ChannelResult<Option<SpaceChange>> {
-        let (info, members, tracks_membership) = self
+        let (info, v2_meta, members_snap, tracks_membership) = self
             .describe(
                 &cx.facts.adapter,
                 &cx.conn,
@@ -320,23 +510,54 @@ impl Channels {
             bot_count: None,
             has_external: has_external.unwrap_or(false),
         });
-        info.has_external |= has_external == Some(true);
-        let members = members.unwrap_or_default();
+        let (members, snap_complete) = match members_snap {
+            Some(snap) => (snap.members, snap.complete),
+            None => (Vec::new(), false),
+        };
+        info.has_external |= has_external == Some(true) || members.iter().any(|m| m.external);
         self.blocking(move |ch| {
             ch.store()
                 .write(|w| {
-                    ch.joined(
+                    let is_v2 = v2_meta.is_some();
+                    let mut change = ch.joined(
                         w,
                         &cx.ws,
                         &cx.conn,
                         &cx.facts,
                         &cx.ext,
                         &info,
-                        &members,
-                        fresh_info,
+                        if is_v2 { &[] } else { &members },
+                        fresh_info && !is_v2,
                         tracks_membership,
                         cx.now,
-                    )
+                    )?;
+                    if let Some(meta) = v2_meta {
+                        let space = reload(w, &change.space_id)?;
+                        let snapshot = MemberSnapshot {
+                            members,
+                            complete: snap_complete,
+                        };
+                        let (_, reconciled_count) = reconcile_v2_member_snapshot(
+                            w,
+                            &cx.ws,
+                            &cx.conn,
+                            &cx.facts,
+                            &space,
+                            &meta,
+                            &snapshot,
+                            tracks_membership,
+                            info.has_external,
+                            cx.now,
+                        )?;
+                        let updated = reload(w, &change.space_id)?;
+                        change = SpaceChange {
+                            created: change.created,
+                            decision_id: change.decision_id,
+                            members_changed: reconciled_count,
+                            ..SpaceChange::of(&updated)
+                        };
+                    }
+                    Ok(change)
                 })
                 .map(Some)
         })
@@ -401,7 +622,7 @@ impl Channels {
         members: Vec<MemberInfo>,
         has_external: Option<bool>,
     ) -> ChannelResult<Option<SpaceChange>> {
-        let (info, _, tracks_membership) = self
+        let (info, v2_meta, _, tracks_membership) = self
             .describe(
                 &cx.facts.adapter,
                 &cx.conn,
@@ -417,6 +638,8 @@ impl Channels {
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
+                    let is_v2 = v2_meta.is_some()
+                        || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
                     let (n, humans_added) =
                         add_members(w, &cx.ws, &cx.conn, &cx.facts, s, &members, cx.now)?;
                     match &info {
@@ -426,10 +649,15 @@ impl Channels {
                             let mut i = i.clone();
                             i.has_external |=
                                 members.iter().any(|m| m.external) || has_external == Some(true);
-                            let verified_conn =
-                                (tracks_membership && i.member_count > 0 && i.bot_count.is_some())
-                                    .then_some(cx.conn.as_str());
-                            apply_info(w, &s.id, &i, verified_conn, cx.now)?
+                            let verified_conn = (!is_v2
+                                && tracks_membership
+                                && i.member_count > 0
+                                && i.bot_count.is_some())
+                            .then_some(cx.conn.as_str());
+                            apply_info(w, &s.id, &i, verified_conn, cx.now)?;
+                            if is_v2 {
+                                registration::clear_membership_verified(w, &s.id, cx.now)?;
+                            }
                         }
                         None => {
                             // no fresh count: only increment human count when already known (> 0)
@@ -467,7 +695,7 @@ impl Channels {
         members: Vec<HandleRef>,
         has_external: Option<bool>,
     ) -> ChannelResult<Option<SpaceChange>> {
-        let (info, _, tracks_membership) = self
+        let (info, v2_meta, _, tracks_membership) = self
             .describe(
                 &cx.facts.adapter,
                 &cx.conn,
@@ -483,6 +711,8 @@ impl Channels {
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
+                    let is_v2 = v2_meta.is_some()
+                        || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
                     let mut n = 0;
                     let mut humans_removed = 0;
                     for h in &members {
@@ -502,10 +732,15 @@ impl Channels {
                         Some(i) => {
                             let mut i = i.clone();
                             i.has_external |= has_external == Some(true);
-                            let verified_conn =
-                                (tracks_membership && i.member_count > 0 && i.bot_count.is_some())
-                                    .then_some(cx.conn.as_str());
-                            apply_info(w, &s.id, &i, verified_conn, cx.now)?
+                            let verified_conn = (!is_v2
+                                && tracks_membership
+                                && i.member_count > 0
+                                && i.bot_count.is_some())
+                            .then_some(cx.conn.as_str());
+                            apply_info(w, &s.id, &i, verified_conn, cx.now)?;
+                            if is_v2 {
+                                registration::clear_membership_verified(w, &s.id, cx.now)?;
+                            }
                         }
                         None => {
                             // Never count removed bots against human `member_count`, and fail closed
@@ -539,7 +774,7 @@ impl Channels {
         name: Option<String>,
         has_external: Option<bool>,
     ) -> ChannelResult<Option<SpaceChange>> {
-        let (info, _, tracks_membership) = self
+        let (info, v2_meta, _, tracks_membership) = self
             .describe(
                 &cx.facts.adapter,
                 &cx.conn,
@@ -562,16 +797,18 @@ impl Channels {
             info.name = n;
         }
         info.has_external |= has_external == Some(true);
-        let verified =
+        let verified_base =
             fresh_info && tracks_membership && info.member_count > 0 && info.bot_count.is_some();
         self.blocking(move |ch| {
-            let verified_conn = verified.then_some(cx.conn.as_str());
             ch.store()
                 .write(|w| {
                     let s = cx
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
+                    let is_v2 = v2_meta.is_some()
+                        || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
+                    let verified_conn = (!is_v2 && verified_base).then_some(cx.conn.as_str());
                     apply_info(w, &s.id, &info, verified_conn, cx.now)?;
                     registration::emit(w, &cx.ws, &s.id);
                     Ok(SpaceChange::of(&reload(w, &s.id)?))
@@ -709,4 +946,132 @@ impl Channels {
         })
         .await
     }
+}
+
+/// Authoritatively reconciles a `channel.v2` [`MemberSnapshot`] + [`SpaceMetadata`] into
+/// `space_members` and `spaces` (`members_complete`, `external_boundary`, `human_member_count`,
+/// `membership_verified_conn`).
+///
+/// Used by BOTH [`Channels::sync_space_members_v2`] and [`Channels::space_joined`] so every v2
+/// roster update applies identical fail-closed guarantees:
+/// - Any member that fails [`identify_with_aliases`] marks the snapshot incomplete (`false`).
+/// - Stale member rows absent from the snapshot are pruned ONLY when the snapshot is complete.
+/// - Provider-reported `human_member_count` must not exceed the verified `synced_humans` count.
+/// - `membership_verified_conn` is granted ONLY when `members_complete`, `InternalOnly`, and
+///   either DM or live-tracked with a known `bot_member_count`.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_v2_member_snapshot(
+    w: &mut W<'_>,
+    ws: &str,
+    conn: &str,
+    facts: &ConnFacts,
+    space: &SpaceRow,
+    meta: &SpaceMetadata,
+    snapshot: &MemberSnapshot,
+    tracks_membership: bool,
+    force_external: bool,
+    now: i64,
+) -> ChannelResult<(bool, usize)> {
+    let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+    let label = if space.name.is_empty() {
+        "渠道成员".to_string()
+    } else {
+        space.name.clone()
+    };
+    let mut present_accounts: HashSet<String> = HashSet::new();
+    let mut synced_humans: u32 = 0;
+    let mut any_external = force_external;
+    let mut unidentified_members = false;
+    for m in &snapshot.members {
+        if m.external {
+            any_external = true;
+        }
+        if let Some(id) = identify_with_aliases(
+            w,
+            ws,
+            conn,
+            actor,
+            &m.handle,
+            &m.aliases,
+            Some(&m.name),
+            &label,
+            m.role == "bot",
+        ) {
+            present_accounts.insert(id.account_id.clone());
+            if id.account_id != facts.account_id {
+                member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?;
+            }
+            if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
+                synced_humans = synced_humans.saturating_add(1);
+            }
+        } else {
+            // Fail closed: an unidentifiable member means our recorded roster is incomplete.
+            unidentified_members = true;
+        }
+    }
+    let snapshot_complete = snapshot.complete && !unidentified_members;
+    // When full pagination completed cleanly and every member was identified, prune stale member
+    // rows absent from the snapshot.
+    if snapshot_complete {
+        let existing_members = member_repo::page(w, &space.id, 0, MEMBER_PRUNE_PAGE_LIMIT)?;
+        for existing in existing_members {
+            if existing.account_id != facts.account_id
+                && !present_accounts.contains(&existing.account_id)
+            {
+                let _ = member_repo::remove(w, &space.id, &existing.account_id)?;
+            }
+        }
+    }
+    let effective_boundary =
+        if any_external || meta.external_boundary == ExternalBoundary::HasExternal {
+            ExternalBoundary::HasExternal
+        } else if snapshot_complete {
+            meta.external_boundary
+        } else {
+            ExternalBoundary::Unknown
+        };
+    let mut effective_meta = meta.clone();
+    effective_meta.external_boundary = effective_boundary;
+    let reported_humans = meta.human_member_count;
+    let effective_humans = if snapshot_complete {
+        Some(reported_humans.map_or(synced_humans, |h| h.max(synced_humans)))
+    } else {
+        None
+    };
+    effective_meta.human_member_count = effective_humans;
+    // Fail closed if provider reports more humans than we received and verified in the snapshot.
+    let counts_consistent = match (snapshot_complete, reported_humans) {
+        (true, Some(reported)) => synced_humans >= reported,
+        (true, None) => true,
+        (false, _) => false,
+    };
+    let members_complete = snapshot_complete && counts_consistent;
+    let is_dm = space.kind == "dm";
+    let verified_conn = (members_complete
+        && effective_boundary == ExternalBoundary::InternalOnly
+        && (is_dm || (tracks_membership && effective_meta.bot_member_count.is_some())))
+    .then_some(conn);
+    if !effective_meta.name.trim().is_empty() {
+        registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
+    }
+    crate::avatars::sync_space_v2_metadata(
+        w,
+        ws,
+        &space.id,
+        &effective_meta,
+        members_complete,
+        verified_conn,
+        now,
+    )?;
+    metrics::counter!(
+        "steve_channel_v2_member_sync_total",
+        "complete" => if members_complete { "true" } else { "false" },
+        "boundary" => match effective_boundary {
+            ExternalBoundary::InternalOnly => "internal_only",
+            ExternalBoundary::HasExternal => "has_external",
+            ExternalBoundary::Unknown => "unknown",
+        }
+    )
+    .increment(1);
+    Ok((members_complete, present_accounts.len()))
 }

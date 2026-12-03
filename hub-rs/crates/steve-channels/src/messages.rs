@@ -150,6 +150,19 @@ pub struct ChanMessage {
     pub open_provider: Option<String>,
     /// Active incoming reactions on this message (#277).
     pub reactions: Vec<crate::incoming_reactions::IncomingReaction>,
+    /// Structured `channel.v2` three-layer content AST, present when persisted by a v2 writer and
+    /// not yet purged by retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_v2: Option<steve_channel_api::MessageContent>,
+    /// Message row kind (`"message"` or `"system_notice"`), populated for `channel.v2` rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Unix ms of the latest edit, when edited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<i64>,
+    /// Unix ms of recall/deletion, when deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
 }
 
 fn projected(r: &mut impl Read, row: projection::Message) -> ChannelResult<ChanMessage> {
@@ -189,16 +202,111 @@ fn projected(r: &mut impl Read, row: projection::Message) -> ChannelResult<ChanM
         open_url: None,
         open_provider: None,
         reactions: Vec::new(),
+        content_v2: None,
+        kind: None,
+        edited_at: None,
+        deleted_at: None,
     };
     with_basis(r, &mut m)?;
     Ok(m)
 }
 
+fn display_reaction_emoji(emoji: Option<&steve_channel_api::EmojiRef>, emoji_key: &str) -> String {
+    if let Some(er) = emoji {
+        return match er {
+            steve_channel_api::EmojiRef::Unicode { glyph } => glyph.clone(),
+            steve_channel_api::EmojiRef::Custom { key, shortcode, .. } => {
+                let sc = shortcode.trim().trim_matches(':');
+                if !sc.is_empty() {
+                    format!(":{sc}:")
+                } else {
+                    format!(":{key}:")
+                }
+            }
+        };
+    }
+    match emoji_key.strip_prefix("custom:") {
+        Some(raw) if !raw.is_empty() => format!(":{raw}:"),
+        _ => emoji_key.to_owned(),
+    }
+}
+
+fn hydrate_v2(r: &mut impl Read, msgs: &mut [ChanMessage]) -> ChannelResult<()> {
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+    let mut map = steve_store::channel_message_repo::v2::load_v2_by_ids(r, &ids, -1)?;
+    let mut space_is_v2: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for m in msgs {
+        let is_v2 = if let Some(&cached) = space_is_v2.get(&m.space_id) {
+            cached
+        } else {
+            let v = match steve_store::channel_spaces::rows::get(r, &m.space_id)? {
+                Some(s) => {
+                    s.system_id == crate::adapters::ext_ws::SYSTEM
+                        || steve_store::channel_spaces::v2::is_v2_space(
+                            r,
+                            &s.workspace_id,
+                            &s.id,
+                            &s.connection_id,
+                        )?
+                }
+                None => false,
+            };
+            space_is_v2.insert(m.space_id.clone(), v);
+            v
+        };
+        let v2_entry = map.remove(&m.id);
+        if is_v2 || v2_entry.is_some() {
+            m.sender.avatar = crate::spaces::sanitize_counterpart_avatar(&m.sender.avatar, true);
+        }
+        let Some(v2) = v2_entry else {
+            continue;
+        };
+        if m.purged.is_none() && m.text.is_some() && v2.has_stored_content {
+            m.content_v2 = Some(v2.content);
+        }
+        if v2.kind == steve_store::channel_message_repo::v2::MessageRowKind::SystemNotice
+            || v2.has_stored_content
+        {
+            m.kind = Some(v2.kind.as_str().to_owned());
+        }
+        m.edited_at = v2.edited_at;
+        m.deleted_at = v2.deleted_at;
+        m.reactions = v2
+            .reactions
+            .into_iter()
+            .map(|rx| {
+                let emoji = display_reaction_emoji(rx.emoji.as_ref(), &rx.emoji_key);
+                crate::incoming_reactions::IncomingReaction {
+                    actor: SenderOut {
+                        account_id: Some(rx.actor_account_id),
+                        party_id: rx.actor_party_id,
+                        name: rx.actor_name,
+                        avatar: Value::Object(Default::default()),
+                    },
+                    emoji,
+                    emoji_ref: rx.emoji,
+                    origin: rx.origin,
+                    at: rx.at,
+                    time_source: rx.time_source,
+                    revision: rx.revision,
+                }
+            })
+            .collect();
+    }
+    Ok(())
+}
+
 pub fn get(store: &Store, id: &str) -> ChannelResult<Option<ChanMessage>> {
     store.read(|r| {
-        projection::get(r, id)?
-            .map(|row| projected(r, row))
-            .transpose()
+        let Some(row) = projection::get(r, id)? else {
+            return Ok(None);
+        };
+        let mut msg = projected(r, row)?;
+        hydrate_v2(r, std::slice::from_mut(&mut msg))?;
+        Ok(Some(msg))
     })
 }
 
@@ -247,8 +355,6 @@ fn with_basis(r: &mut impl Read, m: &mut ChanMessage) -> ChannelResult<()> {
     }
     if m.direction == "out" {
         m.basis = crate::basis::summary_of(r, &m.id)?;
-    } else {
-        m.reactions = crate::incoming_reactions::list(r, &m.id, -1)?;
     }
     if let Some((text, atts)) = crate::media::present(r, &m.id) {
         m.text = text;
@@ -292,9 +398,12 @@ pub(crate) fn get_in_space_on(
     space: &str,
     id: &str,
 ) -> ChannelResult<Option<ChanMessage>> {
-    projection::get_in_space(r, space, id)?
-        .map(|row| projected(r, row))
-        .transpose()
+    let Some(row) = projection::get_in_space(r, space, id)? else {
+        return Ok(None);
+    };
+    let mut msg = projected(r, row)?;
+    hydrate_v2(r, std::slice::from_mut(&mut msg))?;
+    Ok(Some(msg))
 }
 
 /// Messages strictly before `(created, id)` (all when `None`), newest first, on an existing read snapshot.
@@ -304,7 +413,7 @@ pub(crate) fn page_before_on(
     before: Option<(i64, &str)>,
     limit: usize,
 ) -> ChannelResult<Vec<ChanMessage>> {
-    projection::page(
+    let mut out = projection::page(
         r,
         space,
         before.map(|(time, id)| Before::Message(time, id)),
@@ -312,7 +421,9 @@ pub(crate) fn page_before_on(
     )?
     .into_iter()
     .map(|row| projected(r, row))
-    .collect()
+    .collect::<ChannelResult<Vec<_>>>()?;
+    hydrate_v2(r, &mut out)?;
+    Ok(out)
 }
 
 /// Messages strictly after `(created, id)` in `space`, oldest first, on an existing read snapshot.
@@ -322,10 +433,12 @@ pub(crate) fn page_after_on(
     after: (i64, &str),
     limit: usize,
 ) -> ChannelResult<Vec<ChanMessage>> {
-    projection::page_after(r, space, after.0, after.1, limit as u64)?
+    let mut out = projection::page_after(r, space, after.0, after.1, limit as u64)?
         .into_iter()
         .map(|row| projected(r, row))
-        .collect()
+        .collect::<ChannelResult<Vec<_>>>()?;
+    hydrate_v2(r, &mut out)?;
+    Ok(out)
 }
 
 fn project_page(
@@ -335,10 +448,12 @@ fn project_page(
     limit: usize,
 ) -> ChannelResult<Vec<ChanMessage>> {
     store.read(|r| {
-        projection::page(r, space, before, limit as u64)?
+        let mut out = projection::page(r, space, before, limit as u64)?
             .into_iter()
             .map(|row| projected(r, row))
-            .collect()
+            .collect::<ChannelResult<Vec<_>>>()?;
+        hydrate_v2(r, &mut out)?;
+        Ok(out)
     })
 }
 

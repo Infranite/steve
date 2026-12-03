@@ -111,6 +111,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "hub-rs/crates/steve-store/src/lib.rs",
             "hub-rs/crates/steve-store-sqlite/src/lib.rs",
             "hub-rs/crates/steve-node-api/src/lib.rs",
+            "hub-rs/crates/steve-channel-api/src/lib.rs",
             "hub-rs/Cargo.toml",
             "hub-rs/Cargo.lock",
         ):
@@ -202,8 +203,25 @@ class ClassifyPathsTests(unittest.TestCase):
                 apple=False,
             ),
         )
+        action_flags = ci_changes.classify_paths(
+            [".github/actions/setup-rust-toolchain/action.yml"],
+            event_name="pull_request",
+        )
+        self.assertEqual(
+            action_flags,
+            ci_changes.ChangeFlags(
+                rust=True,
+                web=False,
+                web_dist=True,
+                postgres=True,
+                release_check=True,
+                apple=False,
+            ),
+        )
         for path in (
             "scripts/select-macos-runner.py",
+            "scripts/self-hosted-local-archive.py",
+            "scripts/setup-self-hosted-rust.sh",
             "scripts/slim-nextest-archive.py",
             "scripts/download-ci-artifact.py",
         ):

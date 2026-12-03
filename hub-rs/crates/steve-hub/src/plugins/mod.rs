@@ -17,17 +17,17 @@
 //! integer `protocol`, optional `min_hub`, `changelog`, `config`, optional bundled `companion`
 //! upstream daemon specification, and per-target `artifacts`.
 //!
-//! # Running a provider plugin (`kind: "provider"`)
+//! # Running a provider plugin (`kind: "provider"`, `protocol: 2`)
 //!
 //! Connecting a provider plugin makes one *instance*: non-secret settings in `instance.json`,
-//! secret settings and loopback bearer token encrypted in the system Vault, one supervised
-//! process, and one external connection. The Hub starts `entry` with these variables and nothing
-//! else of its own environment:
+//! secret settings encrypted in the system Vault, one Hub-allocated `0600` Unix Domain Socket
+//! (`<STEVE_HOME>/run/p-<12hex>.sock`, or a short user-private runtime fallback), one supervised
+//! process, and one `channel.v2` external connection. The Hub starts `entry` with these variables
+//! and nothing else of its own environment:
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `STEVE_PLUGIN_LISTEN` | `127.0.0.1:<port>`: where to serve the protocol, `/ws` and `/v1/media/` |
-//! | `STEVE_PLUGIN_TOKEN_FILE` | read-only pipe path (`/dev/fd/4` on Unix) delivering the bearer token (never on disk) |
+//! | `STEVE_PLUGIN_SOCK` | absolute path to the `0600` Unix Domain Socket serving `channel.v2` NDJSON + `SMV2` media |
 //! | `STEVE_PLUGIN_CONFIG` | read-only pipe path (`/dev/fd/3` on Unix) delivering merged non-secret + Vault-decrypted settings (never on disk) |
 //! | `STEVE_PLUGIN_DATA` | a directory that is the instance's to write (also its working directory) |
 //! | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches EOF |
@@ -61,7 +61,7 @@ pub mod index;
 mod install;
 pub mod run;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -101,6 +101,11 @@ const RECONCILE_COMPANION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const STORE_SYNC_STARTUP_DELAY: Duration = Duration::from_secs(15);
 /// Periodic background ETag refresh cadence for registered libraries.
 const STORE_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// Initial backoff before retrying failed lockfile package rehydration after a transient startup
+/// outage (e.g. network or private library temporarily unreachable).
+const LOCK_RESTORE_INITIAL_BACKOFF: Duration = Duration::from_secs(30);
+/// Upper bound on exponential backoff between lockfile restore retries.
+const LOCK_RESTORE_MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// An instance left without a connection for this long was a connect that never finished.
 const ORPHAN_AFTER_MS: u64 = 10 * 60 * 1000;
 const MAX_STORES: usize = 20;
@@ -108,9 +113,10 @@ const MAX_VALUE_BYTES: usize = 8 * 1024;
 const MAX_AUTH_TOKEN_BYTES: usize = 4096;
 const LOCKFILE_FORMAT: u32 = 2;
 
-/// Reserved system-vault field label storing the Hub↔plugin loopback bearer token.
-/// Starts with `_`, so it cannot collide with any plugin setting key (`index::id_ok`).
-pub(crate) const VAULT_HUB_TOKEN_KEY: &str = "__hub_token";
+/// Reserved system-vault field label anchoring a plugin instance's Vault credential item even when
+/// the plugin declares zero secret settings. Starts with `_`, so it cannot collide with any plugin
+/// setting key (`index::id_ok`).
+pub(crate) const VAULT_INSTANCE_MARKER_KEY: &str = "__plugin_instance";
 /// Reserved system-vault field label storing a private library's Bearer auth token.
 const VAULT_STORE_TOKEN_KEY: &str = "__store_token";
 /// Prefix for system-vault credential items holding plugin instance secrets.
@@ -203,8 +209,37 @@ pub struct InstalledLock {
     pub plugins: Vec<LockedPlugin>,
 }
 
-/// One connected plugin: whose it is, where it listens, its non-secret settings and the system
-/// vault item holding its secrets and loopback bearer token.
+/// Outcome of rehydrating missing plugin binaries from `installed.lock.json` after a restore.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LockRestoreReport {
+    pub restored: Vec<(String, String, String)>,
+    pub failed: Vec<(String, String, String)>,
+    /// Subset of `failed` entries that failed due to transient conditions (network or library
+    /// temporarily unavailable) and should be retried with bounded backoff.
+    pub retryable: Vec<(String, String)>,
+}
+
+/// Typed lockfile restore failure distinguishing retryable transient outages from permanent
+/// lockfile or manifest incompatibilities (such as `sha256` mismatch or unsupported Hub version).
+enum RestoreFailure {
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+impl RestoreFailure {
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Transient(e) | Self::Permanent(e) => e,
+        }
+    }
+
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+}
+
+/// One connected `channel.v2` provider plugin: whose it is, its Hub-allocated Unix socket path,
+/// its non-secret settings, and the system Vault item holding its secret settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -212,11 +247,13 @@ pub struct Instance {
     pub plugin: String,
     pub ws: String,
     pub me: String,
-    pub port: u16,
+    /// Hub-allocated `0600` Unix Domain Socket path (`<STEVE_HOME>/run/p-<12hex>.sock` or short
+    /// user-private fallback).
+    pub socket: String,
     /// Non-secret settings only (`Field.secret == false`). Secret fields never touch disk.
     #[serde(default)]
     pub config: BTreeMap<String, String>,
-    /// System vault item id holding `Field.secret == true` settings and the loopback bearer token.
+    /// System vault item id holding `Field.secret == true` settings.
     pub secret_item: String,
     /// Set once the connection is made.
     #[serde(default)]
@@ -251,6 +288,16 @@ struct RealignedCompanion {
     state: CompanionState,
 }
 
+/// Target metadata for probing companion readiness outside `self.0.change`.
+struct CompanionProbeTarget {
+    runner_id: String,
+    store: String,
+    plugin: String,
+    companion: String,
+    scope: CompanionScope,
+    dir: PathBuf,
+}
+
 /// Why a request was refused, as the API answers it.
 #[derive(Debug)]
 pub enum Refused {
@@ -268,6 +315,12 @@ impl Refused {
     }
     fn conflict(msg: impl Into<String>) -> Self {
         Refused::Rule(409, msg.into())
+    }
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Refused::NotFound(m) | Refused::Rule(_, m) => anyhow!("{m}"),
+            Refused::Connection(e) => anyhow!("{e}"),
+        }
     }
 }
 
@@ -319,6 +372,11 @@ struct Inner {
     /// Live companion daemon endpoints keyed by runner id `(generation, endpoint)` (ephemeral HTTP
     /// ports are kept strictly in memory here and never persisted to `daemon.json`).
     companion_endpoints: RwLock<HashMap<String, (u64, RuntimeEndpoint)>>,
+    /// Monotonic generation counter for [`Self::plugin_sockets`] so a stopping plugin supervisor's
+    /// `on_stop` hook can never unlink a newer supervisor's active Unix socket.
+    plugin_socket_gen: AtomicU64,
+    /// Live `channel.v2` plugin Unix socket paths keyed by instance id `(generation, path)`.
+    plugin_sockets: RwLock<HashMap<String, (u64, PathBuf)>>,
     /// Last `STEVE_PLUGIN_COMPANION_ENDPOINT` value injected into each running plugin instance so
     /// `reconcile` restarts dependent plugins whenever an HTTP companion crash-restarts onto a new
     /// ephemeral port.
@@ -330,6 +388,8 @@ struct Inner {
     /// [`Plugins::usage_hook`]'s `on_disconnect` destroys Vault secrets inside the SQLite write
     /// transaction without scanning `instances/` on disk.
     conn_secrets: std::sync::RwLock<BTreeMap<String, Vec<SecretRef>>>,
+    /// Structured owned-process registry directory (`<data_dir>/owned-procs`) for HealthWatch.
+    owned_procs_dir: RwLock<Option<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -505,11 +565,14 @@ impl Plugins {
             change: tokio::sync::Mutex::new(()),
             companion_endpoint_gen: AtomicU64::new(1),
             companion_endpoints: RwLock::new(HashMap::new()),
+            plugin_socket_gen: AtomicU64::new(1),
+            plugin_sockets: RwLock::new(HashMap::new()),
             instance_companion_endpoints: RwLock::new(HashMap::new()),
             runner,
             store,
             vault,
             conn_secrets: std::sync::RwLock::new(BTreeMap::new()),
+            owned_procs_dir: RwLock::new(None),
         }));
         for inst in plugins.instances() {
             plugins.record_instance_secret(&inst);
@@ -590,6 +653,22 @@ impl Plugins {
     /// The target this Hub installs artifacts for.
     pub fn target(&self) -> &str {
         &self.0.target
+    }
+
+    pub fn set_owned_procs_dir(&self, dir: PathBuf) {
+        *self
+            .0
+            .owned_procs_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
+    fn owned_procs_dir(&self) -> Option<PathBuf> {
+        self.0
+            .owned_procs_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn stores_file(&self) -> PathBuf {
@@ -730,24 +809,58 @@ impl Plugins {
         out
     }
 
-    /// Rewrites `installed.lock.json` atomically from the currently installed plugins.
+    /// Reads `installed.lock.json` when present (returns `Ok(None)` if not created yet).
+    pub fn lockfile(&self) -> Result<Option<InstalledLock>> {
+        match read_json::<InstalledLock>(&self.lock_file()) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rewrites `installed.lock.json` atomically from the currently installed plugins while
+    /// retaining any unhydrated lockfile entries (e.g. during staged recovery after a restore),
+    /// unless explicitly removed by `uninstall`.
     fn write_lockfile(&self) -> std::io::Result<()> {
-        let mut locked = Vec::new();
+        self.write_lockfile_without(None)
+    }
+
+    fn write_lockfile_without(&self, removed: Option<(&str, &str)>) -> std::io::Result<()> {
+        let mut by_key: BTreeMap<(String, String), LockedPlugin> = BTreeMap::new();
         for store in subdirs(&self.0.dir.join("installed")) {
             for inst in self.installed_in(&store) {
-                locked.push(LockedPlugin {
-                    store: store.clone(),
-                    id: inst.current.plugin.id,
-                    kind: inst.current.plugin.kind,
-                    current_version: inst.current.version.version,
-                    current_sha256: inst.current.sha256,
-                    previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
-                    previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
-                    installed: inst.current.installed,
-                });
+                let id = inst.current.plugin.id.clone();
+                by_key.insert(
+                    (store.clone(), id.clone()),
+                    LockedPlugin {
+                        store: store.clone(),
+                        id,
+                        kind: inst.current.plugin.kind,
+                        current_version: inst.current.version.version,
+                        current_sha256: inst.current.sha256,
+                        previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
+                        previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
+                        installed: inst.current.installed,
+                    },
+                );
             }
         }
-        locked.sort_by(|a, b| a.store.cmp(&b.store).then_with(|| a.id.cmp(&b.id)));
+        if let Ok(Some(existing)) = self.lockfile() {
+            for lp in existing.plugins {
+                if removed == Some((lp.store.as_str(), lp.id.as_str())) {
+                    continue;
+                }
+                by_key
+                    .entry((lp.store.clone(), lp.id.clone()))
+                    .or_insert(lp);
+            }
+        }
+        let locked: Vec<LockedPlugin> = by_key.into_values().collect();
         write_json(
             &self.lock_file(),
             &InstalledLock {
@@ -755,6 +868,16 @@ impl Plugins {
                 plugins: locked,
             },
         )
+    }
+
+    fn missing_locked_plugins(&self) -> Vec<LockedPlugin> {
+        let Ok(Some(lock)) = self.lockfile() else {
+            return Vec::new();
+        };
+        lock.plugins
+            .into_iter()
+            .filter(|lp| self.installed(&lp.store, &lp.id).is_none())
+            .collect()
     }
 
     /// The libraries: the stored v2 list, or the first library of an installation that never
@@ -1353,12 +1476,24 @@ impl Plugins {
                         .await;
                 }
                 for i in &active {
-                    if let Err(why) = self
-                        .0
-                        .runner
-                        .ready(&i.id, i.port, self.0.upgrade_ready_within)
-                        .await
-                    {
+                    #[cfg(unix)]
+                    let ready_res = {
+                        let plugins = self.clone();
+                        let inst_id = i.id.clone();
+                        self.0
+                            .runner
+                            .ready_plugin_with(
+                                &i.id,
+                                move || plugins.live_plugin_socket(&inst_id),
+                                &i.plugin,
+                                self.0.upgrade_ready_within,
+                            )
+                            .await
+                    };
+                    #[cfg(not(unix))]
+                    let ready_res: Result<(), String> =
+                        Err("channel.v2 Unix socket plugins require Unix".into());
+                    if let Err(why) = ready_res {
                         let tail = run::log_tail(&self.instance_dir(&i.id), 5);
                         let detail = if tail.is_empty() {
                             why
@@ -1384,25 +1519,38 @@ impl Plugins {
                     "plugin upgrade failed readiness; rolling back automatically"
                 );
                 self.revert_provisioned_companions(newly_provisioned).await;
-                if let Err((_, restore_err)) = self
-                    .restart_companions_for_version(
-                        store,
-                        plugin,
-                        &prev_ver.version,
-                        &active,
-                        self.0.upgrade_ready_within,
-                        None,
-                    )
-                    .await
-                {
+                let prev_supported = prev_ver
+                    .version
+                    .unsupported(&orig_prev.current.plugin.kind, self.hub_version())
+                    .is_none();
+                if prev_supported {
+                    if let Err((_, restore_err)) = self
+                        .restart_companions_for_version(
+                            store,
+                            plugin,
+                            &prev_ver.version,
+                            &active,
+                            self.0.upgrade_ready_within,
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            store,
+                            plugin,
+                            "previous companion did not recover during auto-rollback: {restore_err}"
+                        );
+                    }
+                    for i in &active {
+                        self.0.runner.restart(self.spec(i)).await;
+                    }
+                } else {
                     tracing::warn!(
                         store,
                         plugin,
-                        "previous companion did not recover during auto-rollback: {restore_err}"
+                        from = %prev_version_str,
+                        "previous plugin version is unsupported by this Hub; leaving instances stopped after auto-rollback"
                     );
-                }
-                for i in &active {
-                    self.0.runner.restart(self.spec(i)).await;
                 }
                 let keep_cur = Some(orig_prev.current.version.version.as_str());
                 let keep_prev = orig_prev
@@ -1458,20 +1606,29 @@ impl Plugins {
                     .map_err(Refused::from)
             }) {
                 self.revert_provisioned_companions(newly_provisioned).await;
-                if let Some(orig_prev) = previous.as_ref() {
-                    let _ = self
-                        .restart_companions_for_version(
-                            store,
-                            plugin,
-                            &orig_prev.current.version,
-                            &active,
-                            self.0.upgrade_ready_within,
-                            None,
-                        )
-                        .await;
-                }
-                for i in &active {
-                    self.0.runner.restart(self.spec(i)).await;
+                let prev_supported = previous.as_ref().is_some_and(|orig_prev| {
+                    orig_prev
+                        .current
+                        .version
+                        .unsupported(&orig_prev.current.plugin.kind, self.hub_version())
+                        .is_none()
+                });
+                if prev_supported {
+                    if let Some(orig_prev) = previous.as_ref() {
+                        let _ = self
+                            .restart_companions_for_version(
+                                store,
+                                plugin,
+                                &orig_prev.current.version,
+                                &active,
+                                self.0.upgrade_ready_within,
+                                None,
+                            )
+                            .await;
+                    }
+                    for i in &active {
+                        self.0.runner.restart(self.spec(i)).await;
+                    }
                 }
                 return Err(e);
             }
@@ -1646,6 +1803,13 @@ impl Plugins {
         let Some(prev) = cached_prev.cloned() else {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.no_previous")));
         };
+        if prev
+            .version
+            .unsupported(&prev.plugin.kind, self.hub_version())
+            .is_some()
+        {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
         let active: Vec<Instance> = self
             .instances()
             .into_iter()
@@ -1709,12 +1873,24 @@ impl Plugins {
                     .await;
             }
             for i in &active {
-                if let Err(why) = self
-                    .0
-                    .runner
-                    .ready(&i.id, i.port, self.0.upgrade_ready_within)
-                    .await
-                {
+                #[cfg(unix)]
+                let ready_res = {
+                    let plugins = self.clone();
+                    let inst_id = i.id.clone();
+                    self.0
+                        .runner
+                        .ready_plugin_with(
+                            &i.id,
+                            move || plugins.live_plugin_socket(&inst_id),
+                            &i.plugin,
+                            self.0.upgrade_ready_within,
+                        )
+                        .await
+                };
+                #[cfg(not(unix))]
+                let ready_res: Result<(), String> =
+                    Err("channel.v2 Unix socket plugins require Unix".into());
+                if let Err(why) = ready_res {
                     let tail = run::log_tail(&self.instance_dir(&i.id), 5);
                     let detail = if tail.is_empty() {
                         why
@@ -1888,7 +2064,7 @@ impl Plugins {
             remove_dir_if_exists(&ddir)?;
         }
         remove_dir_tree(&self.plugin_dir(store, plugin))?;
-        self.write_lockfile()?;
+        self.write_lockfile_without(Some((store, plugin)))?;
         tracing::info!(store, plugin, purge_data, "plugin uninstalled");
         if had_active_companion && let Some(st) = stopped_companion {
             companion::record_lifecycle_metric(plugin, &st.companion, "stop", "ok");
@@ -1981,7 +2157,7 @@ impl Plugins {
                         serde_json::to_writer(&mut *config_json, &merged)?;
                         Ok(run::PreparedSecrets {
                             config_json,
-                            token: Zeroizing::new(token.as_bytes().to_vec()),
+                            token: Some(Zeroizing::new(token.as_bytes().to_vec())),
                             companion_token: None,
                         })
                     },
@@ -2141,6 +2317,7 @@ impl Plugins {
             }),
             on_crash_alert: Some(on_crash_alert),
             on_stop: Some(on_stop),
+            owned_procs_dir: self.owned_procs_dir(),
         }
     }
 
@@ -2161,6 +2338,7 @@ impl Plugins {
         st.scope = comp.scope;
         st.listen = listen;
         st.socket = socket;
+        st.backup_data = comp.backup_data;
         Ok(Some(st))
     }
 
@@ -2646,6 +2824,7 @@ impl Plugins {
             socket,
             config: checked.plain,
             secret_item: Some(secret_item),
+            backup_data: comp.backup_data,
             created: existing.map_or_else(now, |e| e.created),
         })
     }
@@ -2732,6 +2911,14 @@ impl Plugins {
         let done = self
             .installed(store, plugin)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+        if done
+            .current
+            .version
+            .unsupported(&done.current.plugin.kind, self.hub_version())
+            .is_some()
+        {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
         let comp = done
             .current
             .version
@@ -2963,15 +3150,12 @@ impl Plugins {
                     &cur.id,
                     PLUGIN_START_SECRET_PURPOSE,
                     |cred| -> Result<run::PreparedSecrets> {
-                        let token = cred.text(VAULT_HUB_TOKEN_KEY).ok_or_else(|| {
-                            anyhow!("plugin secret item is missing {VAULT_HUB_TOKEN_KEY}")
-                        })?;
                         let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
                         for (k, v) in &cur.config {
                             merged.insert(k.as_str(), v.as_str());
                         }
                         for label in cred.labels() {
-                            if label == VAULT_HUB_TOKEN_KEY {
+                            if label == VAULT_INSTANCE_MARKER_KEY {
                                 continue;
                             }
                             if let Some(val) = cred.text(label) {
@@ -2981,10 +3165,9 @@ impl Plugins {
                         let mut config_json =
                             Zeroizing::new(Vec::with_capacity(INITIAL_SECRET_JSON_CAPACITY));
                         serde_json::to_writer(&mut *config_json, &merged)?;
-                        let token = Zeroizing::new(token.as_bytes().to_vec());
                         Ok(run::PreparedSecrets {
                             config_json,
-                            token,
+                            token: None,
                             companion_token,
                         })
                     },
@@ -3012,6 +3195,129 @@ impl Plugins {
         committed: Arc<AtomicBool>,
     ) -> Spec {
         self.build_spec(i, Some(candidate), Some(committed))
+    }
+
+    fn set_plugin_socket(&self, id: &str, path: PathBuf) -> u64 {
+        let epoch = self.0.plugin_socket_gen.fetch_add(1, Ordering::AcqRel);
+        self.0
+            .plugin_sockets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned(), (epoch, path));
+        epoch
+    }
+
+    #[cfg(unix)]
+    fn live_plugin_socket(&self, id: &str) -> Option<PathBuf> {
+        self.0
+            .plugin_sockets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|(_, path)| path.clone())
+    }
+
+    /// Persists a fallback Unix socket path into `instance.json` and the bound connection's Vault
+    /// credential (`socket_path`) so `reconcile`, `upgrade`, `rollback`, and `ExtWsHook` never
+    /// stay pinned to a stale path after `STEVE_HOME` relocation or `$TMPDIR` rotation (S5).
+    #[cfg(unix)]
+    fn persist_fallback_socket(&self, id: &str, new_socket: &str) {
+        let Some(mut cur) = self.instance(id) else {
+            return;
+        };
+        if cur.socket == new_socket {
+            return;
+        }
+        let old_socket = std::mem::replace(&mut cur.socket, new_socket.to_owned());
+        let dir = self.instance_dir(&cur.id);
+        if let Err(err) = self.write_private_in_tree("instances", &dir.join("instance.json"), &cur)
+        {
+            tracing::warn!(
+                instance = %cur.id,
+                old = %old_socket,
+                new = %new_socket,
+                "plugin fallback socket not persisted to instance.json: {err}"
+            );
+            return;
+        }
+        let Some(conn_id) = cur.connection.as_deref() else {
+            return;
+        };
+        let cred_item = self
+            .0
+            .store
+            .read(|r| steve_store::Connections(r).get(conn_id))
+            .ok()
+            .flatten()
+            .filter(|rc| rc.workspace_id == cur.ws)
+            .and_then(|rc| rc.credential_item);
+        if let Some(item_id) = cred_item {
+            let sock_key = steve_channels::adapters::ext_ws::SOCK;
+            let update_res = self
+                .0
+                .vault
+                .with_credential_unlogged(&cur.ws, &item_id, |cred| {
+                    let mut fields: Vec<(String, Zeroizing<String>)> = cred
+                        .labels()
+                        .filter(|l| *l != sock_key)
+                        .filter_map(|l| {
+                            cred.text(l)
+                                .map(|v| (l.to_owned(), Zeroizing::new(v.to_owned())))
+                        })
+                        .collect();
+                    fields.push((sock_key.to_string(), Zeroizing::new(new_socket.to_owned())));
+                    fields
+                })
+                .and_then(|fields| {
+                    self.0
+                        .vault
+                        .replace_credential(&cur.ws, &cur.me, &item_id, fields)
+                });
+            if let Err(err) = update_res {
+                tracing::warn!(
+                    instance = %cur.id,
+                    connection = conn_id,
+                    "plugin fallback socket not persisted to Vault credential: {err}"
+                );
+            } else {
+                let _ = self.0.store.write(|w| {
+                    w.emit(steve_types::ChannelsEvent::Connection {
+                        id: conn_id.to_owned().into(),
+                        ws: cur.ws.clone().into(),
+                    });
+                    Ok::<_, steve_store::StoreError>(())
+                });
+            }
+        }
+        tracing::info!(
+            instance = %cur.id,
+            connection = conn_id,
+            old = %old_socket,
+            new = %new_socket,
+            "persisted fallback plugin socket path to instance.json and Vault"
+        );
+    }
+
+    fn take_plugin_socket(&self, id: &str) -> Option<PathBuf> {
+        self.0
+            .plugin_sockets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .map(|(_, path)| path)
+    }
+
+    fn take_plugin_socket_if_gen(&self, id: &str, expected_gen: u64) -> Option<PathBuf> {
+        let mut guard = self
+            .0
+            .plugin_sockets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(id).is_some_and(|(g, _)| *g == expected_gen) {
+            guard.remove(id).map(|(_, path)| path)
+        } else {
+            None
+        }
     }
 
     fn build_spec(
@@ -3058,14 +3364,54 @@ impl Plugins {
                 plugins.audit(&ws, audit::HUB_ACTOR, event).await;
             });
         });
-        let listen_addr = format!("127.0.0.1:{}", i.port);
+        let listen_plugins = self.clone();
+        let listen_id = i.id.clone();
+        let listen_socket = i.socket.clone();
+        let listen_gen = Arc::new(AtomicU64::new(0));
+        let stop_plugins = self.clone();
+        let stop_id = i.id.clone();
+        let stop_gen = listen_gen.clone();
+        let on_stop = Arc::new(move || {
+            let epoch = stop_gen.load(Ordering::Acquire);
+            if epoch != 0
+                && let Some(path) = stop_plugins.take_plugin_socket_if_gen(&stop_id, epoch)
+            {
+                #[cfg(unix)]
+                companion::unlink_stale_socket(&path);
+            }
+        });
         Spec {
             id: i.id.clone(),
             role: Role::Plugin,
             plugin: i.plugin.clone(),
             companion: None,
             dir: self.instance_dir(&i.id),
-            listen: Arc::new(move || Ok(listen_addr.clone())),
+            listen: Arc::new(move || {
+                #[cfg(unix)]
+                {
+                    let cur_sock = listen_plugins
+                        .instance(&listen_id)
+                        .map(|cur| cur.socket)
+                        .unwrap_or_else(|| listen_socket.clone());
+                    let path = companion::prepare_plugin_socket(
+                        &listen_plugins.0.home,
+                        &listen_id,
+                        &cur_sock,
+                    )?;
+                    let sock_str = path.display().to_string();
+                    if sock_str != cur_sock {
+                        listen_plugins.persist_fallback_socket(&listen_id, &sock_str);
+                    }
+                    let epoch = listen_plugins.set_plugin_socket(&listen_id, path);
+                    listen_gen.store(epoch, Ordering::Release);
+                    Ok(sock_str)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (&listen_plugins, &listen_id, &listen_socket, &listen_gen);
+                    anyhow::bail!("channel.v2 Unix socket plugins require Unix")
+                }
+            }),
             args: Vec::new(),
             extra_env: Arc::new(move || {
                 let cur = env_plugins
@@ -3133,7 +3479,8 @@ impl Plugins {
                 )
             }),
             on_crash_alert: Some(on_crash_alert),
-            on_stop: None,
+            on_stop: Some(on_stop),
+            owned_procs_dir: self.owned_procs_dir(),
         }
     }
 
@@ -3171,13 +3518,26 @@ impl Plugins {
         self.0.runner.stop(&comp_runner_id).await;
         self.set_instance_companion_endpoint(id, None);
         self.take_companion_endpoint(&comp_runner_id);
+        let live_sock = self.take_plugin_socket(id);
         #[cfg(unix)]
-        if let Some(comp) = &inst_comp
-            && comp.socket.is_some()
-            && !comp.listen.is_empty()
         {
-            companion::unlink_stale_socket(Path::new(&comp.listen));
+            if let Some(path) = live_sock {
+                companion::unlink_stale_socket(&path);
+            }
+            if let Some(inst) = &inst
+                && !inst.socket.is_empty()
+            {
+                companion::unlink_stale_socket(Path::new(&inst.socket));
+            }
+            if let Some(comp) = &inst_comp
+                && comp.socket.is_some()
+                && !comp.listen.is_empty()
+            {
+                companion::unlink_stale_socket(Path::new(&comp.listen));
+            }
         }
+        #[cfg(not(unix))]
+        let _ = live_sock;
         let mut first_err: Option<anyhow::Error> = None;
         if let Some(inst) = inst
             && let Err(e) = destroy(inst.ws, inst.me, inst.secret_item.clone()).await
@@ -3374,6 +3734,9 @@ impl Plugins {
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
         let meta = &done.current.plugin;
         let ver = &done.current.version;
+        if ver.unsupported(&meta.kind, self.hub_version()).is_some() {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
         if !meta.runs() {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.not_connectable")));
         }
@@ -3462,18 +3825,25 @@ impl Plugins {
                 }
             }
         }
-        let token = Zeroizing::new(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        let inst_id = uuid::Uuid::new_v4().simple().to_string();
+        #[cfg(unix)]
+        let socket_path = companion::allocate_plugin_socket_path(&self.0.home, &inst_id)?;
+        #[cfg(not(unix))]
+        let socket_path: PathBuf = {
+            return Err(Refused::Rule(
+                501,
+                "channel.v2 Unix socket plugins require Unix".into(),
+            ));
+        };
         let mut vault_fields: Vec<(String, Zeroizing<String>)> =
             Vec::with_capacity(checked.secrets.len() + 1);
-        vault_fields.push((VAULT_HUB_TOKEN_KEY.to_string(), token.clone()));
+        vault_fields.push((
+            VAULT_INSTANCE_MARKER_KEY.to_string(),
+            Zeroizing::new(inst_id.clone()),
+        ));
         for (k, v) in checked.secrets {
             vault_fields.push((k, v));
         }
-        let port = run::free_port()?;
         let vault = self.0.vault.clone();
         let ws = who.ws.clone();
         let me = who.me.clone();
@@ -3486,12 +3856,12 @@ impl Plugins {
         .map_err(|e| Refused::Connection(Box::new(e)))?;
 
         let mut inst = Instance {
-            id: uuid::Uuid::new_v4().simple().to_string(),
+            id: inst_id,
             store: store.into(),
             plugin: plugin.into(),
             ws: who.ws.clone(),
             me: who.me.clone(),
-            port,
+            socket: socket_path.display().to_string(),
             config: checked.plain,
             secret_item: secret_item.clone(),
             connection: None,
@@ -3580,7 +3950,28 @@ impl Plugins {
             .await;
         }
         self.0.runner.ensure(self.spec(&inst));
-        if let Err(why) = self.0.runner.ready(&inst.id, inst.port, READY_WITHIN).await {
+        #[cfg(unix)]
+        let ready_res = {
+            let plugins = self.clone();
+            let inst_id = inst.id.clone();
+            self.0
+                .runner
+                .ready_plugin_with(
+                    &inst.id,
+                    move || plugins.live_plugin_socket(&inst_id),
+                    plugin,
+                    READY_WITHIN,
+                )
+                .await
+        };
+        #[cfg(not(unix))]
+        let ready_res: Result<(), String> =
+            Err("channel.v2 Unix socket plugins require Unix".into());
+        #[cfg(unix)]
+        if let Some(live_sock) = self.live_plugin_socket(&inst.id) {
+            inst.socket = live_sock.display().to_string();
+        }
+        if let Err(why) = ready_res {
             let tail = run::log_tail(&dir, 5);
             if self.drop_instance(&inst.id).await.is_err() {
                 inst.created = 0;
@@ -3596,14 +3987,6 @@ impl Plugins {
                 steve_i18n::t!("hub.plugins.not_started", detail = detail),
             ));
         }
-        let fields: BTreeMap<String, Zeroizing<String>> = [
-            (
-                steve_channels::adapters::ext_ws::URL.to_string(),
-                Zeroizing::new(format!("ws://127.0.0.1:{}/ws", inst.port)),
-            ),
-            (steve_channels::adapters::ext_ws::TOKEN.to_string(), token),
-        ]
-        .into();
         let adapter = match chosen_identity {
             Identity::Self_ => steve_channels::adapters::ext_ws::ADAPTER,
             Identity::Bot => steve_channels::adapters::ext_ws::BOT_ADAPTER,
@@ -3625,7 +4008,18 @@ impl Plugins {
             );
         }
         let conn = match conns
-            .create(who, adapter, &fields, Value::Object(conn_config))
+            .connect(
+                who,
+                adapter,
+                vec![(
+                    steve_channels::adapters::ext_ws::SOCK.to_string(),
+                    Zeroizing::new(inst.socket.clone()),
+                )],
+                Value::Object(conn_config),
+                Vec::new(),
+                None,
+                None,
+            )
             .await
         {
             Ok(c) => c,
@@ -3640,16 +4034,17 @@ impl Plugins {
         };
         // Record the connection binding immediately (both in memory for `on_disconnect` and on
         // disk) before replacing any prior instance for the same account.
-        inst.connection = Some(conn.id.clone());
+        let conn_id = conn.connection_id;
+        inst.connection = Some(conn_id.clone());
         self.record_instance_secret(&inst);
         if let Err(e) = self.write_private_in_tree("instances", &dir.join("instance.json"), &inst) {
             tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");
-            let _ = conns.disconnect_with(who, &conn.id, false).await;
+            let _ = conns.disconnect_with(who, &conn_id, false).await;
             let _ = self.drop_instance(&inst.id).await;
             return Err(e.into());
         }
         // the same account connected again is the same connection: the instance before it goes
-        self.replace_connection_instances(who, &inst.id, &conn.id)
+        self.replace_connection_instances(who, &inst.id, &conn_id)
             .await;
         self.audit(
             &who.ws,
@@ -3659,18 +4054,111 @@ impl Plugins {
                 store: store.to_owned(),
                 version: ver.version.clone(),
                 instance: inst.id.clone(),
-                connection: conn.id.clone(),
+                connection: conn_id.clone(),
             }),
         )
         .await;
-        tracing::info!(store, plugin, connection = %conn.id, "plugin connected");
-        Ok(json!({"instance": inst.id, "connection": conn.id}))
+        tracing::info!(store, plugin, connection = %conn_id, "plugin connected");
+        Ok(json!({"instance": inst.id, "connection": conn_id}))
     }
 
     /// Running `(plugin_id, pid)` pairs across all supervised plugin and companion processes,
     /// for process resource metrics.
     pub fn running_pids(&self) -> Vec<(String, u32)> {
         self.0.runner.running_pids()
+    }
+
+    /// Every supervised child PID currently running or draining in a stop/restart transition
+    /// (for HealthWatch orphan protection).
+    pub fn supervised_pids(&self) -> Vec<u32> {
+        self.0.runner.supervised_pids()
+    }
+
+    /// System vault handle shared by this plugin manager (used by health watch credential audits).
+    pub fn vault(&self) -> steve_modules::vault::Vault {
+        self.0.vault.clone()
+    }
+
+    fn sync_companion_backup_policy(
+        &self,
+        root_subdir: &str,
+        dir: &Path,
+        st: &mut CompanionState,
+        comp: &CompanionSpec,
+    ) {
+        if st.backup_data != comp.backup_data {
+            st.backup_data = comp.backup_data;
+            if let Err(e) = self.write_private_in_tree(
+                root_subdir,
+                &dir.join(companion::COMPANION_STATE_FILE),
+                st,
+            ) {
+                tracing::warn!(
+                    store = %st.store,
+                    plugin = %st.plugin,
+                    companion = %comp.id,
+                    "failed to sync companion backup_data policy to daemon.json: {e}"
+                );
+            }
+        }
+    }
+
+    async fn probe_companions(
+        &self,
+        targets: Vec<CompanionProbeTarget>,
+        timeout: Duration,
+        record_health: bool,
+        log_context: &str,
+    ) -> HashMap<String, u32> {
+        let mut ready_pids = HashMap::new();
+        if targets.is_empty() {
+            return ready_pids;
+        }
+        let results = futures::future::join_all(targets.into_iter().map(|t| async {
+            let this = self.clone();
+            let rid = t.runner_id.clone();
+            let started = Instant::now();
+            let res = self
+                .0
+                .runner
+                .wait_ready_pid_with(
+                    &t.runner_id,
+                    move || {
+                        this.get_companion_endpoint(&rid)
+                            .map(|ep| ep.readiness_probe())
+                    },
+                    timeout,
+                )
+                .await;
+            (t, started.elapsed(), res)
+        }))
+        .await;
+        for (t, elapsed, res) in results {
+            match res {
+                Ok(pid) => {
+                    if record_health {
+                        companion::record_health_seconds(&t.plugin, &t.companion, elapsed);
+                    }
+                    ready_pids.insert(t.runner_id, pid);
+                }
+                Err(why) => {
+                    let tail = run::log_tail_role(&t.dir, Role::Companion, 5);
+                    let detail = if tail.is_empty() {
+                        why
+                    } else {
+                        format!("{why}\n{tail}")
+                    };
+                    tracing::warn!(
+                        store = %t.store,
+                        plugin = %t.plugin,
+                        companion = %t.companion,
+                        scope = companion::scope_code(t.scope),
+                        "{log_context}: {detail}"
+                    );
+                }
+            }
+        }
+        ready_pids
     }
 
     /// Brings the processes in line with the instances and companion daemons on disk:
@@ -3684,18 +4172,9 @@ impl Plugins {
     ///    plugin instances (restarting any running plugin whose HTTP companion crash-restarted
     ///    onto a new ephemeral port).
     pub async fn reconcile(&self, modules: &Modules) {
-        struct ProbeTarget {
-            runner_id: String,
-            store: String,
-            plugin: String,
-            companion: String,
-            scope: CompanionScope,
-            dir: PathBuf,
-        }
-
         // Phase 1: disconnect/orphan cleanup first + stop unneeded shared daemons + non-blocking
         // spawn of configured companions.
-        let probe_targets: Vec<ProbeTarget> = {
+        let probe_targets: Vec<CompanionProbeTarget> = {
             let _g = self.0.change.lock().await;
             let mut active_instances = Vec::new();
             for i in self.instances() {
@@ -3770,19 +4249,25 @@ impl Plugins {
             }
 
             let mut targets = Vec::new();
-            for st in self.shared_daemons() {
+            for mut st in self.shared_daemons() {
                 if st.secret_item.is_none() {
                     self.0.runner.stop(&st.id).await;
                     continue;
                 }
                 if let Some(done) = self.installed(&st.store, &st.plugin)
+                    && done
+                        .current
+                        .version
+                        .unsupported(&done.current.plugin.kind, self.hub_version())
+                        .is_none()
                     && let Some(comp) = done.current.version.companion
                     && comp.scope == CompanionScope::Shared
                 {
                     let ddir = self.daemon_dir(&st.store, &st.plugin);
+                    self.sync_companion_backup_policy("daemons", &ddir, &mut st, &comp);
                     let spec = self.companion_spec(&st, ddir.clone(), &comp, None, None);
                     self.0.runner.ensure(spec);
-                    targets.push(ProbeTarget {
+                    targets.push(CompanionProbeTarget {
                         runner_id: st.id,
                         store: st.store,
                         plugin: st.plugin,
@@ -3797,11 +4282,16 @@ impl Plugins {
 
             for i in &active_instances {
                 if let Some(done) = self.installed(&i.store, &i.plugin)
+                    && done
+                        .current
+                        .version
+                        .unsupported(&done.current.plugin.kind, self.hub_version())
+                        .is_none()
                     && let Some(comp) = done.current.version.companion
                     && comp.scope == CompanionScope::PerInstance
                 {
                     let cdir = self.instance_companion_dir(&i.id);
-                    let Some(cst) = self
+                    let Some(mut cst) = self
                         .companion_state(&cdir)
                         .filter(|s| s.secret_item.is_some())
                     else {
@@ -3812,9 +4302,10 @@ impl Plugins {
                         );
                         continue;
                     };
+                    self.sync_companion_backup_policy("instances", &cdir, &mut cst, &comp);
                     let spec = self.companion_spec(&cst, cdir.clone(), &comp, None, None);
                     self.0.runner.ensure(spec);
-                    targets.push(ProbeTarget {
+                    targets.push(CompanionProbeTarget {
                         runner_id: cst.id,
                         store: i.store.clone(),
                         plugin: i.plugin.clone(),
@@ -3829,49 +4320,14 @@ impl Plugins {
 
         // Phase 2: probe companion readiness OUTSIDE `self.0.change` lock so a hung companion can
         // never starve owner lifecycle actions or block other plugins.
-        let mut ready_pids: HashMap<String, u32> = HashMap::new();
-        if !probe_targets.is_empty() {
-            let results = futures::future::join_all(probe_targets.into_iter().map(|t| async {
-                let this = self.clone();
-                let rid = t.runner_id.clone();
-                let res = self
-                    .0
-                    .runner
-                    .wait_ready_pid_with(
-                        &t.runner_id,
-                        move || {
-                            this.get_companion_endpoint(&rid)
-                                .map(|ep| ep.readiness_probe())
-                        },
-                        RECONCILE_COMPANION_PROBE_TIMEOUT,
-                    )
-                    .await;
-                (t, res)
-            }))
+        let ready_pids = self
+            .probe_companions(
+                probe_targets,
+                RECONCILE_COMPANION_PROBE_TIMEOUT,
+                false,
+                "companion not ready during reconcile; deferring dependent instances",
+            )
             .await;
-            for (t, res) in results {
-                match res {
-                    Ok(pid) => {
-                        ready_pids.insert(t.runner_id, pid);
-                    }
-                    Err(why) => {
-                        let tail = run::log_tail_role(&t.dir, Role::Companion, 5);
-                        let detail = if tail.is_empty() {
-                            why
-                        } else {
-                            format!("{why}\n{tail}")
-                        };
-                        tracing::warn!(
-                            store = %t.store,
-                            plugin = %t.plugin,
-                            companion = %t.companion,
-                            scope = companion::scope_code(t.scope),
-                            "companion not ready during reconcile; deferring dependent instances: {detail}"
-                        );
-                    }
-                }
-            }
-        }
 
         // Phase 3: re-acquire `change` lock, verify each active instance & its companion PID still
         // match, start missing plugins, and restart any running plugin whose HTTP companion
@@ -3882,9 +4338,31 @@ impl Plugins {
                 continue;
             }
             self.record_instance_secret(&i);
-            if let Some(done) = self.installed(&i.store, &i.plugin)
-                && let Some(comp) = done.current.version.companion
+            let Some(done) = self.installed(&i.store, &i.plugin) else {
+                tracing::debug!(
+                    instance = %i.id,
+                    store = %i.store,
+                    plugin = %i.plugin,
+                    "skipping plugin instance start until package is installed or restored"
+                );
+                continue;
+            };
+            if let Some(reason) = done
+                .current
+                .version
+                .unsupported(&done.current.plugin.kind, self.hub_version())
             {
+                tracing::warn!(
+                    instance = %i.id,
+                    store = %i.store,
+                    plugin = %i.plugin,
+                    version = %done.current.version.version,
+                    reason = ?reason,
+                    "skipping plugin instance during reconcile: installed version protocol is unsupported"
+                );
+                continue;
+            }
+            if let Some(comp) = done.current.version.companion {
                 let Some(cstate) = self
                     .companion_state_for_scope(&i, comp.scope)
                     .filter(|s| s.secret_item.is_some())
@@ -3953,6 +4431,450 @@ impl Plugins {
         }
     }
 
+    /// Rehydrates plugin binaries listed in `installed.lock.json` that are absent under
+    /// `plugins/installed/` (e.g. after restoring a backup that intentionally excludes binaries),
+    /// verifying each archive against the locked `current_sha256`, preserving restored instance
+    /// (and opted-in companion) `data/` directories, and restarting restored companions and
+    /// active instances.
+    pub async fn restore_from_lockfile(&self) -> LockRestoreReport {
+        self.restore_from_lockfile_excluding(&BTreeSet::new())
+            .await
+            .0
+    }
+
+    async fn restore_from_lockfile_excluding(
+        &self,
+        skip_permanent: &BTreeSet<(String, String, String, String)>,
+    ) -> (LockRestoreReport, Vec<(String, String, String, String)>) {
+        let mut report = LockRestoreReport::default();
+        let mut new_permanent = Vec::new();
+        for lp in self.missing_locked_plugins() {
+            let key = (
+                lp.store.clone(),
+                lp.id.clone(),
+                lp.current_version.clone(),
+                lp.current_sha256.clone(),
+            );
+            if skip_permanent.contains(&key) {
+                continue;
+            }
+            match self.restore_locked_entry(&lp).await {
+                Ok(true) => {
+                    record_lifecycle_metric(&lp.id, "restore", "ok");
+                    tracing::info!(
+                        store = %lp.store,
+                        plugin = %lp.id,
+                        version = %lp.current_version,
+                        "plugin rehydrated from installed.lock.json"
+                    );
+                    report.restored.push((lp.store, lp.id, lp.current_version));
+                }
+                Ok(false) => {}
+                Err(failure) => {
+                    let err_msg = format!("{:#}", failure.error());
+                    record_lifecycle_metric(&lp.id, "restore", "error");
+                    tracing::warn!(
+                        store = %lp.store,
+                        plugin = %lp.id,
+                        version = %lp.current_version,
+                        transient = failure.is_transient(),
+                        "plugin restore from installed.lock.json failed: {err_msg}"
+                    );
+                    if failure.is_transient() {
+                        report.retryable.push((lp.store.clone(), lp.id.clone()));
+                    } else {
+                        new_permanent.push(key);
+                    }
+                    report.failed.push((lp.store, lp.id, err_msg));
+                }
+            }
+        }
+        (report, new_permanent)
+    }
+
+    async fn prepare_restored_companion(
+        &self,
+        root_subdir: &str,
+        dir: PathBuf,
+        lp: &LockedPlugin,
+        comp: &CompanionSpec,
+        instance_id: Option<&str>,
+        probe_targets: &mut Vec<CompanionProbeTarget>,
+    ) {
+        let st = match self.build_realigned_companion_state(&dir, comp) {
+            Ok(Some(st)) => st,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(
+                    store = %lp.store,
+                    plugin = %lp.id,
+                    companion = %comp.id,
+                    instance = instance_id.unwrap_or(""),
+                    "failed to realign restored companion state: {e:?}"
+                );
+                return;
+            }
+        };
+        if let Err(e) =
+            self.write_private_in_tree(root_subdir, &dir.join(companion::COMPANION_STATE_FILE), &st)
+        {
+            tracing::warn!(
+                store = %lp.store,
+                plugin = %lp.id,
+                companion = %comp.id,
+                instance = instance_id.unwrap_or(""),
+                "failed to persist realigned companion state: {e}"
+            );
+            return;
+        }
+        let spec = self.companion_spec(&st, dir.clone(), comp, None, None);
+        self.0.runner.restart(spec).await;
+        probe_targets.push(CompanionProbeTarget {
+            runner_id: st.id,
+            store: lp.store.clone(),
+            plugin: lp.id.clone(),
+            companion: comp.id.clone(),
+            scope: comp.scope,
+            dir,
+        });
+    }
+
+    async fn restore_locked_entry(
+        &self,
+        lp: &LockedPlugin,
+    ) -> std::result::Result<bool, RestoreFailure> {
+        if !index::id_ok(&lp.store) || !index::id_ok(&lp.id) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "invalid locked plugin identifier {}/{}",
+                lp.store,
+                lp.id
+            )));
+        }
+        if self.installed(&lp.store, &lp.id).is_some() {
+            return Ok(false);
+        }
+
+        // Phase 1 (outside `self.0.change` lock): sync store index if needed, verify metadata/sha256,
+        // fetch bearer, and stage/unpack the verified archive under `&self.0.dir` (same filesystem
+        // as `plugins/installed/`, excluded by backup allowlist).
+        let needs_sync = match self.store(&lp.store) {
+            Ok(rec) => rec
+                .index
+                .as_ref()
+                .and_then(|idx| idx.plugins.iter().find(|p| p.id == lp.id))
+                .and_then(|p| p.version(&lp.current_version))
+                .is_none(),
+            Err(Refused::NotFound(m)) => {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "store {} unavailable: {m}",
+                    lp.store
+                )));
+            }
+            Err(e) => {
+                return Err(RestoreFailure::Transient(
+                    e.into_anyhow()
+                        .context(format!("store {} unavailable", lp.store)),
+                ));
+            }
+        };
+        let sync_err = if needs_sync {
+            match self.sync_one(&lp.store, true).await {
+                Ok(_) => None,
+                Err(e) => Some(e.into_anyhow()),
+            }
+        } else {
+            None
+        };
+        if let Some(other_store) = self.find_plugin_in_other_store(&lp.store, &lp.id) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "plugin {} is already installed from store {}",
+                lp.id,
+                other_store
+            )));
+        }
+
+        let rec = match self.store(&lp.store) {
+            Ok(rec) => rec,
+            Err(Refused::NotFound(m)) => {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "store {} unavailable: {m}",
+                    lp.store
+                )));
+            }
+            Err(e) => {
+                return Err(RestoreFailure::Transient(
+                    e.into_anyhow()
+                        .context(format!("store {} unavailable", lp.store)),
+                ));
+            }
+        };
+        let Some(index) = rec.index.as_ref() else {
+            let reason = sync_err
+                .map(|e| format!("store {} index unavailable: {e:#}", lp.store))
+                .unwrap_or_else(|| format!("store {} index not synced yet", lp.store));
+            return Err(RestoreFailure::Transient(anyhow!(reason)));
+        };
+        let Some(p) = index.plugins.iter().find(|p| p.id == lp.id) else {
+            let err = anyhow!("plugin {} not found in store {}", lp.id, lp.store);
+            return Err(if sync_err.is_some() {
+                RestoreFailure::Transient(err)
+            } else {
+                RestoreFailure::Permanent(err)
+            });
+        };
+        let Some(target_ver) = p.version(&lp.current_version) else {
+            let err = anyhow!(
+                "version {} of {}/{} not found in store index",
+                lp.current_version,
+                lp.store,
+                lp.id
+            );
+            return Err(if sync_err.is_some() {
+                RestoreFailure::Transient(err)
+            } else {
+                RestoreFailure::Permanent(err)
+            });
+        };
+        if let Some(reason) = target_ver.unsupported(&p.kind, self.hub_version()) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "locked {}/{}@{} is unsupported on this Hub ({reason})",
+                lp.store,
+                lp.id,
+                lp.current_version
+            )));
+        }
+        let Some(artifact) = target_ver.artifact(self.target()) else {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "no build for {} of {}/{}@{}",
+                self.target(),
+                lp.store,
+                lp.id,
+                lp.current_version
+            )));
+        };
+        if !artifact.sha256.eq_ignore_ascii_case(&lp.current_sha256) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "locked sha256 mismatch for {}/{}@{}: lockfile has {}, store index has {}",
+                lp.store,
+                lp.id,
+                lp.current_version,
+                lp.current_sha256,
+                artifact.sha256
+            )));
+        }
+        let address =
+            Address::parse(&rec.address).map_err(|e| RestoreFailure::Permanent(anyhow!("{e}")))?;
+        let at = address
+            .artifact_location(&artifact.url)
+            .map_err(|e| RestoreFailure::Permanent(anyhow!("{e}")))?;
+        let bearer = self
+            .store_bearer(&rec)
+            .await
+            .map_err(|e| RestoreFailure::Transient(e.into_anyhow()))?;
+        let dir = self.plugin_dir(&lp.store, &lp.id);
+        let extras = target_ver.extra_executables();
+        let install_args = InstallArgs {
+            address: &address,
+            at: &at,
+            sha256: &lp.current_sha256,
+            expected_size: artifact.size_bytes,
+            bearer: bearer.as_deref().map(String::as_str),
+            plugin_dir: &dir,
+            version: &target_ver.version,
+            entry: &target_ver.entry,
+            extra_executables: &extras,
+            executable: p.is_executable(),
+            check: if p.is_executable() {
+                no_check
+            } else {
+                check_theme
+            },
+        };
+        let staged = install::stage_archive(&self.0.http, &install_args, &self.0.dir)
+            .await
+            .map_err(RestoreFailure::Transient)?;
+
+        // Phase 2 (under `self.0.change` lock): strict TOCTOU identity re-verification, atomic
+        // package commit, `installed.json` + lockfile persistence, and non-blocking companion
+        // realignment/restart. Once committed, errors only warn and never revert `Ok(true)`.
+        let (done, probe_targets) = {
+            let _g = self.0.change.lock().await;
+            if self.installed(&lp.store, &lp.id).is_some() {
+                return Ok(false);
+            }
+            let still_locked = self.lockfile().ok().flatten().is_some_and(|lock| {
+                lock.plugins.iter().any(|cur| {
+                    cur.store == lp.store
+                        && cur.id == lp.id
+                        && cur.current_version == lp.current_version
+                        && cur.current_sha256.eq_ignore_ascii_case(&lp.current_sha256)
+                })
+            });
+            if !still_locked {
+                return Ok(false);
+            }
+            if let Err(Refused::NotFound(m)) = self.store(&lp.store) {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "store {} unavailable: {m}",
+                    lp.store
+                )));
+            }
+            if let Some(other_store) = self.find_plugin_in_other_store(&lp.store, &lp.id) {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "plugin {} is already installed from store {}",
+                    lp.id,
+                    other_store
+                )));
+            }
+
+            install::commit_staged(staged, &dir, &target_ver.version)
+                .map_err(RestoreFailure::Transient)?;
+            let done = Installed {
+                store: lp.store.clone(),
+                current: InstalledVersion {
+                    plugin: p.meta(),
+                    version: target_ver.clone(),
+                    sha256: lp.current_sha256.to_ascii_lowercase(),
+                    installed: lp.installed,
+                },
+                previous: None,
+            };
+            write_json(&dir.join("installed.json"), &done)
+                .map_err(|e| RestoreFailure::Transient(e.into()))?;
+            self.write_lockfile_without(None)
+                .map_err(|e| RestoreFailure::Transient(e.into()))?;
+
+            let active: Vec<Instance> = self
+                .instances()
+                .into_iter()
+                .filter(|i| i.store == lp.store && i.plugin == lp.id && i.connection.is_some())
+                .collect();
+            let Some(comp) = &done.current.version.companion else {
+                for i in &active {
+                    self.record_instance_secret(i);
+                    self.0.runner.restart(self.spec(i)).await;
+                }
+                return Ok(true);
+            };
+
+            let mut probe_targets = Vec::new();
+            match comp.scope {
+                CompanionScope::Shared => {
+                    self.prepare_restored_companion(
+                        "daemons",
+                        self.daemon_dir(&lp.store, &lp.id),
+                        lp,
+                        comp,
+                        None,
+                        &mut probe_targets,
+                    )
+                    .await;
+                }
+                CompanionScope::PerInstance => {
+                    for i in &active {
+                        self.prepare_restored_companion(
+                            "instances",
+                            self.instance_companion_dir(&i.id),
+                            lp,
+                            comp,
+                            Some(&i.id),
+                            &mut probe_targets,
+                        )
+                        .await;
+                    }
+                }
+            }
+            (done, probe_targets)
+        };
+
+        // Phase 3 (outside `self.0.change` lock): probe restored companion readiness concurrently.
+        let ready_pids = self
+            .probe_companions(
+                probe_targets,
+                self.0.upgrade_ready_within,
+                true,
+                "restored companion failed readiness; deferring dependent instances",
+            )
+            .await;
+
+        // Phase 4 (under `self.0.change` lock): re-verify installed identity and start only
+        // dependent instances whose companion proved ready and matches the probed PID.
+        if !ready_pids.is_empty() {
+            let _g = self.0.change.lock().await;
+            if let Some(current) = self.installed(&lp.store, &lp.id)
+                && current.current.version.version == done.current.version.version
+                && let Some(comp) = current.current.version.companion
+            {
+                for i in self.instances() {
+                    if i.store != lp.store || i.plugin != lp.id || i.connection.is_none() {
+                        continue;
+                    }
+                    let Some(cstate) = self
+                        .companion_state_for_scope(&i, comp.scope)
+                        .filter(|s| s.secret_item.is_some())
+                    else {
+                        continue;
+                    };
+                    let Some(&probed_pid) = ready_pids.get(&cstate.id) else {
+                        continue;
+                    };
+                    if !matches!(self.status(&cstate.id), Status::Running { pid } if pid == probed_pid)
+                    {
+                        continue;
+                    }
+                    if self.companion_endpoint_url_for(&cstate).is_none() {
+                        continue;
+                    }
+                    self.record_instance_secret(&i);
+                    self.0.runner.restart(self.spec(&i)).await;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Background lockfile rehydration loop with bounded exponential backoff for transient
+    /// startup outages (runs outside `reconcile` so network retries never delay supervision).
+    async fn run_lock_restore_loop(self, cancel: CancellationToken) {
+        self.run_lock_restore_loop_with(
+            cancel,
+            LOCK_RESTORE_INITIAL_BACKOFF,
+            LOCK_RESTORE_MAX_BACKOFF,
+        )
+        .await;
+    }
+
+    async fn run_lock_restore_loop_with(
+        self,
+        cancel: CancellationToken,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) {
+        let mut backoff = initial_backoff;
+        let mut permanent_failed: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+        loop {
+            if cancel.is_cancelled() || self.missing_locked_plugins().is_empty() {
+                break;
+            }
+            let (report, new_permanent) = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = steve_runtime::round(
+                    "plugins.restore_lock",
+                    self.restore_from_lockfile_excluding(&permanent_failed),
+                ) => res,
+            };
+            permanent_failed.extend(new_permanent);
+            if report.retryable.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = backoff.saturating_mul(2).min(max_backoff);
+        }
+    }
+
     /// The job the Hub runs: reconciles now, whenever a connection changes (`events`, the bus's
     /// `connection` events), and every 20 seconds. Library ETag auto-sync runs in an independent
     /// cancellable background task so slow or unresponsive registries never block disconnect
@@ -3981,6 +4903,11 @@ impl Plugins {
         let sync_token = sync_cancel.clone();
         tokio::spawn(async move {
             sync_plugins.run_store_sync_loop(sync_token).await;
+        });
+        let restore_plugins = self.clone();
+        let restore_token = sync_cancel.clone();
+        tokio::spawn(async move {
+            restore_plugins.run_lock_restore_loop(restore_token).await;
         });
         let mut open = true;
         loop {
@@ -4241,6 +5168,142 @@ fn no_check(_: &Path) -> Result<()> {
 
 fn check_theme(file: &Path) -> Result<()> {
     read_theme(file).map(|_| ())
+}
+
+#[cfg(all(test, unix))]
+mod socket_fallback_tests {
+    use super::*;
+    use steve_modules::vault::keystore::FileKeyStore;
+
+    #[test]
+    fn persist_fallback_socket_updates_instance_json_and_vault_credential() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            steve_store::Store::open(home.path().join("steve.sqlite3"), steve_store::NoPublisher)
+                .unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::seed_workspace_user(
+            &store,
+            "default",
+            "u1",
+            "u1",
+            "Owner",
+            "u1@example.test",
+            "owner",
+        )
+        .unwrap();
+        let vault = steve_modules::vault::Vault::new(
+            store.clone(),
+            Arc::new(FileKeyStore::open(home.path().join("vault-keys")).unwrap()),
+        );
+        vault.init("default", "u1").unwrap();
+        let cred_item = vault
+            .create_credential(
+                "default",
+                "u1",
+                "channel:ext_ws",
+                None,
+                vec![(
+                    steve_channels::adapters::ext_ws::SOCK.to_string(),
+                    Zeroizing::new("/tmp/old-stale.sock".to_string()),
+                )],
+            )
+            .unwrap();
+        let acc_id = store
+            .write(|w| -> steve_store::Result<String> {
+                steve_modules::accounts::service::ensure_seeds(w, "default").unwrap();
+                let me = steve_modules::contacts::service::ensure_base(
+                    w,
+                    &Caller {
+                        ws: "default".into(),
+                        me: "u1".into(),
+                    },
+                )
+                .unwrap();
+                let a = steve_store::Accounts(w).insert(
+                    "default",
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws".into(),
+                        party_id: me.id,
+                        kind: "personal".into(),
+                        handle: "realm:id:u1".into(),
+                        handle_display: "realm:id:u1".into(),
+                        display_name: "u1".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                steve_store::Connections(w).insert(&steve_store::ConnRow {
+                    id: "con_fb_1".into(),
+                    workspace_id: "default".into(),
+                    account_id: a.id.clone(),
+                    adapter: steve_channels::adapters::ext_ws::ADAPTER.into(),
+                    auth: "credential".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec!["msg.receive".into()],
+                    disabled_caps: Vec::new(),
+                    credential_item: Some(cred_item.clone()),
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({}),
+                    last_sync: None,
+                    created_by: "u1".into(),
+                    revision: 1,
+                    created: 1,
+                    updated: 1,
+                })?;
+                Ok(a.id)
+            })
+            .unwrap();
+        let _ = acc_id;
+
+        let plugins = Plugins::new(home.path(), None, store.clone(), vault.clone()).unwrap();
+        let inst = Instance {
+            id: "inst_fb_1".into(),
+            store: "s1".into(),
+            plugin: "p1".into(),
+            ws: "default".into(),
+            me: "u1".into(),
+            socket: "/tmp/old-stale.sock".into(),
+            config: BTreeMap::new(),
+            secret_item: cred_item.clone(),
+            connection: Some("con_fb_1".into()),
+            created: 1,
+        };
+        let dir = plugins.instance_dir(&inst.id);
+        plugins
+            .write_private_in_tree("instances", &dir.join("instance.json"), &inst)
+            .unwrap();
+
+        let new_sock = "/tmp/steve-fallback-new.sock";
+        plugins.persist_fallback_socket(&inst.id, new_sock);
+        plugins.set_plugin_socket(&inst.id, PathBuf::from(new_sock));
+
+        assert_eq!(
+            plugins.instance(&inst.id).unwrap().socket,
+            new_sock,
+            "instance.json must record fallback socket path"
+        );
+        assert_eq!(
+            plugins.live_plugin_socket(&inst.id),
+            Some(PathBuf::from(new_sock)),
+            "live_plugin_socket must reflect fallback path"
+        );
+        let stored_sock = vault
+            .with_credential_unlogged("default", &cred_item, |cred| {
+                cred.text(steve_channels::adapters::ext_ws::SOCK)
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        assert_eq!(
+            stored_sock.as_deref(),
+            Some(new_sock),
+            "Vault credential socket_path must stay synchronized with fallback path"
+        );
+    }
 }
 
 fn connection_exists(modules: &Modules, id: &str) -> Result<bool, steve_store::StoreError> {

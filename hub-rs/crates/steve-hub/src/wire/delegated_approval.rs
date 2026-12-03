@@ -371,27 +371,43 @@ impl DelegatedApprovalWorker {
                     model,
                     created_at: now,
                 };
-                let settle_res = tokio::task::spawn_blocking({
-                    let core = self.core.clone();
-                    let ws = ws.to_owned();
-                    let id = d.id.clone();
-                    let choice = choice.clone();
-                    let text = text.clone();
-                    let record = record.clone();
-                    move || {
-                        core.settle_delegated_decision(
-                            &ws,
-                            &id,
-                            d.revision,
+                let settle_res = match self
+                    .core
+                    .git_before_decision_async(
+                        steve_core::DecisionGitCaller::Delegated {
+                            ws,
                             category,
-                            &choice,
-                            (!text.is_empty()).then_some(text.as_str()),
-                            &record,
-                        )
-                    }
-                })
-                .await
-                .unwrap_or_else(|e| Err(CoreError::Msg(e.to_string())));
+                            confidence_pct: record.confidence_pct,
+                        },
+                        &d.id,
+                        Some(d.revision),
+                        &choice,
+                    )
+                    .await
+                {
+                    Ok(()) => tokio::task::spawn_blocking({
+                        let core = self.core.clone();
+                        let ws = ws.to_owned();
+                        let id = d.id.clone();
+                        let choice = choice.clone();
+                        let text = text.clone();
+                        let record = record.clone();
+                        move || {
+                            core.settle_delegated_decision_after_git(
+                                &ws,
+                                &id,
+                                d.revision,
+                                category,
+                                &choice,
+                                (!text.is_empty()).then_some(text.as_str()),
+                                &record,
+                            )
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(CoreError::Msg(e.to_string()))),
+                    Err(e) => Err(e),
+                };
 
                 match settle_res {
                     Ok(_) => {

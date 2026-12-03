@@ -8,6 +8,7 @@ publish.workspace = true
 testkit = []
 
 [dependencies]
+steve-channel-api = { path = "../steve-channel-api" }
 steve-store-sqlite = { path = "../steve-store-sqlite" }
 steve-types = { path = "../steve-types" }
 steve-node-api = { path = "../steve-node-api" }

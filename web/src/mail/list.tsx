@@ -5,7 +5,7 @@ import { MailIcon, PaperclipIcon, PlusIcon } from "lucide-react"
 import { cn } from "cn"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
-import { Page, Group, Segmented, Empty, ItemNo, StatusDot, go, SearchField, ConnectPrompt } from "@/ui"
+import { Page, Group, Segmented, Empty, ItemNo, StatusDot, go, replaceRoute, SearchField, ConnectPrompt } from "@/ui"
 import { Select } from "@/view-shared"
 import { tm } from "@/store"
 import { partyActor } from "@/actor"
@@ -19,7 +19,7 @@ const isView = (v: string | null): v is MailView => !!v && VIEWS.some(([x]) => x
 /** keep the view, mailbox and search in the address, so back from a thread lands on the same list */
 const remember = (p: { view: MailView; account: string; q: string }) => {
   const s = new URLSearchParams(); if (p.view !== "needs_reply") s.set("view", p.view); if (p.account) s.set("account", p.account); if (p.q) s.set("q", p.q)
-  const h = "#/mail" + (s.toString() ? "?" + s : ""); if (location.hash !== h) history.replaceState(null, "", location.pathname + h)
+  const h = "#/mail" + (s.toString() ? "?" + s : ""); if (location.hash !== h) replaceRoute(h, { notify: false })
 }
 
 export function MailView() {

@@ -25,7 +25,8 @@ import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
-import { chatLive, updateChat } from "./data/live"
+import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
+import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
 import { itemDisplayStatusOf, itemState } from "./item-state"
 
 /* ───────── view types (from the prototype) ───────── */
@@ -858,7 +859,7 @@ function onHub(e: HubEvent) {
   if (e.type === "stream.reset" || e.type === "stream.gap") {
     // The research deltas are not replayed. Keep recorded results, but forget which call was active.
     forgetResearchActivity(); emit()
-    if (e.type === "stream.reset") { resetTranscripts(); resetViews(); updateChat({}); void resync(); return }
+    if (e.type === "stream.reset") { resetTranscripts(); resetViews(); updateChat({}); clearAllSpaceLive(); void resync(); return }
   }
   /* Live transcript frames are caught up through the event read API. */
   if (e.type === "stream.gap") {
@@ -935,6 +936,10 @@ function onHub(e: HubEvent) {
   if (e.type === "release.hold") { st.hold = e.hold as RHold | null; emit(); return }
   if (e.type === "local_node.updating") { st.localNodeUpdating = e.updating as RLocalNodeUpdating | null; emit(); return }
   if (e.type === "steve.draft") {
+    if (isChannelLiveSpace(e.space)) {
+      setSpaceLive(e.space, reduceSpaceLiveState(spaceLive(e.space), e, Date.now()))
+      return
+    }
     const cur = chatLive(), { draft } = cur
     if (nextDraft || draft?.mid !== e.mid) priorDraftReplies = new Set(messageViews().map(msgOfView).filter((m) => m.k === "steve" && m.origin === e.mid).map((m) => m.id!))
     nextDraft = false
@@ -947,6 +952,10 @@ function onHub(e: HubEvent) {
     return
   }
   if (e.type === "steve.tool") {
+    if (isChannelLiveSpace(e.space)) {
+      setSpaceLive(e.space, reduceSpaceLiveState(spaceLive(e.space), e, Date.now()))
+      return
+    }
     if (!hasCompletedResearchRun(e.run)) {
       const cur = chatLive()
       const nextLive = researchEvent(cur.live, e)
@@ -959,6 +968,10 @@ function onHub(e: HubEvent) {
     return
   }
   if (e.type === "steve.progress") {
+    if (isChannelLiveSpace(e.space)) {
+      setSpaceLive(e.space, reduceSpaceLiveState(spaceLive(e.space), e, Date.now()))
+      return
+    }
     if (!hasCompletedResearchRun(e.run)) {
       const cur = chatLive()
       const nextLive = researchProgressEvent(cur.live, e)
@@ -971,6 +984,22 @@ function onHub(e: HubEvent) {
     return
   }
   if (e.type === "steve.thinking") {
+    if (isChannelLiveSpace(e.space)) {
+      const spaceKey = e.space
+      const next = reduceSpaceLiveState(spaceLive(spaceKey), e, Date.now())
+      setSpaceLive(spaceKey, next)
+      if (!e.on) {
+        const { draft, live } = next, scope = scopeKey()
+        setTimeout(() => {
+          if (scope !== scopeKey()) return
+          const current = spaceLive(spaceKey)
+          if (!current.thinking && current.draft === draft && current.live === live) {
+            setSpaceLive(spaceKey, EMPTY_SPACE_LIVE)
+          }
+        }, SPACE_LIVE_CLEAR_DELAY_MS)
+      }
+      return
+    }
     const cur = chatLive(), now = Date.now()
     if (e.on && !cur.thinking) nextDraft = true
     const staleLive = e.on && !cur.thinking && cur.live != null && (
@@ -1363,6 +1392,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   party_merge: ["merge", "not_same"],
   release: ["no"],
   no_executor: ["assign_bot", "confirm_proposal", "later"],
+  health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
 }
@@ -1678,7 +1708,7 @@ export function setBotWorkspaces(k: string, ids: string[]) { void shellCall(api.
 
 /* ───────── actions: workspaces and projects ───────── */
 export async function switchWorkspace(id: string) {
-  try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
+  try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
 }
 export async function newWorkspace(name: string, description: string, item_prefix?: string) { const w = await call(api.newWs({ name, description, item_prefix })); if (w) await switchWorkspace(w.id) }
 export async function newProject(p: { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }

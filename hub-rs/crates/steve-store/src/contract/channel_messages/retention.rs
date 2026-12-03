@@ -30,8 +30,13 @@ pub fn clear_purged_attachments(w: &mut W<'_>) -> Result<()> {
         Query::update()
             .table("chan_messages")
             .value("attachments", "[]")
+            .value("content_json", Option::<String>::None)
             .and_where(Expr::col("purged").is_not_null())
-            .and_where(Expr::col("attachments").ne("[]")),
+            .and_where(
+                Expr::col("attachments")
+                    .ne("[]")
+                    .or(Expr::col("content_json").is_not_null()),
+            ),
     )?;
     Ok(())
 }
@@ -49,6 +54,7 @@ pub fn purge_before(w: &mut W<'_>, ws: &str, cutoff: i64, now: i64, limit: u64) 
         Query::update()
             .table("chan_messages")
             .value("text", Option::<String>::None)
+            .value("content_json", Option::<String>::None)
             .value("attachments", "[]")
             .value("purged", now)
             .and_where(Expr::col("id").in_subquery(due)),

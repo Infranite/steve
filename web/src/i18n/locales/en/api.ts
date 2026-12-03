@@ -155,6 +155,7 @@ export default {
   },
   memKind: {
     fact: "Fact",
+    decision: "Decision",
     preference: "Preference",
     rule: "Rule",
     event: "Event",

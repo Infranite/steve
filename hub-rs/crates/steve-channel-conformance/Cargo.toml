@@ -1,0 +1,16 @@
+[package]
+name = "steve-channel-conformance"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Standalone capability-grouped conformance suite and CLI runner for certifying channel.v2 plugins and remote gateways."
+
+[dependencies]
+async-trait = "=0.1.92"
+hex = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+sha2 = "=0.11.1"
+steve-channel-api = { path = "../steve-channel-api" }
+steve-channel-wire = { path = "../steve-channel-wire" }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }

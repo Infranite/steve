@@ -7,7 +7,7 @@ description = "Channels, external personas and the Feishu adapter"
 
 [features]
 # In-process fake of the Feishu open platform for tests; never used in the Hub binary.
-fake = ["axum/ws", "steve-runtime/testkit"]
+fake = ["axum/ws", "steve-runtime/testkit", "steve-channel-wire/ws-server"]
 
 [[bin]]
 name = "steve-fake-feishu"
@@ -29,6 +29,8 @@ required-features = ["fake"]
 [dependencies]
 # Plugin calls and inbound backlog, measured at the session; the Hub installs the recorder.
 metrics = "=0.24.6"
+steve-channel-api = { path = "../steve-channel-api" }
+steve-channel-wire = { path = "../steve-channel-wire" }
 steve-runtime = { path = "../steve-runtime", features = ["cache"] }
 steve-types = { path = "../steve-types" }
 aes = "=0.9.3"
@@ -60,8 +62,6 @@ steve-work-api = { path = "../steve-work-api" }
 async-trait = "=0.1.92"
 url = "=2.5.8"
 zeroize = "=1.9.1"
-# The external channel (`ext_ws`): the dialer's URL parser, TLS pins and webpki trust.
-steve-node-wire = { path = "../steve-node-wire" }
 axum = "=0.8.9"
 
 # C1 spaces and messages: the inbound pipeline writes its own tables and hands events to S1.
@@ -80,6 +80,8 @@ steve-i18n = { path = "../steve-i18n" }
 rust-i18n = "=4.2.4"
 
 [dev-dependencies]
+steve-channel-conformance = { path = "../steve-channel-conformance" }
+steve-channel-wire = { path = "../steve-channel-wire", features = ["ws-server"] }
 steve-flow = { path = "../steve-flow", features = ["testkit"] }
 steve-store-sqlite = { path = "../steve-store-sqlite" }
 steve-runtime = { path = "../steve-runtime", features = ["due-contract", "testkit"] }

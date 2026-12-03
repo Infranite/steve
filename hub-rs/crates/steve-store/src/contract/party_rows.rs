@@ -380,15 +380,80 @@ impl Contacts<'_, W<'_>> {
         Ok(())
     }
 
+    /// Validates an organization email domain (RFC 1035 length/label bounds, ASCII `[a-z0-9.-]`,
+    /// at least two labels, no leading/trailing hyphens or empty labels).
+    pub fn is_valid_domain(raw: &str) -> bool {
+        const MAX_DOMAIN_LEN: usize = 253;
+        const MAX_LABEL_LEN: usize = 63;
+
+        let d = raw.trim();
+        if d.is_empty() || d.len() > MAX_DOMAIN_LEN || !d.contains('.') {
+            return false;
+        }
+        let mut label_count = 0usize;
+        for label in d.split('.') {
+            if label.is_empty() || label.len() > MAX_LABEL_LEN {
+                return false;
+            }
+            if label.starts_with('-') || label.ends_with('-') {
+                return false;
+            }
+            if !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return false;
+            }
+            label_count += 1;
+        }
+        label_count >= 2
+    }
+
     pub fn set_domains(&mut self, ws: &str, org: &str, domains: &[String]) -> Result<()> {
-        self.0.exec(
-            Query::delete()
-                .from_table("org_domains")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("org_id").eq(org)),
-        )?;
+        // Normalize, deduplicate, and validate every domain BEFORE touching the database so
+        // malformed inputs or cross-org conflicts never wipe existing rows or abort Postgres
+        // transactions with unique-constraint violations.
+        let mut clean: Vec<String> = Vec::with_capacity(domains.len());
+        for raw in domains {
+            let d = raw.trim().to_ascii_lowercase();
+            if !Self::is_valid_domain(&d) {
+                return Err(crate::StoreError::Rejected(format!(
+                    "invalid org domain: {d}"
+                )));
+            }
+            if !clean.iter().any(|existing| existing == &d) {
+                clean.push(d);
+            }
+        }
+
+        for domain in &clean {
+            if let Some(owner) = self.domain_owner(ws, domain)?
+                && owner != org
+            {
+                return Err(crate::StoreError::Conflict(format!(
+                    "org domain '{domain}' is already owned by '{owner}'"
+                )));
+            }
+        }
+
+        let existing = self.domains(ws, org)?;
+        for old in &existing {
+            if !clean.iter().any(|d| d == old) {
+                self.0.exec(
+                    Query::delete()
+                        .from_table("org_domains")
+                        .and_where(Expr::col("workspace_id").eq(ws))
+                        .and_where(Expr::col("org_id").eq(org))
+                        .and_where(Expr::col("domain").eq(old.as_str())),
+                )?;
+            }
+        }
+
         let at = now();
-        for (index, domain) in domains.iter().enumerate() {
+        for (index, domain) in clean.iter().enumerate() {
+            if existing.iter().any(|e| e == domain) {
+                continue;
+            }
             self.0.exec(
                 Query::insert()
                     .into_table("org_domains")

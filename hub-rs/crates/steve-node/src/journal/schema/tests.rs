@@ -83,6 +83,7 @@ fn migrate(c: &mut Connection) {
         used: 0,
         limit: u64::MAX,
         appended: Cell::new(0),
+        proc_registry_ops: Default::default(),
     };
     t.initialize(3).unwrap();
     t.sql.commit().unwrap();

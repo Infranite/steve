@@ -298,3 +298,122 @@ fn offline_backup_does_not_migrate_the_source_database() {
     assert_eq!(receipt.purpose, BackupPurpose::PreUpgrade);
     assert_eq!(fs::read(db(h)).unwrap(), before);
 }
+
+#[test]
+fn plugin_manifests_and_private_data_are_backed_up_and_restored_without_binaries_logs_or_gateway_data()
+ {
+    let home = home();
+    let h = home.path();
+    for part in [
+        "plugins/installed/local/demo/0.1.0",
+        "plugins/instances/i1/data",
+        "plugins/instances/i1/companion/data",
+        "plugins/instances/i2/data",
+        "plugins/instances/i2/companion/data",
+        "plugins/daemons/local/stateful/data",
+        "plugins/daemons/local/gateway/data",
+    ] {
+        fs::create_dir_all(h.join(part)).unwrap();
+    }
+    for (path, body) in [
+        (
+            "plugins/installed.lock.json",
+            r#"{"format":2,"plugins":[]}"#,
+        ),
+        ("plugins/stores.json", "[]"),
+        ("plugins/installed/local/demo/0.1.0/demo-bin", "demo-bin"),
+        ("plugins/instances/i1/instance.json", r#"{"id":"i1"}"#),
+        ("plugins/instances/i1/data/cursor.json", "cursor-1"),
+        ("plugins/instances/i1/plugin.log", "plugin-log-1"),
+        (
+            "plugins/instances/i1/companion/daemon.json",
+            r#"{"id":"c1","backup_data":true}"#,
+        ),
+        (
+            "plugins/instances/i1/companion/data/comp.state",
+            "stateful-comp-data",
+        ),
+        ("plugins/instances/i1/companion/companion.log", "comp-log-1"),
+        ("plugins/instances/i2/instance.json", r#"{"id":"i2"}"#),
+        ("plugins/instances/i2/data/cursor.json", "cursor-2"),
+        (
+            "plugins/instances/i2/companion/daemon.json",
+            r#"{"id":"c2","backup_data":false}"#,
+        ),
+        (
+            "plugins/instances/i2/companion/data/gw-cache.bin",
+            "refetchable-gateway-cache",
+        ),
+        (
+            "plugins/daemons/local/stateful/daemon.json",
+            r#"{"id":"shared-stateful","backup_data":true}"#,
+        ),
+        (
+            "plugins/daemons/local/stateful/data/state.bin",
+            "shared-stateful-data",
+        ),
+        ("plugins/daemons/local/stateful/companion.log", "shared-log"),
+        // Default gateway companion (`backup_data` omitted -> false): config metadata backed up,
+        // `data/**` excluded so upstream-refetchable cache never enters backups.
+        (
+            "plugins/daemons/local/gateway/daemon.json",
+            r#"{"id":"shared-gateway"}"#,
+        ),
+        (
+            "plugins/daemons/local/gateway/data/upstream-cache.bin",
+            "refetchable-gateway-data",
+        ),
+        ("plugins/daemons/local/gateway/companion.log", "gw-log"),
+    ] {
+        fs::write(h.join(path), body).unwrap();
+    }
+
+    for purpose in [
+        BackupPurpose::Diagnostic,
+        BackupPurpose::PreUpgrade,
+        BackupPurpose::Manual,
+    ] {
+        let receipt = copy(h, purpose);
+        let target = tempfile::tempdir_in("/tmp").unwrap();
+        let mut restore_cmd = command(h);
+        restore_cmd
+            .args(["restore", receipt.snapshot_id.as_str(), "--to"])
+            .arg(target.path());
+        let path = PathBuf::from(success(run_bounded(restore_cmd, "restore --to")).trim());
+        let state = purpose != BackupPurpose::Diagnostic;
+        let all = purpose == BackupPurpose::Manual;
+        assert_eq!(
+            path.join("files/plugins/installed.lock.json").is_file(),
+            state
+        );
+        assert_eq!(path.join("files/plugins/stores.json").is_file(), state);
+        for rel in [
+            "files/plugins/instances/i1/instance.json",
+            "files/plugins/instances/i1/data/cursor.json",
+            "files/plugins/instances/i1/companion/daemon.json",
+            "files/plugins/instances/i1/companion/data/comp.state",
+            "files/plugins/instances/i2/instance.json",
+            "files/plugins/instances/i2/data/cursor.json",
+            "files/plugins/instances/i2/companion/daemon.json",
+            "files/plugins/daemons/local/stateful/daemon.json",
+            "files/plugins/daemons/local/stateful/data/state.bin",
+            "files/plugins/daemons/local/gateway/daemon.json",
+        ] {
+            assert_eq!(path.join(rel).is_file(), all, "{purpose:?} {rel}");
+        }
+        for excluded in [
+            "plugins/installed",
+            "plugins/instances/i1/plugin.log",
+            "plugins/instances/i1/companion/companion.log",
+            "plugins/instances/i2/companion/data",
+            "plugins/daemons/local/stateful/companion.log",
+            "plugins/daemons/local/gateway/data",
+            "plugins/daemons/local/gateway/companion.log",
+        ] {
+            assert!(
+                !path.join("files").join(excluded).exists(),
+                "{purpose:?} expected {excluded} excluded"
+            );
+        }
+    }
+}

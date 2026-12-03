@@ -1,6 +1,7 @@
-//! Loopback-only acceptance fixture: real accounts/connection HTTP routes and ext_ws adapter,
-//! isolated SQLite/vault, fake channel service. Fixture writes bypass the UI's normal approval
-//! flow deliberately to exercise the final adapter boundary. Never use real account credentials.
+//! Loopback-only acceptance fixture: real accounts/connection HTTP routes and `channel.v2`
+//! `ext_ws` adapter, isolated SQLite/vault, fake `channel.v2` WebSocket service. Fixture writes
+//! bypass the UI's normal approval flow deliberately to exercise the final adapter boundary.
+//! Never use real account credentials.
 use axum::{
     Extension, Json, Router,
     extract::Path,
@@ -8,11 +9,15 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
+use steve_channel_api::{
+    ActorOrigin, MessageContent, PrincipalRef, RemoteSpaceId, TimestampMs, WritePolicy,
+};
+use steve_channel_wire::{DEFAULT_TEST_WS_TOKEN, WsChannelServer};
 use steve_channels::{
     Channels,
     adapters::ext_ws::{self, ExtWs, ExtWsHook},
     channel::{ActAsUser, ActTarget, MessageRef, OutContent, ReactionKind, SendKey},
-    fake::ext_ws::{FakeExtWs, TOKEN},
+    fake::v2::{CapabilityProfile, DEFAULT_GROUP_SPACE, FakeChannelDriver},
     history::HistoryRead,
     lifecycle::ConnectionRuntime,
 };
@@ -31,7 +36,8 @@ use zeroize::Zeroizing;
 struct Fixture {
     env: TestEnv,
     _keys: tempfile::TempDir,
-    fake: FakeExtWs,
+    _server: WsChannelServer,
+    fake: Arc<FakeChannelDriver>,
     ext: Arc<ExtWs>,
     conns: Connections,
     conn: String,
@@ -41,34 +47,35 @@ type F = Extension<Arc<Fixture>>;
 async fn state(Extension(f): F) -> Json<Value> {
     let conn = f.conns.get(&caller(WS, ME), &f.conn).unwrap();
     let inbound = steve_store::testkit::channels::inbound_history(f.env.store()).unwrap();
-    Json(
-        json!({"connection":conn,"writes":f.fake.with(|w|w.writes.clone()),
-        "write_calls":f.fake.with(|w|w.log.iter().filter(|(m,_)|m.starts_with("messages.") && m != "messages.history" && m != "messages.get" || m.starts_with("reactions.") || m == "connector.call").cloned().collect::<Vec<_>>()),
-        "acked":f.fake.acked(),"inbound":inbound,"now":f.env.clock.now()}),
-    )
+    let sent = f.fake.sent_messages().len();
+    Json(json!({
+        "connection": conn,
+        "sent_count": sent,
+        "acked": f.fake.acked_seq(),
+        "inbound": inbound,
+        "now": f.env.clock.now()
+    }))
 }
 
 async fn policy(Extension(f): F, Json(body): Json<Value>) -> Json<Value> {
-    let policy = body["policy"].as_str().unwrap_or("allowed");
-    assert!(["allowed", "restricted", "forbidden"].contains(&policy));
-    f.fake.with(|w| {
-        w.write_policy = policy.into();
-        if body["target_blocked"] == true {
-            w.forbidden_targets.insert("fixture-chat".into());
-        } else {
-            w.forbidden_targets.remove("fixture-chat");
-        }
-    });
-    f.fake.notify(
-        "session.status",
-        json!({"status":"ok","write_policy":policy}),
-    );
-    Json(json!({"policy":policy,"target_blocked":body["target_blocked"] == true}))
+    let policy_str = body["policy"].as_str().unwrap_or("allowed");
+    let wp = match policy_str {
+        "restricted" => WritePolicy::Restricted,
+        "forbidden" => WritePolicy::Forbidden,
+        _ => WritePolicy::Allowed,
+    };
+    f.fake.set_write_policy(wp);
+    if body["target_blocked"] == true {
+        f.fake.forbid_space(DEFAULT_GROUP_SPACE);
+    } else {
+        f.fake.unforbid_space(DEFAULT_GROUP_SPACE);
+    }
+    Json(json!({"policy": policy_str, "target_blocked": body["target_blocked"] == true}))
 }
 
 async fn write(Extension(f): F, Path(method): Path<String>) -> Json<Value> {
     let cx = f.conns.cx(WS, &f.conn).unwrap();
-    let target = MessageRef::platform("fixture-chat", "m_target");
+    let target = MessageRef::platform(DEFAULT_GROUP_SPACE, "m_target");
     let key = SendKey(steve_store::uid("manual"));
     let result = match method.as_str() {
         "send" => f
@@ -76,7 +83,7 @@ async fn write(Extension(f): F, Path(method): Path<String>) -> Json<Value> {
             .send(
                 &cx,
                 &ActTarget::Space {
-                    ext_id: "fixture-chat".into(),
+                    ext_id: DEFAULT_GROUP_SPACE.into(),
                 },
                 &OutContent::text("explicit fixture send"),
                 &key,
@@ -103,49 +110,50 @@ async fn write(Extension(f): F, Path(method): Path<String>) -> Json<Value> {
             .await
             .map(|_| ()),
         "remove" => f.ext.remove_reaction(&cx, &target, "r_target").await,
-        _ => return Json(json!({"ok":false,"error":"unknown fixture operation"})),
+        _ => return Json(json!({"ok": false, "error": "unknown fixture operation"})),
     };
     Json(match result {
-        Ok(()) => json!({"ok":true}),
-        Err(e) => json!({"ok":false,"error":e.to_string()}),
+        Ok(()) => json!({"ok": true}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
     })
 }
 
 async fn read(Extension(f): F) -> Json<Value> {
     let cx = f.conns.cx(WS, &f.conn).unwrap();
+    let now = f.env.clock.now();
     let result = f
         .ext
-        .read(&cx, "fixture-chat", 0, f.env.clock.now(), 10)
+        .read(&cx, DEFAULT_GROUP_SPACE, now - 3_600_000, now, 10)
         .await;
-    Json(json!({"ok":result.is_ok()}))
+    Json(json!({"ok": result.is_ok()}))
 }
 
 async fn message(Extension(f): F) -> Json<Value> {
-    // Written before the next switch enable, arriving later through the running subscription.
-    let seq = f.fake.push_message(steve_channels::fake::ext_ws::message(
-        "fixture-chat",
-        &steve_store::uid("old"),
-        "u_other",
-        "old message before enabling",
-        f.env.clock.now() - 3 * 60_000,
-    ));
-    Json(json!({"seq":seq}))
+    let _loc = f.fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human("u_other", "Other"),
+        ActorOrigin::Peer,
+        MessageContent::plain("old message before enabling"),
+        None,
+        None,
+    );
+    Json(json!({"ok": true, "at": TimestampMs::new(f.env.clock.now()).as_i64()}))
 }
 
 async fn advance(Extension(f): F) -> Json<Value> {
     f.env.clock.advance(5 * 60_000);
-    Json(json!({"now":f.env.clock.now()}))
+    Json(json!({"now": f.env.clock.now()}))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let fake = FakeExtWs::start().await?;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone()).await?;
     let setup = FlowSetup::new(Arc::new(FakeCore::default()));
     let env = TestEnv::new(|r| {
         setup.register(r);
         connections::register(r);
     });
-    fake.with(|w| w.now = Some(env.clock.now()));
     env.store().write(|w| ensure_seeds(w, WS))?;
     env.store().write(|w| {
         steve_store::Systems(w).upsert_declared(
@@ -176,8 +184,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .decl(ext_ws::decl())
         .build();
     let mut fields = BTreeMap::new();
-    fields.insert(ext_ws::URL.into(), Zeroizing::new(fake.url()));
-    fields.insert(ext_ws::TOKEN.into(), Zeroizing::new(TOKEN.into()));
+    fields.insert(ext_ws::URL.into(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.into(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.into()),
+    );
     let conn = conns
         .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
         .await?
@@ -201,6 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Arc::new(Fixture {
         env,
         _keys: keys,
+        _server: server,
         fake,
         ext,
         conns: conns.clone(),

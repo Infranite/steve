@@ -648,4 +648,493 @@ fn stale_no_git_result_from_prior_cwd_is_not_reused_after_worktree_attaches() {
     assert_eq!(Some(&frozen), probe.fingerprint_dir(&wt).as_ref());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_node_git_before_does_not_hold_core_lock_and_bounds_wait() {
+    use std::time::Instant;
+
+    struct HangingGit {
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl NodeGit for HangingGit {
+        fn on_node(&self, _item: &str) -> bool {
+            true
+        }
+        async fn facts(&self, _item: &str, _q: Ask) -> ApiResult<GitFacts> {
+            self.entered.notify_waiters();
+            std::future::pending().await
+        }
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &GitFacts,
+            _action: GitAction,
+        ) -> Applied {
+            std::future::pending().await
+        }
+    }
+
+    let k = Kit::new();
+    let port = Arc::new(HangingGit {
+        entered: tokio::sync::Notify::new(),
+    });
+    k.core.set_node_git(port.clone());
+    let timeout = Duration::from_millis(180);
+    k.core.set_rpc_timeouts(timeout, timeout, timeout);
+
+    let i = k.item("run", "挂起 git 采集超时回归", None);
+    let entered = port.entered.notified();
+    let core = k.core.clone();
+    let item_id = i.clone();
+    let started = Instant::now();
+    let task = tokio::spawn(async move { core.git_before_async(&item_id).await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("git_before_async entered NodeGit::facts");
+
+    // Core::lock must stay free while NodeGit::facts hangs.
+    let lock_start = Instant::now();
+    {
+        let tx = k.core.tx();
+        assert!(tx.db().item(&i).unwrap().is_some());
+    }
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled during hung git_before_async"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("git_before_async must respect git_gather_timeout, not 180s rebase deadline")
+        .expect("task ok");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "git_before_async took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_before_async_clears_running_slot_when_future_is_cancelled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelOnceGit {
+        hang: AtomicBool,
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl NodeGit for CancelOnceGit {
+        fn on_node(&self, _item: &str) -> bool {
+            true
+        }
+        async fn facts(&self, _item: &str, _q: Ask) -> ApiResult<GitFacts> {
+            if self.hang.load(Ordering::SeqCst) {
+                self.entered.notify_waiters();
+                std::future::pending().await
+            }
+            Ok(GitFacts {
+                revision: steve_node_api::Revision::new("rev1").unwrap(),
+                head: "abc1234".into(),
+                branch: Some("steve/cancel".into()),
+                dirty: false,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![],
+            })
+        }
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &GitFacts,
+            _action: GitAction,
+        ) -> Applied {
+            Applied::Unknown("unused".into())
+        }
+    }
+
+    let k = Kit::new();
+    let port = Arc::new(CancelOnceGit {
+        hang: AtomicBool::new(true),
+        entered: tokio::sync::Notify::new(),
+    });
+    k.core.set_node_git(port.clone());
+
+    let i = k.item("run", "取消 git_before_async 释放 running 槽", None);
+    let entered = port.entered.notified();
+    let core = k.core.clone();
+    let item_id = i.clone();
+    let task = tokio::spawn(async move { core.git_before_async(&item_id).await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("git_before_async entered NodeGit::facts");
+    assert!(
+        k.core.tx().git_running(&i),
+        "expected running slot while RPC is in flight"
+    );
+
+    // Abort the in-flight Future mid-await: Drop guard must clear `running` promptly.
+    task.abort();
+    let _ = task.await;
+    steve_runtime::testkit::eventually_sync("running slot cleared after cancellation", || {
+        !k.core.tx().git_running(&i)
+    })
+    .await;
+
+    // A subsequent gather succeeds immediately instead of being wedged for 5 minutes.
+    port.hang.store(false, Ordering::SeqCst);
+    k.core.git_before_async(&i).await;
+    let tx = k.core.tx();
+    assert!(!tx.git_running(&i));
+    assert!(tx.git_fresh(&i));
+}
+
+struct CountingGit {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingGit {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl NodeGit for CountingGit {
+    fn on_node(&self, _item: &str) -> bool {
+        true
+    }
+    async fn facts(&self, _item: &str, _q: Ask) -> ApiResult<GitFacts> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(GitFacts {
+            revision: steve_node_api::Revision::new("rev1").unwrap(),
+            head: "abc1234".into(),
+            branch: Some("steve/decision".into()),
+            dirty: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![],
+        })
+    }
+    async fn apply(
+        &self,
+        _item: &str,
+        _operation: &str,
+        _subject: &str,
+        _on: &GitFacts,
+        _action: GitAction,
+    ) -> Applied {
+        Applied::Unknown("unused".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_before_decision_async_skips_cross_workspace_stale_and_invalid_requests() {
+    let k = Kit::new();
+    let port = CountingGit::new();
+    k.core.set_node_git(port.clone());
+
+    let i = k.item("run", "决断前校验工作区与版本", None);
+    let did = k.decision(&i, None, "accept", "item", &["pass", "rework"]);
+    let d = k.db().decision(&did).unwrap().unwrap();
+    let other_caller = steve_modules::Caller {
+        ws: "ws_other".into(),
+        me: "me".into(),
+    };
+    let owner_caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+
+    // Wrong workspace -> must not touch Node.
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::User(&other_caller),
+            &d.id,
+            Some(d.revision),
+            "pass",
+        )
+        .await
+        .expect("cross-workspace request returns Ok(()) without RPC");
+    assert_eq!(port.count(), 0);
+
+    // Stale revision -> must not touch Node.
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::User(&owner_caller),
+            &d.id,
+            Some(d.revision + 1),
+            "pass",
+        )
+        .await
+        .expect("stale revision skips without RPC");
+    assert_eq!(port.count(), 0);
+
+    // Invalid choice -> must not touch Node.
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::User(&owner_caller),
+            &d.id,
+            Some(d.revision),
+            "bogus",
+        )
+        .await
+        .expect("invalid choice skips without RPC");
+    assert_eq!(port.count(), 0);
+
+    // Valid open decision in the caller's workspace -> gathers once.
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::User(&owner_caller),
+            &d.id,
+            Some(d.revision),
+            "pass",
+        )
+        .await
+        .expect("valid owner request gathers once");
+    assert_eq!(port.count(), 1);
+
+    // Once resolved, repeated calls must not touch Node.
+    k.core
+        .store()
+        .store()
+        .write(|w| {
+            let mut rows = steve_store::DecisionRows(w);
+            rows.apply(
+                &d,
+                steve_store::decision_repo::DecisionChange::Resolve,
+                &json!({"choice": "pass"}),
+                None,
+            )
+        })
+        .unwrap();
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::User(&owner_caller),
+            &d.id,
+            None,
+            "pass",
+        )
+        .await
+        .expect("resolved decision skips without RPC");
+    assert_eq!(port.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_before_decision_async_enforces_release_owner_and_delegated_gates() {
+    let k = Kit::new();
+    let port = CountingGit::new();
+    k.core.set_node_git(port.clone());
+
+    let i = k.item("run", "发布与委派审批前置权限门禁", None);
+    let s = k.session(&i, "idle");
+    let release_did = k.release_decision(&i, Some(&s), "steve/rel");
+    let release_d = k.db().decision(&release_did).unwrap().unwrap();
+    let accept_did = k.decision(&i, Some(&s), "accept", "item", &["pass", "rework"]);
+    let accept_d = k.db().decision(&accept_did).unwrap().unwrap();
+
+    let guest_id = steve_store::testkit::hub::api::seed_member_session(
+        k.db().store(),
+        "sub_guest_git",
+        "Guest",
+        &[WS],
+        "tok_guest_git",
+    )
+    .unwrap();
+    let guest_caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: guest_id,
+    };
+    let svc_caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "svc:bot".into(),
+    };
+    steve_store::testkit::hub::api::seed_principal_session(
+        k.db().store(),
+        &svc_caller.me,
+        "sub_svc_git",
+        "SvcBot",
+        "owner",
+        WS,
+        "owner",
+        "tok_svc_git",
+    )
+    .unwrap();
+    let ws_only_owner_caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "ws_only_owner_git".into(),
+    };
+    steve_store::testkit::hub::api::seed_principal_session(
+        k.db().store(),
+        &ws_only_owner_caller.me,
+        "sub_ws_owner_git",
+        "WsOnlyOwner",
+        "member",
+        WS,
+        "owner",
+        "tok_ws_owner_git",
+    )
+    .unwrap();
+    let spoofed_delegated = steve_modules::Caller {
+        ws: WS.into(),
+        me: steve_types::DELEGATED_APPROVAL_ACTOR.into(),
+    };
+    let owner_caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "owner_git".into(),
+    };
+    steve_store::testkit::hub::api::seed_principal_session(
+        k.db().store(),
+        &owner_caller.me,
+        "sub_owner_git",
+        "Owner",
+        "owner",
+        WS,
+        "owner",
+        "tok_owner_git",
+    )
+    .unwrap();
+
+    // 1. Non-owner member, workspace-only owner, service principal, and spoofed delegated actor on
+    //    release card -> 403, 0 Node RPCs.
+    for caller in [
+        &guest_caller,
+        &ws_only_owner_caller,
+        &svc_caller,
+        &spoofed_delegated,
+    ] {
+        let err = k
+            .core
+            .git_before_decision_async(
+                crate::DecisionGitCaller::User(caller),
+                &release_d.id,
+                Some(release_d.revision),
+                "yes",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Status(403, _)),
+            "expected 403 for {:?}, got {err:?}",
+            caller.me
+        );
+        assert_eq!(port.count(), 0);
+    }
+
+    // 2. Delegated caller can never slip past release approval gate -> 403, 0 Node RPCs.
+    let err = k
+        .core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::Delegated {
+                ws: WS,
+                category: steve_types::DelegatedApprovalCategory::Acceptance,
+                confidence_pct: Some(95),
+            },
+            &release_d.id,
+            Some(release_d.revision),
+            "yes",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(403, _)),
+        "expected 403 for delegated release approval, got {err:?}"
+    );
+    assert_eq!(port.count(), 0);
+
+    // 3. Real release_owner on release card -> allowed, gathers once.
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::User(&owner_caller),
+            &release_d.id,
+            Some(release_d.revision),
+            "yes",
+        )
+        .await
+        .expect("release_owner allowed");
+    assert_eq!(port.count(), 1);
+
+    // 4. Delegated path on eligible acceptance card: skipped while policy disabled, allowed once active,
+    //    and rejected fail-closed on mismatched category.
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::Delegated {
+                ws: WS,
+                category: steve_types::DelegatedApprovalCategory::Acceptance,
+                confidence_pct: Some(95),
+            },
+            &accept_d.id,
+            Some(accept_d.revision),
+            "pass",
+        )
+        .await
+        .expect("inactive delegated policy skips without error");
+    assert_eq!(port.count(), 1);
+
+    k.core
+        .store()
+        .store()
+        .write(|w| {
+            steve_store::delegated_approval::set_policy(
+                w,
+                WS,
+                &owner_caller.me,
+                0,
+                true,
+                85,
+                steve_types::DelegatedApprovalCategories::default(),
+                crate::util::now(),
+            )
+        })
+        .unwrap();
+
+    k.core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::Delegated {
+                ws: WS,
+                category: steve_types::DelegatedApprovalCategory::Acceptance,
+                confidence_pct: Some(95),
+            },
+            &accept_d.id,
+            Some(accept_d.revision),
+            "pass",
+        )
+        .await
+        .expect("active delegated policy prefetches git for eligible acceptance card");
+    assert_eq!(port.count(), 2);
+
+    let err = k
+        .core
+        .git_before_decision_async(
+            crate::DecisionGitCaller::Delegated {
+                ws: WS,
+                category: steve_types::DelegatedApprovalCategory::ToolCall,
+                confidence_pct: Some(95),
+            },
+            &accept_d.id,
+            Some(accept_d.revision),
+            "pass",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(400, _)),
+        "expected 400 on mismatched delegated category, got {err:?}"
+    );
+    assert_eq!(port.count(), 2);
+}
+
 /* ── what the goal asks to be shown (ST-57), for an item whose git is on a Node ── */

@@ -1078,6 +1078,21 @@ pub async fn decision_resolve(
     if req.revision.is_some_and(|r| r <= 0) {
         return Err(ApiError::Invalid(vec!["revision".into()]));
     }
+    if let Some(done) = crate::health_watch::handle_decision_resolve(
+        &st,
+        &c,
+        &id,
+        req.revision,
+        &req.choice,
+        &req.text,
+    )
+    .await?
+    {
+        if let Some(revision) = done.get("revision").and_then(Value::as_i64) {
+            crate::access::note_via(&st, &id, revision, &c);
+        }
+        return ok(Value::Object(done));
+    }
     let command = steve_core::DecisionCommand::Resolve {
         choice: req.choice,
         text: req.text,
@@ -1453,13 +1468,19 @@ async fn module_change(st: &AppState, c: &Ctx, id: &str, act: Act) -> ApiResult 
         },
         id.to_string(),
     );
-    let r = tokio::task::spawn_blocking(steve_i18n::carry(move || match act {
-        Act::Apply => steve_modules::changes::apply(&m, &caller, &cid),
-        Act::Undo => steve_modules::changes::undo(&m, &caller, &cid),
-        Act::Drop => steve_modules::changes::drop_draft(&m, &caller, &cid),
-    }))
-    .await
-    .map_err(|e| ApiError::internal(format!("config change task: {e}")))?;
+    let r = match act {
+        Act::Apply => steve_modules::changes::apply_async(&m, &caller, &cid).await,
+        Act::Undo => tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            steve_modules::changes::undo(&m, &caller, &cid)
+        }))
+        .await
+        .map_err(|e| ApiError::internal(format!("config change task: {e}")))?,
+        Act::Drop => tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            steve_modules::changes::drop_draft(&m, &caller, &cid)
+        }))
+        .await
+        .map_err(|e| ApiError::internal(format!("config change task: {e}")))?,
+    };
     Ok(match r {
         Ok(v) => {
             let state = match act {

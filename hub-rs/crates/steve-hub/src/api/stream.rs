@@ -171,6 +171,11 @@ impl Drop for ActiveSseGuard {
 struct Sub {
     /// The workspace the stream shows; Hub events reach every connection.
     ws: String,
+    /// Authenticated caller user id, used to enforce per-user visibility on space-scoped live
+    /// events (`mode=self` private spaces). `None` fails closed on `space: Some("chan:...")`.
+    user: Option<String>,
+    /// Store handle used to check channel space visibility (`space_identities.owner_user`).
+    store: Option<steve_store::Store>,
     lang: &'static str,
     rx: Receiver<Arc<Delivery>>,
     ping: Interval,
@@ -181,6 +186,77 @@ struct Sub {
     /// the signed-in client this stream keeps online; the stream ends when it is signed out
     here: Option<Here>,
     _active: ActiveSseGuard,
+}
+
+fn space_visible_to_user(store: &steve_store::Store, ws: &str, user: &str, space_id: &str) -> bool {
+    store
+        .read(|r| -> steve_store::Result<bool> {
+            if !steve_store::settings::user_is_member(r, ws, user)? {
+                return Ok(false);
+            }
+            let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id)?
+            else {
+                return Ok(false);
+            };
+            let receivers = steve_store::channel_spaces::registration::receivers(r, &space.id)?;
+            let active_identities = steve_store::channel_spaces::rows::identities(r, &space.id)?;
+            if !active_identities.is_empty() {
+                let owner_by_conn: std::collections::HashMap<&str, Option<&str>> = receivers
+                    .iter()
+                    .map(|row| (row.connection.as_str(), row.user.as_deref()))
+                    .collect();
+                for id in &active_identities {
+                    let owner = match owner_by_conn
+                        .get(id.connection_id.as_str())
+                        .copied()
+                        .flatten()
+                    {
+                        Some(u) => Some(u.to_owned()),
+                        None if id.personal => steve_store::connections::lifecycle::personal_user(
+                            r,
+                            ws,
+                            &id.connection_id,
+                        )?,
+                        None => None,
+                    };
+                    if owner.is_none() || owner.as_deref() == Some(user) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            if !receivers.is_empty() {
+                for row in &receivers {
+                    let owner = match row.user.as_deref() {
+                        Some(u) => Some(u.to_owned()),
+                        None => steve_store::connections::lifecycle::personal_user(
+                            r,
+                            ws,
+                            &row.connection,
+                        )?,
+                    };
+                    if owner.is_none() || owner.as_deref() == Some(user) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            let conn_id = if !space.connection_id.is_empty() {
+                Some(space.connection_id.as_str())
+            } else if !space.via.is_empty() {
+                Some(space.via.as_str())
+            } else {
+                None
+            };
+            match conn_id {
+                Some(cid) => {
+                    let owner = steve_store::connections::lifecycle::personal_user(r, ws, cid)?;
+                    Ok(owner.is_none() || owner.as_deref() == Some(user))
+                }
+                None => Ok(false),
+            }
+        })
+        .unwrap_or(false)
 }
 
 /// Resolves once the stream's client was signed out; never for a stream without one.
@@ -280,16 +356,41 @@ fn reset_frame(epoch: &str, head: u64) -> Vec<u8> {
 impl Sub {
     /// A subscriber that continues after `after` (as sent on the wire). Subscribes before reading the log, so
     /// a frame sent in between arrives on the broadcast too and is dropped there as already replayed.
+    #[cfg(test)]
     fn resumed(bus: &Bus, ws: String, after: &str) -> Sub {
         Sub::resumed_on(bus, ws, bus.subscribe(), after)
     }
 
     /// [`Sub::resumed`] on a receiver subscribed before this call.
+    #[cfg(test)]
     fn resumed_on(bus: &Bus, ws: String, rx: Receiver<Arc<Delivery>>, after: &str) -> Sub {
+        Sub::resumed_for_user_on(bus, ws, None, None, rx, after)
+    }
+
+    fn resumed_for_user(
+        bus: &Bus,
+        ws: String,
+        user: Option<String>,
+        store: Option<steve_store::Store>,
+        after: &str,
+    ) -> Sub {
+        Sub::resumed_for_user_on(bus, ws, user, store, bus.subscribe(), after)
+    }
+
+    fn resumed_for_user_on(
+        bus: &Bus,
+        ws: String,
+        user: Option<String>,
+        store: Option<steve_store::Store>,
+        rx: Receiver<Arc<Delivery>>,
+        after: &str,
+    ) -> Sub {
         let replay = bus.replay_from(after);
         let lang = steve_i18n::current();
         let mut sub = Sub {
             ws,
+            user,
+            store,
             lang,
             here: None,
             rx,
@@ -308,12 +409,27 @@ impl Sub {
         sub
     }
 
+    fn can_see(&self, f: &Delivery) -> bool {
+        if !f.visible_to(&self.ws) {
+            return false;
+        }
+        if let Some(space_id) = f.channel_space_id() {
+            let (Some(user), Some(store)) = (self.user.as_deref(), self.store.as_ref()) else {
+                return false;
+            };
+            return space_visible_to_user(store, &self.ws, user, space_id);
+        }
+        true
+    }
+
     /// Queues what a replay found and moves the cursor to its head.
     fn write_replay(&mut self, replay: Replay) {
         let Some(r) = self.resume.as_mut() else {
             return;
         };
-        if *self.pending.epoch != *r.bus.epoch() {
+        let last = r.last;
+        let epoch_changed = *self.pending.epoch != *r.bus.epoch();
+        if epoch_changed {
             self.pending.epoch = r.bus.epoch().into();
         }
         match replay {
@@ -321,7 +437,7 @@ impl Sub {
                 // Keep typed Arcs; encode only a chunk at a time in `Pending::pop_front`.
                 for f in frames {
                     let Some(id) = f.id else { continue };
-                    if id <= r.last || !f.visible_to(&self.ws) {
+                    if id <= last || !self.can_see(&f) {
                         continue;
                     }
                     self.pending.push(Part::Frame(f, id));
@@ -329,13 +445,17 @@ impl Sub {
                 self.pending
                     .push(Part::Bytes(Bytes::from_static(gap_frame())));
                 frames_total(FrameType::Control).increment(1);
-                r.last = r.last.max(head);
+                if let Some(r) = self.resume.as_mut() {
+                    r.last = r.last.max(head);
+                }
             }
             Replay::Reset { head } => {
-                self.pending
-                    .push(Part::Bytes(Bytes::from(reset_frame(r.bus.epoch(), head))));
+                let frame = reset_frame(r.bus.epoch(), head);
+                self.pending.push(Part::Bytes(Bytes::from(frame)));
                 frames_total(FrameType::Control).increment(1);
-                r.last = head;
+                if let Some(r) = self.resume.as_mut() {
+                    r.last = head;
+                }
             }
         }
     }
@@ -359,7 +479,7 @@ impl Sub {
     /// The bytes `f` goes out as on this stream, or `None` when it is not for this subscriber or was
     /// already written.
     fn take(&mut self, f: &Delivery) -> Option<Bytes> {
-        let visible = f.visible_to(&self.ws);
+        let visible = self.can_see(f);
         let bytes = match (self.resume.as_mut(), f.id) {
             (Some(r), Some(id)) => {
                 if id <= r.last {
@@ -458,12 +578,25 @@ pub fn events(
     here: Option<Here>,
     after: Option<String>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + use<> {
+    events_for_user(st, ws, None, None, here, after)
+}
+
+fn events_for_user(
+    st: &AppState,
+    ws: String,
+    user: Option<String>,
+    store: Option<steve_store::Store>,
+    here: Option<Here>,
+    after: Option<String>,
+) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + use<> {
     let lang = steve_i18n::current();
     let mut sub = match after {
-        Some(a) => Sub::resumed(&st.bus, ws, &a),
+        Some(a) => Sub::resumed_for_user(&st.bus, ws, user, store, &a),
         None => Sub {
             rx: st.bus.subscribe(),
             ws,
+            user,
+            store,
             lang,
             ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
             resume: None,
@@ -513,7 +646,14 @@ pub async fn stream(
         .client
         .as_ref()
         .map(|cl| st.presence.enter(store, &cl.id, &c.me));
-    let mut res = Response::new(Body::from_stream(events(&st, c.ws, here, after)));
+    let mut res = Response::new(Body::from_stream(events_for_user(
+        &st,
+        c.ws,
+        Some(c.me),
+        store.cloned(),
+        here,
+        after,
+    )));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -588,6 +728,8 @@ mod tests {
             let start = bus.cursor();
             let subscriber = |ws: &str| Sub {
                 ws: ws.into(),
+                user: None,
+                store: None,
                 lang: steve_i18n::ZH_CN,
                 here: None,
                 rx: bus.subscribe(),
@@ -644,6 +786,8 @@ mod tests {
         let presence = Arc::new(crate::presence::Presence::default());
         let subscriber = |client: &str, ws: &str| Sub {
             ws: ws.into(),
+            user: None,
+            store: None,
             lang: steve_i18n::ZH_CN,
             here: Some(presence.enter(None, client, "owner")),
             rx: bus.subscribe(),
@@ -689,6 +833,8 @@ mod tests {
         let (tx, rx) = tokio::sync::broadcast::channel(2);
         let mut sub = Sub {
             ws: "private-a".into(),
+            user: None,
+            store: None,
             lang: steve_i18n::ZH_CN,
             here: None,
             rx,
@@ -714,6 +860,8 @@ mod tests {
         let first = Frame::from(delivery(Scope::Ws("a".into())).as_ref());
         let mut sub = Sub {
             ws: "a".into(),
+            user: None,
+            store: None,
             lang: steve_i18n::ZH_CN,
             here: None,
             rx,
@@ -787,6 +935,8 @@ mod tests {
             )));
             let mut sub = Sub {
                 ws: "a".into(),
+                user: None,
+                store: None,
                 lang: steve_i18n::ZH_CN,
                 here: None,
                 rx: bus.subscribe(),
@@ -835,6 +985,7 @@ mod tests {
             project(&bus, "ST-3");
             bus.publish(steve_types::WorkLiveEvent::SteveDraft {
                 ws: "a".into(),
+                space: None,
                 mid: "m".into(),
                 thought: "".into(),
                 text: "x".into(),
@@ -926,6 +1077,8 @@ mod tests {
             }
             let mut sub = Sub {
                 ws: "a".into(),
+                user: None,
+                store: None,
                 lang: steve_i18n::ZH_CN,
                 here: None,
                 rx,
@@ -1097,6 +1250,8 @@ mod tests {
             let mut sub_zh = steve_i18n::scope(steve_i18n::ZH_CN, async {
                 Sub {
                     ws: "a".into(),
+                    user: None,
+                    store: None,
                     lang: steve_i18n::current(),
                     here: None,
                     rx: bus.subscribe(),
@@ -1110,6 +1265,8 @@ mod tests {
             let mut sub_en = steve_i18n::scope(steve_i18n::EN, async {
                 Sub {
                     ws: "a".into(),
+                    user: None,
+                    store: None,
                     lang: steve_i18n::current(),
                     here: None,
                     rx: bus.subscribe(),
@@ -1152,6 +1309,8 @@ mod tests {
             )));
             let mut sub_zh = Sub {
                 ws: "a".into(),
+                user: None,
+                store: None,
                 lang: steve_i18n::ZH_CN,
                 here: None,
                 rx: bus.subscribe(),
@@ -1162,6 +1321,8 @@ mod tests {
             };
             let mut sub_en = Sub {
                 ws: "a".into(),
+                user: None,
+                store: None,
                 lang: steve_i18n::EN,
                 here: None,
                 rx: bus.subscribe(),
@@ -1213,6 +1374,137 @@ mod tests {
             );
             assert!(zh.contains("后台投递 work"), "{zh}");
             assert!(en.contains("Background delivery work"), "{en}");
+        }
+
+        #[tokio::test]
+        async fn private_self_mode_channel_live_events_are_isolated_per_owner() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = steve_store::Store::open(
+                dir.path().join("steve.sqlite3"),
+                steve_store::NoPublisher,
+            )
+            .unwrap();
+            store.ensure_workspace().unwrap();
+            let ws = "default";
+            steve_store::testkit::hub::seed_workspace_user(
+                &store,
+                ws,
+                "u_alice",
+                "alice",
+                "Alice",
+                "alice@example.test",
+                "owner",
+            )
+            .unwrap();
+            steve_store::testkit::hub::seed_workspace_user(
+                &store,
+                ws,
+                "u_bob",
+                "bob",
+                "Bob",
+                "bob@example.test",
+                "member",
+            )
+            .unwrap();
+            steve_store::testkit::channels::seed_space_with_identity(
+                &store,
+                "spc_alice_self",
+                ws,
+                "ext_ws",
+                None,
+                "dm",
+                "ext_alice_dm",
+                "Alice Self DM",
+                1,
+                None,
+                None,
+                Some("con_alice"),
+                Some("u_alice"),
+            )
+            .unwrap();
+            steve_store::testkit::channels::seed_space_with_identity(
+                &store,
+                "spc_shared_bot",
+                ws,
+                "ext_ws",
+                None,
+                "group",
+                "ext_group",
+                "Shared Bot Group",
+                3,
+                None,
+                None,
+                Some("con_bot"),
+                None,
+            )
+            .unwrap();
+
+            let bus = Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            )));
+            let mk_sub = |user: Option<&str>| Sub {
+                ws: ws.into(),
+                user: user.map(str::to_owned),
+                store: Some(store.clone()),
+                lang: steve_i18n::ZH_CN,
+                here: None,
+                rx: bus.subscribe(),
+                ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
+                resume: None,
+                pending: Pending::default(),
+                _active: ActiveSseGuard::open(),
+            };
+            let mut sub_alice = mk_sub(Some("u_alice"));
+            let mut sub_bob = mk_sub(Some("u_bob"));
+            let mut sub_anon = mk_sub(None);
+            let mut watch = bus.subscribe();
+
+            bus.live(steve_types::LiveEvent::Work(
+                steve_types::WorkLiveEvent::SteveThinking {
+                    on: true,
+                    ws: ws.into(),
+                    space: Some("chan:spc_alice_self".into()),
+                    phase: Some("private-secret-step".into()),
+                    started_at: None,
+                    at: None,
+                },
+            ));
+            bus.live(steve_types::LiveEvent::Work(
+                steve_types::WorkLiveEvent::SteveThinking {
+                    on: true,
+                    ws: ws.into(),
+                    space: Some("chan:spc_shared_bot".into()),
+                    phase: Some("shared-bot-step".into()),
+                    started_at: None,
+                    at: None,
+                },
+            ));
+            sent(&mut watch, 2).await;
+
+            let alice_out = drain(&mut sub_alice);
+            let bob_out = drain(&mut sub_bob);
+            let anon_out = drain(&mut sub_anon);
+
+            assert!(
+                alice_out.contains("private-secret-step"),
+                "Alice must receive her own private mode=self space live event: {alice_out}"
+            );
+            assert!(
+                alice_out.contains("shared-bot-step"),
+                "Alice must receive shared bot space live event: {alice_out}"
+            );
+            assert!(
+                !bob_out.contains("private-secret-step"),
+                "Bob MUST NOT receive Alice's private mode=self space live event: {bob_out}"
+            );
+            assert!(
+                bob_out.contains("shared-bot-step"),
+                "Bob may receive shared bot space live event: {bob_out}"
+            );
+            assert!(
+                !anon_out.contains("private-secret-step") && !anon_out.contains("shared-bot-step"),
+                "anonymous subscriber must fail closed on space-scoped live events: {anon_out}"
+            );
         }
     }
 }

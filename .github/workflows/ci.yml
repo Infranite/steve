@@ -13,10 +13,12 @@ name: CI
 # `scripts/build-apple-client.sh`, or this workflow); macOS runners are scarce and were the queue
 # every PR waited in. A push to main and a merge queue run cover both platforms: macOS runs
 # `rust-build-macos` (which also runs the release and boundary scripts), archive-only Rust test
-# shards (`max-parallel: 2`: 1 shard on an optional online self-hosted macOS ARM64 runner for
-# trusted `main` pushes, or 2 shards on GitHub-hosted `macos-15` when offline/stale/disabled/rerun
-# or on `merge_group`), and the Apple job (always `macos-15`). Pull requests and merge queues never
-# dispatch to self-hosted runners. The web checks are the same TypeScript on both, so Linux runs them.
+# shards (`max-parallel: 2`: 1 shard on an optional online self-hosted macOS runner for
+# trusted `main` pushes — reusing its installed Rust toolchain locally without network fetches and
+# handing the test archive to `rust-test-macos` directly on local disk under `$RUNNER_WORKSPACE` — or
+# 2 shards on GitHub-hosted `macos-15` when offline/stale/disabled/rerun or on `merge_group`), and
+# the Apple job (always `macos-15`). Pull requests and merge queues never dispatch to self-hosted
+# runners. The web checks are the same TypeScript on both, so Linux runs them.
 # Main pushes share one running and at most one pending run; a newer push replaces the pending run
 # without stopping the running one. Merge queue runs stay independent.
 # cut-release.py releases the newest main commit whose own push run passed, with its release notes on top,
@@ -280,7 +282,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
           components: rustfmt
@@ -405,9 +407,10 @@ jobs:
       - name: Free unused disk space on hosted macOS runner
         if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         run: python3 scripts/free-hosted-macos-disk.py
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
+          self-hosted: ${{ needs.rust-plan.outputs.macos_self_hosted }}
       - name: Use persistent Cargo target directory on self-hosted runner
         if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
         run: |
@@ -470,6 +473,7 @@ jobs:
           cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
           df -h . "${RUNNER_TEMP:-/tmp}"
       - name: Repack Rust test archive with long-distance zstd
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         env:
           ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst
         run: |
@@ -477,6 +481,7 @@ jobs:
           ls -lh "$ARCHIVE_FILE"
           df -h . "${RUNNER_TEMP:-/tmp}"
       - name: Upload compiled Rust test archive
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-archive-macos-15
@@ -484,6 +489,19 @@ jobs:
           compression-level: 0
           retention-days: 2
           if-no-files-found: error
+      - name: Stage compiled Rust test archive locally on self-hosted runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 scripts/self-hosted-local-archive.py stage \
+            --src "$ARCHIVE_FILE" \
+            --workspace "$RUNNER_WORKSPACE" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT"
+          df -h . "${RUNNER_TEMP:-/tmp}"
       - name: Remove uploaded test archive before saving cache
         if: ${{ always() }}
         env:
@@ -508,7 +526,10 @@ jobs:
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - name: Prune ephemeral artifacts and enforce self-hosted disk cap
         if: ${{ always() && needs.rust-plan.outputs.macos_self_hosted == 'true' }}
-        run: python3 scripts/prune-self-hosted-cache.py
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: python3 scripts/prune-self-hosted-cache.py --keep-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"
   rust-test-linux:
     name: rust-test (ubuntu-22.04, ${{ matrix.shard }}/${{ matrix.shards }})
     needs: [changes, rust-plan, rust-build-linux]
@@ -536,7 +557,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
       - name: Install Linux test prerequisites
@@ -687,9 +708,10 @@ jobs:
           AGENT_TOOLSDIRECTORY: ${{ runner.tool_cache }}
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
+          self-hosted: ${{ needs.rust-plan.outputs.macos_self_hosted }}
       - name: Restore cached nextest archive
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: nextest-cache
@@ -703,6 +725,7 @@ jobs:
           STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/nextest
         run: python3 scripts/install-nextest.py
       - name: Download compiled Rust test archive
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -710,11 +733,36 @@ jobs:
           python3 scripts/download-ci-artifact.py
           --name rust-archive-macos-15
           --expect-file rust-test-archive.tar.zst
+      - name: Locate local compiled Rust test archive on self-hosted runner
+        id: locate-local-archive
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: >-
+          python3 scripts/self-hosted-local-archive.py locate
+          --workspace "$RUNNER_WORKSPACE"
+          --run-id "$RUN_ID"
+          --run-attempt "$RUN_ATTEMPT"
+          --github-env "$GITHUB_ENV"
+          --github-output "$GITHUB_OUTPUT"
+      - name: Require self-hosted local Rust test archive
+        id: require-local-archive
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' && steps.locate-local-archive.outputs.status == 'missing' }}
+        run: |
+          echo "Local self-hosted Rust test archive is missing or empty; failing this gate step so CI rerun falls back to hosted macOS." >&2
+          exit 1
       - name: Extract archive and record shard test list
         id: rust-list
+        env:
+          SELF_HOSTED: ${{ needs.rust-plan.outputs.macos_self_hosted }}
         run: |
           mkdir -p ci-artifacts
-          python3 scripts/slim-nextest-archive.py extract rust-test-archive.tar.zst --to hub-rs --remove-archive
+          if [ "${SELF_HOSTED:-}" = "true" ] && [ "${SHARDS:-1}" != "1" ]; then
+            python3 scripts/slim-nextest-archive.py extract "${ARCHIVE_FILE:-rust-test-archive.tar.zst}" --to hub-rs
+          else
+            python3 scripts/slim-nextest-archive.py extract "${ARCHIVE_FILE:-rust-test-archive.tar.zst}" --to hub-rs --remove-archive
+          fi
           df -h .
           cargo nextest list \
             --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
@@ -793,7 +841,15 @@ jobs:
           if-no-files-found: error
       - name: Prune ephemeral artifacts and enforce self-hosted disk cap
         if: ${{ always() && needs.rust-plan.outputs.macos_self_hosted == 'true' }}
-        run: python3 scripts/prune-self-hosted-cache.py
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "${SHARDS:-1}" = "1" ]; then
+            python3 scripts/prune-self-hosted-cache.py --remove-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"
+          else
+            python3 scripts/prune-self-hosted-cache.py --keep-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"
+          fi
   # Proves for each platform that its shards together ran the entire test inventory from `rust-build-*`,
   # each test exactly once and passing on its first try. Reads only JSON/XML on Linux.
   rust-linux:
@@ -895,7 +951,7 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
       # Read-only reuse of the shared Linux Rust dependency cache written by `rust-build-linux`.
@@ -940,7 +996,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

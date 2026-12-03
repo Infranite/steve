@@ -1005,6 +1005,33 @@ export default {
     staleError: "Refresh failed: {{error}} (showing last sample)",
     forbiddenTitle: "Instance admin only",
     forbiddenText: "System monitor includes instance-wide metrics, Nodes, and plugins for the instance admin.",
+    reclaimAudit: {
+      title: "Automatic reclaim audit trail",
+      sub: "Only Steve's own leftover process groups and rehearsal units are auto-reclaimed; non-Steve processes are never touched. Every reclaim logs who, what, and why.",
+      recheck: "Check now",
+      empty: "No automatic reclaims recorded yet. Leftover test servers from closed items or interrupted rehearsal agents are reclaimed here with a full audit trail.",
+      actorHealthWatch: "Steve Health Watch",
+      colWho: "Who",
+      colWhat: "What",
+      colWhy: "Why",
+      colTime: "When",
+      colOutcome: "Outcome",
+      outcome: {
+        reclaimed: "Reclaimed",
+        failed: "Failed",
+      },
+      kind: {
+        process: "Process group",
+        launch_agent: "LaunchAgent",
+      },
+      reason: {
+        closed_item_process: "Leftover test server from closed item",
+        rehearsal_process: "Leftover process group from interrupted upgrade rehearsal",
+        rehearsal_launch_agent: "Leftover LaunchAgent from interrupted upgrade rehearsal",
+        orphaned_steve_process: "Orphaned Steve process group detached from supervision",
+        foreign_process: "Non-Steve process group",
+      },
+    },
   },
   cmd: { hub: "Devices · Hub", clients: "Devices · Clients and tokens", monitor: "Devices · Monitor" },
   switcher: {

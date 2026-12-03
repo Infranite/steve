@@ -28,6 +28,7 @@ pub mod error;
 pub mod extension;
 pub mod files;
 pub mod harnesses;
+pub mod health_watch;
 pub mod jobs;
 pub mod js;
 pub mod metrics;

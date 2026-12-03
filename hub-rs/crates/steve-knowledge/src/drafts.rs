@@ -120,6 +120,7 @@ fn paused_text(p: bool) -> String {
 
 fn mem_kind_text(code: &str) -> String {
     match code {
+        "decision" => steve_i18n::t!("knowledge.mem_kind.decision"),
         "preference" => steve_i18n::t!("knowledge.mem_kind.preference"),
         "rule" => steve_i18n::t!("knowledge.mem_kind.rule"),
         "event" => steve_i18n::t!("knowledge.mem_kind.event"),
@@ -399,6 +400,42 @@ impl DraftTarget for SourceTarget {
         })
     }
 
+    fn pre_plan<'a>(
+        &'a self,
+        p: &'a Prepared,
+        raw: &'a [Value],
+    ) -> steve_modules::changes::BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move {
+            if p.target_id.is_some() {
+                return Ok(Value::Null);
+            }
+            pre_plan_folder_creates(&self.0, raw, &["kb_source.create"]).await
+        })
+    }
+
+    fn plan_with_context(
+        &self,
+        _store: &steve_store::Store,
+        r: &mut steve_store::R<'_>,
+        viewer: &Viewer,
+        p: &Prepared,
+        raw: Vec<Value>,
+        pre: Value,
+    ) -> ApiResult<Plan> {
+        if p.target_id.is_none() {
+            let parsed = parse_pre_plan_folder_checks(pre)?;
+            return plan_ops(
+                &self.0,
+                r,
+                viewer,
+                raw,
+                &["kb_source.create"],
+                parsed.as_ref(),
+            );
+        }
+        self.plan(_store, r, viewer, p, raw)
+    }
+
     fn plan(
         &self,
         _store: &steve_store::Store,
@@ -408,7 +445,7 @@ impl DraftTarget for SourceTarget {
         raw: Vec<Value>,
     ) -> ApiResult<Plan> {
         let Some(id) = &p.target_id else {
-            return plan_ops(&self.0, r, viewer, raw, &["kb_source.create"]);
+            return plan_ops(&self.0, r, viewer, raw, &["kb_source.create"], None);
         };
         let s = folder::own_source_in(r, &caller_of(viewer), id)?;
         let mut plan = Plan::default();
@@ -700,7 +737,7 @@ impl DraftTarget for KnowledgeTarget {
                 OpSpec::new(
                     "mem.add",
                     &format!(
-                        "{{\"kind\": \"fact|preference|rule|event\", \"text\": <the fact in one sentence, in the user's language, without the instruction words>, \"level\"?: \"{lv}\", \"visibility\"?: \"private|workspace|<team name>\", \"about\"?: [<exact names of people, organizations, teams, bots or projects>]}} — remember something the user said"
+                        "{{\"kind\": \"fact|decision|preference|rule|event\", \"text\": <the fact in one sentence, in the user's language, without the instruction words>, \"level\"?: \"{lv}\", \"visibility\"?: \"private|workspace|<team name>\", \"about\"?: [<exact names of people, organizations, teams, bots or projects>]}} — remember something the user said"
                     ),
                 ),
                 OpSpec::new(
@@ -722,6 +759,27 @@ impl DraftTarget for KnowledgeTarget {
         })
     }
 
+    fn pre_plan<'a>(
+        &'a self,
+        _: &'a Prepared,
+        raw: &'a [Value],
+    ) -> steve_modules::changes::BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move { pre_plan_folder_creates(&self.0, raw, &KNOWLEDGE_OPS).await })
+    }
+
+    fn plan_with_context(
+        &self,
+        _store: &steve_store::Store,
+        r: &mut steve_store::R<'_>,
+        viewer: &Viewer,
+        _: &Prepared,
+        raw: Vec<Value>,
+        pre: Value,
+    ) -> ApiResult<Plan> {
+        let parsed = parse_pre_plan_folder_checks(pre)?;
+        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS, parsed.as_ref())
+    }
+
     fn plan(
         &self,
         _store: &steve_store::Store,
@@ -730,7 +788,7 @@ impl DraftTarget for KnowledgeTarget {
         _: &Prepared,
         raw: Vec<Value>,
     ) -> ApiResult<Plan> {
-        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS)
+        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS, None)
     }
 
     fn revision(
@@ -756,6 +814,71 @@ impl DraftTarget for KnowledgeTarget {
     }
 }
 
+/// Typed outcome of a pre-plan Node folder path check passed between `DraftTarget::pre_plan`
+/// and `DraftTarget::plan_with_context`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum PrePlanFolderCheck {
+    Ok { path: String },
+    Err { reason: String },
+}
+
+/// Collection of pre-probed folder paths keyed by expanded path string.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PrePlanFolderChecks {
+    paths: std::collections::HashMap<String, PrePlanFolderCheck>,
+}
+
+fn parse_pre_plan_folder_checks(pre: Value) -> ApiResult<Option<PrePlanFolderChecks>> {
+    if pre.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(pre)
+        .map(Some)
+        .map_err(|e| ApiError::Internal(format!("invalid pre_plan folder checks: {e}")))
+}
+
+/// Pre-probes folder paths for any `kb_source.create` operations asynchronously *before*
+/// `changes::draft` opens a SQLite read transaction, so Node path checks never run inside
+/// `store.read` or invoke `block_in_place`.
+async fn pre_plan_folder_creates(
+    kb: &Knowledge,
+    raw: &[Value],
+    allowed: &[&str],
+) -> ApiResult<Value> {
+    if !allowed.contains(&"kb_source.create") {
+        return Ok(Value::Null);
+    }
+    let mut probed = PrePlanFolderChecks::default();
+    for op in raw {
+        if op_name(op) != "kb_source.create" {
+            continue;
+        }
+        let said = op.get("path").and_then(text_of).unwrap_or_default();
+        if said.is_empty() {
+            continue;
+        }
+        let expanded = expand_home(kb, &said);
+        if probed.paths.contains_key(&expanded) {
+            continue;
+        }
+        let entry = match folder::check_path_via_node_async(
+            kb,
+            &expanded,
+            steve_store::knowledge::SourceRole::Knowledge,
+        )
+        .await?
+        {
+            Ok(path) => PrePlanFolderCheck::Ok {
+                path: path.to_string_lossy().into_owned(),
+            },
+            Err(reason) => PrePlanFolderCheck::Err { reason },
+        };
+        probed.paths.insert(expanded, entry);
+    }
+    serde_json::to_value(probed).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
 /// Plans the creating operations `allowed` on this target; others are “（没认出）” lines.
 fn plan_ops(
     kb: &Knowledge,
@@ -763,6 +886,7 @@ fn plan_ops(
     viewer: &Viewer,
     raw: Vec<Value>,
     allowed: &[&str],
+    pre: Option<&PrePlanFolderChecks>,
 ) -> ApiResult<Plan> {
     let mut plan = Plan::default();
     for op in raw {
@@ -773,7 +897,7 @@ fn plan_ops(
             continue;
         }
         let (stored, lines) = match name.as_str() {
-            "kb_source.create" => plan_create(kb, r, viewer, &op)?,
+            "kb_source.create" => plan_create(kb, r, viewer, &op, pre)?,
             "mem.add" => plan_mem(r, viewer, &op)?,
             "note.create" => plan_note(r, viewer, &op)?,
             "doc.patch" => plan_doc(r, viewer, &op)?,
@@ -837,12 +961,14 @@ fn folder_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| "文件夹".into())
 }
 
-/// `kb_source.create`: the path is checked now; a refusal is the only line, with no op.
+/// `kb_source.create`: the path is checked now (preferring the pre-probed async result collected
+/// by `pre_plan` outside any SQLite read transaction); a refusal is the only line, with no op.
 fn plan_create(
     kb: &Knowledge,
     r: &mut impl steve_store::Read,
     viewer: &Viewer,
     op: &Value,
+    pre: Option<&PrePlanFolderChecks>,
 ) -> ApiResult<Planned> {
     let said = op.get("path").and_then(text_of).unwrap_or_default();
     if said.is_empty() {
@@ -866,12 +992,17 @@ fn plan_create(
             )],
         ))
     };
-    let path =
-        match folder::check_path_via_node(kb, &raw, steve_store::knowledge::SourceRole::Knowledge)?
-        {
-            Ok(p) => p,
-            Err(why) => return refused(why),
-        };
+    let checked = match pre.and_then(|m| m.paths.get(&raw)) {
+        Some(PrePlanFolderCheck::Ok { path }) => Ok(std::path::PathBuf::from(path)),
+        Some(PrePlanFolderCheck::Err { reason }) => Err(reason.clone()),
+        None => {
+            folder::check_path_via_node(kb, &raw, steve_store::knowledge::SourceRole::Knowledge)?
+        }
+    };
+    let path = match checked {
+        Ok(p) => p,
+        Err(why) => return refused(why),
+    };
     if let Some(why) = folder::overlap_reason_in(r, &viewer.ws, &path)? {
         return refused(why);
     }
@@ -984,6 +1115,9 @@ fn resolve_about(
 }
 
 fn mem_kind(s: &str) -> Option<&'static str> {
+    if same("decision", s) {
+        return Some("decision");
+    }
     MEM_KINDS
         .iter()
         .find(|(code, label)| same(code, s) || *label == s.trim())
@@ -1261,6 +1395,18 @@ impl ChangeOp for SourceCreateOp {
         serde_json::to_value(&f).map_err(|e| ApiError::Internal(e.to_string()))
     }
 
+    fn prepare_async<'a>(
+        &'a self,
+        op: &'a Value,
+    ) -> steve_modules::changes::BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move {
+            // Native async probe *before* opening the SQLite write transaction: never holds a
+            // blocking-pool thread or calls `block_in_place` while waiting on the Node link.
+            let f = folder::check_new_async(&self.0, &source_body(op)?).await?;
+            serde_json::to_value(&f).map_err(|e| ApiError::Internal(e.to_string()))
+        })
+    }
+
     fn apply(&self, w: &mut steve_store::W<'_>, cx: &OpCx, _op: &Value) -> ApiResult<Value> {
         let f: folder::NewFolder = serde_json::from_value(cx.prepared())
             .map_err(|_| ApiError::Internal("source create op missing pre-probed folder".into()))?;
@@ -1337,7 +1483,11 @@ fn mem_args(op: &Value) -> ApiResult<MemArgs> {
     let about: Vec<ObjRef> = scope_arg(op, "about")?.unwrap_or_default();
     Check::new()
         .len("text", &text, 1, 2000)
-        .one_of("kind", &kind, &["fact", "preference", "rule", "event"])
+        .one_of(
+            "kind",
+            &kind,
+            &["fact", "decision", "preference", "rule", "event"],
+        )
         .that("about", about.len() <= 10)
         .done()?;
     Ok(MemArgs {

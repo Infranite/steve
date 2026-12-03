@@ -9,7 +9,12 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
+
+/// Boxed future returned by async pre-transaction hooks on [`DraftTarget`] and [`ChangeOp`].
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -155,6 +160,31 @@ pub trait DraftTarget: Send + Sync {
         id: Option<&str>,
     ) -> ApiResult<Prepared>;
 
+    /// Async pre-planning hook executed *before* opening the SQLite read transaction for
+    /// [`Self::plan_with_context`]. Targets that perform external I/O or Node RPCs override this so
+    /// network waits never run inside `store.read` or block an async worker.
+    fn pre_plan<'a>(
+        &'a self,
+        _prepared: &'a Prepared,
+        _raw: &'a [Value],
+    ) -> BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+
+    /// Turns the model's raw operations into checked ones with preview lines, using any
+    /// pre-transaction context collected by [`Self::pre_plan`]. Defaults to [`Self::plan`].
+    fn plan_with_context(
+        &self,
+        store: &steve_store::Store,
+        c: &mut steve_store::R<'_>,
+        viewer: &Viewer,
+        prepared: &Prepared,
+        raw: Vec<Value>,
+        _pre: Value,
+    ) -> ApiResult<Plan> {
+        self.plan(store, c, viewer, prepared, raw)
+    }
+
     /// Turns the model's raw operations into checked ones with preview lines. Names resolve to ids only by
     /// exact name or alias; anything unrecognized becomes a “（没认出：X）” line, never a guess.
     fn plan(
@@ -248,6 +278,12 @@ pub trait ChangeOp: Send + Sync {
     fn prepare(&self, op: &Value) -> ApiResult<Value> {
         let _ = op;
         Ok(Value::Null)
+    }
+    /// Native async counterpart to [`Self::prepare`], run by [`apply_async`] *before* opening the
+    /// SQLite write transaction so external I/O / Node RPCs never block a Tokio worker or tie up a
+    /// blocking pool thread. Defaults to calling [`Self::prepare`].
+    fn prepare_async<'a>(&'a self, op: &'a Value) -> BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move { self.prepare(op) })
     }
     /// Checks the parameters against the data as it is now (references still exist and are visible).
     fn validate(&self, c: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<()> {
@@ -394,11 +430,15 @@ pub async fn draft(
     let raw = steve_runtime::json::first_json_opt(&reply)
         .and_then(|v| v.get("ops").and_then(Value::as_array).cloned())
         .unwrap_or_default();
+    let pre = {
+        let t = &m.registry.targets[kind];
+        t.pre_plan(&prepared, &raw).await?
+    };
     let (kind_s, request, caller_c) = (kind.to_string(), request.to_string(), caller.clone());
     m.blocking(move |m| {
         let t = &m.registry.targets[&kind_s];
         let plan = m.store.read::<_, steve_store::StoreError>(|c| {
-            Ok(t.plan(&m.store, c, &viewer, &prepared, raw.clone()))
+            Ok(t.plan_with_context(&m.store, c, &viewer, &prepared, raw.clone(), pre.clone()))
         })??;
         for op in &plan.ops {
             let name = op.get("op").and_then(Value::as_str).unwrap_or("");
@@ -505,6 +545,33 @@ enum Outcome {
     Stale,
 }
 
+/// Native async counterpart to [`apply`] for HTTP handlers and async tasks: reads the changeset
+/// in a short blocking section, awaits each [`ChangeOp::prepare_async`] off any SQLite lock or
+/// blocking thread, and commits the write transaction in a short blocking section.
+pub async fn apply_async(m: &Modules, caller: &Caller, id: &str) -> ApiResult<Value> {
+    let (id_s, caller_c) = (id.to_string(), caller.clone());
+    let ops = m
+        .blocking(move |m| {
+            let cs = m
+                .store
+                .read(|c| ChangeSets(c).get(&id_s))?
+                .ok_or_else(|| ApiError::conflict(stale()))?;
+            if cs.workspace_id != caller_c.ws || cs.status != "draft" {
+                return Err(ApiError::conflict(stale()));
+            }
+            Ok(cs.ops)
+        })
+        .await?;
+    let mut prepared_ops = Vec::with_capacity(ops.len());
+    for raw in &ops {
+        let h = op_of(m, raw)?;
+        prepared_ops.push(h.prepare_async(raw).await?);
+    }
+    let (id_s, caller_c) = (id.to_string(), caller.clone());
+    m.blocking(move |m| apply_prepared(m, &caller_c, &id_s, prepared_ops))
+        .await
+}
+
 /// `POST /api/config/:id/apply` for stored drafts. Missing, not a draft any more, another
 /// workspace, or the target's revision moved since drafting →
 /// `409 这份草稿已经失效，请重新说一次` (a moved target also marks the draft `stale`). Otherwise every
@@ -522,11 +589,20 @@ pub fn apply(m: &Modules, caller: &Caller, id: &str) -> ApiResult<Value> {
         let h = op_of(m, raw)?;
         prepared_ops.push(h.prepare(raw)?);
     }
+    apply_prepared(m, caller, id, prepared_ops)
+}
+
+fn apply_prepared(
+    m: &Modules,
+    caller: &Caller,
+    id: &str,
+    prepared_ops: Vec<Value>,
+) -> ApiResult<Value> {
     let outcome = m.store.write(|tx| {
         let cs = ChangeSets(tx)
             .get(id)?
             .ok_or_else(|| ApiError::conflict(stale()))?;
-        if cs.status != "draft" {
+        if cs.workspace_id != caller.ws || cs.status != "draft" {
             return Err(ApiError::conflict(stale()));
         }
         if let (Some(tid), Some(rev)) = (&cs.target_id, cs.target_revision) {
