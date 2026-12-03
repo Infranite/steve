@@ -452,6 +452,22 @@ impl std::fmt::Debug for SecretBytes {
     }
 }
 
+/// How the Node constructs the base environment of an [`ExecSpec`] before layering
+/// [`ExecSpec::env`] and [`ExecSpec::secrets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecEnvMode {
+    /// Inherit the Node's baseline environment (or `fresh_env()` when confined at level 2),
+    /// with Hub-only upgrade control tokens removed. Only permitted for confined (`unsandboxed: false`)
+    /// execution.
+    Inherit,
+    /// Clear the process environment (`env_clear()`), keeping only the explicit minimal POSIX
+    /// baseline (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`, `TZ`) plus
+    /// `ExecSpec::env` and `ExecSpec::secrets`. Hub/Node secrets (`steve.env`, provider keys,
+    /// tokens) are never inherited. Required whenever `unsandboxed` is `true`.
+    Minimal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecSpec {
     pub workspace: WorkspaceRef,
@@ -467,6 +483,16 @@ pub struct ExecSpec {
     pub env: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretRef>,
+    /// Explicitly run outside the Node's OS sandbox (`steve-confine`).
+    /// Defaults to `false` so all ordinary `exec` operations remain confined.
+    /// Setting `true` requires `policy.sandbox == SandboxRequirement::None`,
+    /// `policy.permissions == PermissionMode::FullAccess`, and `env_mode == ExecEnvMode::Minimal`,
+    /// enforced against the Node's ceiling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsandboxed: bool,
+    /// Explicit base environment isolation mode (no default; callers must state `minimal` or
+    /// `inherit`).
+    pub env_mode: ExecEnvMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

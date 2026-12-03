@@ -371,6 +371,7 @@
   "hub.project.no_release": "这个项目没有设置发布方式，完成条件无从说起",
   "hub.project.node_remote_unsupported": "项目暂时只能建在 Hub 内置的 Node 上：其他 Node 上还不能运行会话",
   "hub.project.project_dir_missing": "项目目录不存在：%{path}",
+  "hub.project.release_owner_only": "只有主人可以修改项目的发布步骤。",
   "hub.project.setup_auth": "仓库不可访问。请确认地址、Hub Node 上的 Git 凭据、SSH 主机信任和仓库权限，然后重试。",
   "hub.project.setup_branch": "没有找到指定分支，或分支名无效。留空可使用远端默认分支。",
   "hub.project.setup_busy": "Hub Node 正在克隆其他仓库，请稍后重试。",

@@ -271,6 +271,22 @@ pub async fn create(
     ok(registration.save(&st, c, path, info.git).await?)
 }
 
+/// Rejects ASCII control characters (`\0`, `\r`, `\n`) in release script commands so approval card
+/// displays and shell invocations cannot be spoofed or split across lines.
+fn valid_release_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    check_len(trimmed, 1, 2000) && !trimmed.chars().any(char::is_control)
+}
+
+fn record_release_config_metric(action: &'static str, outcome: &'static str) {
+    metrics::counter!(
+        "steve_release_config_mutations_total",
+        "action" => action,
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
 pub async fn patch_one(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -281,6 +297,21 @@ pub async fn patch_one(
     st.read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
         .await?;
     let req: PatchBody = json_body(&b)?;
+    let release_action: Option<&'static str> = match &req.release {
+        Patch::Missing => None,
+        Patch::Value(None) => Some("clear"),
+        Patch::Value(Some(_)) => Some("update"),
+    };
+    if let Some(action) = release_action
+        && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service()
+            || c.user.get("role").and_then(Value::as_str) != Some("owner"))
+    {
+        record_release_config_metric(action, "forbidden");
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.project.release_owner_only"),
+        ));
+    }
     let mut bad = Vec::new();
     let mut p = Obj::new();
     if let Some(x) = req.name {
@@ -307,34 +338,64 @@ pub async fn patch_one(
     if let Some(x) = req.archived {
         p.insert("archived".into(), json!(x));
     }
+    let mut release_audit: Option<(&'static str, Value)> = None;
     match req.release {
         Patch::Missing => {}
         Patch::Value(None) => {
             p.insert("release".into(), Value::Null);
+            release_audit = Some(("project.release.clear", json!({ "release": Value::Null })));
         }
         Patch::Value(Some(v)) => match serde_json::from_value::<ReleaseIn>(v) {
-            Ok(r) if r.kind == "script" && check_len(&r.cmd, 1, 2000) => {
+            Ok(r) if r.kind == "script" && valid_release_cmd(&r.cmd) => {
+                let cmd = r.cmd.trim().to_string();
                 p.insert(
                     "release".into(),
                     json!(steve_store::Release {
                         kind: r.kind,
-                        cmd: r.cmd,
+                        cmd: cmd.clone(),
                     }),
                 );
+                release_audit = Some((
+                    "project.release.update",
+                    json!({ "kind": "script", "cmd": cmd }),
+                ));
             }
             _ => bad.push("release".into()),
         },
     }
     if !bad.is_empty() {
+        if let Some(action) = release_action {
+            record_release_config_metric(action, "invalid");
+        }
         return Err(ApiError::Invalid(bad));
     }
     st.write(move |r| {
+        if let Some(action) = release_action {
+            let is_release_owner = r
+                .0
+                .read::<_, StoreError>(|tx| steve_store::approval::release_owner(tx, &c.ws, &c.me))
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            if !is_release_owner {
+                record_release_config_metric(action, "forbidden");
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.project.release_owner_only"),
+                ));
+            }
+        }
         if let Some(Value::String(bot)) = p.get("default_bot")
             && !bot.is_empty()
         {
             own_bot(r, bot, &c.ws)?;
         }
-        ok(Value::Object(r.project_patch(&id, &p, &c.me)?))
+        let updated = r.project_patch(&id, &p, &c.me)?;
+        if let Some((audit_action, detail)) = release_audit {
+            r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+        }
+        if let Some(action) = release_action {
+            record_release_config_metric(action, "ok");
+        }
+        ok(Value::Object(updated))
     })
     .await
 }

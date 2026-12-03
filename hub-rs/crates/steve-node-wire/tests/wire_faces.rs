@@ -275,6 +275,8 @@ async fn a_remote_node_never_offers_secret_files_and_decides_its_commands() {
                 limits: limits(),
                 env: vec![],
                 secrets: vec![],
+                unsandboxed: false,
+                env_mode: ExecEnvMode::Inherit,
             },
         ))
         .await
@@ -326,6 +328,8 @@ async fn a_lost_secret_take_is_never_retried_as_the_same_operation() {
             id: "vault:k".into(),
             how: SecretDelivery::Env { name: "KEY".into() },
         }],
+        unsandboxed: false,
+        env_mode: ExecEnvMode::Inherit,
     };
     let run = tokio::spawn({
         let (fake, c) = (fake.clone(), cmd("op_e", spec.clone()));

@@ -64,6 +64,24 @@ pub fn set_project_path(store: &Store, id: &str, path: &str) -> Result<()> {
     })
 }
 
+/// Replaces `project_node_bindings.(node_id, path)` for `project_id` while leaving
+/// `projects.device_id` and `projects.path` untouched, to test fail-closed handling when a `hub`
+/// project carries an active remote binding.
+pub fn set_project_binding_node(
+    store: &Store,
+    project_id: &str,
+    node_id: &str,
+    path: &str,
+) -> Result<()> {
+    store.write(|tx| {
+        tx.conn.execute(
+            "UPDATE project_node_bindings SET node_id=?1, path=?2 WHERE project_id=?3",
+            [node_id, path, project_id],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn bind_placement(store: &Store, session: &str, workspace: &WorkspaceRef) -> Result<()> {
     store.write(|tx| {
         let json = serde_json::to_string(workspace)?;

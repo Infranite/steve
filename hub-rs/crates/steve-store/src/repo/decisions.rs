@@ -143,6 +143,22 @@ pub enum DecisionSource {
         previous: Option<String>,
         content_hash: String,
     },
+    /// Frozen release step execution contract captured when the approval card was created
+    /// (#682): verified byte-for-byte before Node execution so what the owner approved is
+    /// guaranteed to be what runs.
+    ReleaseStep {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<String>,
+        origin: String,
+        project_id: String,
+        shell_command: String,
+        display_command: String,
+        cwd: String,
+        maintainer_cut: bool,
+        script_path: String,
+        timeout_ms: u64,
+        env_digest: String,
+    },
     Record,
     Revision {
         revision: String,
