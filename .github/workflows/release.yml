@@ -6,10 +6,10 @@ name: Release
 # Cargo builds on hosted runners use no GitHub cache: a cache saved on a tag can be read only by that
 # tag, never by the next one. When an optional self-hosted macOS ARM64 runner is reported online via
 # repository variable `MACOS_RUNNER_STATUS`, `build` (which compiles, verifies, and packages) for
-# `aarch64-apple-darwin` runs on it using a persistent Cargo target directory outside the checkout
-# (always rebuilding workspace crates fresh) with automatic fallback to `macos-15`. `publish` always
-# stays on GitHub-hosted `ubuntu-24.04` so `--deny-self-hosted-runners` attestation verification
-# remains intact.
+# `aarch64-apple-darwin` runs on it using its locally installed Rust toolchain and a persistent
+# Cargo target directory outside the checkout (always rebuilding workspace crates fresh) with
+# automatic fallback to `macos-15`. `publish` always stays on GitHub-hosted `ubuntu-24.04` so
+# `--deny-self-hosted-runners` attestation verification remains intact.
 # Pinned upstream tools (restic) still restore the read-only cache saved by main and re-verify SHA-256.
 # Every job has a time limit of two to several times its longest run; one stopped there is rerun the same way.
 on:
@@ -105,9 +105,10 @@ jobs:
       - name: Select local Python 3.13+ on self-hosted macOS runner
         if: ${{ matrix.self_hosted }}
         run: sh scripts/setup-self-hosted-python.sh
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.github/actions/setup-rust-toolchain
         with:
           toolchain: 1.99.1
+          self-hosted: ${{ matrix.self_hosted }}
       - name: Use persistent Cargo target directory on self-hosted runner
         if: ${{ matrix.self_hosted }}
         run: |
