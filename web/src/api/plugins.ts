@@ -5,7 +5,22 @@ import { modReq } from "@/api"
 export type PluginText = string | Record<string, string>
 export type PluginConfigField = { key: string; label: PluginText; hint?: PluginText; secret: boolean; required: boolean }
 export type PluginState = "starting" | "running" | "waiting" | "stopped"
-export type PluginInstance = { instance: string; connection: string | null; status: { state: PluginState; pid?: number; error?: string } }
+export type PluginProcessStatus = { state: PluginState; pid?: number; error?: string }
+export type PluginInstance = {
+  instance: string
+  connection: string | null
+  status: PluginProcessStatus
+  companion_status?: PluginProcessStatus
+}
+export type PluginCompanionScope = "shared" | "per_instance"
+export type PluginCompanionInfo = {
+  id: string
+  scope: PluginCompanionScope
+  configured: boolean
+  config: PluginConfigField[]
+  status?: PluginProcessStatus
+  endpoint?: string
+}
 export type PluginCapabilityRisk = "read" | "write" | "act_as_user"
 export type PluginCapability = { id: string; risk: PluginCapabilityRisk; label?: PluginText }
 export type PluginVersionSummary = {
@@ -29,7 +44,14 @@ export type Plugin = {
   unsupported: "kind" | "protocol" | "min_hub" | null
   /** the library has a build for the Hub's machine (or one for any machine) */
   available: boolean
-  installed: { version: string; previous_version?: string | null; installed: number; config: PluginConfigField[]; has_companion?: boolean } | null
+  installed: {
+    version: string
+    previous_version?: string | null
+    installed: number
+    config: PluginConfigField[]
+    has_companion?: boolean
+    companion?: PluginCompanionInfo | null
+  } | null
   update: boolean
   /** the caller's own */
   connections: PluginInstance[]
@@ -64,12 +86,32 @@ export const pluginsApi = {
       `/plugins/installed/${e(store)}/${e(plugin)}/rollback`,
       version ? { version } : {},
     ),
-  uninstall: (store: string, plugin: string) => modReq<{ ok: true }>("DELETE", `/plugins/installed/${e(store)}/${e(plugin)}`),
+  configureCompanion: (store: string, plugin: string, config: Record<string, string>) =>
+    modReq<PluginCompanionInfo>(
+      "PUT",
+      `/plugins/installed/${e(store)}/${e(plugin)}/companion`,
+      { config },
+    ),
+  uninstall: (store: string, plugin: string, purgeData = false) =>
+    modReq<{ ok: true }>(
+      "DELETE",
+      `/plugins/installed/${e(store)}/${e(plugin)}${purgeData ? "?purge_data=true" : ""}`,
+    ),
   /** the settings go straight into the body, never anywhere else */
-  connect: (store: string, plugin: string, config: Record<string, string>, identity?: "self" | "bot") =>
-    modReq<{ instance: string; connection: string }>(
+  connect: (
+    store: string,
+    plugin: string,
+    config: Record<string, string>,
+    identity?: "self" | "bot",
+    companionConfig?: Record<string, string>,
+  ) => {
+    const body: Record<string, unknown> = { config }
+    if (identity) body.identity = identity
+    if (companionConfig) body.companion_config = companionConfig
+    return modReq<{ instance: string; connection: string }>(
       "POST",
       `/plugins/installed/${e(store)}/${e(plugin)}/connect`,
-      identity ? { config, identity } : { config },
-    ),
+      body,
+    )
+  },
 }

@@ -342,7 +342,7 @@ const RATIONALE: &[Entry] = &[
     e(Dir, "steve-hub/src/backup.rs", Hub, "measures total bytes in the installation-owned local repository for its capacity metric"),
     e(Fs, "steve-hub/src/backup.rs", Hub, "stages SQLite metadata and atomically replaces an offline database after verifying its restored snapshot"),
     e(Fs, "steve-hub/src/backup/repository.rs", Hub, "publishes the initialized repository and persists the intent to finalize or prune snapshots across interruption"),
-    e(Fs, "steve-hub/src/admin/paths.rs", Hub, "the Hub's own management socket: its private 0700 run directory (or a per-user fallback under TMPDIR when the path is too long), the 0600 pointer file to it, removing only a stale socket of this user that no longer answers, and clearing the installation-owned startup readiness record"),
+    e(Fs, "steve-hub/src/admin/paths.rs", Hub, "the Hub's own management and plugin companion sockets: private 0700 run/fallback directories (O_NOFOLLOW + fstat + fchmod), 0600 pointer and owned socket permission tightening, removing only stale sockets of this user, and clearing the installation-owned startup readiness record"),
     e(Dir, "steve-knowledge/src/eval.rs", Hub, "the offline retrieval eval corpus"),
     e(Fs, "steve-knowledge/src/eval.rs", Hub, "the offline retrieval eval corpus"),
     e(Fs, "steve-knowledge/src/memory_file.rs", Hub, "atomic reads and writes of Hub-owned `$STEVE_HOME/context/` and owner-authorized DirectWrite personal memory files"),

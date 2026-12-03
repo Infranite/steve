@@ -69,17 +69,63 @@ pub fn socket_path(home: &Path) -> Result<PathBuf> {
         Err(e) => Err(e.into()),
     }
 }
-/// Creates `path` (and any missing parents) with mode `0700`, verifies `path` is a real
-/// directory owned by the effective user (never following a symlink), and tightens its mode
-/// to `0700`.
+/// Creates `path` (and any missing parents) with mode `0700`, then opens the target with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies ownership via `fstat` on the pinned descriptor,
+/// and tightens permissions via `fchmod(0o700)` so symlink swaps in world-writable directories
+/// (such as `/tmp`) cannot redirect permission changes or bypass ownership checks.
 pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::DirBuilderExt;
+
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.uid() != super::euid() {
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "private directory path contains NUL byte: {}",
+                path.display()
+            ),
+        )
+    })?;
+    // SAFETY: `c_path` is a NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` rejects
+    // symlinks and non-directories atomically without TOCTOU between lookup and `fchmod`.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        let kind = if err.raw_os_error() == Some(libc::ELOOP)
+            || err.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            io::ErrorKind::PermissionDenied
+        } else {
+            err.kind()
+        };
+        return Err(io::Error::new(
+            kind,
+            format!(
+                "private directory must be owned by this user and not a symlink: {} ({err})",
+                path.display()
+            ),
+        ));
+    }
+    // SAFETY: `open` succeeded and returned a freshly owned directory descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: zero-initialized `stat` struct populated by `fstat` on the owned descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != super::euid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -88,10 +134,37 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
             ),
         ));
     }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    if (st.st_mode & 0o777) != 0o700 {
+        // SAFETY: `fchmod` operates on the exact verified directory inode pinned by `dir_fd`.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
+}
+
+/// Tightens a Unix domain socket owned by the current effective user to mode `0600`, refusing
+/// symlinks, non-sockets, and paths owned by other users.
+pub(crate) fn tighten_owned_socket(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_socket()
+        && meta.uid() == super::euid()
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Removes a stale Unix domain socket at `path` only when it is a real socket owned by the
+/// current effective user (never following symlinks or deleting regular files/directories).
+pub(crate) fn unlink_owned_socket(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_socket()
+        && meta.uid() == super::euid()
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn private_dir(path: &Path) -> Result<()> {
