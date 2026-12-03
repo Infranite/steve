@@ -49,12 +49,7 @@ fn approving_a_release_runs_the_script_and_drain_holds_until_it_exits() {
     let i = k.item("wait", "收尾", Some(&p));
     k.db().item_patch(&i, patch![branch: "steve/x"]).unwrap();
     let s = k.session(&i, "idle");
-    let r = k.decision(&i, Some(&s), "approve", "release", &["yes", "no"]);
-    steve_store::core_fixture::decision(
-        k.db().store(),
-        &r,
-        steve_store::core_fixture::DecisionState::Subject("steve/x"),
-    );
+    let r = k.release_decision(&i, Some(&s), "steve/x");
     k.core.resolve(&r, "yes", "", "me").unwrap();
     assert!(
         k.timeline_texts(&i)
@@ -64,7 +59,7 @@ fn approving_a_release_runs_the_script_and_drain_holds_until_it_exits() {
 
     /* a second release meanwhile is refused with a fail card */
     let other = k.item("wait", "收尾", Some(&p));
-    let r2 = k.decision(&other, None, "approve", "release", &["yes", "no"]);
+    let r2 = k.release_decision(&other, None, &other);
     k.core.resolve(&r2, "yes", "", "me").unwrap();
     assert!(k.open_fails(&other)[0].starts_with(&format!("另一个发布（{i}）正在进行")));
 
@@ -188,7 +183,7 @@ fn a_missing_release_script_fails_the_item() {
         )
         .unwrap();
     let i = k.item("wait", "收尾", Some(&p.id));
-    let r = k.decision(&i, None, "approve", "release", &["yes", "no"]);
+    let r = k.release_decision(&i, None, &i);
     k.core.resolve(&r, "yes", "", "me").unwrap();
     assert_eq!(
         k.open_fails(&i),
@@ -229,12 +224,7 @@ fn a_conflicting_rebase_before_a_release_goes_back_to_the_agent() {
         )
         .unwrap();
     let s = k.session(&i, "idle");
-    let d = k.decision(&i, Some(&s), "approve", "release", &["yes", "no"]);
-    steve_store::core_fixture::decision(
-        k.db().store(),
-        &d,
-        steve_store::core_fixture::DecisionState::Subject(&name),
-    );
+    let d = k.release_decision(&i, Some(&s), &name);
     k.core.resolve(&d, "yes", "", "me").unwrap();
     steve_runtime::testkit::eventually_blocking(
         "The Node rebase conflict hands back to the agent.",
@@ -281,12 +271,7 @@ fn a_clean_rebase_before_a_release_is_noted() {
         )
         .unwrap();
     let s = k.session(&i, "idle");
-    let d = k.decision(&i, Some(&s), "approve", "release", &["yes", "no"]);
-    steve_store::core_fixture::decision(
-        k.db().store(),
-        &d,
-        steve_store::core_fixture::DecisionState::Subject(&name),
-    );
+    let d = k.release_decision(&i, Some(&s), &name);
     k.core.resolve(&d, "yes", "", "me").unwrap();
     steve_runtime::testkit::eventually_blocking(
         "The Node rebase completes and records on the timeline.",

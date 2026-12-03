@@ -1600,6 +1600,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Store connections the snapshot handler took after authorization.",
     ),
     MetricSpec::counter(
+        "steve_release_config_mutations_total",
+        Count,
+        "Project release step configuration mutations at the API boundary. Labels: action (update, clear), outcome (ok, forbidden, invalid).",
+    ),
+    MetricSpec::histogram(
+        "steve_release_execution_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of a Node-executed project release step. Labels: outcome (exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
+        "steve_release_executions_total",
+        Count,
+        "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
         "steve_retention_affected_total",
         Count,
         "Rows retention removed. Labels: entity.",

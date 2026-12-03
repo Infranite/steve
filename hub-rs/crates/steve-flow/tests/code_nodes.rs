@@ -900,6 +900,8 @@ mod on_node {
                     },
                     env: vec![],
                     secrets: vec![],
+                    unsandboxed: false,
+                    env_mode: ExecEnvMode::Inherit,
                 },
             );
             if let Err(e) = self.node.exec(c.clone()).await {

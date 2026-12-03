@@ -475,7 +475,10 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
     title={w.q}
     description={showItem ? <TaskLink i={i} w={w} /> : botName(w.by === "steve" ? "steve" : w.by)}
     label={<span className="flex w-full min-w-0 items-center justify-between gap-2"><span className="truncate">{kindLabel(w)}</span><CardTools i={i} w={w} /></span>}
-    preview={<div className="flex min-w-0 flex-col gap-2 empty:hidden [&>:empty]:hidden"><Detail w={w} reply={isIssueOpen} /></div>}
+    preview={<div className="flex min-w-0 flex-col gap-2 empty:hidden [&>:empty]:hidden">
+      {w.subject === "release" && <div data-release-unsandboxed><Pill tone="attention">{t("core:card.releaseUnsandboxed")}</Pill></div>}
+      <Detail w={w} reply={isIssueOpen} />
+    </div>}
     status="pending"
     footer={isIssueOpen
       ? <div className="w-full min-w-0"><GithubIssueApproval key={w.decision} i={i} w={w} /></div>

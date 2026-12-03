@@ -29,6 +29,26 @@ pub fn owner(r: &mut impl Read, ws: &str, actor: &str) -> Result<bool> {
     Ok(Members::new(r).role(ws, actor)?.as_deref() == Some("owner"))
 }
 
+/// Whether `actor` is both an instance owner (`users.role = 'owner'`) and an owner of workspace
+/// `ws` (`workspace_members.role = 'owner'`), excluding service principals (`svc:*`).
+/// Enforced identically for editing `projects.release` and approving `release` decisions (#682).
+pub fn release_owner(r: &mut impl Read, ws: &str, actor: &str) -> Result<bool> {
+    if crate::base::Viewer::bare(ws, actor).is_service() {
+        return Ok(false);
+    }
+    if !owner(r, ws, actor)? {
+        return Ok(false);
+    }
+    let user_role: Option<String> = r.one(
+        Query::select()
+            .column("role")
+            .from("users")
+            .and_where(Expr::col("id").eq(actor)),
+        |row| row.get(0),
+    )?;
+    Ok(user_role.as_deref() == Some("owner"))
+}
+
 pub fn set(
     w: &mut W<'_>,
     ws: &str,

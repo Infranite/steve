@@ -679,6 +679,7 @@ export default {
     replyHistory: "查看前面的对话",
     starredContact: "⭐ 星标联系人",
     approveRelease: "批准发布",
+    releaseUnsandboxed: "沙箱外执行",
     approveMerge: "批准合并",
     approve: "批准",
     approveEdited: "按修改后批准",

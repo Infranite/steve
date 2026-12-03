@@ -2493,9 +2493,24 @@ impl ChangeOp for CoreBotPatch {
 
 struct CoreProjectPatch(Core);
 impl ChangeOp for CoreProjectPatch {
+    fn validate(&self, _tx: &mut steve_store::W<'_>, _cx: &OpCx, op: &Value) -> ApiResult<()> {
+        let patch = patch_map(op)?;
+        if patch.contains_key("release") {
+            return Err(ApiError::rule(steve_i18n::t!(
+                "core.release.patch_forbidden"
+            )));
+        }
+        Ok(())
+    }
+
     fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
         let tid = op_id(op)?;
         let patch = patch_map(op)?;
+        if patch.contains_key("release") {
+            return Err(ApiError::rule(steve_i18n::t!(
+                "core.release.patch_forbidden"
+            )));
+        }
         let db = self.0.store();
         let x = serde_json::to_value(
             db.project(Some(tid))
@@ -2537,9 +2552,10 @@ impl ChangeOp for CoreProjectPatch {
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         let harnesses = self.0.models().harnesses();
-        let back = steve_modules::changes::still_ours(cx, before_map, after_map, &now, |k| {
+        let mut back = steve_modules::changes::still_ours(cx, before_map, after_map, &now, |k| {
             field_shown("project", k, false, k, &harnesses)
         });
+        back.remove("release");
         if !back.is_empty() {
             db.project_patch(tid, &back, cx.actor).map_err(core_err)?;
         }

@@ -238,6 +238,8 @@ async fn proposal_queues_pending_without_widening_ceiling_or_writing_policy_file
                 limits: live_limits(),
                 env: vec![],
                 secrets: vec![],
+                unsandboxed: false,
+                env_mode: ExecEnvMode::Inherit,
             },
         ))
         .await
@@ -348,6 +350,8 @@ async fn hot_reload_applies_policy_without_restarting_or_interrupting_active_tur
                 limits: live_limits(),
                 env: vec![],
                 secrets: vec![],
+                unsandboxed: false,
+                env_mode: ExecEnvMode::Inherit,
             },
         ))
         .await
@@ -427,6 +431,8 @@ async fn hot_reload_applies_policy_without_restarting_or_interrupting_active_tur
                 limits: live_limits(),
                 env: vec![],
                 secrets: vec![],
+                unsandboxed: false,
+                env_mode: ExecEnvMode::Inherit,
             },
         ))
         .await;

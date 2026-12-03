@@ -280,7 +280,6 @@ const RATIONALE: &[Entry] = &[
     /* Hub-owned durable outputs, Hub-local temp-dir outputs, and releases */
     e(Dir, "steve-hub/src/api/outputs.rs", Hub, "Hub-owned durable `<home>/workspaces/<id>/outputs/` and Hub-local temp-dir output listing only; every project/worktree directory is read via the Node"),
     e(Fs, "steve-hub/src/api/outputs.rs", Hub, "Hub-owned durable `<home>/workspaces/<id>/outputs/` and Hub-local temp-dir output read only; every project/worktree file is read via the Node"),
-    e(Spawn, "steve-core/src/release.rs", Hub, "D12: the release script stays Hub-host for device=hub"),
     e(Fs, "steve-core/src/release.rs", Hub, "D12: release logs and manifests in the Hub home"),
     /* Hub-host work */
     e(Spawn, "steve-hub/src/system.rs", Hub, "host facts (sw_vers, sysctl, uname, hostname)"),
@@ -453,6 +452,7 @@ const RUN_SANDBOX_INTERNALS: &[&str] = &[
     "bwrap_readonly_standalone",
     "Places",
     "LoginStore",
+    "LoginStoreScope",
 ];
 
 fn hub_run_sandbox_internals(sources: &[Source]) -> Vec<Site> {

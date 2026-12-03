@@ -62,6 +62,8 @@ pub struct CoreConfig {
     pub commit: Option<String>,
     /// Disk thresholds for the worktrees' volume (`workspace`).
     pub disk: crate::workspace::DiskPolicy,
+    /// Hard wall-clock deadline enforced by the Node when executing a project release step.
+    pub release_timeout: Duration,
 }
 
 /// The GitHub CLI: `STEVE_GH`, else the first of the usual places that exists, else `gh` on `PATH`.
@@ -115,6 +117,7 @@ impl CoreConfig {
             version: "dev".into(),
             commit: None,
             disk: Default::default(),
+            release_timeout: crate::release::RELEASE_EXEC_TIMEOUT,
         }
     }
 
