@@ -199,7 +199,7 @@ export function ChannelMessageBody({ message: m, provider }: {
   if (m.status === "recalled" || m.deleted_at != null) return <p className="type-body text-muted-foreground" data-message-recalled>{t("channels:body.recalled")}</p>
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.sourceApp")
   if (m.kind === "system_notice") {
-    return <div className="flex min-w-0 flex-col gap-1 type-footnote text-muted-foreground" data-message-system-notice>
+    return <div className="flex min-w-0 flex-col gap-1 type-footnote text-muted-foreground [&_p]:!text-[inherit] [&_p]:!leading-[inherit] [&_p]:!font-[inherit]" data-message-system-notice>
       {hasV2Blocks ? <ContentBlocks content={m.content_v2!} app={app} /> : <span className="whitespace-pre-wrap break-words">{m.text}</span>}
     </div>
   }
