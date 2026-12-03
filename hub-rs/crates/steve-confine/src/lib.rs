@@ -174,12 +174,33 @@ impl Confine {
         }
     }
 
-    /// A principal uses linked credentials. Confined owner sessions also need write access to
-    /// the declared sign-in store when renewing or locking tokens in place, while keeping sibling
-    /// files in that directory protected (Seatbelt regex allowlist; Bubblewrap read-only sibling
-    /// bindings or subdirectory-only bind mounts).
-    pub fn opens_principal_login_store(&self, hide_cli_creds: bool) -> bool {
-        hide_cli_creds || !matches!(self.sandbox, Backend::Off(_))
+    /// Whether a confined session with isolated principal state opens the Node's declared sign-in
+    /// store ([`LoginStore`]).
+    ///
+    /// Non-owner sessions (`hide_cli_creds == true`) always open the store under `HideOthers` so
+    /// hiding the owner's harness homes does not break sign-in.
+    ///
+    /// Owner sessions (`hide_cli_creds == false`) open the store only when the active sandbox can
+    /// grant write access strictly to the declared paths without widening writes to sibling files:
+    /// - macOS Seatbelt enforces a path-name regex allowlist for all scopes.
+    /// - Linux Bubblewrap keeps the store root read-only only when the harness writes strictly
+    ///   inside dedicated subdirectories ([`LoginStoreScope::SubdirsOnly`], such as Kimi Code's
+    ///   `credentials/` and `oauth/`). Harnesses that write top-level files and wildcard lock/temp
+    ///   siblings ([`LoginStoreScope::DirectoryEntries`]) stay read-only on Linux owner sessions
+    ///   so confined sessions cannot create missing sibling configs or replace symlinked siblings.
+    pub fn opens_principal_login_store(
+        &self,
+        hide_cli_creds: bool,
+        scope: LoginStoreScope,
+    ) -> bool {
+        if hide_cli_creds {
+            return true;
+        }
+        match &self.sandbox {
+            Backend::Off(_) => false,
+            Backend::Seatbelt { .. } => true,
+            Backend::Bwrap { .. } => scope == LoginStoreScope::SubdirsOnly,
+        }
     }
 
     /// `program args` run in the sandbox; `readable`: directories it may read although they are
@@ -364,9 +385,8 @@ fn cli_credential_paths(user_home: &Path) -> Vec<PathBuf> {
 /// How a harness writes inside [`LoginStore::dir`]: either top-level files and sibling
 /// lock/temp entries inside `dir` (Codex, Pi, Claude Code), or strictly inside declared
 /// subdirectories (Kimi Code `credentials/` and `oauth/`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginStoreScope {
-    #[default]
     DirectoryEntries,
     SubdirsOnly,
 }
@@ -1446,7 +1466,7 @@ mod tests {
         };
         // Bubblewrap: the directory bound, everything else in it hidden again
         let mut a = vec![];
-        bwrap_login(&mut a, &l, profile::LoginExposure::HideOthers, &[]);
+        bwrap_login(&mut a, &l, profile::LoginExposure::HideOthers, &[], None);
         let a: Vec<String> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         assert_eq!(a[..3], ["--bind".to_string(), s(&store), s(&store)]);
@@ -1526,7 +1546,7 @@ mod tests {
                 true,
                 false,
                 None,
-                (grant && c.opens_principal_login_store(false)).then_some(&login),
+                (grant && c.opens_principal_login_store(false, login.scope)).then_some(&login),
             );
             std::process::Command::new(p)
                 .args(args)
@@ -1802,11 +1822,52 @@ print("ALL_BLOCKED")
     }
 
     #[test]
+    fn opens_principal_login_store_respects_backend_and_scope() {
+        let off = Confine {
+            sandbox: Backend::Off("disabled".into()),
+            files: false,
+            env: None,
+        };
+        assert!(!off.opens_principal_login_store(false, LoginStoreScope::SubdirsOnly));
+        assert!(!off.opens_principal_login_store(false, LoginStoreScope::DirectoryEntries));
+        assert!(off.opens_principal_login_store(true, LoginStoreScope::SubdirsOnly));
+        assert!(off.opens_principal_login_store(true, LoginStoreScope::DirectoryEntries));
+
+        let seatbelt = Confine {
+            sandbox: Backend::Seatbelt {
+                rules: String::new(),
+                steve_home: None,
+                node_home: None,
+            },
+            files: true,
+            env: None,
+        };
+        assert!(seatbelt.opens_principal_login_store(false, LoginStoreScope::SubdirsOnly));
+        assert!(seatbelt.opens_principal_login_store(false, LoginStoreScope::DirectoryEntries));
+        assert!(seatbelt.opens_principal_login_store(true, LoginStoreScope::SubdirsOnly));
+        assert!(seatbelt.opens_principal_login_store(true, LoginStoreScope::DirectoryEntries));
+
+        let bwrap = Confine {
+            sandbox: Backend::Bwrap {
+                bwrap: "/usr/bin/bwrap".into(),
+                steve_home: "/tmp/steve".into(),
+                node_home: "/tmp/steve/data/node".into(),
+            },
+            files: true,
+            env: None,
+        };
+        assert!(bwrap.opens_principal_login_store(false, LoginStoreScope::SubdirsOnly));
+        assert!(!bwrap.opens_principal_login_store(false, LoginStoreScope::DirectoryEntries));
+        assert!(bwrap.opens_principal_login_store(true, LoginStoreScope::SubdirsOnly));
+        assert!(bwrap.opens_principal_login_store(true, LoginStoreScope::DirectoryEntries));
+    }
+
+    #[test]
     fn owner_bwrap_kimi_binds_only_login_subdirs_and_keeps_store_root_readonly() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let (c, user, work, principal_state) = bwrap_fixture(&root);
-        assert!(c.opens_principal_login_store(false));
+        assert!(c.opens_principal_login_store(false, LoginStoreScope::SubdirsOnly));
 
         let kimi = user.join(".kimi-code");
         let creds = kimi.join("credentials");
@@ -1867,7 +1928,7 @@ print("ALL_BLOCKED")
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let (c, user, work, principal_state) = bwrap_fixture(&root);
-        assert!(c.opens_principal_login_store(true));
+        assert!(c.opens_principal_login_store(true, LoginStoreScope::SubdirsOnly));
 
         let kimi = user.join(".kimi-code");
         let creds = kimi.join("credentials");
@@ -1958,23 +2019,28 @@ print("ALL_BLOCKED")
     }
 
     #[test]
-    fn owner_bwrap_directory_entries_ro_binds_siblings_without_hiding_them() {
+    fn owner_bwrap_directory_entries_never_binds_store_dir_writable() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let (c, user, work, principal_state) = bwrap_fixture(&root);
+        assert!(!c.opens_principal_login_store(false, LoginStoreScope::DirectoryEntries));
 
         let codex = user.join(".codex");
         let skills = codex.join("skills");
+        let dotfiles = root.join("dotfiles");
         std::fs::create_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
         let auth = codex.join("auth.json");
         let agents = codex.join("AGENTS.md");
-        let cfg = codex.join("config.toml");
+        let ext_cfg = dotfiles.join("config.toml");
         std::fs::write(&auth, "{}").unwrap();
         std::fs::write(&agents, "instructions").unwrap();
-        std::fs::write(&cfg, "model = \"gpt\"").unwrap();
+        std::fs::write(&ext_cfg, "model = \"gpt\"").unwrap();
         std::fs::write(skills.join("a.md"), "skill").unwrap();
-        // A sibling symlink pointing to an admitted credential file must not make auth.json ro-bound.
-        std::os::unix::fs::symlink(&auth, codex.join("alias_auth.json")).unwrap();
+        // External symlink, internal symlink, and dangling symlink must all stay read-only.
+        std::os::unix::fs::symlink(&ext_cfg, codex.join("config.toml")).unwrap();
+        std::os::unix::fs::symlink(&agents, codex.join("AGENTS.override.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), codex.join("dangling.toml")).unwrap();
 
         let login = LoginStore {
             dir: codex.clone(),
@@ -1986,6 +2052,9 @@ print("ALL_BLOCKED")
                 .store_names(),
             scope: LoginStoreScope::DirectoryEntries,
         };
+        // Even if a caller passes a DirectoryEntries store directly under ReadOnlyOthers
+        // (owner mode), bwrap_login must never emit `--bind <dir> <dir>` or any writable bind
+        // under `<dir>`.
         let (_, args) = c.wrap_in_mode(
             "/bin/tool".into(),
             vec![],
@@ -2002,25 +2071,158 @@ print("ALL_BLOCKED")
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
 
-        assert!(has_arg_triple(&args, "--bind", &codex, &codex), "{args:?}");
+        assert!(!has_arg_triple(&args, "--bind", &codex, &codex), "{args:?}");
         assert!(
-            has_arg_triple(&args, "--ro-bind", &agents, &agents),
+            has_arg_triple(&args, "--ro-bind", &codex, &codex),
             "{args:?}"
         );
         assert!(
-            has_arg_triple(&args, "--ro-bind", &skills, &skills),
-            "{args:?}"
+            !args.windows(3).any(|w| w[0] == "--bind"
+                && (Path::new(&w[1]).starts_with(&codex) || Path::new(&w[2]).starts_with(&codex))),
+            "must not emit any writable --bind under DirectoryEntries store in owner mode: {args:?}"
         );
-        assert!(has_arg_triple(&args, "--ro-bind", &cfg, &cfg), "{args:?}");
-        assert!(!has_arg_pair(&args, "--tmpfs", &skills), "{args:?}");
-        assert!(
-            !has_arg_triple(&args, "--ro-bind", Path::new("/dev/null"), &agents),
-            "{args:?}"
-        );
-        assert!(
-            !has_arg_triple(&args, "--ro-bind", &auth, &auth),
-            "{args:?}"
-        );
+    }
+
+    #[test]
+    fn bwrap_login_refuses_paths_overlapping_control_plane() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let steve_home = root.join("steve");
+        // Separate node_home outside steve_home (remote Node layout) to verify both roots.
+        let node_home = root.join("separate-node");
+        let user = root.join("user");
+        let work = root.join("work");
+        let principal_state = node_home.join("state/p1/harness");
+        for p in [
+            steve_home.join("signing"),
+            steve_home.join("worktrees"),
+            steve_home.join("scratch"),
+            node_home.join("secrets"),
+            principal_state.clone(),
+            user.clone(),
+            work.clone(),
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let c = Confine {
+            sandbox: Backend::Bwrap {
+                bwrap: "/usr/bin/bwrap".into(),
+                steve_home: steve_home.clone(),
+                node_home: node_home.clone(),
+            },
+            files: true,
+            env: None,
+        };
+        let render = |login: &LoginStore, hide_cli_creds: bool| -> Vec<String> {
+            let (_, args) = c.wrap_in_mode(
+                "/bin/tool".into(),
+                vec![],
+                &[],
+                std::slice::from_ref(&principal_state),
+                Some(&work),
+                true,
+                hide_cli_creds,
+                Some(&user),
+                Some(login),
+            );
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. Login store dir itself equal to, inside, or an ancestor of steve_home / node_home
+        //    must be ignored completely across both scopes and both exposure modes.
+        for target_dir in [
+            steve_home.clone(),
+            steve_home.join("signing"),
+            node_home.clone(),
+            node_home.join("secrets"),
+            root.clone(),
+        ] {
+            for scope in [
+                LoginStoreScope::SubdirsOnly,
+                LoginStoreScope::DirectoryEntries,
+            ] {
+                let login = LoginStore {
+                    dir: target_dir.clone(),
+                    names: vec!["signing".into(), "secrets".into(), "auth.json".into()],
+                    scope,
+                };
+                for hide in [false, true] {
+                    let args = render(&login, hide);
+                    assert!(
+                        !has_arg_triple(&args, "--ro-bind", &target_dir, &target_dir),
+                        "must not ro-bind control-overlapping dir {target_dir:?} (hide={hide}): {args:?}"
+                    );
+                    if target_dir != node_home {
+                        assert!(
+                            !has_arg_triple(&args, "--bind", &target_dir, &target_dir),
+                            "must not bind control-overlapping dir {target_dir:?} (hide={hide}): {args:?}"
+                        );
+                    }
+                    assert!(
+                        !has_arg_triple(
+                            &args,
+                            "--bind",
+                            &steve_home.join("signing"),
+                            &steve_home.join("signing")
+                        ),
+                        "must not bind steve_home/signing (hide={hide}): {args:?}"
+                    );
+                    assert!(
+                        !has_arg_triple(
+                            &args,
+                            "--bind",
+                            &node_home.join("secrets"),
+                            &node_home.join("secrets")
+                        ),
+                        "must not bind node_home/secrets (hide={hide}): {args:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. SubdirsOnly store outside control plane whose declared subdir symlink targets
+        //    steve_home, steve_home/signing, node_home, node_home/secrets, or an ancestor (`root`)
+        //    still binds the safe sibling subdir (`credentials`) while skipping the control target.
+        for (idx, bad_target) in [
+            steve_home.clone(),
+            steve_home.join("signing"),
+            node_home.clone(),
+            node_home.join("secrets"),
+            root.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let kimi = user.join(format!(".kimi-case-{idx}"));
+            let creds = kimi.join("credentials");
+            let oauth_link = kimi.join("oauth");
+            std::fs::create_dir_all(&creds).unwrap();
+            std::os::unix::fs::symlink(&bad_target, &oauth_link).unwrap();
+            let login = LoginStore {
+                dir: kimi.clone(),
+                names: vec!["credentials".into(), "oauth".into()],
+                scope: LoginStoreScope::SubdirsOnly,
+            };
+            for hide in [false, true] {
+                let args = render(&login, hide);
+                assert!(
+                    has_arg_triple(&args, "--bind", &creds, &creds),
+                    "safe credentials subdir must still bind (hide={hide}): {args:?}"
+                );
+                assert!(
+                    !has_arg_triple(&args, "--bind", &bad_target, &oauth_link),
+                    "must not bind control target {bad_target:?} to {oauth_link:?} (hide={hide}): {args:?}"
+                );
+                if bad_target != node_home {
+                    assert!(
+                        !has_arg_triple(&args, "--bind", &bad_target, &bad_target),
+                        "must not bind control target {bad_target:?} to itself (hide={hide}): {args:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2087,7 +2289,8 @@ print("ALL_BLOCKED")
                 true,
                 hide,
                 Some(&fake_home),
-                c.opens_principal_login_store(hide).then_some(&login),
+                c.opens_principal_login_store(hide, login.scope)
+                    .then_some(&login),
             );
             std::process::Command::new(p).args(a).output().unwrap()
         };
@@ -2104,7 +2307,7 @@ print("ALL_BLOCKED")
         };
 
         // Owner session: refreshes OAuth and reads config.toml, but cannot write siblings.
-        assert!(owner_confine.opens_principal_login_store(false));
+        assert!(owner_confine.opens_principal_login_store(false, login.scope));
         let o = run_in(&owner_confine, false, &refresh("owner-new"));
         assert!(o.status.success(), "{o:?}");
         assert_eq!(
@@ -2130,7 +2333,7 @@ print("ALL_BLOCKED")
         );
 
         // Non-owner session: refreshes OAuth, cannot read or write config.toml.
-        assert!(non_owner_confine.opens_principal_login_store(true));
+        assert!(non_owner_confine.opens_principal_login_store(true, login.scope));
         let no_o = run_in(&non_owner_confine, true, &refresh("non-owner-new"));
         assert!(no_o.status.success(), "{no_o:?}");
         assert_eq!(
@@ -2151,12 +2354,13 @@ print("ALL_BLOCKED")
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn owner_and_non_owner_bwrap_allow_kimi_oauth_refresh_and_codex_renewal() {
+    fn owner_and_non_owner_bwrap_allow_kimi_oauth_refresh_and_protect_directory_entries() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let steve_home = root.join("steve");
         let node_home = steve_home.join("data/node");
         let fake_home = root.join("user");
+        let dotfiles = root.join("dotfiles");
         let ws = root.join("ws");
         let principal_kimi = node_home.join("state/p-kimi/harness");
         let principal_codex = node_home.join("state/p-codex/harness");
@@ -2168,6 +2372,7 @@ print("ALL_BLOCKED")
             principal_kimi.clone(),
             principal_codex.clone(),
             fake_home.clone(),
+            dotfiles.clone(),
             ws.clone(),
         ] {
             std::fs::create_dir_all(p).unwrap();
@@ -2189,6 +2394,12 @@ print("ALL_BLOCKED")
         std::fs::write(kimi_store.join("credentials/kimi-code.json"), "old").unwrap();
         std::fs::write(kimi_store.join("config.toml"), "owner-cfg").unwrap();
         std::fs::write(kimi_store.join("unrelated"), "keep").unwrap();
+        std::fs::write(dotfiles.join("kimi-ext.toml"), "ext-kimi").unwrap();
+        std::os::unix::fs::symlink(
+            dotfiles.join("kimi-ext.toml"),
+            kimi_store.join("ext_link.toml"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
             kimi_store.join("credentials"),
             principal_kimi.join("credentials"),
@@ -2206,7 +2417,7 @@ print("ALL_BLOCKED")
                 .store_names(),
             scope: LoginStoreScope::SubdirsOnly,
         };
-        let run_bwrap = |state: &PathBuf, login: &LoginStore, hide: bool, cmd: &str| {
+        let run_bwrap = |state: &PathBuf, login: Option<&LoginStore>, hide: bool, cmd: &str| {
             let (p, a) = c.wrap_in_mode(
                 "/bin/sh".into(),
                 vec!["-c".into(), cmd.into()],
@@ -2216,7 +2427,7 @@ print("ALL_BLOCKED")
                 true,
                 hide,
                 Some(&fake_home),
-                c.opens_principal_login_store(hide).then_some(login),
+                login,
             );
             std::process::Command::new(p).args(a).output().unwrap()
         };
@@ -2232,10 +2443,10 @@ print("ALL_BLOCKED")
             )
         };
 
-        assert!(c.opens_principal_login_store(false));
+        assert!(c.opens_principal_login_store(false, kimi_login.scope));
         let owner_res = run_bwrap(
             &principal_kimi,
-            &kimi_login,
+            Some(&kimi_login),
             false,
             &kimi_refresh("owner-new"),
         );
@@ -2246,46 +2457,30 @@ print("ALL_BLOCKED")
         );
         let cfg = run_bwrap(
             &principal_kimi,
-            &kimi_login,
+            Some(&kimi_login),
             false,
             &format!("cat {kd}/config.toml"),
         );
         assert!(cfg.status.success(), "{cfg:?}");
         assert_eq!(String::from_utf8_lossy(&cfg.stdout), "owner-cfg");
-        assert!(
-            !run_bwrap(
-                &principal_kimi,
-                &kimi_login,
-                false,
-                &format!("printf x > {kd}/config.toml")
-            )
-            .status
-            .success()
-        );
-        assert!(
-            !run_bwrap(
-                &principal_kimi,
-                &kimi_login,
-                false,
-                &format!("printf x > {kd}/unrelated")
-            )
-            .status
-            .success()
-        );
-        assert!(
-            !run_bwrap(
-                &principal_kimi,
-                &kimi_login,
-                false,
-                &format!("printf x > {kd}/new.txt")
-            )
-            .status
-            .success()
-        );
+        for blocked in [
+            format!("printf x > {kd}/config.toml"),
+            format!("printf x > {kd}/unrelated"),
+            format!("printf x > {kd}/new.txt"),
+            format!("rm {kd}/ext_link.toml && printf hack > {kd}/ext_link.toml"),
+        ] {
+            assert!(
+                !run_bwrap(&principal_kimi, Some(&kimi_login), false, &blocked)
+                    .status
+                    .success(),
+                "expected blocked owner write in Kimi store root: {blocked}"
+            );
+        }
 
+        assert!(c.opens_principal_login_store(true, kimi_login.scope));
         let non_owner_res = run_bwrap(
             &principal_kimi,
-            &kimi_login,
+            Some(&kimi_login),
             true,
             &kimi_refresh("non-owner-new"),
         );
@@ -2297,7 +2492,7 @@ print("ALL_BLOCKED")
         assert!(
             !run_bwrap(
                 &principal_kimi,
-                &kimi_login,
+                Some(&kimi_login),
                 true,
                 &format!("cat {kd}/config.toml")
             )
@@ -2307,7 +2502,7 @@ print("ALL_BLOCKED")
         // Non-owner's store root is an ephemeral --tmpfs: writes never reach the host store.
         let _ = run_bwrap(
             &principal_kimi,
-            &kimi_login,
+            Some(&kimi_login),
             true,
             &format!("printf x > {kd}/new.txt && printf hack > {kd}/config.toml"),
         );
@@ -2317,17 +2512,27 @@ print("ALL_BLOCKED")
             "owner-cfg"
         );
 
-        // Part B: Codex (DirectoryEntries) owner renewal under real bwrap keeps siblings read-only.
+        // Part B: Codex (DirectoryEntries) stays read-only for Linux Bubblewrap owner sessions so
+        // missing sibling configs cannot be created and symlinked siblings cannot be unlinked or
+        // replaced — both via opens_principal_login_store (None) and defense-in-depth (Some).
         let codex_store = fake_home.join(".codex");
         std::fs::create_dir_all(codex_store.join("skills")).unwrap();
         std::fs::write(codex_store.join("auth.json"), "old-codex").unwrap();
         std::fs::write(codex_store.join("AGENTS.md"), "owner-agents").unwrap();
         std::fs::write(codex_store.join("skills/a.md"), "skill-a").unwrap();
+        std::fs::write(dotfiles.join("codex-ext.toml"), "ext-codex").unwrap();
         std::os::unix::fs::symlink(
-            codex_store.join("auth.json"),
-            codex_store.join("alias_auth"),
+            dotfiles.join("codex-ext.toml"),
+            codex_store.join("ext_cfg.toml"),
         )
         .unwrap();
+        std::os::unix::fs::symlink(
+            codex_store.join("AGENTS.md"),
+            codex_store.join("int_agents.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), codex_store.join("dangling.toml"))
+            .unwrap();
         std::os::unix::fs::symlink(
             codex_store.join("auth.json"),
             principal_codex.join("auth.json"),
@@ -2344,64 +2549,51 @@ print("ALL_BLOCKED")
                 .store_names(),
             scope: LoginStoreScope::DirectoryEntries,
         };
-        let cs = principal_codex.display();
+        assert!(!c.opens_principal_login_store(false, codex_login.scope));
         let cd = codex_store.display();
-        let codex_renew = format!(
-            "target=$(readlink {cs}/auth.json) && dir=$(dirname \"$target\") && \
-             mkdir \"$target.lock\" && printf 'new-codex' > \"$dir/.auth-tmp.1\" && \
-             mv \"$dir/.auth-tmp.1\" \"$target\" && rmdir \"$target.lock\""
-        );
-        let codex_res = run_bwrap(&principal_codex, &codex_login, false, &codex_renew);
-        assert!(codex_res.status.success(), "{codex_res:?}");
+        for login_arg in [None, Some(&codex_login)] {
+            let agents_out = run_bwrap(
+                &principal_codex,
+                login_arg,
+                false,
+                &format!("cat {cd}/AGENTS.md"),
+            );
+            assert!(agents_out.status.success(), "{agents_out:?}");
+            assert_eq!(String::from_utf8_lossy(&agents_out.stdout), "owner-agents");
+            let skill_out = run_bwrap(
+                &principal_codex,
+                login_arg,
+                false,
+                &format!("cat {cd}/skills/a.md"),
+            );
+            assert!(skill_out.status.success(), "{skill_out:?}");
+            assert_eq!(String::from_utf8_lossy(&skill_out.stdout), "skill-a");
+
+            for blocked in [
+                format!("printf hack > {cd}/AGENTS.md"),
+                format!("rm {cd}/AGENTS.md"),
+                format!("printf hack > {cd}/skills/new"),
+                format!("printf hack > {cd}/config.toml"),
+                format!("printf hack > {cd}/AGENTS.override.md"),
+                format!("printf hack > {cd}/new.txt"),
+                format!("rm {cd}/ext_cfg.toml && printf hack > {cd}/ext_cfg.toml"),
+                format!("rm {cd}/int_agents.md && printf hack > {cd}/int_agents.md"),
+                format!("rm {cd}/dangling.toml && printf hack > {cd}/dangling.toml"),
+            ] {
+                assert!(
+                    !run_bwrap(&principal_codex, login_arg, false, &blocked)
+                        .status
+                        .success(),
+                    "expected blocked owner write in Codex store (login={:?}): {blocked}",
+                    login_arg.is_some()
+                );
+            }
+        }
+        assert!(!codex_store.join("config.toml").exists());
+        assert!(!codex_store.join("AGENTS.override.md").exists());
         assert_eq!(
-            std::fs::read_to_string(codex_store.join("auth.json")).unwrap(),
-            "new-codex"
-        );
-        let agents_out = run_bwrap(
-            &principal_codex,
-            &codex_login,
-            false,
-            &format!("cat {cd}/AGENTS.md"),
-        );
-        assert!(agents_out.status.success(), "{agents_out:?}");
-        assert_eq!(String::from_utf8_lossy(&agents_out.stdout), "owner-agents");
-        let skill_out = run_bwrap(
-            &principal_codex,
-            &codex_login,
-            false,
-            &format!("cat {cd}/skills/a.md"),
-        );
-        assert!(skill_out.status.success(), "{skill_out:?}");
-        assert_eq!(String::from_utf8_lossy(&skill_out.stdout), "skill-a");
-        assert!(
-            !run_bwrap(
-                &principal_codex,
-                &codex_login,
-                false,
-                &format!("printf hack > {cd}/AGENTS.md")
-            )
-            .status
-            .success()
-        );
-        assert!(
-            !run_bwrap(
-                &principal_codex,
-                &codex_login,
-                false,
-                &format!("rm {cd}/AGENTS.md")
-            )
-            .status
-            .success()
-        );
-        assert!(
-            !run_bwrap(
-                &principal_codex,
-                &codex_login,
-                false,
-                &format!("printf hack > {cd}/skills/new")
-            )
-            .status
-            .success()
+            std::fs::read_to_string(dotfiles.join("codex-ext.toml")).unwrap(),
+            "ext-codex"
         );
     }
 }

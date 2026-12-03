@@ -2804,13 +2804,14 @@ async fn open_harness(
     }
     let hide_cli_creds = row.open.state.as_ref().is_some_and(|st| !st.import_owner);
     // Even reading Pi's linked auth.json takes a lock beside its real target. Allow the
-    // declared names where the Node keeps its sign-in, not the whole harness directory.
+    // declared names where the Node keeps its sign-in, not the whole harness directory, and only
+    // when the active sandbox can grant writes without widening sibling access.
     let login_store = match (&row.open.state, &state, &declared_state) {
-        (Some(_), Some(_), Some(sd))
-            if inner.confine.opens_principal_login_store(hide_cli_creds) =>
-        {
-            node_login_store(inner, &harness, sd)
-        }
+        (Some(_), Some(_), Some(sd)) => node_login_store(inner, &harness, sd).filter(|store| {
+            inner
+                .confine
+                .opens_principal_login_store(hide_cli_creds, store.scope)
+        }),
         _ => None,
     };
     let (program, args) = if adapter_props.nested_sandbox {

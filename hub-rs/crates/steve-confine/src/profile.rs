@@ -209,7 +209,13 @@ fn render_bwrap(policy: BwrapPolicy<'_>, program: PathBuf, args: Vec<OsString>) 
         && (policy.login_exposure == LoginExposure::HideOthers
             || !matches!(policy.root, RootAccess::Writable))
     {
-        bwrap_login(&mut a, login, policy.login_exposure, &masked);
+        bwrap_login(
+            &mut a,
+            login,
+            policy.login_exposure,
+            &masked,
+            policy.control,
+        );
     }
     for path in policy.readable {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -532,6 +538,21 @@ pub(super) fn seatbelt_login(l: &LoginStore) -> String {
     s
 }
 
+/// Returns true if `path` equals, lies inside, or is an ancestor of any control-plane path in
+/// `control` (`steve_home`, `node_home`, and their protected/hidden entries). Both sides are
+/// canonicalized paths (see [`crate::control::bwrap_plan`]).
+fn overlaps_control(path: &Path, control: Option<&BwrapPlan>) -> bool {
+    let Some(p) = control else {
+        return false;
+    };
+    p.masked
+        .iter()
+        .chain(p.writable.iter())
+        .chain(p.hidden_dirs.iter())
+        .chain(p.hidden_files.iter())
+        .any(|c| path == c || path.starts_with(c) || c.starts_with(path))
+}
+
 /// Bubblewrap: opens the Node's sign-in store to a confined session.
 ///
 /// For `SubdirsOnly` (such as Kimi Code's `credentials` and `oauth`), only the declared
@@ -539,19 +560,26 @@ pub(super) fn seatbelt_login(l: &LoginStore) -> String {
 /// empty `tmpfs` (if not already masked by `bwrap_hide_cli`) so siblings cannot be read, whereas
 /// under `ReadOnlyOthers`, the store root is bound read-only before opening those subdirectories.
 ///
-/// For `DirectoryEntries` (such as Codex, Pi, and Claude Code), the store directory itself is
-/// bound read-write so locks and temporary rename siblings can be created, while every other
-/// entry inside it is masked (`HideOthers`) or bound read-only (`ReadOnlyOthers`).
+/// For `DirectoryEntries` (such as Codex, Pi, and Claude Code):
+/// - Under `HideOthers` (non-owner sessions), the store directory is bound read-write so locks and
+///   temporary rename siblings can be created, while every other entry inside it is masked.
+/// - Under `ReadOnlyOthers` (owner sessions), the store directory is never bound read-write
+///   (binding the parent directory writable would let the session create missing sibling configs
+///   or unlink/replace symlinked siblings); it stays bound read-only (`--ro-bind`).
+///
+/// Any store directory or resolved subdirectory overlapping the control plane (`steve_home` /
+/// `node_home` in `control`) is skipped so login mounts can never undo control-plane masking.
 pub(super) fn bwrap_login(
     a: &mut Vec<OsString>,
     l: &LoginStore,
     exposure: LoginExposure,
     masked: &[PathBuf],
+    control: Option<&BwrapPlan>,
 ) {
     let Ok(dir) = std::fs::canonicalize(&l.dir) else {
         return;
     };
-    if !dir.is_dir() || l.names.is_empty() {
+    if !dir.is_dir() || l.names.is_empty() || overlaps_control(&dir, control) {
         return;
     }
     if l.scope == LoginStoreScope::SubdirsOnly {
@@ -573,7 +601,8 @@ pub(super) fn bwrap_login(
             let Ok(real) = std::fs::canonicalize(&sub) else {
                 continue;
             };
-            if !real.is_dir() {
+            if !real.is_dir() || overlaps_control(&sub, control) || overlaps_control(&real, control)
+            {
                 continue;
             }
             let mount_dst = match exposure {
@@ -582,6 +611,11 @@ pub(super) fn bwrap_login(
             };
             a.extend(["--bind".into(), real.into(), mount_dst.into()]);
         }
+        return;
+    }
+
+    if exposure == LoginExposure::ReadOnlyOthers {
+        a.extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
         return;
     }
 
@@ -596,7 +630,7 @@ pub(super) fn bwrap_login(
         if l.admits(&e.file_name().to_string_lossy()) {
             continue;
         }
-        // what a link in it leads to is hidden/protected only when it is in the directory too
+        // what a link in it leads to is hidden only when it is in the directory too
         let Ok(real) = std::fs::canonicalize(e.path()) else {
             continue;
         };
@@ -616,16 +650,10 @@ pub(super) fn bwrap_login(
         if !is_dir && !real.is_file() {
             continue;
         }
-        match exposure {
-            LoginExposure::HideOthers if is_dir => {
-                a.extend(["--tmpfs".into(), real.into()]);
-            }
-            LoginExposure::HideOthers => {
-                a.extend(["--ro-bind".into(), "/dev/null".into(), real.into()]);
-            }
-            LoginExposure::ReadOnlyOthers => {
-                a.extend(["--ro-bind".into(), real.clone().into(), real.into()]);
-            }
+        if is_dir {
+            a.extend(["--tmpfs".into(), real.into()]);
+        } else {
+            a.extend(["--ro-bind".into(), "/dev/null".into(), real.into()]);
         }
     }
 }
