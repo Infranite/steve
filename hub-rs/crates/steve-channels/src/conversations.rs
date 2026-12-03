@@ -1845,61 +1845,48 @@ pub enum LastAuthor {
 /// Bound on following `parties.merged_into` chains during conversation sender attribution.
 const MAX_PARTY_MERGE_HOPS: usize = 16;
 
-/// Minimum length of the uppercase alphanumeric suffix on a raw Slack user/bot ID (`U0123ABCD`).
-const MIN_SLACK_OPAQUE_ID_SUFFIX_LEN: usize = 7;
-
-fn looks_like_slack_opaque_id(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !matches!(first, 'U' | 'W' | 'B') {
-        return false;
+/// Returns `true` when `candidate` literally equals one of the raw handles stored on an account
+/// (exact value or the trailing `:value` segment of a qualified handle). Pure provenance equality
+/// with no platform-specific shape/prefix guessing: ensures placeholder handle copies written when
+/// no display name was reported are never presented as a display name.
+fn equals_stored_handle<'a>(candidate: &str, handles: impl IntoIterator<Item = &'a str>) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return true;
     }
-    let rest = &s[first.len_utf8()..];
-    rest.len() >= MIN_SLACK_OPAQUE_ID_SUFFIX_LEN
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        && rest.chars().any(|c| c.is_ascii_digit())
+    handles.into_iter().any(|raw| {
+        let h = raw.trim();
+        !h.is_empty()
+            && (h.eq_ignore_ascii_case(trimmed)
+                || h.rsplit_once(':').is_some_and(|(_, tail)| {
+                    !tail.is_empty() && tail.eq_ignore_ascii_case(trimmed)
+                }))
+    })
 }
 
-fn readable_sender_name_against<'a>(
+fn explicit_display_name<'a>(
     raw: &str,
-    handles: impl IntoIterator<Item = &'a str>,
+    stored_handles: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let tail = trimmed.rsplit(':').next().unwrap_or(trimmed);
-    if crate::context::raw_name(trimmed)
-        || steve_modules::accounts::looks_like_handle(tail)
-        || steve_modules::accounts::matches_raw_handle(trimmed, handles)
-    {
+    if trimmed.is_empty() || equals_stored_handle(trimmed, stored_handles) {
         return None;
     }
     Some(trimmed.to_string())
 }
 
-fn party_name_matches_opaque_account(
+fn party_name_is_account_handle(
     r: &mut impl steve_store::Read,
     ws: &str,
     party_id: &str,
     candidate: &str,
 ) -> ChannelResult<bool> {
     for acc in steve_store::Accounts(r).of_party(ws, party_id)? {
-        if acc.status != "active" {
-            continue;
-        }
-        if !steve_modules::accounts::is_opaque_handle(&acc.family, &acc.handle_display) {
-            continue;
-        }
         let extra = steve_store::Accounts(r).handles_of(&acc.id)?;
         let iter = [acc.handle_display.as_str(), acc.handle.as_str()]
             .into_iter()
             .chain(extra.iter().map(|(h, _)| h.as_str()));
-        if steve_modules::accounts::matches_raw_handle(candidate, iter) {
+        if equals_stored_handle(candidate, iter) {
             return Ok(true);
         }
     }
@@ -1937,52 +1924,51 @@ fn party_belongs_to_user(
     Ok(false)
 }
 
-enum PartyNameLookup {
-    /// Canonical live party visible to the viewer: `(canonical_party_id, readable_name)`.
-    Visible { id: String, name: Option<String> },
+enum PartyView {
+    /// Canonical live party visible to the viewer, with its explicit display name (if any).
+    Visible(Option<String>),
     /// Party (or its merge target) is deleted or not visible to the viewer; fail closed.
     Denied,
     /// Party does not exist in `ws`, or merge chain is broken/cyclic.
     Missing,
 }
 
-fn canonical_party_lookup(
+fn canonical_party_view(
     r: &mut impl steve_store::Read,
     ws: &str,
     viewer: &steve_store::base::Viewer,
     party_id: &str,
-    raw_handles: &[&str],
-) -> ChannelResult<PartyNameLookup> {
+    stored_handles: &[&str],
+) -> ChannelResult<PartyView> {
     let mut visited = std::collections::HashSet::new();
     let mut current = Some(party_id.to_string());
     for _ in 0..MAX_PARTY_MERGE_HOPS {
         let Some(id) = current else { break };
         if !visited.insert(id.clone()) {
-            return Ok(PartyNameLookup::Missing);
+            return Ok(PartyView::Missing);
         }
         let Some(party) = steve_store::Contacts::new(r).party(&id)? else {
-            return Ok(PartyNameLookup::Missing);
+            return Ok(PartyView::Missing);
         };
         if party.workspace_id != ws {
-            return Ok(PartyNameLookup::Missing);
+            return Ok(PartyView::Missing);
         }
         if party.status == "deleted" {
-            return Ok(PartyNameLookup::Denied);
+            return Ok(PartyView::Denied);
         }
         if party.merged_into.is_none() {
             if !viewer.sees(&party.visibility, &party.created_by) {
-                return Ok(PartyNameLookup::Denied);
+                return Ok(PartyView::Denied);
             }
-            let name = match readable_sender_name_against(&party.name, raw_handles.iter().copied())
-            {
-                Some(n) if !party_name_matches_opaque_account(r, ws, &party.id, &n)? => Some(n),
+            let name = match explicit_display_name(&party.name, stored_handles.iter().copied()) {
+                Some(name) if !party_name_is_account_handle(r, ws, &party.id, &name)? => Some(name),
                 _ => None,
             };
-            return Ok(PartyNameLookup::Visible { id: party.id, name });
+            return Ok(PartyView::Visible(name));
         }
         current = party.merged_into;
     }
-    Ok(PartyNameLookup::Missing)
+    Ok(PartyView::Missing)
 }
 
 fn is_viewer_sender(
@@ -2018,6 +2004,10 @@ fn is_viewer_sender(
     Ok(false)
 }
 
+/// Resolves an explicit display name for a non-viewer, non-Steve sender from deterministic sources
+/// only: the canonical visible party's display name or the plugin-reported account `display_name`.
+/// Raw handles are never used as display names, and deleted or viewer-invisible parties fail
+/// closed so neither `party.name` nor `account.display_name` leaks.
 fn resolve_other_sender_name(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -2026,17 +2016,17 @@ fn resolve_other_sender_name(
     sender_party_id: Option<&str>,
 ) -> ChannelResult<Option<String>> {
     let mut account_party: Option<String> = None;
-    let mut handle_fallback: Option<String> = None;
     let mut owned_handles: Vec<String> = Vec::new();
+    let mut account_display_name: Option<String> = None;
     if let Some(acc_id) = sender_account_id.filter(|id| !id.is_empty())
         && let Some(info) = steve_store::accounts::sender_info(r, ws, acc_id)?
     {
         let extra = steve_store::Accounts(r).handles_of(acc_id)?;
         if !info.handle_display.trim().is_empty() {
-            owned_handles.push(info.handle_display.clone());
+            owned_handles.push(info.handle_display);
         }
         if !info.handle.trim().is_empty() {
-            owned_handles.push(info.handle.clone());
+            owned_handles.push(info.handle);
         }
         for (h, _) in extra {
             if !h.trim().is_empty() {
@@ -2044,72 +2034,37 @@ fn resolve_other_sender_name(
             }
         }
         let handle_refs: Vec<&str> = owned_handles.iter().map(String::as_str).collect();
-        if let Some(name) =
-            readable_sender_name_against(&info.display_name, handle_refs.iter().copied())
-        {
-            return Ok(Some(name));
-        }
+        account_display_name =
+            explicit_display_name(&info.display_name, handle_refs.iter().copied());
         if !info.party_id.is_empty() {
             account_party = Some(info.party_id);
-        }
-        if !steve_modules::accounts::is_opaque_handle(&info.family, &info.handle_display) {
-            let trimmed = info.handle_display.trim();
-            if !trimmed.is_empty() && !steve_modules::accounts::looks_like_handle(trimmed) {
-                handle_fallback = Some(trimmed.to_string());
-            }
         }
     }
     let handle_refs: Vec<&str> = owned_handles.iter().map(String::as_str).collect();
     let msg_party = sender_party_id.filter(|id| !id.is_empty());
-    if let Some(pid) = msg_party
-        && let PartyNameLookup::Visible {
-            name: Some(name), ..
-        } = canonical_party_lookup(r, ws, viewer, pid, &handle_refs)?
-    {
-        return Ok(Some(name));
-    }
-    if let Some(acc_pid) = account_party.as_deref()
-        && Some(acc_pid) != msg_party
-        && let PartyNameLookup::Visible {
-            name: Some(name), ..
-        } = canonical_party_lookup(r, ws, viewer, acc_pid, &handle_refs)?
-    {
-        return Ok(Some(name));
-    }
-    Ok(handle_fallback)
-}
 
-fn readable_thread_chan_sender(
-    r: &mut impl steve_store::Read,
-    ws: &str,
-    system_family: Option<&str>,
-    raw: &str,
-) -> ChannelResult<Option<String>> {
-    let Some(trimmed) = readable_sender_name_against(raw, std::iter::empty()) else {
-        return Ok(None);
-    };
-    if looks_like_slack_opaque_id(&trimmed) {
-        return Ok(None);
+    // Check the account's current party first (authoritative after `account.move`) so deletion and
+    // visibility checks gate both `party.name` and `account.display_name`.
+    if let Some(acc_pid) = account_party.as_deref() {
+        match canonical_party_view(r, ws, viewer, acc_pid, &handle_refs)? {
+            PartyView::Visible(party_name) => return Ok(party_name.or(account_display_name)),
+            PartyView::Denied => return Ok(None),
+            PartyView::Missing => {}
+        }
     }
-    if let Some(family) = system_family
-        && steve_modules::accounts::is_opaque_handle(family, &trimmed)
+    if let Some(pid) = msg_party
+        && Some(pid) != account_party.as_deref()
     {
-        if steve_store::Accounts(r)
-            .by_handle(ws, family, &trimmed)?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower != trimmed
-            && steve_store::Accounts(r)
-                .by_handle(ws, family, &lower)?
-                .is_some()
-        {
-            return Ok(None);
+        match canonical_party_view(r, ws, viewer, pid, &handle_refs)? {
+            PartyView::Visible(party_name) => return Ok(party_name.or(account_display_name)),
+            PartyView::Denied => return Ok(None),
+            PartyView::Missing => {}
         }
     }
-    Ok(Some(trimmed))
+    if account_party.is_none() && msg_party.is_none() {
+        return Ok(account_display_name);
+    }
+    Ok(None)
 }
 
 fn resolve_persona_name(
@@ -2126,10 +2081,8 @@ fn resolve_persona_name(
     if persona.workspace_id != ws {
         return Ok(None);
     }
-    Ok(readable_sender_name_against(
-        &persona.name,
-        std::iter::empty(),
-    ))
+    let trimmed = persona.name.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
 fn resolve_last_sender(
@@ -2137,7 +2090,6 @@ fn resolve_last_sender(
     ws: &str,
     viewer: &steve_store::base::Viewer,
     space_id: &str,
-    system_family: Option<&str>,
     preview: &steve_store::channel_spaces::conversations::PreviewSource,
 ) -> ChannelResult<(LastAuthor, Option<String>)> {
     use steve_store::channel_spaces::conversations::PreviewSource;
@@ -2181,13 +2133,12 @@ fn resolve_last_sender(
             author,
             has_chan_meta,
             chan_party_id,
-            chan_sender_name,
         } => {
             if author == "steve" {
                 return Ok((LastAuthor::Steve, None));
             }
             if author == "me" {
-                if *has_chan_meta || chan_party_id.is_some() || chan_sender_name.is_some() {
+                if *has_chan_meta || chan_party_id.is_some() {
                     if is_viewer_sender(
                         r,
                         ws,
@@ -2198,35 +2149,14 @@ fn resolve_last_sender(
                     )? {
                         return Ok((LastAuthor::Me, None));
                     }
+                    // Resolve only from the canonical visible party; never treat raw `meta.chan.sender`
+                    // strings as display names.
                     let name = match chan_party_id.as_deref().filter(|id| !id.is_empty()) {
-                        Some(pid) => match canonical_party_lookup(r, ws, viewer, pid, &[])? {
-                            PartyNameLookup::Visible { name: Some(n), .. } => Some(n),
-                            PartyNameLookup::Denied | PartyNameLookup::Missing => None,
-                            PartyNameLookup::Visible { id, name: None } => {
-                                match chan_sender_name.as_deref() {
-                                    Some(raw) => match readable_thread_chan_sender(
-                                        r,
-                                        ws,
-                                        system_family,
-                                        raw,
-                                    )? {
-                                        Some(n)
-                                            if !party_name_matches_opaque_account(
-                                                r, ws, &id, &n,
-                                            )? =>
-                                        {
-                                            Some(n)
-                                        }
-                                        _ => None,
-                                    },
-                                    None => None,
-                                }
-                            }
+                        Some(pid) => match canonical_party_view(r, ws, viewer, pid, &[])? {
+                            PartyView::Visible(name) => name,
+                            PartyView::Denied | PartyView::Missing => None,
                         },
-                        None => match chan_sender_name.as_deref() {
-                            Some(raw) => readable_thread_chan_sender(r, ws, system_family, raw)?,
-                            None => None,
-                        },
+                        None => None,
                     };
                     return Ok((LastAuthor::Other, name));
                 }
@@ -2302,19 +2232,14 @@ pub fn list_page(
             },
         )?;
         let total = page.total;
-        let system_families: std::collections::HashMap<&str, &str> = all_systems
-            .iter()
-            .map(|s| (s.id.as_str(), s.family.as_str()))
-            .collect();
         let mut out = Vec::with_capacity(page.rows.len());
         for row in page.rows {
             let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(r, ws, &row.id)?
             else {
                 continue;
             };
-            let system_family = system_families.get(space.system_id.as_str()).copied();
             let (last_author, last_sender_name) =
-                resolve_last_sender(r, ws, viewer, &row.id, system_family, &row.preview)?;
+                resolve_last_sender(r, ws, viewer, &row.id, &row.preview)?;
             let mut b = badge(r, &space)?;
             b["count"] = json!(row.count);
             b["last"] = json!(row.last);

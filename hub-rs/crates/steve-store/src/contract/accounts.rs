@@ -178,11 +178,10 @@ pub fn owned_party(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<Strin
 }
 
 /// Workspace-scoped account identity fields used to resolve conversation sender attribution and
-/// human-readable display names.
+/// explicitly reported display names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSenderInfo {
     pub party_id: String,
-    pub family: String,
     pub handle: String,
     pub display_name: String,
     pub handle_display: String,
@@ -191,23 +190,16 @@ pub struct AccountSenderInfo {
 pub fn sender_info(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<AccountSenderInfo>> {
     c.one(
         Query::select()
-            .columns([
-                "party_id",
-                "family",
-                "handle",
-                "display_name",
-                "handle_display",
-            ])
+            .columns(["party_id", "handle", "display_name", "handle_display"])
             .from("accounts")
             .and_where(Expr::col("id").eq(id))
             .and_where(Expr::col("workspace_id").eq(ws)),
         |r| {
             Ok(AccountSenderInfo {
                 party_id: r.get(0)?,
-                family: r.get(1)?,
-                handle: r.get(2)?,
-                display_name: r.get(3)?,
-                handle_display: r.get(4)?,
+                handle: r.get(1)?,
+                display_name: r.get(2)?,
+                handle_display: r.get(3)?,
             })
         },
     )

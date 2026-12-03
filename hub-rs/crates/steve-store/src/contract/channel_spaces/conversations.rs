@@ -42,9 +42,7 @@ const LIST: &str =
             CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan') = 'object'
               THEN 1 ELSE 0 END AS msg_has_chan,
             CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan.party') = 'text'
-              THEN nullif(json_extract(mm.meta, '$.chan.party'), '') END AS msg_chan_party,
-            CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan.sender') = 'text'
-              THEN nullif(json_extract(mm.meta, '$.chan.sender'), '') END AS msg_chan_sender
+              THEN nullif(json_extract(mm.meta, '$.chan.party'), '') END AS msg_chan_party
           FROM base b
           LEFT JOIN chan_messages cm ON cm.id = b.chan_id
           LEFT JOIN chan_messages pm ON pm.id = b.preview_id
@@ -82,8 +80,7 @@ const LIST: &str =
             j.preview_persona_id,
             j.msg_author,
             j.msg_has_chan,
-            j.msg_chan_party,
-            j.msg_chan_sender
+            j.msg_chan_party
           FROM resolved j
           LEFT JOIN conversation_preferences p ON p.workspace_id = ?1 AND p.user_id = ?2 AND p.space_id = j.id
         ), filtered AS (
@@ -143,7 +140,6 @@ pub enum PreviewSource {
         author: String,
         has_chan_meta: bool,
         chan_party_id: Option<String>,
-        chan_sender_name: Option<String>,
     },
 }
 
@@ -191,8 +187,7 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
         &format!(
             "{LIST} SELECT id,n,last,closed,coalesce(last_text,''),read_up_to,
                     preview_kind,preview_dir,preview_party_id,preview_account_id,
-                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_chan_sender,
-                    msg_has_chan
+                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_has_chan
                     FROM filtered ORDER BY last DESC,space ASC LIMIT ?5 OFFSET ?6"
         ),
         &Values(args.to_vec()),
@@ -210,9 +205,8 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
                 },
                 "msg" => PreviewSource::ThreadMessage {
                     author: row.get::<Option<String>>(12)?.unwrap_or_default(),
-                    has_chan_meta: row.get::<Option<i64>>(15)?.unwrap_or(0) != 0,
+                    has_chan_meta: row.get::<Option<i64>>(14)?.unwrap_or(0) != 0,
                     chan_party_id: row.get(13)?,
-                    chan_sender_name: row.get(14)?,
                 },
                 _ => PreviewSource::None,
             };
