@@ -1,4 +1,4 @@
-//! 162: channel.v2 structured content, lifecycle, space metadata, locked connection account_mode
+//! 163: channel.v2 structured content, lifecycle, space metadata, locked connection account_mode
 //! & capabilities, structured emoji reactions (inbound + outbound), and task-thread bindings.
 
 use rusqlite::Connection;
@@ -49,11 +49,11 @@ fn sample_capabilities() -> ChannelCapabilities {
 }
 
 #[test]
-fn migration_162_backfills_legacy_spaces_fail_closed_and_projects_plain_content() {
+fn migration_163_backfills_legacy_spaces_fail_closed_and_projects_plain_content() {
     let before = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("CREATE TABLE IF NOT EXISTS task_channel_bindings"))
-        .expect("migration 162 registered") as i64;
+        .expect("migration 163 registered") as i64;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve.sqlite3");
@@ -195,7 +195,7 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             .unwrap();
         assert!(
             !has_avatar_url,
-            "migration 162 must not add dead legacy spaces.avatar_url column"
+            "migration 163 must not add dead legacy spaces.avatar_url column"
         );
     }
     store

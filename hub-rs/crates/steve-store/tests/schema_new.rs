@@ -48,8 +48,8 @@ const NEW_TABLES: [(&str, i64); 40] = [
     ("chan_reply_sources", 146),
     ("item_dispatch_jobs", 148),
     ("wf_deferred_wakeups", 154),
-    ("task_channel_bindings", 162),
-    ("channel_proactive_outbox", 162),
+    ("task_channel_bindings", 163),
+    ("channel_proactive_outbox", 163),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
