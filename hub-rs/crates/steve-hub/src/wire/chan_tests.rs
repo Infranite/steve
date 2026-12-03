@@ -641,9 +641,10 @@ async fn channel_research_and_inline_answers_persist_steps_and_disclosure_withou
     use steve_store::BusEvent;
     use steve_types::{DomainEvent, LiveEvent, WorkEvent, WorkLiveEvent};
 
-    // 1. Research path in a channel space (`quiet = true`): thoughts, plan, tools, subtasks,
-    //    channel_compose, and disclosure_check all persist on the Steve message, while MAIN
-    //    receives zero live progress events and zero live-snapshot mutations.
+    // 1. Research path in a channel space (`space = Some("chan:...")`): thoughts, plan, tools,
+    //    subtasks, channel_compose, and disclosure_check all persist on the Steve message, while
+    //    every emitted `WorkLiveEvent` is strictly scoped to that channel space (zero MAIN live
+    //    events, zero MAIN messages, and zero MAIN live-snapshot mutations).
     let models = Arc::new(Models {
         research: true,
         reply: Some(RESEARCH_REPLY),
@@ -740,14 +741,27 @@ async fn channel_research_and_inline_answers_persist_steps_and_disclosure_withou
         h.core.thread_live(WS).is_none(),
         "guest channel research must not touch main live snapshot"
     );
+    assert!(
+        m.space.starts_with("chan:"),
+        "expected channel conversation space, got {:?}",
+        m.space
+    );
+    let mut research_scoped_live = 0usize;
     while let Ok(ev) = rx.try_recv() {
         match ev {
             BusEvent::Live(LiveEvent::Work(
-                WorkLiveEvent::SteveThinking { .. }
+                ref w @ (WorkLiveEvent::SteveThinking { .. }
                 | WorkLiveEvent::SteveProgress { .. }
                 | WorkLiveEvent::SteveTool { .. }
-                | WorkLiveEvent::SteveDraft { .. },
-            )) => panic!("guest channel turn leaked live event to MAIN: {ev:?}"),
+                | WorkLiveEvent::SteveDraft { .. }),
+            )) => {
+                assert_eq!(
+                    w.space(),
+                    Some(m.space.as_str()),
+                    "guest channel turn leaked live event outside its channel space: {ev:?}"
+                );
+                research_scoped_live += 1;
+            }
             BusEvent::Domain(DomainEvent::Work(WorkEvent::Message { ref space, .. }))
                 if space.as_str() == steve_core::thread::MAIN =>
             {
@@ -756,6 +770,11 @@ async fn channel_research_and_inline_answers_persist_steps_and_disclosure_withou
             _ => {}
         }
     }
+    assert!(
+        research_scoped_live > 0,
+        "expected channel-scoped live events for {}",
+        m.space
+    );
 
     // 2. Inline guest_answer path (no research): real model, composer reasoning, channel_compose,
     //    and disclosure_check all persist on the Steve reply with zero MAIN cross-talk.
@@ -848,19 +867,34 @@ async fn channel_research_and_inline_answers_persist_steps_and_disclosure_withou
         "{inline_tools:?}"
     );
     assert!(h2.core.thread_live(WS).is_none());
+    let mut inline_scoped_live = 0usize;
     while let Ok(ev) = rx2.try_recv() {
-        if matches!(
-            ev,
+        match ev {
             BusEvent::Live(LiveEvent::Work(
-                WorkLiveEvent::SteveThinking { .. }
-                    | WorkLiveEvent::SteveProgress { .. }
-                    | WorkLiveEvent::SteveTool { .. }
-                    | WorkLiveEvent::SteveDraft { .. },
-            ))
-        ) {
-            panic!("inline guest turn leaked live event to MAIN: {ev:?}");
+                ref w @ (WorkLiveEvent::SteveThinking { .. }
+                | WorkLiveEvent::SteveProgress { .. }
+                | WorkLiveEvent::SteveTool { .. }
+                | WorkLiveEvent::SteveDraft { .. }),
+            )) => {
+                assert_eq!(
+                    w.space(),
+                    Some(conv.as_str()),
+                    "inline guest turn leaked live event outside its channel space: {ev:?}"
+                );
+                inline_scoped_live += 1;
+            }
+            BusEvent::Domain(DomainEvent::Work(WorkEvent::Message { ref space, .. }))
+                if space.as_str() == steve_core::thread::MAIN =>
+            {
+                panic!("inline guest turn emitted MAIN message event: {ev:?}");
+            }
+            _ => {}
         }
     }
+    assert!(
+        inline_scoped_live > 0,
+        "expected channel-scoped live events for {conv}"
+    );
 
     // 3. Disclosure leak flagged (`verdict = "drafted"`): `disclosure_check` records
     //    `status = "failed"`, `verdict = "drafted"`, `spans = 1`, and never stores raw span text.
