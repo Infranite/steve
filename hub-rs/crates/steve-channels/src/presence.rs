@@ -691,6 +691,19 @@ pub fn plan_supersede(
     })
 }
 
+/// Counts of drafts discarded and hand-off/approval decisions closed by [`apply_supersede`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppliedSupersession {
+    pub discarded: usize,
+    pub closed: usize,
+}
+
+impl AppliedSupersession {
+    pub fn any(self) -> bool {
+        self.discarded > 0 || self.closed > 0
+    }
+}
+
 /// Write phase of supersession: discards planned drafts and expires planned hand-off cards inside
 /// an active write transaction. Every target is re-checked atomically (`delivery::transition` /
 /// [`settle`]) so concurrent state changes between [`plan_supersede`] and this write stay safe.
@@ -701,21 +714,24 @@ pub fn apply_supersede(
     plan: &SupersessionPlan,
     why: &str,
     by: &str,
-) -> ChannelResult<usize> {
+) -> ChannelResult<AppliedSupersession> {
     if plan.is_empty() {
-        return Ok(0);
+        return Ok(AppliedSupersession::default());
     }
-    let mut closed = 0;
+    let mut applied = AppliedSupersession::default();
     for row in &plan.drafts {
         let id = &row.message;
         use steve_store::channel_message_repo::delivery::{self, SentAt};
-        if !delivery::transition(tx, id, &[&row.status], "discarded", SentAt::Keep)? {
+        // Accept both pending outbound states so a draft that moved `draft -> failed` between
+        // `plan_supersede` and this write transaction is still discarded.
+        if !delivery::transition(tx, id, &["draft", "failed"], "discarded", SentAt::Keep)? {
             continue;
         }
+        applied.discarded += 1;
         // A draft settled before its disclosure check completed.
         crate::basis::checking_stopped(tx, id, crate::outbound::R_DEALT_FIRST)?;
         if let Some(d) = steve_store::decision_repo::open_for(tx, ws, SUBJECT_MESSAGE, id)? {
-            closed += settle(tx, &d.id, why)? as usize;
+            applied.closed += settle(tx, &d.id, why)? as usize;
         }
         steve_store::audit_repo::record(
             tx,
@@ -731,7 +747,7 @@ pub fn apply_supersede(
         let src = &row.source;
         let d = &row.decision;
         if settle(tx, d, why)? {
-            closed += 1;
+            applied.closed += 1;
             steve_store::audit_repo::record(
                 tx,
                 ws,
@@ -743,7 +759,7 @@ pub fn apply_supersede(
             steve_store::channel_message_repo::emit(tx, ws, space, src);
         }
     }
-    Ok(closed)
+    Ok(applied)
 }
 
 /// Read-outside-lock supersession for callers not already holding a write transaction.
@@ -779,14 +795,14 @@ pub fn supersede_store(
         apply_supersede(tx, ws, space, &plan, why, by)
     });
     match res {
-        Ok(closed) => {
-            let outcome = if closed > 0 || !plan.drafts.is_empty() {
+        Ok(applied) => {
+            let outcome = if applied.any() {
                 SupersedeOutcome::Applied
             } else {
                 SupersedeOutcome::Empty
             };
             record_supersession_metric(caller, outcome, started.elapsed());
-            Ok(closed)
+            Ok(applied.closed)
         }
         Err(e) => {
             record_supersession_metric(caller, SupersedeOutcome::Error, started.elapsed());
@@ -813,24 +829,22 @@ pub fn supersede(
     let caller = SupersedeCaller::from_reason(why);
     let started = std::time::Instant::now();
     let _hold = WriteLockTimer { caller, started };
-    let res = (|| -> ChannelResult<(bool, usize)> {
+    let res = (|| -> ChannelResult<AppliedSupersession> {
         let plan = plan_supersede(tx, ws, space, what)?;
         if plan.is_empty() {
-            return Ok((false, 0));
+            return Ok(AppliedSupersession::default());
         }
-        let had_drafts = !plan.drafts.is_empty();
-        let closed = apply_supersede(tx, ws, space, &plan, why, by)?;
-        Ok((closed > 0 || had_drafts, closed))
+        apply_supersede(tx, ws, space, &plan, why, by)
     })();
     match res {
-        Ok((applied, closed)) => {
-            let outcome = if applied {
+        Ok(applied) => {
+            let outcome = if applied.any() {
                 SupersedeOutcome::Applied
             } else {
                 SupersedeOutcome::Empty
             };
             record_supersession_metric(caller, outcome, started.elapsed());
-            Ok(closed)
+            Ok(applied.closed)
         }
         Err(e) => {
             record_supersession_metric(caller, SupersedeOutcome::Error, started.elapsed());

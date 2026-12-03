@@ -231,7 +231,7 @@ pub fn supersession(
             " INDEXED BY decisions_open",
         ),
         #[cfg(test)]
-        crate::contract::Dialect::Postgres => ("", ""),
+        crate::contract::Dialect::Postgres => unimplemented!("PostgreSQL presence supersession"),
     };
     let drafts = format!(
         "SELECT o.id, o.status, m.id FROM chan_messages o{pending_hint}

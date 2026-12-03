@@ -54,6 +54,9 @@ const LIVE_SUPERSESSION_PROBES: usize = 20;
 /// full-space scans took ~3 s per message in production; indexed `UNION` lookup stays well
 /// below 50 ms even in unoptimized debug builds.
 const MAX_SUPERSESSION_PER_MSG: Duration = Duration::from_millis(50);
+/// Named end-to-end budget for a non-empty inbound owner message that persists the message and
+/// closes waiting drafts + an open ask card in a 15.5k-message space.
+const MAX_NONEMPTY_OWNER_MSG: Duration = Duration::from_millis(500);
 /// Maximum acceptable `/api/snapshot` response latency while 500 messages replay concurrently
 /// (production stalled 22–48 s / 503).
 const MAX_SNAPSHOT_LATENCY: Duration = Duration::from_millis(500);
@@ -233,14 +236,31 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
 
         // Seed the large DM space with 15,000 inbound messages, 6 outbound drafts/failed replies
         // (reply_to-only, chan_reply_sources-only, and both), and 1 open ask decision.
+        // Set `enabled_at` to 3 hours ago so older history classifies as `History::Before` while
+        // post-enable gap repairs and delayed deliveries classify as `History::Backfill`/`Late`.
+        let enabled_at = now - 3 * 3_600_000;
         let (draft_ids, ask_decision_id) = store
             .write(|tx| -> steve_channels::ChannelResult<(Vec<String>, String)> {
+                steve_store::Connections(tx).set_enabled_at(&conn_id, enabled_at)?;
                 spaces::ensure_channel_settings(tx, WS, &conn_id, Mode::Own, now)?;
                 let empty_arr = json!([]);
                 let mut recent_sources: Vec<(String, String)> = Vec::new();
+                let live_start = SEEDED_INBOUND_MESSAGES - (SEEDED_DRAFTS + 1);
                 for i in 0..SEEDED_INBOUND_MESSAGES {
                     let ext = format!("seed_ext_{i}");
-                    let created = base_ts + (i as i64) * 1_000;
+                    let (created, history) = if i < live_start {
+                        (base_ts + (i as i64) * 1_000, Some("before"))
+                    } else {
+                        // First 2 draft sources at `now - 60s` (covered by Phase B1 backfill),
+                        // remaining 4 drafts + ask source at `now - 20s` (covered by Phase B2 live).
+                        let offset = i - live_start;
+                        let ts = if offset < 2 {
+                            now - 60_000 + offset as i64 * 100
+                        } else {
+                            now - 20_000 + offset as i64 * 100
+                        };
+                        (ts, None)
+                    };
                     let id = ingress::insert(
                         tx,
                         &ingress::NewInbound {
@@ -257,12 +277,12 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
                             created,
                             content_key: None,
                             fallback_from: None,
-                            history: Some("before"),
+                            history,
                             seen_by: 1,
                         },
                     )?
                     .expect("insert seeded inbound");
-                    if i >= SEEDED_INBOUND_MESSAGES - (SEEDED_DRAFTS + 1) {
+                    if i >= live_start {
                         recent_sources.push((id, ext));
                     }
                 }
@@ -394,8 +414,9 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
             })
         };
 
-        // Phase A: Replay 500 history messages back-to-back (mix of backfill + late history,
-        // alternating owner and other sender).
+        // Phase A: Replay 500 history messages back-to-back across all three history categories
+        // (pre-watermark `History::Before`, older `History::Late`, and older `History::Backfill`
+        // predating the waiting drafts), alternating owner and other sender.
         for i in 0..REPLAY_BATCH_SIZE {
             let from = if i % 2 == 0 { "upx" } else { "ualice" };
             let mut m = FakeChannel::message(
@@ -405,26 +426,34 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
                 &format!("replayed line {i}"),
             );
             m.space_kind = Some(SpaceKind::Dm);
-            if i % 3 == 0 {
-                // Late history (2 hours old, not explicitly flagged backfill).
-                m.created = now - 2 * 3_600_000 + i as i64 * 100;
-            } else {
-                // Explicit backfill (e.g., before-watermark or gap repair).
-                m.created = now - 30_000 + i as i64 * 10;
+            let expected = if i % 3 == 0 {
+                // Pre-watermark history (`created < enabled_at - grace`): skips supersession.
+                m.created = enabled_at - 3_600_000 + i as i64 * 100;
                 m = m.backfill();
-            }
+                History::Before
+            } else if i % 3 == 1 {
+                // Post-watermark `History::Late` older than all live draft sources.
+                m.created = now - 2 * 3_600_000 + i as i64 * 100;
+                History::Late
+            } else {
+                // Post-watermark `History::Backfill` older than all live draft sources.
+                m.created = now - 120_000 + i as i64 * 10;
+                m = m.backfill();
+                History::Backfill
+            };
             let res = channels
                 .on_message(WS, &conn_id, m)
                 .await
                 .expect("replay message");
-            assert!(
-                matches!(res.history, Some(History::Backfill | History::Late)),
-                "replayed message {i} must be recorded as history: {:?}",
-                res.history
+            assert_eq!(
+                res.history,
+                Some(expected),
+                "replayed message {i} classified unexpectedly"
             );
         }
 
-        // History replay must NOT supersede any waiting drafts or hand-off cards.
+        // Pre-watermark history and older backfill/late replay must NOT supersede newer live
+        // drafts or hand-off cards.
         for id in &draft_ids {
             let st = draft_status(&store, id);
             assert!(
@@ -438,8 +467,46 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
             "history replay must not expire open ask decision"
         );
 
-        // Phase B: Live owner message against the 15,500-message space supersedes all 6 drafts
-        // (both `reply_to` and `chan_reply_sources` paths) and the open ask card within budget.
+        // Phase B1: Post-draft reconnect backfill (`History::Backfill` at `now - 40s`) MUST still
+        // supersede the 2 older drafts (`now - 60s`) while leaving newer drafts (`now - 20s`) open.
+        let mut bf_owner =
+            FakeChannel::message(space_ext, "backfill_owner_1", "upx", "断线期间我已回复")
+                .backfill();
+        bf_owner.space_kind = Some(SpaceKind::Dm);
+        bf_owner.created = now - 40_000;
+        let bf_t0 = Instant::now();
+        let bf_res = channels
+            .on_message(WS, &conn_id, bf_owner)
+            .await
+            .expect("backfill owner message");
+        let bf_elapsed = bf_t0.elapsed();
+        assert_eq!(bf_res.history, Some(History::Backfill));
+        assert!(
+            bf_elapsed <= MAX_NONEMPTY_OWNER_MSG,
+            "backfill owner supersession took {bf_elapsed:?} (budget {MAX_NONEMPTY_OWNER_MSG:?})"
+        );
+        for id in &draft_ids[..2] {
+            assert_eq!(
+                draft_status(&store, id),
+                "discarded",
+                "post-draft backfill owner message must discard older draft {id}"
+            );
+        }
+        for id in &draft_ids[2..] {
+            let st = draft_status(&store, id);
+            assert!(
+                st == "draft" || st == "failed",
+                "backfill owner message at now-40s must not discard newer draft {id} ({st})"
+            );
+        }
+        assert_eq!(
+            decision_status(&store, &ask_decision_id),
+            DecisionStatus::Open,
+            "backfill owner message at now-40s must not expire newer ask decision"
+        );
+
+        // Phase B2: Live owner message against the 15,500-message space supersedes all remaining
+        // drafts (covering `chan_reply_sources`-only and both-linked rows) and the open ask card.
         let mut live_owner: InboundMessage =
             FakeChannel::message(space_ext, "live_owner_1", "upx", "我已亲自回复");
         live_owner.space_kind = Some(SpaceKind::Dm);
@@ -451,6 +518,10 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
             .expect("live owner message");
         let live_elapsed = live_t0.elapsed();
         assert_eq!(live_res.history, None);
+        assert!(
+            live_elapsed <= MAX_NONEMPTY_OWNER_MSG,
+            "live owner supersession took {live_elapsed:?} (budget {MAX_NONEMPTY_OWNER_MSG:?})"
+        );
         for id in &draft_ids {
             assert_eq!(
                 draft_status(&store, id),

@@ -1201,39 +1201,137 @@ async fn reaction_scope_group_exact_dm_burst_tombstone_and_out_of_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replayed_history_owner_message_skips_supersession() {
+async fn before_watermark_skips_supersession_while_backfill_and_late_still_supersede() {
     let h = setup().await;
     let me = h.me.clone();
 
-    // Open a live waiting draft in DM D_LI.
-    let inbound = push(&h, &me, msg(&h, "D_LI", "m_live", "ulilei", "在吗", 0)).await;
+    // Anchor `enabled_at` shortly before now so pre-watermark messages classify as `History::Before`
+    // while messages created after `enabled_at` classify as `History::Backfill` / `History::Late`.
+    let t0 = h.ch.now();
+    let enabled_at = t0 - 10_000;
+    h.env
+        .store()
+        .write(|tx| steve_store::Connections(tx).set_enabled_at(&me, enabled_at))
+        .expect("set enabled_at");
+
+    // Open a live waiting draft in DM D_LI for a message at `t0`.
+    let inbound1 = push(&h, &me, msg(&h, "D_LI", "m_live_1", "ulilei", "在吗", 0)).await;
+    let draft1 = inbound1.response.unwrap().out_message_id.unwrap();
+    assert_eq!(status(&h, &draft1), "draft");
+
+    // 1. Pre-watermark owner message (`History::Before`) skips supersession and leaves draft1 open.
+    let mut before_owner = msg(&h, "D_LI", "m_hist_before", "upx", "启用前的旧回复", 0).backfill();
+    before_owner.created = enabled_at - steve_channels::inbound::CLOCK_SKEW_MS - 60_000;
+    let res_before = push(&h, &me, before_owner).await;
+    assert_eq!(
+        res_before.history,
+        Some(steve_channels::inbound::History::Before)
+    );
+    assert_eq!(status(&h, &draft1), "draft");
+
+    // 2. Older post-watermark backfill (`History::Backfill` before `m_live_1`) does NOT cover
+    // `m_live_1`, so draft1 stays open without taking a write lock for supersession.
+    let mut old_bf_owner = msg(&h, "D_LI", "m_hist_bf_old", "upx", "更早的补拉回复", 0).backfill();
+    old_bf_owner.created = enabled_at + 1_000;
+    let res_bf_old = push(&h, &me, old_bf_owner).await;
+    assert_eq!(
+        res_bf_old.history,
+        Some(steve_channels::inbound::History::Backfill)
+    );
+    assert_eq!(status(&h, &draft1), "draft");
+
+    // 3. Reconnect gap-repair backfill (`History::Backfill`) written AFTER `m_live_1` MUST
+    // supersede draft1 so stale cards cannot linger or cause duplicate sends (#939).
+    let bf_owner = msg(&h, "D_LI", "m_hist_bf_new", "upx", "断线期间我已回过", 10).backfill();
+    let res_bf_new = push(&h, &me, bf_owner).await;
+    assert_eq!(
+        res_bf_new.history,
+        Some(steve_channels::inbound::History::Backfill)
+    );
+    assert_eq!(status(&h, &draft1), "discarded");
+
+    // 4. Delayed owner message arriving past `late_ms` (`History::Late`) written AFTER a live
+    // draft's source message MUST also supersede that draft. Advance past `OWNER_LIVE_MS` first
+    // so Steve opens a fresh waiting draft for `m_live_2`.
+    h.env.clock.advance(presence::OWNER_LIVE_MS + 60_000);
+    let t1 = h.ch.now();
+    let inbound2 = push(
+        &h,
+        &me,
+        msg(&h, "D_LI", "m_live_2", "ulilei", "第二件事", 0),
+    )
+    .await;
+    let draft2 = inbound2.response.unwrap().out_message_id.unwrap();
+    assert_eq!(status(&h, &draft2), "draft");
+
+    let mut late_owner = msg(&h, "D_LI", "m_hist_late", "upx", "限流迟到的回复", 10);
+    late_owner.created = t1 + 10_000;
+    h.env.clock.advance(
+        steve_channels::inbound::DEFAULT_LATE_MS + steve_channels::inbound::CLOCK_SKEW_MS + 60_000,
+    );
+    let res_late = push(&h, &me, late_owner).await;
+    assert_eq!(
+        res_late.history,
+        Some(steve_channels::inbound::History::Late)
+    );
+    assert_eq!(status(&h, &draft2), "discarded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_supersede_discards_draft_failed_midflight_and_reports_exact_counts() {
+    let h = setup().await;
+    let me = h.me.clone();
+
+    let inbound = push(&h, &me, msg(&h, "D_LI", "m_race", "ulilei", "等回复", 0)).await;
+    let space_id = inbound.space_id.clone();
     let draft_id = inbound.response.unwrap().out_message_id.unwrap();
     assert_eq!(status(&h, &draft_id), "draft");
 
-    // 1. Backfill owner message (replayed after reconnect) must NOT supersede live drafts.
-    let backfill_owner = msg(&h, "D_LI", "m_hist_bf", "upx", "历史补取回复", 10).backfill();
-    let res_bf = push(&h, &me, backfill_owner).await;
-    assert_eq!(
-        res_bf.history,
-        Some(steve_channels::inbound::History::Backfill)
-    );
-    assert_eq!(status(&h, &draft_id), "draft");
+    // Plan supersession while the row is still `draft`.
+    let plan = h
+        .env
+        .store()
+        .read(|r| presence::plan_supersede(r, WS, &space_id, presence::Answering::All))
+        .expect("plan supersede");
+    assert_eq!(plan.drafts.len(), 1);
+    assert_eq!(plan.drafts[0].status, "draft");
 
-    // 2. Late owner message arriving past connection lateness (History::Late) must NOT supersede.
-    let mut old_owner = msg(&h, "D_LI", "m_hist_old", "upx", "迟到的旧回复", 0);
-    old_owner.created = h.ch.now() - 24 * 3_600_000;
-    let res_old = push(&h, &me, old_owner).await;
-    assert_eq!(
-        res_old.history,
-        Some(steve_channels::inbound::History::Late)
-    );
-    assert_eq!(status(&h, &draft_id), "draft");
+    // Simulate a delivery failure transitioning `draft -> failed` before `apply_supersede` runs.
+    let transitioned = h
+        .env
+        .store()
+        .write(|tx| {
+            steve_store::channel_message_repo::delivery::transition(
+                tx,
+                &draft_id,
+                &["draft"],
+                "failed",
+                steve_store::channel_message_repo::delivery::SentAt::Keep,
+            )
+        })
+        .expect("transition to failed");
+    assert!(transitioned);
+    assert_eq!(status(&h, &draft_id), "failed");
 
-    // 3. A live owner message (history = None) supersedes the draft cleanly.
-    let live_owner = msg(&h, "D_LI", "m_live_owner", "upx", "在的，刚看到", 20);
-    let res_live = push(&h, &me, live_owner).await;
-    assert_eq!(res_live.history, None);
+    // `apply_supersede` must still discard the failed row and report exact counts.
+    let applied = h
+        .env
+        .store()
+        .write(|tx| presence::apply_supersede(tx, WS, &space_id, &plan, BY_YOU, "owner_msg"))
+        .expect("apply supersede");
+    assert_eq!(applied.discarded, 1);
+    assert!(applied.any());
     assert_eq!(status(&h, &draft_id), "discarded");
+
+    // Re-applying the stale plan when nothing remains must report zero changes (`any() == false`)
+    // so metrics classify concurrent no-ops as `Empty` rather than `Applied`.
+    let noop = h
+        .env
+        .store()
+        .write(|tx| presence::apply_supersede(tx, WS, &space_id, &plan, BY_YOU, "owner_msg"))
+        .expect("re-apply stale plan");
+    assert_eq!(noop, presence::AppliedSupersession::default());
+    assert!(!noop.any());
 }
 
 #[tokio::test(flavor = "multi_thread")]

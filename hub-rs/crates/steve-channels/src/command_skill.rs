@@ -144,51 +144,66 @@ impl Channels {
     /// The fixed answer to a trigger word that tries for what is yours to keep, or that cannot be
     /// judged: said as you, where the settings say, and you are told who asked what.
     async fn decline(&self, plan: &Plan, guard: &Guard) -> ChannelResult<crate::respond::Response> {
-        let owner = self
-            .store()
-            .read(|r| crate::personas::owner_name_for_space(r, &plan.ws, &plan.space_id))
-            .unwrap_or_default();
-        let owner = if owner.trim().is_empty() {
-            "我".to_string()
-        } else {
-            owner
-        };
-        let (said, alert, label) = match guard {
-            Guard::Probe(why) => (
-                DECLINED.to_string(),
-                format!(
-                    "{} 在「{}」尝试获取 Steve 的信息，已婉拒：{}（{why}）",
-                    plan.sender_name,
-                    plan.space_name,
-                    cut(&plan.text, 120)
-                ),
-                "打听机密信息，已婉拒并通知你",
-            ),
-            Guard::Unsure(why) => (
-                format!("这个我拿不准，等 {owner} 上线后再回复你。"),
-                format!(
-                    "{} 在「{}」的请求拿不准能不能回答，等你处理：{}（{why}）",
-                    plan.sender_name,
-                    plan.space_name,
-                    cut(&plan.text, 120)
-                ),
-                "拿不准，等你处理",
-            ),
-            Guard::Safe => unreachable!("only a probe or an unsure request is declined"),
-        };
-        self.alert_owner(&plan.ws, &alert, matches!(guard, Guard::Probe(_)));
+        let plan_pre = plan.clone();
+        let guard_owned = guard.clone();
+        let need_target = self.responder().outbound().is_some();
+        let (said, label, out_target) = self
+            .blocking(move |ch| {
+                let owner = ch
+                    .store()
+                    .read(|r| {
+                        crate::personas::owner_name_for_space(r, &plan_pre.ws, &plan_pre.space_id)
+                    })
+                    .unwrap_or_default();
+                let owner = if owner.trim().is_empty() {
+                    "我".to_string()
+                } else {
+                    owner
+                };
+                let (said, alert, label) = match &guard_owned {
+                    Guard::Probe(why) => (
+                        DECLINED.to_string(),
+                        format!(
+                            "{} 在「{}」尝试获取 Steve 的信息，已婉拒：{}（{why}）",
+                            plan_pre.sender_name,
+                            plan_pre.space_name,
+                            cut(&plan_pre.text, 120)
+                        ),
+                        "打听机密信息，已婉拒并通知你",
+                    ),
+                    Guard::Unsure(why) => (
+                        format!("这个我拿不准，等 {owner} 上线后再回复你。"),
+                        format!(
+                            "{} 在「{}」的请求拿不准能不能回答，等你处理：{}（{why}）",
+                            plan_pre.sender_name,
+                            plan_pre.space_name,
+                            cut(&plan_pre.text, 120)
+                        ),
+                        "拿不准，等你处理",
+                    ),
+                    Guard::Safe => unreachable!("only a probe or an unsure request is declined"),
+                };
+                ch.alert_owner(&plan_pre.ws, &alert, matches!(guard_owned, Guard::Probe(_)));
+                let out_target = if need_target {
+                    Some(target(ch, &plan_pre)?)
+                } else {
+                    None
+                };
+                Ok((said, label, out_target))
+            })
+            .await?;
         let mut r = crate::respond::Response::skipped(label);
         r.by = crate::respond::By::Trigger {
             instruction: plan.trigger.clone().unwrap_or_default(),
         };
         let mut out_id = None;
         let mut skip_detail = None;
-        if let Some(out) = self.responder().outbound() {
+        if let (Some(out), Some(out_target)) = (self.responder().outbound(), out_target) {
             let d = out
                 .deliver(
                     self,
                     &crate::deliver::OutRequest {
-                        target: target(self, plan)?,
+                        target: out_target,
                         text: said.clone(),
                         // a fixed text the trigger's settings ask for (not the composer's reply):
                         // said as configured, `[AI]`-marked (crate::deliver::not_as_you)
@@ -209,14 +224,19 @@ impl Channels {
             skip_detail = d.skip_detail().cloned();
         }
         // the turn is recorded, so the same message is never taken again
-        self.conv_note(
-            plan,
-            &said,
-            None,
-            out_id.as_deref(),
-            skip_detail.as_ref(),
-            None,
-        );
+        let plan_post = plan.clone();
+        self.blocking(move |ch| {
+            ch.conv_note(
+                &plan_post,
+                &said,
+                None,
+                out_id.as_deref(),
+                skip_detail.as_ref(),
+                None,
+            );
+            Ok(())
+        })
+        .await?;
         Ok(r)
     }
 }

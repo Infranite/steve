@@ -821,9 +821,12 @@ impl Channels {
         msg: &InboundMessage,
         now: i64,
     ) -> ChannelResult<()> {
-        // Replayed history messages (before watermark, late, or backfill) cannot supersede live
-        // drafts or hand-off cards; skip supersession entirely before touching the store (#939).
-        if inbound.history.is_some() {
+        // Messages created before the connection was enabled (`History::Before`) predate any live
+        // drafts or hand-off cards; skip supersession before touching the store (#939).
+        // `History::Backfill` and `History::Late` owner messages were written after `enabled_at`
+        // (e.g. reconnect gap repair or delayed delivery) and must still supersede older live
+        // drafts/ask cards via the indexed read-before-write path so stale cards cannot linger.
+        if matches!(inbound.history, Some(History::Before)) {
             crate::presence::record_supersession_metric(
                 crate::presence::SupersedeCaller::OwnerMessage,
                 crate::presence::SupersedeOutcome::SkippedHistory,

@@ -155,20 +155,17 @@ impl ExtWsHook {
         if !me.named {
             return;
         }
-        let ws = run.state.ws.clone();
-        let conn = run.state.id.clone();
-        let conn_for_log = conn.clone();
+        let (ws, conn) = (run.state.ws.clone(), run.state.id.clone());
+        let conn_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
             name: Some(me.display.clone()),
             ..Default::default()
         };
-        let ch = self.channels.clone();
         let r = self
             .channels
-            .modules()
-            .blocking(move |m| {
+            .blocking(move |ch| {
                 let hooks = ch.party_hooks();
-                m.store.write(|w| {
+                ch.store().write(|w| {
                     let Some(owner) = steve_store::connections::owner(w, &ws, &conn)? else {
                         return Ok(());
                     };
@@ -185,7 +182,7 @@ impl ExtWsHook {
             })
             .await;
         if let Err(e) = r {
-            tracing::warn!(conn = %conn_for_log, "ext_ws: the account's name was not updated: {e}");
+            tracing::warn!(conn = %conn_log, "ext_ws: the account's name was not updated: {e}");
         }
     }
 
@@ -1289,7 +1286,7 @@ impl Feed<'_> {
                     complete
                 }
                 Err(e @ (CallError::Closed(_) | CallError::Timeout)) => {
-                    self.note_missing(&chat, from, to);
+                    self.note_missing(&chat, from, to).await;
                     return Err(self.lost(&e));
                 }
                 Err(e) => {
@@ -1298,41 +1295,56 @@ impl Feed<'_> {
                 }
             };
             if !complete {
-                self.note_missing(&chat, from, to);
+                self.note_missing(&chat, from, to).await;
             }
         }
         Ok(())
     }
 
     /// One line in the next report: messages of the chat in `[from, to)` may be missing (§5.5).
-    fn note_missing(&self, chat: &str, from: i64, to: i64) {
-        let (ws, conn) = (self.run.state.ws.as_str(), self.conn());
+    async fn note_missing(&self, chat: &str, from: i64, to: i64) {
+        let (ws, conn, chat_owned) = (
+            self.run.state.ws.clone(),
+            self.conn().to_string(),
+            chat.to_string(),
+        );
         let now = self.now();
         let fmt = |ms: i64| {
             chrono::DateTime::from_timestamp_millis(ms)
                 .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_default()
         };
+        let from_s = fmt(from);
+        let to_s = fmt(to);
         let r = self
             .hook
             .channels
-            .store()
-            .write(|w| -> Result<(), ApiError> {
-                let label = crate::spaces::find(w, ws, conn, chat)?
-                    .map(|s| crate::spaces::display_title(w, &s))
-                    .transpose()?
-                    .unwrap_or_else(|| chat.to_string());
-                let text = format!(
-                    "「{label}」在 {} 到 {} 之间的消息可能不全（渠道服务没能补齐）",
-                    fmt(from),
-                    fmt(to)
-                );
-                steve_store::DigestNotes(w).add(ws, &text, None, None, now)?;
-                Ok(())
-            });
-        tracing::warn!(conn, chat, from, to, "ext_ws: messages may be missing");
+            .blocking(move |ch| {
+                ch.store().write(|w| -> Result<(), ApiError> {
+                    let label = crate::spaces::find(w, &ws, &conn, &chat_owned)?
+                        .map(|s| crate::spaces::display_title(w, &s))
+                        .transpose()?
+                        .unwrap_or_else(|| chat_owned.clone());
+                    let text = format!(
+                        "「{label}」在 {from_s} 到 {to_s} 之间的消息可能不全（渠道服务没能补齐）"
+                    );
+                    steve_store::DigestNotes(w).add(&ws, &text, None, None, now)?;
+                    Ok(())
+                })
+            })
+            .await;
+        tracing::warn!(
+            conn = self.conn(),
+            chat,
+            from,
+            to,
+            "ext_ws: messages may be missing"
+        );
         if let Err(e) = r {
-            tracing::warn!(conn, "ext_ws: missing messages not noted: {e}");
+            tracing::warn!(
+                conn = self.conn(),
+                "ext_ws: missing messages not noted: {e}"
+            );
         }
     }
 }
