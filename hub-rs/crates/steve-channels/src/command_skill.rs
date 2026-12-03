@@ -23,59 +23,72 @@ impl Channels {
         conn: &str,
         inbound: &crate::inbound::Inbound,
     ) -> ChannelResult<Option<crate::respond::Response>> {
+        let (ws_owned, conn_owned, space_id, message_id, from_owner) = (
+            ws.to_string(),
+            conn.to_string(),
+            inbound.space_id.clone(),
+            inbound.message_id.clone(),
+            inbound.from_owner,
+        );
         let plan = self
-            .store()
-            .read(|r| -> ChannelResult<Option<(Plan, bool)>> {
-                let Some(space) =
-                    steve_store::channel_spaces::rows::get_in_workspace(r, ws, &inbound.space_id)?
-                else {
-                    return Ok(None);
-                };
-                let m = crate::inbound::stored(r, &inbound.message_id)?;
-                let Some(command) =
-                    crate::arbiter::command(r, ws, &space, conn, &inbound.message_id)?
-                else {
-                    return Ok(None);
-                };
-                // once per message; and only while your account is still in the chat
-                if steve_store::channel_message_repo::trigger::has_command_turn(
-                    r,
-                    ws,
-                    &inbound.message_id,
-                )? || !steve_store::channel_spaces::is_active_connection(r, &space.id, conn)?
-                {
-                    return Ok(None);
-                }
-                // the thread of an item handed off: what is said there goes to that item
-                if crate::messages::thread_item(r, ws, &inbound.message_id, inbound.from_owner)?
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                let set = spaces::settings(r, &space.id)?;
-                Ok(Some((
-                    Plan {
-                        ws: ws.into(),
-                        connection_id: conn.to_string(),
-                        mode: Mode::Own,
-                        space_id: space.id.clone(),
-                        space_name: crate::spaces::display_title(r, &space)?,
-                        message_id: inbound.message_id.clone(),
-                        external_id: m.external_id.clone(),
-                        thread_key: m.thread_key.clone(),
-                        text: crate::media::with_unread_note(&m.text, &m.attachments),
-                        sender_account_id: command.sender_account,
-                        sender_party_id: command.sender_party,
-                        sender_name: m.sender_name.clone(),
-                        act: crate::rules::Act::Reply,
-                        rule: None,
-                        muted: set.muted,
-                        trigger: Some(command.instruction),
-                        burst_message_ids: Vec::new(),
-                    },
-                    command.from_self,
-                )))
-            })?;
+            .blocking(move |ch| {
+                ch.store().read(|r| -> ChannelResult<Option<(Plan, bool)>> {
+                    let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(
+                        r, &ws_owned, &space_id,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let m = crate::inbound::stored(r, &message_id)?;
+                    let Some(command) =
+                        crate::arbiter::command(r, &ws_owned, &space, &conn_owned, &message_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    // once per message; and only while your account is still in the chat
+                    if steve_store::channel_message_repo::trigger::has_command_turn(
+                        r,
+                        &ws_owned,
+                        &message_id,
+                    )? || !steve_store::channel_spaces::is_active_connection(
+                        r,
+                        &space.id,
+                        &conn_owned,
+                    )? {
+                        return Ok(None);
+                    }
+                    // the thread of an item handed off: what is said there goes to that item
+                    if crate::messages::thread_item(r, &ws_owned, &message_id, from_owner)?
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    let set = spaces::settings(r, &space.id)?;
+                    Ok(Some((
+                        Plan {
+                            ws: ws_owned.clone(),
+                            connection_id: conn_owned.clone(),
+                            mode: Mode::Own,
+                            space_id: space.id.clone(),
+                            space_name: crate::spaces::display_title(r, &space)?,
+                            message_id: message_id.clone(),
+                            external_id: m.external_id.clone(),
+                            thread_key: m.thread_key.clone(),
+                            text: crate::media::with_unread_note(&m.text, &m.attachments),
+                            sender_account_id: command.sender_account,
+                            sender_party_id: command.sender_party,
+                            sender_name: m.sender_name.clone(),
+                            act: crate::rules::Act::Reply,
+                            rule: None,
+                            muted: set.muted,
+                            trigger: Some(command.instruction),
+                            burst_message_ids: Vec::new(),
+                        },
+                        command.from_self,
+                    )))
+                })
+            })
+            .await?;
         let Some((plan, yours)) = plan else {
             return Ok(None);
         };
@@ -92,11 +105,14 @@ impl Channels {
     /// Does someone else's trigger word try to get what is yours to keep (§ `GUARD`)? A model
     /// judges; a judgement that fails is [`Guard::Unsure`].
     async fn guard(&self, plan: &Plan) -> Guard {
+        let (space_id, message_id) = (plan.space_id.clone(), plan.message_id.clone());
         let context = self
-            .store()
-            .read(|r| {
-                crate::messages::context_before(r, &plan.space_id, &plan.message_id, GUARD_CONTEXT)
+            .blocking(move |ch| {
+                ch.store().read(|r| {
+                    crate::messages::context_before(r, &space_id, &message_id, GUARD_CONTEXT)
+                })
             })
+            .await
             .unwrap_or_default();
         let mut p = String::from(GUARD);
         p.push_str(&format!("\n聊天：{}\n", plan.space_name));
@@ -128,51 +144,66 @@ impl Channels {
     /// The fixed answer to a trigger word that tries for what is yours to keep, or that cannot be
     /// judged: said as you, where the settings say, and you are told who asked what.
     async fn decline(&self, plan: &Plan, guard: &Guard) -> ChannelResult<crate::respond::Response> {
-        let owner = self
-            .store()
-            .read(|r| crate::personas::owner_name_for_space(r, &plan.ws, &plan.space_id))
-            .unwrap_or_default();
-        let owner = if owner.trim().is_empty() {
-            "我".to_string()
-        } else {
-            owner
-        };
-        let (said, alert, label) = match guard {
-            Guard::Probe(why) => (
-                DECLINED.to_string(),
-                format!(
-                    "{} 在「{}」尝试获取 Steve 的信息，已婉拒：{}（{why}）",
-                    plan.sender_name,
-                    plan.space_name,
-                    cut(&plan.text, 120)
-                ),
-                "打听机密信息，已婉拒并通知你",
-            ),
-            Guard::Unsure(why) => (
-                format!("这个我拿不准，等 {owner} 上线后再回复你。"),
-                format!(
-                    "{} 在「{}」的请求拿不准能不能回答，等你处理：{}（{why}）",
-                    plan.sender_name,
-                    plan.space_name,
-                    cut(&plan.text, 120)
-                ),
-                "拿不准，等你处理",
-            ),
-            Guard::Safe => unreachable!("only a probe or an unsure request is declined"),
-        };
-        self.alert_owner(&plan.ws, &alert, matches!(guard, Guard::Probe(_)));
+        let plan_pre = plan.clone();
+        let guard_owned = guard.clone();
+        let need_target = self.responder().outbound().is_some();
+        let (said, label, out_target) = self
+            .blocking(move |ch| {
+                let owner = ch
+                    .store()
+                    .read(|r| {
+                        crate::personas::owner_name_for_space(r, &plan_pre.ws, &plan_pre.space_id)
+                    })
+                    .unwrap_or_default();
+                let owner = if owner.trim().is_empty() {
+                    "我".to_string()
+                } else {
+                    owner
+                };
+                let (said, alert, label) = match &guard_owned {
+                    Guard::Probe(why) => (
+                        DECLINED.to_string(),
+                        format!(
+                            "{} 在「{}」尝试获取 Steve 的信息，已婉拒：{}（{why}）",
+                            plan_pre.sender_name,
+                            plan_pre.space_name,
+                            cut(&plan_pre.text, 120)
+                        ),
+                        "打听机密信息，已婉拒并通知你",
+                    ),
+                    Guard::Unsure(why) => (
+                        format!("这个我拿不准，等 {owner} 上线后再回复你。"),
+                        format!(
+                            "{} 在「{}」的请求拿不准能不能回答，等你处理：{}（{why}）",
+                            plan_pre.sender_name,
+                            plan_pre.space_name,
+                            cut(&plan_pre.text, 120)
+                        ),
+                        "拿不准，等你处理",
+                    ),
+                    Guard::Safe => unreachable!("only a probe or an unsure request is declined"),
+                };
+                ch.alert_owner(&plan_pre.ws, &alert, matches!(guard_owned, Guard::Probe(_)));
+                let out_target = if need_target {
+                    Some(target(ch, &plan_pre)?)
+                } else {
+                    None
+                };
+                Ok((said, label, out_target))
+            })
+            .await?;
         let mut r = crate::respond::Response::skipped(label);
         r.by = crate::respond::By::Trigger {
             instruction: plan.trigger.clone().unwrap_or_default(),
         };
         let mut out_id = None;
         let mut skip_detail = None;
-        if let Some(out) = self.responder().outbound() {
+        if let (Some(out), Some(out_target)) = (self.responder().outbound(), out_target) {
             let d = out
                 .deliver(
                     self,
                     &crate::deliver::OutRequest {
-                        target: target(self, plan)?,
+                        target: out_target,
                         text: said.clone(),
                         // a fixed text the trigger's settings ask for (not the composer's reply):
                         // said as configured, `[AI]`-marked (crate::deliver::not_as_you)
@@ -193,14 +224,19 @@ impl Channels {
             skip_detail = d.skip_detail().cloned();
         }
         // the turn is recorded, so the same message is never taken again
-        self.conv_note(
-            plan,
-            &said,
-            None,
-            out_id.as_deref(),
-            skip_detail.as_ref(),
-            None,
-        );
+        let plan_post = plan.clone();
+        self.blocking(move |ch| {
+            ch.conv_note(
+                &plan_post,
+                &said,
+                None,
+                out_id.as_deref(),
+                skip_detail.as_ref(),
+                None,
+            );
+            Ok(())
+        })
+        .await?;
         Ok(r)
     }
 }

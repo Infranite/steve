@@ -165,6 +165,7 @@ pub(crate) fn supersede(w: &mut W<'_>, ws: &str, message: &str) -> ChannelResult
         presence::Answering::Messages(&ids),
         presence::BY_REACTED,
         message,
+        presence::SupersedeCaller::Reaction,
     )
 }
 

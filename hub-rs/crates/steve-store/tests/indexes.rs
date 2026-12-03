@@ -512,3 +512,196 @@ fn every_index_of_035_has_a_query() {
         );
     }
 }
+
+const PRESENCE_MINE_CTE: &str = "WITH RECURSIVE mine(id) AS (
+       SELECT p.id FROM parties p JOIN workspace_members wm
+           ON wm.user_id = p.user_id AND wm.workspace_id = ?1 AND wm.role = 'owner'
+        WHERE p.workspace_id = ?1 AND p.user_id IS NOT NULL
+       UNION SELECT a.party_id FROM spaces s JOIN connections c ON c.id = s.connection_id
+           JOIN accounts a ON a.id = c.account_id
+           JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
+        WHERE s.id = ?2
+       UNION SELECT p.id FROM parties p JOIN mine ON p.merged_into = mine.id
+        WHERE p.merged_into IS NOT NULL
+     ), my_accounts(id) AS MATERIALIZED (
+       SELECT a.id FROM accounts a
+        WHERE a.workspace_id = ?1 AND a.party_id IN (SELECT id FROM mine)
+     )";
+
+const PRESENCE_IS_MINE: &str = "(m.sender_party_id IN (SELECT id FROM mine)
+    OR m.sender_account_id IN (SELECT id FROM my_accounts))";
+
+fn assert_no_full_table_scan(label: &str, plan: &[String], tables: &[&str]) {
+    for table in tables {
+        let exact = format!("SCAN {table}");
+        let prefix = format!("SCAN {table} ");
+        assert!(
+            !plan.iter().any(|line| {
+                (line == &exact || line.starts_with(&prefix))
+                    && !line.contains("USING INDEX")
+                    && !line.contains("USING COVERING INDEX")
+            }),
+            "{label}: unexpected full table scan on {table}: {plan:#?}"
+        );
+    }
+}
+
+#[test]
+fn presence_supersession_and_lines_use_indexes_without_table_scans() {
+    let drafts_before = format!(
+        "{PRESENCE_MINE_CTE}
+         SELECT o.id, o.status, m.id FROM chan_messages o INDEXED BY chan_messages_space_out_pending
+           CROSS JOIN chan_messages m
+             ON m.space_id = o.space_id
+            AND m.external_id = o.reply_to
+            AND m.external_id IS NOT NULL
+            AND m.direction = 'in'
+          WHERE o.space_id = ?2 AND o.direction = 'out' AND o.status IN ('draft', 'failed')
+            AND o.on_behalf = 'none' AND o.persona_id IS NULL
+            AND o.sender_account_id IN (SELECT id FROM my_accounts)
+            AND NOT {PRESENCE_IS_MINE} AND m.created < ?3
+         UNION
+         SELECT o.id, o.status, m.id FROM chan_messages o INDEXED BY chan_messages_space_out_pending
+           CROSS JOIN chan_reply_sources rs ON rs.out_message_id = o.id
+           CROSS JOIN chan_messages m
+             ON m.id = rs.source_message_id
+            AND m.space_id = o.space_id
+            AND m.direction = 'in'
+          WHERE o.space_id = ?2 AND o.direction = 'out' AND o.status IN ('draft', 'failed')
+            AND o.on_behalf = 'none' AND o.persona_id IS NULL
+            AND o.sender_account_id IN (SELECT id FROM my_accounts)
+            AND NOT {PRESENCE_IS_MINE} AND m.created < ?3"
+    );
+    let asks_before = format!(
+        "{PRESENCE_MINE_CTE}
+         SELECT d.id, m.id FROM decisions d INDEXED BY decisions_open
+           CROSS JOIN chan_messages m ON m.id = d.subject_id AND m.direction = 'in'
+          WHERE d.workspace_id = ?1 AND d.subject_type = ?4 AND d.kind = 'ask'
+            AND d.status = 'open' AND m.space_id = ?2 AND NOT {PRESENCE_IS_MINE} AND m.created < ?3"
+    );
+    let lines_sql = format!(
+        "{PRESENCE_MINE_CTE}
+         SELECT m.id, m.created, {PRESENCE_IS_MINE},
+           (EXISTS (SELECT 1 FROM chan_messages o
+                     WHERE o.space_id = m.space_id AND o.direction = 'out'
+                       AND o.reply_to = m.external_id AND o.reply_to IS NOT NULL
+                       AND o.status IN ('pending', 'sent', 'unknown', 'recalled')
+                       AND o.on_behalf = 'none' AND o.persona_id IS NULL
+                       AND o.sender_account_id IN (SELECT id FROM my_accounts))
+            OR EXISTS (SELECT 1 FROM chan_reply_sources rs
+                         CROSS JOIN chan_messages o ON o.id = rs.out_message_id
+                        WHERE rs.source_message_id = m.id
+                          AND o.space_id = m.space_id AND o.direction = 'out'
+                          AND o.status IN ('pending', 'sent', 'unknown', 'recalled')
+                          AND o.on_behalf = 'none' AND o.persona_id IS NULL
+                          AND o.sender_account_id IN (SELECT id FROM my_accounts)))
+           FROM chan_messages m
+          WHERE m.space_id = ?2 AND m.direction = 'in' AND m.created >= ?3 AND m.created <= ?4
+          ORDER BY m.created, m.rowid LIMIT ?5"
+    );
+
+    let t = fresh();
+    t.store
+        .fixture_write(|c| {
+            let tables = ["chan_messages", "parties", "accounts", "decisions", "chan_reply_sources", "o", "m", "p", "a", "d", "rs"];
+            let check = |stage: &str, c: &Connection| {
+                let dp = plan(c, &drafts_before);
+                assert!(uses(&dp, "parties_merged_into"), "{stage} drafts parties_merged_into: {dp:#?}");
+                assert!(uses(&dp, "accounts_party"), "{stage} drafts accounts_party: {dp:#?}");
+                assert!(uses(&dp, "chan_messages_space_out_pending"), "{stage} drafts out_pending: {dp:#?}");
+                assert!(uses(&dp, "chan_messages_ext"), "{stage} drafts chan_messages_ext: {dp:#?}");
+                assert!(
+                    !uses(&dp, "chan_messages_space_created"),
+                    "{stage} drafts must not scan all space messages: {dp:#?}"
+                );
+                assert!(
+                    !uses(&dp, "chan_messages_space_out_reply_to"),
+                    "{stage} drafts must use pending-only index, not all outbound replies: {dp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} drafts"), &dp, &tables);
+
+                let ap = plan(c, &asks_before);
+                assert!(uses(&ap, "parties_merged_into"), "{stage} asks parties_merged_into: {ap:#?}");
+                assert!(uses(&ap, "accounts_party"), "{stage} asks accounts_party: {ap:#?}");
+                assert!(uses(&ap, "decisions_open"), "{stage} asks decisions_open: {ap:#?}");
+                assert!(
+                    !uses(&ap, "chan_messages_space_created"),
+                    "{stage} asks must not scan all space messages: {ap:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} asks"), &ap, &tables);
+
+                let lp = plan(c, &lines_sql);
+                assert!(uses(&lp, "chan_messages_space_created"), "{stage} lines space_created: {lp:#?}");
+                assert!(uses(&lp, "chan_messages_space_out_reply_to"), "{stage} lines out_reply_to: {lp:#?}");
+                assert!(uses(&lp, "chan_reply_sources_source"), "{stage} lines reply_sources_source: {lp:#?}");
+                assert_no_full_table_scan(&format!("{stage} lines"), &lp, &tables);
+            };
+
+            // 1. Fresh empty DB (before ANALYZE).
+            check("empty", c);
+
+            // 2. Production-shaped data (15k inbound rows, 100 parties/accounts, 11 drafts) + ANALYZE.
+            c.execute(
+                "INSERT INTO users(id, workspace_id, subject, name, role, created) VALUES ('u_owner', 'default', 'sub_owner', 'Owner', 'owner', 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO workspace_members(workspace_id, user_id, role, created) VALUES ('default', 'u_owner', 'owner', 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO parties(id, workspace_id, type, name, user_id, created_by, created, updated) VALUES ('p_owner', 'default', 'person', 'Owner', 'u_owner', 'u_owner', 1, 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES ('a_owner', 'default', 'sys', 'feishu_user', 'p_owner', 'personal', 'owner', 'owner', 'me', 1, 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO connections(id, workspace_id, account_id, adapter, auth, created_by, created, updated) VALUES ('c_self', 'default', 'a_owner', 'ext_ws', 'none', 'u_owner', 1, 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO channel_settings(connection_id, workspace_id, mode, rules, updated) VALUES ('c_self', 'default', 'self', '[]', 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO spaces(id, workspace_id, system_id, connection_id, kind, external_id, name, created, updated) VALUES ('spc_big', 'default', 'sys', 'c_self', 'group', 'ext_big', 'Big', 1, 1)",
+                [],
+            )?;
+            for i in 0..100 {
+                c.execute(
+                    "INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated) VALUES (?1, 'default', 'person', 'Other', 'u_owner', 1, 1)",
+                    [format!("p_{i}")],
+                )?;
+                c.execute(
+                    "INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES (?1, 'default', 'sys', 'feishu_user', ?2, 'personal', ?1, ?1, 'chat', 1, 1)",
+                    [format!("a_{i}"), format!("p_{i}")],
+                )?;
+            }
+            {
+                let mut st = c.prepare(
+                    "INSERT INTO chan_messages(id, workspace_id, space_id, external_id, direction, sender_account_id, sender_party_id, text, status, created) VALUES (?1, 'default', 'spc_big', ?2, 'in', 'a_0', 'p_0', 'msg', 'received', ?3)",
+                )?;
+                for i in 0..15_000_i64 {
+                    st.execute(rusqlite::params![format!("cm_in_{i}"), format!("ext_{i}"), 1_000_000 + i])?;
+                }
+            }
+            for i in 0..11_i64 {
+                c.execute(
+                    "INSERT INTO chan_messages(id, workspace_id, space_id, reply_to, direction, sender_account_id, on_behalf, text, status, created) VALUES (?1, 'default', 'spc_big', ?2, 'out', 'a_owner', 'none', 'draft', 'draft', ?3)",
+                    rusqlite::params![format!("cm_out_{i}"), format!("ext_{i}"), 2_000_000 + i],
+                )?;
+                if i % 2 == 0 {
+                    c.execute(
+                        "INSERT INTO chan_reply_sources(out_message_id, source_message_id) VALUES (?1, ?2)",
+                        rusqlite::params![format!("cm_out_{i}"), format!("cm_in_{i}")],
+                    )?;
+                }
+            }
+            c.execute_batch("ANALYZE")?;
+            check("analyzed_15k", c);
+            Ok(())
+        })
+        .unwrap();
+}

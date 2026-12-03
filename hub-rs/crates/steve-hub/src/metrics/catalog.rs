@@ -353,6 +353,23 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Deterministic owner recovery actions invoked on skipped channel replies. Labels: action (draft_for_approval), result (ok, reused, forbidden, error).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_supersession_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel presence supersession checks and updates. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_supersession_total",
+        Count,
+        "Channel presence supersession passes by caller and outcome. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_supersession_write_lock_seconds",
+        Seconds,
+        Buckets::Default,
+        "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
+    ),
     MetricSpec::counter(
         "steve_connection_upstream_revoke_total",
         Count,

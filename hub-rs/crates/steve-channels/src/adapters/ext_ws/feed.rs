@@ -155,20 +155,17 @@ impl ExtWsHook {
         if !me.named {
             return;
         }
-        let ws = run.state.ws.clone();
-        let conn = run.state.id.clone();
-        let conn_for_log = conn.clone();
+        let (ws, conn) = (run.state.ws.clone(), run.state.id.clone());
+        let conn_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
             name: Some(me.display.clone()),
             ..Default::default()
         };
-        let ch = self.channels.clone();
         let r = self
             .channels
-            .modules()
-            .blocking(move |m| {
+            .blocking(move |ch| {
                 let hooks = ch.party_hooks();
-                m.store.write(|w| {
+                ch.store().write(|w| {
                     let Some(owner) = steve_store::connections::owner(w, &ws, &conn)? else {
                         return Ok(());
                     };
@@ -185,7 +182,7 @@ impl ExtWsHook {
             })
             .await;
         if let Err(e) = r {
-            tracing::warn!(conn = %conn_for_log, "ext_ws: the account's name was not updated: {e}");
+            tracing::warn!(conn = %conn_log, "ext_ws: the account's name was not updated: {e}");
         }
     }
 
@@ -562,8 +559,14 @@ impl Feed<'_> {
         }
     }
 
-    fn saved(&self) -> Option<Saved> {
-        let raw = self.run.queries.cursor(CURSOR).ok().flatten()?;
+    async fn saved(&self) -> Option<Saved> {
+        let queries = self.run.queries.clone();
+        let raw = self
+            .hook
+            .channels
+            .blocking(move |_| queries.cursor(CURSOR))
+            .await
+            .ok()??;
         let v: Value = serde_json::from_str(&raw).ok()?;
         Some(Saved {
             cursor: v
@@ -575,10 +578,13 @@ impl Feed<'_> {
         })
     }
 
-    fn save(&self, s: &Saved) -> Result<(), ApiError> {
-        self.run
-            .queries
-            .save_cursor(CURSOR, &json!({"cursor": s.cursor, "at": s.at}).to_string())
+    async fn save(&self, s: &Saved) -> Result<(), ApiError> {
+        let queries = self.run.queries.clone();
+        let payload = json!({"cursor": s.cursor, "at": s.at}).to_string();
+        self.hook
+            .channels
+            .blocking(move |_| queries.save_cursor(CURSOR, &payload))
+            .await
     }
 
     async fn subscribe_from(&self, from: Value) -> Result<Value, CallError> {
@@ -594,7 +600,7 @@ impl Feed<'_> {
     /// Resumes after the saved cursor, or starts at now (§5.1, §5.7). A lost resume point is a gap
     /// of every chat from when it was saved to the new watermark, read back as backfill.
     async fn subscribe(&mut self) -> Step {
-        let saved = self.saved();
+        let saved = self.saved().await;
         let mut repair_from: Option<i64> = None;
         let r = match saved.as_ref().and_then(|s| s.cursor.clone()) {
             Some(c) => match self.subscribe_from(json!({"cursor": c})).await {
@@ -630,10 +636,13 @@ impl Feed<'_> {
         let resumed = v.get("resumed").and_then(Value::as_bool).unwrap_or(false);
         if !resumed {
             // the next start's repair begins here until a batch gives a cursor
-            if let Err(e) = self.save(&Saved {
-                cursor: None,
-                at: watermark,
-            }) {
+            if let Err(e) = self
+                .save(&Saved {
+                    cursor: None,
+                    at: watermark,
+                })
+                .await
+            {
                 tracing::warn!(conn = self.conn(), "ext_ws: resume point not saved: {e}");
             }
             if let Some(from) = repair_from.filter(|f| *f < watermark) {
@@ -691,13 +700,16 @@ impl Feed<'_> {
                         metas.push(m);
                         bodies.push(inline);
                     }
-                    Err(e) => self.retain_dead_letter(
-                        it["chat_id"].as_str().unwrap_or_default(),
-                        &format!("fp:batch:{cursor}:{index}"),
-                        it,
-                        DeadLetterReason::MalformedFeedItem,
-                        &e,
-                    )?,
+                    Err(e) => {
+                        self.retain_dead_letter(
+                            it["chat_id"].as_str().unwrap_or_default(),
+                            &format!("fp:batch:{cursor}:{index}"),
+                            it,
+                            DeadLetterReason::MalformedFeedItem,
+                            &e,
+                        )
+                        .await?
+                    }
                 },
                 Some("reaction") => match wire::reaction(it, now, &self.realm) {
                     Ok(r) => reactions.push(r),
@@ -774,7 +786,7 @@ impl Feed<'_> {
             cursor: Some(cursor),
             at: self.now(),
         };
-        if let Err(e) = self.save(&saved) {
+        if let Err(e) = self.save(&saved).await {
             tracing::warn!(
                 conn = self.conn(),
                 "ext_ws: cursor not saved, not acked: {e}"
@@ -884,34 +896,45 @@ impl Feed<'_> {
         }
         if msg.space_name.is_none() && !self.seen_chats.contains(&msg.space_ext_id) {
             self.seen_chats.insert(msg.space_ext_id.clone());
-            if self.unknown_chat(&msg.space_ext_id)
+            if self.unknown_chat(&msg.space_ext_id).await
                 && let Some(c) = self.chat(&msg.space_ext_id).await
             {
                 msg.space_name = c.name;
                 msg.space_kind = msg.space_kind.or(c.kind);
             }
         }
-        if self.run.queries.known(&msg).unwrap_or(false) {
-            return Ok(());
-        }
-        let rejected = msg.clone();
-        let key = DeadLetterKey {
-            connection: self.conn(),
-            chat: &msg.space_ext_id,
-            source: msg.source_id.as_deref().unwrap_or(&msg.external_id),
-        };
-        if self
+        let queries = self.run.queries.clone();
+        let conn_id = self.conn().to_string();
+        let chat_id = msg.space_ext_id.clone();
+        let source_id = msg
+            .source_id
+            .as_deref()
+            .unwrap_or(&msg.external_id)
+            .to_string();
+        let probe_msg = msg.clone();
+        let skip = self
             .hook
             .channels
-            .store()
-            .read(|r| channel_feed::has_dead_letter(r, key))
+            .blocking(move |ch| {
+                if queries.known(&probe_msg).unwrap_or(false) {
+                    return Ok(true);
+                }
+                let key = DeadLetterKey {
+                    connection: &conn_id,
+                    chat: &chat_id,
+                    source: &source_id,
+                };
+                Ok(ch.store().read(|r| channel_feed::has_dead_letter(r, key))?)
+            })
+            .await
             .map_err(|e| {
                 self.s.close(1011, "dead letter lookup failed");
                 End::Lost(format!("dead letter lookup failed: {e}"))
-            })?
-        {
+            })?;
+        if skip {
             return Ok(());
         }
+        let rejected = msg.clone();
         match self.run.inbound.message(msg).await {
             Ok(_) => Ok(()),
             Err(e) => match classify_deliver_error(self.run.inbound.is_stopped(), &e) {
@@ -925,14 +948,19 @@ impl Feed<'_> {
                     Err(End::Lost(format!("message not stored: {e}")))
                 }
                 DeliverFailure::DeadLetter(reason) => {
-                    self.dead_letter(&rejected, reason, &e.to_string())?;
+                    self.dead_letter(&rejected, reason, &e.to_string()).await?;
                     Ok(())
                 }
             },
         }
     }
 
-    fn dead_letter(&self, msg: &InboundMessage, reason: DeadLetterReason, error: &str) -> Step {
+    async fn dead_letter(
+        &self,
+        msg: &InboundMessage,
+        reason: DeadLetterReason,
+        error: &str,
+    ) -> Step {
         let handle = |h: &crate::channel::HandleRef| json!({"system": h.system, "handle": h.handle, "extra": h.extra});
         let payload = json!({"chat_id": msg.space_ext_id, "id": msg.external_id,
             "source_id": msg.source_id, "text": msg.text, "raw": msg.raw,
@@ -951,9 +979,10 @@ impl Feed<'_> {
             reason,
             error,
         )
+        .await
     }
 
-    fn retain_dead_letter(
+    async fn retain_dead_letter(
         &self,
         chat: &str,
         source: &str,
@@ -961,30 +990,41 @@ impl Feed<'_> {
         reason: DeadLetterReason,
         error: &str,
     ) -> Step {
-        let key = DeadLetterKey {
-            connection: self.conn(),
-            chat,
-            source,
-        };
+        let (ws, conn_id, chat_owned, source_owned, payload, error_owned, now) = (
+            self.run.state.ws.clone(),
+            self.conn().to_string(),
+            chat.to_string(),
+            source.to_string(),
+            payload.clone(),
+            error.to_string(),
+            self.now(),
+        );
         let inserted = self
             .hook
             .channels
-            .store()
-            .write(|w| {
-                let inserted =
-                    channel_feed::retain_dead_letter(w, key, payload, error, self.now())?;
-                if inserted {
-                    steve_store::audit_repo::record(
-                        w,
-                        &self.run.state.ws,
-                        "steve",
-                        "channel.dead_letter",
-                        self.conn(),
-                        &json!({"chat_id": chat, "source_id": source, "reason": reason.code()}),
-                    )?;
-                }
-                Ok::<_, ApiError>(inserted)
+            .blocking(move |ch| {
+                let key = DeadLetterKey {
+                    connection: &conn_id,
+                    chat: &chat_owned,
+                    source: &source_owned,
+                };
+                ch.store().write(|w| {
+                    let inserted =
+                        channel_feed::retain_dead_letter(w, key, &payload, &error_owned, now)?;
+                    if inserted {
+                        steve_store::audit_repo::record(
+                            w,
+                            &ws,
+                            "steve",
+                            "channel.dead_letter",
+                            &conn_id,
+                            &json!({"chat_id": chat_owned, "source_id": source_owned, "reason": reason.code()}),
+                        )?;
+                    }
+                    Ok::<_, ApiError>(inserted)
+                })
             })
+            .await
             .map_err(|e| {
                 self.s.close(1011, "dead letter not stored");
                 End::Lost(format!("dead letter not stored: {e}"))
@@ -1007,13 +1047,21 @@ impl Feed<'_> {
         Ok(())
     }
 
-    fn unknown_chat(&self, chat: &str) -> bool {
-        let (ws, conn) = (self.run.state.ws.as_str(), self.conn());
+    async fn unknown_chat(&self, chat: &str) -> bool {
+        let (ws, conn, chat) = (
+            self.run.state.ws.clone(),
+            self.conn().to_string(),
+            chat.to_string(),
+        );
         self.hook
             .channels
-            .store()
-            .read(|r| crate::spaces::find(r, ws, conn, chat))
-            .map(|s| s.is_none())
+            .blocking(move |ch| {
+                Ok(ch
+                    .store()
+                    .read(|r| crate::spaces::find(r, &ws, &conn, &chat))?
+                    .is_none())
+            })
+            .await
             .unwrap_or(false)
     }
 
@@ -1178,14 +1226,21 @@ impl Feed<'_> {
     }
 
     /// The chats this connection sees (for a gap of every chat).
-    fn my_chats(&self) -> Vec<String> {
+    async fn my_chats(&self) -> Vec<String> {
         let (ws, conn) = (self.run.state.ws.clone(), self.conn().to_string());
         self.hook
             .channels
-            .store()
-            .read(|r| {
-                steve_store::channel_spaces::recent_visible_chats(r, &ws, &conn, GAP_CHATS as u64)
+            .blocking(move |ch| {
+                Ok(ch.store().read(|r| {
+                    steve_store::channel_spaces::recent_visible_chats(
+                        r,
+                        &ws,
+                        &conn,
+                        GAP_CHATS as u64,
+                    )
+                })?)
             })
+            .await
             .unwrap_or_default()
     }
 
@@ -1207,7 +1262,7 @@ impl Feed<'_> {
         }
         let chats = match chats {
             Some(c) => c.into_iter().take(GAP_CHATS).collect(),
-            None => self.my_chats(),
+            None => self.my_chats().await,
         };
         let now = self.now();
         for chat in chats {
@@ -1231,7 +1286,7 @@ impl Feed<'_> {
                     complete
                 }
                 Err(e @ (CallError::Closed(_) | CallError::Timeout)) => {
-                    self.note_missing(&chat, from, to);
+                    self.note_missing(&chat, from, to).await;
                     return Err(self.lost(&e));
                 }
                 Err(e) => {
@@ -1240,41 +1295,56 @@ impl Feed<'_> {
                 }
             };
             if !complete {
-                self.note_missing(&chat, from, to);
+                self.note_missing(&chat, from, to).await;
             }
         }
         Ok(())
     }
 
     /// One line in the next report: messages of the chat in `[from, to)` may be missing (§5.5).
-    fn note_missing(&self, chat: &str, from: i64, to: i64) {
-        let (ws, conn) = (self.run.state.ws.as_str(), self.conn());
+    async fn note_missing(&self, chat: &str, from: i64, to: i64) {
+        let (ws, conn, chat_owned) = (
+            self.run.state.ws.clone(),
+            self.conn().to_string(),
+            chat.to_string(),
+        );
         let now = self.now();
         let fmt = |ms: i64| {
             chrono::DateTime::from_timestamp_millis(ms)
                 .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_default()
         };
+        let from_s = fmt(from);
+        let to_s = fmt(to);
         let r = self
             .hook
             .channels
-            .store()
-            .write(|w| -> Result<(), ApiError> {
-                let label = crate::spaces::find(w, ws, conn, chat)?
-                    .map(|s| crate::spaces::display_title(w, &s))
-                    .transpose()?
-                    .unwrap_or_else(|| chat.to_string());
-                let text = format!(
-                    "「{label}」在 {} 到 {} 之间的消息可能不全（渠道服务没能补齐）",
-                    fmt(from),
-                    fmt(to)
-                );
-                steve_store::DigestNotes(w).add(ws, &text, None, None, now)?;
-                Ok(())
-            });
-        tracing::warn!(conn, chat, from, to, "ext_ws: messages may be missing");
+            .blocking(move |ch| {
+                ch.store().write(|w| -> Result<(), ApiError> {
+                    let label = crate::spaces::find(w, &ws, &conn, &chat_owned)?
+                        .map(|s| crate::spaces::display_title(w, &s))
+                        .transpose()?
+                        .unwrap_or_else(|| chat_owned.clone());
+                    let text = format!(
+                        "「{label}」在 {from_s} 到 {to_s} 之间的消息可能不全（渠道服务没能补齐）"
+                    );
+                    steve_store::DigestNotes(w).add(&ws, &text, None, None, now)?;
+                    Ok(())
+                })
+            })
+            .await;
+        tracing::warn!(
+            conn = self.conn(),
+            chat,
+            from,
+            to,
+            "ext_ws: messages may be missing"
+        );
         if let Err(e) = r {
-            tracing::warn!(conn, "ext_ws: missing messages not noted: {e}");
+            tracing::warn!(
+                conn = self.conn(),
+                "ext_ws: missing messages not noted: {e}"
+            );
         }
     }
 }
