@@ -1,6 +1,6 @@
 //! Creation of channel spaces and the identities that receive their messages.
 
-use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Order, Query};
+use sea_query::{Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde_json::json;
 
 use crate::contract::Q;
@@ -372,13 +372,30 @@ pub fn clear_membership_verified(w: &mut W<'_>, space: &str, now: i64) -> Result
 }
 
 /// Clears live membership verification and `channel.v2` completeness/boundary state on every
-/// non-DM space verified by `conn` (fail-closed when `conn` leaves healthy `"ok"` status,
-/// reconnects after a drop, runs `sync_bot_chats`, or disconnects).
+/// non-DM space verified by `conn`, OR attached to `conn` without another connection's active
+/// `membership_verified_conn` (so stale `external_boundary = 'internal_only'` rows with
+/// `membership_verified_conn IS NULL` also fail closed to `'unknown'` on reconnect/disconnect).
 pub fn clear_membership_verified_for_connection(
     w: &mut W<'_>,
     conn: &str,
     now: i64,
 ) -> Result<u64> {
+    let attached_to_conn = Cond::any().add(Expr::col("connection_id").eq(conn)).add(
+        Expr::col("id").in_subquery(
+            Query::select()
+                .column("space_id")
+                .from("space_identities")
+                .and_where(Expr::col("connection_id").eq(conn))
+                .to_owned(),
+        ),
+    );
+    let owned_or_unverified = Cond::any()
+        .add(Expr::col("membership_verified_conn").eq(conn))
+        .add(
+            Cond::all()
+                .add(Expr::col("membership_verified_conn").is_null())
+                .add(attached_to_conn),
+        );
     w.exec(
         Query::update()
             .table("spaces")
@@ -388,7 +405,7 @@ pub fn clear_membership_verified_for_connection(
             .value("membership_verified_conn", Option::<String>::None)
             .value("membership_verified_at", Option::<i64>::None)
             .value("updated", now)
-            .and_where(Expr::col("membership_verified_conn").eq(conn))
+            .cond_where(owned_or_unverified)
             .and_where(Expr::col("kind").ne("dm")),
     )
 }

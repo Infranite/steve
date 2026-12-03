@@ -1156,7 +1156,7 @@ pub fn dm_party(
 
 /// For `channel.v2` spaces, strips any legacy external `https://` `avatar.url` so browsers only
 /// ever receive Hub-uploaded `file` refs or same-origin `/api/parties/{id}/avatar` proxy paths.
-fn sanitize_counterpart_avatar(raw: &Value, is_v2: bool) -> Value {
+pub(crate) fn sanitize_counterpart_avatar(raw: &Value, is_v2: bool) -> Value {
     if !is_v2 {
         return raw.clone();
     }

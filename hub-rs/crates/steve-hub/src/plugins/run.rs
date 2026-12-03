@@ -1035,23 +1035,13 @@ async fn end(mut child: PluginChild, stdin: Option<PluginStdin>) {
 /// `posix_spawn` has no per-child `umask`).
 #[cfg(unix)]
 async fn tighten_plugin_socket_after_spawn(path: PathBuf, cancel: CancellationToken) {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
     let deadline = tokio::time::Instant::now() + SOCKET_TIGHTEN_WINDOW;
     loop {
         if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
             return;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.file_type().is_socket()
-        {
-            crate::admin::tighten_owned_socket(&path);
-            if let Ok(after) = std::fs::symlink_metadata(&path)
-                && after.file_type().is_socket()
-                && (after.permissions().mode() & 0o777) == 0o600
-            {
-                return;
-            }
+        if crate::admin::tighten_owned_socket(&path) {
+            return;
         }
         tokio::select! {
             _ = cancel.cancelled() => return,

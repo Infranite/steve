@@ -533,7 +533,7 @@ impl Channels {
         let uses_bot_live_card = plan.mode == Mode::Bot
             && plan.act == Act::Reply
             && self.thread().is_some()
-            && self.has_bot_live_turn_driver(&plan.connection_id);
+            && self.can_stream_bot_live_turn(&plan.ws, &plan.connection_id, &plan.space_id);
         if !uses_bot_live_card {
             self.react_ack(&plan.message_id).await;
         }

@@ -76,6 +76,15 @@ const CHUNK_BADGE_RESERVE_CHARS: usize = 12;
 /// Minimum effective per-chunk text budget after reserving prefix/badge overhead.
 const MIN_EFFECTIVE_CHUNK_CHARS: usize = 64;
 
+/// Hex prefix length from a SHA-256 digest used to derive deterministic idempotency keys.
+const IDEMPOTENCY_HASH_PREFIX_CHARS: usize = 12;
+
+/// Character overhead added by a leading `@name ` mention prefix (`@` + separator spacing).
+const MENTION_PREFIX_OVERHEAD_CHARS: usize = 3;
+
+/// Minimum inner text budget inside a split fenced code block chunk.
+const MIN_CODE_FENCE_INNER_CHARS: usize = 16;
+
 /// Conversation language enforced uniformly across handoff, milestone, blocked, and terminal
 /// appends so delegated-user messages never mix languages inside one thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,8 +655,14 @@ impl ThreadAppendCoordinator {
                     record_append_metrics(TaskStage::Milestone, "cooldown", 0);
                     return Ok(ThreadAppendOutcome::SkippedCooldown);
                 }
-                let idem = idempotency_key
-                    .unwrap_or_else(|| format!("ta-ms:{}:{}:{}", ws, task_id, &hash[..12]));
+                let idem = idempotency_key.unwrap_or_else(|| {
+                    format!(
+                        "ta-ms:{}:{}:{}",
+                        ws,
+                        task_id,
+                        &hash[..IDEMPOTENCY_HASH_PREFIX_CHARS]
+                    )
+                });
                 (TaskStage::Milestone, normalized, None, None, None, idem)
             }
             ThreadAppendNode::Blocked {
@@ -668,8 +683,14 @@ impl ThreadAppendCoordinator {
                     return Ok(ThreadAppendOutcome::SkippedCooldown);
                 }
                 let line = format_blocked_text(lang, &normalized);
-                let idem = idempotency_key
-                    .unwrap_or_else(|| format!("ta-blk:{}:{}:{}", ws, task_id, &err_hash[..12]));
+                let idem = idempotency_key.unwrap_or_else(|| {
+                    format!(
+                        "ta-blk:{}:{}:{}",
+                        ws,
+                        task_id,
+                        &err_hash[..IDEMPOTENCY_HASH_PREFIX_CHARS]
+                    )
+                });
                 (
                     TaskStage::Blocked,
                     line,
@@ -1123,7 +1144,9 @@ pub fn build_append_chunks(
     } else {
         0
     };
-    let mention_chars = mention.map_or(0, |m| m.readable_label().chars().count() + 3);
+    let mention_chars = mention.map_or(0, |m| {
+        m.readable_label().chars().count() + MENTION_PREFIX_OVERHEAD_CHARS
+    });
     let body_budget_single = max_chars
         .saturating_sub(prefix_chars + mention_chars)
         .max(MIN_EFFECTIVE_CHUNK_CHARS);
@@ -1251,7 +1274,9 @@ pub fn split_preserving_code_fences(text: &str, max_chars: usize) -> Vec<String>
                 }
                 // Split code block across chunks while keeping valid opening/closing fences on EVERY piece.
                 let fence_overhead = open.chars().count() + close.chars().count() + 2;
-                let inner_budget = max_chars.saturating_sub(fence_overhead).max(16);
+                let inner_budget = max_chars
+                    .saturating_sub(fence_overhead)
+                    .max(MIN_CODE_FENCE_INNER_CHARS);
                 let mut code_buf = String::new();
                 for line in lines {
                     for piece in split_single_line(&line, inner_budget) {

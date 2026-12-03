@@ -134,6 +134,49 @@ pub fn remove_other_node_env_user(store: &Store) -> Result<()> {
     })
 }
 
+/// Seeds a user and workspace membership row for Hub unit tests.
+pub fn seed_workspace_user(
+    store: &Store,
+    ws: &str,
+    id: &str,
+    subject: &str,
+    name: &str,
+    email: &str,
+    role: &str,
+) -> Result<()> {
+    store.write(|w| {
+        w.exec(
+            Query::insert()
+                .into_table("users")
+                .columns([
+                    "id",
+                    "workspace_id",
+                    "subject",
+                    "name",
+                    "email",
+                    "role",
+                    "created",
+                ])
+                .values_panic([
+                    id.into(),
+                    ws.into(),
+                    subject.into(),
+                    name.into(),
+                    email.into(),
+                    role.into(),
+                    1i64.into(),
+                ]),
+        )?;
+        w.exec(
+            Query::insert()
+                .into_table("workspace_members")
+                .columns(["workspace_id", "user_id", "role", "created"])
+                .values_panic([ws.into(), id.into(), role.into(), 1i64.into()]),
+        )?;
+        Ok(())
+    })
+}
+
 fn inspect_database(path: &std::path::Path) -> Result<rusqlite::Connection> {
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;

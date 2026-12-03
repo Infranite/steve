@@ -592,10 +592,12 @@ fn avatar_response(f: crate::avatars::FetchedAvatar) -> Response {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
+    if let Ok(cc) = HeaderValue::from_str(&format!(
+        "private, max-age={}",
+        crate::avatars::AVATAR_HTTP_MAX_AGE_SECS
+    )) {
+        h.insert(header::CACHE_CONTROL, cc);
+    }
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),

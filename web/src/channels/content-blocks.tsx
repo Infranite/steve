@@ -19,6 +19,7 @@ import { Disclosure } from "@/ui"
 const MAX_BLOCK_DEPTH = 12
 const MAX_RENDERED_BLOCKS = 300
 const MAX_RENDERED_ACTIONS = 50
+const MAX_FORWARDED_ITEMS = 50
 
 const CARD_TONE_BAR: Record<CardTone, string> = {
   neutral: "before:bg-tertiary",
@@ -80,7 +81,7 @@ export function collectContentAttachments(content: MessageContent): AttachmentRe
           if (block.card.body?.length) walk(block.card.body, depth + 1)
           break
         case "forwarded_bundle":
-          for (const item of (block.bundle.items ?? []).slice(0, 50)) {
+          for (const item of (block.bundle.items ?? []).slice(0, MAX_FORWARDED_ITEMS)) {
             if (item.content.blocks.length) walk(item.content.blocks, depth + 1)
           }
           break
@@ -264,7 +265,7 @@ function ForwardedBundleView({ bundle, app, depth, renderAttachment }: { bundle:
       {items.length > 0 && (
         <Disclosure label={t("channels:body.forwarded", { count: bundle.item_count })} triggerClassName="mt-1 type-footnote text-muted-foreground hover:text-foreground" className="min-w-0">
           <div className="mt-2 flex flex-col gap-2 border-l-2 border-border pl-2.5">
-            {items.slice(0, 50).map((item, idx) => (
+            {items.slice(0, MAX_FORWARDED_ITEMS).map((item, idx) => (
               <div key={idx} className="flex min-w-0 flex-col gap-0.5">
                 <div className="type-footnote font-medium text-muted-foreground">{item.sender.display_name?.trim() || item.sender.id}</div>
                 {item.content.blocks.length > 0

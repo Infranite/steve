@@ -117,16 +117,18 @@ fn setup(enable_directory_read: bool) -> Harness {
 }
 
 fn set_connection_caps(store: &steve_store::Store, conn_id: &str, caps: &[&str]) {
-    let caps_json = serde_json::to_string(caps).unwrap();
-    store
-        .write(|w| {
-            steve_store::testkit::sqlite_writer(w).execute(
-                "UPDATE connections SET caps = ?1 WHERE id = ?2",
-                [&caps_json, conn_id],
-            )?;
-            Ok::<_, steve_store::StoreError>(())
-        })
-        .unwrap();
+    steve_store::testkit::channels::set_connection_caps(store, conn_id, caps).unwrap();
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Delegating wrapper around `FakeChannelDriver` allowing targeted fault injection and call
@@ -479,17 +481,26 @@ async fn b1_directory_sync_never_merges_peer_into_owner_me_and_opens_proposal() 
     *drv.download_payload_override.lock().unwrap() = Some(MediaPayload {
         bytes: TINY_PNG.to_vec(),
         mime: "image/png".into(),
-        sha256_hex: "00".repeat(32),
+        sha256_hex: sha256_hex(TINY_PNG),
     });
 
+    let (self_con, _) =
+        FakeChannel::seed_connection(h.env.store(), &caller(WS, ME), Some("u_me_self_dir"))
+            .expect("personal mode=self connection");
+    set_connection_caps(
+        h.env.store(),
+        &self_con,
+        &["msg.receive", "msg.send", DIRECTORY_READ_CAP],
+    );
+
     let bound =
-        v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        v2_session::register_v2_driver(&h.ch, WS, &self_con, drv.clone(), Duration::from_secs(5))
             .await
             .unwrap();
     let synced = v2_session::sync_enterprise_directory_anchor(
         &h.ch,
         WS,
-        &h.con,
+        &self_con,
         &bound,
         Duration::from_secs(5),
     )
@@ -564,6 +575,21 @@ async fn b1_directory_sync_never_merges_peer_into_owner_me_and_opens_proposal() 
         resp.headers().get("cache-control").unwrap(),
         "private, max-age=300"
     );
+
+    // F2: A second workspace member (`OTHER`) MUST get 404 NotFound when fetching `peer_party_id`'s
+    // avatar backed exclusively by `ME`'s private `mode=self` connection (even when cached by ME).
+    let me_viewer = Viewer::bare(WS, ME);
+    let me_avatar = avatars::fetch_party_avatar(&h.ch, &me_viewer, &peer_party_id)
+        .await
+        .expect("ME can fetch party avatar via ME's own connection");
+    assert_eq!(me_avatar.mime, "image/png");
+    let other_viewer = Viewer::bare(WS, OTHER);
+    let other_err = avatars::fetch_party_avatar(&h.ch, &other_viewer, &peer_party_id)
+        .await
+        .expect_err(
+            "OTHER must be denied party avatar backed only by ME's private self connection",
+        );
+    assert_eq!(other_err, AvatarError::NotFound);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -695,7 +721,7 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
     *drv.download_payload_override.lock().unwrap() = Some(MediaPayload {
         bytes: TINY_PNG.to_vec(),
         mime: "image/png".into(),
-        sha256_hex: "11".repeat(32),
+        sha256_hex: sha256_hex(TINY_PNG),
     });
     let _bound =
         v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
@@ -704,22 +730,25 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
 
     // Seed a private `mode=self` space owned ONLY by `ME` (while `OTHER` is also a workspace member).
     let space_id = "spc_priv_avatar_1";
+    steve_store::testkit::channels::seed_space_with_identity(
+        h.env.store(),
+        space_id,
+        WS,
+        "ext_ws",
+        Some(h.con.as_str()),
+        "dm",
+        "ext_priv_chat",
+        "Private Self Space",
+        1,
+        None,
+        None,
+        Some(h.con.as_str()),
+        Some(ME),
+    )
+    .unwrap();
     h.env
         .store()
         .write(|w| -> steve_store::Result<()> {
-            let c = steve_store::testkit::sqlite_writer(w);
-            c.execute(
-                "INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, \
-                 external_id, name, member_count, has_external, status, created, updated) \
-                 VALUES (?1, ?2, 'ext_ws', ?3, 'dm', 'ext_priv_chat', 'Private Self Space', \
-                 1, 0, 'active', 1, 1)",
-                [space_id, WS, h.con.as_str()],
-            )?;
-            c.execute(
-                "INSERT INTO space_identities (space_id, workspace_id, connection_id, ordinal, \
-                 owner_user, joined) VALUES (?1, ?2, ?3, 0, ?4, 1)",
-                [space_id, WS, h.con.as_str(), ME],
-            )?;
             space_v2::update_meta(
                 w,
                 WS,
@@ -783,6 +812,56 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
         .expect("cached fetch");
     assert_eq!(cached.mime, "image/png");
     assert_eq!(drv.download_calls.load(Ordering::SeqCst), 1);
+
+    // F2 defense-in-depth: mismatched `sha256_hex` from plugin MUST fail closed as InvalidImage.
+    let bad_sha_space = "spc_priv_avatar_bad_sha";
+    steve_store::testkit::channels::seed_space_with_identity(
+        h.env.store(),
+        bad_sha_space,
+        WS,
+        "ext_ws",
+        Some(h.con.as_str()),
+        "dm",
+        "ext_priv_chat_bad_sha",
+        "Bad SHA Space",
+        1,
+        None,
+        None,
+        Some(h.con.as_str()),
+        Some(ME),
+    )
+    .unwrap();
+    h.env
+        .store()
+        .write(|w| -> steve_store::Result<()> {
+            space_v2::update_meta(
+                w,
+                WS,
+                bad_sha_space,
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("asset_bad_sha_unique_1"),
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(h.con.as_str()),
+                },
+                11,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    *drv.download_payload_override.lock().unwrap() = Some(MediaPayload {
+        bytes: TINY_PNG.to_vec(),
+        mime: "image/png".into(),
+        sha256_hex: "ff".repeat(32),
+    });
+    let sha_err = avatars::fetch_space_avatar(&h.ch, &me_viewer, bad_sha_space)
+        .await
+        .expect_err("tampered sha256_hex must be rejected");
+    assert_eq!(sha_err, AvatarError::InvalidImage);
 
     // Even after the avatar is cached, OTHER STILL gets 404 NotFound (visibility checked before cache!).
     let still_denied = avatars::fetch_space_avatar(&h.ch, &other_viewer, space_id)
@@ -943,17 +1022,25 @@ async fn s6_cursor_too_old_clears_stale_cursor_and_membership_verification() {
                 "stale_expired_cursor",
                 10,
             )?;
-            steve_store::testkit::sqlite_writer(w).execute(
-                "INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, \
-                 external_id, name, member_count, has_external, status, \
-                 membership_verified_conn, membership_verified_at, created, updated) \
-                 VALUES ('spc_verified_group', ?1, 'ext_ws', ?2, 'group', 'ext_grp_1', \
-                 'Verified Group', 2, 0, 'active', ?2, 100, 1, 1)",
-                [WS, h.con.as_str()],
-            )?;
             Ok(())
         })
         .unwrap();
+    steve_store::testkit::channels::seed_space_with_identity(
+        h.env.store(),
+        "spc_verified_group",
+        WS,
+        "ext_ws",
+        Some(h.con.as_str()),
+        "group",
+        "ext_grp_1",
+        "Verified Group",
+        2,
+        Some(h.con.as_str()),
+        Some(100),
+        None,
+        None,
+    )
+    .unwrap();
 
     // First subscribe(Resume) returns CursorTooOld; fallback subscribe(Now) returns AuthRevoked so
     // the session exits cleanly right after clearing the stale cursor & membership verification.
@@ -1091,15 +1178,7 @@ async fn b8_recoverable_inbound_error_does_not_advance_cursor_or_ack_and_invalid
     };
 
     // Inject a transient storage write failure so round 1 hits a real recoverable ApiError::Internal.
-    h.env
-        .store()
-        .write(|w| -> steve_store::Result<()> {
-            steve_store::testkit::sqlite_writer(w).execute_batch(
-                "CREATE TRIGGER fail_b8_ingest BEFORE INSERT ON chan_messages \
-                 BEGIN SELECT RAISE(ABORT, 'simulated transient storage fault'); END;",
-            )?;
-            Ok(())
-        })
+    steve_store::testkit::channels::seed::messages::fail_inbound_message_writes(h.env.store())
         .unwrap();
 
     // Round 1 delivers `msg_batch` while the fault trigger is active; round 2 (after reconnect)
@@ -1135,13 +1214,10 @@ async fn b8_recoverable_inbound_error_does_not_advance_cursor_or_ack_and_invalid
         verified_flag.store(true, Ordering::SeqCst);
 
         // Clear the transient storage fault so the replayed batch succeeds.
-        store_check
-            .write(|w| -> steve_store::Result<()> {
-                steve_store::testkit::sqlite_writer(w)
-                    .execute_batch("DROP TRIGGER fail_b8_ingest;")?;
-                Ok(())
-            })
-            .unwrap();
+        steve_store::testkit::channels::seed::messages::clear_inbound_message_write_fault(
+            &store_check,
+        )
+        .unwrap();
     }));
 
     // Wait briefly after replay completes before cancelling.
@@ -1188,17 +1264,9 @@ async fn b8_recoverable_inbound_error_does_not_advance_cursor_or_ack_and_invalid
         .read(|r| channel_positions::external_token(r, &h.con, V2_CURSOR_CONTAINER))
         .unwrap();
     assert_eq!(cur.as_deref(), Some("cur_b8_after_dead_letter"));
-    let stored_msgs: i64 = h
-        .env
-        .store()
-        .write(|w| -> steve_store::Result<i64> {
-            Ok(steve_store::testkit::sqlite_writer(w).query_row(
-                "SELECT count(*) FROM chan_messages WHERE external_id = 'pm_b8_1'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
+    let stored_msgs =
+        steve_store::testkit::channels::count_messages_by_external_id(h.env.store(), "pm_b8_1")
+            .unwrap();
     assert_eq!(
         stored_msgs, 1,
         "replayed message must be durably stored once fault clears"

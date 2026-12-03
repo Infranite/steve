@@ -15,15 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use steve_channel_api::{
-    AccountMode, ActivityStatus, ApprovalDecisionKind, ApprovalOutcome, ChannelError, CloseTurnReq,
-    ContentProvenance, DegradationCode, EditReceipt, HumanInputAnswer, HumanInputOutcome,
-    HumanInputQuestion, IdempotencyKey, InboundEvent, InteractionAck, InteractionAction,
-    InteractionEvent, MessageContent, MessageLocator, MessageReceipt, NoticeCode, OpenTurnReq,
-    OutboundTarget, PrincipalId, PrincipalRef, PromptApprovalReq, PromptHumanInputReq,
-    PromptRequestId, RemoteSpaceId, SemanticReaction, SettleApprovalReq, SettleHumanInputReq,
-    SpaceKind, ThreadId, ThreadTarget, TimestampMs, ToolCategory, TurnEvent, TurnEventReq,
-    TurnFooter, TurnHandle, TurnId, TurnPlanItem, TurnPlanStatus, TurnReceipt, TurnTerminalStatus,
-    TurnUsage,
+    AccountMode, ActivityStatus, ApprovalDecisionKind, ApprovalOutcome, ChannelError,
+    ChannelErrorCode, CloseTurnReq, ContentProvenance, DegradationCode, EditReceipt,
+    HumanInputAnswer, HumanInputOutcome, HumanInputQuestion, IdempotencyKey, InboundEvent,
+    InteractionAck, InteractionAction, InteractionEvent, MessageContent, MessageLocator,
+    MessageReceipt, NoticeCode, OpenTurnReq, OutboundTarget, PrincipalId, PrincipalRef,
+    PromptApprovalReq, PromptHumanInputReq, PromptRequestId, RemoteSpaceId, SemanticReaction,
+    SettleApprovalReq, SettleHumanInputReq, SpaceKind, ThreadId, ThreadTarget, TimestampMs,
+    ToolCategory, TurnEvent, TurnEventReq, TurnFooter, TurnHandle, TurnId, TurnPlanItem,
+    TurnPlanStatus, TurnReceipt, TurnTerminalStatus, TurnUsage,
 };
 use steve_store::Store;
 use steve_store::channel_message_repo::v2::{SentOutboundV2, record_sent_v2};
@@ -48,6 +48,9 @@ pub const APPROVAL_PROMPT_TTL_MS: i64 = 15 * 60_000;
 
 /// Maximum characters stored in an activity detail snippet forwarded to live-turn plugins.
 pub const MAX_ACTIVITY_DETAIL_CHARS: usize = 512;
+
+/// Maximum characters preserved when deriving a deterministic activity ID fragment from a tool/subtask identifier.
+const MAX_ACTIVITY_ID_FRAGMENT_CHARS: usize = 48;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -278,6 +281,73 @@ struct ActiveTurn {
     active_unnamed_tools: Mutex<HashMap<String, String>>,
 }
 
+/// Typed kind of a pending interactive IM card linked to a Hub `Decision`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDecisionKind {
+    Approval,
+    HumanInput,
+}
+
+impl PendingDecisionKind {
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::HumanInput => "human_input",
+        }
+    }
+}
+
+/// Result of phase-1 fail-closed validation of an inbound `InteractionEvent` before committing any
+/// Hub `Decision` or mutating/popping the pending IM prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingInteractionCheck {
+    /// Approval click passed all fail-closed checks; the pending prompt remains stored until the
+    /// caller commits the Hub decision and invokes [`LiveTurnBridge::commit_approval_interaction`].
+    ReadyApproval {
+        request_id: PromptRequestId,
+        decision_id: Option<String>,
+        turn_id: Option<TurnId>,
+        decision: ApprovalDecisionKind,
+    },
+    /// Human-input click passed all fail-closed checks; the pending prompt remains stored until
+    /// the caller commits the Hub decision and invokes
+    /// [`LiveTurnBridge::commit_human_input_interaction`].
+    ReadyHumanInput {
+        request_id: PromptRequestId,
+        decision_id: Option<String>,
+        turn_id: Option<TurnId>,
+        outcome: HumanInputOutcome,
+        answers: BTreeMap<String, HumanInputAnswer>,
+    },
+    /// Interaction already completed (`TurnStop`) or rejected/expired/unmatched.
+    AlreadyHandled(HandledInteraction),
+}
+
+/// RAII guard marking a pending interactive prompt as actively committing its Hub `Decision` from
+/// an IM callback so the Hub `Bus` event emitted by that same settlement cannot race and remove the
+/// pending prompt before `commit_*_interaction` sends the IM toast/settlement.
+pub struct ImCommitGuard<'a> {
+    bridge: &'a LiveTurnBridge,
+    kind: PendingDecisionKind,
+    request_id: PromptRequestId,
+    committed: bool,
+}
+
+impl ImCommitGuard<'_> {
+    /// Marks the commit completed so `Drop` does not re-open the entry.
+    pub fn mark_committed(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ImCommitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.bridge.abort_im_commit(self.kind, &self.request_id);
+        }
+    }
+}
+
 struct PendingApproval {
     request_id: PromptRequestId,
     decision_id: Option<String>,
@@ -290,6 +360,7 @@ struct PendingApproval {
     tool_name: String,
     locale: Option<String>,
     expires_at_ms: i64,
+    im_committing: bool,
 }
 
 struct PendingHumanInput {
@@ -303,6 +374,7 @@ struct PendingHumanInput {
     card_locator: MessageLocator,
     locale: Option<String>,
     expires_at_ms: i64,
+    im_committing: bool,
 }
 
 /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
@@ -428,19 +500,13 @@ impl LiveTurnBridge {
                 return exact;
             }
             // Only fall back to unbound turns (no `origin_message_id` set) so events for one
-            // bound turn never bleed into another bound turn in the same space.
-            let unbound: Vec<(String, TurnId)> = turns
+            // bound turn never bleed into another bound turn in the same space — even when there
+            // is only one active turn in the space.
+            return turns
                 .iter()
                 .filter(|t| lock(&t.origin_message_id).is_none())
                 .map(|t| (t.connection_id.clone(), t.turn_id.clone()))
                 .collect();
-            if !unbound.is_empty() {
-                return unbound;
-            }
-            if turns.len() == 1 {
-                return vec![(turns[0].connection_id.clone(), turns[0].turn_id.clone())];
-            }
-            return Vec::new();
         }
         if turns.len() == 1 {
             vec![(turns[0].connection_id.clone(), turns[0].turn_id.clone())]
@@ -487,21 +553,78 @@ impl LiveTurnBridge {
                 .any(|p| p.decision_id.as_deref() == Some(decision_id))
     }
 
-    /// Looks up a pending prompt by `decision_id`, returning `("approval" | "human_input", conn_id)`.
-    pub fn pending_decision_target(&self, decision_id: &str) -> Option<(&'static str, String)> {
+    /// Looks up a pending prompt by `decision_id`, returning its typed kind and `connection_id`.
+    /// Entries currently committing via an in-flight IM callback are skipped so the Bus event
+    /// emitted by that callback cannot race ahead of `commit_*_interaction`.
+    pub fn pending_decision_target(
+        &self,
+        decision_id: &str,
+    ) -> Option<(PendingDecisionKind, String)> {
         if let Some(p) = lock(&self.approvals)
             .values()
-            .find(|p| p.decision_id.as_deref() == Some(decision_id))
+            .find(|p| p.decision_id.as_deref() == Some(decision_id) && !p.im_committing)
         {
-            return Some(("approval", p.connection_id.clone()));
+            return Some((PendingDecisionKind::Approval, p.connection_id.clone()));
         }
         if let Some(p) = lock(&self.inputs)
             .values()
-            .find(|p| p.decision_id.as_deref() == Some(decision_id))
+            .find(|p| p.decision_id.as_deref() == Some(decision_id) && !p.im_committing)
         {
-            return Some(("human_input", p.connection_id.clone()));
+            return Some((PendingDecisionKind::HumanInput, p.connection_id.clone()));
         }
         None
+    }
+
+    /// Claims exclusive in-flight IM commit ownership for `request_id` while settling its Hub
+    /// `Decision`. Returns `None` if the prompt is already gone or another IM click is in flight.
+    pub fn try_begin_im_commit(
+        &self,
+        kind: PendingDecisionKind,
+        request_id: &PromptRequestId,
+    ) -> Option<ImCommitGuard<'_>> {
+        let claimed = match kind {
+            PendingDecisionKind::Approval => {
+                let mut map = lock(&self.approvals);
+                match map.get_mut(request_id) {
+                    Some(p) if !p.im_committing => {
+                        p.im_committing = true;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            PendingDecisionKind::HumanInput => {
+                let mut map = lock(&self.inputs);
+                match map.get_mut(request_id) {
+                    Some(p) if !p.im_committing => {
+                        p.im_committing = true;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        };
+        claimed.then(|| ImCommitGuard {
+            bridge: self,
+            kind,
+            request_id: request_id.clone(),
+            committed: false,
+        })
+    }
+
+    fn abort_im_commit(&self, kind: PendingDecisionKind, request_id: &PromptRequestId) {
+        match kind {
+            PendingDecisionKind::Approval => {
+                if let Some(p) = lock(&self.approvals).get_mut(request_id) {
+                    p.im_committing = false;
+                }
+            }
+            PendingDecisionKind::HumanInput => {
+                if let Some(p) = lock(&self.inputs).get_mut(request_id) {
+                    p.im_committing = false;
+                }
+            }
+        }
     }
 
     /// Drops all in-memory turns and interactive prompts associated with `connection_id`
@@ -537,13 +660,28 @@ impl LiveTurnBridge {
         removed
     }
 
-    /// Startup orphan recovery: finds durable `task_channel_bindings` with a non-null
-    /// `active_turn_id` that is no longer tracked in memory (left behind by an unclean crash),
-    /// best-effort closes each orphaned card as `Cancelled`, and clears `active_turn_id` in DB.
+    /// Startup orphan recovery across all currently connected drivers.
     pub async fn recover_orphaned_turns(
         &self,
         store: &Store,
         drivers: &DriverRegistry,
+        now_ms: i64,
+    ) -> usize {
+        self.recover_orphaned_turns_for_connection(store, drivers, None, now_ms)
+            .await
+    }
+
+    /// Orphan recovery scoped to an optional `connection_id` (invoked on startup AND right after
+    /// each `v2_session` registers its live driver): finds durable `task_channel_bindings` with a
+    /// non-null `active_turn_id` that is no longer tracked in memory, closes each orphaned remote
+    /// card as `Cancelled`, and clears `active_turn_id` ONLY once the remote card is closed (or
+    /// confirmed permanently absent). When the driver is not connected yet or `close_turn` fails
+    /// transiently, leaves `active_turn_id` intact so reconnect can finish recovery.
+    pub async fn recover_orphaned_turns_for_connection(
+        &self,
+        store: &Store,
+        drivers: &DriverRegistry,
+        connection_id: Option<&str>,
         now_ms: i64,
     ) -> usize {
         let rows = match store.read(|r| channel_task_bindings::list_orphaned_live_turns(r)) {
@@ -555,6 +693,11 @@ impl LiveTurnBridge {
         };
         let mut recovered = 0usize;
         for row in rows {
+            if let Some(target_conn) = connection_id
+                && row.connection_id != target_conn
+            {
+                continue;
+            }
             let Some(turn_id_str) = row.active_turn_id.as_deref() else {
                 continue;
             };
@@ -562,37 +705,70 @@ impl LiveTurnBridge {
             if lock(&self.turns).contains_key(&turn_id) {
                 continue;
             }
-            if let Some(bound) = drivers.get(&row.connection_id) {
-                let hello = bound.effective_hello();
-                if check_driver_writable(WriteGatePath::LiveTurnClose, &hello).is_ok() {
-                    let _ = bound
-                        .driver()
-                        .close_turn(CloseTurnReq {
-                            turn_id: turn_id.clone(),
-                            idempotency_key: IdempotencyKey::new(format!(
-                                "recover-orphan:{turn_id}"
-                            )),
-                            expected_sender: hello.self_principal.id,
-                            expected_mode: hello.account_mode,
-                            status: TurnTerminalStatus::Cancelled,
-                            final_markdown: None,
-                            error: None,
-                            usage: None,
-                            footer: None,
-                        })
-                        .await;
-                }
+            let Some(bound) = drivers.get(&row.connection_id) else {
+                // Driver has not connected/registered yet: keep `active_turn_id` intact so
+                // per-connection recovery closes the remote card when the session comes up.
+                continue;
+            };
+            let hello = bound.effective_hello();
+            if check_driver_writable(WriteGatePath::LiveTurnClose, &hello).is_err() {
+                continue;
             }
-            let _ = store.write(|w| {
-                channel_task_bindings::clear_active_turn(
-                    w,
-                    &row.workspace_id,
-                    &row.task_id,
-                    turn_id_str,
-                    now_ms,
-                )
-            });
-            recovered += 1;
+            let close_res = bound
+                .driver()
+                .close_turn(CloseTurnReq {
+                    turn_id: turn_id.clone(),
+                    idempotency_key: IdempotencyKey::new(format!("recover-orphan:{turn_id}")),
+                    expected_sender: hello.self_principal.id,
+                    expected_mode: hello.account_mode,
+                    status: TurnTerminalStatus::Cancelled,
+                    final_markdown: None,
+                    error: None,
+                    usage: None,
+                    footer: None,
+                })
+                .await;
+            let clear_anchor = match close_res {
+                Ok(_) => true,
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ChannelErrorCode::MessageNotFound
+                            | ChannelErrorCode::SpaceNotFound
+                            | ChannelErrorCode::ThreadNotFound
+                            | ChannelErrorCode::InvalidRequest
+                            | ChannelErrorCode::CapabilityUnsupported
+                    ) =>
+                {
+                    tracing::debug!(
+                        connection = %row.connection_id,
+                        turn_id = %turn_id,
+                        code = ?err.code,
+                        "orphaned remote live turn permanently absent; clearing durable anchor"
+                    );
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        connection = %row.connection_id,
+                        turn_id = %turn_id,
+                        "failed to close orphaned live turn; retaining anchor for retry: {err}"
+                    );
+                    false
+                }
+            };
+            if clear_anchor {
+                let _ = store.write(|w| {
+                    channel_task_bindings::clear_active_turn(
+                        w,
+                        &row.workspace_id,
+                        &row.task_id,
+                        turn_id_str,
+                        now_ms,
+                    )
+                });
+                recovered += 1;
+            }
         }
         recovered
     }
@@ -874,27 +1050,71 @@ impl LiveTurnBridge {
         Ok(handle)
     }
 
-    /// Pushes one typed platform-agnostic [`TurnEvent`] to an active live turn.
+    /// Pushes one typed platform-agnostic [`TurnEvent`] to an active live turn after verifying
+    /// driver writability (`AuthState::Ready`, `WritePolicy != Forbidden`).
     pub async fn push_turn_event(
         &self,
         bound: &BoundDriver,
         turn_id: &TurnId,
         event: TurnEvent,
     ) -> Result<(), ChannelError> {
+        self.push_turn_event_with_store(bound, None, turn_id, event, 0)
+            .await
+    }
+
+    /// Pushes one typed [`TurnEvent`] to an active live turn after verifying the full Hub write
+    /// gate (when `store` is `Some`, re-verifying driver writability, `connections.caps`,
+    /// `write_blocks`, space policy, AND strict `AudienceScope::Private` owner-only audience so
+    /// mid-turn auth revocation, blocking, or audience change immediately halts streaming).
+    pub async fn push_turn_event_with_store(
+        &self,
+        bound: &BoundDriver,
+        store: Option<&Store>,
+        turn_id: &TurnId,
+        event: TurnEvent,
+        now_ms: i64,
+    ) -> Result<(), ChannelError> {
         let Some(turn) = lock(&self.turns).get(turn_id).cloned() else {
             return Ok(());
         };
+        let kind_label = turn_event_label(&event);
         if turn.driver_turn_unopened {
             metrics::counter!(
                 "steve_channel_live_turn_events_total",
-                "kind" => turn_event_label(&event),
+                "kind" => kind_label,
                 "result" => "skipped_degraded"
             )
             .increment(1);
             return Ok(());
         }
+        let gate_res = if let Some(st) = store {
+            enforce_write_gate(
+                WriteGatePath::LiveTurnEvent,
+                st,
+                bound,
+                &WriteGateCx {
+                    ws: &turn.workspace_id,
+                    connection_id: &turn.connection_id,
+                    hub_space_id: &turn.hub_space_id,
+                    now_ms,
+                    requirement: WriteGateRequirement::BotOnly,
+                    text: None,
+                },
+            )
+            .map(|_| ())
+        } else {
+            check_driver_writable(WriteGatePath::LiveTurnEvent, &bound.effective_hello())
+        };
+        if let Err(err) = gate_res {
+            metrics::counter!(
+                "steve_channel_live_turn_events_total",
+                "kind" => kind_label,
+                "result" => "gate_refused"
+            )
+            .increment(1);
+            return Err(err);
+        }
         let seq = turn.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let kind_label = turn_event_label(&event);
         let res = bound
             .driver()
             .push_turn_event(TurnEventReq {
@@ -924,12 +1144,27 @@ impl LiveTurnBridge {
     }
 
     /// Translates one Steve runtime [`WorkLiveEvent`] into zero or more sequenced `channel.v2`
-    /// [`TurnEvent`]s and forwards them to the plugin.
+    /// [`TurnEvent`]s and forwards them to the plugin (checking driver writability).
     pub async fn forward_work_live_event(
         &self,
         bound: &BoundDriver,
         turn_id: &TurnId,
         live: &WorkLiveEvent,
+    ) -> Result<usize, ChannelError> {
+        self.forward_work_live_event_with_store(bound, None, turn_id, live, 0)
+            .await
+    }
+
+    /// Translates one Steve runtime [`WorkLiveEvent`] into sequenced [`TurnEvent`]s and forwards
+    /// them to the plugin after enforcing the Hub write & `#807` audience gate when `store` is
+    /// provided.
+    pub async fn forward_work_live_event_with_store(
+        &self,
+        bound: &BoundDriver,
+        store: Option<&Store>,
+        turn_id: &TurnId,
+        live: &WorkLiveEvent,
+        now_ms: i64,
     ) -> Result<usize, ChannelError> {
         let Some(turn) = lock(&self.turns).get(turn_id).cloned() else {
             return Ok(0);
@@ -941,7 +1176,8 @@ impl LiveTurnBridge {
         }
         let mut pushed = 0usize;
         for ev in events {
-            self.push_turn_event(bound, turn_id, ev).await?;
+            self.push_turn_event_with_store(bound, store, turn_id, ev, now_ms)
+                .await?;
             pushed += 1;
         }
         Ok(pushed)
@@ -1339,6 +1575,7 @@ impl LiveTurnBridge {
                 tool_name: params.tool_name,
                 locale: params.locale,
                 expires_at_ms: now_ms.saturating_add(APPROVAL_PROMPT_TTL_MS),
+                im_committing: false,
             },
         );
         Ok(receipt)
@@ -1357,8 +1594,9 @@ impl LiveTurnBridge {
             let key = map
                 .iter()
                 .find(|(k, v)| {
-                    k.as_str() == request_or_decision_id
-                        || v.decision_id.as_deref() == Some(request_or_decision_id)
+                    !v.im_committing
+                        && (k.as_str() == request_or_decision_id
+                            || v.decision_id.as_deref() == Some(request_or_decision_id))
                 })
                 .map(|(k, _)| k.clone());
             key.and_then(|k| map.remove(&k))
@@ -1449,6 +1687,7 @@ impl LiveTurnBridge {
                 card_locator: receipt.locator.clone(),
                 locale: params.locale,
                 expires_at_ms: now_ms.saturating_add(timeout_ms),
+                im_committing: false,
             },
         );
         Ok(receipt)
@@ -1466,8 +1705,9 @@ impl LiveTurnBridge {
             let key = map
                 .iter()
                 .find(|(k, v)| {
-                    k.as_str() == request_or_decision_id
-                        || v.decision_id.as_deref() == Some(request_or_decision_id)
+                    !v.im_committing
+                        && (k.as_str() == request_or_decision_id
+                            || v.decision_id.as_deref() == Some(request_or_decision_id))
                 })
                 .map(|(k, _)| k.clone());
             key.and_then(|k| map.remove(&k))
@@ -1506,9 +1746,47 @@ impl LiveTurnBridge {
         event: &InteractionEvent,
         now_ms: i64,
     ) -> Result<HandledInteraction, ChannelError> {
+        match self
+            .validate_interaction_event(bound, store, event, now_ms)
+            .await?
+        {
+            PendingInteractionCheck::AlreadyHandled(handled) => Ok(handled),
+            PendingInteractionCheck::ReadyApproval {
+                request_id,
+                decision,
+                ..
+            } => {
+                self.commit_approval_interaction(bound, event, &request_id, decision)
+                    .await
+            }
+            PendingInteractionCheck::ReadyHumanInput {
+                request_id,
+                outcome,
+                answers,
+                ..
+            } => {
+                self.commit_human_input_interaction(bound, event, &request_id, outcome, answers)
+                    .await
+            }
+        }
+    }
+
+    /// Phase 1 of interactive callback handling: runs all fail-closed checks (expiry, space,
+    /// actor, target locator) WITHOUT popping pending approval/input entries or flipping IM cards.
+    /// Callers tied to a Hub `Decision` MUST settle the Hub decision before invoking
+    /// [`Self::commit_approval_interaction`] / [`Self::commit_human_input_interaction`].
+    pub async fn validate_interaction_event(
+        &self,
+        bound: &BoundDriver,
+        store: Option<&Store>,
+        event: &InteractionEvent,
+        now_ms: i64,
+    ) -> Result<PendingInteractionCheck, ChannelError> {
         let started = Instant::now();
         let Some(parsed_res) = InteractionAction::from_interaction_event(event) else {
-            return Ok(HandledInteraction::NotLiveTurnAction);
+            return Ok(PendingInteractionCheck::AlreadyHandled(
+                HandledInteraction::NotLiveTurnAction,
+            ));
         };
         let action = match parsed_res {
             Ok(a) => a,
@@ -1522,18 +1800,20 @@ impl LiveTurnBridge {
                     "result" => "rejected"
                 )
                 .increment(1);
-                return Ok(HandledInteraction::Rejected {
-                    reason: "malformed_payload",
-                    code,
-                });
+                return Ok(PendingInteractionCheck::AlreadyHandled(
+                    HandledInteraction::Rejected {
+                        reason: "malformed_payload",
+                        code,
+                    },
+                ));
             }
         };
 
         match action {
             InteractionAction::TurnStop { turn_id } => {
                 let Some(turn) = lock(&self.turns).get(&turn_id).cloned() else {
-                    return self
-                        .reject_interaction(
+                    return Ok(PendingInteractionCheck::AlreadyHandled(
+                        self.reject_interaction(
                             bound,
                             &event.interaction_id,
                             "turn_stop",
@@ -1541,13 +1821,14 @@ impl LiveTurnBridge {
                             NoticeCode::ActionExpired,
                             started,
                         )
-                        .await;
+                        .await?,
+                    ));
                 };
                 if turn.connection_id != bound.connection_id()
                     || turn.remote_space_id != event.space_id
                 {
-                    return self
-                        .reject_interaction(
+                    return Ok(PendingInteractionCheck::AlreadyHandled(
+                        self.reject_interaction(
                             bound,
                             &event.interaction_id,
                             "turn_stop",
@@ -1555,15 +1836,16 @@ impl LiveTurnBridge {
                             NoticeCode::ActionUnauthorized,
                             started,
                         )
-                        .await;
+                        .await?,
+                    ));
                 }
                 if !actor_authorized(
                     &event.actor.id,
                     &turn.requester.id,
                     &turn.owner_principal_ids,
                 ) {
-                    return self
-                        .reject_interaction(
+                    return Ok(PendingInteractionCheck::AlreadyHandled(
+                        self.reject_interaction(
                             bound,
                             &event.interaction_id,
                             "turn_stop",
@@ -1571,13 +1853,14 @@ impl LiveTurnBridge {
                             NoticeCode::ActionUnauthorized,
                             started,
                         )
-                        .await;
+                        .await?,
+                    ));
                 }
                 if let Some(card_loc) = turn.card_locator.as_ref()
                     && !locator_matches(card_loc, &event.target)
                 {
-                    return self
-                        .reject_interaction(
+                    return Ok(PendingInteractionCheck::AlreadyHandled(
+                        self.reject_interaction(
                             bound,
                             &event.interaction_id,
                             "turn_stop",
@@ -1585,7 +1868,8 @@ impl LiveTurnBridge {
                             NoticeCode::ActionUnauthorized,
                             started,
                         )
-                        .await;
+                        .await?,
+                    ));
                 }
                 let already_stopping = turn.stopping.swap(true, Ordering::SeqCst);
                 turn.cancel_token.cancel();
@@ -1598,8 +1882,6 @@ impl LiveTurnBridge {
                     .await?;
                 let task_id = lock(&turn.task_id).clone();
                 if !already_stopping {
-                    // Close the live card immediately as Cancelled (which also cascades
-                    // cancellation to any open prompts tied to this turn).
                     let _ = self
                         .close_bot_turn(
                             bound,
@@ -1623,11 +1905,13 @@ impl LiveTurnBridge {
                     "result" => "accepted"
                 )
                 .increment(1);
-                Ok(HandledInteraction::TurnStopped {
-                    turn_id,
-                    task_id,
-                    already_stopping,
-                })
+                Ok(PendingInteractionCheck::AlreadyHandled(
+                    HandledInteraction::TurnStopped {
+                        turn_id,
+                        task_id,
+                        already_stopping,
+                    },
+                ))
             }
 
             InteractionAction::ApprovalDecide {
@@ -1635,7 +1919,11 @@ impl LiveTurnBridge {
                 decision,
             } => {
                 enum ApprovalCheck {
-                    Valid(PendingApproval),
+                    Valid {
+                        request_id: PromptRequestId,
+                        decision_id: Option<String>,
+                        turn_id: Option<TurnId>,
+                    },
                     Expired(PendingApproval),
                     Rejected(&'static str, NoticeCode),
                 }
@@ -1673,13 +1961,27 @@ impl LiveTurnBridge {
                                 NoticeCode::ActionUnauthorized,
                             )
                         }
-                        Some(_) => {
-                            ApprovalCheck::Valid(map.remove(&request_id).expect("checked present"))
+                        Some(p) if p.im_committing => {
+                            ApprovalCheck::Rejected("in_flight", NoticeCode::ActionExpired)
                         }
+                        Some(p) => ApprovalCheck::Valid {
+                            request_id: p.request_id.clone(),
+                            decision_id: p.decision_id.clone(),
+                            turn_id: p.turn_id.clone(),
+                        },
                     }
                 };
-                let pending = match check {
-                    ApprovalCheck::Valid(p) => p,
+                match check {
+                    ApprovalCheck::Valid {
+                        request_id,
+                        decision_id,
+                        turn_id,
+                    } => Ok(PendingInteractionCheck::ReadyApproval {
+                        request_id,
+                        decision_id,
+                        turn_id,
+                        decision,
+                    }),
                     ApprovalCheck::Expired(p) => {
                         let hello = bound.effective_hello();
                         let _ = bound
@@ -1698,8 +2000,8 @@ impl LiveTurnBridge {
                                 locale: p.locale,
                             })
                             .await;
-                        return self
-                            .reject_interaction(
+                        Ok(PendingInteractionCheck::AlreadyHandled(
+                            self.reject_interaction(
                                 bound,
                                 &event.interaction_id,
                                 "approval_decide",
@@ -1707,11 +2009,12 @@ impl LiveTurnBridge {
                                 NoticeCode::ActionExpired,
                                 started,
                             )
-                            .await;
+                            .await?,
+                        ))
                     }
                     ApprovalCheck::Rejected(reason, code) => {
-                        return self
-                            .reject_interaction(
+                        Ok(PendingInteractionCheck::AlreadyHandled(
+                            self.reject_interaction(
                                 bound,
                                 &event.interaction_id,
                                 "approval_decide",
@@ -1719,55 +2022,17 @@ impl LiveTurnBridge {
                                 code,
                                 started,
                             )
-                            .await;
+                            .await?,
+                        ))
                     }
-                };
-                let outcome = match decision {
-                    ApprovalDecisionKind::AllowOnce => ApprovalOutcome::Approved,
-                    ApprovalDecisionKind::Deny => ApprovalOutcome::Denied,
-                };
-                let ack_code = match decision {
-                    ApprovalDecisionKind::AllowOnce => NoticeCode::ActionAccepted,
-                    ApprovalDecisionKind::Deny => NoticeCode::ActionCancelled,
-                };
-                self.ack_toast(bound, &event.interaction_id, ack_code, started)
-                    .await?;
-                let hello = bound.effective_hello();
-                let _ = bound
-                    .driver()
-                    .settle_approval(SettleApprovalReq {
-                        request_id: pending.request_id.clone(),
-                        idempotency_key: IdempotencyKey::new(format!(
-                            "cb-settle-apr:{}:{outcome:?}",
-                            pending.request_id
-                        )),
-                        expected_sender: hello.self_principal.id,
-                        expected_mode: hello.account_mode,
-                        target: pending.card_locator,
-                        tool_name: pending.tool_name,
-                        outcome,
-                        locale: pending.locale,
-                    })
-                    .await;
-                metrics::counter!(
-                    "steve_channel_interaction_total",
-                    "action" => "approval_decide",
-                    "result" => "accepted"
-                )
-                .increment(1);
-                Ok(HandledInteraction::ApprovalDecided {
-                    request_id: pending.request_id,
-                    decision_id: pending.decision_id,
-                    turn_id: pending.turn_id,
-                    decision,
-                })
+                }
             }
 
             InteractionAction::HumanInputSubmit {
                 request_id,
                 answers,
             } => {
-                self.resolve_human_input_callback(
+                self.validate_human_input_callback(
                     bound,
                     event,
                     request_id,
@@ -1780,7 +2045,7 @@ impl LiveTurnBridge {
             }
 
             InteractionAction::HumanInputCancel { request_id } => {
-                self.resolve_human_input_callback(
+                self.validate_human_input_callback(
                     bound,
                     event,
                     request_id,
@@ -1795,7 +2060,7 @@ impl LiveTurnBridge {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn resolve_human_input_callback(
+    async fn validate_human_input_callback(
         &self,
         bound: &BoundDriver,
         event: &InteractionEvent,
@@ -1804,13 +2069,17 @@ impl LiveTurnBridge {
         answers: BTreeMap<String, HumanInputAnswer>,
         now_ms: i64,
         started: Instant,
-    ) -> Result<HandledInteraction, ChannelError> {
+    ) -> Result<PendingInteractionCheck, ChannelError> {
         let action_label = match outcome {
             HumanInputOutcome::Submitted => "human_input_submit",
             _ => "human_input_cancel",
         };
         enum InputCheck {
-            Valid(PendingHumanInput),
+            Valid {
+                request_id: PromptRequestId,
+                decision_id: Option<String>,
+                turn_id: Option<TurnId>,
+            },
             TimedOut(PendingHumanInput),
             Rejected(&'static str, NoticeCode),
         }
@@ -1839,11 +2108,28 @@ impl LiveTurnBridge {
                 Some(p) if !locator_matches(&p.card_locator, &event.target) => {
                     InputCheck::Rejected("message_mismatch", NoticeCode::ActionUnauthorized)
                 }
-                Some(_) => InputCheck::Valid(map.remove(&request_id).expect("checked present")),
+                Some(p) if p.im_committing => {
+                    InputCheck::Rejected("in_flight", NoticeCode::ActionExpired)
+                }
+                Some(p) => InputCheck::Valid {
+                    request_id: p.request_id.clone(),
+                    decision_id: p.decision_id.clone(),
+                    turn_id: p.turn_id.clone(),
+                },
             }
         };
-        let pending = match check {
-            InputCheck::Valid(p) => p,
+        match check {
+            InputCheck::Valid {
+                request_id,
+                decision_id,
+                turn_id,
+            } => Ok(PendingInteractionCheck::ReadyHumanInput {
+                request_id,
+                decision_id,
+                turn_id,
+                outcome,
+                answers,
+            }),
             InputCheck::TimedOut(p) => {
                 let hello = bound.effective_hello();
                 let _ = bound
@@ -1861,8 +2147,8 @@ impl LiveTurnBridge {
                         locale: p.locale,
                     })
                     .await;
-                return self
-                    .reject_interaction(
+                Ok(PendingInteractionCheck::AlreadyHandled(
+                    self.reject_interaction(
                         bound,
                         &event.interaction_id,
                         action_label,
@@ -1870,20 +2156,133 @@ impl LiveTurnBridge {
                         NoticeCode::ActionExpired,
                         started,
                     )
-                    .await;
+                    .await?,
+                ))
             }
-            InputCheck::Rejected(reason, code) => {
-                return self
-                    .reject_interaction(
-                        bound,
-                        &event.interaction_id,
-                        action_label,
-                        reason,
-                        code,
-                        started,
-                    )
-                    .await;
-            }
+            InputCheck::Rejected(reason, code) => Ok(PendingInteractionCheck::AlreadyHandled(
+                self.reject_interaction(
+                    bound,
+                    &event.interaction_id,
+                    action_label,
+                    reason,
+                    code,
+                    started,
+                )
+                .await?,
+            )),
+        }
+    }
+
+    /// Rejects an interactive callback fail-closed WITHOUT removing its pending entry or flipping
+    /// the IM card (used when Hub decision authorization/settlement rejects a non-owner click).
+    pub async fn reject_pending_interaction(
+        &self,
+        bound: &BoundDriver,
+        interaction_id: &steve_channel_api::InteractionId,
+        action_label: &'static str,
+        reason: &'static str,
+        code: NoticeCode,
+    ) -> Result<HandledInteraction, ChannelError> {
+        self.reject_interaction(
+            bound,
+            interaction_id,
+            action_label,
+            reason,
+            code,
+            Instant::now(),
+        )
+        .await
+    }
+
+    /// Phase 2 for approvals: pops the pending approval AFTER the Hub decision has been settled,
+    /// acks the IM click, and updates the IM card to its settled state.
+    pub async fn commit_approval_interaction(
+        &self,
+        bound: &BoundDriver,
+        event: &InteractionEvent,
+        request_id: &PromptRequestId,
+        decision: ApprovalDecisionKind,
+    ) -> Result<HandledInteraction, ChannelError> {
+        let started = Instant::now();
+        let Some(pending) = lock(&self.approvals).remove(request_id) else {
+            return self
+                .reject_interaction(
+                    bound,
+                    &event.interaction_id,
+                    "approval_decide",
+                    "expired",
+                    NoticeCode::ActionExpired,
+                    started,
+                )
+                .await;
+        };
+        let outcome = match decision {
+            ApprovalDecisionKind::AllowOnce => ApprovalOutcome::Approved,
+            ApprovalDecisionKind::Deny => ApprovalOutcome::Denied,
+        };
+        let ack_code = match decision {
+            ApprovalDecisionKind::AllowOnce => NoticeCode::ActionAccepted,
+            ApprovalDecisionKind::Deny => NoticeCode::ActionCancelled,
+        };
+        self.ack_toast(bound, &event.interaction_id, ack_code, started)
+            .await?;
+        let hello = bound.effective_hello();
+        let _ = bound
+            .driver()
+            .settle_approval(SettleApprovalReq {
+                request_id: pending.request_id.clone(),
+                idempotency_key: IdempotencyKey::new(format!(
+                    "cb-settle-apr:{}:{outcome:?}",
+                    pending.request_id
+                )),
+                expected_sender: hello.self_principal.id,
+                expected_mode: hello.account_mode,
+                target: pending.card_locator,
+                tool_name: pending.tool_name,
+                outcome,
+                locale: pending.locale,
+            })
+            .await;
+        metrics::counter!(
+            "steve_channel_interaction_total",
+            "action" => "approval_decide",
+            "result" => "accepted"
+        )
+        .increment(1);
+        Ok(HandledInteraction::ApprovalDecided {
+            request_id: pending.request_id,
+            decision_id: pending.decision_id,
+            turn_id: pending.turn_id,
+            decision,
+        })
+    }
+
+    /// Phase 2 for human-input forms: pops the pending prompt AFTER the Hub decision has been
+    /// settled, acks the IM click, and updates the IM card to its settled state.
+    pub async fn commit_human_input_interaction(
+        &self,
+        bound: &BoundDriver,
+        event: &InteractionEvent,
+        request_id: &PromptRequestId,
+        outcome: HumanInputOutcome,
+        answers: BTreeMap<String, HumanInputAnswer>,
+    ) -> Result<HandledInteraction, ChannelError> {
+        let started = Instant::now();
+        let action_label = match outcome {
+            HumanInputOutcome::Submitted => "human_input_submit",
+            _ => "human_input_cancel",
+        };
+        let Some(pending) = lock(&self.inputs).remove(request_id) else {
+            return self
+                .reject_interaction(
+                    bound,
+                    &event.interaction_id,
+                    action_label,
+                    "expired",
+                    NoticeCode::ActionExpired,
+                    started,
+                )
+                .await;
         };
         let ack_code = match outcome {
             HumanInputOutcome::Submitted => NoticeCode::ActionCompleted,
@@ -2298,8 +2697,8 @@ fn translate_work_live_event(turn: &ActiveTurn, live: &WorkLiveEvent) -> Vec<Tur
 }
 
 fn sanitize_id_fragment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(48));
-    for c in raw.chars().take(48) {
+    let mut out = String::with_capacity(raw.len().min(MAX_ACTIVITY_ID_FRAGMENT_CHARS));
+    for c in raw.chars().take(MAX_ACTIVITY_ID_FRAGMENT_CHARS) {
         if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
             out.push(c);
         } else {

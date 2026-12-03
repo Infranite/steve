@@ -14,9 +14,9 @@ use digest_env::TestEnv;
 use serde_json::{Value, json};
 use steve_channel_api::{
     ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardHeader,
-    CardTone, ChannelDriver, ContentBlock, EmojiRef, EventId, InboundEnvelope, InboundEvent,
-    MediaKind, MessageContent, MessageCreatedEvent, MessageLocator, PrincipalRef,
-    ReactionChangedEvent, ReactionOp, SemanticCard, TimestampMs,
+    CardTone, ContentBlock, EmojiRef, EventId, InboundEnvelope, InboundEvent, MediaKind,
+    MessageContent, MessageCreatedEvent, MessageLocator, PrincipalRef, ReactionChangedEvent,
+    ReactionOp, SemanticCard, TimestampMs,
 };
 use steve_channels::channel::{HandleRef, InboundMessage, MessageRef};
 use steve_channels::drivers::BoundDriver;
@@ -109,9 +109,15 @@ async fn setup() -> Harness {
     let (con, _) =
         FakeChannel::seed_connection(env.store(), &caller(WS, ME), None).expect("connection");
     let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
-    let hello = driver.hello().await.expect("driver hello");
-    ch.drivers().register(con.clone(), driver, hello);
-    let bound = ch.drivers().get(&con).expect("bound driver");
+    let bound = steve_channels::v2_session::register_v2_driver(
+        &ch,
+        WS,
+        &con,
+        driver,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("register v2 driver");
     Harness {
         env,
         _keys: keys,
@@ -458,4 +464,409 @@ async fn v2_audio_video_sticker_proxy_without_key_leak_and_preserve_card_links()
     assert_eq!(stk_blocked, MediaError::Sticker);
 
     assert_eq!(h.media.0.lock().unwrap().len(), 3);
+}
+
+/// R2-B3 / NB1 + NS1 + F3 regression:
+/// - `conv_record::record` (default, `before`, `after`, and `around`) MUST hydrate `content_v2`,
+///   `kind: "system_notice"`, `edited_at`, `deleted_at`, and inbound/outbound `reactions` (with
+///   structured `emoji_ref` and zero `custom:` prefix);
+/// - NS1: `sender.avatar` strips legacy external `https://` URLs on `channel.v2` spaces while
+///   preserving same-origin `/api/parties/{id}/avatar` and Hub `file`;
+/// - F3: `channel_message_repo::v2::apply_edit` is a no-op on already-purged rows (`purged IS NOT NULL`).
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_purged_edit_guard() {
+    use steve_channel_api::{
+        DeleteReason, MessageDeletedEvent, MessageEditedEvent, RemoteSpaceId, SystemNoticeEvent,
+        SystemNoticeKind,
+    };
+    use steve_channels::conv_record::{self, RecordQuery};
+    use steve_store::channel_message_repo::v2 as cm_v2;
+    use steve_store::channel_spaces::v2 as space_v2;
+
+    let h = setup().await;
+    let now = h.ch.now();
+
+    // 1. Ingest inbound message 1 (will be edited + reacted with custom emoji).
+    let loc1 = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_rec_1", "plat_rec_1");
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id: msg1_id,
+        ..
+    } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_1",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc1.clone(),
+                sender: PrincipalRef::human("u_alice_rec", "Alice"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("Original v2 message"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("msg 1")
+    else {
+        panic!("expected StoredMessage");
+    };
+
+    // Mark space as v2 and inject a legacy external https:// avatar URL on Alice's party to verify NS1.
+    h.env
+        .store()
+        .write(|w| -> steve_store::Result<()> {
+            space_v2::update_meta(
+                w,
+                WS,
+                &space_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: steve_channel_api::ExternalBoundary::InternalOnly,
+                    members_complete: false,
+                    member_count: Some(2),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                now,
+            )?;
+            let m = steve_store::channel_message_repo::projection::get(w, &msg1_id)?.unwrap();
+            if let Some(pid) = m.sender_party_id.as_deref() {
+                steve_store::Contacts::new(w).set_avatar(
+                    pid,
+                    &json!({"url": "https://cdn.example.invalid/tracker.png", "seed": "alice"}),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("mark v2 + legacy avatar");
+
+    // Edit msg 1 and attach custom reaction.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_1_edit",
+            now + 10,
+            InboundEvent::MessageEdited(MessageEditedEvent {
+                target: loc1.clone(),
+                revision: Some(2),
+                editor: None,
+                actor_origin: ActorOrigin::Peer,
+                new_content: MessageContent::plain("Edited v2 message"),
+                edited_at: TimestampMs::new(now + 10),
+            }),
+        ),
+    )
+    .await
+    .expect("edit msg 1");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_1_rx",
+            now + 20,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc1.clone(),
+                actor: PrincipalRef::human("u_bob_rec", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::Custom {
+                    key: "THUMBSUP".into(),
+                    shortcode: "thumbsup".into(),
+                    asset: None,
+                },
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("rx msg 1");
+
+    // 2. System notice at now + 100.
+    let InboundV2Outcome::SystemNotice {
+        message_id: sys_id, ..
+    } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_sys",
+            now + 100,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::MemberJoined,
+                actor: Some(PrincipalRef::human("u_alice_rec", "Alice")),
+                content: MessageContent::plain("Alice joined the chat"),
+            }),
+        ),
+    )
+    .await
+    .expect("sys notice")
+    else {
+        panic!("expected SystemNotice for system notice");
+    };
+
+    // 3. Outbound message at now + 200 with unicode reaction.
+    let out_id = "cm_rec_out_1";
+    let out_loc = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_rec_out_1", "plat_rec_out_1");
+    h.env
+        .store()
+        .write(|w| {
+            record_sent_v2(
+                w,
+                &SentOutboundV2 {
+                    id: out_id,
+                    ws: WS,
+                    connection_id: &h.con,
+                    space_id: &space_id,
+                    thread_key: None,
+                    reply_to_external: None,
+                    reply_to_message_id: Some(&msg1_id),
+                    sender_account_id: None,
+                    on_behalf: "persona",
+                    content: &MessageContent::plain("Outbound reply"),
+                    platform_id: Some("plat_rec_out_1"),
+                    source_id: Some("src_rec_out_1"),
+                    sent_at: now + 200,
+                },
+            )
+        })
+        .expect("record out");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_out_rx",
+            now + 210,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: out_loc,
+                actor: PrincipalRef::human("u_alice_rec", "Alice"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::Unicode {
+                    glyph: "🎉".into()
+                },
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("out rx");
+
+    // 4. Recalled message at now + 300.
+    let del_loc = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_rec_del", "plat_rec_del");
+    let InboundV2Outcome::StoredMessage {
+        message_id: del_id, ..
+    } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_del_create",
+            now + 300,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: del_loc.clone(),
+                sender: PrincipalRef::human("u_alice_rec", "Alice"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("To be recalled"),
+                created_at: TimestampMs::new(now + 300),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("del create")
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rec_del_event",
+            now + 310,
+            InboundEvent::MessageDeleted(MessageDeletedEvent {
+                target: del_loc,
+                actor: None,
+                actor_origin: ActorOrigin::Peer,
+                reason: DeleteReason::RecalledBySender,
+                deleted_at: TimestampMs::new(now + 310),
+            }),
+        ),
+    )
+    .await
+    .expect("del event");
+
+    let viewer = Viewer::bare(WS, ME);
+    let conv = steve_channels::conversations::conv_space(&space_id);
+    let find_rec = |body: &Value, id: &str| -> Value {
+        body["records"]
+            .as_array()
+            .expect("records array")
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("record {id} missing from {body}"))
+    };
+
+    // Query A: default page (uses `page_before_on`).
+    let default_page = conv_record::record(
+        h.env.store(),
+        WS,
+        &viewer,
+        &conv,
+        &RecordQuery {
+            before: None,
+            before_id: None,
+            after: None,
+            after_id: None,
+            around: None,
+            limit: Some(20),
+        },
+    )
+    .expect("default record page");
+
+    let r1 = find_rec(&default_page, &msg1_id);
+    assert_eq!(r1["edited_at"], json!(now + 10));
+    assert_eq!(r1["content_v2"]["plain_fallback"], "Edited v2 message");
+    assert_eq!(r1["reactions"][0]["emoji"], ":thumbsup:");
+    assert_eq!(r1["reactions"][0]["emoji_ref"]["kind"], "custom");
+    assert!(
+        r1["sender"]["avatar"].get("url").is_none(),
+        "NS1: legacy external https:// sender avatar URL must be stripped on v2 space: {}",
+        r1["sender"]["avatar"]
+    );
+
+    let r_sys = find_rec(&default_page, &sys_id);
+    assert_eq!(r_sys["kind"], "system_notice");
+    assert_eq!(
+        r_sys["content_v2"]["plain_fallback"],
+        "Alice joined the chat"
+    );
+
+    let r_out = find_rec(&default_page, out_id);
+    assert_eq!(r_out["reactions"][0]["emoji"], "🎉");
+    assert_eq!(r_out["reactions"][0]["emoji_ref"]["kind"], "unicode");
+
+    let r_del = find_rec(&default_page, &del_id);
+    assert_eq!(r_del["deleted_at"], json!(now + 310));
+
+    // Query B: `around` anchor query (uses `get_in_space_on` + `page_before_on` + `page_after_on`).
+    let around_page = conv_record::record(
+        h.env.store(),
+        WS,
+        &viewer,
+        &conv,
+        &RecordQuery {
+            before: None,
+            before_id: None,
+            after: None,
+            after_id: None,
+            around: Some(sys_id.clone()),
+            limit: Some(10),
+        },
+    )
+    .expect("around record page");
+    assert_eq!(
+        find_rec(&around_page, &msg1_id)["reactions"][0]["emoji"],
+        ":thumbsup:"
+    );
+    assert_eq!(find_rec(&around_page, &sys_id)["kind"], "system_notice");
+    assert_eq!(
+        find_rec(&around_page, out_id)["reactions"][0]["emoji"],
+        "🎉"
+    );
+
+    // Query C: `before` cursor query (uses `page_before_on`).
+    let before_page = conv_record::record(
+        h.env.store(),
+        WS,
+        &viewer,
+        &conv,
+        &RecordQuery {
+            before: Some(now + 200),
+            before_id: Some(out_id.to_owned()),
+            after: None,
+            after_id: None,
+            around: None,
+            limit: Some(10),
+        },
+    )
+    .expect("before record page");
+    assert_eq!(
+        find_rec(&before_page, &msg1_id)["reactions"][0]["emoji"],
+        ":thumbsup:"
+    );
+    assert_eq!(find_rec(&before_page, &sys_id)["kind"], "system_notice");
+
+    // Query D: `after` cursor query (uses `page_after_on`).
+    let after_page = conv_record::record(
+        h.env.store(),
+        WS,
+        &viewer,
+        &conv,
+        &RecordQuery {
+            before: None,
+            before_id: None,
+            after: Some(now),
+            after_id: Some(msg1_id.clone()),
+            around: None,
+            limit: Some(10),
+        },
+    )
+    .expect("after record page");
+    assert_eq!(find_rec(&after_page, &sys_id)["kind"], "system_notice");
+    assert_eq!(find_rec(&after_page, out_id)["reactions"][0]["emoji"], "🎉");
+
+    // F3: `apply_edit` on a purged row MUST be a no-op (`Ok(None)`) and never rewrite text/content_json.
+    steve_store::testkit::channels::seed::messages::mark_message_purged(h.env.store(), &msg1_id)
+        .expect("mark purged");
+    let late_edit = h
+        .env
+        .store()
+        .write(|w| {
+            cm_v2::apply_edit(
+                w,
+                WS,
+                &h.con,
+                &space_id,
+                &loc1,
+                &MessageContent::plain("Should never resurrect purged row"),
+                now + 999,
+            )
+        })
+        .expect("apply_edit on purged");
+    assert!(
+        late_edit.is_none(),
+        "F3: apply_edit must not update already-purged chan_messages rows"
+    );
+    let after_purge = messages::get(h.env.store(), &msg1_id)
+        .expect("get purged")
+        .expect("row exists");
+    assert!(after_purge.content_v2.is_none());
 }

@@ -42,6 +42,13 @@ pub const DIRECTORY_READ_CAP: &str = "directory.read";
 /// connection (5 minutes).
 pub const V2_DIRECTORY_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 
+/// HTTP status threshold at or above which typed API errors are treated as transient/recoverable.
+const HTTP_SERVER_ERROR_MIN: u16 = 500;
+/// HTTP status for rate limiting, treated as transient/recoverable for inbound delivery.
+const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+/// Timestamp precision (1 second) assigned to synthetic envelopes recovered via history backfill.
+const BACKFILL_TIME_PRECISION_MS: u32 = 1000;
+
 static LAST_DIRECTORY_SYNC: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -215,6 +222,11 @@ pub enum V2SessionError {
     Store(#[from] steve_store::StoreError),
     #[error("channel auth revoked on connection {connection_id}")]
     AuthRevoked { connection_id: String },
+    #[error("channel account changed on connection {connection_id}: {detail}")]
+    AccountChanged {
+        connection_id: String,
+        detail: String,
+    },
     #[error("channel transport closed on connection {connection_id}: {reason}")]
     TransportClosed {
         connection_id: String,
@@ -371,7 +383,7 @@ fn enrich_org_person(
     system_id: &str,
     realm: &str,
     source_label: &str,
-    own_tenant_key: Option<&str>,
+    own_tenant_key: &str,
     org_id: &str,
     person: &OrgPersonRecord,
 ) -> bool {
@@ -386,11 +398,10 @@ fn enrich_org_person(
         );
         return false;
     }
-    // B9: When the enterprise connection has an authoritative tenant_key, reject both mismatched
-    // tenant keys and omitted (`None`) tenant keys so cross-tenant records cannot slip in.
-    if let Some(expected) = own_tenant_key
-        && person.tenant_key.as_ref().map(|k| k.as_str()) != Some(expected)
-    {
+    // B9: Always verify `person.tenant_key` against the connection's authoritative tenant key
+    // (which falls back to `hello.realm` when `tenant_key` is omitted), rejecting both mismatched
+    // and missing tenant keys so cross-tenant records cannot slip in.
+    if person.tenant_key.as_ref().map(|k| k.as_str()) != Some(own_tenant_key) {
         return false;
     }
     let handle = inbound_v2::principal_to_handle(system_id, realm, &person.principal);
@@ -749,7 +760,9 @@ pub async fn sync_enterprise_directory_anchor(
             .tenant_key
             .as_ref()
             .or(hello.tenant.tenant_key.as_ref())
-            .map(|k| k.as_str());
+            .map(|k| k.as_str())
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| hello.realm.as_str());
         let realm = hello.realm.as_str();
         let mut count = 1usize; // owner self_profile applied
         for mgr in ctx.manager_chain.iter().take(MAX_REPORTING_CHAIN_HOPS) {
@@ -848,7 +861,7 @@ fn is_recoverable_inbound_error(err: &crate::ChannelError) -> bool {
         steve_modules::ApiError::Internal(_) | steve_modules::ApiError::Gateway(_) => true,
         steve_modules::ApiError::Typed(e) => {
             let status = e.code.http_status();
-            status >= 500 || status == 429
+            status >= HTTP_SERVER_ERROR_MIN || status == HTTP_TOO_MANY_REQUESTS
         }
         steve_modules::ApiError::Invalid(_)
         | steve_modules::ApiError::Rule(_)
@@ -879,9 +892,9 @@ fn terminal_subscribe_error(connection_id: &str, err: &ChannelError) -> Option<V
                 connection_id: connection_id.to_owned(),
             })
         }
-        ChannelErrorCode::AccountChanged => Some(V2SessionError::Driver {
-            op: "subscribe",
-            source: err.clone(),
+        ChannelErrorCode::AccountChanged => Some(V2SessionError::AccountChanged {
+            connection_id: connection_id.to_owned(),
+            detail: err.to_string(),
         }),
         _ => None,
     }
@@ -909,6 +922,18 @@ pub async fn run_v2_session_with_liveness(
         cfg.call_timeout,
     )
     .await?;
+
+    if !cancel.is_cancelled() {
+        let _ = ch
+            .live_turns()
+            .recover_orphaned_turns_for_connection(
+                ch.store(),
+                ch.drivers(),
+                Some(&connection_id),
+                ch.now(),
+            )
+            .await;
+    }
 
     if !cancel.is_cancelled() && !directory_sync_in_cooldown(&connection_id) {
         let _ =
@@ -1362,7 +1387,7 @@ pub async fn backfill_gap_cancellable(
                     event_id: EventId::new(eid),
                     cursor: None,
                     occurred_at,
-                    time_precision_ms: 1000,
+                    time_precision_ms: BACKFILL_TIME_PRECISION_MS,
                     received_at,
                     payload: InboundEvent::MessageCreated(msg),
                 };

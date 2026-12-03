@@ -71,6 +71,7 @@ install! { install(reg, cx) [conns, declared, directory, flow, kstore, late, mod
         // IM spaces converse through steve-core's thread (channels §2.12)
         .thread(Arc::new(crate::wire::chan::CoreThread(core.clone())))
         .build();
+    outbox.bind_drivers(channels.drivers());
     channels.set_knowledge_store(kstore.clone());
     late.set(&channels);
     core.set_conv_host(Arc::new(crate::wire::chan::ChanConvHost(channels.downgrade())));

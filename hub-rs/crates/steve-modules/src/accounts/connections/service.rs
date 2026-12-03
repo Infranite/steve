@@ -2089,11 +2089,13 @@ impl Connections {
             "status" => upstream_revoke.status.as_str()
         )
         .increment(1);
+        const MAX_AUDIT_REVOKE_ERROR_CHARS: usize = 256;
         let revoke_status = upstream_revoke.status.as_str();
-        let revoke_error = upstream_revoke
-            .error
-            .as_deref()
-            .map(|e| e.chars().take(256).collect::<String>());
+        let revoke_error = upstream_revoke.error.as_deref().map(|e| {
+            e.chars()
+                .take(MAX_AUDIT_REVOKE_ERROR_CHARS)
+                .collect::<String>()
+        });
         let (w, rr) = (who.clone(), r.clone());
         self.blocking(move |c| {
             c.0.m.store.write(|tx| {

@@ -713,25 +713,47 @@ impl Channels {
             .is_ok()
     }
 
+    /// Returns `true` when `connection_id` has a registered, writable `channel.v2` Bot driver
+    /// advertising streaming live-turn updates AND `hub_space_id` is strictly verified as
+    /// [`crate::disclosure::AudienceScope::Private`] (owner-only). Non-private spaces (external,
+    /// unverified, or multi-person groups) never stream unreviewed thinking/tool/draft frames to IM
+    /// and deliver only after full terminal `#807` Disclosure review.
+    pub(crate) fn can_stream_bot_live_turn(
+        &self,
+        ws: &str,
+        connection_id: &str,
+        hub_space_id: &str,
+    ) -> bool {
+        if !self.has_bot_live_turn_driver(connection_id) {
+            return false;
+        }
+        let now_ms = self.now();
+        self.store()
+            .read(|r| {
+                let Some(space) =
+                    steve_store::channel_spaces::rows::get_in_workspace(r, ws, hub_space_id)?
+                else {
+                    return Ok(false);
+                };
+                crate::outbound_v2::is_space_private_audience(r, ws, connection_id, &space, now_ms)
+            })
+            .unwrap_or(false)
+    }
+
     /// Best-effort opens a Bot live turn (`turns.open`) for a `channel.v2` Bot conversation turn
-    /// and binds it to `origin_msg_id` so `turn_router_v2` streams live events directly to it.
+    /// in a verified owner-only (`AudienceScope::Private`) space and binds it to `origin_msg_id`
+    /// so `turn_router_v2` streams live events directly to it.
     pub(crate) async fn maybe_open_bot_live_turn(&self, plan: &Plan, origin_msg_id: &str) {
         if plan.mode != Mode::Bot || plan.act != Act::Reply {
+            return;
+        }
+        if !self.can_stream_bot_live_turn(&plan.ws, &plan.connection_id, &plan.space_id) {
             return;
         }
         let Some(bound) = self.drivers().get(&plan.connection_id) else {
             return;
         };
         let hello = bound.effective_hello();
-        if hello.account_mode != steve_channel_api::AccountMode::Bot
-            || !hello
-                .capabilities
-                .live_turn
-                .spec()
-                .is_some_and(|lt| lt.supports_streaming_updates)
-        {
-            return;
-        }
         let realm = hello.realm.clone();
         let params = match self.store().read(|r| -> ChannelResult<Option<_>> {
             let Some(space) =

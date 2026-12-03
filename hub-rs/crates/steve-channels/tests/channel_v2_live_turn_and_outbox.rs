@@ -64,30 +64,72 @@ fn seed_store_with_space(
 
     let (space_id, trigger_cm_id) = store
         .write(|w| {
+            let me_party = steve_store::Contacts::new(w)
+                .me(&ws, ME)?
+                .expect("owner me party");
+            let owner_acc_id = steve_store::Accounts(w)
+                .insert(
+                    &ws,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: FakeChannel::SYSTEM.into(),
+                        family: "im".into(),
+                        party_id: me_party.id.clone(),
+                        kind: "user".into(),
+                        handle: format!("fake-realm-1:id:{DEFAULT_OWNER_ID}"),
+                        handle_display: "Owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "test".into(),
+                        source_label: "test".into(),
+                    },
+                )?
+                .id;
             channel_spaces::registration::create(
                 w,
                 &channel_spaces::registration::Space {
                     ws: &ws,
                     system: FakeChannel::SYSTEM,
                     connection: &conn_id,
-                    kind: "group",
-                    external: DEFAULT_GROUP_SPACE,
-                    name: "Engineering",
-                    member_count: 2,
+                    kind: "dm",
+                    external: steve_channels::fake::v2::DEFAULT_DIRECT_SPACE,
+                    name: "Owner Direct",
+                    member_count: 1,
                     bot_count: Some(1),
-                    membership_verified_conn: None,
+                    membership_verified_conn: Some(&conn_id),
                     has_external: false,
-                    disclosure: "internal",
+                    disclosure: "private",
                     muted: false,
                     platform: Some("example"),
                     now: now_ms,
                 },
             )?;
-            let space_id = channel_spaces::rows::by_chat(w, &ws, DEFAULT_GROUP_SPACE)?
-                .into_iter()
-                .next()
-                .expect("created space")
-                .id;
+            let space_id = channel_spaces::rows::by_chat(
+                w,
+                &ws,
+                steve_channels::fake::v2::DEFAULT_DIRECT_SPACE,
+            )?
+            .into_iter()
+            .next()
+            .expect("created space")
+            .id;
+            channel_spaces::members::add(w, &ws, &space_id, &owner_acc_id, "member", now_ms)?;
+            channel_spaces::v2::update_meta(
+                w,
+                &ws,
+                &space_id,
+                &channel_spaces::v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: steve_channel_api::ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&conn_id),
+                },
+                now_ms,
+            )?;
             let empty = serde_json::json!([]);
             let cm_id = ingress::insert(
                 w,
@@ -419,7 +461,7 @@ async fn bot_live_turn_streams_work_events_without_redundant_trigger_reactions()
 }
 
 #[tokio::test]
-async fn bot_placement_matches_dsh_and_supports_auto_thread_for_long_tasks() {
+async fn bot_placement_defaults_to_quote_reply_and_supports_auto_thread_for_long_tasks() {
     let sp = RemoteSpaceId::new(DEFAULT_GROUP_SPACE);
     let loc = MessageLocator::both(sp.clone(), "src_1", "pm_1");
 
@@ -1045,7 +1087,7 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
     let now = 1_796_200_300_000i64;
     let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
     let trigger_msg_loc = fake.inject_message(
-        DEFAULT_GROUP_SPACE,
+        steve_channels::fake::v2::DEFAULT_DIRECT_SPACE,
         PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
         steve_channel_api::ActorOrigin::Peer,
         steve_channel_api::MessageContent::plain("please investigate CI"),
@@ -1283,5 +1325,176 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
         ChannelErrorCode::UpstreamUnavailable,
         RetryDirective::Backoff,
         ErrorScope::Operation,
+    );
+}
+
+/// R2-S6 #2 & #3 regression:
+/// - `match_turns_for_live_event` with an explicit mismatched `origin_or_mid` MUST NOT fallback-route
+///   to a sole active turn bound to a different origin message;
+/// - `recover_orphaned_turns_for_connection` retains `active_turn_id` when the driver is not
+///   registered yet, then closes the remote orphaned card and clears DB once connected.
+#[tokio::test]
+async fn r2_s6_origin_mismatch_isolation_and_reconnect_orphan_recovery() {
+    let now = 1_796_200_500_000i64;
+    let (_dir, store, ws, conn_id, space_id, trigger_cm_id) =
+        seed_store_with_space(now, "pm_r2_s6_1", None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let hello = fake.hello().await.unwrap();
+    let registry = DriverRegistry::new();
+    let bound = registry.register(&conn_id, fake.clone(), hello.clone());
+    let bridge = LiveTurnBridge::new();
+
+    // 1. Mismatched explicit origin key must return empty even when only 1 turn is active.
+    let turn_id = TurnId::new("turn_r2_s6_origin");
+    bridge
+        .open_bot_turn(
+            &bound,
+            Some(&store),
+            OpenBotTurnParams {
+                turn_id: turn_id.clone(),
+                idempotency_key: IdempotencyKey::new("idem-s6-origin"),
+                workspace_id: ws.clone(),
+                connection_id: conn_id.clone(),
+                hub_space_id: space_id.clone(),
+                remote_space_id: RemoteSpaceId::new(steve_channels::fake::v2::DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: Some(trigger_cm_id.clone()),
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .expect("open turn in private DM");
+    bridge.register_origin(&turn_id, "origin_msg_A");
+    assert_eq!(
+        bridge.match_turns_for_live_event(&space_id, Some("origin_msg_A")),
+        vec![(conn_id.clone(), turn_id.clone())]
+    );
+    assert!(
+        bridge
+            .match_turns_for_live_event(&space_id, Some("origin_msg_DIFFERENT"))
+            .is_empty(),
+        "explicit mismatched origin_or_mid must never bleed into another bound turn"
+    );
+
+    // 2. Orphaned durable `active_turn_id` MUST remain in DB while driver is disconnected, and be
+    //    closed remotely + cleared in DB once the connection registers its driver.
+    let item = store
+        .items()
+        .create(
+            &ws,
+            &NewItem {
+                title: "Orphan Recovery Item".into(),
+                goal: "Verify reconnect closes orphaned card".into(),
+                phase: Some(ItemPhase::Active),
+                ..NewItem::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let orphan_turn = TurnId::new("turn_orphan_reconnect");
+    bridge
+        .open_bot_turn(
+            &bound,
+            Some(&store),
+            OpenBotTurnParams {
+                turn_id: orphan_turn.clone(),
+                idempotency_key: IdempotencyKey::new("idem-s6-orphan"),
+                workspace_id: ws.clone(),
+                connection_id: conn_id.clone(),
+                hub_space_id: space_id.clone(),
+                remote_space_id: RemoteSpaceId::new(steve_channels::fake::v2::DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: Some(trigger_cm_id),
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: None,
+            },
+            now + 10,
+        )
+        .await
+        .expect("open orphan turn");
+    store
+        .write(|w| {
+            bindings_repo::bind(
+                w,
+                &BindTaskChannel {
+                    task_id: &item.id,
+                    workspace_id: &ws,
+                    connection_id: &conn_id,
+                    space_id: &space_id,
+                    thread_key: None,
+                    root_message_id: None,
+                    status_message_id: None,
+                    reporting_mode: TaskReportingMode::LiveTurn,
+                    requester_principal_id: Some(DEFAULT_OWNER_ID),
+                    requester_name: Some("Owner"),
+                    now_ms: now + 10,
+                },
+            )?;
+            bindings_repo::set_active_turn(
+                w,
+                &ws,
+                &item.id,
+                Some(orphan_turn.as_str()),
+                None,
+                None,
+                now + 10,
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // Simulate Hub restart: fresh in-memory bridge and empty DriverRegistry (plugin not yet connected).
+    let fresh_bridge = LiveTurnBridge::new();
+    let empty_drivers = DriverRegistry::new();
+    let rec_before = fresh_bridge
+        .recover_orphaned_turns(&store, &empty_drivers, now + 20)
+        .await;
+    assert_eq!(rec_before, 0);
+    assert_eq!(
+        store
+            .read(|r| bindings_repo::get(r, &ws, &item.id))
+            .unwrap()
+            .unwrap()
+            .active_turn_id
+            .as_deref(),
+        Some(orphan_turn.as_str()),
+        "active_turn_id must stay persisted until driver connects and closes the remote card"
+    );
+
+    // Once driver connects and registers, per-connection recovery closes the remote card and clears DB!
+    empty_drivers.register(&conn_id, fake.clone(), hello);
+    let rec_after = fresh_bridge
+        .recover_orphaned_turns_for_connection(&store, &empty_drivers, Some(&conn_id), now + 30)
+        .await;
+    assert_eq!(rec_after, 1);
+    assert_eq!(
+        fake.live_turn(&orphan_turn).and_then(|t| t.terminal_status),
+        Some(TurnTerminalStatus::Cancelled),
+        "remote orphaned card must be closed as Cancelled upon driver reconnect"
+    );
+    assert!(
+        store
+            .read(|r| bindings_repo::get(r, &ws, &item.id))
+            .unwrap()
+            .unwrap()
+            .active_turn_id
+            .is_none(),
+        "active_turn_id cleared only after remote close succeeds"
     );
 }

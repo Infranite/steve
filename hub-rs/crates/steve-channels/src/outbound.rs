@@ -3054,8 +3054,18 @@ impl Outbox {
         &self.link
     }
 
+    /// Binds the shared live `channel.v2` [`crate::drivers::DriverRegistry`] onto all registered
+    /// [`ActAsUser`] senders so delegated-user (`Mode::Own`) outbound writes reuse the live session's
+    /// runtime-gated [`crate::drivers::BoundDriver`].
+    pub fn bind_drivers(&self, drivers: &crate::drivers::DriverRegistry) {
+        for a in self.as_user.values() {
+            a.bind_drivers(drivers);
+        }
+    }
+
     fn bind(&self, ch: &Channels) {
         self.link.bind_clock(ch.modules().clock.clone());
+        self.bind_drivers(ch.drivers());
     }
 
     /// [`Outbound::deliver`] with the check result (for `steve_reply_source`'s answer).
@@ -3988,6 +3998,12 @@ impl Outbox {
             return Ok(None);
         }
         let found = ch.store().read(|r| -> ChannelResult<_> {
+            // Items bound to a `channel.v2` task-channel binding (`LiveTurn` or `ThreadAppend`)
+            // have their single terminal delivery owned by `channels.proactive_outbox` /
+            // `thread_append`; never emit a duplicate completion notification or stray draft here.
+            if steve_store::channel_task_bindings::get(r, &item.workspace_id, &item.id)?.is_some() {
+                return Ok(None);
+            }
             let Some(msg) = source_message(r, &item.workspace_id, &item.id)? else {
                 return Ok(None);
             };

@@ -32,7 +32,10 @@ use steve_channel_api::{
 };
 use steve_channels::conversations::{Thread, Turn};
 use steve_channels::fake::channel::FakeChannel;
-use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_GROUP_SPACE, FakeChannelDriver};
+use steve_channels::fake::v2::{
+    CapabilityProfile, DEFAULT_DIRECT_SPACE, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID,
+    FakeChannelDriver,
+};
 use steve_channels::inbound_v2::{self, InboundV2Outcome};
 use steve_channels::live_turn::{BotPlacementPolicy, HandledInteraction, OpenBotTurnParams};
 use steve_channels::turn_router_v2;
@@ -755,6 +758,45 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
     }));
 
     let turn_id = TurnId::new("turn_stop_test_1");
+    // R2-B2: Newly joined muted/non-private group space MUST refuse Bot live-turn streaming.
+    let refused =
+        h.ch.live_turns()
+            .open_bot_turn(
+                &bound,
+                Some(h.env.store()),
+                OpenBotTurnParams {
+                    turn_id: TurnId::new("turn_refused_muted_group"),
+                    idempotency_key: IdempotencyKey::new("open_refused_1"),
+                    workspace_id: WS.to_owned(),
+                    connection_id: h.con.clone(),
+                    hub_space_id: space_id.clone(),
+                    remote_space_id: remote_space.clone(),
+                    space_kind: V2SpaceKind::Group,
+                    existing_thread_id: None,
+                    trigger_locator: None,
+                    trigger_message_id: Some(msg_id.clone()),
+                    sender_account_id: None,
+                    requester: PrincipalRef::human("u_alice", "Alice"),
+                    owner_principal_ids: vec![PrincipalId::new("u_owner")],
+                    task_id: None,
+                    placement: BotPlacementPolicy::default(),
+                    can_stop: true,
+                    locale: Some("zh-CN".to_owned()),
+                },
+                now + 13,
+            )
+            .await
+            .expect_err("non-private muted group space must refuse open_bot_turn");
+    assert_eq!(
+        refused.code,
+        steve_channel_api::ChannelErrorCode::WriteForbidden
+    );
+
+    // Seed an unmuted, verified owner-only private DM space for Bot live-turn stop & takeover tests.
+    let remote_dm_space = RemoteSpaceId::new(DEFAULT_DIRECT_SPACE);
+    let dm_space_id =
+        seed_verified_private_dm(h.env.store(), &h.con, DEFAULT_DIRECT_SPACE, now + 13);
+
     let turn_handle =
         h.ch.live_turns()
             .open_bot_turn(
@@ -765,9 +807,9 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
                     idempotency_key: IdempotencyKey::new("open_stop_1"),
                     workspace_id: WS.to_owned(),
                     connection_id: h.con.clone(),
-                    hub_space_id: space_id.clone(),
-                    remote_space_id: remote_space.clone(),
-                    space_kind: V2SpaceKind::Group,
+                    hub_space_id: dm_space_id.clone(),
+                    remote_space_id: remote_dm_space.clone(),
+                    space_kind: V2SpaceKind::Direct,
                     existing_thread_id: None,
                     trigger_locator: None,
                     trigger_message_id: Some(msg_id.clone()),
@@ -800,7 +842,7 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
             InboundEvent::InteractionTriggered(InteractionEvent {
                 interaction_id: InteractionId::new("int_stop_1"),
                 deadline_ms: 3000,
-                space_id: remote_space.clone(),
+                space_id: remote_dm_space.clone(),
                 thread_id: None,
                 target: stop_card_loc,
                 actor: PrincipalRef::human("u_alice", "Alice"),
@@ -826,7 +868,7 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
     );
     assert_eq!(
         h.thread.stopped(),
-        vec![format!("chan:{space_id}")],
+        vec![format!("chan:{dm_space_id}")],
         "TurnStopped must propagate to Thread::stop_space"
     );
 
@@ -841,9 +883,9 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
                 idempotency_key: IdempotencyKey::new("open_takeover_1"),
                 workspace_id: WS.to_owned(),
                 connection_id: h.con.clone(),
-                hub_space_id: space_id.clone(),
-                remote_space_id: remote_space.clone(),
-                space_kind: V2SpaceKind::Group,
+                hub_space_id: dm_space_id.clone(),
+                remote_space_id: remote_dm_space.clone(),
+                space_kind: V2SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: None,
                 trigger_message_id: None,
@@ -868,7 +910,7 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
             now + 17,
             InboundEvent::MessageCreated(MessageCreatedEvent {
                 locator: MessageLocator::from_platform(
-                    remote_space.clone(),
+                    remote_dm_space.clone(),
                     PlatformMessageId::new("om_owner_manual"),
                 ),
                 thread_id: None,
@@ -999,6 +1041,42 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
     };
 
     let turn_id = TurnId::new("turn_router_1");
+    let group_refused =
+        h.ch.live_turns()
+            .open_bot_turn(
+                &bound,
+                Some(h.env.store()),
+                OpenBotTurnParams {
+                    turn_id: TurnId::new("turn_router_group_refused"),
+                    idempotency_key: IdempotencyKey::new("open_router_refused"),
+                    workspace_id: WS.to_owned(),
+                    connection_id: h.con.clone(),
+                    hub_space_id: space_id.clone(),
+                    remote_space_id: remote_space.clone(),
+                    space_kind: V2SpaceKind::Group,
+                    existing_thread_id: None,
+                    trigger_locator: None,
+                    trigger_message_id: None,
+                    sender_account_id: None,
+                    requester: PrincipalRef::human("u_alice", "Alice"),
+                    owner_principal_ids: Vec::new(),
+                    task_id: None,
+                    placement: BotPlacementPolicy::default(),
+                    can_stop: true,
+                    locale: None,
+                },
+                now + 1,
+            )
+            .await
+            .expect_err("muted/non-private group must refuse live turn");
+    assert_eq!(
+        group_refused.code,
+        steve_channel_api::ChannelErrorCode::WriteForbidden
+    );
+
+    let dm_remote = RemoteSpaceId::new(DEFAULT_DIRECT_SPACE);
+    let dm_space_id =
+        seed_verified_private_dm(h.env.store(), &h.con, DEFAULT_DIRECT_SPACE, now + 1);
     h.ch.live_turns()
         .open_bot_turn(
             &bound,
@@ -1008,21 +1086,21 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
                 idempotency_key: IdempotencyKey::new("open_router_1"),
                 workspace_id: WS.to_owned(),
                 connection_id: h.con.clone(),
-                hub_space_id: space_id.clone(),
-                remote_space_id: remote_space,
-                space_kind: V2SpaceKind::Group,
+                hub_space_id: dm_space_id.clone(),
+                remote_space_id: dm_remote,
+                space_kind: V2SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: None,
                 trigger_message_id: None,
                 sender_account_id: None,
-                requester: PrincipalRef::human("u_alice", "Alice"),
-                owner_principal_ids: Vec::new(),
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
                 task_id: None,
                 placement: BotPlacementPolicy::default(),
                 can_stop: true,
                 locale: None,
             },
-            now + 1,
+            now + 2,
         )
         .await
         .expect("open turn");
@@ -1041,7 +1119,7 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
     );
 
     // 2. Space-scoped channel event (`space: Some("chan:<space_id>")`) routes cleanly!
-    let chan_space = format!("chan:{space_id}");
+    let chan_space = format!("chan:{dm_space_id}");
     let draft_ev = WorkLiveEvent::SteveDraft {
         ws: WorkspaceId::from(WS.to_owned()),
         space: Some(chan_space.clone()),
@@ -1075,27 +1153,103 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
     );
 }
 
+fn seed_verified_private_dm(
+    store: &steve_store::Store,
+    conn_id: &str,
+    remote_space: &str,
+    now_ms: i64,
+) -> String {
+    use steve_store::channel_spaces::{members as space_members, registration, rows};
+    store
+        .write(|w| -> steve_store::Result<String> {
+            let me_party = steve_store::Contacts::new(w)
+                .me(WS, ME)?
+                .expect("owner me party");
+            let handle = format!("fake-realm-1:id:{DEFAULT_OWNER_ID}");
+            let owner_acc_id =
+                match steve_store::Accounts(w).by_handle(WS, FakeChannel::SYSTEM, &handle)? {
+                    Some(id) => id,
+                    None => {
+                        steve_store::Accounts(w)
+                            .insert(
+                                WS,
+                                &steve_store::account_rows::NewAccount {
+                                    system_id: FakeChannel::SYSTEM.into(),
+                                    family: "im".into(),
+                                    party_id: me_party.id.clone(),
+                                    kind: "user".into(),
+                                    handle,
+                                    handle_display: "Owner".into(),
+                                    display_name: "Owner".into(),
+                                    verified: true,
+                                    confidence: 1.0,
+                                    source: "test".into(),
+                                    source_label: "test".into(),
+                                },
+                            )?
+                            .id
+                    }
+                };
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: conn_id,
+                    kind: "dm",
+                    external: remote_space,
+                    name: "Owner Private DM",
+                    member_count: 1,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(conn_id),
+                    has_external: false,
+                    disclosure: "private",
+                    muted: false,
+                    platform: Some("example"),
+                    now: now_ms,
+                },
+            )?;
+            let sp = rows::by_chat(w, WS, remote_space)?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .expect("seeded private DM");
+            space_members::add(w, WS, &sp.id, &owner_acc_id, "member", now_ms)?;
+            space_v2::update_meta(
+                w,
+                WS,
+                &sp.id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(conn_id),
+                },
+                now_ms,
+            )?;
+            Ok(sp.id)
+        })
+        .expect("seed verified private DM")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn enterprise_tenant_binds_org_domains_and_bounded_directory_self_context() {
     let h = setup();
     // Grant `directory.read` on the connection per B9 capability gating.
-    let caps_json = serde_json::to_string(&[
-        "msg.receive",
-        "msg.send",
-        "msg.send_as_user",
-        v2_session::DIRECTORY_READ_CAP,
-    ])
-    .unwrap();
-    h.env
-        .store()
-        .write(|w| {
-            steve_store::testkit::sqlite_writer(w).execute(
-                "UPDATE connections SET caps = ?1 WHERE id = ?2",
-                [caps_json.as_str(), h.con.as_str()],
-            )?;
-            Ok::<_, steve_store::StoreError>(())
-        })
-        .expect("enable directory.read cap");
+    steve_store::testkit::channels::set_connection_caps(
+        h.env.store(),
+        &h.con,
+        &[
+            "msg.receive",
+            "msg.send",
+            "msg.send_as_user",
+            v2_session::DIRECTORY_READ_CAP,
+        ],
+    )
+    .expect("enable directory.read cap");
     let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     let bound =
         v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))

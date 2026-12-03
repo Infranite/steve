@@ -20,18 +20,30 @@ mod digest_env;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use digest_env::TestEnv;
 use steve_channel_api::{
-    ActorOrigin, ApprovalDecisionKind, ApprovalOutcome, AssetId, AttachmentRef, AuthState,
-    AuthStateEvent, CardAction, CardHeader, CardTone, ChannelDriver, ChannelError,
-    ChannelErrorCode, ContentBlock, DeleteReason, ErrorScope, EventId, ExternalBoundary,
-    HumanInputOption, HumanInputOutcome, HumanInputQuestion, IdempotencyKey, InboundEnvelope,
-    InboundEvent, InteractionAction, InteractionEvent, InteractionId, MediaKind, MemberRole,
-    MembershipChangeKind, MembershipEvent, MessageContent, MessageCreatedEvent, MessageDeletedInfo,
-    MessageLocator, NoticeCode, OutboundTarget, PlatformMessageId, PrincipalId, PrincipalRef,
-    ProactiveNotifyKind, PromptRequestId, RemoteSpaceId, RetryDirective, SemanticCard,
-    SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMember, SpaceMetadata, SpaceUpdatedEvent,
-    ThreadId, ThreadTarget, TimestampMs, TurnEvent, TurnId, TurnTerminalStatus, WritePolicy,
+    AckBatchReq, ActorOrigin, ApprovalDecisionKind, ApprovalOutcome, AssetId, AttachmentRef,
+    AuthState, AuthStateEvent, CardAction, CardHeader, CardTone, ChannelDriver, ChannelError,
+    ChannelErrorCode, ChannelHello, CloseTurnReq, ConfigureCapabilitiesReq, ContentBlock,
+    DeleteMessageReq, DeleteReason, DepartmentListPage, DepartmentListReq, DepartmentMembersReq,
+    DirectoryLookupReq, DirectoryLookupRes, DirectorySearchReq, DirectorySelfContext,
+    DisconnectReq, DisconnectRes, DriverHealth, EditMessageReq, EditReceipt, ErrorScope, EventId,
+    ExpandForwardReq, ExternalBoundary, ForwardedBundle, GetMessagesReq, HistoryPage, HistoryReq,
+    HumanInputOption, HumanInputOutcome, HumanInputQuestion, IdempotencyKey, InboundBatch,
+    InboundEnvelope, InboundEvent, InteractionAck, InteractionAction, InteractionEvent,
+    InteractionId, MarkReadReq, MediaDownloadReq, MediaKind, MediaPayload, MediaUploadReq,
+    MediaUploadRes, MemberListPage, MemberListReq, MemberRole, MembershipChangeKind,
+    MembershipEvent, MessageContent, MessageCreatedEvent, MessageDeletedInfo, MessageLocator,
+    MessageReceipt, NoticeCode, OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage, OutboundTarget,
+    PlatformMessageId, PrincipalId, PrincipalRef, ProactiveNotifyKind, ProactiveNotifyReq,
+    ProfileCallReq, ProfileCallRes, ProfileLookupReq, ProfileLookupRes, PromptApprovalReq,
+    PromptHumanInputReq, PromptRequestId, ReactionReceipt, ReactionReq, RemoteSpaceId,
+    RetryDirective, SearchReq, SemanticCard, SendMessageReq, SettleApprovalReq,
+    SettleHumanInputReq, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceListPage, SpaceListReq,
+    SpaceMember, SpaceMetadata, SpaceUpdatedEvent, SubscribeReq, SubscribeRes, ThreadHistoryReq,
+    ThreadId, ThreadTarget, TimestampMs, TurnEvent, TurnEventReq, TurnHandle, TurnId, TurnReceipt,
+    TurnTerminalStatus, TypingReq, WritePolicy,
 };
 use steve_channels::Channels;
 use steve_channels::conversations::{Thread, Turn};
@@ -39,7 +51,8 @@ use steve_channels::disclosure::{AudienceScope, evaluate_space_audience};
 use steve_channels::drivers::DriverRegistry;
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::fake::v2::{
-    CapabilityProfile, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID, DEFAULT_PEER_ID, FakeChannelDriver,
+    CapabilityProfile, DEFAULT_DIRECT_SPACE, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID,
+    DEFAULT_PEER_ID, FakeChannelDriver,
 };
 use steve_channels::inbound_v2::{self, InboundV2Outcome};
 use steve_channels::live_turn::{
@@ -60,8 +73,8 @@ use steve_channels::thread_append::{
 use steve_channels::v2_session;
 use steve_flow::testkit::FakeCore;
 use steve_flow::{FlowSetup, LinearExecutor};
-use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
-use steve_modules::testkit::{ME, WS, caller};
+use steve_modules::accounts::connections::{self, BlockScope, Connections, ConnectionsConfig};
+use steve_modules::testkit::{ME, OTHER, WS, caller};
 use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::channel_message_repo::ingress::{self, NewInbound};
@@ -219,6 +232,116 @@ fn seed_space_and_msg(
         .expect("seed space")
 }
 
+fn ensure_fake_account(
+    w: &mut steve_store::W<'_>,
+    party_id: &str,
+    external_user_id: &str,
+    display_name: &str,
+) -> steve_store::Result<String> {
+    let handle = format!("fake-realm-1:id:{external_user_id}");
+    if let Some(id) = steve_store::Accounts(w).by_handle(WS, FakeChannel::SYSTEM, &handle)? {
+        return Ok(id);
+    }
+    Ok(steve_store::Accounts(w)
+        .insert(
+            WS,
+            &steve_store::account_rows::NewAccount {
+                system_id: FakeChannel::SYSTEM.into(),
+                family: "im".into(),
+                party_id: party_id.to_owned(),
+                kind: "user".into(),
+                handle,
+                handle_display: display_name.to_owned(),
+                display_name: display_name.to_owned(),
+                verified: true,
+                confidence: 1.0,
+                source: "test".into(),
+                source_label: "test".into(),
+            },
+        )?
+        .id)
+}
+
+fn seed_private_dm_space_and_msg(
+    store: &Store,
+    conn_id: &str,
+    remote_space: &str,
+    ext_msg_id: &str,
+    now_ms: i64,
+) -> (String, String) {
+    store
+        .write(|w| {
+            let me_party = steve_store::Contacts::new(w)
+                .me(WS, ME)?
+                .expect("owner me party");
+            let owner_acc_id = ensure_fake_account(w, &me_party.id, DEFAULT_OWNER_ID, "Owner")?;
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: conn_id,
+                    kind: "dm",
+                    external: remote_space,
+                    name: "Owner Private DM",
+                    member_count: 1,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(conn_id),
+                    has_external: false,
+                    disclosure: "private",
+                    muted: false,
+                    platform: Some("example"),
+                    now: now_ms,
+                },
+            )?;
+            let sp = channel_spaces::rows::by_chat(w, WS, remote_space)?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .expect("private DM space row");
+            channel_spaces::members::add(w, WS, &sp.id, &owner_acc_id, "member", now_ms)?;
+            space_v2::update_meta(
+                w,
+                WS,
+                &sp.id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(conn_id),
+                },
+                now_ms,
+            )?;
+            let empty = serde_json::json!([]);
+            let mid = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: WS,
+                    space_id: &sp.id,
+                    external_id: ext_msg_id,
+                    thread_key: None,
+                    reply_to: None,
+                    sender_account_id: None,
+                    sender_party_id: None,
+                    text: "trigger text",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: now_ms,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 1,
+                },
+            )?
+            .expect("trigger msg");
+            Ok::<_, StoreError>((sp.id, mid))
+        })
+        .expect("seed private dm space")
+}
+
 /// B3: inflight lease timeout prevents stealing fresh rows, reclaims expired leases,
 /// atomic `claim_due` prevents double-claim, failed `close_bot_turn` falls back to durable outbox,
 /// and rate-limited terminal delivery releases its claim so retry succeeds without dropping.
@@ -229,7 +352,7 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
     let now = h.ch.now();
     let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
     let trig_loc = fake.inject_message(
-        DEFAULT_GROUP_SPACE,
+        DEFAULT_DIRECT_SPACE,
         PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
         ActorOrigin::Peer,
         MessageContent::plain("trigger text"),
@@ -243,7 +366,7 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
         .as_str()
         .to_owned();
     let (space_id, msg_id) =
-        seed_space_and_msg(store, &h.bot_con, DEFAULT_GROUP_SPACE, &trig_ext, now);
+        seed_private_dm_space_and_msg(store, &h.bot_con, DEFAULT_DIRECT_SPACE, &trig_ext, now);
     let policy = ProactiveOutboxPolicy::default();
 
     // 1. Admit a row, claim it once (moves to inflight), verify second claim returns empty,
@@ -358,8 +481,8 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
                 workspace_id: WS.into(),
                 connection_id: h.bot_con.clone(),
                 hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: V2SpaceKind::Group,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: V2SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: None,
                 trigger_message_id: Some(msg_id.clone()),
@@ -823,7 +946,7 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
     let now = h.ch.now();
 
     let (bot_space, bot_msg) =
-        seed_space_and_msg(store, &h.bot_con, DEFAULT_GROUP_SPACE, "om_b5_bot", now);
+        seed_private_dm_space_and_msg(store, &h.bot_con, DEFAULT_DIRECT_SPACE, "om_b5_bot", now);
     let (own_space, own_msg) = seed_space_and_msg(store, &h.own_con, "oc_b5_own", "om_b5_own", now);
 
     let bot_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
@@ -874,8 +997,8 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
         None,
         &OutboundIntent {
             idempotency_key: "b5-forbid-1".into(),
-            space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-            space_kind: V2SpaceKind::Group,
+            space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+            space_kind: V2SpaceKind::Direct,
             thread: ThreadTarget::MainTimeline,
             reply_to: None,
             broadcast_to_space: false,
@@ -921,8 +1044,8 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
                 workspace_id: WS.into(),
                 connection_id: h.bot_con.clone(),
                 hub_space_id: bot_space.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: V2SpaceKind::Group,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: V2SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: None,
                 trigger_message_id: Some(bot_msg.clone()),
@@ -1682,5 +1805,896 @@ async fn s7_lifecycle_edge_cases_ttls_unnamed_tools_attachments_and_thread_appen
         ChannelErrorCode::MessageNotFound,
         RetryDirective::Never,
         ErrorScope::Operation,
+    );
+}
+
+struct PaginatedMembersDriver {
+    inner: Arc<FakeChannelDriver>,
+    responses: Mutex<std::collections::VecDeque<Result<MemberListPage, ChannelError>>>,
+}
+
+impl PaginatedMembersDriver {
+    fn new(
+        inner: Arc<FakeChannelDriver>,
+        pages: Vec<Result<MemberListPage, ChannelError>>,
+    ) -> Self {
+        Self {
+            inner,
+            responses: Mutex::new(pages.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl ChannelDriver for PaginatedMembersDriver {
+    async fn hello(&self) -> Result<ChannelHello, ChannelError> {
+        self.inner.hello().await
+    }
+    async fn ping(&self) -> Result<TimestampMs, ChannelError> {
+        self.inner.ping().await
+    }
+    async fn health(&self) -> Result<DriverHealth, ChannelError> {
+        self.inner.health().await
+    }
+    async fn disconnect(&self, req: DisconnectReq) -> Result<DisconnectRes, ChannelError> {
+        self.inner.disconnect(req).await
+    }
+    async fn configure_capabilities(
+        &self,
+        req: ConfigureCapabilitiesReq,
+    ) -> Result<steve_channel_api::ChannelCapabilities, ChannelError> {
+        self.inner.configure_capabilities(req).await
+    }
+    async fn subscribe(
+        &self,
+        req: SubscribeReq,
+    ) -> Result<(SubscribeRes, tokio::sync::mpsc::Receiver<InboundBatch>), ChannelError> {
+        self.inner.subscribe(req).await
+    }
+    async fn ack(&self, req: AckBatchReq) -> Result<(), ChannelError> {
+        self.inner.ack(req).await
+    }
+    async fn get_space(&self, space_id: &RemoteSpaceId) -> Result<SpaceMetadata, ChannelError> {
+        self.inner.get_space(space_id).await
+    }
+    async fn list_spaces(&self, req: SpaceListReq) -> Result<SpaceListPage, ChannelError> {
+        self.inner.list_spaces(req).await
+    }
+    async fn list_members(&self, _req: MemberListReq) -> Result<MemberListPage, ChannelError> {
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Ok(MemberListPage {
+                    members: Vec::new(),
+                    next_page_token: None,
+                    complete: false,
+                })
+            })
+    }
+    async fn lookup_principals(
+        &self,
+        req: ProfileLookupReq,
+    ) -> Result<ProfileLookupRes, ChannelError> {
+        self.inner.lookup_principals(req).await
+    }
+    async fn open_direct_space(
+        &self,
+        req: OpenDirectSpaceReq,
+    ) -> Result<SpaceMetadata, ChannelError> {
+        self.inner.open_direct_space(req).await
+    }
+    async fn directory_self_context(&self) -> Result<DirectorySelfContext, ChannelError> {
+        self.inner.directory_self_context().await
+    }
+    async fn directory_lookup_people(
+        &self,
+        req: DirectoryLookupReq,
+    ) -> Result<DirectoryLookupRes, ChannelError> {
+        self.inner.directory_lookup_people(req).await
+    }
+    async fn directory_list_departments(
+        &self,
+        req: DepartmentListReq,
+    ) -> Result<DepartmentListPage, ChannelError> {
+        self.inner.directory_list_departments(req).await
+    }
+    async fn directory_list_department_members(
+        &self,
+        req: DepartmentMembersReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        self.inner.directory_list_department_members(req).await
+    }
+    async fn directory_search_people(
+        &self,
+        req: DirectorySearchReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        self.inner.directory_search_people(req).await
+    }
+    async fn get_messages(
+        &self,
+        req: GetMessagesReq,
+    ) -> Result<Vec<Option<MessageCreatedEvent>>, ChannelError> {
+        self.inner.get_messages(req).await
+    }
+    async fn list_history(&self, req: HistoryReq) -> Result<HistoryPage, ChannelError> {
+        self.inner.list_history(req).await
+    }
+    async fn list_thread_messages(
+        &self,
+        req: ThreadHistoryReq,
+    ) -> Result<HistoryPage, ChannelError> {
+        self.inner.list_thread_messages(req).await
+    }
+    async fn expand_forward(&self, req: ExpandForwardReq) -> Result<ForwardedBundle, ChannelError> {
+        self.inner.expand_forward(req).await
+    }
+    async fn search_messages(&self, req: SearchReq) -> Result<HistoryPage, ChannelError> {
+        self.inner.search_messages(req).await
+    }
+    async fn send_message(&self, req: SendMessageReq) -> Result<MessageReceipt, ChannelError> {
+        self.inner.send_message(req).await
+    }
+    async fn edit_message(&self, req: EditMessageReq) -> Result<EditReceipt, ChannelError> {
+        self.inner.edit_message(req).await
+    }
+    async fn delete_message(&self, req: DeleteMessageReq) -> Result<(), ChannelError> {
+        self.inner.delete_message(req).await
+    }
+    async fn mutate_reaction(
+        &self,
+        req: ReactionReq,
+    ) -> Result<Option<ReactionReceipt>, ChannelError> {
+        self.inner.mutate_reaction(req).await
+    }
+    async fn mark_read(&self, req: MarkReadReq) -> Result<(), ChannelError> {
+        self.inner.mark_read(req).await
+    }
+    async fn send_typing(&self, req: TypingReq) -> Result<(), ChannelError> {
+        self.inner.send_typing(req).await
+    }
+    async fn ack_interaction(
+        &self,
+        interaction_id: &InteractionId,
+        ack: InteractionAck,
+    ) -> Result<(), ChannelError> {
+        self.inner.ack_interaction(interaction_id, ack).await
+    }
+    async fn open_turn(&self, req: OpenTurnReq) -> Result<TurnHandle, ChannelError> {
+        self.inner.open_turn(req).await
+    }
+    async fn push_turn_event(&self, req: TurnEventReq) -> Result<(), ChannelError> {
+        self.inner.push_turn_event(req).await
+    }
+    async fn close_turn(&self, req: CloseTurnReq) -> Result<TurnReceipt, ChannelError> {
+        self.inner.close_turn(req).await
+    }
+    async fn prompt_approval(
+        &self,
+        req: PromptApprovalReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.prompt_approval(req).await
+    }
+    async fn settle_approval(&self, req: SettleApprovalReq) -> Result<EditReceipt, ChannelError> {
+        self.inner.settle_approval(req).await
+    }
+    async fn prompt_human_input(
+        &self,
+        req: PromptHumanInputReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.prompt_human_input(req).await
+    }
+    async fn settle_human_input(
+        &self,
+        req: SettleHumanInputReq,
+    ) -> Result<EditReceipt, ChannelError> {
+        self.inner.settle_human_input(req).await
+    }
+    async fn send_proactive_notify(
+        &self,
+        req: ProactiveNotifyReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.send_proactive_notify(req).await
+    }
+    async fn download_media(&self, req: MediaDownloadReq) -> Result<MediaPayload, ChannelError> {
+        self.inner.download_media(req).await
+    }
+    async fn upload_media(&self, req: MediaUploadReq) -> Result<MediaUploadRes, ChannelError> {
+        self.inner.upload_media(req).await
+    }
+    async fn profile_call(&self, req: ProfileCallReq) -> Result<ProfileCallRes, ChannelError> {
+        self.inner.profile_call(req).await
+    }
+}
+
+/// R2-B2 regression: Bot live streaming turns (`open_bot_turn` & `push_turn_event_with_store`)
+/// MUST refuse external, unverified `SpaceOnly`, and multi-human `Workspace` spaces fail-closed,
+/// allow strictly verified `Private` owner-only spaces, and immediately halt mid-turn streaming on
+/// auth revocation, `write_blocks`, or audience downgrade.
+#[tokio::test]
+async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_midturn_revocation()
+{
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.bot_con, fake.clone(), Duration::from_secs(5))
+            .await
+            .expect("register driver");
+
+    // 1. External group (`HasExternal` / `SpaceOnly`) -> refused.
+    let (ext_space, _) = seed_space_and_msg(store, &h.bot_con, "oc_b2_ext", "om_b2_ext", now);
+    store
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &ext_space,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::HasExternal,
+                    members_complete: true,
+                    member_count: Some(2),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                now,
+            )
+        })
+        .unwrap();
+
+    // 2. Unverified internal group (`SpaceOnly`) -> refused.
+    let (unverified_space, _) =
+        seed_space_and_msg(store, &h.bot_con, "oc_b2_unv", "om_b2_unv", now);
+
+    // 3. Verified multi-human workspace group (`AudienceScope::Workspace`) -> refused.
+    let (ws_space, _) = seed_space_and_msg(store, &h.bot_con, "oc_b2_ws", "om_b2_ws", now);
+    store
+        .write(|w| {
+            let me_party = steve_store::Contacts::new(w).me(WS, ME)?.expect("me");
+            let mut other_new = steve_store::NewParty::new("contact", "Other Member", ME);
+            other_new.user_id = Some(OTHER.into());
+            let other_party = steve_store::Contacts::new(w).insert(WS, &other_new)?;
+            let me_acc = ensure_fake_account(w, &me_party.id, DEFAULT_OWNER_ID, "Owner")?;
+            let other_acc = ensure_fake_account(w, &other_party.id, "u_other_b2", "Other")?;
+            channel_spaces::members::add(w, WS, &ws_space, &me_acc, "member", now)?;
+            channel_spaces::members::add(w, WS, &ws_space, &other_acc, "member", now)?;
+            space_v2::update_meta(
+                w,
+                WS,
+                &ws_space,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&h.bot_con),
+                },
+                now,
+            )
+        })
+        .unwrap();
+    let ws_eval = store
+        .read(|r| {
+            let row = channel_spaces::rows::get(r, &ws_space)?.unwrap();
+            let (acc, _) = steve_channels::bindings::connection_account(r, WS, &h.bot_con).unwrap();
+            evaluate_space_audience(r, &row, &acc, ME, now)
+        })
+        .unwrap();
+    assert_eq!(ws_eval.scope, AudienceScope::Workspace);
+
+    for (idx, (hub_sp, remote_sp)) in [
+        (&ext_space, "oc_b2_ext"),
+        (&unverified_space, "oc_b2_unv"),
+        (&ws_space, "oc_b2_ws"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let err =
+            h.ch.live_turns()
+                .open_bot_turn(
+                    &bound,
+                    Some(store),
+                    OpenBotTurnParams {
+                        turn_id: TurnId::new(format!("r2_b2_refused_{idx}")),
+                        idempotency_key: IdempotencyKey::new(format!("r2-b2-refused-{idx}")),
+                        workspace_id: WS.into(),
+                        connection_id: h.bot_con.clone(),
+                        hub_space_id: (*hub_sp).clone(),
+                        remote_space_id: RemoteSpaceId::new(*remote_sp),
+                        space_kind: V2SpaceKind::Group,
+                        existing_thread_id: None,
+                        trigger_locator: None,
+                        trigger_message_id: None,
+                        sender_account_id: None,
+                        requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                        owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                        task_id: None,
+                        placement: BotPlacementPolicy::default(),
+                        can_stop: true,
+                        locale: None,
+                    },
+                    now + idx as i64,
+                )
+                .await
+                .expect_err("non-Private spaces must refuse Bot live streaming");
+        assert_eq!(err.code, ChannelErrorCode::WriteForbidden);
+    }
+    assert!(fake.live_turns().is_empty());
+
+    // 4. Verified Private owner-only DM space opens cleanly and streams events until revoked.
+    let (priv_space, priv_msg) =
+        seed_private_dm_space_and_msg(store, &h.bot_con, DEFAULT_DIRECT_SPACE, "om_b2_priv", now);
+    let turn_id = TurnId::new("r2_b2_priv_turn");
+    h.ch.live_turns()
+        .open_bot_turn(
+            &bound,
+            Some(store),
+            OpenBotTurnParams {
+                turn_id: turn_id.clone(),
+                idempotency_key: IdempotencyKey::new("r2-b2-priv"),
+                workspace_id: WS.into(),
+                connection_id: h.bot_con.clone(),
+                hub_space_id: priv_space.clone(),
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: V2SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: Some(priv_msg),
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: None,
+            },
+            now + 10,
+        )
+        .await
+        .expect("private DM opens live turn");
+    h.ch.live_turns()
+        .push_turn_event_with_store(
+            &bound,
+            Some(store),
+            &turn_id,
+            TurnEvent::AnswerDelta {
+                text: "safe draft chunk".into(),
+            },
+            now + 11,
+        )
+        .await
+        .expect("private DM allows streaming frame");
+
+    // 4a. Mid-turn AuthStateChanged(AuthRequired) halts subsequent push_turn_event immediately.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_r2_b2_auth_revoked",
+            now + 12,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::AuthRequired,
+                write_policy: WritePolicy::Allowed,
+                reason_code: Some("revoked".into()),
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let auth_err =
+        h.ch.live_turns()
+            .push_turn_event_with_store(
+                &bound,
+                Some(store),
+                &turn_id,
+                TurnEvent::AnswerDelta {
+                    text: "must not stream after auth revoked".into(),
+                },
+                now + 13,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(auth_err.code, ChannelErrorCode::AuthExpired);
+
+    // Restore Ready auth, then verify `write_blocks` halts mid-turn streaming immediately.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_r2_b2_auth_restored",
+            now + 14,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Allowed,
+                reason_code: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    store
+        .write(|w| {
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.bot_con,
+                &priv_space,
+                BlockScope::Target,
+                "blocked mid-turn",
+                now + 15,
+            )
+        })
+        .unwrap();
+    let block_err =
+        h.ch.live_turns()
+            .push_turn_event_with_store(
+                &bound,
+                Some(store),
+                &turn_id,
+                TurnEvent::AnswerDelta {
+                    text: "must not stream after write block".into(),
+                },
+                now + 16,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(block_err.code, ChannelErrorCode::WriteForbidden);
+
+    // Lift write block, then downgrade space audience from Private to HasExternal -> halted!
+    store
+        .write(|w| steve_channels::write_blocks::lift_connection(w, &h.bot_con, true))
+        .unwrap();
+    store
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &priv_space,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::HasExternal,
+                    members_complete: true,
+                    member_count: Some(2),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                now + 17,
+            )
+        })
+        .unwrap();
+    let aud_err =
+        h.ch.live_turns()
+            .push_turn_event_with_store(
+                &bound,
+                Some(store),
+                &turn_id,
+                TurnEvent::AnswerDelta {
+                    text: "must not stream after audience downgrade".into(),
+                },
+                now + 18,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(aud_err.code, ChannelErrorCode::WriteForbidden);
+}
+
+/// R2-B4 regression: `MemberListPage.complete` follows `chat_members.v1` semantics (intermediate
+/// pages report `complete: false`, terminal page with `next_page_token: None` decides completeness;
+/// terminal `false`, repeating cursor, or mid-pagination error fails closed).
+#[tokio::test]
+async fn r2_b4_multipage_member_list_aligns_with_chat_members_v1_semantics() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+    let remote_space = RemoteSpaceId::new("oc_b4_multipage");
+    let base_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    base_fake.upsert_space(
+        SpaceMetadata {
+            space_id: remote_space.clone(),
+            kind: V2SpaceKind::Group,
+            name: "Large Internal Group".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(3),
+            human_member_count: Some(2),
+            bot_member_count: Some(1),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        false,
+    );
+    let (space_id, _) =
+        seed_space_and_msg(store, &h.bot_con, remote_space.as_str(), "om_mp_1", now);
+
+    // Case A: Page 1 (`complete: false`, `next_page_token: Some("p2")`) + Page 2 (`complete: true`,
+    // `next_page_token: None`) -> `members_complete = true`, `membership_verified_conn = Some`.
+    let drv_ok = Arc::new(PaginatedMembersDriver::new(
+        base_fake.clone(),
+        vec![
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_1", "Member 1"),
+                    role: MemberRole::Owner,
+                    joined_at: None,
+                }],
+                next_page_token: Some("p2".into()),
+                complete: false,
+            }),
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_2", "Member 2"),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                }],
+                next_page_token: None,
+                complete: true,
+            }),
+        ],
+    ));
+    v2_session::register_v2_driver(&h.ch, WS, &h.bot_con, drv_ok, Duration::from_secs(5))
+        .await
+        .expect("register ok paginated driver");
+    let completed =
+        h.ch.sync_space_members_v2(WS, &h.bot_con, remote_space.as_str())
+            .await
+            .expect("sync ok multipage");
+    assert!(
+        completed,
+        "intermediate page complete=false with terminal complete=true must verify multi-page space"
+    );
+    let row_ok = store
+        .read(|r| channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_ok.membership_verified_conn.as_deref(),
+        Some(h.bot_con.as_str())
+    );
+    assert!(
+        store
+            .read(|r| space_v2::get_meta(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .members_complete
+    );
+
+    // Case B: Terminal page returns `complete: false` -> fail closed.
+    let drv_incomplete = Arc::new(PaginatedMembersDriver::new(
+        base_fake.clone(),
+        vec![
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_1", "Member 1"),
+                    role: MemberRole::Owner,
+                    joined_at: None,
+                }],
+                next_page_token: Some("p2".into()),
+                complete: false,
+            }),
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_2", "Member 2"),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                }],
+                next_page_token: None,
+                complete: false,
+            }),
+        ],
+    ));
+    v2_session::register_v2_driver(
+        &h.ch,
+        WS,
+        &h.bot_con,
+        drv_incomplete,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !h.ch
+            .sync_space_members_v2(WS, &h.bot_con, remote_space.as_str())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .read(|r| channel_spaces::rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .membership_verified_conn,
+        None
+    );
+
+    // Case C: Repeating cursor fails closed.
+    let drv_loop = Arc::new(PaginatedMembersDriver::new(
+        base_fake.clone(),
+        vec![
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_1", "Member 1"),
+                    role: MemberRole::Owner,
+                    joined_at: None,
+                }],
+                next_page_token: Some("p_loop".into()),
+                complete: false,
+            }),
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_2", "Member 2"),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                }],
+                next_page_token: Some("p_loop".into()),
+                complete: true,
+            }),
+        ],
+    ));
+    v2_session::register_v2_driver(&h.ch, WS, &h.bot_con, drv_loop, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        !h.ch
+            .sync_space_members_v2(WS, &h.bot_con, remote_space.as_str())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .read(|r| space_v2::get_meta(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .members_complete
+    );
+
+    // Case D: Mid-pagination error fails closed.
+    let drv_err = Arc::new(PaginatedMembersDriver::new(
+        base_fake,
+        vec![
+            Ok(MemberListPage {
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("u_mp_1", "Member 1"),
+                    role: MemberRole::Owner,
+                    joined_at: None,
+                }],
+                next_page_token: Some("p2".into()),
+                complete: false,
+            }),
+            Err(ChannelError::rate_limited(Some(10))),
+        ],
+    ));
+    v2_session::register_v2_driver(&h.ch, WS, &h.bot_con, drv_err, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        !h.ch
+            .sync_space_members_v2(WS, &h.bot_con, remote_space.as_str())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .read(|r| channel_spaces::rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .membership_verified_conn,
+        None
+    );
+}
+
+/// R2-S2 regression: `SpaceUpdated(MetadataChanged, metadata: None)` MUST invalidate verification
+/// fail-closed before member sync, and `clear_membership_verified_for_connection` MUST clear
+/// `external_boundary = 'internal_only'` rows where `membership_verified_conn IS NULL`.
+#[tokio::test]
+async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_internal_only_rows() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+    let remote_space = RemoteSpaceId::new("oc_r2_s2_meta_none");
+    let (space_id, _) = seed_space_and_msg(store, &h.bot_con, remote_space.as_str(), "om_s2", now);
+    store
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &space_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(2),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(1),
+                    verified_conn: Some(&h.bot_con),
+                },
+                now,
+            )
+        })
+        .unwrap();
+
+    // Driver fails follow-up `list_members` so verification can only stay cleared if invalidated upfront.
+    let base_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let failing_drv = Arc::new(PaginatedMembersDriver::new(
+        base_fake,
+        vec![Err(ChannelError::rate_limited(Some(10)))],
+    ));
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.bot_con, failing_drv, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_r2_s2_meta_none",
+            now + 10,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_space,
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: None,
+            }),
+        ),
+    )
+    .await
+    .expect("MetadataChanged with None succeeds");
+    let after_meta_none = store
+        .read(|r| channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_meta_none.membership_verified_conn, None);
+    assert!(
+        !store
+            .read(|r| space_v2::get_meta(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .members_complete
+    );
+
+    // Seed a space with `external_boundary = InternalOnly` and `verified_conn = None`, then call
+    // `clear_membership_verified_for_connection` -> must reset boundary to `Unknown`!
+    store
+        .write(|w| {
+            space_v2::update_meta(
+                w,
+                WS,
+                &space_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: false,
+                    member_count: Some(2),
+                    human_member_count: None,
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                now + 20,
+            )?;
+            registration::clear_membership_verified_for_connection(w, &h.bot_con, now + 30)?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let after_clear = store
+        .read(|r| space_v2::get_meta(r, &space_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_clear.external_boundary, ExternalBoundary::Unknown);
+}
+
+/// R2-S3 regression: `ReplyAsYou::Record`, `Attention::Quiet`, and `muted = true` block automated
+/// writes (`ThreadAppend` / `ProactiveOutbox`) and `DelegatedUserProxy` writes while permitting
+/// explicit manual `SendIntent` (`MatchingHubMode`).
+#[tokio::test]
+async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+
+    let (own_space, _) = seed_space_and_msg(store, &h.own_con, "oc_s3_own", "om_s3_own", now);
+    let own_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let own_hello = own_fake.hello().await.unwrap();
+    let own_bound = h.ch.drivers().register(&h.own_con, own_fake, own_hello);
+
+    // 1. ReplyAsYou::Record blocks ThreadAppend (automated) and DelegatedUserProxy SendIntent,
+    //    but permits manual SendIntent (`MatchingHubMode`).
+    store
+        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("record"), now + 1))
+        .unwrap();
+    let cx_proxy = WriteGateCx {
+        ws: WS,
+        connection_id: &h.own_con,
+        hub_space_id: &own_space,
+        now_ms: now + 2,
+        requirement: WriteGateRequirement::DelegatedUserProxy,
+        text: Some("hi"),
+    };
+    assert_eq!(
+        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
+            .unwrap_err()
+            .code,
+        ChannelErrorCode::WriteForbidden
+    );
+    assert_eq!(
+        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_proxy)
+            .unwrap_err()
+            .code,
+        ChannelErrorCode::WriteForbidden
+    );
+    let cx_manual = WriteGateCx {
+        requirement: WriteGateRequirement::MatchingHubMode,
+        ..cx_proxy
+    };
+    assert_eq!(
+        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_manual)
+            .unwrap_err()
+            .code,
+        ChannelErrorCode::WriteForbidden
+    );
+    assert!(
+        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
+        "manual user SendIntent must still work under ReplyAsYou::Record"
+    );
+
+    // 2. Attention::Quiet blocks automated writes (`ThreadAppend`) while permitting manual `SendIntent`.
+    store
+        .write(|w| {
+            space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 3)?;
+            space_prefs::set(w, WS, &own_space, Preference::Attention("quiet"), now + 4)
+        })
+        .unwrap();
+    assert_eq!(
+        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
+            .unwrap_err()
+            .code,
+        ChannelErrorCode::WriteForbidden
+    );
+    assert!(
+        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
+        "manual SendIntent must still work under Attention::Quiet"
+    );
+
+    // 3. `muted = true` blocks automated writes while permitting manual `SendIntent`.
+    store
+        .write(|w| {
+            space_prefs::set(
+                w,
+                WS,
+                &own_space,
+                Preference::Attention("realtime"),
+                now + 5,
+            )?;
+            space_prefs::set_flags(w, &own_space, true, true, 1, now + 5)
+        })
+        .unwrap();
+    assert_eq!(
+        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
+            .unwrap_err()
+            .code,
+        ChannelErrorCode::WriteForbidden
+    );
+    assert!(
+        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
+        "manual SendIntent must still work when space is muted"
     );
 }

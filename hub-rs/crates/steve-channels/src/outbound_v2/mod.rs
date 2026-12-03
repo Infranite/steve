@@ -20,6 +20,7 @@ pub use degrade::{
 };
 pub use gate::{
     WriteGateCx, WriteGatePath, WriteGateRequirement, check_driver_writable, enforce_write_gate,
+    is_space_private_audience,
 };
 pub use markdown::{parse_inlines, parse_markdown_blocks};
 pub use sender::{

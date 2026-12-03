@@ -237,8 +237,31 @@ fn hydrate_v2(r: &mut impl Read, msgs: &mut [ChanMessage]) -> ChannelResult<()> 
     }
     let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
     let mut map = steve_store::channel_message_repo::v2::load_v2_by_ids(r, &ids, -1)?;
+    let mut space_is_v2: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for m in msgs {
-        let Some(v2) = map.remove(&m.id) else {
+        let is_v2 = if let Some(&cached) = space_is_v2.get(&m.space_id) {
+            cached
+        } else {
+            let v = match steve_store::channel_spaces::rows::get(r, &m.space_id)? {
+                Some(s) => {
+                    s.system_id == crate::adapters::ext_ws::SYSTEM
+                        || steve_store::channel_spaces::v2::is_v2_space(
+                            r,
+                            &s.workspace_id,
+                            &s.id,
+                            &s.connection_id,
+                        )?
+                }
+                None => false,
+            };
+            space_is_v2.insert(m.space_id.clone(), v);
+            v
+        };
+        let v2_entry = map.remove(&m.id);
+        if is_v2 || v2_entry.is_some() {
+            m.sender.avatar = crate::spaces::sanitize_counterpart_avatar(&m.sender.avatar, true);
+        }
+        let Some(v2) = v2_entry else {
             continue;
         };
         if m.purged.is_none() && m.text.is_some() && v2.has_stored_content {
@@ -375,9 +398,12 @@ pub(crate) fn get_in_space_on(
     space: &str,
     id: &str,
 ) -> ChannelResult<Option<ChanMessage>> {
-    projection::get_in_space(r, space, id)?
-        .map(|row| projected(r, row))
-        .transpose()
+    let Some(row) = projection::get_in_space(r, space, id)? else {
+        return Ok(None);
+    };
+    let mut msg = projected(r, row)?;
+    hydrate_v2(r, std::slice::from_mut(&mut msg))?;
+    Ok(Some(msg))
 }
 
 /// Messages strictly before `(created, id)` (all when `None`), newest first, on an existing read snapshot.
@@ -387,7 +413,7 @@ pub(crate) fn page_before_on(
     before: Option<(i64, &str)>,
     limit: usize,
 ) -> ChannelResult<Vec<ChanMessage>> {
-    projection::page(
+    let mut out = projection::page(
         r,
         space,
         before.map(|(time, id)| Before::Message(time, id)),
@@ -395,7 +421,9 @@ pub(crate) fn page_before_on(
     )?
     .into_iter()
     .map(|row| projected(r, row))
-    .collect()
+    .collect::<ChannelResult<Vec<_>>>()?;
+    hydrate_v2(r, &mut out)?;
+    Ok(out)
 }
 
 /// Messages strictly after `(created, id)` in `space`, oldest first, on an existing read snapshot.
@@ -405,10 +433,12 @@ pub(crate) fn page_after_on(
     after: (i64, &str),
     limit: usize,
 ) -> ChannelResult<Vec<ChanMessage>> {
-    projection::page_after(r, space, after.0, after.1, limit as u64)?
+    let mut out = projection::page_after(r, space, after.0, after.1, limit as u64)?
         .into_iter()
         .map(|row| projected(r, row))
-        .collect()
+        .collect::<ChannelResult<Vec<_>>>()?;
+    hydrate_v2(r, &mut out)?;
+    Ok(out)
 }
 
 fn project_page(

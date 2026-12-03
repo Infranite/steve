@@ -358,7 +358,10 @@ pub struct MemberListPage {
     pub members: Vec<SpaceMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_page_token: Option<String>,
-    /// True only when the platform returned the authoritative complete roster for this page/space.
+    /// Authoritative roster completeness flag (`chat_members.v1` semantics): intermediate pages
+    /// carrying `next_page_token: Some(...)` report `complete: false`; the terminal page
+    /// (`next_page_token: None`) reports `complete: true` only when the platform returned the
+    /// complete authoritative roster across all pages.
     pub complete: bool,
 }
 

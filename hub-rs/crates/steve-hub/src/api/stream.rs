@@ -199,6 +199,32 @@ fn space_visible_to_user(store: &steve_store::Store, ws: &str, user: &str, space
                 return Ok(false);
             };
             let receivers = steve_store::channel_spaces::registration::receivers(r, &space.id)?;
+            let active_identities = steve_store::channel_spaces::rows::identities(r, &space.id)?;
+            if !active_identities.is_empty() {
+                let owner_by_conn: std::collections::HashMap<&str, Option<&str>> = receivers
+                    .iter()
+                    .map(|row| (row.connection.as_str(), row.user.as_deref()))
+                    .collect();
+                for id in &active_identities {
+                    let owner = match owner_by_conn
+                        .get(id.connection_id.as_str())
+                        .copied()
+                        .flatten()
+                    {
+                        Some(u) => Some(u.to_owned()),
+                        None if id.personal => steve_store::connections::lifecycle::personal_user(
+                            r,
+                            ws,
+                            &id.connection_id,
+                        )?,
+                        None => None,
+                    };
+                    if owner.is_none() || owner.as_deref() == Some(user) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             if !receivers.is_empty() {
                 for row in &receivers {
                     let owner = match row.user.as_deref() {
@@ -1360,27 +1386,58 @@ mod tests {
             .unwrap();
             store.ensure_workspace().unwrap();
             let ws = "default";
-            store
-                .write(|w| -> steve_store::Result<()> {
-                    let c = steve_store::testkit::sqlite_writer(w);
-                    c.execute_batch(
-                        "INSERT INTO users (id, workspace_id, subject, name, email, role, created) VALUES \
-                         ('u_alice', 'default', 'alice', 'Alice', 'alice@example.test', 'owner', 1), \
-                         ('u_bob', 'default', 'bob', 'Bob', 'bob@example.test', 'member', 1); \
-                         INSERT INTO workspace_members (workspace_id, user_id, role, created) VALUES \
-                         ('default', 'u_alice', 'owner', 1), \
-                         ('default', 'u_bob', 'member', 1); \
-                         INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, \
-                         external_id, name, member_count, has_external, status, created, updated) VALUES \
-                         ('spc_alice_self', 'default', 'ext_ws', NULL, 'dm', 'ext_alice_dm', 'Alice Self DM', 1, 0, 'active', 1, 1), \
-                         ('spc_shared_bot', 'default', 'ext_ws', NULL, 'group', 'ext_group', 'Shared Bot Group', 3, 0, 'active', 1, 1); \
-                         INSERT INTO space_identities (space_id, workspace_id, connection_id, ordinal, owner_user, joined) VALUES \
-                         ('spc_alice_self', 'default', 'con_alice', 0, 'u_alice', 1), \
-                         ('spc_shared_bot', 'default', 'con_bot', 0, NULL, 1);",
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
+            steve_store::testkit::hub::seed_workspace_user(
+                &store,
+                ws,
+                "u_alice",
+                "alice",
+                "Alice",
+                "alice@example.test",
+                "owner",
+            )
+            .unwrap();
+            steve_store::testkit::hub::seed_workspace_user(
+                &store,
+                ws,
+                "u_bob",
+                "bob",
+                "Bob",
+                "bob@example.test",
+                "member",
+            )
+            .unwrap();
+            steve_store::testkit::channels::seed_space_with_identity(
+                &store,
+                "spc_alice_self",
+                ws,
+                "ext_ws",
+                None,
+                "dm",
+                "ext_alice_dm",
+                "Alice Self DM",
+                1,
+                None,
+                None,
+                Some("con_alice"),
+                Some("u_alice"),
+            )
+            .unwrap();
+            steve_store::testkit::channels::seed_space_with_identity(
+                &store,
+                "spc_shared_bot",
+                ws,
+                "ext_ws",
+                None,
+                "group",
+                "ext_group",
+                "Shared Bot Group",
+                3,
+                None,
+                None,
+                Some("con_bot"),
+                None,
+            )
+            .unwrap();
 
             let bus = Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
                 Default::default(),

@@ -399,13 +399,15 @@ pub fn mark_delivered(
             .value("delivered_message_id", delivered_message_id)
             .value("last_error", Option::<String>::None)
             .value("updated_at", now_ms)
-            .and_where(Expr::col("id").eq(id)),
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str())),
     )?;
     Ok(changed > 0)
 }
 
-/// Records a failed attempt and either schedules an exponential backoff retry (`1s, 2s, 4s, 8s,
-/// 16s`), expires the record if past TTL, or marks it permanently `failed` after `max_attempts`.
+/// Records a failed attempt on a claimed `inflight` row and either schedules an exponential
+/// backoff retry (`1s, 2s, 4s, 8s, 16s`), expires the record if past TTL, or marks it permanently
+/// `failed` after `max_attempts`.
 pub fn schedule_retry_or_fail(
     w: &mut W<'_>,
     id: &str,
@@ -416,6 +418,11 @@ pub fn schedule_retry_or_fail(
     let Some(row) = get(w, id)? else {
         return Ok(RetryOutcome::Failed { attempts: 0 });
     };
+    if row.status != ProactiveOutboxStatus::Inflight {
+        return Ok(RetryOutcome::Failed {
+            attempts: row.attempts,
+        });
+    }
     let next_attempts = row.attempts.saturating_add(1);
     if now_ms >= row.expires_at {
         w.exec(
@@ -425,7 +432,8 @@ pub fn schedule_retry_or_fail(
                 .value("attempts", next_attempts as i64)
                 .value("last_error", error)
                 .value("updated_at", now_ms)
-                .and_where(Expr::col("id").eq(id)),
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str())),
         )?;
         return Ok(RetryOutcome::Expired);
     }
@@ -437,7 +445,8 @@ pub fn schedule_retry_or_fail(
                 .value("attempts", next_attempts as i64)
                 .value("last_error", error)
                 .value("updated_at", now_ms)
-                .and_where(Expr::col("id").eq(id)),
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str())),
         )?;
         return Ok(RetryOutcome::Failed {
             attempts: next_attempts,
@@ -454,7 +463,8 @@ pub fn schedule_retry_or_fail(
                 .value("attempts", next_attempts as i64)
                 .value("last_error", error)
                 .value("updated_at", now_ms)
-                .and_where(Expr::col("id").eq(id)),
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str())),
         )?;
         return Ok(RetryOutcome::Expired);
     }
@@ -466,7 +476,8 @@ pub fn schedule_retry_or_fail(
             .value("next_attempt_at", next_attempt_at)
             .value("last_error", error)
             .value("updated_at", now_ms)
-            .and_where(Expr::col("id").eq(id)),
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str())),
     )?;
     Ok(RetryOutcome::Scheduled {
         next_attempt_at,

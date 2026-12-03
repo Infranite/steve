@@ -436,6 +436,10 @@ pub trait ActAsUser: Send + Sync {
         false
     }
 
+    /// Optional hook binding the shared live `channel.v2` [`crate::drivers::DriverRegistry`] so
+    /// delegated-user (`Mode::Own`) senders reuse the live session's runtime-gated `BoundDriver`.
+    fn bind_drivers(&self, _drivers: &crate::drivers::DriverRegistry) {}
+
     /// The provider's emoji for a reaction kind (shown in the UI next to the message).
     fn reaction_emoji(&self, kind: ReactionKind) -> &'static str {
         default_emoji(kind)

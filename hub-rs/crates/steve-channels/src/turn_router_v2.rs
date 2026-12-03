@@ -72,7 +72,7 @@ pub async fn route_work_live_event(ch: &Channels, live: &WorkLiveEvent) -> usize
         };
         match ch
             .live_turns()
-            .forward_work_live_event(&bound, &turn_id, live)
+            .forward_work_live_event_with_store(&bound, Some(ch.store()), &turn_id, live, ch.now())
             .await
         {
             Ok(pushed) => {

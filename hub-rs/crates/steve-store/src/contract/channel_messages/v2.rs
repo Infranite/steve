@@ -339,7 +339,8 @@ pub fn apply_edit(
             .value("content_json", content_json)
             .value("edited_at", edited_at)
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(id.as_str())),
+            .and_where(Expr::col("id").eq(id.as_str()))
+            .and_where(Expr::col("purged").is_null()),
     )?;
     if changed == 0 {
         return Ok(None);

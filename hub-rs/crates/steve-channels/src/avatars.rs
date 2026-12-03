@@ -482,7 +482,7 @@ fn plan_space_avatar(
                         Some(conn_id) => {
                             connection_allows_viewer(db, &viewer.ws, &viewer.user, conn_id, None)?
                         }
-                        None => true,
+                        None => false,
                     }
                 };
                 if !viewer_can_see_space {
@@ -733,6 +733,19 @@ async fn fetch_cached_or_singleflight(
         if (payload.bytes.len() as u64) > MAX_AVATAR_BYTES {
             return Err(AvatarError::TooLarge);
         }
+        let expected_sha = payload.sha256_hex.trim();
+        if !expected_sha.is_empty() {
+            use sha2::Digest;
+            use std::fmt::Write as _;
+            let digest = sha2::Sha256::digest(&payload.bytes);
+            let mut actual_sha = String::with_capacity(digest.len() * 2);
+            for b in digest {
+                let _ = write!(&mut actual_sha, "{b:02x}");
+            }
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(AvatarError::InvalidImage);
+            }
+        }
         let mime = crate::media::sniff(&payload.bytes);
         if !mime.starts_with("image/") {
             return Err(AvatarError::InvalidImage);
@@ -749,6 +762,15 @@ async fn fetch_cached_or_singleflight(
     }
     guard.settle(fetch_res.clone());
     fetch_res
+}
+
+async fn run_avatar_plan<F>(f: F) -> Result<AvatarPlan, AvatarError>
+where
+    F: FnOnce() -> Result<AvatarPlan, AvatarError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| AvatarError::Provider)?
 }
 
 /// Proxies one space avatar via its bound `channel.v2` driver (`media.download`).
@@ -778,10 +800,17 @@ async fn fetch_space_avatar_inner(
     viewer: &Viewer,
     space_id: &str,
 ) -> Result<FetchedAvatar, AvatarError> {
-    let plan = plan_space_avatar(ch, viewer, space_id)?;
+    let ch_pre = ch.clone();
+    let viewer_pre = viewer.clone();
+    let sid_pre = space_id.to_owned();
+    let plan = run_avatar_plan(move || plan_space_avatar(&ch_pre, &viewer_pre, &sid_pre)).await?;
     let fetched = fetch_cached_or_singleflight(ch, &viewer.ws, &plan).await?;
     // Re-check visibility & asset binding after download/cache hit so lost access fails closed.
-    let rechecked = plan_space_avatar(ch, viewer, space_id)?;
+    let ch_post = ch.clone();
+    let viewer_post = viewer.clone();
+    let sid_post = space_id.to_owned();
+    let rechecked =
+        run_avatar_plan(move || plan_space_avatar(&ch_post, &viewer_post, &sid_post)).await?;
     if rechecked.asset_id != plan.asset_id || rechecked.remote_space_id != plan.remote_space_id {
         return Err(AvatarError::NotFound);
     }
@@ -815,10 +844,17 @@ async fn fetch_party_avatar_inner(
     viewer: &Viewer,
     party_id: &str,
 ) -> Result<FetchedAvatar, AvatarError> {
-    let plan = plan_party_avatar(ch, viewer, party_id)?;
+    let ch_pre = ch.clone();
+    let viewer_pre = viewer.clone();
+    let pid_pre = party_id.to_owned();
+    let plan = run_avatar_plan(move || plan_party_avatar(&ch_pre, &viewer_pre, &pid_pre)).await?;
     let fetched = fetch_cached_or_singleflight(ch, &viewer.ws, &plan).await?;
     // Re-check visibility & asset binding after download/cache hit so lost access fails closed.
-    let rechecked = plan_party_avatar(ch, viewer, party_id)?;
+    let ch_post = ch.clone();
+    let viewer_post = viewer.clone();
+    let pid_post = party_id.to_owned();
+    let rechecked =
+        run_avatar_plan(move || plan_party_avatar(&ch_post, &viewer_post, &pid_post)).await?;
     if rechecked.asset_id != plan.asset_id
         || rechecked.candidate_connections != plan.candidate_connections
     {

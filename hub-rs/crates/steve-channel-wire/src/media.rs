@@ -61,6 +61,7 @@ const fn hex_upper(nibble: u8) -> char {
     }
 }
 
+#[cfg(any(test, feature = "ws-server"))]
 const fn from_hex_digit(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -72,6 +73,7 @@ const fn from_hex_digit(b: u8) -> Option<u8> {
 
 /// Decodes an `x-media-name` HTTP header value (accepting either RFC 5987 `UTF-8''<pct>` or plain
 /// printable ASCII), rejecting malformed percent escapes, invalid UTF-8, or ASCII control chars.
+#[cfg(any(test, feature = "ws-server"))]
 pub(crate) fn decode_media_name_header(raw: &str) -> Result<String, ChannelError> {
     let decoded = if raw.len() >= RFC5987_UTF8_PREFIX.len()
         && raw[..RFC5987_UTF8_PREFIX.len()].eq_ignore_ascii_case(RFC5987_UTF8_PREFIX)

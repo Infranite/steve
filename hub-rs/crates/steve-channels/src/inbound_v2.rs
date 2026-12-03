@@ -706,6 +706,9 @@ async fn handle_space_updated(
                     }
                     let mut invalidated = meta.clone();
                     invalidated.human_member_count = None;
+                    if invalidated.external_boundary != ExternalBoundary::HasExternal {
+                        invalidated.external_boundary = ExternalBoundary::Unknown;
+                    }
                     crate::avatars::sync_space_v2_metadata(
                         w,
                         ws,
@@ -717,13 +720,22 @@ async fn handle_space_updated(
                     )?;
                 }
             }
+        } else if !matches!(
+            ev.change,
+            SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged
+        ) {
+            // Even when `ev.metadata` is omitted, boundary/metadata/unarchive updates MUST
+            // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
+            registration::clear_membership_verified(w, &space.id, now)?;
         }
         Ok(space.id)
     })?;
 
     if matches!(
         ev.change,
-        SpaceChangeKind::Unarchived | SpaceChangeKind::ExternalBoundaryChanged
+        SpaceChangeKind::Unarchived
+            | SpaceChangeKind::ExternalBoundaryChanged
+            | SpaceChangeKind::MetadataChanged
     ) {
         let _ = ch.sync_space_members_v2(ws, conn, ext).await;
     }
@@ -1143,6 +1155,16 @@ fn handle_reaction_changed(
     Ok(InboundV2Outcome::ReactionRecorded { space_id, matched })
 }
 
+/// Returns `true` when `principal` identifies the connected Bot account itself.
+pub(crate) fn is_self_bot_principal(
+    hello: &steve_channel_api::ChannelHello,
+    principal: &PrincipalRef,
+) -> bool {
+    hello.account_mode == steve_channel_api::AccountMode::Bot
+        && !principal.is_external
+        && principal.id == hello.self_principal.id
+}
+
 async fn handle_membership_changed(
     ch: &Channels,
     ws: &str,
@@ -1157,7 +1179,8 @@ async fn handle_membership_changed(
     }
     let facts = ch.facts(ws, conn)?;
     let system_id = ch.store().read(|r| facts_system(r, &facts.account_id))?;
-    let realm = bound.hello().realm;
+    let hello = bound.hello();
+    let realm = hello.realm.as_str();
     let has_external = ev
         .external_boundary
         .map(|b| b == ExternalBoundary::HasExternal);
@@ -1167,8 +1190,9 @@ async fn handle_membership_changed(
             let members = ev
                 .members
                 .iter()
+                .filter(|m| !is_self_bot_principal(&hello, &m.principal))
                 .map(|m| {
-                    let sender = principal_to_sender(&system_id, realm.as_str(), &m.principal);
+                    let sender = principal_to_sender(&system_id, realm, &m.principal);
                     MemberInfo {
                         handle: sender.handle,
                         aliases: sender.aliases,
@@ -1198,7 +1222,7 @@ async fn handle_membership_changed(
             let handles = ev
                 .members
                 .iter()
-                .map(|m| principal_to_handle(&system_id, realm.as_str(), &m.principal))
+                .map(|m| principal_to_handle(&system_id, realm, &m.principal))
                 .collect();
             ch.on_space_event(
                 ws,
@@ -1304,45 +1328,26 @@ fn resolve_interaction_actor_user(
 fn pick_approval_choice(
     d: &steve_store::Decision,
     decision: steve_channel_api::ApprovalDecisionKind,
-) -> String {
-    // Tool-call options follow `"<code>|<label>|<kind>"` (e.g. `"a|允许|allow_once"`),
-    // while standard approval options are plain codes (`"yes"`, `"no"`).
-    // `Core::decision_command` validates against `<code>` (part 0).
-    let parsed: Vec<(&str, Option<&str>)> = d
-        .options
-        .iter()
-        .map(|o| {
-            if d.subject_type == "tool_call" {
-                let mut parts = o.split('|');
-                let code = parts.next().unwrap_or(o.as_str());
-                let _label = parts.next();
-                let kind = parts.next();
-                (code, kind)
-            } else {
-                (o.as_str(), None)
-            }
-        })
-        .collect();
-    match decision {
-        steve_channel_api::ApprovalDecisionKind::AllowOnce => {
-            for want in ["allow_once", "yes", "approve", "allow"] {
-                if let Some((code, _)) = parsed.iter().find(|(c, k)| *c == want || *k == Some(want))
-                {
-                    return (*code).to_owned();
-                }
-            }
-            parsed.first().map(|(c, _)| *c).unwrap_or("yes").to_owned()
-        }
-        steve_channel_api::ApprovalDecisionKind::Deny => {
-            for want in ["reject_once", "no", "deny", "reject"] {
-                if let Some((code, _)) = parsed.iter().find(|(c, k)| *c == want || *k == Some(want))
-                {
-                    return (*code).to_owned();
-                }
-            }
-            parsed.last().map(|(c, _)| *c).unwrap_or("no").to_owned()
-        }
+) -> Option<String> {
+    if d.subject_type == "tool_call" {
+        let parsed = crate::proactive_outbox::parse_tool_call_options(&d.options);
+        return match decision {
+            steve_channel_api::ApprovalDecisionKind::AllowOnce => parsed
+                .iter()
+                .find(|(_, k)| *k == "allow_once")
+                .map(|(c, _)| (*c).to_owned()),
+            steve_channel_api::ApprovalDecisionKind::Deny => parsed
+                .iter()
+                .find(|(_, k)| matches!(*k, "reject_once" | "reject"))
+                .or_else(|| parsed.iter().find(|(_, k)| *k == "reject_always"))
+                .map(|(c, _)| (*c).to_owned()),
+        };
     }
+    let want = match decision {
+        steve_channel_api::ApprovalDecisionKind::AllowOnce => "yes",
+        steve_channel_api::ApprovalDecisionKind::Deny => "no",
+    };
+    d.options.iter().find(|o| o.as_str() == want).cloned()
 }
 
 fn format_human_input_answers(
@@ -1385,11 +1390,355 @@ async fn handle_interaction_triggered(
     ev: InteractionEvent,
     now: i64,
 ) -> ChannelResult<InboundV2Outcome> {
-    let handled = ch
+    let checked = ch
         .live_turns()
-        .handle_interaction_event(bound, Some(ch.store()), &ev, now)
+        .validate_interaction_event(bound, Some(ch.store()), &ev, now)
         .await
-        .map_err(|err| ApiError::Internal(format!("interaction handling failed: {err}")))?;
+        .map_err(|err| ApiError::Internal(format!("interaction validation failed: {err}")))?;
+
+    let handled = match checked {
+        crate::live_turn::PendingInteractionCheck::AlreadyHandled(handled) => handled,
+        crate::live_turn::PendingInteractionCheck::ReadyApproval {
+            request_id,
+            decision_id: Some(did),
+            decision,
+            ..
+        } if ch.thread().is_some() => {
+            let thread = ch.thread().cloned().expect("checked is_some");
+            let Some(actor_user) = resolve_interaction_actor_user(ch, ws, conn, bound, &ev.actor)
+            else {
+                tracing::warn!(
+                    decision_id = %did,
+                    actor = %ev.actor.id,
+                    "IM approval actor is not linked to a Hub workspace user; keeping pending prompt open"
+                );
+                metrics::counter!(
+                    "steve_channel_v2_decision_sync_total",
+                    "direction" => "im_to_hub",
+                    "kind" => "approval",
+                    "result" => "unlinked_actor"
+                )
+                .increment(1);
+                return Ok(InboundV2Outcome::InteractionHandled(
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            "approval_decide",
+                            "unlinked_actor",
+                            NoticeCode::ActionUnauthorized,
+                        )
+                        .await
+                        .map_err(|err| ApiError::Internal(format!("reject ack failed: {err}")))?,
+                ));
+            };
+            let dec = ch.store().decisions().get(&did)?;
+            let Some(choice) = dec.as_ref().and_then(|d| pick_approval_choice(d, decision)) else {
+                let still_open = dec
+                    .as_ref()
+                    .is_some_and(|d| d.status == steve_types::DecisionStatus::Open);
+                if let Some(settled) = dec.as_ref().filter(|_| !still_open) {
+                    let outcome = crate::proactive_outbox::resolve_hub_approval_outcome(settled);
+                    let _ = ch
+                        .live_turns()
+                        .settle_approval_from_hub(bound, &settled.id, outcome)
+                        .await;
+                }
+                let code = if still_open {
+                    NoticeCode::ActionUnauthorized
+                } else {
+                    NoticeCode::ActionExpired
+                };
+                metrics::counter!(
+                    "steve_channel_v2_decision_sync_total",
+                    "direction" => "im_to_hub",
+                    "kind" => "approval",
+                    "result" => "invalid_option"
+                )
+                .increment(1);
+                return Ok(InboundV2Outcome::InteractionHandled(
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            "approval_decide",
+                            "invalid_option",
+                            code,
+                        )
+                        .await
+                        .map_err(|err| ApiError::Internal(format!("reject ack failed: {err}")))?,
+                ));
+            };
+            let Some(commit_guard) = ch
+                .live_turns()
+                .try_begin_im_commit(crate::live_turn::PendingDecisionKind::Approval, &request_id)
+            else {
+                return Ok(InboundV2Outcome::InteractionHandled(
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            "approval_decide",
+                            "expired",
+                            NoticeCode::ActionExpired,
+                        )
+                        .await
+                        .map_err(|err| ApiError::Internal(format!("reject ack failed: {err}")))?,
+                ));
+            };
+            let ws_owned = ws.to_owned();
+            let did_owned = did.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                thread.resolve_decision(&ws_owned, &actor_user, &did_owned, &choice, "")
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    metrics::counter!(
+                        "steve_channel_v2_decision_sync_total",
+                        "direction" => "im_to_hub",
+                        "kind" => "approval",
+                        "result" => "ok"
+                    )
+                    .increment(1);
+                    let committed = ch
+                        .live_turns()
+                        .commit_approval_interaction(bound, &ev, &request_id, decision)
+                        .await
+                        .map_err(|err| {
+                            ApiError::Internal(format!("commit approval failed: {err}"))
+                        })?;
+                    commit_guard.mark_committed();
+                    committed
+                }
+                Ok(Err(err)) => {
+                    drop(commit_guard);
+                    tracing::warn!(
+                        decision_id = %did,
+                        "IM approval callback rejected by Hub decision center (pending preserved): {err}"
+                    );
+                    metrics::counter!(
+                        "steve_channel_v2_decision_sync_total",
+                        "direction" => "im_to_hub",
+                        "kind" => "approval",
+                        "result" => "error"
+                    )
+                    .increment(1);
+                    let current = ch.store().decisions().get(&did).ok().flatten();
+                    let still_open = current
+                        .as_ref()
+                        .is_some_and(|d| d.status == steve_types::DecisionStatus::Open);
+                    if let Some(settled) = current
+                        && !still_open
+                    {
+                        let outcome =
+                            crate::proactive_outbox::resolve_hub_approval_outcome(&settled);
+                        let _ = ch
+                            .live_turns()
+                            .settle_approval_from_hub(bound, &settled.id, outcome)
+                            .await;
+                    }
+                    let code = if still_open {
+                        NoticeCode::ActionUnauthorized
+                    } else {
+                        NoticeCode::ActionExpired
+                    };
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            "approval_decide",
+                            "hub_rejected",
+                            code,
+                        )
+                        .await
+                        .map_err(|e| ApiError::Internal(format!("reject ack failed: {e}")))?
+                }
+                Err(err) => {
+                    drop(commit_guard);
+                    tracing::warn!(decision_id = %did, "IM approval join error: {err}");
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            "approval_decide",
+                            "hub_join_error",
+                            NoticeCode::ActionExpired,
+                        )
+                        .await
+                        .map_err(|e| ApiError::Internal(format!("reject ack failed: {e}")))?
+                }
+            }
+        }
+        crate::live_turn::PendingInteractionCheck::ReadyApproval {
+            request_id,
+            decision,
+            ..
+        } => ch
+            .live_turns()
+            .commit_approval_interaction(bound, &ev, &request_id, decision)
+            .await
+            .map_err(|err| ApiError::Internal(format!("commit approval failed: {err}")))?,
+        crate::live_turn::PendingInteractionCheck::ReadyHumanInput {
+            request_id,
+            decision_id: Some(did),
+            outcome,
+            answers,
+            ..
+        } if ch.thread().is_some() => {
+            let thread = ch.thread().cloned().expect("checked is_some");
+            let action_label = match outcome {
+                steve_channel_api::HumanInputOutcome::Submitted => "human_input_submit",
+                _ => "human_input_cancel",
+            };
+            let Some(actor_user) = resolve_interaction_actor_user(ch, ws, conn, bound, &ev.actor)
+            else {
+                tracing::warn!(
+                    decision_id = %did,
+                    actor = %ev.actor.id,
+                    "IM human_input actor is not linked to a Hub workspace user; keeping pending prompt open"
+                );
+                metrics::counter!(
+                    "steve_channel_v2_decision_sync_total",
+                    "direction" => "im_to_hub",
+                    "kind" => "human_input",
+                    "result" => "unlinked_actor"
+                )
+                .increment(1);
+                return Ok(InboundV2Outcome::InteractionHandled(
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            action_label,
+                            "unlinked_actor",
+                            NoticeCode::ActionUnauthorized,
+                        )
+                        .await
+                        .map_err(|err| ApiError::Internal(format!("reject ack failed: {err}")))?,
+                ));
+            };
+            let Some(commit_guard) = ch.live_turns().try_begin_im_commit(
+                crate::live_turn::PendingDecisionKind::HumanInput,
+                &request_id,
+            ) else {
+                return Ok(InboundV2Outcome::InteractionHandled(
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            action_label,
+                            "expired",
+                            NoticeCode::ActionExpired,
+                        )
+                        .await
+                        .map_err(|err| ApiError::Internal(format!("reject ack failed: {err}")))?,
+                ));
+            };
+            let ws_owned = ws.to_owned();
+            let did_owned = did.clone();
+            let (choice, text) = format_human_input_answers(&answers);
+            let res = tokio::task::spawn_blocking(move || match outcome {
+                steve_channel_api::HumanInputOutcome::Submitted => {
+                    thread.resolve_decision(&ws_owned, &actor_user, &did_owned, &choice, &text)
+                }
+                _ => thread.dismiss_decision(&ws_owned, &actor_user, &did_owned),
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    metrics::counter!(
+                        "steve_channel_v2_decision_sync_total",
+                        "direction" => "im_to_hub",
+                        "kind" => "human_input",
+                        "result" => "ok"
+                    )
+                    .increment(1);
+                    let committed = ch
+                        .live_turns()
+                        .commit_human_input_interaction(bound, &ev, &request_id, outcome, answers)
+                        .await
+                        .map_err(|err| ApiError::Internal(format!("commit input failed: {err}")))?;
+                    commit_guard.mark_committed();
+                    committed
+                }
+                Ok(Err(err)) => {
+                    drop(commit_guard);
+                    tracing::warn!(
+                        decision_id = %did,
+                        "IM human_input callback rejected by Hub decision center (pending preserved): {err}"
+                    );
+                    metrics::counter!(
+                        "steve_channel_v2_decision_sync_total",
+                        "direction" => "im_to_hub",
+                        "kind" => "human_input",
+                        "result" => "error"
+                    )
+                    .increment(1);
+                    let current = ch.store().decisions().get(&did).ok().flatten();
+                    let still_open = current
+                        .as_ref()
+                        .is_some_and(|d| d.status == steve_types::DecisionStatus::Open);
+                    if let Some(settled) = current
+                        && !still_open
+                    {
+                        let hi_outcome = match settled.status {
+                            steve_types::DecisionStatus::Resolved => {
+                                steve_channel_api::HumanInputOutcome::Submitted
+                            }
+                            steve_types::DecisionStatus::Expired => {
+                                steve_channel_api::HumanInputOutcome::TimedOut
+                            }
+                            _ => steve_channel_api::HumanInputOutcome::Cancelled,
+                        };
+                        let _ = ch
+                            .live_turns()
+                            .settle_human_input_from_hub(bound, &settled.id, hi_outcome)
+                            .await;
+                    }
+                    let code = if still_open {
+                        NoticeCode::ActionUnauthorized
+                    } else {
+                        NoticeCode::ActionExpired
+                    };
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            action_label,
+                            "hub_rejected",
+                            code,
+                        )
+                        .await
+                        .map_err(|e| ApiError::Internal(format!("reject ack failed: {e}")))?
+                }
+                Err(err) => {
+                    drop(commit_guard);
+                    tracing::warn!(decision_id = %did, "IM human_input join error: {err}");
+                    ch.live_turns()
+                        .reject_pending_interaction(
+                            bound,
+                            &ev.interaction_id,
+                            action_label,
+                            "hub_join_error",
+                            NoticeCode::ActionExpired,
+                        )
+                        .await
+                        .map_err(|e| ApiError::Internal(format!("reject ack failed: {e}")))?
+                }
+            }
+        }
+        crate::live_turn::PendingInteractionCheck::ReadyHumanInput {
+            request_id,
+            outcome,
+            answers,
+            ..
+        } => ch
+            .live_turns()
+            .commit_human_input_interaction(bound, &ev, &request_id, outcome, answers)
+            .await
+            .map_err(|err| ApiError::Internal(format!("commit input failed: {err}")))?,
+    };
 
     match &handled {
         HandledInteraction::TurnStopped { turn_id, .. } => {
@@ -1413,134 +1762,6 @@ async fn handle_interaction_triggered(
                 ch.stop_conversation_space(ws, &space_id);
             }
         }
-        HandledInteraction::ApprovalDecided {
-            decision_id: Some(did),
-            decision,
-            ..
-        } => {
-            if let Some(thread) = ch.thread().cloned() {
-                if let Some(actor_user) =
-                    resolve_interaction_actor_user(ch, ws, conn, bound, &ev.actor)
-                    && let Ok(Some(dec)) = ch.store().decisions().get(did)
-                {
-                    let choice = pick_approval_choice(&dec, *decision);
-                    let ws_owned = ws.to_owned();
-                    let did_owned = did.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        thread.resolve_decision(&ws_owned, &actor_user, &did_owned, &choice, "")
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(())) => {
-                            metrics::counter!(
-                                "steve_channel_v2_decision_sync_total",
-                                "direction" => "im_to_hub",
-                                "kind" => "approval",
-                                "result" => "ok"
-                            )
-                            .increment(1);
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                decision_id = %did,
-                                "IM approval callback could not resolve Hub decision: {err}"
-                            );
-                            metrics::counter!(
-                                "steve_channel_v2_decision_sync_total",
-                                "direction" => "im_to_hub",
-                                "kind" => "approval",
-                                "result" => "error"
-                            )
-                            .increment(1);
-                        }
-                        Err(err) => {
-                            tracing::warn!(decision_id = %did, "IM approval join error: {err}");
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        decision_id = %did,
-                        actor = %ev.actor.id,
-                        "IM approval actor is not linked to a Hub workspace user; decision not settled"
-                    );
-                    metrics::counter!(
-                        "steve_channel_v2_decision_sync_total",
-                        "direction" => "im_to_hub",
-                        "kind" => "approval",
-                        "result" => "unlinked_actor"
-                    )
-                    .increment(1);
-                }
-            }
-        }
-        HandledInteraction::HumanInputResolved {
-            decision_id: Some(did),
-            outcome,
-            answers,
-            ..
-        } => {
-            if let Some(thread) = ch.thread().cloned() {
-                if let Some(actor_user) =
-                    resolve_interaction_actor_user(ch, ws, conn, bound, &ev.actor)
-                {
-                    let ws_owned = ws.to_owned();
-                    let did_owned = did.clone();
-                    let outcome = *outcome;
-                    let (choice, text) = format_human_input_answers(answers);
-                    let res = tokio::task::spawn_blocking(move || match outcome {
-                        steve_channel_api::HumanInputOutcome::Submitted => thread.resolve_decision(
-                            &ws_owned,
-                            &actor_user,
-                            &did_owned,
-                            &choice,
-                            &text,
-                        ),
-                        _ => thread.dismiss_decision(&ws_owned, &actor_user, &did_owned),
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(())) => {
-                            metrics::counter!(
-                                "steve_channel_v2_decision_sync_total",
-                                "direction" => "im_to_hub",
-                                "kind" => "human_input",
-                                "result" => "ok"
-                            )
-                            .increment(1);
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                decision_id = %did,
-                                "IM human_input callback could not settle Hub decision: {err}"
-                            );
-                            metrics::counter!(
-                                "steve_channel_v2_decision_sync_total",
-                                "direction" => "im_to_hub",
-                                "kind" => "human_input",
-                                "result" => "error"
-                            )
-                            .increment(1);
-                        }
-                        Err(err) => {
-                            tracing::warn!(decision_id = %did, "IM human_input join error: {err}");
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        decision_id = %did,
-                        actor = %ev.actor.id,
-                        "IM human_input actor is not linked to a Hub workspace user; decision not settled"
-                    );
-                    metrics::counter!(
-                        "steve_channel_v2_decision_sync_total",
-                        "direction" => "im_to_hub",
-                        "kind" => "human_input",
-                        "result" => "unlinked_actor"
-                    )
-                    .increment(1);
-                }
-            }
-        }
         HandledInteraction::NotLiveTurnAction => {
             // Fail-closed: unknown card action never hangs the native IM button spinner.
             let _ = bound
@@ -1555,12 +1776,8 @@ async fn handle_interaction_triggered(
                 .await;
         }
         HandledInteraction::Rejected { .. }
-        | HandledInteraction::ApprovalDecided {
-            decision_id: None, ..
-        }
-        | HandledInteraction::HumanInputResolved {
-            decision_id: None, ..
-        } => {}
+        | HandledInteraction::ApprovalDecided { .. }
+        | HandledInteraction::HumanInputResolved { .. } => {}
     }
 
     Ok(InboundV2Outcome::InteractionHandled(handled))

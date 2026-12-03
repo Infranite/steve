@@ -63,6 +63,48 @@ pub const SUPPORTS_REVOKE: &str = "supports_revoke";
 
 /// Non-IM profile id for multi-domain workspace connector operations (`ops.manifest` / `ops.call`).
 const WORKSPACE_OPS_PROFILE: &str = "workspace_ops.v1";
+/// Maximum length accepted for connector manifest identifiers and capability/profile keys.
+const MAX_MANIFEST_ID_LEN: usize = 64;
+/// Idempotency deduplication window advertised for outbound `channel.v2` sends (24 hours).
+const SEND_DEDUP_WINDOW_SECS: u64 = 24 * 3600;
+
+/// Typed read/write classification for profile methods and capability keys (no suffix guessing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileAccess {
+    Read,
+    Write,
+}
+
+/// Explicit typed classification for known capability keys; unknown capabilities fail closed as
+/// [`ProfileAccess::Write`].
+fn capability_access(cap: &str) -> ProfileAccess {
+    match cap {
+        "cal.read" | "calendar.read" | "docs.read" | "sheets.read" | "tasks.read"
+        | "approval.read" | "minutes.read" | "mail.read" | "directory.read" | "repo.read"
+        | "channel.read" | "msg.receive" => ProfileAccess::Read,
+        _ => ProfileAccess::Write,
+    }
+}
+
+/// Explicit typed read/write table for declared profile RPC methods; unknown `(profile, method)`
+/// pairs fail closed as [`ProfileAccess::Write`] so mutating methods can never bypass write gates.
+fn profile_method_access(profile: &str, method: &str) -> ProfileAccess {
+    match (profile, method) {
+        (
+            "calendar.v1",
+            "cal.calendars.list"
+            | "cal.events.changes"
+            | "cal.events.list"
+            | "cal.events.get"
+            | "cal.events.instances"
+            | "cal.freebusy"
+            | "cal.freebusy.query"
+            | "calendars.list",
+        )
+        | (WORKSPACE_OPS_PROFILE, "ops.manifest") => ProfileAccess::Read,
+        _ => ProfileAccess::Write,
+    }
+}
 
 /// Last service-reported policy, for display only. Authorization always checks the live session.
 pub(crate) const WRITE_POLICY: &str = "write_policy";
@@ -282,9 +324,32 @@ impl ExtWs {
             .filter(|id| wire::valid_plugin_id(id))
             .unwrap_or_else(|| self.adapter())
             .to_owned();
-        let driver = WireChannelDriver::connect(&transport, plugin_label, self.timing)
-            .await
-            .map_err(classify_open_channel_err)?;
+        let enabled_caps: Vec<steve_channel_api::CapabilityKey> = {
+            let hub_caps = cx
+                .connections()
+                .modules()
+                .store
+                .read(|r| {
+                    Ok::<_, steve_store::StoreError>(
+                        steve_store::Connections(r)
+                            .get(cx.id())?
+                            .map(|row| row.caps)
+                            .unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default();
+            crate::v2_session::enabled_capabilities_from_connection_caps(&hub_caps)
+                .into_iter()
+                .collect()
+        };
+        let driver = WireChannelDriver::connect_with_capabilities(
+            &transport,
+            plugin_label,
+            enabled_caps,
+            self.timing,
+        )
+        .await
+        .map_err(classify_open_channel_err)?;
         let hello = driver.handshake();
         if let Err(e) = self.require_account_mode(hello.account_mode) {
             driver.close();
@@ -571,7 +636,7 @@ fn sanitize_manifest_id(raw: &str) -> String {
                 '_'
             }
         })
-        .take(64)
+        .take(MAX_MANIFEST_ID_LEN)
         .collect();
     if out.is_empty() {
         out.push_str("channel_v2");
@@ -581,7 +646,7 @@ fn sanitize_manifest_id(raw: &str) -> String {
 
 fn key_ok(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 64
+        && s.len() <= MAX_MANIFEST_ID_LEN
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
@@ -691,7 +756,8 @@ fn resource_area(resource: &str) -> Option<&'static str> {
         "approval" | "approvals" => Some("approval"),
         "minutes" | "meeting" | "meetings" | "okr" => Some("minutes"),
         "mail" | "email" | "mailbox" => Some("mail"),
-        "contact" | "contacts" | "directory" | "user" | "department" | "org" => Some("directory"),
+        "contact" | "contacts" | "directory" | "user" | "person" | "team" | "department"
+        | "org" => Some("directory"),
         "repo" | "repository" | "pull_request" => Some("repo"),
         "chat" | "message" | "channel" => Some("channel"),
         _ => None,
@@ -946,10 +1012,12 @@ impl ConnectionProvider for ExtWs {
                         .with_note(&steve_i18n::t!("channels.text.ext_channel_note")),
                     CapSpec::supported("send_as_you", &["msg.send_as_user"])
                         .with_note(&steve_i18n::t!("channels.text.ext_send_note")),
+                    CapSpec::supported("directory", &["directory.read"]),
                 ],
                 Identity::Bot => vec![
                     CapSpec::supported("channel", &["msg.receive", "msg.send"])
                         .with_note("以机器人的身份接收、发送和回复消息"),
+                    CapSpec::supported("directory", &["directory.read"]),
                 ],
             },
         }
@@ -972,7 +1040,13 @@ impl ConnectionProvider for ExtWs {
             Vec::new()
         };
         for spec in derived {
-            if !specs.iter().any(|existing| existing.area == spec.area) {
+            if let Some(existing) = specs.iter_mut().find(|existing| existing.area == spec.area) {
+                for cap in spec.caps {
+                    if !existing.caps.iter().any(|c| c == &cap) {
+                        existing.caps.push(cap);
+                    }
+                }
+            } else {
                 specs.push(spec);
             }
         }
@@ -1020,7 +1094,7 @@ impl ConnectionProvider for ExtWs {
                                 live_caps.push(cap.clone());
                             }
                         }
-                    } else if cap.ends_with(".write") {
+                    } else if capability_access(cap) == ProfileAccess::Write {
                         if write_allowed {
                             any_allowed = true;
                             if write_enabled {
@@ -1333,24 +1407,35 @@ impl ExtWs {
             OutboundBody::Blocks(blocks)
         };
 
-        let resolved_space_kind = cx
-            .connections()
-            .modules()
-            .store
-            .read(|r| steve_store::channel_spaces::rows::by_chat(r, cx.ws(), space_id.as_str()))
+        let store = &cx.connections().modules().store;
+        let hub_space = store
+            .read(|r| crate::spaces::find_as(r, cx.ws(), cx.id(), space_id.as_str(), None))
             .ok()
-            .and_then(|rows| {
-                rows.into_iter()
-                    .find(|s| s.connection_id == cx.id())
-                    .or_else(|| None)
-            })
-            .map_or(V2SpaceKind::Group, |s| {
-                if s.kind == "dm" {
-                    V2SpaceKind::Direct
-                } else {
-                    V2SpaceKind::Group
-                }
-            });
+            .flatten();
+        let resolved_space_kind = hub_space.as_ref().map_or(V2SpaceKind::Group, |s| {
+            crate::conversations::v2_space_kind(&s.kind)
+        });
+
+        if let Some(space) = hub_space.as_ref() {
+            let requirement = match self.identity {
+                Identity::Bot => outbound_v2::WriteGateRequirement::BotOnly,
+                Identity::Self_ => outbound_v2::WriteGateRequirement::MatchingHubMode,
+            };
+            outbound_v2::enforce_write_gate(
+                outbound_v2::WriteGatePath::SendIntent,
+                store,
+                &bound,
+                &outbound_v2::WriteGateCx {
+                    ws: cx.ws(),
+                    connection_id: cx.id(),
+                    hub_space_id: &space.id,
+                    now_ms: steve_store::now(),
+                    requirement,
+                    text: Some(&content.text),
+                },
+            )
+            .map_err(map_write_err)?;
+        }
 
         let intent = OutboundIntent {
             space_id,
@@ -1414,7 +1499,11 @@ impl ActAsUser for ExtWs {
     }
 
     fn send_dedup(&self) -> Option<Duration> {
-        Some(Duration::from_secs(24 * 3600))
+        Some(Duration::from_secs(SEND_DEDUP_WINDOW_SECS))
+    }
+
+    fn bind_drivers(&self, drivers: &crate::drivers::DriverRegistry) {
+        let _ = self.drivers.set(drivers.clone());
     }
 
     async fn send(
@@ -1855,46 +1944,45 @@ impl crate::connector::ConnectorTools for ExtWs {
                 "profile {profile} declares no authorized capability"
             ));
         }
-        let is_read_method = matches!(
-            method.rsplit('.').next(),
-            Some("list" | "get" | "read" | "instances" | "search" | "query" | "freebusy")
-        );
-        if is_read_method {
-            let read_caps: Vec<&str> = decl
-                .caps
-                .iter()
-                .map(String::as_str)
-                .filter(|c| c.ends_with(".read"))
-                .collect();
-            let required = if read_caps.is_empty() {
-                decl.caps.iter().map(String::as_str).collect()
-            } else {
-                read_caps
-            };
-            for cap in required {
-                cx.connections()
-                    .cx_for(cx.ws(), cx.id(), Some(cap))
-                    .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+        match profile_method_access(profile, method) {
+            ProfileAccess::Read => {
+                let read_caps: Vec<&str> = decl
+                    .caps
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|c| capability_access(c) == ProfileAccess::Read)
+                    .collect();
+                let required = if read_caps.is_empty() {
+                    decl.caps.iter().map(String::as_str).collect()
+                } else {
+                    read_caps
+                };
+                for cap in required {
+                    cx.connections()
+                        .cx_for(cx.ws(), cx.id(), Some(cap))
+                        .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+                }
             }
-        } else {
-            let write_caps: Vec<&str> = decl
-                .caps
-                .iter()
-                .map(String::as_str)
-                .filter(|c| !c.ends_with(".read"))
-                .collect();
-            if write_caps.is_empty() {
-                return Err(format!(
-                    "profile {profile} does not declare a write capability for method {method}"
-                ));
+            ProfileAccess::Write => {
+                let write_caps: Vec<&str> = decl
+                    .caps
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|c| capability_access(c) == ProfileAccess::Write)
+                    .collect();
+                if write_caps.is_empty() {
+                    return Err(format!(
+                        "profile {profile} does not declare a write capability for method {method}"
+                    ));
+                }
+                for cap in write_caps {
+                    cx.connections()
+                        .cx_for(cx.ws(), cx.id(), Some(cap))
+                        .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+                }
+                self.hub_writable(cx).map_err(|e| e.to_string())?;
+                check_writable(&hello).map_err(|e| e.to_string())?;
             }
-            for cap in write_caps {
-                cx.connections()
-                    .cx_for(cx.ws(), cx.id(), Some(cap))
-                    .map_err(|e| format!("Hub capability {cap}: {e}"))?;
-            }
-            self.hub_writable(cx).map_err(|e| e.to_string())?;
-            check_writable(&hello).map_err(|e| e.to_string())?;
         }
         let raw_args = RawJson::from_str(
             &serde_json::to_string(&args).map_err(|e| format!("encode args: {e}"))?,
@@ -1993,7 +2081,12 @@ impl ChannelAdapter for ExtWs {
         let realm = hello.realm.as_str();
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
-        let mut complete = true;
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // `chat_members.v1` semantics: intermediate pages carry `next_page_token: Some(..)` and
+        // `complete: false`; completeness is established ONLY on the terminal page (`next_page_token`
+        // absent/empty) via that page's `page.complete`. Any error, repeating cursor, or page cap
+        // hit fails closed (`complete = false`).
+        let mut complete = false;
         for page_idx in 0..MEMBER_MAX_PAGES {
             let page = u
                 .driver
@@ -2004,7 +2097,6 @@ impl ChannelAdapter for ExtWs {
                 })
                 .await
                 .map_err(map_channel_err)?;
-            complete &= page.complete;
             for m in page.members {
                 let sender = inbound_v2::principal_to_sender(SYSTEM, realm, &m.principal);
                 out.push(MemberInfo {
@@ -2018,17 +2110,25 @@ impl ChannelAdapter for ExtWs {
                     external: sender.external,
                 });
             }
-            match page.next_page_token {
-                Some(tok) if !tok.is_empty() => {
-                    if Some(&tok) == page_token.as_ref() || page_idx + 1 >= MEMBER_MAX_PAGES {
+            match page
+                .next_page_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                Some(tok) => {
+                    if !seen_tokens.insert(tok.to_owned()) || page_idx + 1 >= MEMBER_MAX_PAGES {
                         // Repeating cursor or hit MEMBER_MAX_PAGES cap with more pages remaining:
                         // fail closed so audience evaluation never assumes completeness.
                         complete = false;
                         break;
                     }
-                    page_token = Some(tok);
+                    page_token = Some(tok.to_owned());
                 }
-                _ => break,
+                None => {
+                    complete = page.complete;
+                    break;
+                }
             }
         }
         Ok(crate::channel::MemberSnapshot {
@@ -2038,7 +2138,7 @@ impl ChannelAdapter for ExtWs {
     }
 
     fn send_dedup(&self) -> Option<Duration> {
-        Some(Duration::from_secs(24 * 3600))
+        Some(Duration::from_secs(SEND_DEDUP_WINDOW_SECS))
     }
 
     async fn send_message(
@@ -2357,15 +2457,21 @@ mod tests {
         });
         let integ = ext.integration_for(&cfg);
         let areas: Vec<&str> = integ.capabilities.iter().map(|c| c.area.as_str()).collect();
-        assert_eq!(areas, ["channel", "send_as_you"]);
+        assert_eq!(areas, ["channel", "send_as_you", "directory"]);
         let states = ext.connection_capabilities(
             &integ,
-            &["msg.receive".into()],
-            &["msg.receive".into(), "msg.send_as_user".into()],
+            &["msg.receive".into(), "directory.read".into()],
+            &[
+                "msg.receive".into(),
+                "msg.send_as_user".into(),
+                "directory.read".into(),
+            ],
             &cfg,
         );
         assert_eq!(states[0].state, "on");
         assert_eq!(states[1].state, "off");
+        assert_eq!(states[2].state, "on");
+        assert_eq!(states[2].caps, vec!["directory.read"]);
     }
 
     #[test]
@@ -2400,6 +2506,71 @@ mod tests {
         });
         let integ = ext.integration_for(&cfg);
         let areas: Vec<&str> = integ.capabilities.iter().map(|c| c.area.as_str()).collect();
-        assert_eq!(areas, ["channel", "send_as_you", "calendar", "docs"]);
+        assert_eq!(
+            areas,
+            ["channel", "send_as_you", "directory", "calendar", "docs"]
+        );
+    }
+
+    #[test]
+    fn r2_s3_and_r2_s7_resource_area_directory_merge_and_typed_profile_method_access() {
+        assert_eq!(resource_area("person"), Some("directory"));
+        assert_eq!(resource_area("team"), Some("directory"));
+
+        let ext = ExtWs::new();
+        let cfg = json!({
+            "channel_messaging": true,
+            "connector": {
+                "version": 2,
+                "id": "dir-merged",
+                "operations": [
+                    {
+                        "name": "update_person",
+                        "description": "Update directory person",
+                        "capability": "write",
+                        "bindings": { "id": "reference" },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "id": { "type": "string" } },
+                            "required": ["id"],
+                            "additionalProperties": false
+                        },
+                        "annotations": {
+                            "readOnlyHint": false,
+                            "steve": { "resources": ["person", "team"] }
+                        }
+                    }
+                ]
+            }
+        });
+        let integ = ext.integration_for(&cfg);
+        let dir_spec = integ
+            .capabilities
+            .iter()
+            .find(|c| c.area == "directory")
+            .expect("directory spec");
+        assert_eq!(dir_spec.caps, vec!["directory.read", "directory.write"]);
+
+        // Typed read/write table fails closed as Write on unknown/mutating suffixes.
+        assert_eq!(
+            profile_method_access("calendar.v1", "cal.events.list"),
+            ProfileAccess::Read
+        );
+        assert_eq!(
+            profile_method_access(WORKSPACE_OPS_PROFILE, "ops.manifest"),
+            ProfileAccess::Read
+        );
+        assert_eq!(
+            profile_method_access("calendar.v1", "cal.events.create.list"),
+            ProfileAccess::Write
+        );
+        assert_eq!(
+            profile_method_access("calendar.v1", "cal.events.delete"),
+            ProfileAccess::Write
+        );
+        assert_eq!(
+            profile_method_access("unknown.v1", "anything.get"),
+            ProfileAccess::Write
+        );
     }
 }

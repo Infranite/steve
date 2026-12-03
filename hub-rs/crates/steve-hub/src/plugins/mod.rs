@@ -1406,25 +1406,38 @@ impl Plugins {
                     "plugin upgrade failed readiness; rolling back automatically"
                 );
                 self.revert_provisioned_companions(newly_provisioned).await;
-                if let Err((_, restore_err)) = self
-                    .restart_companions_for_version(
-                        store,
-                        plugin,
-                        &prev_ver.version,
-                        &active,
-                        self.0.upgrade_ready_within,
-                        None,
-                    )
-                    .await
-                {
+                let prev_supported = prev_ver
+                    .version
+                    .unsupported(&orig_prev.current.plugin.kind, self.hub_version())
+                    .is_none();
+                if prev_supported {
+                    if let Err((_, restore_err)) = self
+                        .restart_companions_for_version(
+                            store,
+                            plugin,
+                            &prev_ver.version,
+                            &active,
+                            self.0.upgrade_ready_within,
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            store,
+                            plugin,
+                            "previous companion did not recover during auto-rollback: {restore_err}"
+                        );
+                    }
+                    for i in &active {
+                        self.0.runner.restart(self.spec(i)).await;
+                    }
+                } else {
                     tracing::warn!(
                         store,
                         plugin,
-                        "previous companion did not recover during auto-rollback: {restore_err}"
+                        from = %prev_version_str,
+                        "previous plugin version is unsupported by this Hub; leaving instances stopped after auto-rollback"
                     );
-                }
-                for i in &active {
-                    self.0.runner.restart(self.spec(i)).await;
                 }
                 let keep_cur = Some(orig_prev.current.version.version.as_str());
                 let keep_prev = orig_prev
@@ -1480,20 +1493,29 @@ impl Plugins {
                     .map_err(Refused::from)
             }) {
                 self.revert_provisioned_companions(newly_provisioned).await;
-                if let Some(orig_prev) = previous.as_ref() {
-                    let _ = self
-                        .restart_companions_for_version(
-                            store,
-                            plugin,
-                            &orig_prev.current.version,
-                            &active,
-                            self.0.upgrade_ready_within,
-                            None,
-                        )
-                        .await;
-                }
-                for i in &active {
-                    self.0.runner.restart(self.spec(i)).await;
+                let prev_supported = previous.as_ref().is_some_and(|orig_prev| {
+                    orig_prev
+                        .current
+                        .version
+                        .unsupported(&orig_prev.current.plugin.kind, self.hub_version())
+                        .is_none()
+                });
+                if prev_supported {
+                    if let Some(orig_prev) = previous.as_ref() {
+                        let _ = self
+                            .restart_companions_for_version(
+                                store,
+                                plugin,
+                                &orig_prev.current.version,
+                                &active,
+                                self.0.upgrade_ready_within,
+                                None,
+                            )
+                            .await;
+                    }
+                    for i in &active {
+                        self.0.runner.restart(self.spec(i)).await;
+                    }
                 }
                 return Err(e);
             }
@@ -2773,6 +2795,14 @@ impl Plugins {
         let done = self
             .installed(store, plugin)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+        if done
+            .current
+            .version
+            .unsupported(&done.current.plugin.kind, self.hub_version())
+            .is_some()
+        {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
         let comp = done
             .current
             .version
@@ -3100,11 +3130,11 @@ impl Plugins {
         let cred_item = self
             .0
             .store
-            .read(|r| steve_store::connections::lifecycle::get(r, conn_id))
+            .read(|r| steve_store::Connections(r).get(conn_id))
             .ok()
             .flatten()
-            .filter(|rc| rc.ws == cur.ws)
-            .and_then(|rc| rc.credential);
+            .filter(|rc| rc.workspace_id == cur.ws)
+            .and_then(|rc| rc.credential_item);
         if let Some(item_id) = cred_item {
             let sock_key = steve_channels::adapters::ext_ws::SOCK;
             let update_res = self
@@ -4530,17 +4560,16 @@ mod socket_fallback_tests {
             steve_store::Store::open(home.path().join("steve.sqlite3"), steve_store::NoPublisher)
                 .unwrap();
         store.ensure_workspace().unwrap();
-        store
-            .write(|w| -> steve_store::Result<()> {
-                steve_store::testkit::sqlite_writer(w).execute_batch(
-                    "INSERT INTO users (id, workspace_id, subject, name, email, role, created) \
-                     VALUES ('u1', 'default', 'u1', 'Owner', 'u1@example.test', 'owner', 1); \
-                     INSERT INTO workspace_members (workspace_id, user_id, role, created) \
-                     VALUES ('default', 'u1', 'owner', 1);",
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        steve_store::testkit::hub::seed_workspace_user(
+            &store,
+            "default",
+            "u1",
+            "u1",
+            "Owner",
+            "u1@example.test",
+            "owner",
+        )
+        .unwrap();
         let vault = steve_modules::vault::Vault::new(
             store.clone(),
             Arc::new(FileKeyStore::open(home.path().join("vault-keys")).unwrap()),

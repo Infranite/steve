@@ -1,27 +1,18 @@
 /* Pure resolution logic for group, DM, and self-chat avatars so space cards, IM list rows,
  * and IM conversation headers share identical precedence and strict same-origin URL hygiene. */
-import { avatarSrc, hasUploadedAvatar } from "@/actor"
+import {
+  MAX_AVATAR_URL_CHARS,
+  avatarSrc,
+  hasUploadedAvatar,
+  isValidPathSegmentId,
+} from "@/actor"
 
-export const MAX_SPACE_AVATAR_URL_CHARS = 2048
+export const MAX_SPACE_AVATAR_URL_CHARS = MAX_AVATAR_URL_CHARS
 
 const SPACE_AVATAR_PREFIX = "/api/spaces/"
 const SPACE_AVATAR_SUFFIX = "/avatar"
 const PARTY_AVATAR_PREFIX = "/api/parties/"
 const PARTY_AVATAR_SUFFIX = "/avatar"
-
-/** Exact mirror of Rust's `steve_channel_api::is_valid_path_segment_id` without regexes. */
-function isValidPathSegmentId(segment: string): boolean {
-  if (!segment || segment === "." || segment === "..") return false
-  for (let i = 0; i < segment.length; i++) {
-    const code = segment.charCodeAt(i)
-    const isDigit = code >= 0x30 && code <= 0x39
-    const isUpper = code >= 0x41 && code <= 0x5a
-    const isLower = code >= 0x61 && code <= 0x7a
-    const isPunct = code === 0x2e || code === 0x5f || code === 0x2d // '.', '_', '-'
-    if (!isDigit && !isUpper && !isLower && !isPunct) return false
-  }
-  return true
-}
 
 function parseHubAvatarRoute(raw: unknown, prefix: string, suffix: string): string | undefined {
   if (typeof raw !== "string") return undefined

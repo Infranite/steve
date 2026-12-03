@@ -350,8 +350,8 @@ impl Enriching<'_, '_> {
                     let proposed = super::identify::propose_if_me(
                         tx,
                         ws,
-                        &party.id,
                         &op.id,
+                        &party.id,
                         &acc.id,
                         e.name.as_deref(),
                         &candidate_handles,

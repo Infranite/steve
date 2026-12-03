@@ -56,6 +56,10 @@ pub const PROACTIVE_DRAIN_MAX_SLEEP: Duration = Duration::from_secs(60);
 /// after temporary rate limiting or outbox capacity saturation).
 pub const PROACTIVE_PENDING_TERMINAL_SCAN_LIMIT: u64 = 64;
 
+/// Minimum choice count required to render structured radio/button options on an IM human-input form;
+/// fewer options collapse to free-text input.
+const MIN_STRUCTURED_INPUT_OPTIONS: usize = 2;
+
 /// Model/tool-facing input for admitting a proactive completion/attention notification.
 ///
 /// Deliberately contains ZERO remote chat, user, or message identifiers — destination is resolved
@@ -913,6 +917,92 @@ pub const DEFAULT_HUMAN_INPUT_TIMEOUT_SECS: u32 = 900;
 /// Maximum selectable options forwarded into one IM human-input form question.
 const MAX_HUMAN_INPUT_PROMPT_OPTIONS: usize = 8;
 
+/// Parses structured `tool_call` option strings (`"<code>|<label>|<kind>"`, `"<code>|<label>"`, or
+/// `"<code>"`) into `(code, kind)` pairs without keyword or label heuristics.
+pub(crate) fn parse_tool_call_options(options: &[String]) -> Vec<(&str, &str)> {
+    options
+        .iter()
+        .filter_map(|o| {
+            let mut parts = o.split('|');
+            let code = parts.next()?.trim();
+            if code.is_empty() {
+                return None;
+            }
+            let kind = parts
+                .nth(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(code);
+            Some((code, kind))
+        })
+        .collect()
+}
+
+/// Resolves the typed IM [`ApprovalOutcome`] from a settled Hub [`Decision`] using `steve-core`'s
+/// exact structured result contracts (never guessing untyped strings and never defaulting unknown
+/// results to `Approved`).
+pub(crate) fn resolve_hub_approval_outcome(decision: &steve_store::Decision) -> ApprovalOutcome {
+    match decision.status {
+        DecisionStatus::Dismissed | DecisionStatus::Expired | DecisionStatus::Superseded => {
+            return ApprovalOutcome::Cancelled;
+        }
+        DecisionStatus::Open => return ApprovalOutcome::Cancelled,
+        DecisionStatus::Resolved => {}
+    }
+    if decision
+        .result
+        .get("dismissed")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return ApprovalOutcome::Cancelled;
+    }
+    match decision.subject_type.as_str() {
+        "action" => match decision
+            .result
+            .get("approved")
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(true) => ApprovalOutcome::Approved,
+            Some(false) => ApprovalOutcome::Denied,
+            None => ApprovalOutcome::Cancelled,
+        },
+        "tool_call" => match decision.result.get("optionId") {
+            Some(serde_json::Value::Null) => ApprovalOutcome::Denied,
+            Some(serde_json::Value::String(opt_id)) => {
+                let parsed = parse_tool_call_options(&decision.options);
+                let opt_kind = parsed
+                    .into_iter()
+                    .find(|(code, _)| *code == opt_id.as_str())
+                    .map(|(_, kind)| kind);
+                match opt_kind {
+                    Some("allow_once" | "allow_always") => ApprovalOutcome::Approved,
+                    Some("reject_once" | "reject_always" | "reject") => ApprovalOutcome::Denied,
+                    _ => ApprovalOutcome::Cancelled,
+                }
+            }
+            _ => ApprovalOutcome::Cancelled,
+        },
+        _ => match decision
+            .result
+            .get("approved")
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(true) => ApprovalOutcome::Approved,
+            Some(false) => ApprovalOutcome::Denied,
+            None => match decision
+                .result
+                .get("choice")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("yes") => ApprovalOutcome::Approved,
+                Some("no") => ApprovalOutcome::Denied,
+                _ => ApprovalOutcome::Cancelled,
+            },
+        },
+    }
+}
+
 /// Handles a Hub [`WorkEvent::Decision`] for `channel.v2` Bot turns and bound tasks:
 /// - When a `Decision` settles (`Resolved` / `Dismissed` / `Expired`) from Web/API/timeout,
 ///   patches any pending IM approval or human-input card in place;
@@ -941,27 +1031,14 @@ pub async fn handle_decision_event(
             return Ok(false);
         };
         let settled = match kind {
-            "approval" => {
-                let outcome = match decision.status {
-                    DecisionStatus::Resolved => {
-                        let choice = decision.result["choice"].as_str().unwrap_or("");
-                        if matches!(choice, "no" | "deny" | "reject" | "reject_once") {
-                            ApprovalOutcome::Denied
-                        } else {
-                            ApprovalOutcome::Approved
-                        }
-                    }
-                    DecisionStatus::Dismissed
-                    | DecisionStatus::Expired
-                    | DecisionStatus::Superseded => ApprovalOutcome::Cancelled,
-                    DecisionStatus::Open => unreachable!(),
-                };
+            crate::live_turn::PendingDecisionKind::Approval => {
+                let outcome = resolve_hub_approval_outcome(&decision);
                 ch.live_turns()
                     .settle_approval_from_hub(&bound, &decision.id, outcome)
                     .await
                     .is_ok()
             }
-            "human_input" => {
+            crate::live_turn::PendingDecisionKind::HumanInput => {
                 let outcome = match decision.status {
                     DecisionStatus::Resolved => HumanInputOutcome::Submitted,
                     DecisionStatus::Dismissed | DecisionStatus::Superseded => {
@@ -975,12 +1052,11 @@ pub async fn handle_decision_event(
                     .await
                     .is_ok()
             }
-            _ => false,
         };
         metrics::counter!(
             "steve_channel_v2_decision_sync_total",
             "direction" => "hub_to_im",
-            "kind" => kind,
+            "kind" => kind.as_label(),
             "result" => if settled { "ok" } else { "error" }
         )
         .increment(1);
@@ -1198,7 +1274,7 @@ pub async fn handle_decision_event(
             description: None,
         })
         .collect();
-    if options.len() < 2 {
+    if options.len() < MIN_STRUCTURED_INPUT_OPTIONS {
         options.clear();
     }
     let prompt_text = if decision.question.trim().is_empty() {

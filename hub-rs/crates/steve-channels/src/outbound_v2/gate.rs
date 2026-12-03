@@ -33,6 +33,7 @@ pub enum WriteGatePath {
     EditIntent,
     Reaction,
     LiveTurnOpen,
+    LiveTurnEvent,
     LiveTurnClose,
     LiveTurnPrompt,
     ProactiveOutbox,
@@ -46,12 +47,46 @@ impl WriteGatePath {
             Self::EditIntent => "edit_intent",
             Self::Reaction => "reaction",
             Self::LiveTurnOpen => "live_turn_open",
+            Self::LiveTurnEvent => "live_turn_event",
             Self::LiveTurnClose => "live_turn_close",
             Self::LiveTurnPrompt => "live_turn_prompt",
             Self::ProactiveOutbox => "proactive_outbox",
             Self::ThreadAppend => "thread_append",
         }
     }
+
+    /// Returns `true` for autonomous/automated outbound paths that must also respect `Attention::Quiet`,
+    /// `space_settings.muted`, and `ReplyAsYou::Record` ("只记录").
+    pub const fn is_automated(self) -> bool {
+        matches!(
+            self,
+            Self::LiveTurnOpen
+                | Self::LiveTurnEvent
+                | Self::LiveTurnPrompt
+                | Self::ProactiveOutbox
+                | Self::ThreadAppend
+        )
+    }
+}
+
+/// Evaluates whether `space` is strictly verified as [`disclosure::AudienceScope::Private`]
+/// (owner-only audience). Fails closed (`Ok(false)`) whenever the sending account or workspace
+/// owner cannot be resolved.
+pub fn is_space_private_audience(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    connection_id: &str,
+    space: &spaces::SpaceRow,
+    now_ms: i64,
+) -> steve_store::Result<bool> {
+    let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
+        return Ok(false);
+    };
+    let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
+        return Ok(false);
+    };
+    let eval = disclosure::evaluate_space_audience(r, space, &account, &owner, now_ms)?;
+    Ok(eval.scope == disclosure::AudienceScope::Private)
 }
 
 /// Account mode requirement enforced against BOTH the Hub connection record and driver handshake.
@@ -307,40 +342,76 @@ pub fn enforce_write_gate(
                         write_forbidden(format!("channel write blocked: {why}")),
                     )));
                 }
-                let attention = match spaces::attention(r, cx.hub_space_id) {
-                    Ok(a) => a,
-                    Err(err) => {
-                        return Ok(Err((
-                            "space_settings_error",
-                            write_forbidden(format!("space attention lookup failed: {err}")),
-                        )));
-                    }
-                };
+                let settings_row =
+                    steve_store::channel_spaces::preferences::settings(r, cx.hub_space_id)?;
+                let attention = settings_row
+                    .as_ref()
+                    .and_then(|s| s.attention.as_deref())
+                    .and_then(Attention::parse)
+                    .unwrap_or(Attention::Realtime);
+                let muted = settings_row.as_ref().is_some_and(|s| s.muted);
+                let reply_as_you = settings_row
+                    .as_ref()
+                    .and_then(|s| s.reply_as_you.as_deref())
+                    .and_then(ReplyAsYou::parse)
+                    .unwrap_or_default();
+
                 if attention == Attention::Blocked {
                     return Ok(Err((
                         "space_attention_blocked",
                         write_forbidden("target space attention is blocked"),
                     )));
                 }
-                if cx.requirement == WriteGateRequirement::DelegatedUserProxy {
-                    let ray = match spaces::reply_as_you(r, cx.hub_space_id) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            return Ok(Err((
-                                "space_settings_error",
-                                write_forbidden(format!("reply_as_you lookup failed: {err}")),
-                            )));
-                        }
-                    };
-                    if ray == ReplyAsYou::Off {
+                if path.is_automated() && attention == Attention::Quiet {
+                    return Ok(Err((
+                        "space_attention_quiet",
+                        write_forbidden("target space attention is quiet, refusing automated write"),
+                    )));
+                }
+                if path.is_automated() && muted {
+                    return Ok(Err((
+                        "space_muted",
+                        write_forbidden("target space is muted (record-only), refusing automated write"),
+                    )));
+                }
+                if hub_mode == Mode::Own {
+                    if reply_as_you == ReplyAsYou::Off {
                         return Ok(Err((
                             "reply_as_you_off",
-                            write_forbidden("reply_as_you is disabled for target space"),
+                            write_forbidden("reply_as_you is off for target space"),
+                        )));
+                    }
+                    if reply_as_you == ReplyAsYou::Record
+                        && (path.is_automated()
+                            || cx.requirement == WriteGateRequirement::DelegatedUserProxy)
+                    {
+                        return Ok(Err((
+                            "reply_as_you_record",
+                            write_forbidden(
+                                "reply_as_you is record-only for target space, refusing automated/proxy write",
+                            ),
                         )));
                     }
                 }
 
-                // 5. Audience-aware deterministic Disclosure check on outbound body text.
+                // 5. Bot live streaming turns (`LiveTurnOpen` / `LiveTurnEvent`) push unreviewed
+                //    thinking, tool activity, and draft tokens in real time, so they are restricted
+                //    strictly to verified `AudienceScope::Private` (owner-only) spaces. Non-private
+                //    spaces must deliver only after full terminal `#807` Disclosure review.
+                if matches!(
+                    path,
+                    WriteGatePath::LiveTurnOpen | WriteGatePath::LiveTurnEvent
+                ) && !is_space_private_audience(r, cx.ws, cx.connection_id, &space, cx.now_ms)?
+                {
+                    return Ok(Err((
+                        "live_turn_non_private_audience",
+                        write_forbidden(
+                            "Bot live streaming cards require a strictly verified owner-only Private audience",
+                        ),
+                    )));
+                }
+
+                // 6. Audience-aware deterministic Disclosure check on outbound body text.
                 if let Some(text) = cx.text
                     && let Some(leaks) = disclosure::check_v2_outbound_text(
                         r,

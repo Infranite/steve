@@ -341,7 +341,8 @@ impl ExtWsHook {
             Err(V2SessionError::AuthRevoked { .. }) => End::Auth(ProviderError::Auth(
                 steve_i18n::t!("channels.ext_ws.unauthorized"),
             )),
-            Err(V2SessionError::AccountModeConflict { .. }) => End::Auth(ProviderError::Auth(
+            Err(V2SessionError::AccountModeConflict { .. })
+            | Err(V2SessionError::AccountChanged { .. }) => End::Auth(ProviderError::Auth(
                 steve_i18n::t!("channels.ext_ws.account_changed"),
             )),
             Err(V2SessionError::ConnectionNotFound { .. }) => End::Stopped,

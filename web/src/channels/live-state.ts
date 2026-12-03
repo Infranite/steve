@@ -26,9 +26,16 @@ export const EMPTY_SPACE_LIVE: SpaceLiveState = Object.freeze({
   live: null,
 })
 
+/** Prefix identifying channel-scoped conversation spaces in `WorkLiveEvent.space`. */
+export const CHANNEL_LIVE_PREFIX = "chan:"
+
 /** True when a `WorkLiveEvent.space` targets a channel conversation (`chan:<space_id>`). */
 export function isChannelLiveSpace(space?: string | null): space is string {
-  return typeof space === "string" && space.startsWith("chan:") && space.length > 5
+  return (
+    typeof space === "string" &&
+    space.startsWith(CHANNEL_LIVE_PREFIX) &&
+    space.length > CHANNEL_LIVE_PREFIX.length
+  )
 }
 
 export type ChannelWorkLiveEvent = Extract<

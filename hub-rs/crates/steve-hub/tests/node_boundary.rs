@@ -296,6 +296,7 @@ const RATIONALE: &[Entry] = &[
     e(Fs, "steve-hub/src/plugins/mod.rs", Hub, "atomic writes, reads and removal of installed plugins, their theme manifests and connected instances under <home>/plugins"),
     e(Fs, "steve-hub/src/plugins/install.rs", Hub, "a plugin archive checked against its library's sha256 and unpacked under <home>/plugins"),
     e(Fs, "steve-hub/src/plugins/run.rs", Hub, "a running plugin's own files, data directory and bounded log under <home>/plugins"),
+    e(Fs, "steve-channel-wire/src/server.rs", Library, "channel.v2 UnixChannelServer binds, 0600-hardens, and identity-verified unlinks its own Unix domain socket path; never touches workspaces or task projects"),
     e(Fs, "steve-hub/src/nodes/install.rs", Hub, "the install's own SSH key (removed on cancellation too), a local release directory, the bounded cache of checked installer archives under <home>/tailcat/installs/cache, and its tests' fixtures"),
     e(Dir, "steve-hub/src/nodes/install.rs", Hub, "the installer archive cache, to keep only the most recently used"),
     e(Fs, "steve-hub/src/nodes/upgrade.rs", Hub, "a Node upgrade's archive under <data>/node-upgrades, built from the Hub's own release's Node and maintenance CLI; the manifest is read once"),

@@ -28,19 +28,21 @@ use serde_json::{Value, json};
 use steve_channel_api::{
     AccountMode, AckBatchReq, ActorOrigin, ApprovalDecisionKind, ApprovalOutcome,
     CapabilityGapReason, CapabilityState, ChannelDriver, ChannelError, ChannelErrorCode,
-    ContentBlock, DEFAULT_LIVE_TURN_MAX_ANSWER_CHARS, EmojiRef, ErrorScope, ExternalBoundary,
-    HumanInputOutcome, IdempotencyKey, InboundEnvelope, InboundEvent, InlineNode,
+    ContentBlock, DEFAULT_LIVE_TURN_MAX_ANSWER_CHARS, EmojiRef, ErrorScope, EventId,
+    ExternalBoundary, HumanInputOutcome, IdempotencyKey, InboundEnvelope, InboundEvent, InlineNode,
     InteractionAction, InteractionEvent, InteractionId, MentionTarget, MessageContent,
     MessageLocator, NoticeCode, OutboundTarget, PrincipalId, PrincipalRef, ProactiveNotifyKind,
-    PromptRequestId, RemoteSpaceId, RetryDirective, SemanticReaction, SpaceKind, SpaceMetadata,
-    SubscribeReq, ThreadId, ThreadTarget, ToolCategory, TurnEvent, TurnFooter, TurnId,
+    PromptRequestId, ReactionChangedEvent, ReactionOp, RemoteSpaceId, RetryDirective,
+    SemanticReaction, SpaceKind, SpaceMetadata, SubscribeReq, SystemNoticeEvent, SystemNoticeKind,
+    ThreadId, ThreadTarget, TimestampMs, ToolCategory, TurnEvent, TurnFooter, TurnId,
     TurnTerminalStatus, TurnUsage,
 };
 use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming};
 use steve_channels::conversations::conv_space;
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::fake::v2::{
-    CapabilityProfile, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID, DEFAULT_PEER_ID, FakeChannelDriver,
+    CapabilityProfile, DEFAULT_DIRECT_SPACE, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID,
+    DEFAULT_PEER_ID, FakeChannelDriver,
 };
 use steve_channels::inbound_v2::{self, InboundV2Outcome};
 use steve_channels::live_turn::{
@@ -68,7 +70,7 @@ use steve_store::channel_task_bindings::{
     self as bindings_repo, BindTaskChannel, TaskReportingMode, TaskStage,
 };
 use steve_store::testkit::hub::outbox_checks;
-use steve_store::{ItemPatch, NewDecision, NewItem, PlanStep, Store, StoreError};
+use steve_store::{DecisionRows, ItemPatch, NewDecision, NewItem, PlanStep, Store, StoreError};
 use steve_types::{
     DecisionStatus, ItemPhase, LiveEvent, MessageId, ThreadPlanEntry, ThreadPlanStatus,
     ThreadProgressKind, WorkLiveEvent, WorkspaceId,
@@ -82,11 +84,11 @@ const ADAPTER_MODELS: [&str; 2] = ["fixture-smart", "fixture-fast"];
 fn fake_channel_acp_adapter(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let p = dir.join("channel-v2-adapter.mjs");
-    let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/contract/acp-stub.mjs");
     let body = format!(
         r#"#!/usr/bin/env node
-import {{ serve }} from "{stub}"
-serve((head, rest) => {{
+import {{ createInterface }} from "node:readline"
+
+const reply = (head, rest) => {{
   const all = head + "\n" + rest
   if (all.includes("You are the router")) {{
     const line = all.split("\n").findLast(l => l.startsWith("User message: "))
@@ -117,7 +119,42 @@ serve((head, rest) => {{
     }})
   }}
   return JSON.stringify({{ thought: "", answer: "已排查完成：构建参数已校验正常。", offers: [] }})
-}}, {models})
+}}
+
+const models = {models}
+if (process.argv[2] === "--version") {{ console.log("9.9.9 (stub)"); process.exit(0) }}
+const send = (o) => process.stdout.write(JSON.stringify({{ jsonrpc: "2.0", ...o }}) + "\n")
+const state = {{ system: "", model: models[0] ?? "default", effort: "medium", mode: "default" }}
+const modelOptions = models.map((value) => ({{ value }}))
+const options = () => [
+  {{ id: "model", category: "model", type: "select", currentValue: state.model, options: modelOptions }},
+  {{ id: "effort", category: "thought_level", type: "select", currentValue: state.effort,
+    options: ["low", "medium", "high", "xhigh", "max"].map((value) => ({{ value }})) }},
+]
+createInterface({{ input: process.stdin }}).on("line", (line) => {{
+  const msg = JSON.parse(line)
+  const p = msg.params ?? {{}}
+  let result = {{}}
+  if (msg.method === "initialize") {{
+    result = {{ protocolVersion: 1, agentCapabilities: {{ promptCapabilities: {{ image: true }},
+      sessionCapabilities: {{ systemPrompt: {{ mode: {{ override: {{}}, append: {{}} }} }} }} }} }}
+  }} else if (msg.method === "session/new") {{
+    state.system = (p.systemPrompt?.content ?? []).map((b) => b.text).join("\n\n")
+    result = {{ sessionId: "s1", modes: {{ currentModeId: state.mode, availableModes: [{{ id: "default" }}, {{ id: "plan" }}, {{ id: "bypassPermissions" }}] }}, configOptions: options() }}
+  }} else if (msg.method === "session/set_mode") {{
+    state.mode = p.modeId ?? state.mode
+    result = {{}}
+  }} else if (msg.method === "session/set_config_option") {{
+    state[p.configId] = p.value
+    result = {{ configOptions: options() }}
+  }} else if (msg.method === "session/prompt") {{
+    const text = (p.prompt ?? []).filter((b) => b.type === "text").map((b) => b.text).join("\n\n")
+    const out = reply(state.system, text)
+    send({{ method: "session/update", params: {{ sessionId: p.sessionId, update: {{ sessionUpdate: "agent_message_chunk", content: {{ type: "text", text: out }} }} }} }})
+    result = {{ stopReason: "end_turn" }}
+  }}
+  if (msg.id !== undefined) send({{ id: msg.id, result }})
+}})
 "#,
         models = json!(ADAPTER_MODELS)
     );
@@ -229,7 +266,30 @@ impl IsolatedHubEnv {
         let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
             Default::default(),
         )));
-        let assembly = steve_hub::Assembly::builtin();
+        struct E2eFakeExtension(Arc<FakeChannel>);
+        impl steve_hub::extension::Extension for E2eFakeExtension {
+            fn id(&self) -> &str {
+                "e2e.fake"
+            }
+            fn declare(
+                &self,
+                d: &mut steve_hub::extension::Declare<'_>,
+            ) -> Result<(), steve_hub::extension::ExtensionError> {
+                use steve_channels::ChannelAdapter;
+                use steve_channels::ext::{ChannelDecl, ChannelSide};
+                d.channel(
+                    ChannelSide::new(
+                        ChannelDecl::new(FakeChannel::ID)
+                            .handle_system(FakeChannel::SYSTEM)
+                            .features(self.0.features()),
+                        self.0.clone(),
+                    )
+                    .adapter(self.0.clone()),
+                )
+            }
+        }
+        let assembly =
+            steve_hub::Assembly::builtin().with(E2eFakeExtension(Arc::new(FakeChannel::new())));
         let wired = steve_hub::wire::wire_assembly(&cfg, &bus, Arc::new(get), &assembly)
             .expect("wire real Hub assembly");
 
@@ -600,6 +660,9 @@ impl IsolatedHubEnv {
         let defaults = json!({});
         self.store
             .write(|w| {
+                let disclosure = space_prefs::settings(w, space_id)?
+                    .map(|s| s.disclosure)
+                    .unwrap_or_else(|| "internal".to_owned());
                 space_prefs::configure(
                     w,
                     space_id,
@@ -609,7 +672,7 @@ impl IsolatedHubEnv {
                         muted: false,
                         collab: false,
                         memory_scope: "space",
-                        disclosure: "internal",
+                        disclosure: &disclosure,
                         item_defaults: &defaults,
                         revision: 1,
                     },
@@ -617,6 +680,163 @@ impl IsolatedHubEnv {
                 )
             })
             .expect("configure space reply rule");
+    }
+
+    /// Seeds a verified owner-only private DM space (`Disclosure = private`, `InternalOnly`,
+    /// `members_complete = true`) so Bot `LiveTurn` streaming satisfies R2-B2.
+    fn seed_private_owner_dm_space(
+        &self,
+        conn_id: &str,
+        remote_space_id: &str,
+        space_name: &str,
+        ai_mark: Option<bool>,
+        now_ms: i64,
+    ) -> String {
+        self.store
+            .write(|w| {
+                let me = w
+                    .contacts()
+                    .me(&self.ws, &self.owner_user_id)?
+                    .expect("owner me party");
+                let realm_handle = format!("fake-realm-1:id:{DEFAULT_OWNER_ID}");
+                let owner_acc_id = match steve_store::Accounts(w).by_handle(
+                    &self.ws,
+                    FakeChannel::SYSTEM,
+                    &realm_handle,
+                )? {
+                    Some(id) => id,
+                    None => {
+                        steve_store::Accounts(w)
+                            .insert(
+                                &self.ws,
+                                &NewAccount {
+                                    system_id: FakeChannel::SYSTEM.into(),
+                                    family: "slack_user".into(),
+                                    party_id: me.id,
+                                    kind: "personal".into(),
+                                    handle: realm_handle,
+                                    handle_display: DEFAULT_OWNER_ID.into(),
+                                    display_name: "Owner".into(),
+                                    verified: true,
+                                    confidence: 1.0,
+                                    source: "connect".into(),
+                                    source_label: String::new(),
+                                },
+                            )?
+                            .id
+                    }
+                };
+
+                if !channel_spaces::rows::by_chat(w, &self.ws, remote_space_id)?
+                    .iter()
+                    .any(|s| s.connection_id == conn_id)
+                {
+                    channel_spaces::registration::create(
+                        w,
+                        &channel_spaces::registration::Space {
+                            ws: &self.ws,
+                            system: FakeChannel::SYSTEM,
+                            connection: conn_id,
+                            kind: "dm",
+                            external: remote_space_id,
+                            name: space_name,
+                            member_count: 1,
+                            bot_count: Some(1),
+                            membership_verified_conn: Some(conn_id),
+                            has_external: false,
+                            disclosure: "private",
+                            muted: false,
+                            platform: Some("example"),
+                            now: now_ms,
+                        },
+                    )?;
+                }
+                let space_id = channel_spaces::rows::by_chat(w, &self.ws, remote_space_id)?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_id)
+                    .expect("seeded private DM space")
+                    .id;
+                channel_spaces::members::add(
+                    w,
+                    &self.ws,
+                    &space_id,
+                    &owner_acc_id,
+                    "member",
+                    now_ms,
+                )?;
+                channel_spaces::v2::update_meta(
+                    w,
+                    &self.ws,
+                    &space_id,
+                    &channel_spaces::v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(1),
+                        human_member_count: Some(1),
+                        bot_member_count: Some(1),
+                        verified_conn: Some(conn_id),
+                    },
+                    now_ms,
+                )?;
+                if let Some(mark) = ai_mark {
+                    space_prefs::set(
+                        w,
+                        &self.ws,
+                        &space_id,
+                        Preference::AiMark(Some(mark)),
+                        now_ms,
+                    )?;
+                }
+                Ok::<_, StoreError>(space_id)
+            })
+            .expect("seed private owner DM space")
+    }
+
+    /// Seeds a verified private owner DM space + inbound trigger message.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_private_owner_dm_space_and_trigger(
+        &self,
+        conn_id: &str,
+        remote_space_id: &str,
+        space_name: &str,
+        trigger_ext_id: &str,
+        trigger_text: &str,
+        ai_mark: Option<bool>,
+        now_ms: i64,
+    ) -> (String, String) {
+        let space_id =
+            self.seed_private_owner_dm_space(conn_id, remote_space_id, space_name, ai_mark, now_ms);
+        let cm_id = self
+            .store
+            .write(|w| {
+                let empty = json!([]);
+                let cm_id = ingress::insert(
+                    w,
+                    &NewInbound {
+                        ws: &self.ws,
+                        space_id: &space_id,
+                        external_id: trigger_ext_id,
+                        thread_key: None,
+                        reply_to: None,
+                        sender_account_id: None,
+                        sender_party_id: None,
+                        text: trigger_text,
+                        attachments: &empty,
+                        mentions: &empty,
+                        created: now_ms,
+                        content_key: None,
+                        fallback_from: None,
+                        history: None,
+                        seen_by: 1,
+                    },
+                )?
+                .expect("insert trigger message");
+                Ok::<_, StoreError>(cm_id)
+            })
+            .expect("seed trigger");
+        (space_id, cm_id)
     }
 
     /// Seeds a Hub space + inbound trigger message for a given connection and remote space id.
@@ -715,17 +935,17 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
     assert_ne!(e.port, 8440);
     let now = e.channels.now();
 
-    let space_id = e.seed_space(
+    let space_id = e.seed_private_owner_dm_space(
         &e.bot_conn_id,
-        DEFAULT_GROUP_SPACE,
-        "E2E Bot Engineering",
+        DEFAULT_DIRECT_SPACE,
+        "E2E Bot Private DM",
         None,
         now,
     );
-    // Real v2 membership verification -> marks `InternalOnly` + `members_complete = true`
-    // so `Channels::converse` enables research/item escalation cleanly (fail-closed B4).
+    // Real v2 membership verification -> keeps `InternalOnly` + `members_complete = true`
+    // and strictly owner-only audience so `Channels::converse` enables Bot live streaming (R2-B2).
     e.channels
-        .sync_space_members_v2(&e.ws, &e.bot_conn_id, DEFAULT_GROUP_SPACE)
+        .sync_space_members_v2(&e.ws, &e.bot_conn_id, DEFAULT_DIRECT_SPACE)
         .await
         .expect("sync_space_members_v2");
     e.configure_space_reply_rule(&space_id, now);
@@ -770,7 +990,7 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
     };
     let owner = PrincipalRef::human(DEFAULT_OWNER_ID, "Owner");
     let inline_trigger_loc = e.bot_fake.inject_message(
-        DEFAULT_GROUP_SPACE,
+        DEFAULT_DIRECT_SPACE,
         owner.clone(),
         ActorOrigin::Peer,
         mention_bot("请确认构建参数是否正常"),
@@ -875,7 +1095,7 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
 
     // ── 1B: Real production escalated Item + Bus WorkLiveEvent -> v2_turn_router -> HTTP finish ──
     let item_trigger_loc = e.bot_fake.inject_message(
-        DEFAULT_GROUP_SPACE,
+        DEFAULT_DIRECT_SPACE,
         owner.clone(),
         ActorOrigin::Peer,
         mention_bot("请创建事项：排查构建脚本回归并提交修复"),
@@ -1065,9 +1285,33 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
             .is_some_and(|b| b.terminal_delivered && !b.active)
     })
     .await;
+    // R2-B1 #3: LiveTurn terminal delivery closes the active turn card cleanly without a duplicate
+    // ReturnToSource proactive message or open `chan_message` decision.
+    assert_eq!(
+        e.bot_fake
+            .sent_messages()
+            .iter()
+            .filter(|(req, _)| {
+                req.target.space_id.as_str() == DEFAULT_DIRECT_SPACE
+                    && req.content.plain_fallback.contains(finish_reason)
+            })
+            .count(),
+        0,
+        "finished LiveTurn item must not emit a duplicate SendIntent completion message"
+    );
+    assert!(
+        !e.store
+            .decisions()
+            .open(&e.ws)
+            .expect("list open decisions")
+            .into_iter()
+            .any(|d| {
+                d.item_id.as_deref() == Some(&escalated_item_id) && d.subject_type == "chan_message"
+            }),
+        "finished LiveTurn item must not leave an open duplicate chan_message decision"
+    );
 
     // ── 1C: Long answer continuation (> 6000 chars) + card-open failure fallback ──
-    let requester = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
     let long_turn = TurnId::new("e2e_turn_long_answer");
     e.channels
         .live_turns()
@@ -1080,13 +1324,13 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
                 workspace_id: e.ws.clone(),
                 connection_id: e.bot_conn_id.clone(),
                 hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: SpaceKind::Group,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
                 existing_thread_id: Some(ThreadId::new("th_native_long")),
                 trigger_locator: Some(inline_trigger_loc.clone()),
                 trigger_message_id: Some(inline_cm_id.clone()),
                 sender_account_id: None,
-                requester: requester.clone(),
+                requester: owner.clone(),
                 owner_principal_ids: vec![],
                 task_id: None,
                 placement: BotPlacementPolicy::default(),
@@ -1157,8 +1401,8 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
 
     // Card-open failure -> degrades cleanly to plain-text + fallback Ack -> replaced by Done (S7).
     let fb_trigger_loc = e.bot_fake.inject_message(
-        DEFAULT_GROUP_SPACE,
-        requester.clone(),
+        DEFAULT_DIRECT_SPACE,
+        owner.clone(),
         ActorOrigin::Peer,
         MessageContent::plain("卡片失败请降级纯文本"),
         None,
@@ -1178,13 +1422,13 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
                 workspace_id: e.ws.clone(),
                 connection_id: e.bot_conn_id.clone(),
                 hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: SpaceKind::Group,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: Some(fb_trigger_loc.clone()),
                 trigger_message_id: Some(inline_cm_id),
                 sender_account_id: None,
-                requester,
+                requester: owner.clone(),
                 owner_principal_ids: vec![],
                 task_id: None,
                 placement: BotPlacementPolicy::default(),
@@ -1242,6 +1486,137 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
     );
     e.bot_fake.set_fail_live_turn_cards(false);
 
+    // ── 1D (R2-B2): Non-private group chat stays on plain-text path with ZERO Bot live turns ──
+    let group_space = e.seed_space(
+        &e.bot_conn_id,
+        DEFAULT_GROUP_SPACE,
+        "E2E Bot Group",
+        None,
+        now + 500,
+    );
+    e.channels
+        .sync_space_members_v2(&e.ws, &e.bot_conn_id, DEFAULT_GROUP_SPACE)
+        .await
+        .expect("sync_space_members_v2 group");
+    e.configure_space_reply_rule(&group_space, now + 500);
+
+    let group_trigger_loc = e.bot_fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        owner,
+        ActorOrigin::Peer,
+        mention_bot("请在群里确认构建参数状态"),
+        None,
+        None,
+    );
+    let group_env = recv_uds_envelope(&mut inbound_rx, &e.bot_wire, &sub.subscription, |p| {
+        matches!(
+            p,
+            InboundEvent::MessageCreated(m) if m.locator.space_id.as_str() == DEFAULT_GROUP_SPACE
+        )
+    })
+    .await;
+    inbound_v2::handle_envelope(&e.channels, &e.ws, &bound, group_env)
+        .await
+        .expect("handle group MessageCreated");
+    eventually_sync(
+        "non-private group reply delivered without Bot live turn",
+        || {
+            e.store
+                .messages()
+                .list(&e.ws, &conv_space(&group_space), 10)
+                .is_ok_and(|msgs| {
+                    msgs.iter()
+                        .any(|m| m.author == "steve" && m.meta["chan_out"]["status"] == "sent")
+                })
+        },
+    )
+    .await;
+    assert!(
+        e.bot_fake
+            .live_turns()
+            .iter()
+            .all(|t| t.req.target.space_id.as_str() != DEFAULT_GROUP_SPACE),
+        "R2-B2: non-private group space must NEVER open a Bot live turn card"
+    );
+
+    // ── 1E (R2-B3/NB1): Hydrated HTTP GET /api/conversations/{space}/record ──
+    inbound_v2::handle_envelope(
+        &e.channels,
+        &e.ws,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_e2e_group_rx"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 600),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 600),
+            payload: InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: group_trigger_loc,
+                actor: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::Custom {
+                    key: "rocket".into(),
+                    shortcode: "rocket".into(),
+                    asset: None,
+                },
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        },
+    )
+    .await
+    .expect("ingest group custom reaction");
+    inbound_v2::handle_envelope(
+        &e.channels,
+        &e.ws,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_e2e_group_sys"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 610),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 610),
+            payload: InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::MemberJoined,
+                actor: Some(PrincipalRef::human(DEFAULT_PEER_ID, "Ada")),
+                content: MessageContent::plain("Ada joined the group"),
+            }),
+        },
+    )
+    .await
+    .expect("ingest group system notice");
+
+    let (rec_status, rec_body) = e
+        .call(
+            "GET",
+            &format!("/api/conversations/{}/record", conv_space(&group_space)),
+            None,
+        )
+        .await;
+    assert_eq!(
+        rec_status, 200,
+        "GET conversation record failed: {rec_body}"
+    );
+    let records = rec_body["records"]
+        .as_array()
+        .expect("records array in GET /api/conversations/{space}/record");
+    assert!(
+        records.iter().any(|r| {
+            r["content_v2"]["plain_fallback"].is_string()
+                && r["reactions"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|rx| rx["emoji"] == ":rocket:" && rx["emoji_ref"]["kind"] == "custom")
+                })
+        }),
+        "R2-B3/NB1: record response must hydrate content_v2 + custom emoji reactions: {rec_body}"
+    );
+    assert!(
+        records.iter().any(|r| r["kind"] == "system_notice"),
+        "R2-B3/NB1: record response must include hydrated system_notice row: {rec_body}"
+    );
+
     // Verify real Hub Prometheus boundary metrics were recorded across wire + router + live_turn layers.
     let prom = steve_hub::metrics::render().expect("Prometheus metrics installed");
     assert!(
@@ -1291,9 +1666,9 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
     let e = IsolatedHubEnv::start().await;
     let now = e.channels.now();
 
-    let (space_id, trigger_cm_id) = e.seed_space_and_trigger(
+    let (space_id, trigger_cm_id) = e.seed_private_owner_dm_space_and_trigger(
         &e.bot_conn_id,
-        DEFAULT_GROUP_SPACE,
+        DEFAULT_DIRECT_SPACE,
         "E2E Bot Security",
         "om_bot_sec_1",
         "部署新版本",
@@ -1353,8 +1728,8 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
                 workspace_id: e.ws.clone(),
                 connection_id: e.bot_conn_id.clone(),
                 hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: SpaceKind::Group,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: None,
                 trigger_message_id: Some(trigger_cm_id.clone()),
@@ -1416,7 +1791,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
         (
             "ix_wrong_actor",
             PrincipalRef::human("u_intruder", "Intruder"),
-            RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+            RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
             approval_locator.clone(),
             "actor_mismatch",
             NoticeCode::ActionUnauthorized,
@@ -1432,9 +1807,17 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
         (
             "ix_wrong_msg",
             owner.clone(),
-            RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-            MessageLocator::both(DEFAULT_GROUP_SPACE, "src_forged", "om_forged_card"),
+            RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+            MessageLocator::both(DEFAULT_DIRECT_SPACE, "src_forged", "om_forged_card"),
             "message_mismatch",
+            NoticeCode::ActionUnauthorized,
+        ),
+        (
+            "ix_unlinked_requester",
+            requester.clone(),
+            RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+            approval_locator.clone(),
+            "unlinked_actor",
             NoticeCode::ActionUnauthorized,
         ),
     ];
@@ -1487,7 +1870,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
     e.bot_fake.inject_interaction(InteractionEvent {
         interaction_id: InteractionId::new("ix_auth_allow"),
         deadline_ms: 2_500,
-        space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+        space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
         thread_id: None,
         target: approval_locator,
         actor: owner.clone(),
@@ -1543,7 +1926,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
             kind: "ask".to_owned(),
             subject_type: "question".to_owned(),
             subject_id: "release_window".to_owned(),
-            item_id: Some(item_id),
+            item_id: Some(item_id.clone()),
             session_id: None,
             question: "请选择发布时段".to_owned(),
             question_template: None,
@@ -1582,6 +1965,111 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
     )
     .await;
 
+    // ── 2D-deny (R2-B1 #1): Hub-side deny settles IM approval card as Denied over UDS ──
+    // 1) approve/action via REAL HTTP POST /api/decisions/{id}
+    let deny_act = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: e.ws.clone(),
+            kind: "approve".to_owned(),
+            subject_type: "action".to_owned(),
+            subject_id: "canary_rollback".to_owned(),
+            item_id: Some(item_id.clone()),
+            session_id: None,
+            question: "是否立即回滚灰度实例？".to_owned(),
+            question_template: None,
+            draft: None,
+            options: Some(vec!["yes".to_owned(), "no".to_owned()]),
+            requested_by: e.bot_id.clone(),
+            source: None,
+            wait: None,
+        })
+        .expect("create approve/action deny decision")
+        .expect("approve/action deny row");
+    let deny_act_req = PromptRequestId::new(format!("apr_{}", deny_act.id));
+    eventually_sync(
+        "proactive_outbox pushes approve/action deny card over UDS",
+        || e.bot_fake.approval_prompt(&deny_act_req).is_some(),
+    )
+    .await;
+    let (st_deny_act, body_deny_act) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", deny_act.id),
+            Some(json!({"choice": "no", "text": "暂缓回滚"})),
+        )
+        .await;
+    assert_eq!(
+        st_deny_act, 200,
+        "POST /api/decisions/{{id}} deny failed: {body_deny_act}"
+    );
+    eventually_sync(
+        "Hub approve/action deny settles UDS IM card as Denied",
+        || {
+            e.bot_fake
+                .approval_prompt(&deny_act_req)
+                .and_then(|p| p.outcome)
+                == Some(ApprovalOutcome::Denied)
+        },
+    )
+    .await;
+
+    // 2) approve/tool_call via DecisionRows::resolve_choice({"optionId": null})
+    let deny_tc = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: e.ws.clone(),
+            kind: "approve".to_owned(),
+            subject_type: "tool_call".to_owned(),
+            subject_id: "op_e2e_deny".to_owned(),
+            item_id: Some(item_id),
+            session_id: None,
+            question: "允许执行磁盘清理命令？".to_owned(),
+            question_template: None,
+            draft: None,
+            options: Some(vec![
+                "allow_once|允许一次|allow_once".to_owned(),
+                "reject|拒绝|reject_once".to_owned(),
+            ]),
+            requested_by: e.bot_id.clone(),
+            source: None,
+            wait: None,
+        })
+        .expect("create approve/tool_call deny decision")
+        .expect("approve/tool_call deny row");
+    let deny_tc_req = PromptRequestId::new(format!("apr_{}", deny_tc.id));
+    eventually_sync(
+        "proactive_outbox pushes approve/tool_call deny card over UDS",
+        || e.bot_fake.approval_prompt(&deny_tc_req).is_some(),
+    )
+    .await;
+    let settled_tc = e
+        .store
+        .write(|w| {
+            DecisionRows(w).resolve_choice(
+                &deny_tc,
+                &e.owner_user_id,
+                "reject",
+                "拒绝工具调用",
+                &json!({"optionId": null, "operation_id": "op_e2e_deny"}),
+                None,
+            )
+        })
+        .expect("resolve tool_call decision with null optionId");
+    assert!(settled_tc, "tool_call decision must settle cleanly");
+    eventually_sync(
+        "Hub approve/tool_call deny settles UDS IM card as Denied",
+        || {
+            e.bot_fake
+                .approval_prompt(&deny_tc_req)
+                .and_then(|p| p.outcome)
+                == Some(ApprovalOutcome::Denied)
+        },
+    )
+    .await;
+
     // ── 2E: TurnStop over UDS -> REAL `inbound_v2` cancels turn, closes card, & cascades approval ──
     let turn_stop_id = TurnId::new("e2e_turn_stop_cascade");
     let stop_handle = e
@@ -1596,8 +2084,8 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
                 workspace_id: e.ws.clone(),
                 connection_id: e.bot_conn_id.clone(),
                 hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: SpaceKind::Group,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
                 existing_thread_id: None,
                 trigger_locator: None,
                 trigger_message_id: Some(trigger_cm_id),
@@ -1633,7 +2121,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
                 workspace_id: e.ws.clone(),
                 connection_id: e.bot_conn_id.clone(),
                 hub_space_id: space_id,
-                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
+                target: OutboundTarget::main_timeline(DEFAULT_DIRECT_SPACE),
                 requester,
                 owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
                 tool_name: "rm_old_artifacts".into(),
@@ -1654,7 +2142,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
     e.bot_fake.inject_interaction(InteractionEvent {
         interaction_id: InteractionId::new("ix_turn_stop"),
         deadline_ms: 2_500,
-        space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+        space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
         thread_id: None,
         target: stop_card_loc,
         actor: owner,
@@ -2238,7 +2726,10 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
     assert!(sent_4b[1].0.content.plain_fallback.contains("(1/"));
 
     // 4C: Withdrawn thread root (`MessageNotFound` over UDS) -> fail-closed deactivation, ZERO MainTimeline leak.
-    let item_wd = e.create_active_item("撤回根消息保护测试", "验证 230011 映射 fail-closed");
+    let item_wd = e.create_active_item(
+        "撤回根消息保护测试",
+        "验证 MessageNotFound 映射 fail-closed",
+    );
     e.channels
         .thread_appends()
         .start_bound_task(
