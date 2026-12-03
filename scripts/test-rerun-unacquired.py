@@ -314,6 +314,77 @@ class Decide(unittest.TestCase):
                 self.assertIsNone(dec.why)
                 self.assertIn("want of a runner", dec.refusal)
 
+    def test_self_hosted_local_archive_missing_requests_full_rerun(self):
+        NOTES.clear()
+        NOTES[11] = [
+            f"{rerun.LOCAL_ARCHIVE_MISSING_MARKER} expected=/ws/rust-test-archives/run-1-1.tar.zst reason=missing"
+        ]
+        jobs = [
+            job(1, "scripts", "success"),
+            job(10, "rust-build (macos-15)", "success"),
+            job(
+                11,
+                "rust-test (macos-15, 1/1)",
+                "failure",
+                step_specs=[
+                    ("Set up job", "success"),
+                    ("Locate local compiled Rust test archive on self-hosted runner", "failure"),
+                    ("Extract archive and record shard test list", "skipped"),
+                    (rerun.PRUNE_STEP_NAME, "success"),
+                    ("Complete job", "success"),
+                ],
+            ),
+            job(13, "rust (macos-15)", "skipped", steps=0),
+            job(14, "CI gate", "failure", steps=2),
+        ]
+        dec = rerun.decide(jobs, annotations, attempt=1)
+        self.assertIsNone(dec.refusal)
+        self.assertEqual(dec.mode, rerun.RerunMode.FULL_RUN)
+        self.assertIn("rust-test (macos-15, 1/1)", dec.why)
+
+    def test_self_hosted_local_archive_missing_refused_with_unrelated_or_prior_failure(self):
+        NOTES.clear()
+        NOTES[11] = [
+            f"{rerun.LOCAL_ARCHIVE_MISSING_MARKER} expected=/ws/rust-test-archives/run-1-1.tar.zst reason=missing"
+        ]
+        # Unrelated web failure alongside missing archive must NOT be rerun.
+        jobs_other = [
+            job(2, "web", "failure", steps=5),
+            job(
+                11,
+                "rust-test (macos-15, 1/1)",
+                "failure",
+                step_specs=[
+                    ("Set up job", "success"),
+                    ("Locate local compiled Rust test archive on self-hosted runner", "failure"),
+                    (rerun.PRUNE_STEP_NAME, "success"),
+                ],
+            ),
+            job(14, "CI gate", "failure", steps=2),
+        ]
+        dec_other = rerun.decide(jobs_other, annotations, attempt=1)
+        self.assertIsNone(dec_other.why)
+        self.assertIn("web ran and ended failure", dec_other.refusal)
+
+        # Prior failed step in the same job must NOT be masked by missing archive marker.
+        jobs_prior = [
+            job(
+                11,
+                "rust-test (macos-15, 1/1)",
+                "failure",
+                step_specs=[
+                    ("Set up job", "success"),
+                    ("Install checksum-pinned nextest from the official release", "failure"),
+                    ("Locate local compiled Rust test archive on self-hosted runner", "failure"),
+                    (rerun.PRUNE_STEP_NAME, "success"),
+                ],
+            ),
+            job(14, "CI gate", "failure", steps=2),
+        ]
+        dec_prior = rerun.decide(jobs_prior, annotations, attempt=1)
+        self.assertIsNone(dec_prior.why)
+        self.assertIn("want of a runner", dec_prior.refusal)
+
 
 class Main(unittest.TestCase):
     def calls(self, jobs, notes, numbers=(7,), head_branch="main", workflow_runs=None):

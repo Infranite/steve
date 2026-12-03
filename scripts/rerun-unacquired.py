@@ -3,7 +3,7 @@
 
     python3 scripts/rerun-unacquired.py RUN_ID ATTEMPT     (in ci-rerun.yml / release-rerun.yml)
 
-Handles three runner-infrastructure failure modes without ever masking real code failures:
+Handles four runner-infrastructure failure modes without ever masking real code failures:
 1. Hosted runner unacquired: GitHub cancelled waiting jobs with no steps run and the
    annotation "not acquired by Runner". Requests `rerun-failed-jobs` (or a full `rerun`
    if the unacquired runner was `self-hosted`).
@@ -15,6 +15,9 @@ Handles three runner-infrastructure failure modes without ever masking real code
    with no earlier failed step (ignoring trailing successful teardown steps such as
    `Complete job`, `Post ...`, and the `if: always()` cache-prune step). Requests a full
    `rerun` so the next attempt falls back to GitHub-hosted `macos-15`.
+4. Self-hosted local archive missing: `rust-test` on a self-hosted macOS runner could not
+   find the staged local test archive, emitting `STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING` with
+   no prior failed step. Requests a full `rerun` so the next attempt falls back to `macos-15`.
 
 A job that ran and failed a real build, test, or check step is never rerun, nor is a manual
 user cancellation. Each run is rerun at most MAX_RERUNS times, and only when no newer push
@@ -38,6 +41,7 @@ MAX_RERUNS = 3
 UNACQUIRED = "not acquired by Runner"
 SELF_HOSTED_UNACQUIRED_HINT = "self-hosted"
 WATCHDOG_CANCEL_MARKER = "STEVE_MACOS_WATCHDOG_CANCEL"
+LOCAL_ARCHIVE_MISSING_MARKER = "STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING"
 WATCHDOG_JOB_NAMES = frozenset({"macos-watchdog", "macOS runner watchdog"})
 RUNNER_LOST_MARKERS: tuple[str, ...] = (
     "lost communication with the server",
@@ -146,7 +150,7 @@ def decide(jobs: Sequence[dict], annotations: Callable[[dict], Sequence[str]], a
             mode=RerunMode.FULL_RUN,
         )
 
-    # Path 1 (unacquired) and Path 3 (runner lost mid-run).
+    # Path 1 (unacquired), Path 3 (runner lost mid-run), and Path 4 (self-hosted local archive missing).
     unacquired = [
         j for j in failed
         if not j.get("steps") and any(UNACQUIRED in m for m in notes_of(j))
@@ -159,8 +163,16 @@ def decide(jobs: Sequence[dict], annotations: Callable[[dict], Sequence[str]], a
         and not has_prior_failed_step(j)
     ]
     runner_lost_ids = {j["id"] for j in runner_lost}
+    local_archive_missing = [
+        j for j in failed
+        if j["id"] not in unacquired_ids
+        and j["id"] not in runner_lost_ids
+        and any(LOCAL_ARCHIVE_MISSING_MARKER in m for m in notes_of(j))
+        and not has_prior_failed_step(j)
+    ]
+    local_archive_missing_ids = {j["id"] for j in local_archive_missing}
 
-    infra_jobs = unacquired + runner_lost
+    infra_jobs = unacquired + runner_lost + local_archive_missing
     if not infra_jobs:
         return RerunDecision(None, "no job failed for want of a runner")
 
@@ -171,7 +183,7 @@ def decide(jobs: Sequence[dict], annotations: Callable[[dict], Sequence[str]], a
 
     for j in failed:
         jid = j["id"]
-        if jid in unacquired_ids or jid in runner_lost_ids:
+        if jid in unacquired_ids or jid in runner_lost_ids or jid in local_archive_missing_ids:
             continue
         if j["name"] == GATE or platform(j["name"], "rust") in starved:
             continue
@@ -188,6 +200,13 @@ def decide(jobs: Sequence[dict], annotations: Callable[[dict], Sequence[str]], a
         names = ", ".join(j["name"] for j in infra_jobs)
         return RerunDecision(
             why=f"runner lost communication or shut down mid-run ({names})",
+            refusal=None,
+            mode=RerunMode.FULL_RUN,
+        )
+    if local_archive_missing:
+        names = ", ".join(j["name"] for j in infra_jobs)
+        return RerunDecision(
+            why=f"self-hosted local test archive missing ({names})",
             refusal=None,
             mode=RerunMode.FULL_RUN,
         )

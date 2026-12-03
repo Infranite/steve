@@ -50,6 +50,7 @@ RUST_PREFIXES: tuple[str, ...] = (
     "web/src/gen/",
 )
 RUST_EXACT: tuple[str, ...] = (
+    ".github/actions/setup-rust-toolchain/action.yml",
     "scripts/download-ci-artifact.py",
     "scripts/install-ci-zsh.sh",
     "scripts/install-nextest.py",
@@ -58,6 +59,8 @@ RUST_EXACT: tuple[str, ...] = (
     "scripts/nextest-summary.py",
     "scripts/package-release.py",
     "scripts/select-macos-runner.py",
+    "scripts/self-hosted-local-archive.py",
+    "scripts/setup-self-hosted-rust.sh",
     "scripts/slim-nextest-archive.py",
 )
 
@@ -70,6 +73,7 @@ POSTGRES_PREFIXES: tuple[str, ...] = (
     "hub-rs/crates/steve-node-api/",
 )
 POSTGRES_EXACT: tuple[str, ...] = (
+    ".github/actions/setup-rust-toolchain/action.yml",
     "hub-rs/Cargo.toml",
     "hub-rs/Cargo.lock",
 )
@@ -100,6 +104,7 @@ RELEASE_CHECK_PREFIXES: tuple[str, ...] = (
     "web/public/",
 )
 RELEASE_CHECK_EXACT: tuple[str, ...] = (
+    ".github/actions/setup-rust-toolchain/action.yml",
     "LICENSE",
     "web/vite.config.ts",
     "scripts/package-release.py",

@@ -440,21 +440,30 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn(f"EXPECTED_BINARIES: ${{{{ needs.{build_job}.outputs.binaries }}}}", body)
             self.assertIn(f"EXPECTED_TOTAL_TESTS: ${{{{ needs.{build_job}.outputs.total_tests }}}}", body)
             self.assertIn(f"EXPECTED_SELECTED_TESTS: ${{{{ needs.{build_job}.outputs.selected_tests }}}}", body)
-            # Download uses bounded step timeout + total-budget resumable retry downloader.
+            # Download uses bounded step timeout + total-budget resumable retry downloader
+            # (and is skipped on self-hosted macOS where `self-hosted-local-archive.py` locates the local archive).
+            if_line = (
+                r"\s+if: \$\{\{ needs\.rust-plan\.outputs\.macos_self_hosted != 'true' \}\}\n"
+                if test_job == "rust-test-macos"
+                else ""
+            )
             self.assertRegex(
                 body,
-                rf"(?s)- name: Download compiled Rust test archive\n\s+timeout-minutes:\s*15\b.*"
+                rf"(?s)- name: Download compiled Rust test archive\n"
+                rf"{if_line}"
+                rf"\s+timeout-minutes:\s*15\b.*"
                 rf"python3 scripts/download-ci-artifact\.py\s+--name rust-archive-{re.escape(runner)}\s+"
                 rf"--expect-file rust-test-archive\.tar\.zst",
             )
             # Extract once via long-distance zstd (`slim-nextest-archive.py extract --remove-archive`),
-            # delete the archive immediately, and reuse extracted metadata in both `list` and `run`.
-            self.assertEqual(
-                body.count(
-                    "python3 scripts/slim-nextest-archive.py extract rust-test-archive.tar.zst --to hub-rs --remove-archive"
-                ),
-                1,
+            # delete the archive immediately (or keep for sibling shards when self-hosted SHARDS > 1),
+            # and reuse extracted metadata in both `list` and `run`.
+            expected_extract = (
+                'python3 scripts/slim-nextest-archive.py extract "${ARCHIVE_FILE:-rust-test-archive.tar.zst}" --to hub-rs --remove-archive'
+                if test_job == "rust-test-macos"
+                else "python3 scripts/slim-nextest-archive.py extract rust-test-archive.tar.zst --to hub-rs --remove-archive"
             )
+            self.assertEqual(body.count(expected_extract), 1)
             self.assertNotIn("--archive-file rust-test-archive.tar.zst", body)
             self.assertEqual(body.count("--binaries-metadata hub-rs/target/nextest/binaries-metadata.json"), 2 if test_job == "rust-test-macos" else 3)
             self.assertIn("--cargo-metadata hub-rs/target/nextest/cargo-metadata.json", body)

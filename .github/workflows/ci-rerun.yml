@@ -6,6 +6,8 @@ name: CI rerun
 #    `macos-15`.
 # 3. Mid-run runner loss ("lost communication with the server" / shutdown signal with no earlier
 #    failed step): requests a full run rerun so the next attempt falls back to `macos-15`.
+# 4. Self-hosted local test archive missing (`STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING` with no
+#    earlier failed step): requests a full run rerun so the next attempt falls back to `macos-15`.
 # Keeping `branches: [main]` avoids creating skipped workflow runs for pull requests; tag releases
 # are handled separately by `.github/workflows/release-rerun.yml`.
 # Real build/test failures and manual cancellations are never rerun. At most three reruns per run,

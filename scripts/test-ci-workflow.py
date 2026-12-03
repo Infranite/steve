@@ -935,6 +935,7 @@ class CiWorkflowTests(unittest.TestCase):
         clean_before_repack_pos = build_macos.index("- name: Keep only dependency artifacts before repacking and caching")
         repack_pos = build_macos.index('python3 scripts/slim-nextest-archive.py repack "$ARCHIVE_FILE"')
         upload_pos = build_macos.index("- name: Upload compiled Rust test archive")
+        stage_pos = build_macos.index("- name: Stage compiled Rust test archive locally on self-hosted runner")
         rm_archive_pos = build_macos.index("- name: Remove uploaded test archive before saving cache")
         cache_save_pos = build_macos.index("uses: actions/cache/save@", upload_pos)
 
@@ -942,7 +943,8 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertLess(doctest_pos, clean_before_repack_pos)
         self.assertLess(clean_before_repack_pos, repack_pos)
         self.assertLess(repack_pos, upload_pos)
-        self.assertLess(upload_pos, rm_archive_pos)
+        self.assertLess(upload_pos, stage_pos)
+        self.assertLess(stage_pos, rm_archive_pos)
         self.assertLess(rm_archive_pos, cache_save_pos)
 
         # Even if doctests fail after rust-build succeeds, workspace artifacts must still be cleaned
@@ -952,9 +954,96 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("needs.rust-plan.outputs.macos_self_hosted != 'true'", clean_step)
         self.assertIn("steps.rust-build.outcome == 'success'", clean_step)
 
+        repack_step = build_macos[build_macos.index("- name: Repack Rust test archive with long-distance zstd"):upload_pos]
+        self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}", repack_step)
+        upload_step = build_macos[upload_pos:stage_pos]
+        self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}", upload_step)
+        stage_step = build_macos[stage_pos:rm_archive_pos]
+        self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}", stage_step)
+
         rm_step = build_macos[rm_archive_pos:cache_save_pos]
         self.assertIn("if: ${{ always() }}", rm_step)
         self.assertIn('rm -f "$ARCHIVE_FILE"', rm_step)
+
+    def test_self_hosted_local_archive_handoff_and_structured_fallback(self):
+        repo_root = CI_WORKFLOW.parents[2]
+        build_macos = extract_job_block(self.text, "rust-build-macos")
+        test_macos = extract_job_block(self.text, "rust-test-macos")
+
+        self.assertIn("python3 scripts/self-hosted-local-archive.py stage", build_macos)
+        self.assertIn('--workspace "$RUNNER_WORKSPACE"', build_macos)
+        self.assertIn('python3 scripts/prune-self-hosted-cache.py --keep-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', build_macos)
+
+        dl_pos = test_macos.index("- name: Download compiled Rust test archive")
+        locate_pos = test_macos.index("- name: Locate local compiled Rust test archive on self-hosted runner")
+        extract_pos = test_macos.index("- name: Extract archive and record shard test list")
+        self.assertLess(dl_pos, locate_pos)
+        self.assertLess(locate_pos, extract_pos)
+
+        dl_step = test_macos[dl_pos:locate_pos]
+        self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}", dl_step)
+        locate_step = test_macos[locate_pos:extract_pos]
+        self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}", locate_step)
+        self.assertIn("python3 scripts/self-hosted-local-archive.py locate", locate_step)
+        self.assertIn('--github-env "$GITHUB_ENV"', locate_step)
+
+        extract_step = test_macos[extract_pos:test_macos.index("- name: Restore cached restic archives")]
+        self.assertIn('if [ "${SELF_HOSTED:-}" = "true" ] && [ "${SHARDS:-1}" != "1" ]; then', extract_step)
+        self.assertIn('slim-nextest-archive.py extract "${ARCHIVE_FILE:-rust-test-archive.tar.zst}" --to hub-rs', extract_step)
+        self.assertIn('prune-self-hosted-cache.py --remove-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', test_macos)
+
+        for linux_job in ("rust-build-linux", "rust-test-linux"):
+            linux_body = extract_job_block(self.text, linux_job)
+            self.assertNotIn("self-hosted-local-archive.py", linux_body)
+            self.assertNotIn("--keep-local-archive", linux_body)
+            self.assertNotIn("--remove-local-archive", linux_body)
+
+        local_archive_py = (repo_root / "scripts/self-hosted-local-archive.py").read_text(encoding="utf-8")
+        rerun_py = (repo_root / "scripts/rerun-unacquired.py").read_text(encoding="utf-8")
+        ci_rerun_yml = (CI_WORKFLOW.parent / "ci-rerun.yml").read_text(encoding="utf-8")
+        script_checks = (repo_root / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+
+        self.assertIn("STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING", local_archive_py)
+        self.assertIn("STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING", rerun_py)
+        self.assertIn("STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING", ci_rerun_yml)
+        self.assertIn("python3 scripts/test-self-hosted-local-archive.py", script_checks)
+
+    def test_all_rust_toolchain_jobs_use_composite_action_and_self_hosted_local_selection(self):
+        repo_root = CI_WORKFLOW.parents[2]
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        action_text = (repo_root / ".github/actions/setup-rust-toolchain/action.yml").read_text(encoding="utf-8")
+        script_checks = (repo_root / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+
+        self.assertNotIn("uses: dtolnay/rust-toolchain", self.text)
+        self.assertNotIn("uses: dtolnay/rust-toolchain", release_text)
+
+        for job_name in (
+            "rust-build-linux",
+            "rust-build-macos",
+            "rust-test-linux",
+            "rust-test-macos",
+            "postgres-contract",
+            "release-check",
+        ):
+            body = extract_job_block(self.text, job_name)
+            self.assertIn("uses: ./.github/actions/setup-rust-toolchain", body)
+
+        build_linux = extract_job_block(self.text, "rust-build-linux")
+        self.assertIn("components: rustfmt", build_linux)
+        for mac_job in ("rust-build-macos", "rust-test-macos"):
+            mac_body = extract_job_block(self.text, mac_job)
+            self.assertIn("self-hosted: ${{ needs.rust-plan.outputs.macos_self_hosted }}", mac_body)
+
+        release_build = extract_job_block(release_text, "build", RELEASE_WORKFLOW)
+        self.assertIn("uses: ./.github/actions/setup-rust-toolchain", release_build)
+        self.assertIn("toolchain: 1.99.1", release_build)
+        self.assertIn("self-hosted: ${{ matrix.self_hosted }}", release_build)
+
+        self.assertIn("if: ${{ inputs.self-hosted == 'true' }}", action_text)
+        self.assertIn('sh "$ACTION_PATH/../../../scripts/setup-self-hosted-rust.sh"', action_text)
+        self.assertIn("if: ${{ inputs.self-hosted != 'true' || steps.local.outputs.used_local != 'true' }}", action_text)
+        self.assertIn("uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec", action_text)
+        self.assertIn("python3 scripts/test-setup-self-hosted-rust.py", script_checks)
 
     def test_public_boundary_secret_is_wired_to_all_script_check_steps(self):
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
