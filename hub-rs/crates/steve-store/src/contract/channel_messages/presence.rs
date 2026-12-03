@@ -8,13 +8,17 @@ use crate::{Read, Result};
 const MINE: &str = "WITH RECURSIVE mine(id) AS (
        SELECT p.id FROM parties p JOIN workspace_members wm
            ON wm.user_id = p.user_id AND wm.workspace_id = ?1 AND wm.role = 'owner'
-        WHERE p.workspace_id = ?1
+        WHERE p.workspace_id = ?1 AND p.user_id IS NOT NULL
        UNION SELECT a.party_id FROM spaces s JOIN connections c ON c.id = s.connection_id
            JOIN accounts a ON a.id = c.account_id
            JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
         WHERE s.id = ?2
        UNION SELECT p.id FROM parties p JOIN mine ON p.merged_into = mine.id
-     ), my_accounts(id) AS (SELECT a.id FROM accounts a WHERE a.party_id IN (SELECT id FROM mine))";
+        WHERE p.merged_into IS NOT NULL
+     ), my_accounts(id) AS MATERIALIZED (
+       SELECT a.id FROM accounts a
+        WHERE a.workspace_id = ?1 AND a.party_id IN (SELECT id FROM mine)
+     )";
 
 const IS_MINE: &str = "(m.sender_party_id IN (SELECT id FROM mine)
     OR m.sender_account_id IN (SELECT id FROM my_accounts))";
@@ -97,17 +101,28 @@ fn line(row: &Row<'_>) -> Result<Line> {
 const ANSWERED: [&str; 4] = ["pending", "sent", "unknown", "recalled"];
 
 fn line_columns() -> String {
-    format!("m.id, m.created, {IS_MINE},
+    format!(
+        "m.id, m.created, {IS_MINE},
        coalesce(m.sender_party_id, m.sender_account_id, ''), m.thread_key, m.external_id, m.reply_to, m.mentions,
        m.sender_account_id, coalesce(m.text, ''),
-       EXISTS (SELECT 1 FROM chan_messages o WHERE o.space_id = m.space_id AND o.direction = 'out'
-                  AND (o.reply_to = m.external_id
-                       OR EXISTS (SELECT 1 FROM chan_reply_sources rs
-                                   WHERE rs.out_message_id = o.id AND rs.source_message_id = m.id))
-                  AND o.status IN ('{}', '{}', '{}', '{}')
-                  AND o.on_behalf = 'none' AND o.persona_id IS NULL
-                  AND o.sender_account_id IN (SELECT id FROM my_accounts))",
-        ANSWERED[0], ANSWERED[1], ANSWERED[2], ANSWERED[3])
+       (EXISTS (SELECT 1 FROM chan_messages o
+                 WHERE o.space_id = m.space_id AND o.direction = 'out'
+                   AND o.reply_to = m.external_id AND o.reply_to IS NOT NULL
+                   AND o.status IN ('{a0}', '{a1}', '{a2}', '{a3}')
+                   AND o.on_behalf = 'none' AND o.persona_id IS NULL
+                   AND o.sender_account_id IN (SELECT id FROM my_accounts))
+        OR EXISTS (SELECT 1 FROM chan_reply_sources rs
+                     CROSS JOIN chan_messages o ON o.id = rs.out_message_id
+                    WHERE rs.source_message_id = m.id
+                      AND o.space_id = m.space_id AND o.direction = 'out'
+                      AND o.status IN ('{a0}', '{a1}', '{a2}', '{a3}')
+                      AND o.on_behalf = 'none' AND o.persona_id IS NULL
+                      AND o.sender_account_id IN (SELECT id FROM my_accounts)))",
+        a0 = ANSWERED[0],
+        a1 = ANSWERED[1],
+        a2 = ANSWERED[2],
+        a3 = ANSWERED[3],
+    )
 }
 
 pub fn line_for(r: &mut impl Read, ws: &str, space: &str, id: &str) -> Result<Option<Line>> {
@@ -201,31 +216,51 @@ pub fn supersession(
     subject: &str,
 ) -> Result<(Vec<PendingAnswer>, Vec<PendingHandoff>)> {
     let (cond, arg): (&str, Value) = match filter {
-        Supersede::Before(at) => ("src.created < ?3", at.into()),
+        Supersede::Before(at) => ("m.created < ?3", at.into()),
         Supersede::Messages(ids) => (
-            "src.id IN (SELECT value FROM json_each(?3))",
+            "m.id IN (SELECT value FROM json_each(?3))",
             serde_json::to_string(ids)?.into(),
         ),
         Supersede::All => ("?3 IS NOT NULL", 1_i64.into()),
     };
+    // Pin the tiny partial pending-draft / open-decision indexes and outer join order so SQLite
+    // never scans old sent replies, closed historical decisions, or all inbound messages.
+    let (pending_hint, open_decisions_hint) = match r.db().dialect() {
+        crate::contract::Dialect::Sqlite => (
+            " INDEXED BY chan_messages_space_out_pending",
+            " INDEXED BY decisions_open",
+        ),
+        #[cfg(test)]
+        crate::contract::Dialect::Postgres => ("", ""),
+    };
     let drafts = format!(
-        "SELECT o.id, o.status, src.id FROM chan_messages o
-           JOIN chan_messages src ON src.space_id = o.space_id AND src.direction = 'in'
-                AND (src.external_id = o.reply_to
-                     OR EXISTS (SELECT 1 FROM chan_reply_sources rs
-                                 WHERE rs.out_message_id = o.id AND rs.source_message_id = src.id))
-           JOIN chan_messages m ON m.id = src.id
+        "SELECT o.id, o.status, m.id FROM chan_messages o{pending_hint}
+           CROSS JOIN chan_messages m
+             ON m.space_id = o.space_id
+            AND m.external_id = o.reply_to
+            AND m.external_id IS NOT NULL
+            AND m.direction = 'in'
+          WHERE o.space_id = ?2 AND o.direction = 'out' AND o.status IN ('draft', 'failed')
+            AND o.on_behalf = 'none' AND o.persona_id IS NULL
+            AND o.sender_account_id IN (SELECT id FROM my_accounts)
+            AND NOT {IS_MINE} AND {cond}
+         UNION
+         SELECT o.id, o.status, m.id FROM chan_messages o{pending_hint}
+           CROSS JOIN chan_reply_sources rs ON rs.out_message_id = o.id
+           CROSS JOIN chan_messages m
+             ON m.id = rs.source_message_id
+            AND m.space_id = o.space_id
+            AND m.direction = 'in'
           WHERE o.space_id = ?2 AND o.direction = 'out' AND o.status IN ('draft', 'failed')
             AND o.on_behalf = 'none' AND o.persona_id IS NULL
             AND o.sender_account_id IN (SELECT id FROM my_accounts)
             AND NOT {IS_MINE} AND {cond}"
     );
     let asks = format!(
-        "SELECT d.id, src.id FROM decisions d
-           JOIN chan_messages src ON src.id = d.subject_id AND src.direction = 'in'
-           JOIN chan_messages m ON m.id = src.id
+        "SELECT d.id, m.id FROM decisions d{open_decisions_hint}
+           CROSS JOIN chan_messages m ON m.id = d.subject_id AND m.direction = 'in'
           WHERE d.workspace_id = ?1 AND d.subject_type = ?4 AND d.kind = 'ask'
-            AND d.status = 'open' AND src.space_id = ?2 AND NOT {IS_MINE} AND {cond}"
+            AND d.status = 'open' AND m.space_id = ?2 AND NOT {IS_MINE} AND {cond}"
     );
     Ok((
         owner_view(r, ws, space, &drafts, [arg.clone()], |row| {

@@ -1199,3 +1199,136 @@ async fn reaction_scope_group_exact_dm_burst_tombstone_and_out_of_order() {
     assert_eq!(status(&h, &g2_draft), "discarded");
     assert_eq!(status(&h, &g1_draft), "draft");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_history_owner_message_skips_supersession() {
+    let h = setup().await;
+    let me = h.me.clone();
+
+    // Open a live waiting draft in DM D_LI.
+    let inbound = push(&h, &me, msg(&h, "D_LI", "m_live", "ulilei", "在吗", 0)).await;
+    let draft_id = inbound.response.unwrap().out_message_id.unwrap();
+    assert_eq!(status(&h, &draft_id), "draft");
+
+    // 1. Backfill owner message (replayed after reconnect) must NOT supersede live drafts.
+    let backfill_owner = msg(&h, "D_LI", "m_hist_bf", "upx", "历史补取回复", 10).backfill();
+    let res_bf = push(&h, &me, backfill_owner).await;
+    assert_eq!(
+        res_bf.history,
+        Some(steve_channels::inbound::History::Backfill)
+    );
+    assert_eq!(status(&h, &draft_id), "draft");
+
+    // 2. Late owner message arriving past connection lateness (History::Late) must NOT supersede.
+    let mut old_owner = msg(&h, "D_LI", "m_hist_old", "upx", "迟到的旧回复", 0);
+    old_owner.created = h.ch.now() - 24 * 3_600_000;
+    let res_old = push(&h, &me, old_owner).await;
+    assert_eq!(
+        res_old.history,
+        Some(steve_channels::inbound::History::Late)
+    );
+    assert_eq!(status(&h, &draft_id), "draft");
+
+    // 3. A live owner message (history = None) supersedes the draft cleanly.
+    let live_owner = msg(&h, "D_LI", "m_live_owner", "upx", "在的，刚看到", 20);
+    let res_live = push(&h, &me, live_owner).await;
+    assert_eq!(res_live.history, None);
+    assert_eq!(status(&h, &draft_id), "discarded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_supersession_takes_no_write_lock_and_union_closes_both_link_kinds() {
+    let h = setup().await;
+    let me = h.me.clone();
+
+    // Create the space with one inbound message and no drafts (clear draft by discarding it first).
+    let first = push(&h, &me, msg(&h, "D_LI", "m1", "ulilei", "第一条", 0)).await;
+    let space_id = first.space_id.clone();
+    let draft1 = first.response.unwrap().out_message_id.unwrap();
+    assert_eq!(status(&h, &draft1), "draft");
+
+    // Supersede draft1 (linked via reply_to + chan_reply_sources), then verify empty pass takes 0 writes.
+    let owner1 = push(&h, &me, msg(&h, "D_LI", "o1", "upx", "收到", 10)).await;
+    assert_eq!(status(&h, &draft1), "discarded");
+
+    let writes_before = h.env.store().write_tx_count();
+    let closed = presence::supersede_store(
+        h.env.store(),
+        WS,
+        &space_id,
+        presence::Answering::YouThere {
+            before: h.ch.now() + 20_000,
+            now: h.ch.now() + 20_000,
+        },
+        BY_YOU,
+        &owner1.message_id,
+        presence::SupersedeCaller::OwnerMessage,
+    )
+    .expect("empty supersede");
+    assert_eq!(closed, 0);
+    assert_eq!(
+        h.env.store().write_tx_count(),
+        writes_before,
+        "empty supersession must not acquire the SQLite writer lock"
+    );
+
+    // Seed two waiting drafts in D_LI:
+    //  - draft_reply_to: linked ONLY by `reply_to` (no `chan_reply_sources` row)
+    //  - draft_source_only: linked ONLY by `chan_reply_sources` (`reply_to = NULL`)
+    let m2 = push(&h, &me, msg(&h, "D_LI", "m2", "ulilei", "第二条", 300)).await;
+    let m3 = push(&h, &me, msg(&h, "D_LI", "m3", "ulilei", "第三条", 310)).await;
+    // Discard any composer drafts opened for m2/m3 so we test exact synthetic links cleanly.
+    let now = h.ch.now() + 320_000;
+    let (draft_reply_to, draft_source_only) = h
+        .env
+        .store()
+        .write(|tx| -> steve_channels::ChannelResult<(String, String)> {
+            let d1 = steve_store::uid("cm");
+            steve_store::channel_message_repo::outbound::insert(
+                tx,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: &d1,
+                    ws: WS,
+                    space: &space_id,
+                    thread: None,
+                    reply_to: Some("m2"),
+                    account: Some(&h.my_account),
+                    persona: None,
+                    on_behalf: "none",
+                    text: Some("reply-to-only draft"),
+                    status: "draft",
+                    created: now,
+                },
+            )?;
+            let d2 = steve_store::uid("cm");
+            steve_store::channel_message_repo::outbound::insert(
+                tx,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: &d2,
+                    ws: WS,
+                    space: &space_id,
+                    thread: None,
+                    reply_to: None,
+                    account: Some(&h.my_account),
+                    persona: None,
+                    on_behalf: "none",
+                    text: Some("reply-source-only draft"),
+                    status: "failed",
+                    created: now + 1,
+                },
+            )?;
+            steve_store::channel_message_repo::incoming_reactions::record_reply_source(
+                tx,
+                &d2,
+                &m3.message_id,
+            )?;
+            Ok((d1, d2))
+        })
+        .expect("seed drafts");
+
+    // Owner speaks after both m2 and m3 -> both branches of the UNION must close their drafts.
+    let owner2 = push(&h, &me, msg(&h, "D_LI", "o2", "upx", "两个我都回了", 350)).await;
+    let _ = (m2, owner2);
+    assert_eq!(status(&h, &draft_reply_to), "discarded");
+    assert_eq!(status(&h, &draft_source_only), "discarded");
+}

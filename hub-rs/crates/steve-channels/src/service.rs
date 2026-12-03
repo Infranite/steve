@@ -547,6 +547,20 @@ impl Channels {
     pub fn adapters(&self) -> impl Iterator<Item = &Arc<dyn ChannelAdapter>> {
         self.0.adapters.values()
     }
+
+    /// Runs synchronous store work off the Tokio async runtime so waiting on the SQLite writer
+    /// lock or running queries never starves async workers, heartbeats, or HTTP handlers.
+    pub(crate) async fn blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Channels) -> ChannelResult<R> + Send + 'static,
+    ) -> ChannelResult<R> {
+        let ch = self.clone();
+        tokio::task::spawn_blocking(steve_i18n::carry(steve_store::instrumentation::carry(
+            move || f(&ch),
+        )))
+        .await
+        .map_err(|e| steve_modules::ApiError::Internal(format!("channel task failed: {e}")))?
+    }
 }
 
 /// The inbound entry point as a trait object: what the Feishu long connection, the self poller
@@ -592,6 +606,8 @@ impl MessageSink for Channels {
     }
 
     async fn reaction(&self, ws: &str, conn: &str, ev: ReactionEvent) -> ChannelResult<()> {
-        self.on_reaction(ws, conn, ev)
+        let (ws, conn) = (ws.to_string(), conn.to_string());
+        self.blocking(move |ch| ch.on_reaction(&ws, &conn, ev))
+            .await
     }
 }

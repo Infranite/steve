@@ -544,45 +544,174 @@ pub enum Answering<'a> {
     All,
 }
 
-/// Closes in `space` the drafts in your name (not your `/bot`'s) still waiting for you, the failed
-/// ones waiting for a retry, and the hand-off cards about the messages `what` names that someone
-/// else wrote: the draft is discarded, its card expires with `result.superseded = why`, `by` (your
-/// message, the later one, the setting) goes to the audit. Returns how many cards closed.
-pub fn supersede(
-    tx: &mut W<'_>,
+/// Which code path initiated a supersession pass (`steve_channel_supersession_*` `caller` label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupersedeCaller {
+    OwnerMessage,
+    Reaction,
+    LaterTurn,
+    Setting,
+}
+
+impl SupersedeCaller {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OwnerMessage => "owner_message",
+            Self::Reaction => "reaction",
+            Self::LaterTurn => "later_turn",
+            Self::Setting => "setting",
+        }
+    }
+
+    fn from_reason(why: &str) -> Self {
+        if why == BY_YOU {
+            Self::OwnerMessage
+        } else if why == BY_REACTED {
+            Self::Reaction
+        } else if why == BY_LATER {
+            Self::LaterTurn
+        } else {
+            Self::Setting
+        }
+    }
+}
+
+/// Outcome of a supersession pass (`steve_channel_supersession_*` `outcome` label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupersedeOutcome {
+    SkippedHistory,
+    Empty,
+    Applied,
+    Error,
+}
+
+impl SupersedeOutcome {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SkippedHistory => "skipped_history",
+            Self::Empty => "empty",
+            Self::Applied => "applied",
+            Self::Error => "error",
+        }
+    }
+}
+
+pub(crate) fn record_supersession_metric(
+    caller: SupersedeCaller,
+    outcome: SupersedeOutcome,
+    elapsed: std::time::Duration,
+) {
+    metrics::histogram!(
+        "steve_channel_supersession_seconds",
+        "caller" => caller.code(),
+        "outcome" => outcome.code(),
+    )
+    .record(elapsed.as_secs_f64());
+    metrics::counter!(
+        "steve_channel_supersession_total",
+        "caller" => caller.code(),
+        "outcome" => outcome.code(),
+    )
+    .increment(1);
+}
+
+struct WriteLockTimer {
+    caller: SupersedeCaller,
+    started: std::time::Instant,
+}
+
+impl Drop for WriteLockTimer {
+    fn drop(&mut self) {
+        metrics::histogram!(
+            "steve_channel_supersession_write_lock_seconds",
+            "caller" => self.caller.code(),
+        )
+        .record(self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// Pending drafts and hand-off cards selected by [`plan_supersede`] to close.
+#[derive(Default)]
+pub struct SupersessionPlan {
+    pub drafts: Vec<repo::PendingAnswer>,
+    pub asks: Vec<repo::PendingHandoff>,
+}
+
+impl SupersessionPlan {
+    pub fn is_empty(&self) -> bool {
+        self.drafts.is_empty() && self.asks.is_empty()
+    }
+}
+
+/// Read-only phase of supersession: finds pending drafts and open hand-off cards in `space`
+/// covered by `what` without acquiring the SQLite writer lock.
+pub fn plan_supersede(
+    r: &mut impl Read,
     ws: &str,
     space: &str,
     what: Answering<'_>,
-    why: &str,
-    by: &str,
-) -> ChannelResult<usize> {
+) -> ChannelResult<SupersessionPlan> {
     let filter = match &what {
         Answering::YouThere { before, .. } => repo::Supersede::Before(*before),
         Answering::Messages(ids) => repo::Supersede::Messages(ids),
         Answering::All => repo::Supersede::All,
     };
-    let (drafts, asks) = repo::supersession(tx, ws, space, filter, SUBJECT_MESSAGE)?;
+    let (drafts, asks) = repo::supersession(r, ws, space, filter, SUBJECT_MESSAGE)?;
+    if drafts.is_empty() && asks.is_empty() {
+        return Ok(SupersessionPlan::default());
+    }
     // after your message: only what you are there for now (in a group, what you said is about it)
     let mut there = std::collections::HashMap::new();
-    let mut closes = |tx: &mut W<'_>, src: &str| -> ChannelResult<bool> {
+    let mut closes = |r: &mut _, src: &str| -> ChannelResult<bool> {
         let Answering::YouThere { now, .. } = &what else {
             return Ok(true);
         };
         if let Some(v) = there.get(src) {
             return Ok(*v);
         }
-        let v = owner_engaged(tx, ws, src, *now)?.is_some();
+        let v = owner_engaged(r, ws, src, *now)?.is_some();
         there.insert(src.to_string(), v);
         Ok(v)
     };
+    let mut planned_drafts = Vec::new();
+    for row in drafts {
+        if closes(r, &row.source)? {
+            planned_drafts.push(row);
+        }
+    }
+    let mut planned_asks = Vec::new();
+    for row in asks {
+        if closes(r, &row.source)? {
+            planned_asks.push(row);
+        }
+    }
+    Ok(SupersessionPlan {
+        drafts: planned_drafts,
+        asks: planned_asks,
+    })
+}
+
+/// Write phase of supersession: discards planned drafts and expires planned hand-off cards inside
+/// an active write transaction. Every target is re-checked atomically (`delivery::transition` /
+/// [`settle`]) so concurrent state changes between [`plan_supersede`] and this write stay safe.
+pub fn apply_supersede(
+    tx: &mut W<'_>,
+    ws: &str,
+    space: &str,
+    plan: &SupersessionPlan,
+    why: &str,
+    by: &str,
+) -> ChannelResult<usize> {
+    if plan.is_empty() {
+        return Ok(0);
+    }
     let mut closed = 0;
-    for row in &drafts {
+    for row in &plan.drafts {
         let id = &row.message;
-        if !closes(tx, &row.source)? {
+        use steve_store::channel_message_repo::delivery::{self, SentAt};
+        if !delivery::transition(tx, id, &[&row.status], "discarded", SentAt::Keep)? {
             continue;
         }
-        use steve_store::channel_message_repo::delivery::{self, SentAt};
-        delivery::transition(tx, id, &[&row.status], "discarded", SentAt::Keep)?;
         // A draft settled before its disclosure check completed.
         crate::basis::checking_stopped(tx, id, crate::outbound::R_DEALT_FIRST)?;
         if let Some(d) = steve_store::decision_repo::open_for(tx, ws, SUBJECT_MESSAGE, id)? {
@@ -598,10 +727,10 @@ pub fn supersede(
         )?;
         steve_store::channel_message_repo::emit(tx, ws, space, id);
     }
-    for row in &asks {
+    for row in &plan.asks {
         let src = &row.source;
         let d = &row.decision;
-        if closes(tx, src)? && settle(tx, d, why)? {
+        if settle(tx, d, why)? {
             closed += 1;
             steve_store::audit_repo::record(
                 tx,
@@ -615,6 +744,99 @@ pub fn supersede(
         }
     }
     Ok(closed)
+}
+
+/// Read-outside-lock supersession for callers not already holding a write transaction.
+/// Runs [`plan_supersede`] on a read snapshot and acquires the SQLite writer lock only when at
+/// least one waiting draft or hand-off card actually needs to close.
+#[track_caller]
+pub fn supersede_store(
+    store: &steve_store::Store,
+    ws: &str,
+    space: &str,
+    what: Answering<'_>,
+    why: &str,
+    by: &str,
+    caller: SupersedeCaller,
+) -> ChannelResult<usize> {
+    let started = std::time::Instant::now();
+    let plan = match store.read(|r| plan_supersede(r, ws, space, what)) {
+        Ok(plan) => plan,
+        Err(e) => {
+            record_supersession_metric(caller, SupersedeOutcome::Error, started.elapsed());
+            return Err(e);
+        }
+    };
+    if plan.is_empty() {
+        record_supersession_metric(caller, SupersedeOutcome::Empty, started.elapsed());
+        return Ok(0);
+    }
+    let res = store.write(|tx| {
+        let _hold = WriteLockTimer {
+            caller,
+            started: std::time::Instant::now(),
+        };
+        apply_supersede(tx, ws, space, &plan, why, by)
+    });
+    match res {
+        Ok(closed) => {
+            let outcome = if closed > 0 || !plan.drafts.is_empty() {
+                SupersedeOutcome::Applied
+            } else {
+                SupersedeOutcome::Empty
+            };
+            record_supersession_metric(caller, outcome, started.elapsed());
+            Ok(closed)
+        }
+        Err(e) => {
+            record_supersession_metric(caller, SupersedeOutcome::Error, started.elapsed());
+            Err(e)
+        }
+    }
+}
+
+/// Closes in `space` the drafts in your name (not your `/bot`'s) still waiting for you, the failed
+/// ones waiting for a retry, and the hand-off cards about the messages `what` names that someone
+/// else wrote: the draft is discarded, its card expires with `result.superseded = why`, `by` (your
+/// message, the later one, the setting) goes to the audit. Returns how many cards closed.
+///
+/// For callers already inside an active write transaction; standalone callers should use
+/// [`supersede_store`] so the read phase never holds the global write lock.
+pub fn supersede(
+    tx: &mut W<'_>,
+    ws: &str,
+    space: &str,
+    what: Answering<'_>,
+    why: &str,
+    by: &str,
+) -> ChannelResult<usize> {
+    let caller = SupersedeCaller::from_reason(why);
+    let started = std::time::Instant::now();
+    let _hold = WriteLockTimer { caller, started };
+    let res = (|| -> ChannelResult<(bool, usize)> {
+        let plan = plan_supersede(tx, ws, space, what)?;
+        if plan.is_empty() {
+            return Ok((false, 0));
+        }
+        let had_drafts = !plan.drafts.is_empty();
+        let closed = apply_supersede(tx, ws, space, &plan, why, by)?;
+        Ok((closed > 0 || had_drafts, closed))
+    })();
+    match res {
+        Ok((applied, closed)) => {
+            let outcome = if applied {
+                SupersedeOutcome::Applied
+            } else {
+                SupersedeOutcome::Empty
+            };
+            record_supersession_metric(caller, outcome, started.elapsed());
+            Ok(closed)
+        }
+        Err(e) => {
+            record_supersession_metric(caller, SupersedeOutcome::Error, started.elapsed());
+            Err(e)
+        }
+    }
 }
 
 /// Closes one open card as superseded (`expired`, `result.superseded = why`).
