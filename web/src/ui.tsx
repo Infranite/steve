@@ -26,17 +26,13 @@ import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sor
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { RunningNowPill } from "@/running-pill"
 import { reducedMotion } from "@/lib/motion"
-import { hubNavigationAllowed } from "@/hub"
+import { getRouteHash, go, replaceRoute, setRouteNotifier, subscribeRoute } from "@/route"
 
 /* ───────── routing ───────── */
 /* a route change cross-fades the content area (view-transition-name: page) while the sidebar stays; without view
- * transitions, or with reduced motion, it just changes. One single hashchange listener runs the navigation guard
- * before updating `routeHash` or notifying subscribers (or starting a View Transition), so a declined navigation
- * never starts a stale transition or unmounts a guarded view — including under prefers-reduced-motion. */
-let routeHash = typeof location !== "undefined" ? location.hash : ""
-const routeListeners = new Set<() => void>()
-const notifyRoute = () => {
-  const flush = () => { for (const cb of routeListeners) cb() }
+ * transitions, or with reduced motion, it just changes. One single hashchange listener in `@/route` runs the
+ * navigation guard and strips arrival parameters before updating `routeHash` or notifying subscribers. */
+setRouteNotifier((flush) => {
   const d = document as Document & { startViewTransition?: (f: () => void) => { ready: Promise<void>; finished: Promise<void> } }
   /* a transition the browser skips (a second route change before the first one drew) rejects its promises: nothing failed */
   if (d.startViewTransition && !reducedMotion()) {
@@ -49,24 +45,9 @@ const notifyRoute = () => {
   } else {
     flush()
   }
-}
-if (typeof window !== "undefined") {
-  window.addEventListener("hashchange", (e: HashChangeEvent) => {
-    if (!hubNavigationAllowed()) {
-      e.stopImmediatePropagation()
-      history.replaceState(null, "", location.pathname + location.search + routeHash)
-      return
-    }
-    routeHash = location.hash
-    notifyRoute()
-  }, true)
-}
-const hashSub = (cb: () => void) => {
-  routeListeners.add(cb)
-  return () => { routeListeners.delete(cb) }
-}
-export function useRoute() { const h = useSyncExternalStore(hashSub, () => routeHash); return h.replace(/^#\/?/, "").split("/") }
-export const go = (h: string) => { location.hash = h }
+})
+export function useRoute() { const h = useSyncExternalStore(subscribeRoute, getRouteHash); return h.replace(/^#\/?/, "").split("/") }
+export { go, replaceRoute }
 
 /* ───────── theme (light default, follows system) ───────── */
 export type ThemePref = "system" | "light" | "dark"

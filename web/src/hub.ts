@@ -422,19 +422,20 @@ export function answerOffer(add: boolean) {
 }
 
 /** Takes what the address asks for out of the address bar and out of history (a pairing code must not stay in
- * either), and keeps it for the page to act on. */
-function arrive() {
+ * either), and keeps it for the page to act on. Returns whether an arrival payload was consumed. */
+export function consumeArrival(): boolean {
   const a = readArrival(location.hash, location.href)
-  if (!a) return
+  if (!a) return false
   history.replaceState(null, "", location.pathname + location.search + a.rest)
   if (a.pair) request = a.pair
   /* inside a shell the list is the shell's: nothing is offered into it from an address */
   if (a.hubs?.length && !nativeBridge()) { try { sessionStorage.setItem(OFFER_KEY, JSON.stringify(a.hubs.map((h) => (h.name ? [h.url, h.name] : [h.url])))) } catch { /* private mode */ } }
   tell()
+  return true
 }
 if (typeof window !== "undefined" && typeof location !== "undefined" && typeof history !== "undefined") {
-  arrive()
-  window.addEventListener("hashchange", arrive)
+  consumeArrival()
+  window.addEventListener("hashchange", () => { consumeArrival() })
   window.addEventListener("storage", e => { if (e.key === HUBS_KEY) tell() })
 }
 
