@@ -123,8 +123,15 @@ CI_WAIT = 45 * 60
 CI_POLL = 30
 MERGE_TRIES = 3  # a merge refused because the target moved at that very moment is tried again
 MERGE_RETRY = 5
+MERGE_VIEW_POLL = 3  # seconds between `gh pr view` polls waiting for GitHub to reflect a completed merge
+TAG_FETCH_RETRY = 3  # seconds between `git fetch` retries waiting for origin to expose the merge commit
 CI_APPEAR = 300  # wait for GitHub Actions to schedule a push/PR run even under platform webhook lag
 CI_APPEAR_RETRIES = 1  # close+reopen the same release PR once before giving up on a missing PR run
+# Module-level clock hooks used by all polling/retry loops in this module. Tests override these
+# instead of monkeypatching global `time.monotonic`/`time.sleep`, which would otherwise also
+# intercept `subprocess.Popen._wait()` timeout polling on slow runners.
+monotonic = time.monotonic
+sleep = time.sleep
 # where gh is when PATH is launchd's bare one (a service running `cut` with its environment); the same places
 # the Hub looks (steve-core config.rs gh_cli())
 GH_PLACES = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
@@ -1148,13 +1155,13 @@ def ci_gate(repo, sha, branch, wait, ci_appear=CI_APPEAR):
     """Return once the CI workflow passed on `sha`; refuse when it failed, is missing, or still runs after
     `wait` seconds. This is the workflow conclusion, never a successful job."""
     short = sha[:7]
-    start = time.monotonic()
+    start = monotonic()
     said = None
     # Only the head's own push run counts: pull requests run the Linux jobs only, so a pull request's green
     # run never stands for the macOS half of a release.
     while True:
         run = ci_run(repo, sha, branch)
-        waited = time.monotonic() - start
+        waited = monotonic() - start
         if run is None:
             appear_limit = min(wait, ci_appear)
             if waited >= appear_limit:
@@ -1189,7 +1196,7 @@ def ci_gate(repo, sha, branch, wait, ci_appear=CI_APPEAR):
             print(f"waiting for CI on {short} ({state})", file=sys.stderr)
             said = state
         limit = min(wait, ci_appear) if run is None else wait
-        time.sleep(min(CI_POLL, max(0.0, limit - waited)))
+        sleep(min(CI_POLL, max(0.0, limit - waited)))
 
 
 def release_base(repo, head, branch, wait, ci_appear=CI_APPEAR):
@@ -1492,7 +1499,7 @@ def notes_ci(
     up. Timeouts, missing runs, and transient GitHub read failures raise `PendingReleasePr` so the
     caller keeps the PR and its branch open for the next `cut` to resume.
     """
-    start = time.monotonic()
+    start = monotonic()
     appear_start = start
     said = None
     retriggers = 0
@@ -1510,7 +1517,7 @@ def notes_ci(
                 ) from e
             raise
         run = newest(runs)
-        now = time.monotonic()
+        now = monotonic()
         waited = now - start
         appear_waited = now - appear_start
         if run is not None and run.get("status") == "completed":
@@ -1542,12 +1549,12 @@ def notes_ci(
                     file=sys.stderr,
                 )
                 retrigger_pr(repo, pr_number, what, release_branch=release_branch)
-                appear_start = time.monotonic()
+                appear_start = monotonic()
                 said = None
                 remaining = max(0.0, wait - (appear_start - start))
                 if remaining > 0:
                     step = min(CI_POLL, remaining, ci_appear) if ci_appear > 0 else min(CI_POLL, remaining)
-                    time.sleep(step)
+                    sleep(step)
                 continue
             if waited >= wait or appear_waited >= ci_appear:
                 if open_pr:
@@ -1584,7 +1591,7 @@ def notes_ci(
             )
         else:
             sleep_s = min(CI_POLL, remaining_wait)
-        time.sleep(sleep_s)
+        sleep(sleep_s)
 
 
 def merge(repo, number, sha):
@@ -1597,7 +1604,7 @@ def merge(repo, number, sha):
             why = str(e)
             if re.search(r"base branch was modified", why, re.I) and attempt < MERGE_TRIES:
                 print(f"{why}; merging again", file=sys.stderr)
-                time.sleep(MERGE_RETRY)
+                sleep(MERGE_RETRY)
                 continue
             if re.search(r"not mergeable|cannot be cleanly created|conflict", why, re.I):
                 raise Raced(f"release pull request #{number} does not merge cleanly: {why}")
@@ -1620,7 +1627,7 @@ def merge(repo, number, sha):
             raise Refused(f"can't read release pull request #{number}: {out.strip()[:200]!r}")
         if pr.get("state") == "MERGED" and (pr.get("mergeCommit") or {}).get("oid"):
             return pr["mergeCommit"]["oid"]
-        time.sleep(3)
+        sleep(MERGE_VIEW_POLL)
     raise Refused(f"release pull request #{number} did not show as merged")
 
 
@@ -1629,7 +1636,7 @@ def tag(repo, wt, target, version, branch):
     name = f"v{version}"
     for attempt in range(3):  # a merge GitHub reported may take a moment to show on the branch
         if attempt:
-            time.sleep(3)
+            sleep(TAG_FETCH_RETRY)
         git("fetch", "--quiet", "origin", cwd=repo, check=False, timeout=NET_TIMEOUT)
         if (
             git("merge-base", "--is-ancestor", target, f"refs/remotes/origin/{branch}", cwd=repo, check=False).returncode

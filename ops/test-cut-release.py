@@ -4,10 +4,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 CUT = Path(__file__).resolve().parent / "cut-release.py"
 ENV = dict(
@@ -286,6 +288,72 @@ def setup(tmp):
     a = Path(tmp, "a")
     git(tmp, "clone", "-q", str(origin), str(a))
     return origin, a
+
+
+class FakeClock:
+    """Override only `cut-release.py`'s module-level clock hooks; never mutate global `time`."""
+
+    def __init__(self, mod, *, start=1000.0):
+        self._mod = mod
+        self.now = float(start)
+        self.sleeps = []
+        self._saved = None
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds > 0, f"polling loop must never busy-spin with sleep({seconds})"
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def __enter__(self):
+        self._saved = (self._mod.monotonic, self._mod.sleep)
+        self._mod.monotonic, self._mod.sleep = self.monotonic, self.sleep
+        return self
+
+    def __exit__(self, *_exc):
+        self._mod.monotonic, self._mod.sleep = self._saved
+        self._saved = None
+        return False
+
+
+def fake_clock_subprocess_isolation_checks():
+    source = CUT.read_text(encoding="utf-8")
+    assert not re.search(r"\btime\.(?:monotonic|sleep)\s*\(", source), (
+        "ops/cut-release.py must call module-level monotonic()/sleep() hooks, not time.monotonic()/time.sleep()"
+    )
+    m = load_module("cut_release_clock_guard")
+    real_global_monotonic, real_global_sleep = time.monotonic, time.sleep
+    real_mod_monotonic, real_mod_sleep = m.monotonic, m.sleep
+
+    with FakeClock(m) as clock:
+        assert time.monotonic is real_global_monotonic and time.sleep is real_global_sleep
+        assert m.monotonic == clock.monotonic and m.sleep == clock.sleep
+        # Real child process lasting ~50ms forces Popen._wait(timeout=...) through its polling loop.
+        subprocess.run(
+            [sys.executable, "-c", "import time; time.sleep(0.05)"],
+            check=True,
+            timeout=5,
+        )
+        m.git("--version", cwd=CUT.parent, timeout=5)
+        assert clock.now == 1000.0 and clock.sleeps == [], (
+            f"subprocess timeout polling leaked into FakeClock: now={clock.now}, sleeps={clock.sleeps}"
+        )
+        m.sleep(15)
+        assert m.monotonic() == 1015.0 and clock.sleeps == [15]
+
+    assert m.monotonic is real_mod_monotonic and m.sleep is real_mod_sleep
+
+    # Hooks are restored even when the guarded block raises.
+    try:
+        with FakeClock(m):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert m.monotonic is real_mod_monotonic and m.sleep is real_mod_sleep
+    assert time.monotonic is real_global_monotonic and time.sleep is real_global_sleep
+    ok("FakeClock patches only cut-release module hooks; subprocess timeout waits never advance it")
 
 
 def ok(name):
@@ -1202,7 +1270,7 @@ def integration_checks():
             # Unmerged commit is never tagged.
             commit(b, {"src/u.txt": "u\n"}, "chore: unmerged")
             git(b, "push", "-q", "origin", "HEAD:refs/heads/elsewhere")
-            sleep, m.time.sleep = m.time.sleep, lambda s: None
+            real_sleep, m.sleep = m.sleep, lambda s: None
             try:
                 try:
                     m.tag(b, b, git(b, "rev-parse", "HEAD"), "0.5.2", "main")
@@ -1210,7 +1278,7 @@ def integration_checks():
                 except m.Refused as e:
                     assert "is not on origin's main" in str(e), e
             finally:
-                m.time.sleep = sleep
+                m.sleep = real_sleep
             ok("a commit main does not contain is never tagged")
         finally:
             os.environ.clear()
@@ -1833,20 +1901,6 @@ def ci_appear_and_reuse_checks():
 
         saved_env = dict(os.environ)
         os.environ.update({k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k == "PATH"})
-        real_monotonic, real_sleep = m.time.monotonic, m.time.sleep
-
-        class FakeClock:
-            def __init__(self):
-                self.now = 1000.0
-                self.sleeps = []
-
-            def monotonic(self):
-                return self.now
-
-            def sleep(self, seconds):
-                assert seconds > 0, f"polling loop must never busy-spin with sleep({seconds})"
-                self.sleeps.append(seconds)
-                self.now += seconds
 
         def set_prs_json(data):
             Path(ENV["FAKE_GH_PRS"]).write_text(json.dumps(data))
@@ -1856,10 +1910,9 @@ def ci_appear_and_reuse_checks():
             commit(a, {"src/d1.txt": "1\n"}, "fix(hub): wait patiently for delayed CI")
             git(a, "push", "-q", "origin", "main")
             set_ci(conclusion="success", release_pr={"appear_after_polls": 8, "conclusion": "success"})
-            clock = FakeClock()
-            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
             before = len(prs())
-            assert m.cut(a, "main", None, None, False) == "0.2.25"
+            with FakeClock(m) as clock:
+                assert m.cut(a, "main", None, None, False) == "0.2.25"
             assert len(prs()) == before + 1
             pr_rec = list(prs().values())[-1]
             assert pr_rec["state"] == "MERGED" and pr_rec["reopens"] == 0, pr_rec
@@ -1873,10 +1926,9 @@ def ci_appear_and_reuse_checks():
             commit(a, {"src/d2.txt": "2\n"}, "fix(hub): recover dropped webhook via reopen")
             git(a, "push", "-q", "origin", "main")
             set_ci(conclusion="success", release_pr={"appear_after_reopen": True, "conclusion": "success"})
-            clock = FakeClock()
-            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
             before = len(prs())
-            assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.2.26"
+            with FakeClock(m) as clock:
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.2.26"
             assert len(prs()) == before + 1
             pr_rec = list(prs().values())[-1]
             assert pr_rec["state"] == "MERGED" and pr_rec["reopens"] == 1, pr_rec
@@ -1892,14 +1944,13 @@ def ci_appear_and_reuse_checks():
             tested_base = git(a, "rev-parse", "HEAD")
             git(a, "push", "-q", "origin", "main")
             set_ci(conclusion="success", release_pr={"none": True})
-            clock = FakeClock()
-            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
             before = len(prs())
-            try:
-                m.cut(a, "main", None, None, False, ci_wait=900, ci_appear=300)
-                raise AssertionError("cut released with no CI run")
-            except m.PendingReleasePr as e:
-                assert "left open on release/v0.2.27" in str(e) and "after 1 re-trigger retry" in str(e), e
+            with FakeClock(m) as clock:
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=900, ci_appear=300)
+                    raise AssertionError("cut released with no CI run")
+                except m.PendingReleasePr as e:
+                    assert "left open on release/v0.2.27" in str(e) and "after 1 re-trigger retry" in str(e), e
             assert sum(clock.sleeps) == 600, clock.sleeps
             assert len(prs()) == before + 1
             pr_num, pr_rec = list(prs().items())[-1]
@@ -1913,7 +1964,6 @@ def ci_appear_and_reuse_checks():
             git(a, "push", "-q", "origin", "main")
 
             # GitHub Actions recovers: run real CLI `cut --ci-appear 120` -> reuses PR #pr_num without opening a new PR!
-            m.time.monotonic, m.time.sleep = real_monotonic, real_sleep
             set_ci(
                 commits={
                     tested_base: {"conclusion": "success"},
@@ -2046,38 +2096,36 @@ def ci_appear_and_reuse_checks():
             git(a, "checkout", "-q", "-B", "main", "origin/main")
             commit(a, {"src/r1.txt": "r1\n"}, "fix(hub): check retrigger failure modes")
             git(a, "push", "-q", "origin", "main")
-            clock = FakeClock()
-            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
             set_ci(conclusion="success", release_pr={"none": True}, close_fail="HTTP 502")
             before = len(prs())
-            try:
-                m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60)
-                raise AssertionError("cut succeeded when close failed")
-            except m.PendingReleasePr as e:
-                assert "failed before closing" in str(e) and "left open on release/v0.3.1" in str(e), e
+            with FakeClock(m):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60)
+                    raise AssertionError("cut succeeded when close failed")
+                except m.PendingReleasePr as e:
+                    assert "failed before closing" in str(e) and "left open on release/v0.3.1" in str(e), e
             r_num, r_rec = list(prs().items())[-1]
             assert len(prs()) == before + 1 and r_rec["state"] == "OPEN"
             assert git(origin, "branch", "--list", "release/v0.3.1") != ""
 
             # Now reuse that open PR, let close succeed but fail reopen -> branch must be cleaned up.
-            clock = FakeClock()
-            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
             set_ci(conclusion="success", release_pr={"none": True}, reopen_fail="HTTP 500")
-            try:
-                m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60)
-                raise AssertionError("cut succeeded when reopen failed")
-            except m.Refused as e:
-                assert not isinstance(e, m.PendingReleasePr) and "reopening failed" in str(e), e
+            with FakeClock(m):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60)
+                    raise AssertionError("cut succeeded when reopen failed")
+                except m.Refused as e:
+                    assert not isinstance(e, m.PendingReleasePr) and "reopening failed" in str(e), e
             assert prs()[r_num]["state"] == "CLOSED"
             assert git(origin, "branch", "--list", "release/v0.3.1") == ""
             ok("retrigger failure keeps PR open if close fails and cleans up branch if reopen fails")
         finally:
-            m.time.monotonic, m.time.sleep = real_monotonic, real_sleep
             os.environ.clear()
             os.environ.update(saved_env)
 
 
 if __name__ == "__main__":
+    fake_clock_subprocess_isolation_checks()
     unit_checks()
     integration_checks()
     latest_tested_checks()
