@@ -274,6 +274,8 @@ export default {
     openNamed: "Open: {{name}}",
     rowMetaClosed: "{{provider}} · {{kind}} · Closed",
     noPreview: "No message preview",
+    lastAuthorMe: "You",
+    senderPrefix: "{{sender}}: ",
     restore: "Restore",
     noMatch: "No matching conversations",
     noClosed: "No closed conversations",

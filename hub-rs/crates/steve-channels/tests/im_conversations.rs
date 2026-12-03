@@ -5028,6 +5028,164 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
         .expect("messages-only space listed");
     assert_eq!(only_row["last_text"], "安全可见的用户消息");
     assert_eq!(only_row["last_author"], "me");
+    assert_eq!(only_row["last_sender_name"], Value::Null);
+}
+
+#[tokio::test]
+async fn conversation_list_attributes_real_last_sender_across_owner_others_bots_and_steve() {
+    let h = setup(false).await;
+    // Seed a group observed on the owner's personal account (`h.me`), with another member and an
+    // alert bot.
+    h.fake.space(
+        "C_LAST_SENDER",
+        "告警与运维群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "我本人"), ("ulilei", "李雷")],
+    );
+    let fetch_row = |viewer: &Viewer, space_id: &str| {
+        conversations::list_page(
+            h.env.store(),
+            WS,
+            viewer,
+            &conversations::ListQuery::default(),
+            h.ch.now(),
+        )
+        .unwrap()
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .expect("conversation row")
+    };
+
+    // 1. Another group member sends a message -> `last_author = "other"` with readable name.
+    let mut from_lilei = FakeChannel::message("C_LAST_SENDER", "ls_1", "ulilei", "部署完成了");
+    from_lilei.sender.display_name = Some("李雷".into());
+    from_lilei.created = 1_000;
+    let in1 = h.ch.on_message(WS, &h.me, from_lilei).await.unwrap();
+    let sid = in1.space_id.clone();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "部署完成了");
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "李雷");
+
+    // 2. An alert bot sends a message -> `last_author = "other"` with bot display name (never `me`).
+    let mut from_alert =
+        FakeChannel::message("C_LAST_SENDER", "ls_2", "cli_alertbot01", "[P1] CPU > 95%");
+    from_alert.sender.display_name = Some("告警机器人".into());
+    from_alert.sender.is_bot = true;
+    from_alert.created = 2_000;
+    h.ch.on_message(WS, &h.me, from_alert).await.unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "[P1] CPU > 95%");
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "告警机器人");
+
+    // 3. An unresolved sender with only an opaque handle -> `last_author = "other"`, `last_sender_name = null`.
+    let mut from_opaque = FakeChannel::message(
+        "C_LAST_SENDER",
+        "ls_3",
+        "ou_0123456789abcdef",
+        "匿名机器人推送",
+    );
+    from_opaque.sender.display_name = None;
+    from_opaque.sender.is_bot = true;
+    from_opaque.created = 3_000;
+    h.ch.on_message(WS, &h.me, from_opaque).await.unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "匿名机器人推送");
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // 4. The owner sends a message -> `last_author = "me"`, `last_sender_name = null` for owner,
+    //    and `last_author = "other"` for another workspace member viewing the same space.
+    let mut from_me = FakeChannel::message("C_LAST_SENDER", "ls_4", "upx", "我来看下");
+    from_me.sender.display_name = Some("主人".into());
+    from_me.created = 4_000;
+    h.ch.on_message(WS, &h.me, from_me).await.unwrap();
+    let owner_row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(owner_row["last_text"], "我来看下");
+    assert_eq!(owner_row["last_author"], "me");
+    assert_eq!(owner_row["last_sender_name"], Value::Null);
+
+    let other_user = "usr_teammate";
+    seed::people::seed_member_user(h.env.store(), WS, other_user, "同事").unwrap();
+    let other_row = fetch_row(&Viewer::bare(WS, other_user), &sid);
+    assert_eq!(other_row["last_text"], "我来看下");
+    assert_eq!(other_row["last_author"], "other");
+    assert_eq!(other_row["last_sender_name"], "Dev");
+
+    // 5. Steve sends a proxy reply (`on_behalf = 'proxy'`) -> `last_author = "steve"`,
+    //    `last_sender_name = null` (never attributed to `me` or leaking owner's name as persona).
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::outbound::insert(
+                w,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: "cm_proxy_sent",
+                    ws: WS,
+                    space: &sid,
+                    thread: None,
+                    reply_to: None,
+                    account: None,
+                    persona: None,
+                    on_behalf: "proxy",
+                    text: Some("已代发确认"),
+                    status: "sent",
+                    created: 5_000,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "已代发确认");
+    assert_eq!(row["last_author"], "steve");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // 6. Steve sends via a named bot persona (`on_behalf = 'persona'`) -> `last_author = "steve"`
+    //    with the persona's readable name.
+    h.env
+        .store()
+        .write(|w| {
+            let p = steve_store::channel_personas::create(
+                w,
+                &steve_store::channel_personas::NewPersona {
+                    workspace: WS,
+                    name: "值班小运",
+                    bot: "steve",
+                    intro: "值班运维助手",
+                    soul: "",
+                    reveal: steve_store::channel_personas::Reveal::default(),
+                    signature: "",
+                    is_default: false,
+                    now: 5_500,
+                },
+            )?;
+            steve_store::channel_message_repo::outbound::insert(
+                w,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: "cm_persona_sent",
+                    ws: WS,
+                    space: &sid,
+                    thread: None,
+                    reply_to: None,
+                    account: None,
+                    persona: Some(&p.id),
+                    on_behalf: "persona",
+                    text: Some("已完成自动巡检"),
+                    status: "sent",
+                    created: 6_000,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "已完成自动巡检");
+    assert_eq!(row["last_author"], "steve");
+    assert_eq!(row["last_sender_name"], "值班小运");
 }
 
 /// PR #841 rework regressions (Blockers 2 & 3 + Should-fix 2):
