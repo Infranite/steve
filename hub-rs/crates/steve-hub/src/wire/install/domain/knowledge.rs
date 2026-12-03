@@ -33,6 +33,7 @@ install! { prepare(reg, cx) [mut registry] => [kb, kb_hooks, kstore, ov, registr
         store.clone(),
         kb.clone(),
     ));
+    registry.file_memory_ops(Box::new(steve_knowledge::memory_file::KnowledgeFileMemoryOps));
     steve_knowledge::drafts::register(&mut registry, kb.clone());
 }}
 

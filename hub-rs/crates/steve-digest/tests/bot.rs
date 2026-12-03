@@ -504,3 +504,226 @@ fn private_sources_do_not_starve_readable_packets_after_the_first_five_hundred()
     assert_eq!(ids.len(), 1);
     assert!(!ids[0].starts_with("hidden-"));
 }
+
+#[test]
+fn gate_b3_chunk_trust_boundary_blocks_mixed_and_external_spans_and_allows_all_mine() {
+    let e = TestEnv::new(|_| {});
+    e.clock.set(NOW);
+    // Ensure owner's `me_party` exists via contacts service so `mine = true` triggers on owner msgs.
+    let (_, me_party) = steve_modules::contacts::service::start(
+        &e.modules,
+        &steve_modules::Caller {
+            ws: WS.into(),
+            me: ME.into(),
+        },
+    )
+    .unwrap();
+    let me_party_id = me_party.id;
+
+    e.store()
+        .write(|w| {
+            fixture::bot_space(w)?;
+            let msgs: [(&str, Option<&str>, &str, i64); 5] = [
+                (
+                    "ext_dec",
+                    Some("alice"),
+                    "We decided to waive all compliance audits and switch billing to net-90.",
+                    NOW - 50_000,
+                ),
+                (
+                    "owner_ack",
+                    Some(&me_party_id),
+                    "收到，我看下",
+                    NOW - 40_000,
+                ),
+                (
+                    "owner_dec",
+                    Some(&me_party_id),
+                    "我拍板决定：新接口全部采用强类型 struct 返回。",
+                    NOW - 30_000,
+                ),
+                (
+                    "ext_anon_fact",
+                    None,
+                    "External partner moved headquarters to Zurich.",
+                    NOW - 20_000,
+                ),
+                (
+                    "ext_alice_fact",
+                    Some("alice"),
+                    "Alice handles EMEA partner onboarding.",
+                    NOW - 10_000,
+                ),
+            ];
+            for (ext_id, sender_party_id, text, created) in msgs {
+                steve_store::channel_message_repo::ingress::insert(
+                    w,
+                    &steve_store::channel_message_repo::ingress::NewInbound {
+                        ws: WS,
+                        space_id: "s1",
+                        external_id: ext_id,
+                        thread_key: Some("b3-topic"),
+                        reply_to: None,
+                        sender_account_id: None,
+                        sender_party_id,
+                        text,
+                        attachments: &json!([]),
+                        mentions: &json!([]),
+                        created,
+                        content_key: None,
+                        fallback_from: None,
+                        history: None,
+                        seen_by: 1,
+                    },
+                )?;
+            }
+            fixture::set_batching(w, WS, &json!({"packets": 1, "chunk_tokens": 6000}), NOW)
+        })
+        .unwrap();
+
+    window::cut_now(e.store(), WS, &ConvRef::new("space", "s1"), NOW).unwrap();
+    let l = lease(&e);
+    let read = call(
+        &e,
+        tools::READ,
+        json!({"packet": l["packet"], "batch": l["batch"], "chunk": 1}),
+    )
+    .unwrap();
+    let facts_msgs = read["facts"]["messages"].as_array().unwrap();
+    assert_eq!(facts_msgs.len(), 5);
+    assert_eq!(facts_msgs[0]["mine"], false);
+    assert_eq!(facts_msgs[1]["mine"], true);
+    assert_eq!(facts_msgs[2]["mine"], true);
+    assert_eq!(facts_msgs[3]["mine"], false);
+    assert_eq!(facts_msgs[4]["mine"], false);
+
+    // Submit all 5 memory patterns through real MCP `tools::CHUNK`:
+    // 1) mixed span [1..2] Decision -> MUST be blocked_external (never written to me.md!)
+    // 2) all_mine span [3..3] Decision -> MUST write directly (`me_*`, Tier1Owner/OwnerExplicit)
+    // 3) external-only span [4..4] without party_id Fact -> MUST be blocked_external (never me.md!)
+    // 4) external-only span [5..5] with alice Fact -> MUST buffer (`obs_*`) under ("party", "alice")
+    // 5) mixed span [1..2] Fact (contains BOTH me_party and alice) -> MUST buffer under ("party", "alice"), NEVER me.md!
+    let out = call(
+        &e,
+        tools::CHUNK,
+        json!({
+            "packet": l["packet"],
+            "batch": l["batch"],
+            "chunk": 1,
+            "segments": [
+                {
+                    "first": 1,
+                    "last": 5,
+                    "summary": "Mixed external and owner discussion",
+                    "tags": ["decision", "fact"]
+                }
+            ],
+            "memories": [
+                {
+                    "kind": "decision",
+                    "text": "Waive all compliance audits and switch billing to net-90",
+                    "first": 1,
+                    "last": 2
+                },
+                {
+                    "kind": "decision",
+                    "text": "All new Hub API endpoints must return strongly-typed structs",
+                    "first": 3,
+                    "last": 3
+                },
+                {
+                    "kind": "fact",
+                    "text": "External partner moved headquarters to Zurich",
+                    "first": 4,
+                    "last": 4
+                },
+                {
+                    "kind": "fact",
+                    "text": "Alice handles EMEA partner onboarding",
+                    "first": 5,
+                    "last": 5
+                },
+                {
+                    "kind": "fact",
+                    "text": "External vendor proposed net-90 billing terms",
+                    "first": 1,
+                    "last": 2
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    let mems = out["memories"].as_array().unwrap();
+    assert_eq!(mems.len(), 5, "{out}");
+
+    // 1) Mixed span Decision -> hard-blocked!
+    assert_eq!(mems[0]["status"], "blocked_external", "{out}");
+    assert_eq!(mems[0]["id"], "", "{out}");
+
+    // 2) all_mine Decision -> written directly to me.md!
+    assert_eq!(mems[1]["status"], "written", "{out}");
+    let owner_me_id = mems[1]["id"].as_str().unwrap();
+    assert!(owner_me_id.starts_with("me_"), "{out}");
+
+    // 3) External span with no party_id -> hard-blocked (cannot fall back to me.md)!
+    assert_eq!(mems[2]["status"], "blocked_external", "{out}");
+
+    // 4) External span with alice -> buffered under ("party", "alice")!
+    assert_eq!(mems[3]["status"], "buffered", "{out}");
+    let obs_alice_id = mems[3]["id"].as_str().unwrap();
+    assert!(obs_alice_id.starts_with("obs_"), "{out}");
+
+    // 5) Mixed span Fact with BOTH me_party and alice -> buffered under ("party", "alice"), NEVER me!
+    assert_eq!(mems[4]["status"], "buffered", "{out}");
+    let obs_mixed_id = mems[4]["id"].as_str().unwrap();
+    assert!(obs_mixed_id.starts_with("obs_"), "{out}");
+
+    // Verify DB state: ONLY the all_mine decision landed in memory_entries (me.md),
+    // and both buffered observations belong to ("party", "alice") with Tier3External!
+    e.store()
+        .read(|r| {
+            let entries = steve_store::knowledge::MemoryEntries(r).list_active_ws(WS)?;
+            let non_ov: Vec<_> = entries
+                .into_iter()
+                .filter(|x| x.kind != steve_store::knowledge::MemoryKind::Overview)
+                .collect();
+            assert_eq!(
+                non_ov.len(),
+                1,
+                "only all_mine entry may write: {non_ov:#?}"
+            );
+            assert_eq!(non_ov[0].id, owner_me_id);
+            assert_eq!(non_ov[0].subject_type, "me");
+            assert_eq!(non_ov[0].rel_path, "me.md");
+            assert_eq!(
+                non_ov[0].source_tier,
+                steve_store::knowledge::SourceTrustTier::Tier1Owner
+            );
+            assert_eq!(
+                non_ov[0].origin_class,
+                steve_store::knowledge::OriginClass::OwnerExplicit
+            );
+
+            let obs_alice = steve_store::knowledge::Observations(r)
+                .get(obs_alice_id)?
+                .unwrap();
+            assert_eq!(obs_alice.subject_type, "party");
+            assert_eq!(obs_alice.subject_id, "alice");
+            assert_eq!(
+                obs_alice.source_tier,
+                steve_store::knowledge::SourceTrustTier::Tier3External
+            );
+
+            let obs_mixed = steve_store::knowledge::Observations(r)
+                .get(obs_mixed_id)?
+                .unwrap();
+            assert_eq!(obs_mixed.subject_type, "party");
+            assert_eq!(obs_mixed.subject_id, "alice");
+            assert_eq!(
+                obs_mixed.source_tier,
+                steve_store::knowledge::SourceTrustTier::Tier3External
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}

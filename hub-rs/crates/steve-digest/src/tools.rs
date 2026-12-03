@@ -55,7 +55,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             CHUNK,
-            "Atomically save one whole chunk and acknowledge it. Segments use packet positions; IDs must come from packets or tool results. Matter: existing id or new_matter title, never both. A stable reply-chain reuses its existing matter; conflicting assignment is rejected. Memory id indexes an existing memory; without id proposes a candidate (supersedes follows confirmation). Todos/memories may use matter_at (a source position in a submitted segment) to link its newly created matter without guessing its ID. Todo due needs exact source words. Cover every positive position of the chunk with a segment (including noise). A repeated finished chunk is a no-op. Summary-only packets reject associations/todos/memories.",
+            "Atomically save one whole chunk and acknowledge it. Segments use packet positions; IDs must come from packets or tool results. Matter: existing id or new_matter title, never both. A stable reply-chain reuses its existing matter; conflicting assignment is rejected. Memory id indexes an existing memory; without id proposes/ingests a memory (supersedes follows confirmation). To record an owner-explicit decision, rule, preference, or commitment directly, cite ONLY owner-authored message positions (mine = true); mixed or external spans are treated conservatively as external signals. Todos/memories may use matter_at (a source position in a submitted segment) to link its newly created matter without guessing its ID. Todo due needs exact source words. Cover every positive position of the chunk with a segment (including noise). A repeated finished chunk is a no-op. Summary-only packets reject associations/todos/memories.",
             props(json!({
                 "chunk": {"type": "integer", "minimum": 1},
                 "segments": {"type": "array", "maxItems": 100, "items": {"type": "object", "additionalProperties": false, "properties": {
@@ -66,7 +66,7 @@ pub fn tools() -> Vec<Value> {
                     "text": {"type": "string", "minLength": 1, "maxLength": 500}, "positions": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}},
                     "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "due": {"type": "integer"}, "due_quote": {"type": "string"}}, "required": ["text", "positions"]}},
                 "memories": {"type": "array", "maxItems": 10, "items": {"type": "object", "additionalProperties": false, "properties": {
-                    "id": {"type": "string"}, "text": {"type": "string", "minLength": 1, "maxLength": 2000}, "kind": {"type": "string", "enum": ["fact", "preference", "rule", "event"]},
+                    "id": {"type": "string"}, "text": {"type": "string", "minLength": 1, "maxLength": 2000}, "kind": {"type": "string", "enum": ["fact", "decision", "preference", "rule", "event"]},
                     "first": {"type": "integer", "minimum": 1}, "last": {"type": "integer", "minimum": 1}, "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "supersedes": {"type": "string"}}, "required": ["first", "last"]}}
             })),
             &["packet", "batch", "chunk", "segments"],
@@ -700,8 +700,9 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         for mm in a.memories {
             check_range(mm.first, mm.last)?;
             let r = range(&p, mm.first, mm.last)?;
-            let people = parties(&messages(&p, mm.first, mm.last)?);
-            let id = match mm.id {
+            let range_msgs = messages(&p, mm.first, mm.last)?;
+            let people = parties(&range_msgs);
+            let (id, should_link) = match mm.id {
                 Some(id) => {
                     if mm.supersedes.is_some() || mm.text.is_some() || mm.kind.is_some() {
                         return Err(bad("existing memory index cannot rewrite memory"));
@@ -713,13 +714,13 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         .as_array_mut()
                         .unwrap()
                         .push(json!({"id": id, "indexed": true}));
-                    id
+                    (id, true)
                 }
                 None => {
                     use steve_knowledge::ingest::{
                         IngestOutcome, fallback_policy_for_store, ingest_digest_memory_in,
                     };
-                    use steve_store::knowledge::MemoryKind;
+                    use steve_store::knowledge::{MemoryKind, OriginClass, SourceTrustTier};
                     let text = mm
                         .text
                         .filter(|s| !s.trim().is_empty() && s.chars().count() <= 2000)
@@ -729,6 +730,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         matches!(
                             k,
                             MemoryKind::Fact
+                                | MemoryKind::Decision
                                 | MemoryKind::Preference
                                 | MemoryKind::Rule
                                 | MemoryKind::Event
@@ -742,25 +744,52 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                             .filter(|status| status == "confirmed")
                             .ok_or_else(|| bad("superseded memory not visible or confirmed"))?;
                     }
+                    // Determine trust provenance strictly from message authorship:
+                    // ONLY spans where EVERY cited message is owner-authored (`all_mine`) qualify
+                    // for `(Tier1Owner, OwnerExplicit)` fast-path writes. Any mixed or purely
+                    // external span stays `(Tier3External, ExternalEntity)` so external statements
+                    // can never bypass owner isolation (`me`, rules, preferences, decisions) or
+                    // corroboration buffering.
+                    let all_mine = !range_msgs.is_empty()
+                        && range_msgs.iter().all(|v| v["mine"].as_bool() == Some(true));
+                    let (source_tier, origin_class) = if all_mine {
+                        (SourceTrustTier::Tier1Owner, OriginClass::OwnerExplicit)
+                    } else {
+                        (SourceTrustTier::Tier3External, OriginClass::ExternalEntity)
+                    };
                     let policy = fallback_policy_for_store(&m.store);
                     let evidence = format!("{} {}–{}", p.conv, r.first_id, r.last_id);
                     let outcome = ingest_digest_memory_in(
-                        w, &policy, &cx.ws, user, &cx.bot_id, &p.id, &p.conv, mem_kind, &text,
-                        &evidence, &people, now,
+                        w,
+                        &policy,
+                        &cx.ws,
+                        user,
+                        &cx.bot_id,
+                        &p.id,
+                        &p.conv,
+                        mem_kind,
+                        &text,
+                        &evidence,
+                        &people,
+                        source_tier,
+                        origin_class,
+                        now,
                     )?;
-                    let (id, status) = match &outcome {
-                        IngestOutcome::Written { entry, .. } => (entry.id.clone(), "written"),
+                    let (id, status, should_link) = match &outcome {
+                        IngestOutcome::Written { entry, .. } => (entry.id.clone(), "written", true),
                         IngestOutcome::Buffered { observation } => {
-                            (observation.id.clone(), "buffered")
+                            (observation.id.clone(), "buffered", false)
                         }
-                        IngestOutcome::Proposed { revision } => (revision.id.clone(), "proposed"),
+                        IngestOutcome::Proposed { revision } => {
+                            (revision.id.clone(), "proposed", false)
+                        }
                         IngestOutcome::CorroboratedExisting { entry_id, .. } => {
-                            (entry_id.clone(), "corroborated")
+                            (entry_id.clone(), "corroborated", true)
                         }
                         IngestOutcome::RefusedReadOnly { source_id } => {
-                            (source_id.clone(), "refused_read_only")
+                            (source_id.clone(), "refused_read_only", false)
                         }
-                        IngestOutcome::Dropped(reason) => (String::new(), reason.code()),
+                        IngestOutcome::Dropped(reason) => (String::new(), reason.code(), false),
                     };
                     if !id.is_empty() {
                         w.digest_changes().record(NewChange {
@@ -779,14 +808,14 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         .as_array_mut()
                         .unwrap()
                         .push(json!({"id": id, "status": status}));
-                    id
+                    (id, should_link)
                 }
             };
             if id.is_empty() {
                 continue;
             }
             let target = target_at(mm.matter, mm.matter_at)?;
-            if id.starts_with("mm_") {
+            if should_link {
                 let added = memindex::link(
                     w,
                     &cx.ws,

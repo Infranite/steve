@@ -307,6 +307,8 @@ pub fn delete(tx: &mut W<'_>, id: &str) -> Result<bool> {
     };
     tx.conn
         .run("DELETE FROM mem_about WHERE mem_id = ?", [id])?;
+    tx.conn
+        .run("DELETE FROM mem_ranges WHERE mem_id = ?", [id])?;
     tx.conn.run("DELETE FROM mems WHERE id = ?", [id])?;
     tx.emit(steve_types::DomainEvent::from(
         steve_types::ConfigEvent::Mm {

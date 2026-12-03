@@ -116,6 +116,8 @@ fn extracted(text: String) -> Extracted {
         text,
         kind: TextKind::Markdown,
         front: FrontMatter::default(),
+        front_lines: 0,
+        raw_markdown: None,
     }
 }
 

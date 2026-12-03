@@ -13,12 +13,16 @@ use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult, Caller, Modules};
 use steve_store::base::mems::{Mem, MemFilter};
 use steve_store::base::{ObjRef, Viewer};
-use steve_store::knowledge::{DocFilter, DocRow, Documents, Memories, ProjectProposals, SourceRow};
-use steve_store::{ItemEvidence, Read, References, StoreError};
+use steve_store::knowledge::{
+    DocFilter, DocRow, Documents, Memories, MemoryEntries, MemoryEntryRow, MemoryKind,
+    ProjectProposals, SourceRow,
+};
+use steve_store::{Contacts, ItemEvidence, Read, References, StoreError};
 
+use crate::memory_file;
 use crate::proposals::proposal_out;
 use crate::provenance::{self, add_used, use_counts};
-use crate::service::{doc_brief, mem_json_for, prepare};
+use crate::service::{doc_brief, mem_json_for, memory_entry_json, memory_subject_name, prepare};
 
 /// How many recent uses a subject shows.
 const USES_SHOWN: usize = 12;
@@ -44,6 +48,9 @@ async fn get_route(
 
 /// Where a subject's own page is.
 pub fn subject_href(r: &ObjRef) -> String {
+    if memory_file::is_unresolved_subject(&r.id) {
+        return String::new();
+    }
     match r.kind.as_str() {
         "party" => format!("#/contacts/{}", r.id),
         "item" => format!("#/items/{}", r.id),
@@ -64,7 +71,11 @@ fn subject_category(
 ) -> Result<(&'static str, Option<String>), StoreError> {
     match r.kind.as_str() {
         "project" => Ok(("project", None)),
+        "org" => Ok(("org", Some("org".into()))),
         "party" => {
+            if memory_file::is_unresolved_subject(&r.id) {
+                return Ok(("person", Some("contact".into())));
+            }
             let pk = References(c).party_kind(ws, &r.id)?;
             let cat = match pk.as_deref() {
                 Some("org" | "team") => "org",
@@ -78,12 +89,14 @@ fn subject_category(
     }
 }
 
-/// Everything visible to the viewer, gathered once: memories, documents with their sources, and
-/// which project each item belongs to.
+/// Everything visible to the viewer, gathered once: legacy memories, file-backed `memory_entries`,
+/// documents with their sources, and which project each item belongs to.
 struct Seen {
     mems: Vec<Mem>,
+    entries: Vec<MemoryEntryRow>,
     docs: Vec<(DocRow, SourceRow)>,
     project_of: HashMap<String, String>,
+    me_party: Option<String>,
 }
 
 fn seen(c: &mut impl Read, viewer: &Viewer) -> Result<Seen, StoreError> {
@@ -94,6 +107,11 @@ fn seen(c: &mut impl Read, viewer: &Viewer) -> Result<Seen, StoreError> {
             ..MemFilter::default()
         },
     )?;
+    let entries: Vec<MemoryEntryRow> = MemoryEntries(c)
+        .list_non_deleted_ws(&viewer.ws)?
+        .into_iter()
+        .filter(|e| e.kind != MemoryKind::Overview && viewer.sees(&e.visibility, &e.created_by))
+        .collect();
     let rows = Documents(c).docs_visible(
         viewer,
         &DocFilter {
@@ -114,10 +132,17 @@ fn seen(c: &mut impl Read, viewer: &Viewer) -> Result<Seen, StoreError> {
         }
     }
     let project_of = ItemEvidence(c).projects(&viewer.ws)?.into_iter().collect();
+    let me_party = if !viewer.user.is_empty() {
+        Contacts::new(c).user_party(&viewer.ws, &viewer.user)?
+    } else {
+        None
+    };
     Ok(Seen {
         mems,
+        entries,
         docs,
         project_of,
+        me_party,
     })
 }
 
@@ -174,6 +199,20 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
                 });
             }
         }
+        let mut entry_doc_ids: HashMap<ObjRef, String> = HashMap::new();
+        for e in &s.entries {
+            let r = ObjRef::new(&e.subject_type, &e.subject_id);
+            if let Some(ref did) = e.doc_id {
+                entry_doc_ids
+                    .entry(r.clone())
+                    .or_insert_with(|| did.clone());
+            }
+            let at = e.updated_at;
+            bump(r, &|t| {
+                t.mems += 1;
+                t.last = t.last.max(at);
+            });
+        }
         for (d, _) in &s.docs {
             for r in doc_subjects(c, d)? {
                 let at = d.updated;
@@ -196,10 +235,20 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
         for r in order {
             let t = &tally[&r];
             let (category, party_kind) = subject_category(c, &viewer.ws, &r)?;
+            let name = match References(c).in_workspace(&viewer, &r)? {
+                Some(n) if !n.trim().is_empty() => n,
+                _ => memory_subject_name(
+                    c,
+                    &viewer,
+                    &r.kind,
+                    &r.id,
+                    entry_doc_ids.get(&r).map(String::as_str),
+                ),
+            };
             out.push(json!({
                 "type": r.kind,
                 "id": r.id,
-                "name": References(c).in_workspace(&viewer, &r)?.unwrap_or_default(),
+                "name": name,
                 "category": category,
                 "party_kind": party_kind,
                 "href": subject_href(&r),
@@ -223,28 +272,56 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
     })
 }
 
+fn entry_matches_subject(e: &MemoryEntryRow, r: &ObjRef, me_party: Option<&str>) -> bool {
+    if e.subject_type == r.kind && e.subject_id == r.id {
+        return true;
+    }
+    e.subject_type == "me"
+        && ((r.kind == "me" && r.id == "me")
+            || (r.kind == "party" && me_party == Some(r.id.as_str())))
+}
+
 /// `GET /kb/subjects/{type}/{id}`: `{type, id, name, category, party_kind, href, mems: [Mem…],
 /// docs: [DocBrief…], proposals: [ProposalOut…], uses: […]}`.
 pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
     prepare(m, who)?;
     let viewer = m.viewer(who)?;
     crate::read_api(&m.store, |c| {
-        let name = References(c).in_workspace(&viewer, r)?;
-        if name.is_none() && r.kind != "me" {
+        let s = seen(c, &viewer)?;
+        let matching_entries: Vec<&MemoryEntryRow> = s
+            .entries
+            .iter()
+            .filter(|e| entry_matches_subject(e, r, s.me_party.as_deref()))
+            .collect();
+        let ref_name = References(c).in_workspace(&viewer, r)?;
+        if ref_name.is_none() && r.kind != "me" && matching_entries.is_empty() {
             return Err(ApiError::not_found("对象"));
         }
+        let name = ref_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| {
+                let doc_id = matching_entries.iter().find_map(|e| e.doc_id.as_deref());
+                memory_subject_name(c, &viewer, &r.kind, &r.id, doc_id)
+            });
         let (category, party_kind) = subject_category(c, &viewer.ws, r)?;
-        let s = seen(c, &viewer)?;
         let mem_uses = use_counts(c, &who.ws, "mem")?;
         let doc_uses = use_counts(c, &who.ws, "chunk")?;
         let mut objs = Vec::new();
-        let mut mems_out = Vec::new();
+        let mut mems_with_ts: Vec<(i64, String, Value)> = Vec::new();
         for x in s.mems.iter().filter(|x| mem_subjects(x, &s).contains(r)) {
             let mut v = mem_json_for(c, &viewer, x);
             add_used(&mut v, &mem_uses);
             objs.push(("mem".to_string(), x.id.clone()));
-            mems_out.push(v);
+            mems_with_ts.push((x.updated, x.id.clone(), v));
         }
+        for e in matching_entries {
+            if let Some((_, v)) = memory_entry_json(c, &viewer, e) {
+                objs.push(("memory_entry".to_string(), e.id.clone()));
+                mems_with_ts.push((e.updated_at, e.id.clone(), v));
+            }
+        }
+        mems_with_ts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mems_out: Vec<Value> = mems_with_ts.into_iter().map(|(_, _, v)| v).collect();
         let mut docs_out = Vec::new();
         for (d, src) in &s.docs {
             if doc_subjects(c, d)?.contains(r) {
@@ -254,7 +331,7 @@ pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
                 docs_out.push(v);
             }
         }
-        let proposals_out = if r.kind == "project" {
+        let proposals_out = if r.kind == "project" && !memory_file::is_unresolved_subject(&r.id) {
             ProjectProposals(c)
                 .list(&viewer.ws, Some(&r.id), None)?
                 .iter()
@@ -267,7 +344,7 @@ pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
         Ok(json!({
             "type": r.kind,
             "id": r.id,
-            "name": name.unwrap_or_default(),
+            "name": name,
             "category": category,
             "party_kind": party_kind,
             "href": subject_href(r),
@@ -300,8 +377,10 @@ mod tests {
     fn a_project_gathers_what_its_items_left() {
         let s = Seen {
             mems: Vec::new(),
+            entries: Vec::new(),
             docs: Vec::new(),
             project_of: HashMap::from([("ST-1".to_string(), "prj_1".to_string())]),
+            me_party: None,
         };
         let mut m = test_mem();
         m.source_type = "item".into();

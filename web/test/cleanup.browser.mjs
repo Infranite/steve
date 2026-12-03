@@ -11,6 +11,7 @@ try {
   for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "multi-retry", "upstream", "upstream-optout", "integrations-sse", "account-sse"]) {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 } })
     const errors = [], unexpected = [], mutations = []
+    let pluginListCalls = 0
     let failAlphaOnce = mode === "multi-retry"
     let disconnected = false
     page.on("pageerror", e => errors.push(e.message))
@@ -45,6 +46,10 @@ try {
             status: "ok", missing: 0, identities: [{ kind: "you", connection: conn }],
           }],
         })
+      }
+      if (u.pathname === "/api/plugins" && request.method() === "GET") {
+        pluginListCalls++
+        return reply({ target: "fixture", owner: false, stores: [] })
       }
       if (u.pathname === "/api/channels/accounts") return reply([])
       if (u.pathname === "/api/channels/cleanup/leftovers") return reply([])
@@ -118,6 +123,7 @@ try {
       await page.locator("[data-disconnect-dialog]").waitFor({ state: "detached" })
       assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
+      assert.equal(pluginListCalls, 1, "IntegrationsRoute provider view must fetch GET /api/plugins once")
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
@@ -136,6 +142,7 @@ try {
       await page.locator("[data-disconnect-dialog]").waitFor({ state: "detached" })
       assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
+      assert.equal(pluginListCalls, 0)
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
@@ -156,6 +163,7 @@ try {
         { type: "disconnect", id: "alpha", revokeUpstream: true },
         { type: "disconnect", id: "alpha", revokeUpstream: true },
       ])
+      assert.equal(pluginListCalls, 0)
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
@@ -172,6 +180,7 @@ try {
       await page.locator("[data-toast-id]").getByText("已断开", { exact: true }).waitFor()
       assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
+      assert.equal(pluginListCalls, 0)
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
@@ -188,6 +197,7 @@ try {
       await page.locator('[data-fixture-state="done"]').waitFor()
       assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: false }])
+      assert.equal(pluginListCalls, 0)
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
@@ -237,6 +247,7 @@ try {
       ? [["alpha", ["alpha-open", "alpha-resolved"]], ["beta", ["beta-decision"]]]
       : [["alpha", ["alpha-open", "alpha-resolved"]]])
     assert(cleanups.every(m => m.body.confirm === true && m.body.level === "all"))
+    assert.equal(pluginListCalls, 0)
     assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
     results.push({ width, mode, passed: true }); await page.close()
   }

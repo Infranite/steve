@@ -210,23 +210,31 @@ pub async fn finished(m: &Modules, kb: &Knowledge, item_id: &str) -> ApiResult<V
     };
     let task = extract::Task {
         goals: &f.goals,
-        events: false,
+        events: true,
         project: f.project_id.as_deref(),
     };
     let prepared = extract::prepare(m, kb, &origin, &extract_text(&f), Some(&f.id), task).await?;
     let now = m.clock.now();
     let policy = kb.folder_policy().clone();
-    m.blocking(move |m| {
-        m.store.write(|tx| {
-            if Documents(tx).mark(&origin.ws, &mark)?.as_deref() == Some(stamp.as_str()) {
-                return Ok(Vec::new());
-            }
-            let report = extract::commit_in(tx, &policy, &origin, &prepared, now)?;
-            Documents(tx).set_mark(&origin.ws, &mark, &stamp, now)?;
-            Ok(report.outcomes)
+    let ws_for_synth = origin.ws.clone();
+    let outcomes = m
+        .blocking(move |m| {
+            m.store.write(|tx| {
+                if Documents(tx).mark(&origin.ws, &mark)?.as_deref() == Some(stamp.as_str()) {
+                    return Ok(Vec::new());
+                }
+                let report = extract::commit_in(tx, &policy, &origin, &prepared, now)?;
+                Documents(tx).set_mark(&origin.ws, &mark, &stamp, now)?;
+                Ok(report.outcomes)
+            })
         })
-    })
-    .await
+        .await?;
+    if outcomes.iter().any(|o| o.is_written())
+        && let Err(e) = crate::synthesis::maybe_refresh_ws_overviews(m, &ws_for_synth, now).await
+    {
+        tracing::warn!(ws = %ws_for_synth, item = %f.id, "kb.items: overview refresh failed: {e}");
+    }
+    Ok(outcomes)
 }
 
 /// The knowledge module's item hooks: `on_finished` extracts candidates and project proposals in a

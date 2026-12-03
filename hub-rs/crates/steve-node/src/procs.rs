@@ -6,8 +6,11 @@
 
 use std::time::{Duration, Instant};
 
+use steve_runtime::process::{GroupState, GroupStopResult};
+
 /// How long the remnants of a finished or killed group may take to disappear.
 pub(crate) const GONE_WAIT: Duration = Duration::from_secs(3);
+const STOP_PHASE_WAIT: Duration = Duration::from_secs(3);
 
 /// What became of a process group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,87 +28,25 @@ impl Stopped {
     }
 }
 
-enum Probe {
-    Gone,
-    Alive,
-    Uncertain,
-}
-
-fn probe(pgid: i64) -> Probe {
-    if pgid <= 1 {
-        return Probe::Uncertain;
-    }
-    let r = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-    if r == 0 {
-        return Probe::Alive;
-    }
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => Probe::Gone,
-        _ => Probe::Uncertain,
-    }
-}
-
 /// The start time of process `pid` (seconds since the epoch, with sub-second precision folded in),
-/// `None` when it does not exist or cannot be read.
+/// `None` when it does not exist or cannot be read. Delegates to `steve_runtime::process::start_time`
+/// so Hub and Node share one kernel identity implementation.
 pub(crate) fn start_time(pid: i64) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid as libc::c_int,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                &mut info as *mut _ as *mut libc::c_void,
-                size,
-            )
-        };
-        if n != size {
-            return None;
-        }
-        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // field 22 of /proc/<pid>/stat, after the command in parentheses
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = &s[s.rfind(')')? + 2..];
-        let ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
-        let boot: u64 = std::fs::read_to_string("/proc/stat")
-            .ok()?
-            .lines()
-            .find_map(|l| l.strip_prefix("btime "))?
-            .parse()
-            .ok()?;
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if hz <= 0 {
-            return None;
-        }
-        boot.checked_mul(hz as u64)?.checked_add(ticks)
-    }
-}
-
-/// The recorded group is still the one the Node started: its leader, if alive, began when recorded.
-/// (While any member of a group lives, its id is not given to another group; a dead leader with
-/// living members is still ours.)
-fn ours(pgid: i64, started: Option<u64>) -> bool {
-    match (start_time(pgid), started) {
-        (Some(now), Some(then)) => now == then,
-        // A missing or unreadable leader is not proof of group ownership. Without a
-        // durable group handle (e.g. a cgroup) leave it uncertain for reconciliation.
-        (None, _) => false,
-        (Some(_), None) => false,
-    }
+    let pid = u32::try_from(pid).ok()?;
+    steve_runtime::process::start_time(pid)
 }
 
 /// Is the group gone (without touching it)?
+/// Delegates to `steve_runtime::process::group_state` so Hub and Node enforce identical ownership
+/// and cold-leaderless refusal semantics.
 pub(crate) fn state(pgid: i64, started: Option<u64>) -> Stopped {
-    match probe(pgid) {
-        Probe::Gone => Stopped::Gone,
-        Probe::Uncertain => Stopped::Uncertain,
-        Probe::Alive if !ours(pgid, started) => Stopped::Uncertain,
-        Probe::Alive => Stopped::Alive,
+    let Ok(pgid_u32) = u32::try_from(pgid) else {
+        return Stopped::Uncertain;
+    };
+    match steve_runtime::process::group_state(pgid_u32, pgid_u32, started.unwrap_or(0)) {
+        GroupState::Gone => Stopped::Gone,
+        GroupState::AliveOwned => Stopped::Alive,
+        GroupState::Uncertain => Stopped::Uncertain,
     }
 }
 
@@ -199,83 +140,28 @@ fn started_in(table: &[(u32, u32, u32)], root: u32) -> Vec<u32> {
     v
 }
 
-/// What a stop sees of a group while it stops it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
-    Gone,
-    /// Alive, and its leader is the one recorded.
-    Ours,
-    /// Alive, its leader gone: once the Node signalled the group, its members still dying.
-    Leaderless,
-    /// Not signalable for now (EPERM; on macOS a dying member can cause it for a moment).
-    Unsignalable,
-    /// Its leader is another process than the one recorded (or none was recorded).
-    Other,
-}
-
-fn seen(pgid: i64, started: Option<u64>) -> Seen {
-    match probe(pgid) {
-        Probe::Gone => Seen::Gone,
-        Probe::Uncertain => Seen::Unsignalable,
-        Probe::Alive => match (start_time(pgid), started) {
-            (Some(now), Some(then)) if now == then => Seen::Ours,
-            (None, Some(_)) => Seen::Leaderless,
-            _ => Seen::Other,
-        },
-    }
-}
-
 /// Stops the group (TERM, then KILL) and says what became of it.
+/// Delegates to `steve_runtime::process::stop_verified_group_async` so Hub and Node share one
+/// verified stop state machine.
 pub(crate) async fn stop(pgid: i64, started: Option<u64>) -> Stopped {
-    stop_checked(
-        || seen(pgid, started),
-        |signal| unsafe { libc::kill(-(pgid as libc::pid_t), signal) == 0 },
+    let Ok(pgid_u32) = u32::try_from(pgid) else {
+        return Stopped::Uncertain;
+    };
+    let Some(expected_started) = started.filter(|s| *s > 0) else {
+        return state(pgid, started);
+    };
+    match steve_runtime::process::stop_verified_group_async(
+        pgid_u32,
+        pgid_u32,
+        expected_started,
+        STOP_PHASE_WAIT,
+        STOP_PHASE_WAIT,
     )
     .await
-}
-
-/// Only a group whose recorded leader is proven is signalled first. Once it was, its leader dying
-/// before the rest is what a stop looks like: while any member lives the group's id is not given
-/// to another group, so a leaderless group is still the one signalled and is waited out (and
-/// KILLed). A leader that is another process stops everything.
-async fn stop_checked(
-    mut seen: impl FnMut() -> Seen,
-    mut signal: impl FnMut(i32) -> bool,
-) -> Stopped {
-    match seen() {
-        Seen::Ours => {}
-        Seen::Gone => return Stopped::Gone,
-        _ => return Stopped::Uncertain,
-    }
-    for sig in [libc::SIGTERM, libc::SIGKILL] {
-        match seen() {
-            Seen::Gone => return Stopped::Gone,
-            Seen::Other => return Stopped::Uncertain,
-            Seen::Ours | Seen::Leaderless => {
-                if !signal(sig) {
-                    return if seen() == Seen::Gone {
-                        Stopped::Gone
-                    } else {
-                        Stopped::Uncertain
-                    };
-                }
-            }
-            // waited out below, never signalled
-            Seen::Unsignalable => {}
-        }
-        for _ in 0..30 {
-            match seen() {
-                Seen::Gone => return Stopped::Gone,
-                Seen::Other => return Stopped::Uncertain,
-                _ => {}
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    match seen() {
-        Seen::Gone => Stopped::Gone,
-        Seen::Ours | Seen::Leaderless => Stopped::Alive,
-        Seen::Unsignalable | Seen::Other => Stopped::Uncertain,
+    {
+        GroupStopResult::Gone => Stopped::Gone,
+        GroupStopResult::StillAlive => Stopped::Alive,
+        GroupStopResult::RefusedIdentityMismatch | GroupStopResult::Error(_) => Stopped::Uncertain,
     }
 }
 
@@ -369,59 +255,77 @@ mod tests {
 
     #[tokio::test]
     async fn lost_identity_prevents_escalation() {
+        use steve_runtime::process::{GroupObservation, stop_verified_group_checked_async};
         let mut probes = 0;
         let mut signals = vec![];
-        let stopped = stop_checked(
+        let res = stop_verified_group_checked_async(
             || {
                 probes += 1;
-                if probes <= 2 { Seen::Ours } else { Seen::Other }
+                if probes <= 2 {
+                    GroupObservation::Ours
+                } else {
+                    GroupObservation::Other
+                }
             },
             |s| {
                 signals.push(s);
-                true
+                Ok(())
             },
+            || std::future::ready(()),
+            30,
+            30,
         )
         .await;
-        assert_eq!(stopped, Stopped::Uncertain);
+        assert_eq!(res, GroupStopResult::RefusedIdentityMismatch);
         assert_eq!(signals, vec![libc::SIGTERM]);
-        assert!(!ours(std::process::id() as i64, None));
+        assert_eq!(
+            state(steve_runtime::process::current_pgid() as i64, None),
+            Stopped::Uncertain
+        );
     }
 
     #[tokio::test]
     async fn a_leaderless_group_is_waited_out_and_killed() {
+        use steve_runtime::process::{GroupObservation, stop_verified_group_checked_async};
         // the leader dies on TERM, a member it left ignores TERM
         let mut probes = 0;
         let signals = std::cell::RefCell::new(vec![]);
-        let stopped = stop_checked(
+        let res = stop_verified_group_checked_async(
             || {
                 probes += 1;
                 match probes {
-                    1 | 2 => Seen::Ours,
-                    3..=6 => Seen::Leaderless,
-                    7 => Seen::Unsignalable,
-                    _ if signals.borrow().len() < 2 => Seen::Leaderless,
-                    _ => Seen::Gone,
+                    1 | 2 => GroupObservation::Ours,
+                    3..=6 => GroupObservation::Leaderless,
+                    7 => GroupObservation::Unsignalable,
+                    _ if signals.borrow().len() < 2 => GroupObservation::Leaderless,
+                    _ => GroupObservation::Gone,
                 }
             },
             |s| {
                 signals.borrow_mut().push(s);
-                true
+                Ok(())
             },
+            || std::future::ready(()),
+            30,
+            30,
         )
         .await;
-        assert_eq!(stopped, Stopped::Gone);
+        assert_eq!(res, GroupStopResult::Gone);
         assert_eq!(signals.into_inner(), vec![libc::SIGTERM, libc::SIGKILL]);
         // an unproven leader is never signalled first
         let mut signals = vec![];
-        let stopped = stop_checked(
-            || Seen::Leaderless,
+        let res = stop_verified_group_checked_async(
+            || GroupObservation::Leaderless,
             |s| {
                 signals.push(s);
-                true
+                Ok(())
             },
+            || std::future::ready(()),
+            30,
+            30,
         )
         .await;
-        assert_eq!(stopped, Stopped::Uncertain);
+        assert_eq!(res, GroupStopResult::RefusedIdentityMismatch);
         assert!(signals.is_empty());
     }
 

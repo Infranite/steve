@@ -138,6 +138,19 @@ pub fn seed_chat_catchup(s: &Store, messages: &[(&str, i64)]) -> Result<()> {
     })
 }
 
+pub fn seed_chat_messages(s: &Store, msgs: &[(&str, &str, &str, i64)]) -> Result<()> {
+    super::modules::set_owner_timezone(s, "default", Some("UTC"))?;
+    s.write(|tx| {
+        for (id, author, text, at) in msgs {
+            tx.conn.execute(
+                "INSERT INTO messages (id, workspace_id, space, author, text, created) VALUES (?1, 'default', 'steve', ?2, ?3, ?4)",
+                params![id, author, text, at],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 pub fn seed_prompt_item(
     s: &Store,
     ws: &str,

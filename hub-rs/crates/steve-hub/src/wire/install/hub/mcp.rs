@@ -59,9 +59,8 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
         let db = db.clone();
         let local_for_vitals = local_node.clone();
         let nodes = nodes.clone();
-        let low = cfg.disk.low;
         jobs.push(Job::task("nodes.vitals", move || {
-            crate::nodes::vitals::task(db, local_for_vitals, nodes, low)
+            crate::nodes::vitals::task(db, local_for_vitals, nodes)
         }));
     }
     {

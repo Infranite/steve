@@ -783,6 +783,9 @@ pub struct VitalsRoot {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub inodes_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub volume_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

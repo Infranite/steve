@@ -101,6 +101,21 @@ fn data_fits(used: u64, bytes: u64, limit: u64) -> bool {
     used.saturating_add(bytes).saturating_add(EVENT_HEADROOM) <= limit
 }
 
+enum ProcRegistryOp {
+    #[cfg(unix)]
+    Put(Box<steve_runtime::process::OwnedProcessRecord>),
+    #[cfg(unix)]
+    Drop(String),
+}
+
+#[cfg(unix)]
+fn node_proc_record_id(session: &str, pgid: u32) -> String {
+    format!(
+        "node-{}-{pgid}",
+        steve_runtime::process::sanitize_record_id(session)
+    )
+}
+
 struct Writer {
     db: Connection,
     heads: BTreeMap<String, StreamHead>,
@@ -113,6 +128,7 @@ struct Writer {
     limit: u64,
     storage: crate::Storage,
     home: std::path::PathBuf,
+    owned_procs_dir: Option<std::path::PathBuf>,
     checked_space: Option<Instant>,
     free: Option<u64>,
     pending: buffer::Buffer,
@@ -336,6 +352,7 @@ pub(crate) struct Tx<'a> {
     used: u64,
     limit: u64,
     appended: Cell<u64>,
+    proc_registry_ops: RefCell<Vec<ProcRegistryOp>>,
 }
 
 const RETENTION_MS: i64 = 24 * 60 * 60_000;
@@ -465,6 +482,18 @@ impl Writer {
             limit: u64::MAX,
             storage: crate::Storage::default(),
             home: path.parent().unwrap_or(Path::new(".")).into(),
+            owned_procs_dir: {
+                #[cfg(unix)]
+                {
+                    std::env::var_os(steve_runtime::process::ENV_OWNED_PROCS_DIR)
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            },
             checked_space: None,
             free: None,
             pending: Default::default(),
@@ -719,7 +748,7 @@ impl Writer {
         behavior: TransactionBehavior,
         f: impl FnOnce(&Tx) -> ApiResult<R>,
     ) -> ApiResult<R> {
-        let (r, changes, counters) = {
+        let (r, changes, counters, proc_ops) = {
             let t = Tx {
                 sql: self
                     .db
@@ -734,16 +763,42 @@ impl Writer {
                 used: self.used,
                 limit: self.limit,
                 appended: Cell::new(0),
+                proc_registry_ops: RefCell::new(Vec::new()),
             };
             let r = f(&t)?;
             let changes = t.head_changes.take();
             let counters = t.counter_changes.take();
+            let proc_ops = t.proc_registry_ops.take();
             for (key, value) in &counters {
                 t.c().execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, *value as i64]).map_err(internal)?;
             }
             t.sql.commit().map_err(internal)?;
-            (r, changes, counters)
+            (r, changes, counters, proc_ops)
         };
+        #[cfg(unix)]
+        if !proc_ops.is_empty()
+            && let Some(dir) = &self.owned_procs_dir
+        {
+            let registry = steve_runtime::process::OwnedProcessRegistry::new(dir);
+            for op in proc_ops {
+                match op {
+                    ProcRegistryOp::Put(rec) => {
+                        if let Err(e) = registry.write(&rec) {
+                            tracing::warn!(
+                                record_id = %rec.record_id,
+                                error = %e,
+                                "failed to mirror Node proc record to owned-procs registry"
+                            );
+                        }
+                    }
+                    ProcRegistryOp::Drop(record_id) => {
+                        registry.remove(&record_id);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = proc_ops;
         // Private deltas never escape a failed closure or failed COMMIT.
         for (stream, head) in changes {
             match head {
@@ -1757,6 +1812,36 @@ impl Tx<'_> {
                 ],
             )
             .map_err(internal)?;
+        #[cfg(unix)]
+        if pgid > 1
+            && let (Ok(pgid_u32), Some(started)) = (u32::try_from(pgid), started)
+        {
+            let owner_kind = match meter {
+                "exec" | "job" => steve_runtime::process::OwnedProcessKind::SessionExec,
+                _ => steve_runtime::process::OwnedProcessKind::SessionHarness,
+            };
+            self.proc_registry_ops
+                .borrow_mut()
+                .push(ProcRegistryOp::Put(Box::new(
+                    steve_runtime::process::OwnedProcessRecord {
+                        record_id: node_proc_record_id(session.as_str(), pgid_u32),
+                        owner_kind,
+                        pgid: pgid_u32,
+                        leader_pid: pgid_u32,
+                        leader_started: started,
+                        command_summary: format!("node:{meter}"),
+                        state: steve_runtime::process::OwnedProcessState::Active,
+                        item_id: None,
+                        session_id: Some(session.as_str().to_owned()),
+                        plugin_id: None,
+                        node_incarnation: Some(incarnation),
+                        service_unit: None,
+                        lease_owner_pid: None,
+                        lease_owner_started: None,
+                        created_at: steve_runtime::process::now_unix_ms(),
+                    },
+                )));
+        }
         Ok(())
     }
 
@@ -1887,6 +1972,17 @@ impl Tx<'_> {
                 params![session.as_str(), pgid],
             )
             .map_err(internal)?;
+        #[cfg(unix)]
+        if pgid > 1
+            && let Ok(pgid_u32) = u32::try_from(pgid)
+        {
+            self.proc_registry_ops
+                .borrow_mut()
+                .push(ProcRegistryOp::Drop(node_proc_record_id(
+                    session.as_str(),
+                    pgid_u32,
+                )));
+        }
         Ok(())
     }
 
