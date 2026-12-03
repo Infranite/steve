@@ -488,17 +488,22 @@ impl Tx<'_> {
     }
 
     /// The item's managed worktree directory under `cfg.worktrees`, if recorded or expected at the
-    /// conventional `<worktrees>/<item_id>` path for a git worktree project.
+    /// conventional `<worktrees>/<item_id>` path for a git worktree project bound to `"local"`.
     pub(crate) fn item_worktree_dir(&self, item: &Item) -> Result<Option<String>> {
         if let Some(cwd) = item.cwd.as_deref().filter(|c| self.under_worktrees(c)) {
             return Ok(Some(cwd.to_string()));
         }
         if let Some(pid) = item.project_id.as_deref() {
             let project = self.db().project(Some(pid))?;
-            let is_worktree_project = project
+            let has_local_dir = self
+                .db()
+                .store()
+                .read(|r| steve_store::projects::active_local_directory_path(r, pid))?
+                .is_some();
+            let is_local_worktree_project = project
                 .as_ref()
-                .is_none_or(|p| p.kind == "git" && p.worktree);
-            if is_worktree_project {
+                .is_some_and(|p| p.kind == "git" && p.worktree && has_local_dir);
+            if is_local_worktree_project {
                 let fallback: PathBuf = self.cfg().worktrees.join(&item.id);
                 return Ok(Some(fallback.to_string_lossy().into()));
             }
@@ -524,12 +529,24 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Where the item's worktree goes on its Node: `(dir, branch)`.
+    /// Where the item's worktree goes on the Hub's local Node: `(dir, branch)`.
+    /// Returns `None` for remote-only or `RemoteGit`-only projects, or when the item is pinned to
+    /// a remote Node, so Hub-local worktree paths are never synthesized for remote execution.
     pub(crate) fn planned_worktree(&self, item: &Item) -> Result<Option<(String, String)>> {
         let Some(p) = self.db().project(item.project_id.as_deref())? else {
             return Ok(None);
         };
-        if p.device_id != "hub" || p.kind != "git" || !p.worktree {
+        if p.kind != "git" || !p.worktree {
+            return Ok(None);
+        }
+        let (has_local_dir, pinned_remote) = self.db().store().read(|r| {
+            let local_dir = steve_store::projects::active_local_directory_path(r, &p.id)?;
+            let pinned = steve_store::bot_dispatch::initial(r, &item.id)?
+                .and_then(|pl| pl.required_node)
+                .is_some_and(|n| n.as_str() != "local");
+            Ok::<_, steve_store::StoreError>((local_dir.is_some(), pinned))
+        })?;
+        if !has_local_dir || pinned_remote {
             return Ok(None);
         }
         Ok(Some((
@@ -550,12 +567,17 @@ impl Tx<'_> {
         if !self.has_backend_workspace(&i.id)? {
             return Ok(false);
         }
-        let keep_branch = branch.is_none_or(|b| {
-            !self
+        let local_repo = self
+            .db()
+            .store()
+            .read(|r| steve_store::projects::active_local_directory_path(r, &p.id))?;
+        let keep_branch = match (local_repo.as_deref(), branch) {
+            (Some(repo), Some(b)) => !self
                 .c
-                .inspect_branch(&p.path, b)
-                .is_some_and(|(merged, _)| merged)
-        });
+                .inspect_branch(repo, b)
+                .is_some_and(|(merged, _)| merged),
+            _ => true,
+        };
         self.tidy_by_backend_with_branch(i, branch, cwd, keep_branch)
     }
 

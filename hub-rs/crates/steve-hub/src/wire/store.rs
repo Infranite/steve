@@ -26,6 +26,8 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Value>,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -340,6 +342,25 @@ impl StoreBackend {
     pub fn project_by_path(&self, ws: &str, path: &str) -> BResult<Option<Obj>> {
         opt(self.0.projects().by_path(ws, path).map_err(err)?)
     }
+    pub fn project_by_device_path(
+        &self,
+        ws: &str,
+        device_id: &str,
+        path: &str,
+    ) -> BResult<Option<Obj>> {
+        opt(self
+            .0
+            .projects()
+            .by_device_path(ws, device_id, path)
+            .map_err(err)?)
+    }
+    pub fn project_by_active_remote(&self, ws: &str, remote_url: &str) -> BResult<Option<Obj>> {
+        opt(self
+            .0
+            .projects()
+            .by_active_remote(ws, remote_url)
+            .map_err(err)?)
+    }
     pub fn project_create(&self, ws: &str, p: &NewProject) -> BResult<Obj> {
         let release = p
             .release
@@ -356,7 +377,8 @@ impl StoreBackend {
             worktree: p.worktree,
             default_bot: p.default_bot.clone(),
             release,
-            ..Default::default()
+            remote_url: p.remote_url.clone(),
+            default_branch: p.default_branch.clone(),
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }

@@ -1441,6 +1441,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune, verify, propose), outcome (ok, error).",
     ),
+    MetricSpec::counter(
+        "steve_project_register_total",
+        Count,
+        "Project registration and setup requests by target scope and outcome. Labels: scope (local, remote, portable), outcome (ok, error).",
+    ),
     MetricSpec::gauge(
         "steve_projection_bytes",
         Bytes,

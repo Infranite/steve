@@ -1084,3 +1084,190 @@ async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
 
     node.shutdown().await;
 }
+
+/// Regression for PR 4 (#744-B3, #744-B5, gate8-B1, gate8-B2):
+/// 1) Standalone checkout from a protected bare mirror produces an isolated `.git` directory with
+///    NO `commondir` pointing into `<node_home>/mirrors/`, rewrites `origin` to the remote URL,
+///    cleans staging, and adopts idempotently without executing poisoned `.git/config` RCE.
+/// 2) Symlinked checkout targets under `worktrees/` are refused with `Forbidden`.
+/// 3) Live `PolicyCeiling` toggle (`exec: true` <-> `exec: false`) dynamically advertises/hides
+///    `FEATURE_REMOTE_PROJECT_OPS` + `FEATURE_REMOTE_GIT_WORKSPACE` and fails closed on
+///    `PrepareKind::RemoteGit` when `exec=false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_git_standalone_checkout_live_policy_and_safe_remove() {
+    let tmp = tempfile::tempdir().unwrap();
+    let steve_home = tmp.path().join("steve");
+    let node_home = tmp.path().join("node");
+    let user_home = tmp.path().join("user");
+    let seed_repo = tmp.path().join("seed");
+    std::fs::create_dir_all(&steve_home).unwrap();
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+
+    // Build a realistic bare mirror under protected `<node_home>/mirrors/`.
+    let head = init_repo(&seed_repo);
+    let mirrors_dir =
+        workspace::ensure_protected_node_subdir(&node_home, NODE_MIRRORS_DIR).unwrap();
+    let remote_url = "https://github.com/org/demo.git";
+    let mirror = workspace::remote_mirror_path(&node_home, remote_url);
+    assert!(mirror.starts_with(&mirrors_dir));
+    git_ok(
+        &mirrors_dir,
+        &[
+            "clone",
+            "--bare",
+            seed_repo.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+
+    // 1) Standalone checkout from protected mirror into `worktrees/item-st-900`.
+    let target = node_home.join("worktrees").join("item-st-900");
+    let op = OperationId::new("op-remote-checkout-1").unwrap();
+    let actual_branch = workspace::checkout_standalone_from_mirror(
+        &node_home,
+        &op,
+        &mirror,
+        remote_url,
+        &target,
+        "steve/st-900",
+        Some("main"),
+    )
+    .expect("standalone checkout from mirror");
+    assert_eq!(actual_branch, "steve/st-900");
+
+    // Verify isolated `.git` directory (NO commondir back to mirrors/) and rewritten `origin`.
+    let dot_git = target.join(".git");
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git).unwrap();
+    assert!(dot_git_meta.is_dir() && !dot_git_meta.file_type().is_symlink());
+    assert!(
+        !dot_git.join("commondir").exists(),
+        "standalone checkout must never share commondir with protected mirror"
+    );
+    let cfg_text = std::fs::read_to_string(dot_git.join("config")).unwrap();
+    assert!(
+        cfg_text.contains(remote_url),
+        "origin must be rewritten to remote_url: {cfg_text}"
+    );
+    assert!(
+        !cfg_text.contains(mirror.to_str().unwrap()),
+        "origin must never leak protected mirror path: {cfg_text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("tracked.txt")).unwrap(),
+        "initial\n"
+    );
+    let branch_out = StdCommand::new("git")
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .current_dir(&target)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&branch_out.stdout).trim(),
+        "steve/st-900"
+    );
+    let head_out = StdCommand::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&target)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&head_out.stdout).trim(), head);
+    // Staging directory must be completely empty after publish.
+    assert_eq!(
+        std::fs::read_dir(node_home.join(NODE_STAGING_DIR))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // 2) Poisoning `.git/config` inside the checkout must NEVER cause RCE during dirty checks
+    //    or idempotent re-verification (`gate8-B1`).
+    let rce_marker = tmp.path().join("remote-rce-marker");
+    std::fs::write(target.join(".gitattributes"), "* filter=evil\n").unwrap();
+    let mut poisoned_cfg = std::fs::read_to_string(dot_git.join("config")).unwrap();
+    poisoned_cfg.push_str(&format!(
+        "\n[filter \"evil\"]\n\tclean = /bin/sh -c 'echo PWN > {}'\n[core]\n\tfsmonitor = /bin/sh -c 'echo FS > {}'\n",
+        rce_marker.display(),
+        rce_marker.display()
+    ));
+    std::fs::write(dot_git.join("config"), poisoned_cfg).unwrap();
+    let homes = Some((steve_home.as_path(), node_home.as_path()));
+    assert!(
+        workspace::untrusted_dirty_check(&target, None, homes, Some(&user_home)).unwrap(),
+        "modified checkout must report dirty"
+    );
+    assert!(
+        workspace::verify_untrusted_git_repo(&target, None, homes, Some(&user_home)).unwrap(),
+        "idempotent git verification must succeed on poisoned checkout without executing filters"
+    );
+    assert!(
+        !rce_marker.exists(),
+        "host git checks on standalone checkout must never trigger filter/fsmonitor RCE"
+    );
+
+    // 3) Symlinked target under `worktrees/` must be rejected with Forbidden.
+    let sym_name = "item-sym-901";
+    let sym_target = node_home.join("worktrees").join(sym_name);
+    symlink(&seed_repo, &sym_target).unwrap();
+    let sym_err = workspace::prepare_remote_git_workspace(
+        &node_home,
+        &OperationId::new("op-sym-901").unwrap(),
+        sym_name,
+        "https://127.0.0.1:9/repo.git",
+        "steve/st-901",
+        None,
+        None,
+        homes,
+        Some(&user_home),
+    )
+    .unwrap_err();
+    assert_eq!(sym_err.code, Code::Forbidden);
+
+    // 4) Live policy ceiling toggle on LocalNode advertises/hides RemoteGit capability and fails
+    //    closed when `exec = false` (#744-B5).
+    let cfg = make_node_config(
+        steve_home,
+        node_home,
+        user_home,
+        vec![],
+        PolicyCeiling::unlimited(),
+    );
+    let node = LocalNode::open(cfg).expect("open remote node");
+    let caps_on = node.probe(false).await.unwrap();
+    assert!(caps_on.supports_project_ops());
+    assert!(caps_on.supports_remote_git_workspace());
+
+    node.set_ceiling(PolicyCeiling {
+        exec: false,
+        ..PolicyCeiling::unlimited()
+    });
+    let caps_off = node.probe(false).await.unwrap();
+    assert!(!caps_off.supports_project_ops());
+    assert!(!caps_off.supports_remote_git_workspace());
+
+    let now = now_ms();
+    let refused = node
+        .prepare_workspace(Command {
+            id: OperationId::new("op-remote-git-denied").unwrap(),
+            issued_at: Timestamp(now),
+            accept_before: Timestamp(now + 60_000),
+            grant: GrantId::new("hub").unwrap(),
+            body: Prepare {
+                resource: "item:st-902".into(),
+                kind: PrepareKind::RemoteGit {
+                    remote_url: remote_url.into(),
+                    branch: "steve/st-902".into(),
+                    base: Some("main".into()),
+                },
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        Code::Forbidden,
+        "PrepareKind::RemoteGit must fail closed when exec=false"
+    );
+
+    node.shutdown().await;
+}

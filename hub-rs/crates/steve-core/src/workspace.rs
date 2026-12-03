@@ -406,24 +406,31 @@ impl Core {
         // while keeping branch inspection off the Core lock; anything the backend does not own falls
         // through to `disk_reclaim`.
         for (item, project, branch, cwd) in backend_candidates {
-            let keep_branch = branch.as_deref().is_none_or(|b| {
-                !self
-                    .inspect_branch(&project.path, b)
-                    .is_some_and(|(merged, _)| merged)
-            });
+            let local_repo = self
+                .store()
+                .store()
+                .read(|r| steve_store::projects::active_local_directory_path(r, &project.id))?;
+            let keep_branch = match (local_repo.as_deref(), branch.as_deref()) {
+                (Some(repo), Some(b)) => !self
+                    .inspect_branch(repo, b)
+                    .is_some_and(|(merged, _)| merged),
+                _ => true,
+            };
             match self
                 .tx()
                 .tidy_by_backend_with_branch(&item, branch.as_deref(), &cwd, keep_branch)
             {
                 Ok(true) => continue,
                 Ok(false) => {
-                    req.closed_worktrees.push(ReclaimClosedTarget {
-                        item: item.id,
-                        path: cwd,
-                        repo: project.path,
-                        branch: branch.unwrap_or_default(),
-                        keep_unmerged: false,
-                    });
+                    if let Some(repo) = local_repo {
+                        req.closed_worktrees.push(ReclaimClosedTarget {
+                            item: item.id,
+                            path: cwd,
+                            repo,
+                            branch: branch.unwrap_or_default(),
+                            keep_unmerged: false,
+                        });
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -710,7 +717,13 @@ impl Tx<'_> {
         for ws in self.db().workspace_ids()? {
             for p in self.db().projects(&ws)? {
                 if p.kind == "git" && p.worktree {
-                    git_projects.push(p.path);
+                    if let Some(local_path) = self
+                        .db()
+                        .store()
+                        .read(|r| steve_store::projects::active_local_directory_path(r, &p.id))?
+                    {
+                        git_projects.push(local_path);
+                    }
                 }
             }
             for i in self.db().items_all(&ws)? {
@@ -747,14 +760,21 @@ impl Tx<'_> {
                             ));
                             continue;
                         }
-                        let repo = project.map(|p| p.path).unwrap_or_default();
-                        closed_worktrees.push(ReclaimClosedTarget {
-                            item: i.id.clone(),
-                            path: cwd.to_string(),
-                            repo,
-                            branch: branch.unwrap_or_default(),
-                            keep_unmerged: false,
-                        });
+                        let local_repo = match project.as_ref() {
+                            Some(p) => self.db().store().read(|r| {
+                                steve_store::projects::active_local_directory_path(r, &p.id)
+                            })?,
+                            None => None,
+                        };
+                        if project.is_none() || local_repo.is_some() {
+                            closed_worktrees.push(ReclaimClosedTarget {
+                                item: i.id.clone(),
+                                path: cwd.to_string(),
+                                repo: local_repo.unwrap_or_default(),
+                                branch: branch.unwrap_or_default(),
+                                keep_unmerged: false,
+                            });
+                        }
                     } else if at - i.updated >= pol.idle_ms {
                         idle_worktrees.push((
                             i.updated,

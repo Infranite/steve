@@ -120,6 +120,28 @@ impl Projects<'_> {
         })
     }
 
+    pub fn by_device_path(&self, ws: &str, device_id: &str, path: &str) -> Result<Option<Project>> {
+        self.0.read_conn(|c| {
+            one(
+                c,
+                "SELECT * FROM projects WHERE workspace_id = ? AND device_id = ? AND path = ?",
+                [ws, device_id, path],
+                Project::from_row,
+            )
+        })
+    }
+
+    pub fn by_active_remote(&self, ws: &str, remote_url: &str) -> Result<Option<Project>> {
+        self.0.read_conn(|c| {
+            one(
+                c,
+                "SELECT * FROM projects WHERE workspace_id = ? AND remote_url = ? AND archived = 0",
+                [ws, remote_url],
+                Project::from_row,
+            )
+        })
+    }
+
     pub fn create(&self, ws: &str, p: &NewProject) -> Result<Project> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("prj"), now());

@@ -32,6 +32,15 @@ pub enum PrepareKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<RootPath>,
     },
+    /// A standalone Git checkout created on the Node from a protected bare mirror of `remote_url`,
+    /// checked out on `branch` (created from `base` or the remote default branch).
+    /// Capability-gated behind [`crate::FEATURE_REMOTE_GIT_WORKSPACE`].
+    RemoteGit {
+        remote_url: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -792,12 +801,17 @@ pub const MAX_GIT_REMOTE_LEN: usize = 4096;
 /// Maximum accepted Git branch name length (bytes).
 pub const MAX_GIT_BRANCH_LEN: usize = 255;
 
-/// Deterministic [`RootId`] for a canonical absolute project directory path.
+/// Deterministic [`RootId`] for a canonical absolute project directory path (trailing slashes
+/// stripped; filesystem root `"/"` is rejected).
 pub fn host_root_id(path: &str) -> Option<RootId> {
     if !path.starts_with('/') {
         return None;
     }
-    RootId::new(derived_id("host-root", path)).ok()
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    RootId::new(derived_id("host-root", trimmed)).ok()
 }
 
 fn extract_url_host(url: &str) -> Option<&str> {
@@ -1373,8 +1387,10 @@ mod tests {
     #[test]
     fn host_root_id_requires_absolute_path_and_is_deterministic() {
         assert!(host_root_id("relative/path").is_none());
+        assert!(host_root_id("/").is_none());
+        assert!(host_root_id("///").is_none());
         let a = host_root_id("/srv/repos/demo").unwrap();
-        let b = host_root_id("/srv/repos/demo").unwrap();
+        let b = host_root_id("/srv/repos/demo/").unwrap();
         let c = host_root_id("/srv/repos/other").unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);

@@ -1632,9 +1632,13 @@ impl Tx<'_> {
             }
             lines.push("If the work belongs to one of them, do not search the disk for code: use steve_ask to ask the user to attach it, with the project names as options (and “不需要”). When the user picks one, Steve moves the item into that project and a new session continues there.".into());
         }
+        let cwd_desc = if s.cwd.is_empty() {
+            "managed by your execution Node (current working directory)"
+        } else {
+            s.cwd.as_str()
+        };
         lines.push(format!(
-            "Working directory: {}{}.",
-            s.cwd,
+            "Working directory: {cwd_desc}{}.",
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
@@ -1643,12 +1647,24 @@ impl Tx<'_> {
                 ))
                 .unwrap_or_default()
         ));
-        let outputs = if s.device_id == "hub" || s.device_id == "local" {
+        let local_project_dir = item.project_id.as_deref().and_then(|pid| {
+            self.db()
+                .store()
+                .read(|r| steve_store::projects::active_local_directory_path(r, pid))
+                .ok()
+                .flatten()
+        });
+        let outputs = if (s.device_id == "hub" || s.device_id == "local")
+            && !s.cwd.is_empty()
+            && (item.project_id.is_none() || local_project_dir.is_some())
+        {
             self.cfg()
                 .home
                 .join("workspaces")
                 .join(&item.id)
                 .join("outputs")
+        } else if s.cwd.is_empty() {
+            std::path::PathBuf::from("outputs")
         } else {
             Path::new(&s.cwd).join("outputs")
         };
@@ -1715,7 +1731,19 @@ impl Tx<'_> {
             std::fs::create_dir_all(&dir)?;
             return Ok((dir.to_string_lossy().into(), None));
         };
-        Ok((p.path.clone(), item.branch.clone()))
+        let local_dir = self
+            .db()
+            .store()
+            .read(|r| steve_store::projects::active_local_directory_path(r, &p.id))?;
+        let branch = item.branch.clone().or_else(|| {
+            (p.kind == "git" && p.worktree).then(|| crate::worktrees::worktree_branch(item))
+        });
+        match local_dir {
+            Some(path) => Ok((path, branch)),
+            // Remote-only or RemoteGit projects prepare their working directory on the bound Node;
+            // never copy a remote Node path into Hub-local item/session cwd.
+            None => Ok((String::new(), branch)),
+        }
     }
 
     pub(crate) fn create_item(&mut self, n: CreateItem) -> Result<Item> {
@@ -4574,10 +4602,21 @@ impl Tx<'_> {
             return Ok(TidyOutcome::Dispatched);
         }
 
+        let local_repo = match project.as_ref() {
+            Some(p) => self
+                .db()
+                .store()
+                .read(|r| steve_store::projects::active_local_directory_path(r, &p.id))?,
+            None => None,
+        };
+        if !self.under_worktrees(&cwd) || (project.is_some() && local_repo.is_none()) {
+            return Ok(TidyOutcome::Noop);
+        }
+
         let target = steve_node_api::ReclaimClosedTarget {
             item: item_id.to_string(),
             path: cwd.clone(),
-            repo: project.as_ref().map(|p| p.path.clone()).unwrap_or_default(),
+            repo: local_repo.unwrap_or_default(),
             branch: branch.unwrap_or_default().to_string(),
             keep_unmerged: false,
         };

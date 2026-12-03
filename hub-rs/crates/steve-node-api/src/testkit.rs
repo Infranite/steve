@@ -178,6 +178,10 @@ struct State {
     repo_access: Option<
         Arc<dyn Fn(CheckRepoAccessRequest) -> ApiResult<CheckRepoAccessResponse> + Send + Sync>,
     >,
+    /// Recorded paths passed to [`WorkspaceExecutor::register_root`], in order.
+    registered_roots: Vec<String>,
+    /// Recorded paths passed to [`WorkspaceExecutor::unregister_root`], in order.
+    unregistered_roots: Vec<String>,
 }
 
 /// What the inbox makes of a command before it is decided.
@@ -358,6 +362,16 @@ impl FakeNode {
     /// Clear any custom [`WorkspaceExecutor::check_repo_access`] handler.
     pub fn clear_repo_access_handler(&self) {
         self.st().repo_access = None;
+    }
+
+    /// Paths registered via [`WorkspaceExecutor::register_root`], in order.
+    pub fn registered_roots(&self) -> Vec<String> {
+        self.st().registered_roots.clone()
+    }
+
+    /// Paths unregistered via [`WorkspaceExecutor::unregister_root`], in order.
+    pub fn unregistered_roots(&self) -> Vec<String> {
+        self.st().unregistered_roots.clone()
     }
 
     /// Whether the minimal upgrade probe says this Node can switch its release.
@@ -1905,7 +1919,7 @@ impl WorkspaceExecutor for FakeNode {
             let root = match &c.body.kind {
                 PrepareKind::Existing { dir } => Some(dir.root.clone()),
                 PrepareKind::Worktree { repository, .. } => Some(repository.root.clone()),
-                PrepareKind::Scratch => None,
+                PrepareKind::Scratch | PrepareKind::RemoteGit { .. } => None,
             };
             if let Some(r) = &root
                 && !st.roots.is_empty()
@@ -1930,7 +1944,8 @@ impl WorkspaceExecutor for FakeNode {
                 }
                 None => {
                     let branch = match &c.body.kind {
-                        PrepareKind::Worktree { branch, .. } => Some(branch.clone()),
+                        PrepareKind::Worktree { branch, .. }
+                        | PrepareKind::RemoteGit { branch, .. } => Some(branch.clone()),
                         _ => None,
                     };
                     let incarnation = Self::next(st);
@@ -2308,6 +2323,7 @@ impl WorkspaceExecutor for FakeNode {
     async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
         let root_id = host_root_id(&q.path)
             .ok_or_else(|| Error::new(Code::Invalid, "path must be absolute"))?;
+        self.st().registered_roots.push(q.path.clone());
         Ok(RegisterRootResponse {
             root: RootInfo {
                 id: root_id,
@@ -2317,10 +2333,8 @@ impl WorkspaceExecutor for FakeNode {
             canonical_path: q.path,
         })
     }
-    async fn unregister_root(
-        &self,
-        _q: UnregisterRootRequest,
-    ) -> ApiResult<UnregisterRootResponse> {
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        self.st().unregistered_roots.push(q.path);
         Ok(UnregisterRootResponse { removed: true })
     }
     async fn check_repo_access(
