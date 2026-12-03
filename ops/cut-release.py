@@ -4,7 +4,8 @@
   cut-release.py next [--branch B] [--range A..B] [--offline]
   cut-release.py cut [--branch B] [--dry-run] [--range A..B] [--offline]
                      [--version X.Y.Z --reason WHY]
-                     [--ci-wait S [--ci-appear S] | --skip-ci]
+                     [--ci-wait S [--ci-appear S] [--outage-wait S] | --skip-ci]
+                     [--status-url URL]
   cut-release.py lint [--base REF] [--head REF] [--range A..B]
                       [--pr-title TITLE] [--pr-body FILE] [--github-event PATH]
 
@@ -50,6 +51,7 @@ import tempfile
 import textwrap
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 NOTES = "docs/releases"
@@ -127,11 +129,18 @@ MERGE_VIEW_POLL = 3  # seconds between `gh pr view` polls waiting for GitHub to 
 TAG_FETCH_RETRY = 3  # seconds between `git fetch` retries waiting for origin to expose the merge commit
 CI_APPEAR = 300  # wait for GitHub Actions to schedule a push/PR run even under platform webhook lag
 CI_APPEAR_RETRIES = 1  # close+reopen the same release PR once before giving up on a missing PR run
-# Module-level clock hooks used by all polling/retry loops in this module. Tests override these
-# instead of monkeypatching global `time.monotonic`/`time.sleep`, which would otherwise also
-# intercept `subprocess.Popen._wait()` timeout polling on slow runners.
+GITHUB_STATUS_URL = "https://www.githubstatus.com/api/v2/summary.json"
+GITHUB_STATUS_ENV = "STEVE_GITHUB_STATUS_URL"
+GITHUB_STATUS_TIMEOUT = 15  # seconds per GitHub Status API probe
+GITHUB_STATUS_POLL = 60  # seconds between GitHub Status API polls while suspended on an outage
+GITHUB_OUTAGE_WAIT = 4 * 3600  # max seconds to suspend waiting for GitHub Actions recovery
+GITHUB_ACTIONS_COMPONENT = "Actions"
+# Module-level clock and status-endpoint hooks used by all polling/retry loops in this module.
+# Tests override these instead of monkeypatching global `time.monotonic`/`time.sleep`, which would
+# otherwise also intercept `subprocess.Popen._wait()` timeout polling on slow runners.
 monotonic = time.monotonic
 sleep = time.sleep
+status_opener = urllib.request.urlopen
 # where gh is when PATH is launchd's bare one (a service running `cut` with its environment); the same places
 # the Hub looks (steve-core config.rs gh_cli())
 GH_PLACES = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
@@ -188,6 +197,45 @@ class OpenReleasePr:
     number: str
     url: str
     sha: str
+
+
+@dataclass(frozen=True)
+class GitHubStatus:
+    state: str  # "healthy" | "degraded" | "unknown"
+    indicator: str  # "none" | "minor" | "major" | "critical" | "maintenance" | "unknown"
+    actions_status: str | None
+    description: str
+    incidents: tuple[str, ...] = ()
+    url: str = GITHUB_STATUS_URL
+
+    @property
+    def healthy(self) -> bool:
+        return self.state == "healthy"
+
+    @property
+    def degraded(self) -> bool:
+        return self.state == "degraded"
+
+    def summary(self) -> str:
+        if self.state == "healthy":
+            if self.actions_status:
+                extra = (
+                    f"; overall: {self.description}"
+                    if self.indicator not in ("", "none", "unknown") and self.description
+                    else ""
+                )
+                return f"healthy (Actions: {self.actions_status}{extra})"
+            return f"healthy ({self.description or 'All Systems Operational'})"
+        if self.state == "degraded":
+            base = (
+                f"degraded (Actions: {self.actions_status})"
+                if self.actions_status
+                else f"degraded ({self.indicator}: {self.description or 'incident active'})"
+            )
+            if self.incidents:
+                return f"{base} — {'; '.join(self.incidents[:2])}"
+            return base
+        return f"unknown ({self.description or 'status unavailable'})"
 
 
 @dataclass(frozen=True)
@@ -1151,26 +1199,227 @@ def rerun_hint(run):
     )
 
 
-def ci_gate(repo, sha, branch, wait, ci_appear=CI_APPEAR):
-    """Return once the CI workflow passed on `sha`; refuse when it failed, is missing, or still runs after
-    `wait` seconds. This is the workflow conclusion, never a successful job."""
-    short = sha[:7]
+def resolve_github_status_url(status_url=None):
+    return (status_url or os.environ.get(GITHUB_STATUS_ENV, "")).strip() or GITHUB_STATUS_URL
+
+
+def parse_github_status(payload, *, url=GITHUB_STATUS_URL):
+    """Parse a GitHub Statuspage v2 summary/status JSON payload into a typed `GitHubStatus`.
+
+    When a `components` list contains the `Actions` component, its status is authoritative so
+    incidents on unrelated services (Pages, Copilot, Codespaces) do not suspend releases. When
+    `Actions` is absent (for example a minimal `/api/v2/status.json` payload), falls back to the
+    top-level `status.indicator`.
+    """
+    if not isinstance(payload, dict):
+        return GitHubStatus(
+            state="unknown",
+            indicator="unknown",
+            actions_status=None,
+            description="unexpected status JSON payload",
+            url=url,
+        )
+    status_obj = payload.get("status") if isinstance(payload.get("status"), dict) else {}
+    indicator = str(status_obj.get("indicator") or "").strip().lower() or "unknown"
+    description = str(status_obj.get("description") or "").strip()
+
+    actions_comp = None
+    components = payload.get("components")
+    if isinstance(components, list):
+        for comp in components:
+            if (
+                isinstance(comp, dict)
+                and str(comp.get("name") or "").strip().lower() == GITHUB_ACTIONS_COMPONENT.lower()
+            ):
+                actions_comp = comp
+                break
+
+    if actions_comp is not None:
+        actions_status = str(actions_comp.get("status") or "").strip().lower() or None
+        if actions_status == "operational":
+            state = "healthy"
+        elif actions_status is not None:
+            state = "degraded"
+        else:
+            state = "unknown"
+    else:
+        actions_status = None
+        if indicator == "none":
+            state = "healthy"
+        elif indicator in ("minor", "major", "critical", "maintenance"):
+            state = "degraded"
+        else:
+            state = "unknown"
+
+    incidents = ()
+    if state == "degraded" and isinstance(payload.get("incidents"), list):
+        actions_inc, other_inc = [], []
+        for inc in payload["incidents"]:
+            if not isinstance(inc, dict):
+                continue
+            inc_status = str(inc.get("status") or "").strip().lower()
+            if inc_status in ("resolved", "postmortem"):
+                continue
+            name = str(inc.get("name") or "").strip()
+            if not name:
+                continue
+            shortlink = str(inc.get("shortlink") or "").strip()
+            label = f"{name} ({shortlink})" if shortlink else name
+            inc_comps = inc.get("components") if isinstance(inc.get("components"), list) else []
+            mentions_actions = "actions" in name.lower() or any(
+                isinstance(c, dict)
+                and str(c.get("name") or "").strip().lower() == GITHUB_ACTIONS_COMPONENT.lower()
+                for c in inc_comps
+            )
+            (actions_inc if mentions_actions else other_inc).append(label)
+        incidents = tuple(actions_inc or other_inc)
+
+    return GitHubStatus(
+        state=state,
+        indicator=indicator,
+        actions_status=actions_status,
+        description=description,
+        incidents=incidents,
+        url=url,
+    )
+
+
+def check_github_status(status_url=None, *, timeout=GITHUB_STATUS_TIMEOUT):
+    """Query the GitHub Status API and return a typed `GitHubStatus` (never raises on network errors)."""
+    url = resolve_github_status_url(status_url)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "steve-cut-release",
+        },
+    )
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if (
+            status_opener is urllib.request.urlopen
+            and parsed.scheme in ("http", "https")
+            and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        ):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        else:
+            opener = status_opener
+        with opener(req, timeout=timeout) as resp:
+            payload = json.load(resp)
+    except (OSError, ValueError, urllib.error.URLError) as e:
+        return GitHubStatus(
+            state="unknown",
+            indicator="unknown",
+            actions_status=None,
+            description=str(e)[:200],
+            url=url,
+        )
+    return parse_github_status(payload, url=url)
+
+
+def wait_for_github_actions(
+    what,
+    *,
+    initial_status=None,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
+    open_pr=False,
+    release_branch=None,
+    warn_unknown=True,
+):
+    """Suspend while GitHub Actions is degraded or down, polling until it recovers.
+
+    Returns the monotonic seconds spent suspended (`0.0` when Actions is already healthy or status
+    is unreachable). Raises `PendingReleasePr` when `open_pr` is True and `outage_wait` expires so
+    the caller keeps the release PR and `release/vX.Y.Z` branch open for the next `cut` to resume.
+    """
+    st = initial_status if initial_status is not None else check_github_status(status_url)
+    if st.healthy:
+        return 0.0
+    if not st.degraded:
+        if warn_unknown:
+            print(f"warning: GitHub status {st.summary()}; continuing {what}", file=sys.stderr)
+        return 0.0
+
+    where_open = f" on {release_branch}" if release_branch else ""
+    keep_note = f"; keeping {what} open{where_open} (not closing or reopening)" if open_pr else ""
     start = monotonic()
     said = None
+    while True:
+        waited = monotonic() - start
+        if st.healthy:
+            print(
+                f"GitHub Actions recovered ({st.summary()}) after {int(waited)}s; resuming {what}",
+                file=sys.stderr,
+            )
+            return waited
+        if waited >= outage_wait:
+            if open_pr:
+                raise PendingReleasePr(
+                    f"GitHub Actions is still {st.summary()} after suspending {int(waited)}s; "
+                    f"{what} left open{where_open} — cut again once GitHub Actions recovers to resume it"
+                )
+            raise Refused(
+                f"GitHub Actions is still {st.summary()} after suspending {int(waited)}s; "
+                f"cut again once GitHub Actions recovers"
+            )
+        summary = st.summary()
+        if summary != said:
+            if said is None:
+                print(
+                    f"GitHub Actions is {summary}{keep_note}; suspending {what} until Actions recovers "
+                    f"(polling every {int(status_poll)}s, up to {int(outage_wait)}s)",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"still suspended waiting for GitHub Actions ({summary})", file=sys.stderr)
+            said = summary
+        remaining = max(0.0, outage_wait - waited)
+        sleep(min(status_poll, remaining))
+        st = check_github_status(status_url)
+
+
+def ci_gate(
+    repo,
+    sha,
+    branch,
+    wait,
+    ci_appear=CI_APPEAR,
+    *,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
+):
+    """Return once the CI workflow passed on `sha`; refuse when it failed, is missing, or still runs after
+    `wait` seconds. Suspends without burning the CI wait budget while GitHub Actions is degraded or down.
+    This is the workflow conclusion, never a successful job."""
+    short = sha[:7]
+    ci_elapsed = 0.0
+    appear_elapsed = 0.0
+    outage_elapsed = 0.0
+    said = None
+    warned_unknown = False
     # Only the head's own push run counts: pull requests run the Linux jobs only, so a pull request's green
     # run never stands for the macOS half of a release.
     while True:
-        run = ci_run(repo, sha, branch)
-        waited = monotonic() - start
-        if run is None:
-            appear_limit = min(wait, ci_appear)
-            if waited >= appear_limit:
-                raise Refused(
-                    f"CI ({CI_WORKFLOW}) has no push run on {short}: only a tested commit is released "
-                    f"(push it to the branch and wait for CI, or --skip-ci to release untested)"
+        try:
+            run = ci_run(repo, sha, branch)
+        except Refused:
+            st = check_github_status(status_url)
+            if st.degraded:
+                outage_elapsed += wait_for_github_actions(
+                    f"CI on {short}",
+                    initial_status=st,
+                    status_url=status_url,
+                    outage_wait=max(0.0, outage_wait - outage_elapsed),
+                    status_poll=status_poll,
                 )
-            state = "no run yet"
-        elif run.get("status") == "completed":
+                appear_elapsed = 0.0
+                said = None
+                continue
+            raise
+        if run is not None and run.get("status") == "completed":
             conclusion = run.get("conclusion")
             if conclusion == "success":
                 print(f"CI passed on {short}: {run.get('html_url', run.get('id'))}", file=sys.stderr)
@@ -1184,22 +1433,66 @@ def ci_gate(repo, sha, branch, wait, ci_appear=CI_APPEAR):
                 f"CI ({CI_WORKFLOW}) {conclusion} on {short}: {run.get('html_url', run.get('id'))}. "
                 + rerun_hint(run)
             )
+        st = check_github_status(status_url)
+        if st.degraded:
+            outage_elapsed += wait_for_github_actions(
+                f"CI on {short}",
+                initial_status=st,
+                status_url=status_url,
+                outage_wait=max(0.0, outage_wait - outage_elapsed),
+                status_poll=status_poll,
+            )
+            appear_elapsed = 0.0
+            said = None
+            continue
+        if not st.healthy and not warned_unknown:
+            print(f"warning: GitHub status {st.summary()}; continuing CI check on {short}", file=sys.stderr)
+            warned_unknown = True
+
+        if run is None:
+            appear_limit = min(wait, ci_appear)
+            if appear_elapsed >= appear_limit:
+                raise Refused(
+                    f"CI ({CI_WORKFLOW}) has no push run on {short}: only a tested commit is released "
+                    f"(push it to the branch and wait for CI, or --skip-ci to release untested)"
+                )
+            state = "no run yet"
         else:
             state = run.get("status") or "pending"
-        if waited >= wait:
+        if ci_elapsed >= wait:
             where = f": {run.get('html_url', run.get('id'))}" if run else ""
             raise Refused(
-                f"CI ({CI_WORKFLOW}) on {short} is still {state} after {int(waited)}s{where}; "
+                f"CI ({CI_WORKFLOW}) on {short} is still {state} after {int(ci_elapsed)}s{where}; "
                 f"cut again once it has passed"
             )
         if state != said:
             print(f"waiting for CI on {short} ({state})", file=sys.stderr)
             said = state
-        limit = min(wait, ci_appear) if run is None else wait
-        sleep(min(CI_POLL, max(0.0, limit - waited)))
+        remaining_wait = max(0.0, wait - ci_elapsed)
+        if run is None:
+            remaining_appear = max(0.0, min(wait, ci_appear) - appear_elapsed)
+            sleep_s = min(CI_POLL, remaining_wait, remaining_appear) if remaining_appear > 0 else min(CI_POLL, remaining_wait)
+        else:
+            sleep_s = min(CI_POLL, remaining_wait)
+        t0 = monotonic()
+        sleep(sleep_s)
+        dt = max(0.0, monotonic() - t0)
+        ci_elapsed += dt
+        if run is None:
+            appear_elapsed += dt
 
 
-def release_base(repo, head, branch, wait, ci_appear=CI_APPEAR):
+def release_base(
+    repo,
+    head,
+    branch,
+    wait,
+    ci_appear=CI_APPEAR,
+    *,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
+):
     """The newest first-parent commit since the last release that has new changes and whose own
     push run passed, else the head once its run passes. Cancelled and PR-only runs never count."""
     exclude = _exclude_args(None)
@@ -1213,9 +1506,25 @@ def release_base(repo, head, branch, wait, ci_appear=CI_APPEAR):
             seen_real = True
         if seen_real:
             releasable.append(sha)
+    outage_elapsed = 0.0
     # Walk newest-first in branch order (never completion order).
     for sha in reversed(releasable):
-        run = ci_run(repo, sha, branch)
+        while True:
+            try:
+                run = ci_run(repo, sha, branch)
+                break
+            except Refused:
+                st = check_github_status(status_url)
+                if st.degraded:
+                    outage_elapsed += wait_for_github_actions(
+                        f"checking CI on {sha[:7]}",
+                        initial_status=st,
+                        status_url=status_url,
+                        outage_wait=max(0.0, outage_wait - outage_elapsed),
+                        status_poll=status_poll,
+                    )
+                    continue
+                raise
         if run and run.get("status") == "completed" and run.get("conclusion") == "success":
             print(f"CI passed on {sha[:7]}: {run.get('html_url', run.get('id'))}", file=sys.stderr)
             if sha != head:
@@ -1224,7 +1533,16 @@ def release_base(repo, head, branch, wait, ci_appear=CI_APPEAR):
                     file=sys.stderr,
                 )
             return sha
-    ci_gate(repo, head, branch, wait, ci_appear)
+    ci_gate(
+        repo,
+        head,
+        branch,
+        wait,
+        ci_appear,
+        status_url=status_url,
+        outage_wait=max(0.0, outage_wait - outage_elapsed),
+        status_poll=status_poll,
+    )
     return head
 
 
@@ -1395,7 +1713,20 @@ def retrigger_pr(repo, number, what, *, release_branch=None):
         ) from e
 
 
-def release_pr(repo, wt, branch, base, version, text, ci_wait, ci_appear=CI_APPEAR):
+def release_pr(
+    repo,
+    wt,
+    branch,
+    base,
+    version,
+    text,
+    ci_wait,
+    ci_appear=CI_APPEAR,
+    *,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
+):
     """Bring the release notes commit on `base` into `branch` through a pull request merged with a
     merge commit, and return the notes commit itself.
 
@@ -1458,6 +1789,9 @@ def release_pr(repo, wt, branch, base, version, text, ci_wait, ci_appear=CI_APPE
                 ci_appear=ci_appear,
                 pr_number=number,
                 release_branch=rb,
+                status_url=status_url,
+                outage_wait=outage_wait,
+                status_poll=status_poll,
             )
         taken(repo, version, None)
         merge(repo, number, sha)
@@ -1490,19 +1824,29 @@ def notes_ci(
     pr_number=None,
     release_branch=None,
     appear_retries=CI_APPEAR_RETRIES,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
 ):
     """Return once the CI workflow passed on the notes commit `sha`.
 
-    For an open release PR (`branch is None`), waits up to `ci_appear` seconds for a
-    `pull_request` run to appear; if none appears and total `wait` budget remains, retries by
-    closing and reopening the same PR (`retrigger_pr`) up to `appear_retries` times before giving
-    up. Timeouts, missing runs, and transient GitHub read failures raise `PendingReleasePr` so the
-    caller keeps the PR and its branch open for the next `cut` to resume.
+    While waiting for a release PR (`branch is None`) or notes push run, checks GitHub's status API
+    whenever CI has not completed (or reading CI fails). If GitHub Actions is degraded or down,
+    suspends cleanly without closing/reopening the PR or burning the CI wait budget, then resumes
+    automatically on the exact same open PR once Actions recovers.
+
+    When Actions is healthy and no `pull_request` run appears within `ci_appear` seconds (while
+    total `wait` budget remains), retries by closing and reopening the same PR (`retrigger_pr`) up
+    to `appear_retries` times before giving up. Timeouts, missing runs, outage-wait exhaustion, and
+    transient GitHub read failures raise `PendingReleasePr` so the caller keeps the PR and its
+    branch open for the next `cut` to resume.
     """
-    start = monotonic()
-    appear_start = start
+    ci_elapsed = 0.0
+    appear_elapsed = 0.0
+    outage_elapsed = 0.0
     said = None
     retriggers = 0
+    warned_unknown = False
     open_pr = branch is None
     where_open = f" on {release_branch}" if release_branch else ""
     while True:
@@ -1511,15 +1855,26 @@ def notes_ci(
             if branch is not None:
                 runs += [r for r in [ci_run(repo, sha, branch)] if r]
         except Refused as e:
+            st = check_github_status(status_url)
+            if st.degraded:
+                outage_elapsed += wait_for_github_actions(
+                    what,
+                    initial_status=st,
+                    status_url=status_url,
+                    outage_wait=max(0.0, outage_wait - outage_elapsed),
+                    status_poll=status_poll,
+                    open_pr=open_pr,
+                    release_branch=release_branch,
+                )
+                appear_elapsed = 0.0
+                said = None
+                continue
             if open_pr:
                 raise PendingReleasePr(
                     f"{e}; {what} left open{where_open} — cut again once GitHub is reachable to resume it"
                 ) from e
             raise
         run = newest(runs)
-        now = monotonic()
-        waited = now - start
-        appear_waited = now - appear_start
         if run is not None and run.get("status") == "completed":
             if run.get("conclusion") == "success":
                 print(f"CI passed on {what}: {run.get('html_url', run.get('id'))}", file=sys.stderr)
@@ -1533,57 +1888,79 @@ def notes_ci(
                     else rerun_hint(run)
                 )
             )
+        st = check_github_status(status_url)
+        if st.degraded:
+            outage_elapsed += wait_for_github_actions(
+                what,
+                initial_status=st,
+                status_url=status_url,
+                outage_wait=max(0.0, outage_wait - outage_elapsed),
+                status_poll=status_poll,
+                open_pr=open_pr,
+                release_branch=release_branch,
+            )
+            appear_elapsed = 0.0
+            said = None
+            continue
+        if not st.healthy and not warned_unknown:
+            print(f"warning: GitHub status {st.summary()}; continuing CI wait on {what}", file=sys.stderr)
+            warned_unknown = True
+
         state = "no run yet" if run is None else run.get("status") or "pending"
         if run is None:
             if (
-                waited < wait
-                and appear_waited >= ci_appear
+                ci_elapsed < wait
+                and appear_elapsed >= ci_appear
                 and open_pr
                 and pr_number is not None
                 and retriggers < appear_retries
             ):
                 retriggers += 1
                 print(
-                    f"no CI run appeared on {what} after {int(appear_waited)}s; "
+                    f"no CI run appeared on {what} after {int(appear_elapsed)}s; "
                     f"closing and reopening it to re-trigger CI (retry {retriggers}/{appear_retries})",
                     file=sys.stderr,
                 )
                 retrigger_pr(repo, pr_number, what, release_branch=release_branch)
-                appear_start = monotonic()
+                appear_elapsed = 0.0
                 said = None
-                remaining = max(0.0, wait - (appear_start - start))
+                remaining = max(0.0, wait - ci_elapsed)
                 if remaining > 0:
                     step = min(CI_POLL, remaining, ci_appear) if ci_appear > 0 else min(CI_POLL, remaining)
+                    t0 = monotonic()
                     sleep(step)
+                    dt = max(0.0, monotonic() - t0)
+                    ci_elapsed += dt
+                    appear_elapsed += dt
                 continue
-            if waited >= wait or appear_waited >= ci_appear:
+            if ci_elapsed >= wait or appear_elapsed >= ci_appear:
                 if open_pr:
                     retried = f" (after {retriggers} re-trigger retry)" if retriggers else ""
                     raise PendingReleasePr(
-                        f"CI ({CI_WORKFLOW}) on {what} still has {state} after {int(waited)}s{retried}; "
+                        f"CI ({CI_WORKFLOW}) on {what} still has {state} after {int(ci_elapsed)}s{retried}; "
                         f"left open{where_open} — cut again once GitHub Actions recovers to resume it"
                     )
                 raise Refused(
-                    f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s; "
+                    f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(ci_elapsed)}s; "
                     f"cut again once it has passed"
                 )
-        elif waited >= wait:
+        elif ci_elapsed >= wait:
             where = f": {run.get('html_url', run.get('id'))}"
             if open_pr:
                 raise PendingReleasePr(
-                    f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s{where}; "
+                    f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(ci_elapsed)}s{where}; "
                     f"left open{where_open} — cut again once it has passed to resume it"
                 )
             raise Refused(
-                f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(waited)}s{where}; "
+                f"CI ({CI_WORKFLOW}) on {what} is still {state} after {int(ci_elapsed)}s{where}; "
                 f"cut again once it has passed"
             )
         if state != said:
             print(f"waiting for CI on {what} ({state})", file=sys.stderr)
             said = state
-        remaining_wait = max(0.0, wait - waited)
+        remaining_wait = max(0.0, wait - ci_elapsed)
         if run is None:
-            remaining_appear = max(0.0, ci_appear - appear_waited)
+            remaining_appear = max(0.0, ci_appear - appear_elapsed)
             sleep_s = (
                 min(CI_POLL, remaining_wait, remaining_appear)
                 if remaining_appear > 0
@@ -1591,7 +1968,12 @@ def notes_ci(
             )
         else:
             sleep_s = min(CI_POLL, remaining_wait)
+        t0 = monotonic()
         sleep(sleep_s)
+        dt = max(0.0, monotonic() - t0)
+        ci_elapsed += dt
+        if run is None:
+            appear_elapsed += dt
 
 
 def merge(repo, number, sha):
@@ -1670,7 +2052,13 @@ def fetched(repo, version):
     return version
 
 
-def cut_range_preview(repo, range_spec, version_arg, reason, offline):
+def _print_dry_run_summary(version, sha, subject, location, *, offline, status_url=None):
+    gh_summary = "skipped (--offline)" if offline else check_github_status(status_url).summary()
+    print(f"dry-run: would release v{version} at {sha[:7]} ({subject}) {location}", file=sys.stderr)
+    print(f"dry-run: GitHub status: {gh_summary}", file=sys.stderr)
+
+
+def cut_range_preview(repo, range_spec, version_arg, reason, offline, *, status_url=None):
     from_ref, to_ref = parse_range(range_spec)
     git("rev-parse", "--verify", f"{from_ref}^{{commit}}", cwd=repo)
     to_sha = git("rev-parse", "--verify", f"{to_ref}^{{commit}}", cwd=repo).stdout.strip()
@@ -1682,11 +2070,33 @@ def cut_range_preview(repo, range_spec, version_arg, reason, offline):
     plan = compute_version(base_version_for_range(repo, from_ref), entries)
     version = version_arg or plan.version
     text = render_notes(version, entries, origin_web_url(repo), manual_reason=reason if version_arg else None)
+    _, to_subject, _ = commit_meta(repo, to_sha)
+    _print_dry_run_summary(
+        version,
+        to_sha,
+        to_subject,
+        f"from {from_ref}..{to_ref}",
+        offline=offline,
+        status_url=status_url,
+    )
     print(text, end="")
     return version
 
 
-def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=False, ci_appear=CI_APPEAR):
+def cut_once(
+    repo,
+    branch,
+    version_arg,
+    reason,
+    dry,
+    ci_wait=CI_WAIT,
+    offline=False,
+    ci_appear=CI_APPEAR,
+    *,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
+):
     if not dry and offline:
         raise Refused("--offline is only allowed with --dry-run")
     if offline:
@@ -1702,7 +2112,36 @@ def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=Fa
         wt = Path(tmp, "wt")
         git("worktree", "add", "--quiet", "--detach", str(wt), head, cwd=repo)
         try:
-            if recovered := left_behind(wt, have):
+            recovered = left_behind(wt, have)
+            if not recovered and not first_parent_commits(wt, head):
+                prev = f"v{format_version(max(have))}" if have else "the start of history"
+                raise Refused(f"nothing to release: no commits on {branch} since {prev}")
+
+            rem_outage = outage_wait
+            if not dry and ci_wait is not None:
+                waited_outage = wait_for_github_actions(
+                    f"tagging v{recovered[0]}" if recovered else "cutting release",
+                    status_url=status_url,
+                    outage_wait=rem_outage,
+                    status_poll=status_poll,
+                )
+                rem_outage = max(0.0, rem_outage - waited_outage)
+                if waited_outage > 0:
+                    # Origin may have moved while suspended on an outage; refresh before deciding.
+                    have = remote_versions(repo)
+                    if (
+                        git("fetch", "--quiet", "--tags", "origin", cwd=repo, check=False, timeout=NET_TIMEOUT).returncode
+                        != 0
+                    ):
+                        raise Refused("can't fetch origin")
+                    head = git("rev-parse", f"refs/remotes/origin/{branch}^{{commit}}", cwd=repo).stdout.strip()
+                    git("checkout", "--quiet", "--detach", head, cwd=wt)
+                    recovered = left_behind(wt, have)
+                    if not recovered and not first_parent_commits(wt, head):
+                        prev = f"v{format_version(max(have))}" if have else "the start of history"
+                        raise Refused(f"nothing to release: no commits on {branch} since {prev}")
+
+            if recovered:
                 rec_version, left = recovered
                 notes_rel = f"{NOTES}/{rec_version}.md"
                 print(
@@ -1710,21 +2149,53 @@ def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=Fa
                     file=sys.stderr,
                 )
                 if dry:
+                    _print_dry_run_summary(
+                        rec_version,
+                        left,
+                        f"untagged notes commit on {branch}",
+                        f"on {branch}",
+                        offline=offline,
+                        status_url=status_url,
+                    )
                     print(git("show", f"{left}:{notes_rel}", cwd=wt).stdout, end="")
                     return rec_version
                 if ci_wait is not None:
-                    ci_gate(repo, git("rev-parse", f"{left}^", cwd=wt).stdout.strip(), branch, ci_wait, ci_appear)
-                    notes_ci(repo, left, f"notes commit {left[:7]}", ci_wait, branch, ci_appear=ci_appear)
+                    ci_gate(
+                        repo,
+                        git("rev-parse", f"{left}^", cwd=wt).stdout.strip(),
+                        branch,
+                        ci_wait,
+                        ci_appear,
+                        status_url=status_url,
+                        outage_wait=rem_outage,
+                        status_poll=status_poll,
+                    )
+                    notes_ci(
+                        repo,
+                        left,
+                        f"notes commit {left[:7]}",
+                        ci_wait,
+                        branch,
+                        ci_appear=ci_appear,
+                        status_url=status_url,
+                        outage_wait=rem_outage,
+                        status_poll=status_poll,
+                    )
                 tag(repo, wt, left, rec_version, branch)
                 return fetched(repo, rec_version)
 
-            if not first_parent_commits(wt, head):
-                prev = f"v{format_version(max(have))}" if have else "the start of history"
-                raise Refused(f"nothing to release: no commits on {branch} since {prev}")
-
             base = head
             if not dry and ci_wait is not None:
-                base = release_base(repo, head, branch, ci_wait, ci_appear)
+                base = release_base(
+                    repo,
+                    head,
+                    branch,
+                    ci_wait,
+                    ci_appear,
+                    status_url=status_url,
+                    outage_wait=rem_outage,
+                    status_poll=status_poll,
+                )
                 if base != head:
                     git("checkout", "--quiet", "--detach", base, cwd=wt)
 
@@ -1745,21 +2216,67 @@ def cut_once(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=Fa
                 version, entries, origin_web_url(repo), manual_reason=reason if version_arg else None
             )
             if dry:
+                _, base_subject, _ = commit_meta(wt, base)
+                _print_dry_run_summary(
+                    version,
+                    base,
+                    base_subject,
+                    f"on {branch}",
+                    offline=offline,
+                    status_url=status_url,
+                )
                 print(text, end="")
                 return version
 
-            target = release_pr(repo, wt, branch, base, version, text, ci_wait, ci_appear)
+            target = release_pr(
+                repo,
+                wt,
+                branch,
+                base,
+                version,
+                text,
+                ci_wait,
+                ci_appear,
+                status_url=status_url,
+                outage_wait=rem_outage,
+                status_poll=status_poll,
+            )
             tag(repo, wt, target, version, branch)
         finally:
             git("worktree", "remove", "--force", str(wt), cwd=repo, check=False)
     return fetched(repo, version)
 
 
-def cut(repo, branch, version_arg, reason, dry, ci_wait=CI_WAIT, offline=False, ci_appear=CI_APPEAR):
+def cut(
+    repo,
+    branch,
+    version_arg,
+    reason,
+    dry,
+    ci_wait=CI_WAIT,
+    offline=False,
+    ci_appear=CI_APPEAR,
+    *,
+    status_url=None,
+    outage_wait=GITHUB_OUTAGE_WAIT,
+    status_poll=GITHUB_STATUS_POLL,
+):
     """`ci_wait` None: no CI check (--skip-ci)."""
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            return cut_once(repo, branch, version_arg, reason, dry, ci_wait, offline=offline, ci_appear=ci_appear)
+            return cut_once(
+                repo,
+                branch,
+                version_arg,
+                reason,
+                dry,
+                ci_wait,
+                offline=offline,
+                ci_appear=ci_appear,
+                status_url=status_url,
+                outage_wait=outage_wait,
+                status_poll=status_poll,
+            )
         except Raced as e:
             if version_arg or attempt == ATTEMPTS:
                 raise Refused(f"origin moved while releasing: {e}")
@@ -2479,6 +2996,19 @@ def main(argv=None):
         metavar="S",
         help=f"how long to wait for a CI run to appear before retrying/giving up (default {CI_APPEAR}s)",
     )
+    c.add_argument(
+        "--outage-wait",
+        type=int,
+        default=None,
+        metavar="S",
+        help=f"how long to suspend waiting for GitHub Actions recovery during an outage (default {GITHUB_OUTAGE_WAIT}s)",
+    )
+    c.add_argument(
+        "--status-url",
+        default=None,
+        metavar="URL",
+        help=f"GitHub Status API endpoint (default ${GITHUB_STATUS_ENV} or {GITHUB_STATUS_URL})",
+    )
 
     l = sub.add_parser("lint", help="check Conventional Commit / PR title format and release rules")
     l.add_argument("--base", help="base ref for branch commit check")
@@ -2508,9 +3038,13 @@ def main(argv=None):
                 raise Refused("--ci-appear cannot be combined with --skip-ci")
             if a.ci_appear is not None and a.ci_appear < 0:
                 raise Refused("--ci-appear must be non-negative")
+            if a.skip_ci and a.outage_wait is not None:
+                raise Refused("--outage-wait cannot be combined with --skip-ci")
+            if a.outage_wait is not None and a.outage_wait < 0:
+                raise Refused("--outage-wait must be non-negative")
             reason = a.reason.strip() if a.reason else None
             if a.range_spec:
-                cut_range_preview(repo, a.range_spec, a.version, reason, a.offline)
+                cut_range_preview(repo, a.range_spec, a.version, reason, a.offline, status_url=a.status_url)
             else:
                 if a.skip_ci and not a.dry_run:
                     print("warning: --skip-ci: releasing without checking CI", file=sys.stderr)
@@ -2523,6 +3057,8 @@ def main(argv=None):
                     None if a.skip_ci else max(a.ci_wait, 0),
                     offline=a.offline,
                     ci_appear=CI_APPEAR if a.ci_appear is None else a.ci_appear,
+                    status_url=a.status_url,
+                    outage_wait=GITHUB_OUTAGE_WAIT if a.outage_wait is None else a.outage_wait,
                 )
                 if not a.dry_run:
                     print(f"released v{v}")
