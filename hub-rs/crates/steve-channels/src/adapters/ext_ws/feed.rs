@@ -151,20 +151,17 @@ impl ExtWsHook {
         else {
             return;
         };
-        let ws = run.state.ws.clone();
-        let conn = run.state.id.clone();
-        let conn_for_log = conn.clone();
+        let (ws, conn) = (run.state.ws.clone(), run.state.id.clone());
+        let conn_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
             name: Some(display.to_owned()),
             ..Default::default()
         };
-        let ch = self.channels.clone();
         let r = self
             .channels
-            .modules()
-            .blocking(move |m| {
+            .blocking(move |ch| {
                 let hooks = ch.party_hooks();
-                m.store.write(|w| {
+                ch.store().write(|w| {
                     let Some(owner) = steve_store::connections::owner(w, &ws, &conn)? else {
                         return Ok(());
                     };
@@ -181,7 +178,7 @@ impl ExtWsHook {
             })
             .await;
         if let Err(e) = r {
-            tracing::warn!(conn = %conn_for_log, "ext_ws: account name enrichment failed: {e}");
+            tracing::warn!(conn = %conn_log, "ext_ws: account name enrichment failed: {e}");
         }
     }
 
@@ -227,20 +224,19 @@ impl ExtWsHook {
         }
         let every = policy == WritePolicy::Allowed;
         let conn = conn.to_owned();
-        let conn_for_log = conn.clone();
+        let conn_log = conn.clone();
         match self
             .channels
-            .modules()
-            .blocking(move |m| {
-                m.store
+            .blocking(move |ch| {
+                ch.store()
                     .write(|w| Ok(crate::write_blocks::lift_connection(w, &conn, every)?))
             })
             .await
         {
-            Ok(true) => tracing::info!(conn = %conn_for_log, "ext_ws: writes allowed again"),
+            Ok(true) => tracing::info!(conn = %conn_log, "ext_ws: writes allowed again"),
             Ok(false) => {}
             Err(e) => {
-                tracing::warn!(conn = %conn_for_log, "ext_ws: refused writes not lifted: {e}")
+                tracing::warn!(conn = %conn_log, "ext_ws: refused writes not lifted: {e}")
             }
         }
     }
@@ -275,9 +271,8 @@ impl ExtWsHook {
         let conn_id = run.state.id.clone();
         let _ = self
             .channels
-            .modules()
-            .blocking(move |m| {
-                m.store.write(|w| {
+            .blocking(move |ch| {
+                ch.store().write(|w| {
                     steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
                         w,
                         &conn_id,

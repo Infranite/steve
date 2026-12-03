@@ -336,6 +336,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/160.sql"),
     // 161: track owner-disabled connection caps (`disabled_caps`) and converge existing ext_ws rows.
     include_str!("../migrations/161.sql"),
+    // 162: indexes for channel presence and supersession lookups (#939).
+    include_str!("../migrations/162.sql"),
     // 163: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
     include_str!("../migrations/163.sql"),
 ];

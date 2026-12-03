@@ -6060,6 +6060,7 @@ async fn direct_draft_and_disclosure_lifecycle_steps_stay_in_sync() {
                 steve_channels::presence::Answering::All,
                 steve_channels::presence::BY_YOU,
                 "m_owner_reply",
+                steve_channels::presence::SupersedeCaller::OwnerMessage,
             )
         })
         .unwrap();

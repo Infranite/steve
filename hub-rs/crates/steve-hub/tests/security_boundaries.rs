@@ -347,6 +347,7 @@ async fn p0_03_extension_started_enforces_readonly_views_and_scoped_bus() {
         .with(ZeroCapExt(zero_h.clone()))
         .with(ScopedExt(scoped_h.clone()));
     let w = steve_hub::wire::wire_assembly(&cfg, &bus, Arc::new(get), &asm).unwrap();
+    let store = w.modules.as_ref().expect("modules").store.clone();
     let st = AppState::new(cfg.clone(), w.backend, w.domain, bus.clone()).with_modules(w.modules);
     st.runtimes.set_harnesses(w.harnesses.clone());
     steve_hub::app::boot(&st).await.unwrap();
@@ -536,6 +537,56 @@ async fn p0_03_extension_started_enforces_readonly_views_and_scoped_bus() {
         scoped_views.connection("default", &own_conn).unwrap().id,
         own_conn
     );
+    // ConnectionView::caps must expose converged effective caps (prune unavailable, respect disabled).
+    store
+        .write(|tx| {
+            let mut row = steve_store::Connections(tx)
+                .get(&own_conn)?
+                .expect("own_conn exists");
+            row.caps = vec!["events".into(), "stale.legacy".into()];
+            row.disabled_caps = Vec::new();
+            steve_store::Connections(tx).update(&row, steve_store::now())
+        })
+        .unwrap();
+    assert_eq!(
+        scoped_views.connections_in_workspace("default").unwrap()[0].caps,
+        vec!["events".to_string()]
+    );
+    assert_eq!(
+        scoped_views.connection("default", &own_conn).unwrap().caps,
+        vec!["events".to_string()]
+    );
+    store
+        .write(|tx| {
+            let mut row = steve_store::Connections(tx)
+                .get(&own_conn)?
+                .expect("own_conn exists");
+            row.disabled_caps = vec!["events".into()];
+            steve_store::Connections(tx).update(&row, steve_store::now())
+        })
+        .unwrap();
+    assert!(
+        scoped_views.connections_in_workspace("default").unwrap()[0]
+            .caps
+            .is_empty()
+    );
+    assert!(
+        scoped_views
+            .connection("default", &own_conn)
+            .unwrap()
+            .caps
+            .is_empty()
+    );
+    store
+        .write(|tx| {
+            let mut row = steve_store::Connections(tx)
+                .get(&own_conn)?
+                .expect("own_conn exists");
+            row.caps = vec!["events".into()];
+            row.disabled_caps = Vec::new();
+            steve_store::Connections(tx).update(&row, steve_store::now())
+        })
+        .unwrap();
     let bots = scoped_views.workspace_bots("default").unwrap();
     assert!(
         bots.iter().any(|b| b.id == "steve"),

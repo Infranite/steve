@@ -1564,6 +1564,7 @@ pub fn patch(
                 crate::presence::Answering::All,
                 crate::presence::BY_SETTING,
                 after.reply_as_you.code(),
+                crate::presence::SupersedeCaller::Setting,
             )?;
         }
     }

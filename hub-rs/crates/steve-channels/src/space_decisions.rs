@@ -80,6 +80,7 @@ fn set_flags(
                 crate::presence::Answering::All,
                 crate::presence::BY_SETTING,
                 to.reply_as_you.code(),
+                crate::presence::SupersedeCaller::Setting,
             )?;
         }
     }

@@ -356,10 +356,10 @@ fn connection_route_key(
     ws: &str,
     conn_id: &str,
 ) -> steve_store::Result<Option<ConnectionRouteKey>> {
-    let Some(rc) = connections::lifecycle::get(db, conn_id)? else {
+    let Some(rc) = steve_store::Connections(db).get(conn_id)? else {
         return Ok(None);
     };
-    if rc.ws != ws {
+    if rc.workspace_id != ws {
         return Ok(None);
     }
     let platform = rc
@@ -616,10 +616,10 @@ fn plan_party_avatar(
                 else {
                     return Ok(Err(AvatarError::NotFound));
                 };
-                let Some(rc) = connections::lifecycle::get(db, &connection_id)? else {
+                let Some(rc) = steve_store::Connections(db).get(&connection_id)? else {
                     return Ok(Err(AvatarError::Disconnected));
                 };
-                if rc.ws != viewer.ws {
+                if rc.workspace_id != viewer.ws {
                     return Ok(Err(AvatarError::NotFound));
                 }
                 // Never allow another workspace member to drive downloads over a user's personal

@@ -225,6 +225,32 @@ impl TestEnv {
     pub fn take_events(&self) -> Vec<BusEvent> {
         std::mem::take(&mut *self.events.lock().unwrap_or_else(|p| p.into_inner()))
     }
+
+    /// A minimal [`Connections`] registry backed by this test environment's store and temp key dir.
+    pub fn connections(&self) -> crate::accounts::connections::Connections {
+        self.connections_with(Vec::new())
+    }
+
+    /// Like [`Self::connections`] with the given connection providers registered.
+    pub fn connections_with(
+        &self,
+        providers: Vec<Arc<dyn crate::accounts::connections::ConnectionProvider>>,
+    ) -> crate::accounts::connections::Connections {
+        let vault = crate::vault::Vault::new(
+            self.store().clone(),
+            Arc::new(
+                crate::vault::keystore::FileKeyStore::open(self.dir.path().join("keys"))
+                    .expect("keys"),
+            ),
+        );
+        let cfg = crate::accounts::connections::ConnectionsConfig::new(Vec::new(), false, |_| None);
+        let mut b =
+            crate::accounts::connections::Connections::builder(self.modules.clone(), vault, cfg);
+        for p in providers {
+            b = b.provider(p);
+        }
+        b.build()
+    }
 }
 
 pub fn caller(ws: &str, me: &str) -> Caller {

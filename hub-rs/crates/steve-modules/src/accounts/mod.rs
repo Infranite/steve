@@ -14,7 +14,7 @@
 //! - [`api`] — the REST handlers; [`routes`] is what the integrator mounts under `/api`.
 //!
 //! Integration (integrator):
-//! 1. `.merge(steve_modules::accounts::routes())` on the `/api` router, behind the `Caller` layer;
+//! 1. `.merge(steve_modules::accounts::routes(conns.clone()))` on the `/api` router, behind the `Caller` layer;
 //! 2. `steve_modules::accounts::register(&mut registry)` (change operations);
 //! 3. `steve_modules::accounts::plug(&mut ports)` before building the contacts router ([`Ports`]:
 //!    `PartyHooks` + `HandleSearch`), so contact lists count accounts, `q` matches handles, and

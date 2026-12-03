@@ -221,16 +221,23 @@ impl Replies {
             .filter(|id| *id != plan.message_id)
             .collect();
         if !earlier.is_empty() {
-            ch.store().write(|tx| {
-                crate::presence::supersede(
-                    tx,
-                    &plan.ws,
-                    &plan.space_id,
+            let (ws, space_id, message_id) = (
+                plan.ws.clone(),
+                plan.space_id.clone(),
+                plan.message_id.clone(),
+            );
+            ch.blocking(move |ch| {
+                crate::presence::supersede_store(
+                    ch.store(),
+                    &ws,
+                    &space_id,
                     crate::presence::Answering::Messages(&earlier),
                     crate::presence::BY_LATER,
-                    &plan.message_id,
+                    &message_id,
+                    crate::presence::SupersedeCaller::LaterTurn,
                 )
-            })?;
+            })
+            .await?;
         }
         // drafting took a while: you may have answered meanwhile, or the sender went on and a later
         // turn took this one (crate::presence, gate 2)

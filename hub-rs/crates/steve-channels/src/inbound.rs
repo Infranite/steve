@@ -391,6 +391,21 @@ struct Written {
     space_ext: String,
 }
 
+enum InboundPreCheck {
+    Blocked(Inbound),
+    Continue {
+        facts: ConnFacts,
+        existing: Option<spaces::SpaceRow>,
+        known: bool,
+        cx: Option<steve_modules::accounts::connections::ConnCx>,
+    },
+}
+
+enum InboundWriteStage {
+    Duplicate(Inbound),
+    Publish { inbound: Inbound, ev: RawEvent },
+}
+
 impl Channels {
     /// Steps 1–3 for one message received through connection `conn` of `ws`.
     pub async fn on_inbound(
@@ -399,93 +414,185 @@ impl Channels {
         conn: &str,
         msg: InboundMessage,
     ) -> ChannelResult<Inbound> {
-        let store = self.store().clone();
-        let facts = self.facts(ws, conn)?;
-        self.validate_inbound(&facts, &msg)?;
-        let (existing, known) = store.read(|r| -> ChannelResult<_> {
-            Ok((
-                spaces::find_as(r, ws, conn, &msg.space_ext_id, facts.platform.as_deref())?,
-                handle_known(r, ws, &msg.sender)?,
-            ))
-        })?;
+        let (ws_owned, conn_owned, msg_check) = (ws.to_string(), conn.to_string(), msg.clone());
+        let pre = self
+            .blocking(move |ch| {
+                let facts = ch.facts(&ws_owned, &conn_owned)?;
+                ch.validate_inbound(&facts, &msg_check)?;
+                let (existing, known, blocked) = ch.store().read(|r| -> ChannelResult<_> {
+                    let existing = spaces::find_as(
+                        r,
+                        &ws_owned,
+                        &conn_owned,
+                        &msg_check.space_ext_id,
+                        facts.platform.as_deref(),
+                    )?;
+                    let known = handle_known(r, &ws_owned, &msg_check.sender)?;
+                    let blocked = existing.as_ref().is_some_and(|sp| {
+                        spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
+                    });
+                    Ok((existing, known, blocked))
+                })?;
+                if blocked && let Some(sp) = existing {
+                    return Ok(InboundPreCheck::Blocked(Inbound {
+                        message_id: String::new(),
+                        space_id: sp.id,
+                        duplicate: true,
+                        blocked: true,
+                        space_created: false,
+                        decision_id: None,
+                        sender_account_id: None,
+                        sender_party_id: None,
+                        sender_is_ours: false,
+                        type_key: String::new(),
+                        event: None,
+                        next: Next::Record(LABEL_BLOCKED),
+                        facts: None,
+                        history: None,
+                        from_owner: false,
+                        response: None,
+                    }));
+                }
+                let cx = ch.adapter(&facts.adapter).and_then(|_| {
+                    match ch.connections().cx(&ws_owned, &conn_owned) {
+                        Ok(cx) => Some(cx),
+                        Err(e) => {
+                            tracing::warn!(
+                                conn = conn_owned,
+                                "channel inbound: no connection context: {e}"
+                            );
+                            None
+                        }
+                    }
+                });
+                Ok(InboundPreCheck::Continue {
+                    facts,
+                    existing,
+                    known,
+                    cx,
+                })
+            })
+            .await?;
 
-        // 屏蔽: nothing is processed or stored, not even the sender
-        if let Some(sp) = &existing
-            && store
-                .read(|r| spaces::settings(r, &sp.id))
-                .is_ok_and(|s| s.attention == Attention::Blocked)
-        {
-            return Ok(Inbound {
-                message_id: String::new(),
-                space_id: sp.id.clone(),
-                duplicate: true,
-                blocked: true,
-                space_created: false,
-                decision_id: None,
-                sender_account_id: None,
-                sender_party_id: None,
-                sender_is_ours: false,
-                type_key: String::new(),
-                event: None,
-                next: Next::Record(LABEL_BLOCKED),
-                facts: None,
-                history: None,
-                from_owner: false,
-                response: None,
-            });
-        }
+        let (facts, existing, known, cx) = match pre {
+            InboundPreCheck::Blocked(inbound) => return Ok(inbound),
+            InboundPreCheck::Continue {
+                facts,
+                existing,
+                known,
+                cx,
+            } => (facts, existing, known, cx),
+        };
 
         let described = self
-            .describe_inbound(ws, conn, &facts, &msg, existing.as_ref(), known)
+            .describe_inbound(ws, conn, &facts, &msg, existing.as_ref(), known, cx)
             .await;
 
-        let now = self.now();
-        // the watermark: history is stored and recorded, never acted on, whoever delivers it
-        let precision = self
-            .decl(&facts.adapter)
-            .map_or(1000, |d| d.created_precision_ms);
-        let history = history_of(
-            facts.enabled_at,
-            facts.late_ms,
-            msg.created,
-            msg.edited,
-            now,
-            precision,
-        )
-        .or(msg.backfill.then_some(History::Backfill));
-        let written =
-            store.write(|w| self.write(w, ws, conn, &facts, &msg, &described, now, history))?;
-        let mut inbound = written.inbound;
-        if inbound.duplicate {
-            // another identity's copy of a message stored first from a bot's (or your own account's
-            // copy, again): only your own account's copy says whether it is meant for you
-            // (crate::starred; once per message and user)
-            if inbound.next != Next::Record(LABEL_ECHO) && history.is_none() {
-                let copy = crate::starred::OwnCopy::of(
+        let (ws_owned, conn_owned) = (ws.to_string(), conn.to_string());
+        let stage = self
+            .blocking(move |ch| {
+                let now = ch.now();
+                // the watermark: history is stored and recorded, never acted on, whoever delivers it
+                let precision = ch
+                    .decl(&facts.adapter)
+                    .map_or(1000, |d| d.created_precision_ms);
+                let history = history_of(
+                    facts.enabled_at,
+                    facts.late_ms,
+                    msg.created,
+                    msg.edited,
+                    now,
+                    precision,
+                )
+                .or(msg.backfill.then_some(History::Backfill));
+                let written = ch.store().write(|w| {
+                    ch.write(
+                        w,
+                        &ws_owned,
+                        &conn_owned,
+                        &facts,
+                        &msg,
+                        &described,
+                        now,
+                        history,
+                    )
+                })?;
+                let mut inbound = written.inbound;
+                if inbound.duplicate {
+                    // another identity's copy of a message stored first from a bot's (or your own account's
+                    // copy, again): only your own account's copy says whether it is meant for you
+                    // (crate::starred; once per message and user)
+                    if inbound.next != Next::Record(LABEL_ECHO) && history.is_none() {
+                        let copy = crate::starred::OwnCopy::of(
+                            &msg,
+                            msg.space_kind.unwrap_or(described.info.kind),
+                        );
+                        ch.starred_elsewhere(&ws_owned, &conn_owned, &inbound, copy);
+                    }
+                    return Ok(InboundWriteStage::Duplicate(inbound));
+                }
+                ch.supersede_on_owner_message(&ws_owned, &conn_owned, &inbound, &msg, now)?;
+                // a sender known only by an id: the name job looks them up soon (crate::names)
+                if steve_modules::accounts::looks_like_handle(&written.sender_name)
+                    && !msg.sender.is_bot
+                {
+                    ch.kick_names(&ws_owned, false);
+                }
+                let ev = ch.prepare_inbound_event(
+                    &ws_owned,
+                    &conn_owned,
+                    &facts,
                     &msg,
-                    msg.space_kind.unwrap_or(described.info.kind),
-                );
-                self.starred_elsewhere(ws, conn, &inbound, copy);
+                    &written.sender_name,
+                    written.space_ext,
+                    &mut inbound,
+                )?;
+                Ok(InboundWriteStage::Publish { inbound, ev })
+            })
+            .await?;
+
+        let (mut inbound, ev) = match stage {
+            InboundWriteStage::Duplicate(inbound) => return Ok(inbound),
+            InboundWriteStage::Publish { inbound, ev } => (inbound, ev),
+        };
+
+        let mut link_event_id: Option<String> = None;
+        match self.sink().ingest(ws, Some(conn), ev).await {
+            Ok(r) => {
+                link_event_id = r.id().map(String::from);
+                if matches!(r, Ingested::Dropped(_)) && inbound.next == Next::Handle {
+                    // the source is paused or the type is off: keep the message, do not act on it
+                    inbound.next = Next::Record("事件源已暂停或类型已关闭");
+                }
+                inbound.event = Some(r);
             }
-            return Ok(inbound);
-        }
-        self.supersede_on_owner_message(ws, conn, &inbound, &msg, now)?;
-        // a sender known only by an id: the name job looks them up soon (crate::names)
-        if steve_modules::accounts::looks_like_handle(&written.sender_name) && !msg.sender.is_bot {
-            self.kick_names(ws, false);
+            Err(e) => tracing::warn!(conn, "channel inbound: event not ingested: {e}"),
         }
 
-        self.publish_inbound(
-            ws,
-            conn,
-            &facts,
-            &msg,
-            &written.sender_name,
-            written.space_ext,
-            &mut inbound,
-        )
-        .await?;
-        self.note_quiet_message(ws, conn, &inbound);
+        let needs_quiet_note = inbound.next == Next::Record(LABEL_QUIET);
+        if link_event_id.is_some() || needs_quiet_note {
+            let (ws_owned, conn_owned, mid, sid) = (
+                ws.to_string(),
+                conn.to_string(),
+                inbound.message_id.clone(),
+                inbound.space_id.clone(),
+            );
+            self.blocking(move |ch| {
+                if let Some(eid) = &link_event_id {
+                    ch.store().write(|w| ingress::link_event(w, &mid, eid))?;
+                }
+                if needs_quiet_note {
+                    ch.note_quiet_message_row(
+                        &ws_owned,
+                        &conn_owned,
+                        &sid,
+                        link_event_id.as_deref(),
+                    );
+                }
+                Ok(())
+            })
+            .await?;
+        }
         Ok(inbound)
     }
 
@@ -513,6 +620,7 @@ impl Channels {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn describe_inbound(
         &self,
         ws: &str,
@@ -521,6 +629,7 @@ impl Channels {
         msg: &InboundMessage,
         existing: Option<&spaces::SpaceRow>,
         known: bool,
+        cx: Option<steve_modules::accounts::connections::ConnCx>,
     ) -> DescribedInbound {
         // What the adapter can tell about a new space and its members (best effort: a failure
         // falls back to what the payload says).
@@ -530,15 +639,6 @@ impl Channels {
         let mut tracks_membership = adapter
             .as_ref()
             .is_some_and(|a| a.features().membership_events);
-        let cx = adapter
-            .as_ref()
-            .and_then(|_| match self.connections().cx(ws, conn) {
-                Ok(cx) => Some(cx),
-                Err(e) => {
-                    tracing::warn!(conn, "channel inbound: no connection context: {e}");
-                    None
-                }
-            });
         let mut info: Option<SpaceInfo> = None;
         let mut info_supports_members = false;
         let mut members: Vec<MemberInfo> = Vec::new();
@@ -587,57 +687,74 @@ impl Channels {
             && (info.is_none() || !tracks_membership)
             && let Some(s) = existing
         {
-            let mut candidates: Vec<String> = Vec::new();
-            if let Some(vc) = s.membership_verified_conn.as_deref()
-                && vc != conn
-            {
-                candidates.push(vc.to_string());
-            }
-            if !s.connection_id.is_empty()
-                && s.connection_id != conn
-                && !candidates.iter().any(|c| c == &s.connection_id)
-            {
-                candidates.push(s.connection_id.clone());
-            }
-            if let Ok(recs) = self
-                .store()
-                .read(|r| steve_store::channel_spaces::registration::receivers(r, &s.id))
-            {
-                for rec in recs {
-                    if rec.connection != conn && !candidates.iter().any(|c| c == &rec.connection) {
-                        candidates.push(rec.connection);
+            let (ws_owned, conn_owned, space_id, verified_conn, primary_conn) = (
+                ws.to_string(),
+                conn.to_string(),
+                s.id.clone(),
+                s.membership_verified_conn.clone(),
+                s.connection_id.clone(),
+            );
+            let live_candidates = self
+                .blocking(move |ch| {
+                    let mut candidates: Vec<String> = Vec::new();
+                    if let Some(vc) = verified_conn.as_deref()
+                        && vc != conn_owned
+                    {
+                        candidates.push(vc.to_string());
                     }
-                }
-            }
-            for alt_conn in &candidates {
-                let alt_conn = alt_conn.as_str();
-                let live_ok = self
-                    .store()
-                    .read(|r| {
-                        steve_store::channel_spaces::registration::live_tracking_identity(
-                            r, ws, &s.id, alt_conn,
-                        )
-                    })
-                    .unwrap_or(false);
-                if !live_ok {
-                    continue;
-                }
-                let Ok(alt_facts) = self.facts(ws, alt_conn) else {
-                    continue;
-                };
-                let Some(alt_adapter) = self.adapter(&alt_facts.adapter) else {
-                    continue;
-                };
-                if !alt_adapter.features().membership_events {
-                    continue;
-                }
-                let Ok(alt_cx) = self.connections().cx(ws, alt_conn) else {
-                    continue;
-                };
+                    if !primary_conn.is_empty()
+                        && primary_conn != conn_owned
+                        && !candidates.iter().any(|c| c == &primary_conn)
+                    {
+                        candidates.push(primary_conn);
+                    }
+                    if let Ok(recs) = ch.store().read(|r| {
+                        steve_store::channel_spaces::registration::receivers(r, &space_id)
+                    }) {
+                        for rec in recs {
+                            if rec.connection != conn_owned
+                                && !candidates.iter().any(|c| c == &rec.connection)
+                            {
+                                candidates.push(rec.connection);
+                            }
+                        }
+                    }
+                    let mut out = Vec::new();
+                    for alt_conn in candidates {
+                        let live_ok = ch
+                            .store()
+                            .read(|r| {
+                                steve_store::channel_spaces::registration::live_tracking_identity(
+                                    r, &ws_owned, &space_id, &alt_conn,
+                                )
+                            })
+                            .unwrap_or(false);
+                        if !live_ok {
+                            continue;
+                        }
+                        let Ok(alt_facts) = ch.facts(&ws_owned, &alt_conn) else {
+                            continue;
+                        };
+                        let Some(alt_adapter) = ch.adapter(&alt_facts.adapter) else {
+                            continue;
+                        };
+                        if !alt_adapter.features().membership_events {
+                            continue;
+                        }
+                        let Ok(alt_cx) = ch.connections().cx(&ws_owned, &alt_conn) else {
+                            continue;
+                        };
+                        out.push((alt_conn, alt_adapter, alt_cx));
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap_or_default();
+            for (alt_conn, alt_adapter, alt_cx) in live_candidates {
                 match alt_adapter.space_info(&alt_cx, &msg.space_ext_id).await {
                     Ok(i) => {
                         info = Some(i);
-                        info_conn = alt_conn.to_string();
+                        info_conn = alt_conn.clone();
                         tracks_membership = true;
                         info_supports_members = alt_adapter.features().members;
                         if !members_fetched && alt_adapter.features().members {
@@ -704,20 +821,34 @@ impl Channels {
         msg: &InboundMessage,
         now: i64,
     ) -> ChannelResult<()> {
+        // Messages created before the connection was enabled (`History::Before`) predate any live
+        // drafts or hand-off cards; skip supersession before touching the store (#939).
+        // `History::Backfill` and `History::Late` owner messages were written after `enabled_at`
+        // (e.g. reconnect gap repair or delayed delivery) and must still supersede older live
+        // drafts/ask cards via the indexed read-before-write path so stale cards cannot linger.
+        if matches!(inbound.history, Some(History::Before)) {
+            crate::presence::record_supersession_metric(
+                crate::presence::SupersedeCaller::OwnerMessage,
+                crate::presence::SupersedeOutcome::SkippedHistory,
+                std::time::Duration::ZERO,
+            );
+            return Ok(());
+        }
         let store = self.store();
         // your own words in a space where your own account speaks: what Steve still has waiting to
         // say for you about an older message you are now there for is stale
         // (crate::presence::supersede). Not where a bot speaks (its hand-offs stay), not a bot
         // account's own words, not another assistant's automatic reply on your account.
-        let yours = inbound.from_owner
-            || (inbound.next == Next::Own
-                && store
-                    .read(|r| spaces::channel_settings(r, ws, conn))?
-                    .is_some_and(|s| s.mode == Mode::Own));
-        if yours
-            && inbound.next != Next::Record(crate::arbiter::LABEL_AUTOMATED)
-            && store.read(|r| spaces::speaks_as_you(r, ws, &inbound.space_id, Some(conn)))?
-        {
+        if inbound.next == Next::Record(crate::arbiter::LABEL_AUTOMATED) {
+            return Ok(());
+        }
+        let should_supersede = store.read(|r| -> ChannelResult<bool> {
+            let yours = inbound.from_owner
+                || (inbound.next == Next::Own
+                    && spaces::channel_settings(r, ws, conn)?.is_some_and(|s| s.mode == Mode::Own));
+            Ok(yours && spaces::speaks_as_you(r, ws, &inbound.space_id, Some(conn))?)
+        })?;
+        if should_supersede {
             let (sid, mid, before) = (
                 inbound.space_id.clone(),
                 inbound.message_id.clone(),
@@ -727,9 +858,15 @@ impl Channels {
                 before,
                 now: now.max(before),
             };
-            match store.write(|tx| {
-                crate::presence::supersede(tx, ws, &sid, what, crate::presence::BY_YOU, &mid)
-            }) {
+            match crate::presence::supersede_store(
+                store,
+                ws,
+                &sid,
+                what,
+                crate::presence::BY_YOU,
+                &mid,
+                crate::presence::SupersedeCaller::OwnerMessage,
+            ) {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(space = sid, closed = n, "you answered: cards superseded"),
                 Err(e) => tracing::warn!(space = sid, "you answered: cards not superseded: {e}"),
@@ -738,34 +875,29 @@ impl Channels {
         Ok(())
     }
 
-    fn note_quiet_message(&self, ws: &str, conn: &str, inbound: &Inbound) {
+    fn note_quiet_message_row(&self, ws: &str, conn: &str, sid: &str, event: Option<&str>) {
         let store = self.store();
         // 不提醒: one line in the next report while there is news here (never 待处理)
-        if inbound.next == Next::Record(LABEL_QUIET) {
-            let event = inbound
-                .event
-                .as_ref()
-                .and_then(|e| e.id().map(String::from));
-            let (sid, now) = (inbound.space_id.clone(), self.now());
-            let r = store.write(|w| -> ChannelResult<()> {
-                let label = steve_store::channel_spaces::rows::get(w, &sid)?
-                    .map(|s| spaces::display_title(w, &s))
-                    .transpose()?
-                    .unwrap_or_default();
-                let text = format!("「{label}」有新消息（不提醒，只记录）");
-                let mut notes = steve_store::DigestNotes(w);
-                if !notes.contains_pending(ws, &text)? {
-                    notes.add(ws, &text, event.as_deref(), None, now)?;
-                }
-                Ok(())
-            });
-            if let Err(e) = r {
-                tracing::warn!(conn, "channel inbound: digest not noted: {e}");
+        let now = self.now();
+        let r = store.write(|w| -> ChannelResult<()> {
+            let label = steve_store::channel_spaces::rows::get(w, sid)?
+                .map(|s| spaces::display_title(w, &s))
+                .transpose()?
+                .unwrap_or_default();
+            let text = format!("「{label}」有新消息（不提醒，只记录）");
+            let mut notes = steve_store::DigestNotes(w);
+            if !notes.contains_pending(ws, &text)? {
+                notes.add(ws, &text, event, None, now)?;
             }
+            Ok(())
+        });
+        if let Err(e) = r {
+            tracing::warn!(conn, "channel inbound: digest not noted: {e}");
         }
     }
 
-    async fn publish_inbound(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inbound_event(
         &self,
         ws: &str,
         conn: &str,
@@ -774,10 +906,24 @@ impl Channels {
         sender_name: &str,
         space_ext: String,
         inbound: &mut Inbound,
-    ) -> ChannelResult<()> {
+    ) -> ChannelResult<RawEvent> {
         let store = self.store();
         // What the rules look at; the event carries it too, for flows converted from rules.
-        let rf = store.read(|r| rule_facts(r, ws, facts, inbound, msg))?;
+        let (rf, addressed, reply_as_you) = store.read(|r| -> ChannelResult<_> {
+            let rf = rule_facts(r, ws, facts, inbound, msg)?;
+            // the gate holds for flows too: a message addressed to none of Steve's identities here starts no flow
+            // (a flow already waiting for an answer in this conversation is still woken: it asked)
+            let addressed = addressed(r, ws, conn, &inbound.space_id, &inbound.message_id, &rf)?;
+            // `reply_as_you` other than `draft` on your own account: no flow starts or wakes on someone
+            // else's message here (decided in code, before anything reads it); under `off` nothing else
+            // acts on it either, under `record` only an item's thread still takes it (crate::respond)
+            let reply_as_you = if inbound.next == Next::Handle {
+                spaces::reply_as_you_here(r, ws, &inbound.space_id, conn)?
+            } else {
+                spaces::ReplyAsYou::Draft
+            };
+            Ok((rf, addressed, reply_as_you))
+        })?;
 
         // Step 2, second half: the signal.
         // a message without a provider id is its event by the Hub's message id
@@ -791,9 +937,9 @@ impl Channels {
             inbound.type_key.clone(),
             event_ext,
             msg.created,
-            summary(sender_name, &msg),
+            summary(sender_name, msg),
         );
-        ev.also = also(&inbound.type_key, &msg);
+        ev.also = also(&inbound.type_key, msg);
         ev.thread_key = msg.thread_key.clone();
         ev.group_key = Some(inbound.space_id.clone());
         ev.scope_ext_id = Some(space_ext);
@@ -814,19 +960,7 @@ impl Channels {
             "raw": msg.raw,
             "facts": rf.to_value(),
         });
-        // the gate holds for flows too: a message addressed to none of Steve's identities here starts no flow
-        // (a flow already waiting for an answer in this conversation is still woken: it asked)
-        let addressed =
-            store.read(|r| addressed(r, ws, conn, &inbound.space_id, &inbound.message_id, &rf))?;
         inbound.facts = Some(rf);
-        // `reply_as_you` other than `draft` on your own account: no flow starts or wakes on someone
-        // else's message here (decided in code, before anything reads it); under `off` nothing else
-        // acts on it either, under `record` only an item's thread still takes it (crate::respond)
-        let reply_as_you = if inbound.next == Next::Handle {
-            store.read(|r| spaces::reply_as_you_here(r, ws, &inbound.space_id, conn))?
-        } else {
-            spaces::ReplyAsYou::Draft
-        };
         // a bot the loop guard stopped drives no flow on either, and history wakes nothing
         ev.wake = !matches!(
             inbound.next,
@@ -843,21 +977,7 @@ impl Channels {
             Next::Own => Some(LABEL_OWN.into()),
             Next::Record(l) => Some((*l).into()),
         };
-        match self.sink().ingest(ws, Some(conn), ev).await {
-            Ok(r) => {
-                if let Some(id) = r.id() {
-                    let (mid, id) = (inbound.message_id.clone(), id.to_string());
-                    store.write(|w| ingress::link_event(w, &mid, &id))?;
-                }
-                if matches!(r, Ingested::Dropped(_)) && inbound.next == Next::Handle {
-                    // the source is paused or the type is off: keep the message, do not act on it
-                    inbound.next = Next::Record("事件源已暂停或类型已关闭");
-                }
-                inbound.event = Some(r);
-            }
-            Err(e) => tracing::warn!(conn, "channel inbound: event not ingested: {e}"),
-        }
-        Ok(())
+        Ok(ev)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2085,9 +2205,13 @@ impl Channels {
                 && inbound.next != Next::Record(LABEL_ECHO)
             {
                 inbound.response = self.on_command(ws, conn, &inbound).await?;
-                if let Some(r) = &inbound.response {
-                    self.store()
-                        .write(|tx| respond::mark_message_event(tx, &inbound.message_id, r))?;
+                if let Some(r) = inbound.response.clone() {
+                    let mid = inbound.message_id.clone();
+                    self.blocking(move |ch| {
+                        ch.store()
+                            .write(|tx| respond::mark_message_event(tx, &mid, &r))
+                    })
+                    .await?;
                 }
             }
             return Ok(inbound);
@@ -2111,14 +2235,32 @@ impl Channels {
     ) -> ChannelResult<Response> {
         // a starred contact's message to you: told to you first, whatever the rules then do
         // (crate::starred)
-        let alert = self.starred_alert(ws, conn, inbound);
+        let alert = if inbound.next == Next::Handle
+            && !inbound.from_owner
+            && !inbound.duplicate
+            && !inbound.blocked
+            && inbound.history.is_none()
+            && !inbound.message_id.is_empty()
+        {
+            let (ws_owned, conn_owned, inbound_owned) =
+                (ws.to_string(), conn.to_string(), inbound.clone());
+            self.blocking(move |ch| Ok(ch.starred_alert(&ws_owned, &conn_owned, &inbound_owned)))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let mut r = self.respond_unmarked(ws, conn, inbound).await?;
         if let Some(a) = &alert {
             r.label = format!("{} · {}", r.label, a.label());
         }
-        let mid = inbound.message_id.clone();
-        self.store()
-            .write(|tx| respond::mark_message_event(tx, &mid, &r))?;
+        let (mid, r_mark) = (inbound.message_id.clone(), r.clone());
+        self.blocking(move |ch| {
+            ch.store()
+                .write(|tx| respond::mark_message_event(tx, &mid, &r_mark))
+        })
+        .await?;
         Ok(r)
     }
 
@@ -2149,7 +2291,8 @@ impl Channels {
         if let Some(r) = self.on_command(ws, conn, inbound).await? {
             return Ok(r);
         }
-        let store = self.store().clone();
+        let (ws_owned, conn_owned, inbound_owned) =
+            (ws.to_string(), conn.to_string(), inbound.clone());
         let ResponseContext {
             mut plan,
             space,
@@ -2159,7 +2302,9 @@ impl Channels {
             mode,
             voice,
             voice_account,
-        } = self.response_context(ws, conn, inbound)?;
+        } = self
+            .blocking(move |ch| ch.response_context(&ws_owned, &conn_owned, &inbound_owned))
+            .await?;
         let mut facts = inbound.facts.clone().unwrap_or_default();
         // whether Steve replies for you here (your own account only): `off` leaves someone else's
         // message alone, before anything reads it; `record` below, after an item's thread
@@ -2185,27 +2330,52 @@ impl Channels {
         if inbound.from_owner && mode == Mode::Own {
             return Ok(Response::skipped(LABEL_OWN));
         }
-        // a contact you starred: their message to you reaches you as a card even where nothing is
-        // drafted for you (`record`) or no rule would hand it to you (crate::decide)
-        let starred = mode == Mode::Own
-            && store.read(|r| crate::decide::starred(r, ws, inbound.sender_party_id.as_deref()))?;
+        let (ws_owned, conn_owned, space_id, message_id, sender_party_id, original) = (
+            ws.to_string(),
+            conn.to_string(),
+            space.id.clone(),
+            inbound.message_id.clone(),
+            inbound.sender_party_id.clone(),
+            inbound.facts.clone().unwrap_or_default(),
+        );
+        let voice_differs = voice.as_deref().is_some_and(|v| v != conn);
+        let voice_account_owned = voice_account.clone();
+        let (starred, voice_mentioned, is_addressed) = self
+            .blocking(move |ch| {
+                ch.store().read(|r| -> ChannelResult<_> {
+                    // a contact you starred: their message to you reaches you as a card even where nothing is
+                    // drafted for you (`record`) or no rule would hand it to you (crate::decide)
+                    let starred = mode == Mode::Own
+                        && crate::decide::starred(r, &ws_owned, sender_party_id.as_deref())?;
+                    if policy == spaces::ReplyAsYou::Record && !starred {
+                        return Ok((starred, None, false));
+                    }
+                    let voice_mentioned = if voice_differs {
+                        Some(mentions_account(r, &message_id, &voice_account_owned)?)
+                    } else {
+                        None
+                    };
+                    let is_addressed =
+                        addressed(r, &ws_owned, &conn_owned, &space_id, &message_id, &original)?;
+                    Ok((starred, voice_mentioned, is_addressed))
+                })
+            })
+            .await?;
         if policy == spaces::ReplyAsYou::Record && !starred {
             return Ok(Response::skipped(LABEL_REPLY_RECORD));
         }
         // nobody speaks here: recorded only
-        let Some(v) = voice else {
+        if voice.is_none() {
             return Ok(Response::skipped(crate::arbiter::LABEL_OBSERVE));
-        };
-        if v != conn {
+        }
+        if let Some(mentioned) = voice_mentioned {
             // the conditions as the voice sees the message (another identity received it)
-            facts.mentioned =
-                store.read(|r| mentions_account(r, &inbound.message_id, &voice_account))?;
+            facts.mentioned = mentioned;
         }
 
         // only messages addressed to the speaking identity are acted on; the rest are recorded, and neither the
         // space's flow nor any rule (nor an intent model) looks at them
-        let original = inbound.facts.clone().unwrap_or_default();
-        if !store.read(|r| addressed(r, ws, conn, &space.id, &inbound.message_id, &original))? {
+        if !is_addressed {
             return Ok(Response::skipped(rules::LABEL_UNADDRESSED));
         }
 
@@ -2295,14 +2465,24 @@ impl Channels {
         inbound: &Inbound,
         plan: &Plan,
     ) -> ChannelResult<Option<Response>> {
-        let store = self.store();
         // a reply in the thread an item came from, by whoever raised it or you: straight to that item,
         // past the gate and the rules — the thread is that item's conversation (decided by the user on
         // 2026-11-09). Anyone else's reply, and a closed item's, take the usual way below.
-        if let Some(flow) = self.flow()
-            && let Some(item) = store
-                .read(|r| messages::thread_item(r, ws, &inbound.message_id, inbound.from_owner))?
-        {
+        let Some(flow) = self.flow() else {
+            return Ok(None);
+        };
+        let (ws_owned, mid, from_owner) = (
+            ws.to_string(),
+            inbound.message_id.clone(),
+            inbound.from_owner,
+        );
+        let item = self
+            .blocking(move |ch| {
+                ch.store()
+                    .read(|r| messages::thread_item(r, &ws_owned, &mid, from_owner))
+            })
+            .await?;
+        if let Some(item) = item {
             /* someone else's words are quoted data for the agent, as when the item was made */
             let said = if inbound.from_owner {
                 plan.text.clone()
@@ -2344,34 +2524,36 @@ impl Channels {
             facts,
             starred,
         } = routing;
-        let store = self.store();
-        let ws = &plan.ws;
         // 5. the space's flow
-        if let Some(flow_id) = &set.flow_id
-            && store.read(|c| live_flow(c, ws, flow_id))?
-        {
-            let mut r = Response::skipped("由流程处理");
-            r.by = respond::By::Flow {
-                flow_id: flow_id.clone(),
-            };
-            return Ok(r);
+        if let Some(flow_id) = set.flow_id.clone() {
+            let (ws_owned, flow_id_check) = (plan.ws.clone(), flow_id.clone());
+            let is_live = self
+                .blocking(move |ch| {
+                    Ok(ch
+                        .store()
+                        .read(|c| live_flow(c, &ws_owned, &flow_id_check))?)
+                })
+                .await?;
+            if is_live {
+                let mut r = Response::skipped("由流程处理");
+                r.by = respond::By::Flow { flow_id };
+                return Ok(r);
+            }
         }
 
         // 6. the rules: the space's, else the voice's account's
         let rules = rules::load(set.rules.as_ref().unwrap_or(&account_rules), mode);
         let context: Vec<ContextLine> = if rules::needs_intent_judge(&rules, &facts) {
-            store
-                .read(|r| {
-                    messages::context_before(
-                        r,
-                        &space.id,
-                        &inbound.message_id,
-                        rules::INTENT_CONTEXT,
-                    )
-                })?
-                .into_iter()
-                .map(|(who, text)| ContextLine { who, text })
-                .collect()
+            let (space_id, mid) = (space.id.clone(), inbound.message_id.clone());
+            self.blocking(move |ch| {
+                Ok(ch
+                    .store()
+                    .read(|r| messages::context_before(r, &space_id, &mid, rules::INTENT_CONTEXT))?
+                    .into_iter()
+                    .map(|(who, text)| ContextLine { who, text })
+                    .collect())
+            })
+            .await?
         } else {
             Vec::new()
         };
@@ -2412,33 +2594,41 @@ impl Channels {
         conn: &str,
         inbound: &Inbound,
     ) -> ChannelResult<Option<Response>> {
-        let now = self.now();
-        let found = self.store().read(|r| -> ChannelResult<_> {
-            let (_, mode) = crate::bindings::connection_account(r, ws, conn)?;
-            if mode != Mode::Own {
-                return Ok(None);
-            }
-            let space = steve_store::channel_spaces::rows::get(r, &inbound.space_id)?
-                .ok_or_else(|| ApiError::not_found("空间"))?;
-            if spaces::reply_as_you(r, &space.id)? == spaces::ReplyAsYou::Off {
-                return Ok(None);
-            }
-            Ok(Some(crate::decide::bot_notice(
-                r,
-                &space,
-                &inbound.message_id,
-                now,
-            )?))
-        })?;
+        let (ws_owned, conn_owned, space_id, mid, now) = (
+            ws.to_string(),
+            conn.to_string(),
+            inbound.space_id.clone(),
+            inbound.message_id.clone(),
+            self.now(),
+        );
+        let found = self
+            .blocking(move |ch| {
+                ch.store().read(|r| -> ChannelResult<_> {
+                    let (_, mode) = crate::bindings::connection_account(r, &ws_owned, &conn_owned)?;
+                    if mode != Mode::Own {
+                        return Ok(None);
+                    }
+                    let space = steve_store::channel_spaces::rows::get(r, &space_id)?
+                        .ok_or_else(|| ApiError::not_found("空间"))?;
+                    if spaces::reply_as_you(r, &space.id)? == spaces::ReplyAsYou::Off {
+                        return Ok(None);
+                    }
+                    let notice = crate::decide::bot_notice(r, &space, &mid, now)?;
+                    let plan = if matches!(notice, crate::decide::BotNotice::Item { .. }) {
+                        Some(crate::flow_actions::plan_in(r, &ws_owned, &mid)?)
+                    } else {
+                        None
+                    };
+                    Ok(Some((notice, plan)))
+                })
+            })
+            .await?;
         match found {
-            None | Some(crate::decide::BotNotice::Record) => Ok(None),
-            Some(crate::decide::BotNotice::Seen) => {
+            None | Some((crate::decide::BotNotice::Record, _)) => Ok(None),
+            Some((crate::decide::BotNotice::Seen, _)) => {
                 Ok(Some(Response::skipped(crate::decide::LABEL_BOT_SEEN)))
             }
-            Some(crate::decide::BotNotice::Item { .. }) => {
-                let mut plan = self
-                    .store()
-                    .read(|r| crate::flow_actions::plan_in(r, ws, &inbound.message_id))?;
+            Some((crate::decide::BotNotice::Item { .. }, Some(mut plan))) => {
                 plan.act = rules::Act::CreateItem(rules::ItemMode::Propose);
                 let mut r = self.execute(&plan).await?;
                 if r.item_id.is_some() {
@@ -2446,6 +2636,7 @@ impl Channels {
                 }
                 Ok(Some(r))
             }
+            Some((crate::decide::BotNotice::Item { .. }, None)) => Ok(None),
         }
     }
 }

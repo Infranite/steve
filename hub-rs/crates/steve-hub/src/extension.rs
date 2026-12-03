@@ -708,6 +708,7 @@ pub struct BotView {
 pub struct DomainViews {
     extension_id: Arc<str>,
     store: steve_store::Store,
+    connections: Connections,
     adapters: Arc<BTreeSet<String>>,
     capabilities: Arc<BTreeSet<EventCapability>>,
     auth: WorkspaceAuth,
@@ -736,26 +737,26 @@ impl DomainViews {
                 workspace: ws.to_owned(),
             });
         }
-        let adapter_list: Vec<&str> = self.adapters.iter().map(String::as_str).collect();
         let rows = self
             .store
-            .read(|r| {
-                steve_store::connections::Connections::new(r)
-                    .sources_in_workspace_for_adapters(ws, &adapter_list)
-            })
+            .read(|r| steve_store::Connections(r).list(ws))
             .map_err(|e| ExtensionBoundaryError::StoreReadFailed {
                 extension: self.extension_id.to_string(),
                 detail: e.to_string(),
             })?;
         Ok(rows
             .into_iter()
-            .map(|c| ConnectionView {
-                id: c.id,
-                workspace_id: c.workspace_id,
-                account_id: c.account_id,
-                adapter: c.adapter,
-                status: c.status,
-                caps: c.caps,
+            .filter(|c| c.status != "revoked" && self.adapters.contains(&c.adapter))
+            .map(|c| {
+                let caps = self.connections.effective_caps(&c);
+                ConnectionView {
+                    id: c.id,
+                    workspace_id: c.workspace_id,
+                    account_id: c.account_id,
+                    adapter: c.adapter,
+                    status: c.status,
+                    caps,
+                }
             })
             .collect())
     }
@@ -776,11 +777,12 @@ impl DomainViews {
         }
         let Some(row) = self
             .store
-            .read(|r| steve_store::connections::Connections::new(r).source(ws, connection_id))
+            .read(|r| steve_store::Connections(r).get(connection_id))
             .map_err(|e| ExtensionBoundaryError::StoreReadFailed {
                 extension: self.extension_id.to_string(),
                 detail: e.to_string(),
             })?
+            .filter(|c| c.workspace_id == ws)
         else {
             return Err(ExtensionBoundaryError::NotFound {
                 extension: self.extension_id.to_string(),
@@ -794,13 +796,14 @@ impl DomainViews {
                 adapter: row.adapter,
             });
         }
+        let caps = self.connections.effective_caps(&row);
         Ok(ConnectionView {
             id: row.id,
             workspace_id: row.workspace_id,
             account_id: row.account_id,
             adapter: row.adapter,
             status: row.status,
-            caps: row.caps,
+            caps,
         })
     }
 
@@ -1078,6 +1081,7 @@ impl Started {
             views: DomainViews {
                 extension_id: ext.clone(),
                 store,
+                connections: channels.connections().clone(),
                 adapters: adapters.clone(),
                 capabilities: caps.clone(),
                 auth: auth.clone(),

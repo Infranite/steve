@@ -100,8 +100,9 @@ pub async fn sync_connection_capabilities(
     };
     let conn_caps = ch.store().read(|r| {
         Ok::<_, steve_store::StoreError>(
-            connections::lifecycle::get(r, connection_id)?
-                .filter(|rc| rc.ws == ws)
+            steve_store::Connections(r)
+                .get(connection_id)?
+                .filter(|rc| rc.workspace_id == ws)
                 .map(|rc| rc.caps)
                 .unwrap_or_default(),
         )
@@ -520,8 +521,9 @@ pub async fn register_v2_driver(
                     Vec::new(),
                 ));
             }
-            let conn_caps = connections::lifecycle::get(w, connection_id)?
-                .filter(|rc| rc.ws == ws)
+            let conn_caps = steve_store::Connections(w)
+                .get(connection_id)?
+                .filter(|rc| rc.workspace_id == ws)
                 .map(|rc| rc.caps)
                 .unwrap_or_default();
             let directory_enabled = conn_caps.iter().any(|c| c == DIRECTORY_READ_CAP);
