@@ -1713,7 +1713,10 @@ mod tests {
             .unwrap()
             .expect("claimed job1");
         k.gw.set(|_, _| {
-            Ok(r#"{"bot":"review","node":"Studio-Mac","why":"这次跑在空闲的 Studio-Mac 上"}"#.into())
+            Ok(
+                r#"{"bot":"review","node":"Studio-Mac","why":"这次跑在空闲的 Studio-Mac 上"}"#
+                    .into(),
+            )
         });
         k.core.run_dispatch_job(job1).await;
         let item1_after = k.db().item(&item1.id).unwrap().unwrap();
