@@ -81,6 +81,7 @@ class RepackMetrics:
     kept_uncompressed_bytes: int
     dropped_entries: int
     dropped_uncompressed_bytes: int
+    normalized_sparse_entries: int
     elapsed_seconds: float
     window_log: int
     zstd_level: int
@@ -89,6 +90,8 @@ class RepackMetrics:
 @dataclass(frozen=True)
 class ExtractMetrics:
     archive_bytes: int
+    extracted_files: int
+    extracted_bytes: int
     elapsed_seconds: float
     window_log: int
     removed_archive: bool
@@ -130,6 +133,55 @@ def should_drop_member(name: str) -> bool:
     return any(lower.endswith(suffix) for suffix in EXCLUDED_BUILD_OUT_SUFFIXES)
 
 
+def _is_target_binary_path(rel: PurePosixPath) -> bool:
+    """Return True for compiled executable paths under `target/<profile>/` or `target/<profile>/deps/`."""
+    parts = rel.parts
+    if len(parts) < 3 or parts[0] != "target" or parts[1] == "nextest":
+        return False
+    return len(parts) == 3 or (len(parts) == 4 and parts[2] == "deps")
+
+
+def _validate_tar_member(rel: PurePosixPath, member: tarfile.TarInfo) -> None:
+    """Fail loudly on corrupt sparse headers or 0-byte compiled test executables."""
+    if member.type == tarfile.GNUTYPE_SPARSE and member.size == 0:
+        raise ArchiveError(
+            ArchiveErrorKind.CORRUPT_ARCHIVE,
+            f"corrupt 0-byte GNU sparse tar entry: {member.name!r}",
+        )
+    if member.isfile() and member.size == 0 and (member.mode & 0o111) != 0 and _is_target_binary_path(rel):
+        raise ArchiveError(
+            ArchiveErrorKind.CORRUPT_ARCHIVE,
+            f"0-byte executable binary in archive: {member.name!r}",
+        )
+
+
+def _normalize_tarinfo(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Build a fresh PAX-compatible TarInfo with sparse regular files normalized to REGTYPE.
+
+    `cargo nextest archive` on Linux encodes sparse ELF binaries as `GNUTYPE_SPARSE` (`b'S'`)
+    entries. Python's `tarfile.TarFile.addfile()` does not serialize GNU sparse extent tables,
+    so forwarding a `GNUTYPE_SPARSE` `TarInfo` writes a `type=b'S'` header with `origsize=0`
+    while still streaming the full de-sparsified payload; readers then skip that payload and
+    extract a 0-byte executable. Emitting a clean `REGTYPE` (`b'0'`) `TarInfo` with empty
+    `pax_headers` preserves every logical byte and lets long-distance zstd compress zero runs.
+    """
+    out_info = tarfile.TarInfo(name=member.name)
+    out_info.type = tarfile.REGTYPE if member.isfile() else member.type
+    out_info.size = member.size if member.isfile() else 0
+    out_info.mode = member.mode
+    out_info.mtime = member.mtime
+    out_info.uid = member.uid
+    out_info.gid = member.gid
+    out_info.uname = member.uname
+    out_info.gname = member.gname
+    out_info.linkname = member.linkname
+    out_info.devmajor = member.devmajor
+    out_info.devminor = member.devminor
+    out_info.pax_headers = {}
+    out_info.sparse = None
+    return out_info
+
+
 def _format_mib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MiB"
 
@@ -168,6 +220,7 @@ def repack_archive(
     kept_bytes = 0
     dropped_entries = 0
     dropped_bytes = 0
+    normalized_sparse_entries = 0
 
     dec: subprocess.Popen[bytes] | None = None
     enc: subprocess.Popen[bytes] | None = None
@@ -187,10 +240,16 @@ def repack_archive(
         try:
             with (
                 tarfile.open(fileobj=dec.stdout, mode="r|") as reader,
-                tarfile.open(fileobj=enc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as writer,
+                tarfile.open(
+                    fileobj=enc.stdin,
+                    mode="w|",
+                    format=tarfile.PAX_FORMAT,
+                    copybufsize=STREAM_COPY_CHUNK_BYTES,
+                ) as writer,
             ):
                 for member in reader:
-                    normalize_tar_member_name(member.name)
+                    rel = normalize_tar_member_name(member.name)
+                    _validate_tar_member(rel, member)
                     if member.isfile() and should_drop_member(member.name):
                         dropped_entries += 1
                         dropped_bytes += member.size
@@ -201,12 +260,19 @@ def repack_archive(
                                 pass
                         continue
                     kept_entries += 1
+                    out_info = _normalize_tarinfo(member)
                     if member.isfile():
-                        kept_bytes += member.size
+                        if member.issparse() or member.type == tarfile.GNUTYPE_SPARSE:
+                            normalized_sparse_entries += 1
+                        kept_bytes += out_info.size
                         src_stream = reader.extractfile(member)
-                        writer.addfile(member, src_stream)
+                        assert src_stream is not None
+                        writer.addfile(out_info, src_stream)
                     else:
-                        writer.addfile(member)
+                        writer.addfile(out_info)
+            # Drain trailing tar EOF padding so zstd finishes cleanly and verifies its frame checksum.
+            while dec.stdout.read(STREAM_COPY_CHUNK_BYTES):
+                pass
         except (tarfile.TarError, EOFError, OSError) as err:
             tar_error = err
         finally:
@@ -261,6 +327,7 @@ def repack_archive(
         kept_uncompressed_bytes=kept_bytes,
         dropped_entries=dropped_entries,
         dropped_uncompressed_bytes=dropped_bytes,
+        normalized_sparse_entries=normalized_sparse_entries,
         elapsed_seconds=elapsed,
         window_log=window_log,
         zstd_level=zstd_level,
@@ -269,6 +336,7 @@ def repack_archive(
     summary = (
         f"nextest-archive repack: raw={_format_mib(kept_bytes)} "
         f"dropped={dropped_entries} files ({_format_mib(dropped_bytes)}) "
+        f"sparse_normalized={normalized_sparse_entries} "
         f"input={_format_mib(input_bytes)} -> output={_format_mib(output_bytes)} "
         f"(ratio={ratio:.2f}x, zstd=-{zstd_level} --long={window_log}, {elapsed:.1f}s)"
     )
@@ -302,6 +370,8 @@ def extract_archive(
     dec: subprocess.Popen[bytes] | None = None
     tar_error: Exception | None = None
     extracted_entries = 0
+    extracted_files = 0
+    extracted_bytes = 0
     try:
         dec = subprocess.Popen(
             [zstd, "-dq", f"--long={max(window_log, 27)}", "--stdout", str(src)],
@@ -313,6 +383,7 @@ def extract_archive(
             with tarfile.open(fileobj=dec.stdout, mode="r|") as reader:
                 for member in reader:
                     rel = normalize_tar_member_name(member.name)
+                    _validate_tar_member(rel, member)
                     if str(rel) == ".":
                         continue
                     target = dest.joinpath(*rel.parts)
@@ -340,9 +411,22 @@ def extract_archive(
                             target.unlink()
                         src_stream = reader.extractfile(member)
                         assert src_stream is not None
+                        written = 0
                         with target.open("wb") as dst_f:
-                            shutil.copyfileobj(src_stream, dst_f, length=STREAM_COPY_CHUNK_BYTES)
+                            while True:
+                                chunk = src_stream.read(STREAM_COPY_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                dst_f.write(chunk)
+                                written += len(chunk)
+                        if written != member.size:
+                            raise ArchiveError(
+                                ArchiveErrorKind.CORRUPT_ARCHIVE,
+                                f"truncated extraction for {member.name!r}: expected {member.size} bytes, got {written}",
+                            )
                         os.chmod(target, member.mode & 0o7777)
+                        extracted_files += 1
+                        extracted_bytes += written
                     extracted_entries += 1
             # Drain trailing tar EOF padding so zstd finishes cleanly and verifies its frame checksum.
             while dec.stdout.read(STREAM_COPY_CHUNK_BYTES):
@@ -387,12 +471,15 @@ def extract_archive(
     mib_s = (archive_bytes / (1024 * 1024)) / elapsed
     metrics = ExtractMetrics(
         archive_bytes=archive_bytes,
+        extracted_files=extracted_files,
+        extracted_bytes=extracted_bytes,
         elapsed_seconds=elapsed,
         window_log=window_log,
         removed_archive=removed,
     )
     summary = (
         f"nextest-archive extract: archive={_format_mib(archive_bytes)} "
+        f"files={extracted_files} raw={_format_mib(extracted_bytes)} "
         f"elapsed={elapsed:.1f}s ({mib_s:.1f} MiB/s, --long={window_log}, removed={removed})"
     )
     print(summary, file=out, flush=True)

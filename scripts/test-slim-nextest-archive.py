@@ -20,6 +20,100 @@ sys.modules[spec.name] = slim
 spec.loader.exec_module(slim)
 
 
+def compress_raw_tar(dest: Path, raw_tar: bytes) -> None:
+    """Compress raw tar bytes into a `.tar.zst` archive with zstd."""
+    enc = subprocess.Popen(
+        ["zstd", "-q", "-1", "-o", str(dest)],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert enc.stdin is not None
+    enc.stdin.write(raw_tar)
+    enc.stdin.close()
+    if enc.stderr is not None:
+        enc.stderr.read()
+        enc.stderr.close()
+    assert enc.wait() == 0
+
+
+def make_gnu_sparse_tar_entry(name: str, logical_size: int, chunks: list[tuple[int, bytes]], mode: int = 0o755) -> bytes:
+    """Build a valid old-GNU sparse tar entry (`type=b'S'`) matching Linux `cargo nextest archive`."""
+    payload = b"".join(data for _, data in chunks)
+    ti = tarfile.TarInfo(name=name)
+    ti.type = tarfile.GNUTYPE_SPARSE
+    ti.mode = mode
+    ti.size = len(payload)
+    buf = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+    assert len(buf) == 512
+    pos = 386
+    for off, data in chunks[:4]:
+        buf[pos : pos + 12] = tarfile.itn(off, 12, tarfile.GNU_FORMAT)
+        buf[pos + 12 : pos + 24] = tarfile.itn(len(data), 12, tarfile.GNU_FORMAT)
+        pos += 24
+    extra_blocks = bytearray()
+    rem = chunks[4:]
+    buf[482] = 1 if rem else 0
+    buf[483:495] = tarfile.itn(logical_size, 12, tarfile.GNU_FORMAT)
+    buf[148:156] = b"        "
+    chksum = sum(buf)
+    buf[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+    while rem:
+        batch, rem = rem[:21], rem[21:]
+        eb = bytearray(512)
+        epos = 0
+        for off, data in batch:
+            eb[epos : epos + 12] = tarfile.itn(off, 12, tarfile.GNU_FORMAT)
+            eb[epos + 12 : epos + 24] = tarfile.itn(len(data), 12, tarfile.GNU_FORMAT)
+            epos += 24
+        eb[504] = 1 if rem else 0
+        extra_blocks += eb
+    pad = (-len(payload)) % 512
+    return bytes(buf) + bytes(extra_blocks) + payload + (b"\x00" * pad)
+
+
+def make_pax_sparse_10_tar_entry(
+    name: str, logical_size: int, chunks: list[tuple[int, bytes]], mode: int = 0o755
+) -> bytes:
+    """Build a GNU PAX 1.0 sparse tar entry (`GNU.sparse.major=1`, `minor=0`)."""
+    map_lines = [f"{len(chunks)}\n".encode("ascii")]
+    for off, data in chunks:
+        map_lines.append(f"{off}\n{len(data)}\n".encode("ascii"))
+    map_raw = b"".join(map_lines)
+    map_block = map_raw + (b"\x00" * ((-len(map_raw)) % 512))
+    payload = map_block + b"".join(data for _, data in chunks)
+    # GNU tar writes a short ustar placeholder name (<100 chars, no PAX `path` header) alongside `GNU.sparse.name`.
+    ti = tarfile.TarInfo(name="GNUSparseFile.0/sparse_member")
+    ti.type = tarfile.REGTYPE
+    ti.mode = mode
+    ti.size = len(payload)
+    ti.pax_headers = {
+        "GNU.sparse.major": "1",
+        "GNU.sparse.minor": "0",
+        "GNU.sparse.name": name,
+        "GNU.sparse.realsize": str(logical_size),
+    }
+    buf = ti.tobuf(tarfile.PAX_FORMAT)
+    pad = (-len(payload)) % 512
+    return buf + payload + (b"\x00" * pad)
+
+
+def make_regular_tar_entry(name: str, data: bytes, mode: int = 0o644) -> bytes:
+    ti = tarfile.TarInfo(name=name)
+    ti.type = tarfile.REGTYPE
+    ti.mode = mode
+    ti.size = len(data)
+    buf = ti.tobuf(tarfile.PAX_FORMAT)
+    pad = (-len(data)) % 512
+    return buf + data + (b"\x00" * pad)
+
+
+def expand_sparse_chunks(logical_size: int, chunks: list[tuple[int, bytes]]) -> bytes:
+    out = bytearray(logical_size)
+    for off, data in chunks:
+        out[off : off + len(data)] = data
+    return bytes(out)
+
+
 def make_tar_zst(dest: Path, entries: list[tuple[str, bytes | str, int]]) -> None:
     """Create a `.tar.zst` with `(path, bytes_or_symlink_target, mode)` entries."""
     enc = subprocess.Popen(
@@ -143,6 +237,133 @@ class SlimNextestArchiveTests(unittest.TestCase):
                 slim.extract_archive(corrupt, dest_dir=root / "out", remove_archive=True, out=io.StringIO())
             self.assertEqual(ctx3.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
             self.assertTrue(corrupt.exists(), "failed extract must not delete archive")
+
+    def test_repack_normalizes_gnu_and_pax_sparse_binaries_losslessly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "sparse-linux.tar.zst"
+
+            bin1_chunks = [(0, b"\x7fELF" + b"A" * 4092), (8192, b"B" * 3000)]
+            bin1_size = 16384
+            # >4 sparse extents exercises GNU extended sparse header blocks (`isextended=1`).
+            bin2_chunks = [
+                (0, b"\x7fELF" + b"1" * 1020),
+                (4096, b"2" * 1024),
+                (12288, b"3" * 512),
+                (20480, b"4" * 777),
+                (32768, b"5" * 1500),
+            ]
+            bin2_size = 40960
+            # Long path (>100 chars) + PAX 1.0 sparse exercises PAX header regeneration without stale keys.
+            long_name = "target/debug/deps/" + ("very_long_integration_test_binary_name_" * 3) + "deadbeef"
+            pax_chunks = [(4096, b"\x7fELF" + b"P" * 2044), (16384, b"Q" * 1024)]
+            pax_size = 24576
+            meta_bytes = b'{"rust-binaries":{"steve_acp":{}}}'
+
+            raw_tar = (
+                make_gnu_sparse_tar_entry("target/debug/deps/steve_acp-a371812d0646626c", bin1_size, bin1_chunks)
+                + make_gnu_sparse_tar_entry("target/debug/deps/workflow_step-11223344", bin2_size, bin2_chunks)
+                + make_pax_sparse_10_tar_entry(long_name, pax_size, pax_chunks)
+                + make_regular_tar_entry("target/debug/build/sqlite-1/out/libsqlite3.a", b"\x00" * 8192, 0o644)
+                + make_regular_tar_entry("target/nextest/binaries-metadata.json", meta_bytes, 0o644)
+                + make_regular_tar_entry("target/debug/deps/empty.d", b"", 0o644)
+                + (b"\x00" * 1024)
+            )
+            compress_raw_tar(archive, raw_tar)
+
+            repack_buf = io.StringIO()
+            metrics = slim.repack_archive(archive, zstd_level=3, window_log=27, out=repack_buf)
+            self.assertEqual(metrics.normalized_sparse_entries, 3)
+            self.assertEqual(metrics.dropped_entries, 1)
+            self.assertEqual(metrics.kept_entries, 5)
+            self.assertEqual(metrics.kept_uncompressed_bytes, bin1_size + bin2_size + pax_size + len(meta_bytes))
+            self.assertIn("sparse_normalized=3", repack_buf.getvalue())
+
+            # Inspect repacked tar stream directly: every entry must be REGTYPE with no sparse headers.
+            dec = subprocess.Popen(
+                ["zstd", "-dq", "--long=27", "--stdout", str(archive)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert dec.stdout is not None
+            seen_headers: dict[str, tuple[bytes, int, bool, dict[str, str]]] = {}
+            with tarfile.open(fileobj=dec.stdout, mode="r|") as reader:
+                for member in reader:
+                    seen_headers[member.name] = (member.type, member.size, member.issparse(), dict(member.pax_headers))
+                    src_f = reader.extractfile(member)
+                    if src_f is not None:
+                        src_f.read()
+            while dec.stdout.read(65536):
+                pass
+            dec.stdout.close()
+            if dec.stderr is not None:
+                dec.stderr.read()
+                dec.stderr.close()
+            self.assertEqual(dec.wait(), 0)
+
+            for expected_name, expected_size in (
+                ("target/debug/deps/steve_acp-a371812d0646626c", bin1_size),
+                ("target/debug/deps/workflow_step-11223344", bin2_size),
+                (long_name, pax_size),
+            ):
+                mtype, msize, is_sparse, pax_h = seen_headers[expected_name]
+                self.assertEqual(mtype, tarfile.REGTYPE, expected_name)
+                self.assertEqual(msize, expected_size, expected_name)
+                self.assertFalse(is_sparse, expected_name)
+                self.assertFalse(any(k.startswith("GNU.sparse.") for k in pax_h), pax_h)
+
+            # Re-packing an already-repacked archive must succeed cleanly (no SIGPIPE on padding).
+            metrics2 = slim.repack_archive(archive, zstd_level=3, window_log=27, out=io.StringIO())
+            self.assertEqual(metrics2.normalized_sparse_entries, 0)
+            self.assertEqual(metrics2.kept_entries, 5)
+
+            # Extract and verify exact byte-for-byte contents and executable permissions.
+            dest = root / "hub-rs"
+            ex_buf = io.StringIO()
+            ex = slim.extract_archive(archive, dest_dir=dest, window_log=27, remove_archive=True, out=ex_buf)
+            self.assertEqual(ex.extracted_files, 5)
+            self.assertEqual(ex.extracted_bytes, bin1_size + bin2_size + pax_size + len(meta_bytes))
+            self.assertIn("files=5", ex_buf.getvalue())
+
+            for rel_path, expected_payload in (
+                ("target/debug/deps/steve_acp-a371812d0646626c", expand_sparse_chunks(bin1_size, bin1_chunks)),
+                ("target/debug/deps/workflow_step-11223344", expand_sparse_chunks(bin2_size, bin2_chunks)),
+                (long_name, expand_sparse_chunks(pax_size, pax_chunks)),
+            ):
+                extracted = dest / rel_path
+                self.assertEqual(extracted.read_bytes(), expected_payload, rel_path)
+                self.assertTrue(os.access(extracted, os.X_OK), rel_path)
+            self.assertEqual((dest / "target/nextest/binaries-metadata.json").read_bytes(), meta_bytes)
+            self.assertEqual((dest / "target/debug/deps/empty.d").read_bytes(), b"")
+
+    def test_rejects_corrupt_zero_byte_sparse_and_executable_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Broken `type=b'S'` with origsize=0 (exact failure mode when GNUTYPE_SPARSE is forwarded un-normalized).
+            broken_sparse = root / "broken-sparse.tar.zst"
+            raw_broken = make_gnu_sparse_tar_entry("target/debug/deps/broken-123", 0, []) + (b"\x00" * 1024)
+            compress_raw_tar(broken_sparse, raw_broken)
+
+            with self.assertRaises(slim.ArchiveError) as ctx1:
+                slim.repack_archive(broken_sparse, zstd_level=3, window_log=27, out=io.StringIO())
+            self.assertEqual(ctx1.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+
+            with self.assertRaises(slim.ArchiveError) as ctx2:
+                slim.extract_archive(broken_sparse, dest_dir=root / "out1", window_log=27, out=io.StringIO())
+            self.assertEqual(ctx2.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+
+            # 0-byte executable under `target/debug/deps/` must fail closed instead of silently listing 0 tests.
+            zero_bin = root / "zero-bin.tar.zst"
+            make_tar_zst(zero_bin, [("target/debug/deps/empty_exec-999", b"", 0o755)])
+
+            with self.assertRaises(slim.ArchiveError) as ctx3:
+                slim.repack_archive(zero_bin, zstd_level=3, window_log=27, out=io.StringIO())
+            self.assertEqual(ctx3.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+
+            with self.assertRaises(slim.ArchiveError) as ctx4:
+                slim.extract_archive(zero_bin, dest_dir=root / "out2", window_log=27, out=io.StringIO())
+            self.assertEqual(ctx4.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
 
 
 if __name__ == "__main__":
