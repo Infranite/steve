@@ -499,24 +499,16 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
             }
             if let Some(rm) = &rm {
                 v["removal"] = rm.view(&n, linked, removal.as_ref());
-                // asked in the background: the next list shows whether it can remove itself
+                // asked in the background (deduplicated per Node): the next list shows whether it can remove itself
                 if linked && !upgrade_only && !n.local && rm.seen(&n.node_id).is_none() {
-                    let (rm, id) = (rm.clone(), n.node_id.clone());
-                    tokio::spawn(async move {
-                        rm.look(&id).await;
-                    });
+                    rm.spawn_look_if_idle(n.node_id.clone());
                 }
             }
             if let Some(up) = &up {
                 v["upgrade"] = up.view(&n, &default, latest.as_ref());
-                // asked in the background: push a refresh once the Node reports its build
+                // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
                 if linked && !n.local && up.seen(&n.node_id).is_none() {
-                    let (up, store, id) = (up.clone(), svc.store.clone(), n.node_id.clone());
-                    tokio::spawn(async move {
-                        if up.look(&id).await.is_some() {
-                            super::tell(&store, &id).await;
-                        }
-                    });
+                    up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());
                 }
             }
             v

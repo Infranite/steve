@@ -81,18 +81,22 @@ struct ListQ {
 
 async fn list(Extension(ch): Cx, who: Caller, Query(q): Query<ListQ>) -> ApiResult<Json<Value>> {
     let v = viewer(&ch, &who)?;
-    let store = ch.store();
-    let out = store.read(|r| -> ApiResult<Vec<spaces::SpaceOut>> {
-        steve_store::channel_spaces::rows::list(
-            r,
-            &v.ws,
-            q.connection.as_deref().filter(|s| !s.is_empty()),
-            q.q.as_deref(),
-        )?
-        .iter()
-        .map(|s| spaces::out(r, s))
-        .collect()
-    })?;
+    let out = ch
+        .modules()
+        .blocking(move |m| {
+            m.store.read(|r| -> ApiResult<Vec<spaces::SpaceOut>> {
+                steve_store::channel_spaces::rows::list(
+                    r,
+                    &v.ws,
+                    q.connection.as_deref().filter(|s| !s.is_empty()),
+                    q.q.as_deref(),
+                )?
+                .iter()
+                .map(|s| spaces::out(r, s))
+                .collect()
+            })
+        })
+        .await?;
     Ok(Json(serde_json::to_value(out)?))
 }
 
@@ -117,7 +121,12 @@ fn space_json(ch: &Channels, v: &Viewer, id: &str, recent: bool) -> ApiResult<Va
 
 async fn detail(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let v = viewer(&ch, &who)?;
-    Ok(Json(space_json(&ch, &v, &id, true)?))
+    let ch_bg = ch.clone();
+    let out = ch
+        .modules()
+        .blocking(move |_| space_json(&ch_bg, &v, &id, true))
+        .await?;
+    Ok(Json(out))
 }
 
 async fn patch(
@@ -128,17 +137,31 @@ async fn patch(
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&ch, &who)?;
     let now = ch.now();
-    ch.store().write(|tx| spaces::patch(tx, &v, &id, &p, now))?;
-    Ok(Json(space_json(&ch, &v, &id, false)?))
+    let ch_bg = ch.clone();
+    let out = ch
+        .modules()
+        .blocking(move |m| {
+            m.store.write(|tx| spaces::patch(tx, &v, &id, &p, now))?;
+            space_json(&ch_bg, &v, &id, false)
+        })
+        .await?;
+    Ok(Json(out))
 }
 
 async fn to_flow(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let v = viewer(&ch, &who)?;
     let now = ch.now();
-    let nodes = ch.flow().map(|f| &f.nodes);
-    ch.store()
-        .write(|tx| crate::rules::to_flow(tx, &v, &id, nodes, now))?;
-    Ok(Json(space_json(&ch, &v, &id, false)?))
+    let ch_bg = ch.clone();
+    let out = ch
+        .modules()
+        .blocking(move |m| {
+            let nodes = ch_bg.flow().map(|f| &f.nodes);
+            m.store
+                .write(|tx| crate::rules::to_flow(tx, &v, &id, nodes, now))?;
+            space_json(&ch_bg, &v, &id, false)
+        })
+        .await?;
+    Ok(Json(out))
 }
 
 async fn back_to_rules(
@@ -148,9 +171,16 @@ async fn back_to_rules(
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&ch, &who)?;
     let now = ch.now();
-    ch.store()
-        .write(|tx| crate::rules::back_to_rules(tx, &v, &id, now))?;
-    Ok(Json(space_json(&ch, &v, &id, false)?))
+    let ch_bg = ch.clone();
+    let out = ch
+        .modules()
+        .blocking(move |m| {
+            m.store
+                .write(|tx| crate::rules::back_to_rules(tx, &v, &id, now))?;
+            space_json(&ch_bg, &v, &id, false)
+        })
+        .await?;
+    Ok(Json(out))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -183,12 +213,16 @@ async fn page(
     })?
     .map_or(messages::PAGE, |n| n as usize);
     let v = viewer(&ch, &who)?;
-    let store = ch.store();
-    let rows = store.read(|r| -> ApiResult<_> {
-        let s = steve_store::channel_spaces::rows::get_in_workspace(r, &v.ws, &id)?
-            .ok_or_else(|| ApiError::not_found("空间"))?;
-        messages::page(store, &s.id, &v.user, before, limit)
-    })?;
+    let rows = ch
+        .modules()
+        .blocking(move |m| {
+            m.store.read(|r| -> ApiResult<_> {
+                let s = steve_store::channel_spaces::rows::get_in_workspace(r, &v.ws, &id)?
+                    .ok_or_else(|| ApiError::not_found("空间"))?;
+                messages::page(&m.store, &s.id, &v.user, before, limit)
+            })
+        })
+        .await?;
     Ok(Json(json!(rows)))
 }
 
@@ -226,19 +260,22 @@ async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiR
 
     let started = Instant::now();
     let v = viewer(&ch, &who)?;
-    let store = ch.store();
-    let res = store.read(|db| -> ApiResult<(String, Value)> {
-        if steve_store::Members::new(db)
-            .role(&v.ws, &v.user)?
-            .is_none()
-        {
-            return Err(ApiError::not_found("消息"));
-        }
-        let Some(subject) = repo::subject(db, &v.ws, &id)? else {
-            return Err(ApiError::not_found("消息"));
-        };
-        let s = steve_store::channel_spaces::rows::get_in_workspace(db, &v.ws, &subject.space_id)?
-            .ok_or_else(|| ApiError::not_found("消息"))?;
+    let res = ch
+        .modules()
+        .blocking(move |m| {
+            m.store.read(|db| -> ApiResult<(String, Value)> {
+                if steve_store::Members::new(db)
+                    .role(&v.ws, &v.user)?
+                    .is_none()
+                {
+                    return Err(ApiError::not_found("消息"));
+                }
+                let Some(subject) = repo::subject(db, &v.ws, &id)? else {
+                    return Err(ApiError::not_found("消息"));
+                };
+                let s =
+                    steve_store::channel_spaces::rows::get_in_workspace(db, &v.ws, &subject.space_id)?
+                        .ok_or_else(|| ApiError::not_found("消息"))?;
         let space = spaces::out(db, &s)?;
         let is_out = subject.direction == "out";
         let mut own_identity = || -> ApiResult<bool> {
@@ -392,7 +429,9 @@ async fn context(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiR
                 "before": before,
             }),
         ))
-    });
+            })
+        })
+        .await;
     metrics::histogram!("steve_channel_message_context_seconds")
         .record(started.elapsed().as_secs_f64());
     match res {

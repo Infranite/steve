@@ -619,6 +619,73 @@ pub(crate) fn set_plugin_pids(source: impl Fn() -> Vec<(String, u32)> + Send + S
     *PLUGIN_PIDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(source));
 }
 
+/// Kind of Hub-to-Node discovery probe recorded in `steve_node_probe_seconds` and
+/// `steve_node_probes_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeProbeKind {
+    Build,
+    Harness,
+    Removal,
+    Runtime,
+}
+
+impl NodeProbeKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Harness => "harness",
+            Self::Removal => "removal",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
+/// Terminal outcome of a Hub-to-Node discovery probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeProbeOutcome {
+    Ok,
+    Timeout,
+    Error,
+    StaleGeneration,
+}
+
+impl NodeProbeOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+            Self::StaleGeneration => "stale_generation",
+        }
+    }
+}
+
+/// Records per-Node discovery probe latency and terminal outcome across build, harness, removal,
+/// and runtime probes. Series are cleaned up with the Node via [`remove_node`].
+pub(crate) fn record_node_probe(
+    node: &str,
+    kind: NodeProbeKind,
+    outcome: NodeProbeOutcome,
+    elapsed: Duration,
+) {
+    let kind = kind.as_str();
+    let outcome = outcome.as_str();
+    metrics::histogram!(
+        "steve_node_probe_seconds",
+        "node" => node.to_owned(),
+        "kind" => kind,
+        "outcome" => outcome
+    )
+    .record(elapsed.as_secs_f64());
+    metrics::counter!(
+        "steve_node_probes_total",
+        "node" => node.to_owned(),
+        "kind" => kind,
+        "outcome" => outcome
+    )
+    .increment(1);
+}
+
 /// Drops all in-memory Prometheus series and vitals history for a revoked Node.
 pub(crate) fn remove_node(id: &str) {
     let Some(i) = INSTALLED.get() else { return };

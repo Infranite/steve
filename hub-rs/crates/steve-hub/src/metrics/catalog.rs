@@ -1040,6 +1040,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Hub-submitted policy change proposals processed by a Node. Label: outcome (queued, cancelled).",
     ),
+    MetricSpec::histogram(
+        "steve_node_probe_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a Hub-to-Node discovery probe. Labels: node, kind (build, harness, removal, runtime), outcome (ok, timeout, error, stale_generation).",
+    ),
+    MetricSpec::counter(
+        "steve_node_probes_total",
+        Count,
+        "Hub-to-Node discovery probes completed by kind and outcome. Labels: node, kind (build, harness, removal, runtime), outcome (ok, timeout, error, stale_generation).",
+    ),
     MetricSpec::gauge(
         "steve_node_process_cpu_seconds",
         Seconds,

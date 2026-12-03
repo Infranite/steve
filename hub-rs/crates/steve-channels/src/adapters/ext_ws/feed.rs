@@ -465,13 +465,22 @@ impl Feed<'_> {
                     }
                     self.subscribe().await?;
                     let now = self.hook.channels.now();
-                    let _ = self.hook.channels.store().write(|w| {
-                        steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
-                            w,
-                            self.conn(),
-                            now,
-                        )
-                    });
+                    let conn_id = self.conn().to_owned();
+                    let _ = self
+                        .hook
+                        .channels
+                        .modules()
+                        .blocking(move |m| {
+                            m.store.write(|w| {
+                                steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                                    w,
+                                    &conn_id,
+                                    now,
+                                )
+                            })?;
+                            Ok(())
+                        })
+                        .await;
                     cx.report(Health::Ok).await;
                 }
                 Ok(())
@@ -479,13 +488,22 @@ impl Feed<'_> {
             SessionStatus::Expired | SessionStatus::Locked => {
                 self.sub = None;
                 let now = self.hook.channels.now();
-                let _ = self.hook.channels.store().write(|w| {
-                    steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
-                        w,
-                        self.conn(),
-                        now,
-                    )
-                });
+                let conn_id = self.conn().to_owned();
+                let _ = self
+                    .hook
+                    .channels
+                    .modules()
+                    .blocking(move |m| {
+                        m.store.write(|w| {
+                            steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                                w,
+                                &conn_id,
+                                now,
+                            )
+                        })?;
+                        Ok(())
+                    })
+                    .await;
                 let mut msg = if st.status == SessionStatus::Expired {
                     steve_i18n::t!("channels.ext_ws.session_expired")
                 } else {

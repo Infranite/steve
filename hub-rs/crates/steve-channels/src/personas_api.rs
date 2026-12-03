@@ -27,8 +27,8 @@ pub(crate) fn routes() -> Router<Modules> {
         .route("/personas/{id}", get(detail).patch(patch).delete(delete))
 }
 
-fn persona_json(ch: &Channels, v: &Viewer, id: &str) -> ApiResult<Value> {
-    ch.store().read(|r| {
+fn persona_json(store: &steve_store::Store, v: &Viewer, id: &str) -> ApiResult<Value> {
+    store.read(|r| {
         let p = personas::own(r, &v.ws, id)?;
         Ok(serde_json::to_value(personas::out(r, v, &p)?)?)
     })
@@ -38,20 +38,19 @@ async fn list(Extension(ch): Cx, who: Caller) -> ApiResult<Json<Value>> {
     let v = ch.modules().viewer(&who)?;
     let now = ch.now();
     let out = ch
-        .store()
-        .write(|tx| -> ApiResult<Vec<personas::PersonaOut>> {
-            personas::ensure_default(tx, &v.ws, now)?;
-            personas::list(tx, &v.ws)?
-                .iter()
-                .map(|p| personas::out(tx, &v, p))
-                .collect()
-        })?;
+        .modules()
+        .blocking(move |m| personas::list_for_api(&m.store, &v, now))
+        .await?;
     Ok(Json(serde_json::to_value(out)?))
 }
 
 async fn detail(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let v = ch.modules().viewer(&who)?;
-    Ok(Json(persona_json(&ch, &v, &id)?))
+    let out = ch
+        .modules()
+        .blocking(move |m| persona_json(&m.store, &v, &id))
+        .await?;
+    Ok(Json(out))
 }
 
 async fn create(
@@ -63,8 +62,14 @@ async fn create(
     n.intro = personas::sent(n.intro, "intro");
     n.soul = personas::sent(n.soul, "soul");
     let now = ch.now();
-    let p = ch.store().write(|tx| personas::create(tx, &v, &n, now))?;
-    Ok(Json(persona_json(&ch, &v, &p.id)?))
+    let out = ch
+        .modules()
+        .blocking(move |m| {
+            let p = m.store.write(|tx| personas::create(tx, &v, &n, now))?;
+            persona_json(&m.store, &v, &p.id)
+        })
+        .await?;
+    Ok(Json(out))
 }
 
 async fn patch(
@@ -77,14 +82,22 @@ async fn patch(
     p.intro = personas::sent(p.intro, "intro");
     p.soul = personas::sent(p.soul, "soul");
     let now = ch.now();
-    ch.store()
-        .write(|tx| personas::patch(tx, &v, &id, &p, now))?;
-    Ok(Json(persona_json(&ch, &v, &id)?))
+    let out = ch
+        .modules()
+        .blocking(move |m| {
+            m.store.write(|tx| personas::patch(tx, &v, &id, &p, now))?;
+            persona_json(&m.store, &v, &id)
+        })
+        .await?;
+    Ok(Json(out))
 }
 
 async fn delete(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let v = ch.modules().viewer(&who)?;
     let now = ch.now();
-    let moved = ch.store().write(|tx| personas::delete(tx, &v, &id, now))?;
+    let moved = ch
+        .modules()
+        .blocking(move |m| m.store.write(|tx| personas::delete(tx, &v, &id, now)))
+        .await?;
     Ok(Json(json!({"ok": true, "moved": moved})))
 }

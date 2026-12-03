@@ -63,8 +63,6 @@ fn ignored_declared_modes_still_warn_in_the_hub() {
 
 /// How often the list asks the Nodes again (each Node answers from its own cache).
 const REFRESH: Duration = Duration::from_secs(60);
-/// Remote probe timeout per Node so an unreachable device never stalls the poll.
-const REMOTE_PROBE: Duration = Duration::from_secs(15);
 
 fn cap_ready(c: &HarnessCapability) -> bool {
     if c.setup
@@ -217,6 +215,10 @@ impl HubHarnesses {
             .filter(|r| r.link_generation == generation)
             .map(|r| r.caps.clone())
     }
+    /// Last known successful probe timestamp for display-only staleness markers (never for admission).
+    pub(crate) fn last_known_at(&self, node: &str) -> Option<i64> {
+        self.reports.last_known_at(node)
+    }
     pub fn bot_source(
         self: &Arc<Self>,
         store: steve_store::Store,
@@ -286,65 +288,70 @@ impl HubHarnesses {
         }
         self.reports.retain_nodes(&linked);
         let local_id = local.map(|node| node.id().as_str());
-        if let Some(node) = local {
-            let id = node.id().as_str();
-            if let Some(svc) = svc.filter(|svc| {
-                svc.registry
-                    .linked()
-                    .iter()
-                    .any(|linked_id| linked_id == id)
-            }) {
-                self.reports.bind_model_node(id);
-                let remote = steve_node_api::NodeId::new(id.to_owned())
-                    .ok()
-                    .map(|nid| svc.fleet.remote(&nid));
-                let generation = remote.as_ref().and_then(|r| r.generation());
-                if generation.is_none() {
-                    self.reports.invalidate(id);
-                } else {
-                    let _ = self
-                        .reports
-                        .load(id, Some(node), generation, fresh, true)
-                        .await;
-                    if remote.as_ref().and_then(|r| r.generation()) != generation {
-                        self.reports.invalidate(id);
-                    }
-                }
-            } else {
-                self.refresh(node, fresh).await;
-            }
-        } else if let Some(node) = self.reports.model_node() {
-            self.reports.invalidate(node);
-        }
-        if let Some(svc) = svc {
-            let asks = svc
-                .registry
-                .linked()
-                .into_iter()
-                .filter(|id| Some(id.as_str()) != local_id)
-                .filter_map(|id| {
-                    steve_node_api::NodeId::new(id.clone())
+        let local_task = async {
+            if let Some(node) = local {
+                let id = node.id().as_str();
+                if let Some(svc) = svc.filter(|svc| {
+                    svc.registry
+                        .linked()
+                        .iter()
+                        .any(|linked_id| linked_id == id)
+                }) {
+                    self.reports.bind_model_node(id);
+                    let remote = steve_node_api::NodeId::new(id.to_owned())
                         .ok()
-                        .map(|node| (id, svc.fleet.remote(&node)))
-                })
-                .map(|(id, remote)| async move {
-                    let generation = remote.generation();
+                        .map(|nid| svc.fleet.remote(&nid));
+                    let generation = remote.as_ref().and_then(|r| r.generation());
                     if generation.is_none() {
-                        self.reports.invalidate(&id);
-                        return;
+                        self.reports.invalidate(id);
+                    } else {
+                        let _ = self
+                            .reports
+                            .load(id, Some(node), generation, fresh, true)
+                            .await;
+                        if remote.as_ref().and_then(|r| r.generation()) != generation {
+                            self.reports.invalidate(id);
+                        }
                     }
-                    let result = tokio::time::timeout(
-                        REMOTE_PROBE,
-                        self.reports
-                            .load(&id, Some(remote.as_ref()), generation, fresh, true),
-                    )
-                    .await;
-                    if generation != remote.generation() || result.is_err() {
-                        self.reports.invalidate(&id);
-                    }
-                });
-            futures::future::join_all(asks).await;
-        }
+                } else {
+                    self.refresh(node, fresh).await;
+                }
+            } else if let Some(node) = self.reports.model_node() {
+                self.reports.invalidate(node);
+            }
+        };
+        let remote_task = async {
+            if let Some(svc) = svc {
+                let asks = svc
+                    .registry
+                    .linked()
+                    .into_iter()
+                    .filter(|id| Some(id.as_str()) != local_id)
+                    .filter_map(|id| {
+                        steve_node_api::NodeId::new(id.clone())
+                            .ok()
+                            .map(|node| (id, svc.fleet.remote(&node)))
+                    })
+                    .map(|(id, remote)| async move {
+                        let generation = remote.generation();
+                        if generation.is_none() {
+                            self.reports.invalidate(&id);
+                            return;
+                        }
+                        // `RuntimeReports::load` enforces the hard per-Node remote probe timeout
+                        // and records latency/timeout metrics at this boundary.
+                        let result = self
+                            .reports
+                            .load(&id, Some(remote.as_ref()), generation, fresh, true)
+                            .await;
+                        if generation != remote.generation() || result.is_err() {
+                            self.reports.invalidate(&id);
+                        }
+                    });
+                futures::future::join_all(asks).await;
+            }
+        };
+        tokio::join!(local_task, remote_task);
     }
     pub async fn follow(self: Arc<Self>, node: Arc<dyn steve_node_api::Node>) {
         self.follow_all(Some(node), None).await;

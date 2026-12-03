@@ -485,7 +485,7 @@ async fn timeout_and_cancellation_release_the_refresh_slot() {
         tokio::spawn(async move { inv.refresh(&t, true).await })
     };
     node.entered.notified().await;
-    tokio::time::advance(PROBE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::advance(LOCAL_PROBE_TIMEOUT + Duration::from_secs(1)).await;
     a.await.unwrap();
     let r = inv.view(&t).await;
     assert_eq!(r.state, NodeHarnessReportState::Failed);
@@ -853,4 +853,64 @@ async fn http_install_routes_to_remote_node_and_enforces_owner_and_builtin_contr
 
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_fresh_read_joining_timed_out_remote_probe_does_not_double_wait() {
+    let inv = Arc::new(Inventory::new(Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    ))));
+    let fake = FakeNode::new("n_remote");
+    fake.set_harnesses(vec![cap("1", "remote/model")]);
+    let node = setup_node::Delayed::new(fake);
+    let t = Arc::new(Target {
+        id: "n_remote".into(),
+        node: Some(node.clone()),
+        remote: None,
+        generation: Some(1),
+        upgrade_only: false,
+    });
+    // Populate an initial valid cached observation.
+    let ok = inv.refresh(&t, true).await;
+    assert_eq!(ok.state, NodeHarnessReportState::Reported);
+    assert!(!ok.stale);
+
+    // Simulate a reconnect to generation 2 whose link now hangs: `refresh` preserves `old`
+    // (gen 1's `checked_at` and harnesses) while invalidating the stale gen-1 entry and starting
+    // a gen-2 probe. Both the background fresh=false and manual fresh=true callers join it.
+    let t2 = Arc::new(Target {
+        id: "n_remote".into(),
+        node: Some(node.clone()),
+        remote: None,
+        generation: Some(2),
+        upgrade_only: false,
+    });
+    node.arm();
+    let bg = {
+        let (inv, t) = (inv.clone(), t2.clone());
+        tokio::spawn(async move { inv.refresh(&t, false).await })
+    };
+    node.entered.notified().await;
+    let manual = {
+        let (inv, t) = (inv.clone(), t2.clone());
+        tokio::spawn(async move { inv.refresh(&t, true).await })
+    };
+    tokio::task::yield_now().await;
+
+    // Advancing past ONE REMOTE_PROBE_TIMEOUT (10 s) must settle BOTH requests without a 2nd wait.
+    tokio::time::advance(REMOTE_PROBE_TIMEOUT + Duration::from_secs(1)).await;
+    let (bg_report, manual_report) = tokio::join!(bg, manual);
+    let bg_report = bg_report.unwrap();
+    let manual_report = manual_report.unwrap();
+    assert_eq!(bg_report.state, NodeHarnessReportState::Failed);
+    assert_eq!(manual_report.state, NodeHarnessReportState::Failed);
+    assert!(manual_report.stale);
+    assert_eq!(manual_report.checked_at, ok.checked_at);
+    assert!(
+        manual_report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("timed out")
+    );
 }

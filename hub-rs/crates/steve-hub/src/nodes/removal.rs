@@ -21,7 +21,7 @@
 //! A lost answer is asked about (`node.remove_status`), never sent again. After a Hub restart an
 //! unfinished removal is settled from the Node's state, never run on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -132,12 +132,18 @@ impl Timing {
     }
 }
 
+/// Hard per-Node deadline for probing whether a linked Node supports remote self-removal:
+/// bounded well below the 30 s link dead_after window so hanging links fail fast.
+const REMOVAL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Removals {
     store: Store,
     fleet: Arc<dyn Fleet>,
     timing: Timing,
     /// Whether each Node said it can remove itself, the last time it was asked.
     seen: Mutex<HashMap<String, bool>>,
+    /// Nodes with a background removal-capability probe currently in flight.
+    in_flight: Mutex<HashSet<String>>,
 }
 
 /// How a removal ended: its phase and why.
@@ -150,6 +156,7 @@ impl Removals {
             fleet,
             timing,
             seen: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
         })
     }
 
@@ -161,6 +168,36 @@ impl Removals {
         self.seen.lock().unwrap().get(node).copied()
     }
 
+    /// Spawns a background removal-capability probe for `node` unless one is already in flight.
+    pub fn spawn_look_if_idle(self: &Arc<Self>, node: String) {
+        {
+            let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.insert(node.clone()) {
+                return;
+            }
+        }
+        let rm = self.clone();
+        tokio::spawn(async move {
+            struct Guard<'a> {
+                set: &'a Mutex<HashSet<String>>,
+                node: String,
+            }
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.set
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.node);
+                }
+            }
+            let _guard = Guard {
+                set: &rm.in_flight,
+                node: node.clone(),
+            };
+            rm.look(&node).await;
+        });
+    }
+
     /// Asks a linked Node whether it can remove itself (and remembers it); `None`: it is not
     /// linked or did not answer.
     pub async fn look(&self, node: &str) -> Option<bool> {
@@ -168,13 +205,41 @@ impl Removals {
         if !self.fleet.linked(node) {
             return None;
         }
-        let caps = tokio::time::timeout(
-            Duration::from_secs(10),
+        let started = std::time::Instant::now();
+        let caps = match tokio::time::timeout(
+            REMOVAL_PROBE_TIMEOUT,
             self.fleet.discovery(&id).probe(false),
         )
         .await
-        .ok()?
-        .ok()?;
+        {
+            Ok(Ok(caps)) => {
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Removal,
+                    crate::metrics::NodeProbeOutcome::Ok,
+                    started.elapsed(),
+                );
+                caps
+            }
+            Ok(Err(_)) => {
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Removal,
+                    crate::metrics::NodeProbeOutcome::Error,
+                    started.elapsed(),
+                );
+                return None;
+            }
+            Err(_) => {
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Removal,
+                    crate::metrics::NodeProbeOutcome::Timeout,
+                    started.elapsed(),
+                );
+                return None;
+            }
+        };
         let can = caps.features.iter().any(|f| f == FEATURE_NODE_REMOVE);
         self.seen.lock().unwrap().insert(node.into(), can);
         Some(can)
