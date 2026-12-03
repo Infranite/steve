@@ -108,9 +108,54 @@ struct Proc {
     task: tokio::task::JoinHandle<()>,
 }
 
+enum Slot {
+    Running(Proc),
+    /// An exclusive `stop` or `restart` transition owns this instance until the previous
+    /// supervisor task exits and the slot is either removed (`stop`) or replaced in-place with
+    /// the new [`Proc`] (`restart`). Concurrent `ensure()` calls MUST NOT spawn a competing
+    /// supervisor while transitioning.
+    Transitioning {
+        token: u64,
+        stop: CancellationToken,
+        status: Arc<Mutex<Status>>,
+    },
+}
+
+struct TransitionGuard {
+    procs: Arc<Mutex<HashMap<String, Slot>>>,
+    id: String,
+    token: u64,
+    armed: bool,
+}
+
+impl TransitionGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut procs = lock(&self.procs);
+        if matches!(
+            procs.get(&self.id),
+            Some(Slot::Transitioning { token, .. }) if *token == self.token
+        ) {
+            procs.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Runner {
-    procs: Arc<Mutex<HashMap<String, Proc>>>,
+    procs: Arc<Mutex<HashMap<String, Slot>>>,
+    /// Per-instance async locks serializing `stop` and `restart` transitions without blocking
+    /// unrelated instances.
+    ops: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    next_token: Arc<std::sync::atomic::AtomicU64>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -739,38 +784,59 @@ pub(crate) async fn supervise_with_timing(
 }
 
 impl Runner {
-    /// Starts the instance unless it is already running.
+    fn op_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut ops = lock(&self.ops);
+        ops.entry(id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn prune_op_lock(&self, id: &str) {
+        let mut ops = lock(&self.ops);
+        if ops.get(id).is_some_and(|m| Arc::strong_count(m) == 1) {
+            ops.remove(id);
+        }
+    }
+
+    fn spawn_proc(spec: Spec) -> Proc {
+        let stop = CancellationToken::new();
+        let status = Arc::new(Mutex::new(Status::Starting));
+        let plugin = spec.plugin.clone();
+        let task = tokio::spawn(supervise(spec, stop.clone(), status.clone()));
+        Proc {
+            plugin,
+            stop,
+            status,
+            task,
+        }
+    }
+
+    /// Starts the instance unless it is already running or undergoing an exclusive `stop`/`restart`
+    /// transition.
     pub fn ensure(&self, spec: Spec) {
         let mut procs = lock(&self.procs);
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        if procs.get(&spec.id).is_some_and(|p| !p.task.is_finished()) {
-            return;
+        match procs.get(&spec.id) {
+            Some(Slot::Transitioning { .. }) => return,
+            Some(Slot::Running(p)) if !p.task.is_finished() => return,
+            None | Some(Slot::Running(_)) => {}
         }
-        let stop = CancellationToken::new();
-        let status = Arc::new(Mutex::new(Status::Starting));
         let id = spec.id.clone();
-        let plugin = spec.plugin.clone();
-        let task = tokio::spawn(supervise(spec, stop.clone(), status.clone()));
-        procs.insert(
-            id,
-            Proc {
-                plugin,
-                stop,
-                status,
-                task,
-            },
-        );
+        procs.insert(id, Slot::Running(Self::spawn_proc(spec)));
     }
 
     /// Running `(plugin_id, pid)` pairs for process resource sampling.
     pub fn running_pids(&self) -> Vec<(String, u32)> {
         lock(&self.procs)
             .values()
-            .filter_map(|p| match *lock(&p.status) {
-                Status::Running { pid } if pid > 0 => Some((p.plugin.clone(), pid)),
-                _ => None,
+            .filter_map(|slot| match slot {
+                Slot::Running(p) => match *lock(&p.status) {
+                    Status::Running { pid } if pid > 0 => Some((p.plugin.clone(), pid)),
+                    _ => None,
+                },
+                Slot::Transitioning { .. } => None,
             })
             .collect()
     }
@@ -778,7 +844,10 @@ impl Runner {
     pub fn status(&self, id: &str) -> Status {
         lock(&self.procs)
             .get(id)
-            .map(|p| lock(&p.status).clone())
+            .map(|slot| match slot {
+                Slot::Running(p) => lock(&p.status).clone(),
+                Slot::Transitioning { status, .. } => lock(status).clone(),
+            })
             .unwrap_or(Status::Stopped)
     }
 
@@ -786,26 +855,144 @@ impl Runner {
         lock(&self.procs).keys().cloned().collect()
     }
 
-    /// Stops the instance and waits until its process is gone.
+    /// Stops the instance and waits until its process is gone, holding a transition reservation so
+    /// concurrent `ensure()` calls cannot re-launch a stale process during shutdown.
     pub async fn stop(&self, id: &str) {
-        let Some(p) = lock(&self.procs).remove(id) else {
-            return;
+        let op = self.op_lock(id).lock_owned().await;
+        let (p, token, mut guard) = {
+            let mut procs = lock(&self.procs);
+            match procs.remove(id) {
+                Some(Slot::Running(p)) => {
+                    let token = self
+                        .next_token
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    procs.insert(
+                        id.to_owned(),
+                        Slot::Transitioning {
+                            token,
+                            stop: p.stop.clone(),
+                            status: p.status.clone(),
+                        },
+                    );
+                    let guard = TransitionGuard {
+                        procs: self.procs.clone(),
+                        id: id.to_owned(),
+                        token,
+                        armed: true,
+                    };
+                    (p, token, guard)
+                }
+                Some(other @ Slot::Transitioning { .. }) => {
+                    procs.insert(id.to_owned(), other);
+                    drop(procs);
+                    drop(op);
+                    self.prune_op_lock(id);
+                    return;
+                }
+                None => {
+                    drop(procs);
+                    drop(op);
+                    self.prune_op_lock(id);
+                    return;
+                }
+            }
         };
         p.stop.cancel();
         let _ = p.task.await;
+        {
+            let mut procs = lock(&self.procs);
+            guard.disarm();
+            if matches!(
+                procs.get(id),
+                Some(Slot::Transitioning { token: cur, .. }) if *cur == token
+            ) {
+                procs.remove(id);
+            }
+        }
+        drop(op);
+        self.prune_op_lock(id);
     }
 
-    /// Stops and starts it again when it is running (after an upgrade).
+    /// Stops any existing process for `spec.id` and atomically installs the replacement `Spec`
+    /// in-place once the previous process has exited, preventing concurrent `ensure()` callers
+    /// (such as background `reconcile`) from re-launching the old version in between.
     pub async fn restart(&self, spec: Spec) {
-        self.stop(&spec.id).await;
-        self.ensure(spec);
+        let id = spec.id.clone();
+        let op = self.op_lock(&id).lock_owned().await;
+        let (old, token, mut guard) = {
+            let mut procs = lock(&self.procs);
+            let token = self
+                .next_token
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let old = match procs.remove(&id) {
+                Some(Slot::Running(p)) => {
+                    procs.insert(
+                        id.clone(),
+                        Slot::Transitioning {
+                            token,
+                            stop: p.stop.clone(),
+                            status: p.status.clone(),
+                        },
+                    );
+                    Some(p)
+                }
+                None => {
+                    procs.insert(
+                        id.clone(),
+                        Slot::Transitioning {
+                            token,
+                            stop: CancellationToken::new(),
+                            status: Arc::new(Mutex::new(Status::Stopped)),
+                        },
+                    );
+                    None
+                }
+                Some(other @ Slot::Transitioning { .. }) => {
+                    procs.insert(id.clone(), other);
+                    drop(procs);
+                    drop(op);
+                    self.prune_op_lock(&id);
+                    return;
+                }
+            };
+            let guard = TransitionGuard {
+                procs: self.procs.clone(),
+                id: id.clone(),
+                token,
+                armed: true,
+            };
+            (old, token, guard)
+        };
+        if let Some(p) = old {
+            p.stop.cancel();
+            let _ = p.task.await;
+        }
+        {
+            let mut procs = lock(&self.procs);
+            guard.disarm();
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                if matches!(
+                    procs.get(&id),
+                    Some(Slot::Transitioning { token: cur, .. }) if *cur == token
+                ) {
+                    procs.remove(&id);
+                }
+            } else {
+                procs.insert(id.clone(), Slot::Running(Self::spawn_proc(spec)));
+            }
+        }
+        drop(op);
+        self.prune_op_lock(&id);
     }
 
     /// Signal every process supervisor when its owning background future is cancelled.
     pub fn cancel_all(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        for p in lock(&self.procs).values() {
-            p.stop.cancel();
+        for slot in lock(&self.procs).values() {
+            match slot {
+                Slot::Running(p) => p.stop.cancel(),
+                Slot::Transitioning { stop, .. } => stop.cancel(),
+            }
         }
     }
     pub async fn stop_all(&self) {
@@ -814,21 +1001,24 @@ impl Runner {
         }
     }
 
-    /// Waits until something accepts connections on the instance's port. `Err` with what is known
-    /// when its process exits first or nothing listens in time.
+    /// Waits until the instance is actively [`Status::Running`] and accepts connections on its
+    /// port. `Err` with what is known when its process exits first or nothing listens in time.
     pub async fn ready(&self, id: &str, port: u16, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                return Ok(());
-            }
             match self.status(id) {
+                Status::Running { .. } => {
+                    if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_ok()
+                        && matches!(self.status(id), Status::Running { .. })
+                    {
+                        return Ok(());
+                    }
+                }
                 Status::Waiting { error } => return Err(error),
                 Status::Stopped => return Err("stopped".into()),
-                _ => {}
+                Status::Starting => {}
             }
             if Instant::now() >= deadline {
                 return Err("it did not start listening in time".into());
@@ -1099,5 +1289,100 @@ exit 9
             "pipe timeout must be prompt, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn restart_blocks_concurrent_ensure_until_new_spec_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_c = tempfile::tempdir().unwrap();
+        let exe_b = script(
+            dir_b.path(),
+            r#"
+trap 'sleep 0.35; exit 0' TERM
+echo run >> "$STEVE_PLUGIN_DATA/b_runs.txt"
+: > "$STEVE_PLUGIN_DATA/b_started"
+while :; do sleep 0.05; done
+"#,
+        );
+        let exe_c = script(
+            dir_c.path(),
+            r#"
+: > "$STEVE_PLUGIN_DATA/c_started"
+exec cat >/dev/null
+"#,
+        );
+        let runner = Runner::default();
+        let make_b = || spec(dir.path(), exe_b.clone());
+        let spec_c = spec(dir.path(), exe_c.clone());
+
+        runner.ensure(make_b());
+        let b_started = dir.path().join("data/b_started");
+        let b_runs = dir.path().join("data/b_runs.txt");
+        let c_started = dir.path().join("data/c_started");
+        until("B started", || {
+            b_started.exists() && matches!(runner.status("i1"), Status::Running { .. })
+        })
+        .await;
+
+        let runner_restart = runner.clone();
+        let restart_task = tokio::spawn(async move {
+            runner_restart.restart(spec_c).await;
+        });
+
+        // Hammer `ensure(B)` throughout the stop-and-replace transition (simulating background
+        // `reconcile` reacting to B's disconnect while `installed.json` still points to B).
+        let mut ensure_calls = 0usize;
+        while !restart_task.is_finished() {
+            runner.ensure(make_b());
+            ensure_calls += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        restart_task.await.unwrap();
+        assert!(
+            ensure_calls >= 5,
+            "expected multiple concurrent ensure(B) calls during stop window, got {ensure_calls}"
+        );
+
+        until("C started after restart", || c_started.exists()).await;
+        runner.ensure(make_b());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let runs = std::fs::read_to_string(&b_runs)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            runs, 1,
+            "concurrent ensure(B) must NEVER re-launch B during restart(C)"
+        );
+        assert!(
+            c_started.exists(),
+            "replacement spec C must start after restart(C)"
+        );
+        runner.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn ready_requires_running_status_before_accepting_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut s = spec(dir.path(), dir.path().join("missing-binary"));
+        s.port = port;
+        let runner = Runner::default();
+        runner.ensure(s);
+        let err = runner
+            .ready("i1", port, Duration::from_secs(2))
+            .await
+            .expect_err(
+                "ready() must not accept an unrelated TCP listener while process is not Running",
+            );
+        assert!(
+            !err.is_empty(),
+            "expected startup error from missing binary"
+        );
+        runner.stop_all().await;
+        drop(listener);
     }
 }

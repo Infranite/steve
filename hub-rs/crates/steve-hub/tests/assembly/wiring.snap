@@ -296,6 +296,7 @@ api POST /permission-policy/delegated/reset-breaker
 api POST /personas
 api POST /plugins/installed/x/x
 api POST /plugins/installed/x/x/connect
+api POST /plugins/installed/x/x/rollback
 api POST /plugins/stores
 api POST /plugins/stores/x/refresh
 api POST /runs/x/cancel

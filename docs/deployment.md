@@ -601,80 +601,108 @@ It prints JSON with `workspace`, `schema`, `range`, `delivery`, `quality` and `t
 
 ## Plugins
 
-A plugin is something that is not part of Steve, installed from a plugin library: a program run beside the Hub as a process of its own, or data the web client reads. It is reached through one of Steve's documented contracts and never links into the Hub. There are three kinds: a connector plugin, a generic event/read/write service described below; a channel plugin, a [channel service](#an-external-channel-service) the Hub starts and connects for you, and a theme plugin, a skin for the web client that is only data.
+A plugin is something that is not part of Steve, installed from a plugin library: a program run beside the Hub as a process of its own, or data the web client reads. It is reached through one of Steve's documented contracts and never links into the Hub. Format v2 (`"store": 2`) defines three kinds: a `provider` plugin (an external platform/channel/connector service the Hub starts and connects for a signed-in person or bot), a `driver` plugin (an executable helper binary), and a `theme` plugin (a skin for the web client that is only data).
 
-**Using them.** Plugins are in Settings → Plugins (`#/settings/plugins`): first anything that needs attention (a connection whose plugin is not running, a library that could not be read), then what is installed, what the libraries offer, and the libraries. Plugins sit under Settings rather than beside Capabilities because they are the instance's, installed once by its owner for everyone, while Capabilities are what each Bot is given. The instance's owner adds libraries and installs, upgrades and uninstalls plugins; anyone signed in connects an installed plugin with their own settings (an address, a token, whatever that plugin asks for). Connecting starts one process for that person and creates an external-channel connection of theirs, which then appears in Accounts like any other. The connection's token is kept in the vault, so the vault has to be turned on first. Disconnecting it in Accounts stops the process and removes its settings and data. A library with something installed from it, and a plugin somebody is connected through, cannot be removed until that is undone.
+**Using them.** Plugins are in Settings → Plugins (`#/settings/plugins`): first anything that needs attention (a connection whose plugin is not running, a library that could not be read), then what is installed, what the libraries offer, and the libraries. Plugins sit under Settings rather than beside Capabilities because they are the instance's, installed once by its owner for everyone, while Capabilities are what each Bot is given. The instance's owner adds public or private libraries and installs, upgrades, rolls back and uninstalls plugins; anyone signed in connects an installed `provider` plugin with their own settings (an address, a token, whatever that plugin asks for). Connecting starts one process for that person and creates an external connection of theirs, which then appears in Accounts like any other. Secret settings and the loopback bearer token are kept exclusively in the system Vault (never written to disk), so the Vault has to be turned on first. Disconnecting it in Accounts stops the process, destroys its Vault secrets, and removes its settings and data. A library with something installed from it, and a plugin somebody is connected through, cannot be removed until that is undone.
 
-**Trust.** Installing a plugin runs its program as the Hub's user, outside the sandbox the Node gives agent runs. A library is trusted as much as the owner trusts it by adding it; what is installed is exactly the archive whose sha256 the library's index names. The official library, `https://github.com/Infranite/steve-extensions`, is listed on a new installation and nothing is read from it until the owner asks. `STEVE_PLUGIN_LIBRARY` names another first library, or `off` for none; once the owner has changed the list, the list is what they made it.
+**Trust, private libraries, and auto-sync.** Installing a plugin runs its program as the Hub's user, outside the sandbox the Node gives agent runs. A library is trusted as much as the owner trusts it by adding it; what is installed is exactly the archive whose sha256 (and optional `size_bytes`) the library's index names. The official library, `https://github.com/Infranite/steve-extensions`, is listed on a new installation. `STEVE_PLUGIN_LIBRARY` names another first library, or `off` for none; once the owner has changed the list, the list is what they made it.
+
+- **Private libraries**: An owner may supply a Bearer `auth_token` when adding an `https://` or GitHub library (production builds refuse Bearer tokens on plaintext `http://` loopback libraries). The token is stored encrypted in the system Vault (never in `stores.json`) and destroyed before removing the library record. Bearer tokens are sent only to the library's own origin (or, for GitHub libraries, `https://raw.githubusercontent.com/<owner>/<repo>/...` and `https://api.github.com/repos/<owner>/<repo>/...`) and are permanently stripped after any cross-origin redirect.
+- **SSRF protection**: Remote HTTPS and GitHub libraries reject embedded `user:pass@` credentials, plain `http://` downgrades, loopback (`127.0.0.0/8`, `::1`, `localhost`), link-local and cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`), and DNS rebinding into forbidden addresses. An owner-added self-hosted HTTPS library may resolve its own host to private intranet addresses (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, non-metadata `fc00::/7`), while redirects and cross-host artifact URLs must stay on public routable HTTPS hosts. When `HTTPS_PROXY` is configured in the Hub environment, DNS enforcement runs against the proxy host (target resolution occurs on the proxy side, and loopback/private proxy addresses are rejected for public libraries).
+- **Background sync**: After startup, the Hub syncs unread libraries and then refreshes registered libraries every 6 hours using conditional `If-None-Match` (`ETag` / `304 Not Modified`) requests in a separate background task (30-second index timeout, never blocking process supervision). Set `STEVE_PLUGIN_AUTO_SYNC=off` to disable automatic background sync.
+- **Rollback cache**: Upgrading keeps both `current` and `previous` unpacked versions so `POST /api/plugins/installed/{store}/{plugin}/rollback` switches back immediately (or installs an explicit older version from `versions[]`). When active instances exist, upgrades probe the candidate version before committing `installed.json` or pruning the prior rollback cache, automatically rolling back on startup failure.
 
 **A library's address** is one of:
 
 - `https://github.com/<owner>/<repo>` (or `<owner>/<repo>`): `steve-store.json` at the root of the repository's default branch;
-- the `https://` address of an index file itself, on any host (plain `http://` only on `127.0.0.1` and `::1`);
+- the `https://` address of an index file itself (plain `http://` only on `127.0.0.1` and `::1` for local development/testing);
 - an absolute directory on the Hub's machine with `steve-store.json` in it: a library in development, or one that is not published.
 
-**The index**, `steve-store.json` (format 1; unknown members are ignored):
+**The index**, `steve-store.json` (format 2; unknown members are ignored):
 
 ```json
 {
-  "store": 1,
+  "store": 2,
   "name": "Example plugins",
+  "updated_at": 1796140800000,
   "plugins": [{
     "id": "example",
+    "kind": "provider",
+    "platform": "example",
+    "platform_name": {"en": "Example Chat", "zh-CN": "示例聊天"},
+    "identities": ["self"],
     "name": "Example",
     "summary": {"en": "What it does", "zh-CN": "它做什么"},
-    "kind": "channel",
-    "version": "0.1.0",
-    "contract": 1,
-    "entry": "bin/example",
-    "homepage": "https://example.org/plugin",
-    "config": [
-      {"key": "address", "label": "Service address", "hint": "wss://…"},
-      {"key": "token", "label": "Access token", "secret": true},
-      {"key": "note", "label": "Note", "required": false}
+    "capabilities": [
+      {"id": "im.receive", "risk": "read"},
+      {"id": "im.send", "risk": "act_as_user"}
     ],
-    "artifacts": {
-      "aarch64-apple-darwin": {"url": "https://example.org/example-0.1.0-aarch64-apple-darwin.tar.gz", "sha256": "…"}
-    }
+    "homepage": "https://example.org/plugin",
+    "latest": "0.2.0",
+    "versions": [{
+      "version": "0.2.0",
+      "released_at": 1796140800000,
+      "protocol": 1,
+      "min_hub": "0.20.0",
+      "entry": "bin/example",
+      "changelog": {"en": "Second release", "zh-CN": "第二个版本"},
+      "config": [
+        {"key": "address", "label": "Service address", "hint": "wss://…"},
+        {"key": "token", "label": "Access token", "secret": true},
+        {"key": "note", "label": "Note", "required": false}
+      ],
+      "artifacts": {
+        "aarch64-apple-darwin": {
+          "url": "https://example.org/example-0.2.0-aarch64-apple-darwin.tar.gz",
+          "sha256": "…",
+          "size_bytes": 1048576
+        }
+      }
+    }]
   }]
 }
 ```
 
-- `id` and a setting's `key` are a lowercase letter or digit followed by lowercase letters, digits, `-` and `_`, at most 40 characters. `name`, `summary`, `label` and `hint` are a string or a map from language to string.
-- `version` is a semantic version. The index names one version of each plugin, the one to install now; an installed plugin with an older version is offered as an update after the owner reads the library again.
-- `identity` selects the channel/connector connection provider: `"self"` (the default) or explicitly `"bot"`. It must agree with the service's hello and account identity declarations; it never changes an existing account's identity.
-- `config` lists the settings a person enters when connecting. A `secret` one is entered like a password and never shown again; a setting is required unless it says `"required": false`.
-- `artifacts` is keyed by the target the Hub was built for (`steve-hub --build-info` prints it). A plugin without an artifact for the Hub's target is listed and cannot be installed there. `url` is `https://`, or a path relative to the index, which is the only form a directory library uses. The archive is a `.tar.gz` of regular files and directories, at most 256 MiB; an archive with a link or a path that leaves it is refused. `entry` is the executable in it.
-- `kind` and `contract` say how the Hub runs the plugin: `channel` or `theme`, each at contract 1. One whose kind or contract this Hub does not know is listed as needing a newer Steve.
+- `id` and a setting's `key` are a lowercase letter or digit followed by lowercase letters, digits, `-` and `_`, at most 40 characters. `name`, `summary`, `label`, `hint` and `changelog` are a string or a map from language to string.
+- `latest` and each entry's `version` (plus optional `min_hub`) are semantic versions (at most 64 bytes). `versions` lists 1 to 5 immutable releases; the Hub picks the highest SemVer release whose `protocol` and `min_hub` are compatible with the running Hub.
+- `identities` declares the supported connection identities for a `provider` plugin (`["self"]`, `["bot"]`, or both); it must agree with the service's hello and account identity declarations.
+- `config` lists the settings a person enters when connecting. A `secret` one is stored only in the system Vault and never shown again; a setting is required unless it says `"required": false`.
+- `artifacts` is keyed by the target the Hub was built for (`steve-hub --build-info` prints it). A plugin without an artifact for the Hub's target is listed and cannot be installed there. `url` is `https://` (no embedded credentials), or a path relative to the index, which is the only form a directory library uses. Optional `size_bytes` aborts oversized downloads mid-stream. The archive is a `.tar.gz` of regular files and directories, at most 256 MiB compressed and 1 GiB unpacked; an archive with a link or a path that leaves it is refused. `entry` is the executable (or theme manifest) in it.
+- `kind` and `protocol` say how the Hub runs the plugin: `provider`, `driver`, or `theme`, each currently at protocol `1`. One whose kind, protocol, or `min_hub` this Hub does not support is listed as needing a newer Steve.
 - An artifact keyed `any` is used on every target that has none of its own; a theme, which is data, usually has only that one.
 
-**A channel or connector plugin** (`"kind": "channel"` or `"kind": "connector"`, `"contract": 1`) implements the external channel protocol (`hub-rs/crates/steve-channels/src/adapters/ext_ws/protocol.rs`) for one signed-in person or bot. The Hub starts its `entry` once per connection, with `PATH`, `HOME`, the locale, `TMPDIR` and `TZ` of its own environment and these variables:
+**A provider plugin** (`"kind": "provider"`, `"protocol": 1`) implements the external channel protocol (`hub-rs/crates/steve-channels/src/adapters/ext_ws/protocol.rs`) for one signed-in person or bot. The Hub starts its `entry` once per connection, with `PATH`, `HOME`, the locale, `TMPDIR` and `TZ` of its own environment and these variables:
 
 | Variable | Meaning |
 |---|---|
 | `STEVE_PLUGIN_LISTEN` | `127.0.0.1:<port>`: where to serve the protocol, with the WebSocket at `/ws` and media under `/v1/media/` |
-| `STEVE_PLUGIN_TOKEN_FILE` | A file with the bearer token the Hub presents; refuse anything else |
-| `STEVE_PLUGIN_CONFIG` | A JSON file: an object with the person's settings, each a string under its `key` |
+| `STEVE_PLUGIN_TOKEN_FILE` | Read-only inherited pipe (`/dev/fd/4` on Unix) carrying the Vault-decrypted loopback bearer token (never on disk); refuse anything else |
+| `STEVE_PLUGIN_CONFIG` | Read-only inherited pipe (`/dev/fd/3` on Unix) carrying a JSON object of merged non-secret and Vault-decrypted settings (never on disk) |
 | `STEVE_PLUGIN_DATA` | A directory that is the instance's to write; it is also the working directory |
 | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches end of file, which means the Hub is gone |
 
 The plugin has 20 seconds to start listening when it is first connected. One that exits is started again after a pause that grows from a second to a minute; meanwhile its connection behaves like any external channel whose service is unreachable. To stop it the Hub closes its standard input and sends `SIGTERM`, and kills it after five seconds.
 
-**A theme plugin** (`"kind": "theme"`, `"contract": 1`) is a skin for the web client. Nothing of it runs, on the Hub or in the browser: its `entry` is a [theme manifest](#appearance-and-themes) in the archive, a JSON object of at most 64 KiB, and the Hub refuses to install an archive whose `entry` is not one. It has no `config` and is not connected. Once it is installed the web client reads the installed manifests (`GET /api/plugins/themes`, for anyone signed in), checks each one and registers it, and the theme is a choice of its kind in Settings → Appearance for everyone on the Hub, on each of their devices. A manifest the client refuses is shown as refused on the Plugins page, with the reason. Uninstalling it removes the choice; a device that used it goes back to the default.
+**A theme plugin** (`"kind": "theme"`, `"protocol": 1`) is a skin for the web client. Nothing of it runs, on the Hub or in the browser: its `entry` is a [theme manifest](#appearance-and-themes) in the archive, a JSON object of at most 64 KiB, and the Hub refuses to install an archive whose `entry` is not one. It has no `config` and is not connected. Once it is installed the web client reads the installed manifests (`GET /api/plugins/themes`, for anyone signed in), checks each one and registers it, and the theme is a choice of its kind in Settings → Appearance for everyone on the Hub, on each of their devices. A manifest the client refuses is shown as refused on the Plugins page, with the reason. Uninstalling it removes the choice; a device that used it goes back to the default.
 
 ```json
 {
-  "id": "ocean", "name": {"en": "Ocean", "zh-CN": "海洋"}, "summary": "A blue accent",
-  "kind": "theme", "version": "1.0.0", "contract": 1, "entry": "theme.json",
-  "artifacts": {"any": {"url": "dist/ocean-1.0.0.tar.gz", "sha256": "…"}}
+  "id": "ocean", "kind": "theme",
+  "name": {"en": "Ocean", "zh-CN": "海洋"}, "summary": "A blue accent",
+  "latest": "1.0.0",
+  "versions": [{
+    "version": "1.0.0", "protocol": 1, "entry": "theme.json",
+    "artifacts": {"any": {"url": "dist/ocean-1.0.0.tar.gz", "sha256": "…"}}
+  }]
 }
 ```
 
 **On disk**, everything is under `<home>/plugins` and readable without a running Hub:
 
-- `stores.json`: the libraries and the index last read from each;
-- `installed/<library>/<plugin>/`: `installed.json` beside the unpacked version;
-- `instances/<id>/`: `instance.json`, the settings (`config.json`) and `token`, both readable by the Hub's user only, the plugin's `data/`, and `plugin.log` with what it wrote to standard output and error (started again once it passes 1 MiB). Look there first when a plugin does not start.
+- `stores.json`: the libraries, their ETags, private Vault item references (`auth_item`, `auth_ws`—never plaintext tokens), and the v2 index last read from each;
+- `installed.lock.json`: backup-friendly lockfile of installed plugins, their `current`/`previous` versions, and SHA-256 digests;
+- `installed/<library>/<plugin>/`: `installed.json` beside up to two unpacked versions (`current` and cached `previous`);
+- `instances/<id>/`: `instance.json` (non-secret settings and Vault `secret_item` reference only—secrets and bearer tokens never touch disk), the plugin's `data/`, and `plugin.log` with what it wrote to standard output and error (started again once it passes 1 MiB). Look there first when a plugin does not start.
 
 ## Usage accounting and recovery
 
