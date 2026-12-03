@@ -7,6 +7,6 @@ install! { prepare(reg, _cx) [] => [ports, registry] {
     steve_modules::accounts::register(&mut registry);
 }}
 
-install! { routes(reg, _cx) [mut module_routes] => [module_routes] {
-    module_routes = module_routes.merge(steve_modules::accounts::routes());
+install! { routes(reg, _cx) [conns, mut module_routes] => [conns, module_routes] {
+    module_routes = module_routes.merge(steve_modules::accounts::routes(conns.clone()));
 }}

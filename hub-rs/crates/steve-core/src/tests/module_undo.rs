@@ -37,8 +37,21 @@ async fn a_merge_answered_through_dispatch_is_split_by_undo_decision() {
         accounts::register(r);
         merge::register(r, &accounts::ports());
     });
+    let keys = tempfile::tempdir().expect("keys dir");
+    let vault = steve_modules::vault::Vault::new(
+        m.store.clone(),
+        std::sync::Arc::new(
+            steve_modules::vault::keystore::FileKeyStore::open(keys.path()).expect("keys"),
+        ),
+    );
+    let conns = steve_modules::accounts::connections::Connections::builder(
+        m.clone(),
+        vault,
+        steve_modules::accounts::connections::ConnectionsConfig::new(Vec::new(), false, |_| None),
+    )
+    .build();
     let app = contacts::routes(accounts::ports())
-        .merge(accounts::routes())
+        .merge(accounts::routes(conns))
         .with_state(m.clone());
     let (s, org) = call(
         &app,

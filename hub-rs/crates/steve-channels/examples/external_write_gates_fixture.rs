@@ -215,8 +215,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     });
-    let api = connections::routes(conns)
-        .merge(steve_modules::accounts::api::routes())
+    let api = connections::routes(conns.clone())
+        .merge(steve_modules::accounts::api::routes(conns))
         .merge(steve_channels::channels_api::routes(ch.clone()))
         .merge(steve_channels::api::routes(ch));
     let app = Router::new()
