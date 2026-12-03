@@ -31,9 +31,10 @@ function Fixture() {
     return () => { window.removeEventListener("fixture-purge", purge); window.removeEventListener("fixture-recall", recall) }
   }, [])
   return <main style={{ maxWidth: 720, margin: "auto", padding: 20 }} className="flex flex-col gap-5">
-    <ChannelMessageBody message={one} /><ChannelMessageBody message={two} />
-    <ChannelMessageBody message={{ ...msg("image", card1), text: "", attachments: [{ type: "image", url: "https://tracking.example.test/evil.png", name: "非法资源地址" }] }} />
-    <ChannelMessageBody message={{ ...msg("folder", card1), text: "", attachments: [{ type: "file", kind: "folder", name: "项目资料", unavailable: "folder" }] }} />
+    <ChannelMessageBody message={one} provider="feishu" /><ChannelMessageBody message={two} provider="feishu" />
+    <ChannelMessageBody message={{ ...msg("image", card1), text: "", attachments: [{ type: "image", url: "https://tracking.example.test/evil.png", name: "非法资源地址" }] }} provider="feishu" />
+    <ChannelMessageBody message={{ ...msg("folder", card1), text: "", attachments: [{ type: "file", kind: "folder", name: "项目资料", unavailable: "folder" }] }} provider="feishu" />
+    <ChannelMessageBody message={{ ...msg("folder_generic", card1), text: "", attachments: [{ type: "file", kind: "folder", name: "通用资料", unavailable: "folder" }] }} />
   </main>
 }
 createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
