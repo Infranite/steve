@@ -7,6 +7,7 @@ import {
   ArrowUpRightIcon,
   CalendarIcon,
   ChevronRightIcon,
+  CpuIcon,
   GitPullRequestIcon,
   HashIcon,
   MailIcon,
@@ -23,9 +24,23 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Badge } from "@/components/affect/badge-clean"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
-import { t as tr, useT } from "@/i18n"
+import { lang, t as tr, useT } from "@/i18n"
 import { useHubQuery } from "@/data/use-hub-query"
 import { ConnectDialog } from "@/accounts/dialogs"
+import { pluginsApi, type PluginsView } from "@/api/plugins"
+import { CompanionConfigDialog, PluginConnectDialog } from "@/plugins-dialogs"
+import {
+  connectionDetailHref,
+  filterInstalledProviderPlugins,
+  findPluginEntry,
+  installedProviderPlugins,
+  isSharedCompanionUnconfigured,
+  pluginEntryKey,
+  providerPluginsForPlatform,
+  resolvePluginText,
+  summarizeCompanion,
+  type PluginEntry,
+} from "@/plugins-model"
 import { botAdapterIds } from "@/integrations/sides"
 import {
   integrationsApi,
@@ -82,13 +97,29 @@ const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
 
 type LiftedDisconnect = { req: DisconnectRequest; afterDone?: () => void }
+type PluginModal =
+  | { kind: "connect"; storeId: string; pluginId: string }
+  | { kind: "companion"; storeId: string; pluginId: string; thenConnect: boolean }
 
 /** #/integrations, #/integrations/connections/:id(?focus=...), and #/integrations/:provider */
 export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   const t = useT()
   const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const P = useHubQuery(["integrations", "plugins"], () => pluginsApi.list().catch(() => null), {
+    events: INTEGRATIONS_EVENTS,
+  })
   const [leave, setLeave] = useState<LiftedDisconnect | null>(null)
+  const [pluginModal, setPluginModal] = useState<PluginModal | null>(null)
   const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
+  const pluginsView = P.data ?? null
+  const pluginOwner = Boolean(pluginsView?.owner)
+  const modalEntry = pluginModal ? findPluginEntry(pluginsView, pluginModal.storeId, pluginModal.pluginId) : null
+
+  const openPluginConnect = (entry: PluginEntry) =>
+    setPluginModal({ kind: "connect", storeId: entry.store.id, pluginId: entry.plugin.id })
+  const openPluginCompanion = (entry: PluginEntry, thenConnect = false) =>
+    setPluginModal({ kind: "companion", storeId: entry.store.id, pluginId: entry.plugin.id, thenConnect })
+
   const disconnectModal = leave ? (
     <DisconnectDialog
       {...leave.req}
@@ -96,11 +127,39 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
       onDone={() => {
         const after = leave.afterDone
         setLeave(null)
-        void L.reload()
+        void Promise.all([L.reload(), P.reload()])
         after?.()
       }}
     />
   ) : null
+
+  const pluginModalNode =
+    pluginModal?.kind === "connect" && modalEntry ? (
+      <PluginConnectDialog
+        entry={modalEntry}
+        owner={pluginOwner}
+        onClose={() => setPluginModal(null)}
+        onConfigureCompanion={() => openPluginCompanion(modalEntry, true)}
+        onConnected={async (connectionId) => {
+          setPluginModal(null)
+          await Promise.all([L.reload(), P.reload()])
+          go(connectionDetailHref(connectionId))
+        }}
+      />
+    ) : pluginModal?.kind === "companion" && modalEntry?.plugin.installed?.companion ? (
+      <CompanionConfigDialog
+        entry={modalEntry}
+        onClose={() => setPluginModal(null)}
+        onDone={async () => {
+          const next: PluginModal | null = pluginModal.thenConnect
+            ? { kind: "connect", storeId: modalEntry.store.id, pluginId: modalEntry.plugin.id }
+            : null
+          await Promise.all([P.reload(), L.reload()])
+          setPluginModal(next)
+        }}
+      />
+    ) : null
+
   if (L.loading) {
     return (
       <>
@@ -108,6 +167,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
         </Page>
         {disconnectModal}
+        {pluginModalNode}
       </>
     )
   }
@@ -116,10 +176,24 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
       <>
         <Page title={t("integrations:page.title")} back={back}><Empty title={L.error?.message ?? ""} /></Page>
         {disconnectModal}
+        {pluginModalNode}
       </>
     )
   }
-  if (!id) return <><ConnectionsOverview x={L.data} />{disconnectModal}</>
+  if (!id) {
+    return (
+      <>
+        <ConnectionsOverview
+          x={L.data}
+          plugins={pluginsView}
+          onConnectPlugin={openPluginConnect}
+          onConfigureCompanion={(e) => openPluginCompanion(e, false)}
+        />
+        {disconnectModal}
+        {pluginModalNode}
+      </>
+    )
+  }
   if (id === "connections" && sub) {
     const [rawId, query = ""] = sub.split("?")
     const connId = decodeURIComponent(rawId)
@@ -131,21 +205,55 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           connId={connId}
           focus={focus}
           x={L.data}
-          reload={() => void L.reload()}
+          reload={() => void Promise.all([L.reload(), P.reload()])}
           onDisconnect={(req) => setLeave({ req, afterDone: () => go("#/integrations") })}
         />
         {disconnectModal}
+        {pluginModalNode}
       </>
     )
   }
   const providerId = id.split("?")[0]
   const p = L.data.providers.find((x) => x.id === providerId)
+  const platformPlugins = providerPluginsForPlatform(pluginsView, providerId)
   return (
     <>
-      {p
-        ? <ProviderView key={p.id} p={p} x={L.data} onDisconnect={(req) => setLeave({ req })} />
-        : <Page title={t("integrations:page.title")} back={back}><Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} /></Page>}
+      {p ? (
+        <ProviderView
+          key={p.id}
+          p={p}
+          x={L.data}
+          plugins={platformPlugins}
+          pluginOwner={pluginOwner}
+          onConnectPlugin={openPluginConnect}
+          onConfigureCompanion={(e) => openPluginCompanion(e, false)}
+          onDisconnect={(req) => setLeave({ req })}
+        />
+      ) : platformPlugins.length > 0 ? (
+        <Page
+          title={resolvePluginText(platformPlugins[0].plugin.platform_name, lang()) || providerId}
+          back={back}
+          max={720}
+        >
+          <div className="flex flex-col gap-6" data-provider-page={providerId}>
+            <InstalledPluginsSection
+              entries={platformPlugins}
+              owner={pluginOwner}
+              title={t("integrations:plugins.providerSection")}
+              showManageLink
+              dataAttr="provider"
+              onConnect={openPluginConnect}
+              onConfigureCompanion={(e) => openPluginCompanion(e, false)}
+            />
+          </div>
+        </Page>
+      ) : (
+        <Page title={t("integrations:page.title")} back={back}>
+          <Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} />
+        </Page>
+      )}
       {disconnectModal}
+      {pluginModalNode}
     </>
   )
 }
@@ -160,9 +268,20 @@ function rowSubline(r: ResolvedConnection): string {
   return parts.join(" · ")
 }
 
-function ConnectionsOverview({ x }: { x: Integrations }) {
+function ConnectionsOverview({
+  x,
+  plugins,
+  onConnectPlugin,
+  onConfigureCompanion,
+}: {
+  x: Integrations
+  plugins: PluginsView | null
+  onConnectPlugin: (entry: PluginEntry) => void
+  onConfigureCompanion: (entry: PluginEntry) => void
+}) {
   const t = useT()
   const model = useMemo(() => buildConnectionsModel(x), [x])
+  const installedProviders = useMemo(() => installedProviderPlugins(plugins), [plugins])
   const [view, setView] = useState<"domain" | "account">("domain")
   const [query, setQuery] = useState("")
   const [domainFilter, setDomainFilter] = useState<DomainId | "all">("all")
@@ -183,6 +302,13 @@ function ConnectionsOverview({ x }: { x: Integrations }) {
   const filteredAccounts = useMemo(
     () => filterAccountConnections(model, { query, domain: domainFilter, onlyAttention, domainLabels }),
     [model, query, domainFilter, onlyAttention, domainLabels],
+  )
+  const visiblePlugins = useMemo(
+    () =>
+      domainFilter === "all"
+        ? filterInstalledProviderPlugins(installedProviders, { query, onlyAttention, locale: lang() })
+        : [],
+    [installedProviders, domainFilter, query, onlyAttention],
   )
 
   const hasFilter = Boolean(query.trim() || domainFilter !== "all" || onlyAttention)
@@ -369,7 +495,19 @@ function ConnectionsOverview({ x }: { x: Integrations }) {
               </section>
             ))}
 
-            {filteredDomains.active.length === 0 && filteredDomains.unconnected.length === 0 && hasFilter && (
+            {visiblePlugins.length > 0 && (
+              <InstalledPluginsSection
+                entries={visiblePlugins}
+                owner={Boolean(plugins?.owner)}
+                title={t("integrations:plugins.overviewSection")}
+                showManageLink
+                dataAttr="overview"
+                onConnect={onConnectPlugin}
+                onConfigureCompanion={onConfigureCompanion}
+              />
+            )}
+
+            {filteredDomains.active.length === 0 && filteredDomains.unconnected.length === 0 && visiblePlugins.length === 0 && hasFilter && (
               <Empty
                 title={t("integrations:view.noMatch")}
                 action={<Button size="sm" variant="outline" onClick={clearFilters}>{t("integrations:view.clearFilters")}</Button>}
@@ -444,11 +582,24 @@ function ConnectionsOverview({ x }: { x: Integrations }) {
                   )
                 })}
               </Group>
-            ) : (
+            ) : visiblePlugins.length === 0 ? (
               <Empty
                 title={t("integrations:view.noMatch")}
                 action={hasFilter ? <Button size="sm" variant="outline" onClick={clearFilters}>{t("integrations:view.clearFilters")}</Button> : undefined}
               />
+            ) : null}
+            {visiblePlugins.length > 0 && (
+              <div className={filteredAccounts.length > 0 ? "mt-6" : undefined}>
+                <InstalledPluginsSection
+                  entries={visiblePlugins}
+                  owner={Boolean(plugins?.owner)}
+                  title={t("integrations:plugins.overviewSection")}
+                  showManageLink
+                  dataAttr="overview"
+                  onConnect={onConnectPlugin}
+                  onConfigureCompanion={onConfigureCompanion}
+                />
+              </div>
             )}
           </section>
         )}
@@ -485,8 +636,157 @@ function ConnectPickerDialog({ section, onClose }: { section: DomainSection; onC
   )
 }
 
+function InstalledPluginsSection({
+  entries,
+  owner,
+  title,
+  showManageLink,
+  dataAttr,
+  onConnect,
+  onConfigureCompanion,
+}: {
+  entries: PluginEntry[]
+  owner: boolean
+  title: string
+  showManageLink?: boolean
+  dataAttr: "overview" | "provider"
+  onConnect: (entry: PluginEntry) => void
+  onConfigureCompanion: (entry: PluginEntry) => void
+}) {
+  const t = useT()
+  if (!entries.length) return null
+  const sectionAttr = dataAttr === "overview" ? { "data-integrations-plugins": "" } : { "data-provider-plugins": "" }
+  return (
+    <section {...sectionAttr}>
+      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+        <SectionLabel className="mb-0">
+          <span className="inline-flex items-center gap-1.5">
+            <PlugIcon className="size-3.5" aria-hidden />
+            <span>{title}</span>
+            <span className="tabular-nums text-tertiary">{entries.length}</span>
+          </span>
+        </SectionLabel>
+        {showManageLink && (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={() => go("#/settings/plugins")}
+            data-integrations-manage-plugins
+          >
+            {t("integrations:plugins.managePlugins")}
+            <ArrowUpRightIcon className="size-3.5" aria-hidden />
+          </Button>
+        )}
+      </div>
+      <Group>
+        {entries.map((entry) => {
+          const { store, plugin } = entry
+          const inst = plugin.installed
+          const name = resolvePluginText(plugin.name, lang()) || plugin.id
+          const summary = resolvePluginText(plugin.summary, lang())
+          const platformLabel =
+            dataAttr === "overview"
+              ? resolvePluginText(plugin.platform_name, lang()) || plugin.platform || ""
+              : ""
+          const comp = summarizeCompanion(plugin)
+          const needsCompanion = isSharedCompanionUnconfigured(plugin)
+          const subParts = [
+            platformLabel,
+            summary,
+            needsCompanion
+              ? t(
+                  owner
+                    ? "integrations:plugins.companionNeededOwnerHint"
+                    : "integrations:plugins.companionNeededOtherHint",
+                )
+              : plugin.connections.length > 0
+                ? t("integrations:page.connectedN", { count: plugin.connections.length })
+                : "",
+          ].filter(Boolean)
+          return (
+            <Row
+              key={pluginEntryKey(store.id, plugin.id)}
+              controls
+              icon={<ProviderGlyph id={plugin.platform ?? plugin.id} />}
+              title={
+                <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="truncate font-medium">{name}</span>
+                  {inst && <span className="font-mono type-footnote text-tertiary">v{inst.version}</span>}
+                  {needsCompanion && (
+                    <Badge tone="warning" dot data-plugin-needs-companion={plugin.id}>
+                      {t("integrations:plugins.companionNeededBadge")}
+                    </Badge>
+                  )}
+                  {!needsCompanion && comp?.needsAttention && (
+                    <Badge
+                      tone={comp.state === "stopped" ? "danger" : "warning"}
+                      dot
+                      data-plugin-companion-attention={plugin.id}
+                    >
+                      {t(`pages:plugins.stateShort.${comp.state === "waiting" ? "waiting" : "stopped"}`)}
+                    </Badge>
+                  )}
+                </span>
+              }
+              sub={subParts.join(" · ")}
+              data-integrations-plugin={plugin.id}
+              data-integrations-plugin-store={store.id}
+            >
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                {needsCompanion && owner && (
+                  <Button
+                    size="xs"
+                    variant="default"
+                    onClick={(ev) => {
+                      ev.stopPropagation()
+                      onConfigureCompanion(entry)
+                    }}
+                    data-integrations-plugin-companion={plugin.id}
+                  >
+                    <CpuIcon className="size-3.5" aria-hidden />
+                    {t("pages:plugins.enableCompanion")}
+                  </Button>
+                )}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={(ev) => {
+                    ev.stopPropagation()
+                    onConnect(entry)
+                  }}
+                  data-integrations-plugin-connect={plugin.id}
+                >
+                  <PlusIcon className="size-3.5" />
+                  {t("integrations:view.add")}
+                </Button>
+              </div>
+            </Row>
+          )
+        })}
+      </Group>
+    </section>
+  )
+}
+
 /* ═════════ provider setup & management page (#/integrations/:provider) ═════════ */
-function ProviderView({ p, x, onDisconnect }: { p: IProvider; x: Integrations; onDisconnect: (req: DisconnectRequest) => void }) {
+function ProviderView({
+  p,
+  x,
+  plugins,
+  pluginOwner,
+  onConnectPlugin,
+  onConfigureCompanion,
+  onDisconnect,
+}: {
+  p: IProvider
+  x: Integrations
+  plugins: PluginEntry[]
+  pluginOwner: boolean
+  onConnectPlugin: (entry: PluginEntry) => void
+  onConfigureCompanion: (entry: PluginEntry) => void
+  onDisconnect: (req: DisconnectRequest) => void
+}) {
   const t = useT()
   const [dlg, setDlg] = useState<IAdapter | null>(null)
   const insts = installationsOf(x, p.id)
@@ -531,6 +831,17 @@ function ProviderView({ p, x, onDisconnect }: { p: IProvider; x: Integrations; o
           </section>
         )}
         <Leftovers p={p} />
+        {plugins.length > 0 && (
+          <InstalledPluginsSection
+            entries={plugins}
+            owner={pluginOwner}
+            title={t("integrations:plugins.providerSection")}
+            showManageLink
+            dataAttr="provider"
+            onConnect={onConnectPlugin}
+            onConfigureCompanion={onConfigureCompanion}
+          />
+        )}
         {insts.length ? (
           <Disclosure label={t(p.id === "feishu" ? "integrations:page.addAnotherApp" : "integrations:page.addAnother")} data-add-another>
             <div className="pt-3">{guide}</div>

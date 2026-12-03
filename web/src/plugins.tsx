@@ -4,7 +4,7 @@
  * Plugins are Hub-scoped software (providers, storage/infra drivers, themes) managed by the
  * instance owner: installing, upgrading, rolling back, configuring shared bundled companion
  * daemons, and managing public/private plugin libraries. Connecting accounts and toggling
- * capabilities belong strictly to 接入 (#/integrations) and 账号 (#/accounts), never here.
+ * capabilities belong strictly to 连接 (#/integrations), never here.
  *
  * Data: GET /plugins & /plugins/themes (hub-rs steve-hub plugins/api.rs); accountsApi.accounts
  * only resolves names and links for the caller's existing connections. */
@@ -34,8 +34,7 @@ import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -71,13 +70,13 @@ import {
   type PluginText,
   type PluginsView,
 } from "@/api/plugins"
-import { vaultApi } from "@/api/vault"
 import { useBusy, report } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { toast } from "@/store"
 import { t as tr, useT, lang } from "@/i18n"
 import { ago, date } from "@/i18n/format"
 import { syncPluginThemes, usePluginTheme } from "@/plugin-themes"
+import { CompanionConfigDialog } from "@/plugins-dialogs"
 import {
   PLUGIN_UNSETTLED_POLL_MS,
   STORE_CARD_CAPABILITY_LIMIT,
@@ -87,11 +86,14 @@ import {
   canUpgradePlugin,
   capabilityRiskTone,
   collectAttentionItems,
+  connectionDetailHref,
   countTabIndicators,
   filterStoreEntries,
   flattenStorePlugins,
   groupInstalledByKind,
   hasUnsettledRuntime,
+  isHttpUrl,
+  isSharedCompanionUnconfigured,
   latestChangelog,
   orderedStores,
   pluginDestination,
@@ -140,7 +142,6 @@ const nameOf = (p: Plugin) => say(p.name) || p.id
 const storeName = (s: PluginStore) => say(s.name) || (s.official ? tr("pages:plugins.officialName") : s.id)
 const accountOf = (mine: RAccount[], connection: string | null) =>
   connection ? mine.find((a) => a.connection?.id === connection) : undefined
-const accountHref = (a: RAccount | undefined) => (a ? "#/accounts/" + a.id : "#/integrations")
 
 type HealthKey =
   | "pages:plugins.health.running"
@@ -320,8 +321,13 @@ export function PluginsSettingsPane() {
                 tone="attention"
                 data-plugin-down={connection.instance}
                 action={
-                  <Button size="xs" variant="ghost" onClick={() => go(accountHref(acct))}>
-                    {t(acct ? "pages:plugins.toAccount" : "pages:plugins.toIntegrations")}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => go(connectionDetailHref(connection.connection))}
+                    data-plugin-down-link={connectionDetailHref(connection.connection)}
+                  >
+                    {t(connection.connection ? "pages:plugins.toConnection" : "pages:plugins.toIntegrations")}
                   </Button>
                 }
               >
@@ -612,20 +618,15 @@ function InstalledCard({
       data-plugin-update={p.update}
       data-plugin-kind={p.kind}
       badge={
-        <span className="inline-flex items-center gap-1.5">
-          <Badge variant="secondary" size="sm">
-            {t(kindKey(p), { kind: p.kind })}
-          </Badge>
-          <Badge
-            tone={health.tone}
-            size="sm"
-            dot
-            live={health.live}
-            data-plugin-health={isTheme(p) && themeState?.errors ? "refused" : rawHealth}
-          >
-            {t(health.key)}
-          </Badge>
-        </span>
+        <Badge
+          tone={health.tone}
+          size="sm"
+          dot
+          live={health.live}
+          data-plugin-health={isTheme(p) && themeState?.errors ? "refused" : rawHealth}
+        >
+          {t(health.key)}
+        </Badge>
       }
       meta={
         <Meta one>
@@ -633,7 +634,7 @@ function InstalledCard({
             v{inst.version}
           </span>
           <span className="truncate">{t("pages:plugins.from", { name: storeName(s) })}</span>
-          {p.homepage && /^https?:\/\//.test(p.homepage) && (
+          {isHttpUrl(p.homepage) && (
             <a
               href={p.homepage}
               target="_blank"
@@ -650,7 +651,8 @@ function InstalledCard({
       aside={
         <span className="flex shrink-0 items-center gap-1">
           <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={onOpenDetail} data-plugin-detail>
-            {t("pages:plugins.detailsAndVersions")}
+            <span className="hidden sm:inline">{t("pages:plugins.detailsAndVersions")}</span>
+            <span className="sm:hidden">{t("pages:plugins.viewDetail")}</span>
           </Button>
           {v.owner && (
             <DropdownMenu>
@@ -675,7 +677,7 @@ function InstalledCard({
                 {inst.companion?.scope === "shared" && (
                   <DropdownMenuItem onClick={onRequestCompanion} data-plugin-companion-config>
                     <SlidersHorizontalIcon />
-                    {t(inst.companion.configured ? "pages:plugins.reconfigureCompanion" : "pages:plugins.configureCompanion")}
+                    {t(inst.companion.configured ? "pages:plugins.reconfigureCompanion" : "pages:plugins.enableCompanion")}
                   </DropdownMenuItem>
                 )}
                 {inst.previous_version && (
@@ -793,8 +795,13 @@ function CompanionRow({
         hint={hint}
       >
         {owner && onConfigure && (
-          <Button size="xs" variant="outline" onClick={onConfigure} data-plugin-companion-configure>
-            {t(companion.configured ? "pages:plugins.reconfigure" : "pages:plugins.configure")}
+          <Button
+            size="xs"
+            variant={companion.configured ? "outline" : "default"}
+            onClick={onConfigure}
+            data-plugin-companion-configure
+          >
+            {t(companion.configured ? "pages:plugins.reconfigure" : "pages:plugins.enableCompanion")}
           </Button>
         )}
       </IntegrationRow>
@@ -860,8 +867,9 @@ function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
                 size="xs"
                 variant="ghost"
                 className="text-muted-foreground"
-                onClick={() => go(accountHref(acct))}
+                onClick={() => go(connectionDetailHref(c.connection))}
                 data-plugin-connection-open
+                data-plugin-connection-href={connectionDetailHref(c.connection)}
               >
                 {t("pages:plugins.manage")}
                 <Chevron />
@@ -1669,7 +1677,7 @@ function PluginDetailSheet({
                 <span>{t(kindKey(p), { kind: p.kind })}</span>
                 <span>·</span>
                 <span>{storeName(s)}</span>
-                {p.homepage && /^https?:\/\//.test(p.homepage) && (
+                {isHttpUrl(p.homepage) && (
                   <>
                     <span>·</span>
                     <a
@@ -1761,6 +1769,19 @@ function PluginDetailSheet({
                       <RotateCcwIcon className="size-3.5" />
                     )}
                     {t("pages:plugins.rollbackTo", { version: inst.previous_version })}
+                  </Button>
+                )}
+
+                {v.owner && isSharedCompanionUnconfigured(p) && (
+                  <Button
+                    size="sm"
+                    variant={canUpdate ? "outline" : "default"}
+                    disabled={!!busyKey}
+                    onClick={() => onRequestCompanion(entry)}
+                    data-plugin-detail-enable-companion
+                  >
+                    <CpuIcon className="size-3.5" aria-hidden />
+                    {t("pages:plugins.enableCompanion")}
                   </Button>
                 )}
 
@@ -1859,8 +1880,12 @@ function PluginDetailSheet({
                   {t("pages:plugins.sectionCompanion")}
                 </h4>
                 {v.owner && companion?.scope === "shared" && (
-                  <Button size="xs" variant="outline" onClick={() => onRequestCompanion(entry)}>
-                    {t(companion.configured ? "pages:plugins.reconfigure" : "pages:plugins.configure")}
+                  <Button
+                    size="xs"
+                    variant={companion.configured ? "outline" : "default"}
+                    onClick={() => onRequestCompanion(entry)}
+                  >
+                    {t(companion.configured ? "pages:plugins.reconfigure" : "pages:plugins.enableCompanion")}
                   </Button>
                 )}
               </div>
@@ -1955,8 +1980,9 @@ function PluginDetailSheet({
                       }
                       onClick={() => {
                         onClose()
-                        go(accountHref(acct))
+                        go(connectionDetailHref(c.connection))
                       }}
+                      data-plugin-detail-connection={c.connection ?? ""}
                     >
                       <Chevron />
                     </Row>
@@ -2016,7 +2042,11 @@ function PluginDetailSheet({
                                 {date(ver.released_at, { year: "numeric", month: "short", day: "numeric" })}
                               </span>
                             )}
-                            <span className="font-mono">protocol v{ver.protocol}</span>
+                            {ver.protocol != null && (
+                              <span className="font-mono">
+                                {t("pages:plugins.protocolVersion", { version: ver.protocol })}
+                              </span>
+                            )}
                             {ver.min_hub && <span className="font-mono">Hub ≥ {ver.min_hub}</span>}
                           </Meta>
                         </span>
@@ -2246,156 +2276,5 @@ function UninstallDialog({
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
-  )
-}
-
-/* ═════════ Shared Companion Daemon Configuration Dialog (Owner-Only) ═════════ */
-
-function CompanionConfigDialog({
-  entry,
-  onClose,
-  onDone,
-}: {
-  entry: PluginEntry
-  onClose: () => void
-  onDone: () => Promise<void>
-}) {
-  const t = useT()
-  const { store: s, plugin: p } = entry
-  const comp = p.installed?.companion
-  const fields = comp?.config ?? []
-  const [vals, setVals] = useState<Record<string, string>>({})
-  const [busy, setBusy] = useState(false)
-  const [err, setErr] = useState("")
-  const [noVault, setNoVault] = useState(false)
-
-  useEffect(() => {
-    vaultApi.status().then(
-      (x) => setNoVault(!x.initialized),
-      () => {},
-    )
-  }, [])
-
-  if (!comp) return null
-  const name = nameOf(p)
-  const title = t("pages:plugins.companionConfigTitle", { name })
-  const filled = fields.every((f) => !f.required || (vals[f.key] ?? "").trim().length > 0)
-
-  const submit = async () => {
-    setBusy(true)
-    setErr("")
-    const config: Record<string, string> = {}
-    for (const f of fields) {
-      if ((vals[f.key] ?? "").trim()) config[f.key] = vals[f.key]
-    }
-    try {
-      await pluginsApi.configureCompanion(s.id, p.id, config)
-      setVals({})
-      toast(t("pages:plugins.companionConfigured", { name }))
-      await onDone()
-    } catch (e) {
-      if (e instanceof Unauthenticated) report(e)
-      else setErr((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  if (noVault) {
-    return (
-      <Dialog open onOpenChange={(o) => !o && onClose()}>
-        <DialogContent className="sm:max-w-[440px]" data-plugin-companion-dialog="no-vault">
-          <DialogHeader>
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription>{t("accounts:connect.noVault")}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose}>
-              {t("common:action.cancel")}
-            </Button>
-            <Button
-              onClick={() => {
-                onClose()
-                go("#/vault")
-              }}
-              data-go-enable-vault
-            >
-              {t("accounts:connect.enableVault")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    )
-  }
-
-  return (
-    <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
-      <DialogContent className="sm:max-w-[480px]" data-plugin-companion-dialog={comp.id}>
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{t("pages:plugins.companionConfigSub", { id: comp.id })}</DialogDescription>
-        </DialogHeader>
-        <form
-          className="contents"
-          autoComplete="off"
-          onSubmit={(ev) => {
-            ev.preventDefault()
-            if (!busy && filled) void submit()
-          }}
-        >
-          <FieldGroup className="gap-4">
-            {fields.map((f) => (
-              <Field key={f.key}>
-                <FieldLabel htmlFor={"cf-" + f.key}>
-                  {say(f.label) || f.key}
-                  {f.secret && (
-                    <LockIcon
-                      className="ml-1 inline size-3 text-muted-foreground"
-                      aria-label={t("accounts:connect.secret")}
-                    />
-                  )}
-                  {!f.required && (
-                    <span className="ml-1 font-normal text-muted-foreground">{t("accounts:connect.optional")}</span>
-                  )}
-                </FieldLabel>
-                <Input
-                  id={"cf-" + f.key}
-                  className="font-mono"
-                  type={f.secret ? "password" : "text"}
-                  autoComplete="off"
-                  spellCheck={false}
-                  required={f.required}
-                  disabled={busy}
-                  value={vals[f.key] ?? ""}
-                  onChange={(ev) => setVals({ ...vals, [f.key]: ev.target.value })}
-                  data-companion-field={f.key}
-                />
-                {f.hint && <FieldDescription>{say(f.hint)}</FieldDescription>}
-              </Field>
-            ))}
-          </FieldGroup>
-          <button type="submit" hidden />
-        </form>
-        {busy && <p className="type-footnote text-muted-foreground">{t("pages:plugins.companionStarting")}</p>}
-        {err && (
-          <pre
-            className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-destructive/10 px-3 py-2 font-mono type-footnote text-destructive"
-            role="alert"
-            data-plugin-companion-error
-          >
-            {err}
-          </pre>
-        )}
-        <DialogFooter>
-          <Button variant="outline" disabled={busy} onClick={onClose}>
-            {t("common:action.cancel")}
-          </Button>
-          <Button disabled={busy || !filled} onClick={() => void submit()} data-plugin-companion-save>
-            {busy && <Spinner />}
-            {t("pages:plugins.companionSaveAndStart")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   )
 }

@@ -205,9 +205,10 @@ test("versionHistory, latestChangelog, and canSwitchVersion enforce compatibilit
   // Member never gets switch actions
   assert.equal(m.canSwitchVersion(p, p.versions[0], false), null)
 
-  // Uninstalled fallback version history when versions array is absent
+  // Uninstalled fallback version history when versions array is absent does not fabricate a protocol number
   const legacy = makePlugin({ id: "plain", version: "1.0.0", versions: undefined })
   assert.equal(m.versionHistory(legacy).length, 1)
+  assert.equal(m.versionHistory(legacy)[0].protocol, null)
   assert.equal(m.canSwitchVersion(legacy, m.versionHistory(legacy)[0], true), "install")
 })
 
@@ -257,4 +258,124 @@ test("pluginDestination routes strictly by platform-agnostic kind", () => {
     href: "#/settings/data",
   })
   assert.equal(m.pluginDestination(makePlugin({ kind: "unknown" })), null)
+})
+
+test("isHttpUrl and connectionDetailHref validate URLs and build connection detail routes", () => {
+  assert.equal(m.isHttpUrl("https://example.org/docs"), true)
+  assert.equal(m.isHttpUrl("http://127.0.0.1:8080/status"), true)
+  assert.equal(m.isHttpUrl("javascript:alert(1)"), false)
+  assert.equal(m.isHttpUrl("/relative/path"), false)
+  assert.equal(m.isHttpUrl(null), false)
+
+  assert.equal(m.connectionDetailHref("con_abc123"), "#/integrations/connections/con_abc123")
+  assert.equal(m.connectionDetailHref("con/with space"), "#/integrations/connections/con%2Fwith%20space")
+  assert.equal(m.connectionDetailHref(null), "#/integrations")
+  assert.equal(m.connectionDetailHref(""), "#/integrations")
+})
+
+test("provider plugin discovery, shared companion gating, and optional blank config serialization", () => {
+  const unconfiguredShared = makePlugin({
+    id: "chat-gw-plugin",
+    name: { en: "Chat Gateway", "zh-CN": "聊天网关" },
+    kind: "provider",
+    platform: "acme-im",
+    platform_name: { en: "Acme IM", "zh-CN": "Acme 聊天" },
+    identities: ["self", "bot"],
+    installed: {
+      version: "0.4.0",
+      installed: 1,
+      has_companion: true,
+      config: [
+        { key: "gateway_url", label: "Gateway URL", required: false, secret: false },
+        { key: "gateway_token", label: "Gateway Token", required: false, secret: true },
+      ],
+      companion: { id: "chat-gw", scope: "shared", configured: false, config: [] },
+    },
+  })
+  const readyProvider = makePlugin({
+    id: "cal-plugin",
+    name: "Calendar Bridge",
+    kind: "provider",
+    platform: "acme-cal",
+    identities: ["self"],
+    installed: {
+      version: "1.0.0",
+      installed: 1,
+      has_companion: true,
+      config: [{ key: "api_key", label: "API key", required: true, secret: true }],
+      companion: {
+        id: "cal-sidecar",
+        scope: "per_instance",
+        configured: true,
+        config: [{ key: "poll_url", label: "Poll URL", required: true, secret: false }],
+      },
+    },
+  })
+  const themePlugin = makePlugin({
+    id: "ocean",
+    kind: "theme",
+    installed: { version: "1.0.0", installed: 1, config: [] },
+  })
+  const uninstalledProvider = makePlugin({
+    id: "uninstalled-im",
+    kind: "provider",
+    platform: "acme-im",
+    installed: null,
+  })
+
+  const view = {
+    target: "aarch64-apple-darwin",
+    owner: true,
+    stores: [
+      makeStore({ id: "private", official: false, private: true, plugins: [unconfiguredShared, themePlugin] }),
+      makeStore({ id: "official", official: true, plugins: [readyProvider, uninstalledProvider] }),
+    ],
+  }
+
+  assert.deepEqual(
+    m.installedProviderPlugins(view).map((e) => e.plugin.id),
+    ["cal-plugin", "chat-gw-plugin"],
+  )
+  assert.deepEqual(
+    m.providerPluginsForPlatform(view, "acme-im").map((e) => e.plugin.id),
+    ["chat-gw-plugin"],
+  )
+  assert.equal(m.findPluginEntry(view, "private", "chat-gw-plugin")?.plugin.id, "chat-gw-plugin")
+  assert.equal(m.findPluginEntry(view, "private", "missing"), null)
+
+  assert.equal(m.isSharedCompanionUnconfigured(unconfiguredShared), true)
+  assert.equal(m.isSharedCompanionUnconfigured(readyProvider), false)
+  assert.equal(m.defaultPluginIdentity(unconfiguredShared), "self")
+  assert.equal(m.defaultPluginIdentity(makePlugin({ identities: undefined })), undefined)
+
+  // Optional fields (e.g. gateway_url / gateway_token provided by bundled shared companion) may remain blank
+  const optionalFields = m.pluginConnectFields(unconfiguredShared)
+  assert.equal(m.arePluginFieldsSatisfied(optionalFields, {}), true)
+  assert.equal(m.arePluginFieldsSatisfied(optionalFields, { gateway_url: "   ", gateway_token: "" }), true)
+  assert.deepEqual(m.serializePluginConfig(optionalFields, { gateway_url: "   ", gateway_token: "" }), {})
+  assert.deepEqual(
+    m.serializePluginConfig(optionalFields, { gateway_url: " http://127.0.0.1:9000 ", gateway_token: "" }),
+    { gateway_url: "http://127.0.0.1:9000" },
+  )
+
+  // Required fields and per-instance companion fields still gate submission
+  const reqFields = m.pluginConnectFields(readyProvider)
+  const compFields = m.perInstanceCompanionFields(readyProvider)
+  assert.equal(m.arePluginFieldsSatisfied(reqFields, {}), false)
+  assert.equal(m.arePluginFieldsSatisfied(reqFields, { api_key: "k1" }), true)
+  assert.equal(compFields.length, 1)
+  assert.equal(m.arePluginFieldsSatisfied(compFields, {}), false)
+  assert.equal(m.arePluginFieldsSatisfied(compFields, { poll_url: "https://cal.example/feed" }), true)
+  assert.equal(m.perInstanceCompanionFields(unconfiguredShared).length, 0)
+
+  // Attention filtering on Integrations overview surfaces plugins needing shared companion setup
+  const installed = m.installedProviderPlugins(view)
+  assert.deepEqual(
+    m.filterInstalledProviderPlugins(installed, { query: "", onlyAttention: true, locale: "zh-CN" }).map((e) => e.plugin.id),
+    ["chat-gw-plugin"],
+  )
+  assert.deepEqual(
+    m.filterInstalledProviderPlugins(installed, { query: "聊天网关", onlyAttention: false, locale: "zh-CN" }).map((e) => e.plugin.id),
+    ["chat-gw-plugin"],
+  )
 })

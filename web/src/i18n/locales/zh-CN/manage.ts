@@ -425,7 +425,7 @@ export default {
     /* a deliberate change from "主题、字号、动态效果": the language switch lives in this section now */
     catLookSub: "主题、配色、字体、字号、圆角、语言",
     catPlugins: "插件",
-    catPluginsSub: "管理插件的安装、健康、升级、回滚与来源；账号接入统一在「接入」页完成",
+    catPluginsSub: "管理插件的安装、健康、升级、回滚与来源；账号接入统一在「连接」页完成",
     catData: "数据与隐私",
     catDataSub: "数据位置、备份、清理",
     catAbout: "关于",

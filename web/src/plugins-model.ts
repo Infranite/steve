@@ -6,6 +6,7 @@ import type {
   Plugin,
   PluginCapabilityRisk,
   PluginCompanionScope,
+  PluginConfigField,
   PluginInstance,
   PluginState,
   PluginStore,
@@ -74,6 +75,10 @@ export type TabIndicators = {
   sourcesTroubles: number
 }
 
+export type PluginVersionDisplay = Omit<PluginVersionSummary, "protocol"> & {
+  protocol: number | null
+}
+
 const KIND_ORDER: readonly PluginKindGroupKey[] = ["provider", "driver", "theme", "other"]
 
 /** Polling cadence (ms) while a plugin instance or companion daemon is starting or backing off. */
@@ -87,6 +92,121 @@ export const THEME_REFUSED_ERROR_LIMIT = 3
 
 /** Stable composite identifier for a plugin scoped to its source store. */
 export const pluginEntryKey = (storeId: string, pluginId: string): string => `${storeId}/${pluginId}`
+
+/** Validate whether a plugin homepage string is an explicit http(s) URL without regex heuristics. */
+export function isHttpUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+/** Route an active plugin connection directly to its single-connection detail page in Integrations. */
+export function connectionDetailHref(connectionId: string | null | undefined): string {
+  return connectionId ? `#/integrations/connections/${encodeURIComponent(connectionId)}` : "#/integrations"
+}
+
+/** Look up a plugin entry by its composite store + plugin identifier. */
+export function findPluginEntry(
+  view: PluginsView | null | undefined,
+  storeId: string,
+  pluginId: string,
+): PluginEntry | null {
+  if (!view) return null
+  const store = view.stores.find((s) => s.id === storeId)
+  if (!store) return null
+  const plugin = store.plugins.find((p) => p.id === pluginId)
+  return plugin ? { store, plugin } : null
+}
+
+/** All installed Hub-managed provider plugins, official libraries first. */
+export function installedProviderPlugins(view: PluginsView | null | undefined): PluginEntry[] {
+  if (!view) return []
+  return flattenStorePlugins(view).filter(({ plugin }) => Boolean(plugin.installed) && plugin.kind === "provider")
+}
+
+/** Installed provider plugins targeting a specific platform id (e.g. from `#/integrations/:provider`). */
+export function providerPluginsForPlatform(
+  view: PluginsView | null | undefined,
+  platformId: string,
+): PluginEntry[] {
+  if (!platformId) return []
+  return installedProviderPlugins(view).filter(({ plugin }) => plugin.platform === platformId)
+}
+
+/** Whether a plugin declares a shared companion daemon that must be enabled before connecting. */
+export function isSharedCompanionUnconfigured(plugin: Plugin): boolean {
+  const comp = plugin.installed?.companion
+  return comp?.scope === "shared" && !comp.configured
+}
+
+/** Effective connect form fields for an installed plugin, falling back to catalog declaration. */
+export function pluginConnectFields(plugin: Plugin): PluginConfigField[] {
+  return plugin.installed?.config ?? plugin.config
+}
+
+/** Config fields required when starting a per-instance companion alongside a new connection. */
+export function perInstanceCompanionFields(plugin: Plugin): PluginConfigField[] {
+  const comp = plugin.installed?.companion
+  return comp?.scope === "per_instance" ? comp.config : []
+}
+
+/** Check that every required field has a non-empty value while allowing optional fields to stay blank. */
+export function arePluginFieldsSatisfied(
+  fields: readonly PluginConfigField[],
+  values: Record<string, string>,
+): boolean {
+  return fields.every((f) => f.required === false || (values[f.key] ?? "").trim().length > 0)
+}
+
+/** Build the config payload sent to the Hub, omitting blank optional fields. */
+export function serializePluginConfig(
+  fields: readonly PluginConfigField[],
+  values: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const f of fields) {
+    const trimmed = (values[f.key] ?? "").trim()
+    if (trimmed.length > 0) out[f.key] = trimmed
+  }
+  return out
+}
+
+/** Initial identity selection for connecting a provider plugin. */
+export function defaultPluginIdentity(plugin: Plugin): "self" | "bot" | undefined {
+  return plugin.identities?.[0]
+}
+
+/** Filter installed provider plugins on the Integrations overview by search text and attention toggle. */
+export function filterInstalledProviderPlugins(
+  entries: PluginEntry[],
+  opts: { query: string; onlyAttention: boolean; locale: string },
+): PluginEntry[] {
+  const q = opts.query.trim().toLowerCase()
+  return entries.filter(({ plugin }) => {
+    if (opts.onlyAttention) {
+      const comp = summarizeCompanion(plugin)
+      if (!isSharedCompanionUnconfigured(plugin) && !comp?.needsAttention) return false
+    }
+    if (!q) return true
+    const haystack = [
+      plugin.id,
+      resolvePluginText(plugin.name, opts.locale),
+      resolvePluginText(plugin.name, "en"),
+      resolvePluginText(plugin.summary, opts.locale),
+      resolvePluginText(plugin.summary, "en"),
+      plugin.platform ?? "",
+      resolvePluginText(plugin.platform_name, opts.locale),
+      ...(plugin.capabilities ?? []).flatMap((c) => [c.id, resolvePluginText(c.label, opts.locale)]),
+    ]
+      .join(" ")
+      .toLowerCase()
+    return haystack.includes(q)
+  })
+}
 
 /** Resolve localized plugin copy in the active language, falling back to English, then first entry. */
 export function resolvePluginText(text: PluginText | null | undefined, locale: string): string {
@@ -323,14 +443,14 @@ export function latestChangelog(plugin: Plugin, locale: string): string {
 }
 
 /** Return the version list to display in the detail sheet, falling back cleanly for legacy/unlisted entries. */
-export function versionHistory(plugin: Plugin): PluginVersionSummary[] {
+export function versionHistory(plugin: Plugin): PluginVersionDisplay[] {
   if (plugin.versions && plugin.versions.length > 0) return plugin.versions
   const version = plugin.installed?.version ?? plugin.version
   if (!version) return []
   return [
     {
       version,
-      protocol: 1,
+      protocol: null,
       compatible: !plugin.unsupported,
       available: plugin.available,
       has_companion: Boolean(plugin.installed?.has_companion || plugin.has_companion),
@@ -341,7 +461,7 @@ export function versionHistory(plugin: Plugin): PluginVersionSummary[] {
 /** Determine whether the owner can switch/install a specific version row in the detail sheet. */
 export function canSwitchVersion(
   plugin: Plugin,
-  target: PluginVersionSummary,
+  target: Pick<PluginVersionSummary, "version" | "compatible" | "available">,
   owner: boolean,
 ): "install" | "rollback" | null {
   if (!owner) return null

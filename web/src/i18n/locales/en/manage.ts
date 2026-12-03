@@ -429,7 +429,7 @@ export default {
     catLook: "Appearance",
     catLookSub: "Theme, colors, fonts, sizes, corners, language",
     catPlugins: "Plugins",
-    catPluginsSub: "Install, health, upgrades, rollback, and plugin libraries; connect accounts in Integrations",
+    catPluginsSub: "Install, health, upgrades, rollback, and plugin libraries; connect accounts in Connections",
     catData: "Data and privacy",
     catDataSub: "Data location, backups, cleanup",
     catAbout: "About",
