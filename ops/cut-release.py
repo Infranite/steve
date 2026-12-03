@@ -45,6 +45,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,22 @@ GITHUB_STATUS_TIMEOUT = 15  # seconds per GitHub Status API probe
 GITHUB_STATUS_POLL = 60  # seconds between GitHub Status API polls while suspended on an outage
 GITHUB_OUTAGE_WAIT = 4 * 3600  # max seconds to suspend waiting for GitHub Actions recovery
 GITHUB_ACTIONS_COMPONENT = "Actions"
+# Statuspage v2 structured component status, indicator, and incident status enumerations.
+GITHUB_COMPONENT_OPERATIONAL = "operational"
+GITHUB_COMPONENT_DEGRADED_STATUSES = frozenset(
+    {
+        "degraded_performance",
+        "partial_outage",
+        "major_outage",
+        "under_maintenance",
+    }
+)
+GITHUB_INDICATOR_NONE = "none"
+GITHUB_DEGRADED_INDICATORS = frozenset({"minor", "major", "critical", "maintenance"})
+GITHUB_INACTIVE_INCIDENT_STATUSES = frozenset({"resolved", "postmortem"})
+MAX_DISPLAY_INCIDENTS = 2
+MAX_STATUS_ERROR_LEN = 200
+EXIT_INTERRUPTED = 130  # POSIX exit code for SIGINT / SIGTERM graceful interruption
 # Module-level clock and status-endpoint hooks used by all polling/retry loops in this module.
 # Tests override these instead of monkeypatching global `time.monotonic`/`time.sleep`, which would
 # otherwise also intercept `subprocess.Popen._wait()` timeout polling on slow runners.
@@ -192,6 +209,22 @@ class Raced(Exception):
     """The push lost to someone else's: start again from the new state."""
 
 
+class OutageBudget:
+    """Shared outage-suspension time budget across all phases and retries of a single `cut`."""
+
+    def __init__(self, limit: float):
+        self.limit = max(0.0, float(limit))
+        self.used = 0.0
+
+    @property
+    def remaining(self) -> float:
+        return max(0.0, self.limit - self.used)
+
+    def consume(self, seconds: float) -> None:
+        if seconds > 0:
+            self.used += seconds
+
+
 @dataclass(frozen=True)
 class OpenReleasePr:
     number: str
@@ -221,7 +254,7 @@ class GitHubStatus:
             if self.actions_status:
                 extra = (
                     f"; overall: {self.description}"
-                    if self.indicator not in ("", "none", "unknown") and self.description
+                    if self.indicator not in ("", GITHUB_INDICATOR_NONE, "unknown") and self.description
                     else ""
                 )
                 return f"healthy (Actions: {self.actions_status}{extra})"
@@ -233,7 +266,7 @@ class GitHubStatus:
                 else f"degraded ({self.indicator}: {self.description or 'incident active'})"
             )
             if self.incidents:
-                return f"{base} — {'; '.join(self.incidents[:2])}"
+                return f"{base} — {'; '.join(self.incidents[:MAX_DISPLAY_INCIDENTS])}"
             return base
         return f"unknown ({self.description or 'status unavailable'})"
 
@@ -1224,6 +1257,7 @@ def parse_github_status(payload, *, url=GITHUB_STATUS_URL):
     description = str(status_obj.get("description") or "").strip()
 
     actions_comp = None
+    actions_comp_id = None
     components = payload.get("components")
     if isinstance(components, list):
         for comp in components:
@@ -1232,21 +1266,22 @@ def parse_github_status(payload, *, url=GITHUB_STATUS_URL):
                 and str(comp.get("name") or "").strip().lower() == GITHUB_ACTIONS_COMPONENT.lower()
             ):
                 actions_comp = comp
+                actions_comp_id = str(comp.get("id") or "").strip() or None
                 break
 
     if actions_comp is not None:
         actions_status = str(actions_comp.get("status") or "").strip().lower() or None
-        if actions_status == "operational":
+        if actions_status == GITHUB_COMPONENT_OPERATIONAL:
             state = "healthy"
-        elif actions_status is not None:
+        elif actions_status in GITHUB_COMPONENT_DEGRADED_STATUSES:
             state = "degraded"
         else:
             state = "unknown"
     else:
         actions_status = None
-        if indicator == "none":
+        if indicator == GITHUB_INDICATOR_NONE:
             state = "healthy"
-        elif indicator in ("minor", "major", "critical", "maintenance"):
+        elif indicator in GITHUB_DEGRADED_INDICATORS:
             state = "degraded"
         else:
             state = "unknown"
@@ -1258,7 +1293,7 @@ def parse_github_status(payload, *, url=GITHUB_STATUS_URL):
             if not isinstance(inc, dict):
                 continue
             inc_status = str(inc.get("status") or "").strip().lower()
-            if inc_status in ("resolved", "postmortem"):
+            if inc_status in GITHUB_INACTIVE_INCIDENT_STATUSES:
                 continue
             name = str(inc.get("name") or "").strip()
             if not name:
@@ -1266,12 +1301,19 @@ def parse_github_status(payload, *, url=GITHUB_STATUS_URL):
             shortlink = str(inc.get("shortlink") or "").strip()
             label = f"{name} ({shortlink})" if shortlink else name
             inc_comps = inc.get("components") if isinstance(inc.get("components"), list) else []
-            mentions_actions = "actions" in name.lower() or any(
+            inc_comp_ids = inc.get("component_ids") if isinstance(inc.get("component_ids"), list) else []
+            affects_actions = (
+                actions_comp_id is not None
+                and any(isinstance(cid, str) and cid.strip() == actions_comp_id for cid in inc_comp_ids)
+            ) or any(
                 isinstance(c, dict)
-                and str(c.get("name") or "").strip().lower() == GITHUB_ACTIONS_COMPONENT.lower()
+                and (
+                    (actions_comp_id is not None and str(c.get("id") or "").strip() == actions_comp_id)
+                    or str(c.get("name") or "").strip().lower() == GITHUB_ACTIONS_COMPONENT.lower()
+                )
                 for c in inc_comps
             )
-            (actions_inc if mentions_actions else other_inc).append(label)
+            (actions_inc if affects_actions else other_inc).append(label)
         incidents = tuple(actions_inc or other_inc)
 
     return GitHubStatus(
@@ -1311,7 +1353,7 @@ def check_github_status(status_url=None, *, timeout=GITHUB_STATUS_TIMEOUT):
             state="unknown",
             indicator="unknown",
             actions_status=None,
-            description=str(e)[:200],
+            description=str(e)[:MAX_STATUS_ERROR_LEN],
             url=url,
         )
     return parse_github_status(payload, url=url)
@@ -1323,6 +1365,7 @@ def wait_for_github_actions(
     initial_status=None,
     status_url=None,
     outage_wait=GITHUB_OUTAGE_WAIT,
+    outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
     open_pr=False,
     release_branch=None,
@@ -1331,9 +1374,13 @@ def wait_for_github_actions(
     """Suspend while GitHub Actions is degraded or down, polling until it recovers.
 
     Returns the monotonic seconds spent suspended (`0.0` when Actions is already healthy or status
-    is unreachable). Raises `PendingReleasePr` when `open_pr` is True and `outage_wait` expires so
-    the caller keeps the release PR and `release/vX.Y.Z` branch open for the next `cut` to resume.
+    is unreachable). Consumes time from the shared `outage_budget` (or a fresh budget of
+    `outage_wait` seconds when omitted) so total outage suspension across all phases of one `cut`
+    strictly respects `--outage-wait`. Raises `PendingReleasePr` when `open_pr` is True and the
+    budget expires so the caller keeps the release PR and `release/vX.Y.Z` branch open for the next
+    `cut` to resume.
     """
+    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
     st = initial_status if initial_status is not None else check_github_status(status_url)
     if st.healthy:
         return 0.0
@@ -1344,24 +1391,25 @@ def wait_for_github_actions(
 
     where_open = f" on {release_branch}" if release_branch else ""
     keep_note = f"; keeping {what} open{where_open} (not closing or reopening)" if open_pr else ""
-    start = monotonic()
+    waited = 0.0
     said = None
     while True:
-        waited = monotonic() - start
         if st.healthy:
             print(
                 f"GitHub Actions recovered ({st.summary()}) after {int(waited)}s; resuming {what}",
                 file=sys.stderr,
             )
             return waited
-        if waited >= outage_wait:
+        rem = budget.remaining
+        if rem <= 0:
+            total_waited = int(budget.used)
             if open_pr:
                 raise PendingReleasePr(
-                    f"GitHub Actions is still {st.summary()} after suspending {int(waited)}s; "
+                    f"GitHub Actions is still {st.summary()} after suspending {total_waited}s; "
                     f"{what} left open{where_open} — cut again once GitHub Actions recovers to resume it"
                 )
             raise Refused(
-                f"GitHub Actions is still {st.summary()} after suspending {int(waited)}s; "
+                f"GitHub Actions is still {st.summary()} after suspending {total_waited}s; "
                 f"cut again once GitHub Actions recovers"
             )
         summary = st.summary()
@@ -1369,14 +1417,17 @@ def wait_for_github_actions(
             if said is None:
                 print(
                     f"GitHub Actions is {summary}{keep_note}; suspending {what} until Actions recovers "
-                    f"(polling every {int(status_poll)}s, up to {int(outage_wait)}s)",
+                    f"(polling every {int(status_poll)}s, up to {int(rem)}s)",
                     file=sys.stderr,
                 )
             else:
                 print(f"still suspended waiting for GitHub Actions ({summary})", file=sys.stderr)
             said = summary
-        remaining = max(0.0, outage_wait - waited)
-        sleep(min(status_poll, remaining))
+        t0 = monotonic()
+        sleep(min(status_poll, rem))
+        dt = max(0.0, monotonic() - t0)
+        waited += dt
+        budget.consume(dt)
         st = check_github_status(status_url)
 
 
@@ -1389,15 +1440,16 @@ def ci_gate(
     *,
     status_url=None,
     outage_wait=GITHUB_OUTAGE_WAIT,
+    outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
     """Return once the CI workflow passed on `sha`; refuse when it failed, is missing, or still runs after
     `wait` seconds. Suspends without burning the CI wait budget while GitHub Actions is degraded or down.
     This is the workflow conclusion, never a successful job."""
+    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
     short = sha[:7]
     ci_elapsed = 0.0
     appear_elapsed = 0.0
-    outage_elapsed = 0.0
     said = None
     warned_unknown = False
     # Only the head's own push run counts: pull requests run the Linux jobs only, so a pull request's green
@@ -1408,11 +1460,11 @@ def ci_gate(
         except Refused:
             st = check_github_status(status_url)
             if st.degraded:
-                outage_elapsed += wait_for_github_actions(
+                wait_for_github_actions(
                     f"CI on {short}",
                     initial_status=st,
                     status_url=status_url,
-                    outage_wait=max(0.0, outage_wait - outage_elapsed),
+                    outage_budget=budget,
                     status_poll=status_poll,
                 )
                 appear_elapsed = 0.0
@@ -1435,11 +1487,11 @@ def ci_gate(
             )
         st = check_github_status(status_url)
         if st.degraded:
-            outage_elapsed += wait_for_github_actions(
+            wait_for_github_actions(
                 f"CI on {short}",
                 initial_status=st,
                 status_url=status_url,
-                outage_wait=max(0.0, outage_wait - outage_elapsed),
+                outage_budget=budget,
                 status_poll=status_poll,
             )
             appear_elapsed = 0.0
@@ -1491,10 +1543,12 @@ def release_base(
     *,
     status_url=None,
     outage_wait=GITHUB_OUTAGE_WAIT,
+    outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
     """The newest first-parent commit since the last release that has new changes and whose own
     push run passed, else the head once its run passes. Cancelled and PR-only runs never count."""
+    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
     exclude = _exclude_args(None)
     # Chronological list of first-parent commits since the last tag, with a flag for non-release merges.
     chron = git("rev-list", "--first-parent", "--reverse", head, *exclude, cwd=repo).stdout.split()
@@ -1506,7 +1560,6 @@ def release_base(
             seen_real = True
         if seen_real:
             releasable.append(sha)
-    outage_elapsed = 0.0
     # Walk newest-first in branch order (never completion order).
     for sha in reversed(releasable):
         while True:
@@ -1516,11 +1569,11 @@ def release_base(
             except Refused:
                 st = check_github_status(status_url)
                 if st.degraded:
-                    outage_elapsed += wait_for_github_actions(
+                    wait_for_github_actions(
                         f"checking CI on {sha[:7]}",
                         initial_status=st,
                         status_url=status_url,
-                        outage_wait=max(0.0, outage_wait - outage_elapsed),
+                        outage_budget=budget,
                         status_poll=status_poll,
                     )
                     continue
@@ -1540,7 +1593,7 @@ def release_base(
         wait,
         ci_appear,
         status_url=status_url,
-        outage_wait=max(0.0, outage_wait - outage_elapsed),
+        outage_budget=budget,
         status_poll=status_poll,
     )
     return head
@@ -1725,6 +1778,7 @@ def release_pr(
     *,
     status_url=None,
     outage_wait=GITHUB_OUTAGE_WAIT,
+    outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
     """Bring the release notes commit on `base` into `branch` through a pull request merged with a
@@ -1732,9 +1786,11 @@ def release_pr(
 
     If `origin/release/vX.Y.Z` already holds a matching notes commit for `(version, base, text)`
     with a single open same-repository release PR at the exact same head SHA, resumes that PR
-    instead of closing and reopening a new one. CI delays/timeouts keep the PR and branch open
-    (`PendingReleasePr`); terminal CI failures or merge races close the PR and delete its branch.
+    instead of closing and reopening a new one. CI delays/timeouts and operator interrupts
+    (Ctrl-C / SIGTERM) keep the PR and branch open so the next `cut` can resume them; terminal CI
+    failures or merge races close the PR and delete its branch.
     """
+    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
     rb = f"release/v{version}"
     notes_rel = f"{NOTES}/{version}.md"
     remote_sha = remote_ref(repo, f"refs/heads/{rb}")
@@ -1790,12 +1846,19 @@ def release_pr(
                 pr_number=number,
                 release_branch=rb,
                 status_url=status_url,
-                outage_wait=outage_wait,
+                outage_budget=budget,
                 status_poll=status_poll,
             )
         taken(repo, version, None)
         merge(repo, number, sha)
     except PendingReleasePr:
+        raise
+    except KeyboardInterrupt:
+        if number:
+            raise KeyboardInterrupt(
+                f"interrupted; release pull request #{number} left open on {rb} — cut again to resume it"
+            ) from None
+        git("push", "--quiet", "origin", "--delete", rb, cwd=repo, check=False, timeout=NET_TIMEOUT)
         raise
     except BaseException:
         if number:
@@ -1826,6 +1889,7 @@ def notes_ci(
     appear_retries=CI_APPEAR_RETRIES,
     status_url=None,
     outage_wait=GITHUB_OUTAGE_WAIT,
+    outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
     """Return once the CI workflow passed on the notes commit `sha`.
@@ -1841,9 +1905,9 @@ def notes_ci(
     transient GitHub read failures raise `PendingReleasePr` so the caller keeps the PR and its
     branch open for the next `cut` to resume.
     """
+    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
     ci_elapsed = 0.0
     appear_elapsed = 0.0
-    outage_elapsed = 0.0
     said = None
     retriggers = 0
     warned_unknown = False
@@ -1857,11 +1921,11 @@ def notes_ci(
         except Refused as e:
             st = check_github_status(status_url)
             if st.degraded:
-                outage_elapsed += wait_for_github_actions(
+                wait_for_github_actions(
                     what,
                     initial_status=st,
                     status_url=status_url,
-                    outage_wait=max(0.0, outage_wait - outage_elapsed),
+                    outage_budget=budget,
                     status_poll=status_poll,
                     open_pr=open_pr,
                     release_branch=release_branch,
@@ -1890,11 +1954,11 @@ def notes_ci(
             )
         st = check_github_status(status_url)
         if st.degraded:
-            outage_elapsed += wait_for_github_actions(
+            wait_for_github_actions(
                 what,
                 initial_status=st,
                 status_url=status_url,
-                outage_wait=max(0.0, outage_wait - outage_elapsed),
+                outage_budget=budget,
                 status_poll=status_poll,
                 open_pr=open_pr,
                 release_branch=release_branch,
@@ -2095,8 +2159,10 @@ def cut_once(
     *,
     status_url=None,
     outage_wait=GITHUB_OUTAGE_WAIT,
+    outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
+    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
     if not dry and offline:
         raise Refused("--offline is only allowed with --dry-run")
     if offline:
@@ -2117,15 +2183,13 @@ def cut_once(
                 prev = f"v{format_version(max(have))}" if have else "the start of history"
                 raise Refused(f"nothing to release: no commits on {branch} since {prev}")
 
-            rem_outage = outage_wait
             if not dry and ci_wait is not None:
                 waited_outage = wait_for_github_actions(
                     f"tagging v{recovered[0]}" if recovered else "cutting release",
                     status_url=status_url,
-                    outage_wait=rem_outage,
+                    outage_budget=budget,
                     status_poll=status_poll,
                 )
-                rem_outage = max(0.0, rem_outage - waited_outage)
                 if waited_outage > 0:
                     # Origin may have moved while suspended on an outage; refresh before deciding.
                     have = remote_versions(repo)
@@ -2167,7 +2231,7 @@ def cut_once(
                         ci_wait,
                         ci_appear,
                         status_url=status_url,
-                        outage_wait=rem_outage,
+                        outage_budget=budget,
                         status_poll=status_poll,
                     )
                     notes_ci(
@@ -2178,7 +2242,7 @@ def cut_once(
                         branch,
                         ci_appear=ci_appear,
                         status_url=status_url,
-                        outage_wait=rem_outage,
+                        outage_budget=budget,
                         status_poll=status_poll,
                     )
                 tag(repo, wt, left, rec_version, branch)
@@ -2193,7 +2257,7 @@ def cut_once(
                     ci_wait,
                     ci_appear,
                     status_url=status_url,
-                    outage_wait=rem_outage,
+                    outage_budget=budget,
                     status_poll=status_poll,
                 )
                 if base != head:
@@ -2238,7 +2302,7 @@ def cut_once(
                 ci_wait,
                 ci_appear,
                 status_url=status_url,
-                outage_wait=rem_outage,
+                outage_budget=budget,
                 status_poll=status_poll,
             )
             tag(repo, wt, target, version, branch)
@@ -2262,6 +2326,7 @@ def cut(
     status_poll=GITHUB_STATUS_POLL,
 ):
     """`ci_wait` None: no CI check (--skip-ci)."""
+    budget = OutageBudget(outage_wait)
     for attempt in range(1, ATTEMPTS + 1):
         try:
             return cut_once(
@@ -2274,7 +2339,7 @@ def cut(
                 offline=offline,
                 ci_appear=ci_appear,
                 status_url=status_url,
-                outage_wait=outage_wait,
+                outage_budget=budget,
                 status_poll=status_poll,
             )
         except Raced as e:
@@ -2963,6 +3028,10 @@ def lint_commits(repo, base=None, head="HEAD", range_spec=None):
         raise Refused("\n".join(errors))
 
 
+def _raise_keyboard_interrupt(_signum, _frame):
+    raise KeyboardInterrupt()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".", help="a checkout of the repository (default: here)")
@@ -3020,6 +3089,12 @@ def main(argv=None):
 
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+        except ValueError:
+            prev_sigterm = None
     try:
         if a.cmd == "next":
             cmd_next(repo, a.branch, a.range_spec, a.offline)
@@ -3084,6 +3159,13 @@ def main(argv=None):
     except Refused as e:
         print(f"✗ {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt as e:
+        msg = str(e).strip()
+        print(f"✗ {msg or 'interrupted'}", file=sys.stderr)
+        return EXIT_INTERRUPTED
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     return 0
 
 

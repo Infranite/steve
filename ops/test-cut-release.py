@@ -2260,9 +2260,47 @@ def github_status_outage_checks():
         st_min_deg = m.parse_github_status({"status": {"indicator": "critical", "description": "Critical Outage"}})
         assert st_min_deg.degraded and "critical" in st_min_deg.summary(), st_min_deg
 
+        # S2/S3: Explicit component status enumeration — all known degraded statuses map to "degraded",
+        # while unknown/unrecognized Actions status values map to "unknown" (never falsely suspending).
+        for deg_val in m.GITHUB_COMPONENT_DEGRADED_STATUSES:
+            st_enum = m.parse_github_status(status_payload(actions=deg_val, indicator="minor"))
+            assert st_enum.degraded and st_enum.actions_status == deg_val, (deg_val, st_enum)
+        for unk_val in ("unknown", "future_unrecognized_status"):
+            st_unk = m.parse_github_status(status_payload(actions=unk_val, indicator="major"))
+            assert st_unk.state == "unknown" and not st_unk.degraded and not st_unk.healthy, (unk_val, st_unk)
+
+        # S2: Incident matching uses ONLY structured component id / component name fields — never free-text
+        # `"actions"` substring matching on the incident title.
+        st_struct = m.parse_github_status(
+            {
+                "status": {"indicator": "major", "description": "Major Service Outage"},
+                "components": [
+                    {"id": "comp_actions_1", "name": "Actions", "status": "major_outage"},
+                    {"id": "comp_pages_1", "name": "GitHub Pages", "status": "partial_outage"},
+                ],
+                "incidents": [
+                    {
+                        "name": "Actions keyword trap on unrelated service",
+                        "status": "investigating",
+                        "shortlink": "https://stspg.io/trap",
+                        "components": [{"id": "comp_pages_1", "name": "GitHub Pages"}],
+                    },
+                    {
+                        "name": "Workflow execution backlog",
+                        "status": "investigating",
+                        "shortlink": "https://stspg.io/real",
+                        "component_ids": ["comp_actions_1"],
+                    },
+                ],
+            }
+        )
+        assert st_struct.degraded, st_struct
+        assert "Workflow execution backlog" in st_struct.summary(), st_struct.summary()
+        assert "Actions keyword trap" not in st_struct.summary(), st_struct.summary()
+
         # Malformed payload -> unknown (never crashes).
         assert m.parse_github_status(["not", "a", "dict"]).state == "unknown"
-        ok("GitHub status parser distinguishes Actions health, unrelated outages, incidents, and fallback payloads")
+        ok("GitHub status parser distinguishes Actions health, unknown statuses, structured component incidents, and fallback payloads")
 
         # 2. CLI validation for --outage-wait.
         r = cut(a, "cut", "--skip-ci", "--outage-wait", "60")
@@ -2518,6 +2556,126 @@ def github_status_outage_checks():
             assert clock.sleeps == [30, 60, 60], clock.sleeps
             assert git(origin, "tag", "-l", "v0.3.4") == "v0.3.4"
             ok("ci_gate suspends on mid-wait Actions outage without burning ci_appear budget")
+
+            # 9. S3: outage_wait=0 fails fast with 0 sleeps (Refused pre-cut; PendingReleasePr post-PR keeping PR open).
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s7.txt": "7\n"}, "fix(core): fast-exit when outage_wait is zero")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"none": True})
+            before_prs = len(prs())
+            with FakeClock(m) as clock, FakeStatusEndpoint(m, [degraded_json]):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=0, status_poll=60)
+                    raise AssertionError("cut with outage_wait=0 succeeded while degraded")
+                except m.Refused as e:
+                    assert not isinstance(e, m.PendingReleasePr), e
+                    assert "after suspending 0s" in str(e), e
+            assert clock.sleeps == [], clock.sleeps
+            assert len(prs()) == before_prs, "pre-cut outage_wait=0 must not open a PR"
+
+            with FakeClock(m) as clock, FakeStatusEndpoint(m, [healthy_json, degraded_json]):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=0, status_poll=60)
+                    raise AssertionError("mid-CI cut with outage_wait=0 succeeded while degraded")
+                except m.PendingReleasePr as e:
+                    assert "after suspending 0s" in str(e) and "left open on release/v0.3.5" in str(e), e
+            assert clock.sleeps == [], clock.sleeps
+            assert len(prs()) == before_prs + 1
+            pr_num_0, pr_rec_0 = list(prs().items())[-1]
+            assert pr_rec_0["state"] == "OPEN" and pr_rec_0["reopens"] == 0, pr_rec_0
+            assert git(origin, "branch", "--list", "release/v0.3.5") != ""
+
+            # 10. B1: KeyboardInterrupt (Ctrl-C) during outage suspension leaves the open release PR and
+            #     release/vX.Y.Z branch intact, cleans up temporary git worktrees, exits 130 cleanly in
+            #     main(), and allows the next `cut` to reuse the exact same PR.
+            calls_before = len(gh_calls())
+            err_buf = io.StringIO()
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check: healthy -> reuses PR #pr_num_0
+                        degraded_json,  # notes_ci poll 1 -> enters outage wait, sleeps 60s
+                        KeyboardInterrupt(),  # operator hits Ctrl-C on next status poll!
+                    ],
+                ),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = m.main(
+                    [
+                        "--repo",
+                        str(a),
+                        "cut",
+                        "--branch",
+                        "main",
+                        "--ci-wait",
+                        "600",
+                        "--ci-appear",
+                        "60",
+                        "--outage-wait",
+                        "300",
+                    ]
+                )
+            stderr_text = err_buf.getvalue()
+            assert rc == m.EXIT_INTERRUPTED == 130, (rc, stderr_text)
+            assert f"interrupted; release pull request #{pr_num_0} left open on release/v0.3.5" in stderr_text, stderr_text
+            assert "Traceback" not in stderr_text, stderr_text
+            assert clock.sleeps == [60], clock.sleeps
+            assert prs()[pr_num_0]["state"] == "OPEN" and prs()[pr_num_0]["reopens"] == 0, prs()[pr_num_0]
+            assert git(origin, "branch", "--list", "release/v0.3.5") != ""
+            new_calls = gh_calls()[calls_before:]
+            assert not any(c.startswith("pr close ") for c in new_calls), new_calls
+            wt_lines = [l for l in git(a, "worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+            assert len(wt_lines) == 1, f"temporary worktree leaked after interrupt: {wt_lines}"
+
+            # Recovering after Ctrl-C reuses exact same PR #pr_num_0 with 0 reopens.
+            set_ci(conclusion="success", release_pr={"conclusion": "success"})
+            err_buf = io.StringIO()
+            with FakeClock(m), FakeStatusEndpoint(m, [healthy_json]), contextlib.redirect_stderr(err_buf):
+                assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.3.5"
+            assert f"reusing open release pull request #{pr_num_0}" in err_buf.getvalue(), err_buf.getvalue()
+            assert prs()[pr_num_0]["state"] == "MERGED" and prs()[pr_num_0]["reopens"] == 0
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("outage_wait=0 fails fast and KeyboardInterrupt preserves open PR, branch, worktree cleanup, exit 130, and resume")
+
+            # 11. S1: Shared OutageBudget strictly caps total suspension across release_base/ci_gate -> release_pr/notes_ci.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/s8.txt": "8\n"}, "fix(core): cap outage_wait budget across all cut phases")
+            head8 = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(commits={head8: {"none": True}}, release_pr={"none": True})
+
+            def recover_base_ci_for_budget():
+                set_ci(commits={head8: {"conclusion": "success"}}, release_pr={"none": True})
+                return healthy_json
+
+            before_prs = len(prs())
+            with (
+                FakeClock(m) as clock,
+                FakeStatusEndpoint(
+                    m,
+                    [
+                        healthy_json,  # pre-cut check (0s)
+                        degraded_json,  # release_base -> ci_gate poll 1: degraded -> sleep 60s (used=60)
+                        recover_base_ci_for_budget,  # ci_gate outage poll 1: recovered -> base CI passes!
+                        degraded_json,  # release_pr -> notes_ci poll 1: degraded -> sleep ONLY remaining 60s (used=120)
+                        degraded_json,  # notes_ci outage poll 1: still degraded, rem=0 -> PendingReleasePr!
+                    ],
+                ),
+            ):
+                try:
+                    m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60, outage_wait=120, status_poll=60)
+                    raise AssertionError("cut exceeded shared cross-phase outage_wait=120 budget")
+                except m.PendingReleasePr as e:
+                    assert "after suspending 120s" in str(e) and "left open on release/v0.3.6" in str(e), e
+            assert clock.sleeps == [60, 60] and sum(clock.sleeps) == 120, clock.sleeps
+            assert len(prs()) == before_prs + 1
+            pr_num_budget, pr_rec_budget = list(prs().items())[-1]
+            assert pr_rec_budget["state"] == "OPEN" and pr_rec_budget["reopens"] == 0, pr_rec_budget
+            ok("shared OutageBudget strictly caps total outage suspension across release_base and release_pr")
         finally:
             os.environ.clear()
             os.environ.update(saved_env)
