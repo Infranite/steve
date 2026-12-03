@@ -11,7 +11,7 @@ import { api, setPageWorkspace, signIn, Unauthenticated } from "@/api"
 import { table, useItemView } from "@/data/sync"
 import { useTranscriptDemand } from "@/data/transcript"
 import { deliveryWorkspace } from "@/delivery"
-import { hubNavigationAllowed, API, currentHub, hello, hubBase, HubError, hubUrl, nativeBridge, openUrl, rememberHub, setHub } from "@/hub"
+import { API, currentHub, hello, hubBase, HubError, hubUrl, nativeBridge, openUrl, rememberHub, setHub } from "@/hub"
 import { HubChooser, hubErrorText, HubLine, HubLostBanner, HubsDialog, HubsOffer, HubsOfferDialog, PairClaim, ScanButton, usePairRequest } from "@/hub-ui"
 import { readHubInfo } from "@/api/hub-management"
 import { st, useSession, useShellSelector, start, type Sess } from "@/store"
@@ -176,15 +176,6 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
     }
     location.href = hubUrl(link) + "?back=" + encodeURIComponent(hubBase() ? location.href : location.pathname + location.search + location.hash)
   }
-  useEffect(() => {
-    let previousHash = location.hash
-    const route = (e: HashChangeEvent) => {
-      if (!hubNavigationAllowed()) { e.stopImmediatePropagation(); history.replaceState(null, "", previousHash); return }
-      previousHash = location.hash
-    }
-    window.addEventListener("hashchange", route, true)
-    return () => { window.removeEventListener("hashchange", route, true) }
-  }, [])
   /* an “撤销” toast belongs to the page it was raised on */
   useEffect(() => { notify.dismiss() }, [a, b, c])
   /* #/hub/add and #/hub/pair (a shell's menu, a link): the dialog is opened and the route left; before the page is

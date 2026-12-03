@@ -26,28 +26,28 @@ import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sor
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { RunningNowPill } from "@/running-pill"
 import { reducedMotion } from "@/lib/motion"
+import { getRouteHash, go, replaceRoute, setRouteNotifier, subscribeRoute } from "@/route"
 
 /* ───────── routing ───────── */
 /* a route change cross-fades the content area (view-transition-name: page) while the sidebar stays; without view
- * transitions, or with reduced motion, it just changes */
-const hashSub = (cb: () => void) => {
-  const on = () => {
-    const d = document as Document & { startViewTransition?: (f: () => void) => { ready: Promise<void>; finished: Promise<void> } }
-    /* a transition the browser skips (a second route change before the first one drew) rejects its promises: nothing failed */
-    if (d.startViewTransition && !reducedMotion()) {
-      const v = d.startViewTransition(() => flushSync(cb))
-      const logUnexpected = (e: unknown) => {
-        if (!(e instanceof DOMException && e.name === "AbortError")) console.warn("view transition failed", e)
-      }
-      v.ready.catch(logUnexpected)
-      v.finished.catch(logUnexpected)
+ * transitions, or with reduced motion, it just changes. One single hashchange listener in `@/route` runs the
+ * navigation guard and strips arrival parameters before updating `routeHash` or notifying subscribers. */
+setRouteNotifier((flush) => {
+  const d = document as Document & { startViewTransition?: (f: () => void) => { ready: Promise<void>; finished: Promise<void> } }
+  /* a transition the browser skips (a second route change before the first one drew) rejects its promises: nothing failed */
+  if (d.startViewTransition && !reducedMotion()) {
+    const v = d.startViewTransition(() => flushSync(flush))
+    const logUnexpected = (e: unknown) => {
+      if (!(e instanceof DOMException && e.name === "AbortError")) console.warn("view transition failed", e)
     }
-    else cb()
+    v.ready.catch(logUnexpected)
+    v.finished.catch(logUnexpected)
+  } else {
+    flush()
   }
-  window.addEventListener("hashchange", on); return () => window.removeEventListener("hashchange", on)
-}
-export function useRoute() { const h = useSyncExternalStore(hashSub, () => location.hash); return h.replace(/^#\/?/, "").split("/") }
-export const go = (h: string) => { location.hash = h }
+})
+export function useRoute() { const h = useSyncExternalStore(subscribeRoute, getRouteHash); return h.replace(/^#\/?/, "").split("/") }
+export { go, replaceRoute }
 
 /* ───────── theme (light default, follows system) ───────── */
 export type ThemePref = "system" | "light" | "dark"

@@ -86,6 +86,42 @@ const retry = async (p = page) => {
   if (await btn.count()) { try { await btn.first().click({ timeout: 2000 }); return } catch { /* read already */ } }
   await p.evaluate(() => window.dispatchEvent(new Event("focus")))
 }
+const DIALOG_TIMEOUT_MS = 10_000
+const withDialog = async (label, action, decision = "accept") => {
+  let handler
+  let timer
+  const handled = new Promise((resolve, reject) => {
+    handler = (d) => {
+      clearTimeout(timer)
+      const settle = decision === "dismiss" ? d.dismiss() : d.accept()
+      settle.then(() => resolve(d), reject)
+    }
+    timer = setTimeout(async () => {
+      page.off("dialog", handler)
+      const state = await page.evaluate(() => ({
+        hash: location.hash,
+        editor: !!document.querySelector("[data-hub-editor]"),
+        name: document.querySelector("#hub-name")?.value ?? null,
+        noteLen: document.querySelector("#hub-note")?.value?.length ?? null,
+        saveDisabled: document.querySelector("[data-hub-save]")?.disabled ?? null,
+        cancelDisabled: document.querySelector("[data-hub-cancel]")?.disabled ?? null,
+        editBtn: !!document.querySelector("[data-hub-edit]"),
+      })).catch((e) => ({ evalErr: String(e) }))
+      reject(new Error(`Timed out waiting for ${decision} dialog (${label}) after ${DIALOG_TIMEOUT_MS}ms; state=${JSON.stringify(state)}`))
+    }, DIALOG_TIMEOUT_MS)
+    page.once("dialog", handler)
+  })
+  try {
+    await Promise.all([handled, action()])
+  } finally {
+    clearTimeout(timer)
+    page.off("dialog", handler)
+  }
+}
+const cancelDirty = async (label) => {
+  await withDialog(label, () => page.locator("[data-hub-cancel]").click(), "accept")
+  await page.locator("[data-hub-editor]").waitFor({ state: "detached" })
+}
 const waitReady = async (p) => { await p.locator("[data-hub-edit]").waitFor(); await p.waitForFunction(() => !document.querySelector("[data-hub-edit]")?.disabled) }
 try {
   for (const p of [page, other]) {
@@ -106,8 +142,7 @@ try {
   assert.equal(await other.locator("[data-hub-purpose] b").count(), 0)
   check("Actual save and second independent browser read the same shared name, ID and plain-text paragraphs")
   await edit(); await page.locator("#hub-name").fill("Discard me")
-  page.once("dialog", (d) => d.accept())
-  await page.locator("[data-hub-cancel]").click()
+  await cancelDirty("discard-me")
   assert.equal((await read()).metadata.display_name, "Shared live 😀")
   check("Cancel discards a dirty draft only after confirmation and does not write")
   await edit(); await page.locator("#hub-name").fill(" "); await save()
@@ -117,7 +152,7 @@ try {
   await page.locator("#hub-note").fill("😀".repeat(501)); await save()
   assert.equal(await page.locator("#hub-note").getAttribute("aria-invalid"), "true")
   assert.equal((await page.locator("#hub-note").inputValue()).length, 1002)
-  page.once("dialog", (d) => d.accept()); await page.locator("[data-hub-cancel]").click()
+  await cancelDirty("unicode-validation")
   check("Validation counts Unicode scalars, keeps all overlong input and focuses the invalid field")
   const sibling = await a.newPage(); await sibling.goto(base + "/#/devices/hub"); await waitReady(sibling)
   await page.locator("[data-hub-alias-edit]").click(); await page.locator("#hub-alias").fill("My private alias")
@@ -191,13 +226,17 @@ try {
     assert.equal(await page.locator("[data-hub-save]").isDisabled(), true)
   } finally { role = "owner" }
   await retry()
-  page.once("dialog", (d) => d.accept()); await page.locator("[data-hub-cancel]").click()
+  // Wait for the focus-triggered refresh to restore editable=true (unmounting the inline revoked alert above Cancel)
+  // before clicking Cancel, so the button cannot shift upward mid-click.
+  await page.waitForFunction(() => !document.querySelector("[data-hub-save]")?.disabled)
+  await cancelDirty("after-403-revocation")
+  await waitReady(page)
   check("Role revocation returns HTTP 403, disables writes and preserves the copyable browser draft")
   await edit(); await page.locator("#hub-name").fill("Navigation draft")
-  page.once("dialog", (d) => d.dismiss()); await page.evaluate(() => { location.hash = "#/devices/clients" })
+  await withDialog("nav-decline", () => page.evaluate(() => { location.hash = "#/devices/clients" }), "dismiss")
   await page.waitForFunction(() => location.hash === "#/devices/hub")
   assert.equal(await page.locator("#hub-name").inputValue(), "Navigation draft")
-  page.once("dialog", (d) => d.accept()); await page.evaluate(() => { location.hash = "#/devices/clients" })
+  await withDialog("nav-accept", () => page.evaluate(() => { location.hash = "#/devices/clients" }), "accept")
   await page.locator("[data-access-pane]").waitFor()
   await page.goto(base + "/#/devices/hub"); await waitReady(page)
   check("Dirty route navigation can be declined without losing the editor, or accepted to open the clients page")
@@ -227,7 +266,7 @@ try {
       await shot(page, `hub-${width}-${zoom * 100}`)
       check(`Editor at ${width}px and ${zoom * 100}% text: fields and save reachable without horizontal clipping`)
     }
-    page.once("dialog", (d) => d.accept()); await page.locator("[data-hub-cancel]").click()
+    await cancelDirty(`zoom-${width}`)
     await page.reload(); await waitReady(page)
   }
   const english = await browser.newContext({ locale: "en-US", viewport: { width: 320, height: 1000 } })

@@ -5,7 +5,7 @@ import { useEffect } from "react"
 import { NetworkIcon, PlusIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { SegmentedControl, type SegmentOption } from "@/components/affect/segmented-control-clean"
-import { go, openSheet, Page } from "@/ui"
+import { go, openSheet, Page, replaceRoute } from "@/ui"
 import { currentHub } from "@/hub"
 import { useHubs } from "@/hub-ui"
 import { useT } from "@/i18n"
@@ -39,7 +39,7 @@ function DevicesPage({ tab, focus }: { tab: Tab; focus?: string }) {
   const owner = st.owner
   useEffect(() => {
     if (tab === "monitor" && !owner) {
-      history.replaceState(null, "", location.pathname + location.search + "#/devices")
+      replaceRoute("#/devices")
     }
   }, [tab, owner])
   const cur = hubs?.find((h) => h.current)
