@@ -668,13 +668,39 @@ fn wire_endpoint_tls_pin_and_frame_validation_enforces_protocol_rules() {
     let dl = ws_loop
         .media_download_url(
             &MessageLocator::both("sp_1", "src_1", "pm_1"),
-            &AssetId::from("asset/with space"),
+            &AssetId::from("asset:v2{1}"),
         )
         .expect("download url");
     assert_eq!(
         dl.as_str(),
-        "http://127.0.0.1:18800/v2/media/asset%2Fwith%20space?space_id=sp_1&source_id=src_1&platform_id=pm_1"
+        "http://127.0.0.1:18800/v2/media/asset:v2%7B1%7D?space_id=sp_1&source_id=src_1&platform_id=pm_1"
     );
+    for bad in [
+        "asset/with space",
+        ".",
+        "..",
+        "../secret",
+        "a\\b",
+        "a?x=1",
+        "a#frag",
+        "a%2fb",
+    ] {
+        let err = ws_loop
+            .media_download_url(
+                &MessageLocator::both("sp_1", "src_1", "pm_1"),
+                &AssetId::from(bad),
+            )
+            .expect_err("invalid path segment asset_id must be rejected");
+        assert_eq!(err.code, ChannelErrorCode::InvalidRequest, "for {bad:?}");
+        assert_eq!(
+            err.detail,
+            ErrorDetail::InvalidField {
+                field: "asset_id".into(),
+                reason_code: "invalid_path_segment".into(),
+            },
+            "for {bad:?}"
+        );
+    }
 
     assert_eq!(
         WsEndpoint::parse("http://127.0.0.1:18800/ws", None),

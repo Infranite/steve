@@ -673,7 +673,7 @@ fn non_im_profiles(hello: &ChannelHello) -> Vec<crate::connector::Profile> {
                 features.push(item.clone());
             }
         }
-        if decl.id == "calendar.v1" && caps.is_empty() && decl.capabilities.is_empty() {
+        if decl.id == "calendar.v1" && caps.is_empty() {
             caps.push("cal.read".to_owned());
         }
         out.push(crate::connector::Profile {
@@ -2572,5 +2572,54 @@ mod tests {
             profile_method_access("unknown.v1", "anything.get"),
             ProfileAccess::Write
         );
+    }
+
+    #[tokio::test]
+    async fn calendar_v1_feature_only_profile_defaults_to_cal_read_without_weakening_guards() {
+        use crate::fake::v2::{CapabilityProfile, FakeChannelDriver};
+        use steve_channel_api::{ChannelDriver, ProfileDecl};
+
+        let driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        driver.declare_extra_profile(ProfileDecl {
+            id: "calendar.v1".into(),
+            spec_version: 1,
+            capabilities: vec!["instances".into()],
+        });
+        driver.declare_extra_profile(ProfileDecl {
+            id: "unknown.v1".into(),
+            spec_version: 1,
+            capabilities: vec!["instances".into()],
+        });
+        let hello = driver.hello().await.expect("hello");
+        let profiles = non_im_profiles(&hello);
+
+        let cal = profiles
+            .iter()
+            .find(|p| p.id == "calendar.v1")
+            .expect("calendar.v1 profile");
+        assert_eq!(cal.caps, vec!["cal.read"]);
+        assert_eq!(cal.features, vec!["instances"]);
+
+        let unknown = profiles
+            .iter()
+            .find(|p| p.id == "unknown.v1")
+            .expect("unknown.v1 profile");
+        assert!(unknown.caps.is_empty());
+        assert_eq!(unknown.features, vec!["instances"]);
+
+        // Explicit capabilities (e.g., write-only) must not implicitly inject `cal.read`.
+        let write_driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        write_driver.declare_extra_profile(ProfileDecl {
+            id: "calendar.v1".into(),
+            spec_version: 1,
+            capabilities: vec!["cal.write".into(), "instances".into()],
+        });
+        let write_hello = write_driver.hello().await.expect("hello");
+        let write_cal = non_im_profiles(&write_hello)
+            .into_iter()
+            .find(|p| p.id == "calendar.v1")
+            .expect("calendar.v1 profile");
+        assert_eq!(write_cal.caps, vec!["cal.write"]);
+        assert_eq!(write_cal.features, vec!["instances"]);
     }
 }
