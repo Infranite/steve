@@ -256,7 +256,10 @@ fn replied_requires_a_sent_message_or_a_draft_still_awaiting_approval() {
             .collect::<Vec<_>>(),
         ["sent", "both", "draft"]
     );
-    assert_eq!(p.conversations[0]["last_author"], "me");
+    // `seed_incoming_after_sent` inserts an unattributed inbound row (NULL sender): fail closed
+    // to `"other"` instead of misattributing unknown inbound senders to `"me"`.
+    assert_eq!(p.conversations[0]["last_author"], "other");
+    assert_eq!(p.conversations[0]["last_sender_name"], Value::Null);
     assert_eq!(
         p.conversations[0]["closed"], true,
         "the replied view includes closed conversations too"

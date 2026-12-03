@@ -177,6 +177,34 @@ pub fn owned_party(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<Strin
     )
 }
 
+/// Workspace-scoped account identity fields used to resolve conversation sender attribution and
+/// explicitly reported display names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSenderInfo {
+    pub party_id: String,
+    pub handle: String,
+    pub display_name: String,
+    pub handle_display: String,
+}
+
+pub fn sender_info(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<AccountSenderInfo>> {
+    c.one(
+        Query::select()
+            .columns(["party_id", "handle", "display_name", "handle_display"])
+            .from("accounts")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("workspace_id").eq(ws)),
+        |r| {
+            Ok(AccountSenderInfo {
+                party_id: r.get(0)?,
+                handle: r.get(1)?,
+                display_name: r.get(2)?,
+                handle_display: r.get(3)?,
+            })
+        },
+    )
+}
+
 /// The earliest handle of `account` matching `prefix` (an adapter-specific handle family prefix).
 pub fn scoped_handle(r: &mut impl Read, account: &str, prefix: &str) -> Result<Option<String>> {
     r.one(

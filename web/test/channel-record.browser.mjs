@@ -101,10 +101,20 @@ try {
         const conn = u.searchParams.get("connection") ?? ""
         lists.push(conn)
         const data = conn === "con_me"
-          ? [row("sp_dm", "李雷", { dm: true, kind: "dm", mode: "self", connection: "con_me", unread: 1 }), row("sp_ops", "运维群", { unread: 0, connection: "con_bot" })]
+          ? [
+              row("sp_dm", "李雷", { dm: true, kind: "dm", mode: "self", connection: "con_me", unread: 1, last_author: "other", last_sender_name: "李雷", last_text: "明天见" }),
+              row("sp_ops", "运维群", { unread: 0, connection: "con_bot", last_author: "me", last_sender_name: null, last_text: "我来看下" }),
+              row("sp_proxy", "值班群", { unread: 0, connection: "con_me", last_author: "steve", last_sender_name: null, last_text: "已代发确认" }),
+            ]
           : conn === "con_bot"
-            ? [row("sp_ops", "运维群", { unread: 2 }), row("sp_rel", "发布群", { unread: 120 })]
-            : [row("sp_ops", "运维群", { unread: 2 }), row("sp_off", "已断开群", { connection: null })]
+            ? [
+                row("sp_ops", "运维群", { unread: 2, last_author: "other", last_sender_name: "告警机器人", last_text: "[P1] CPU > 95%" }),
+                row("sp_rel", "发布群", { unread: 120, last_author: "steve", last_sender_name: "值班小运", last_text: "巡检正常" }),
+              ]
+            : [
+                row("sp_ops", "运维群", { unread: 2, last_author: "other", last_sender_name: "告警机器人", last_text: "[P1] CPU > 95%" }),
+                row("sp_off", "已断开群", { connection: null, last_author: "other", last_sender_name: null, last_text: "断开前留存的消息" }),
+              ]
         return route.fulfill({ json: { conversations: data, total: data.length, has_more: false, next_offset: null } })
       }
       if (req.method() !== "GET") return route.fulfill({ status: 405, json: { error: "fixture forbids writes" } })
@@ -189,6 +199,9 @@ try {
       assert.equal(lists.at(-1), "con_bot")
       assert.equal(await page.locator('[data-conversation-row="chan:sp_rel"] [data-conversation-unread]').innerText(), "99+")
       await page.locator('[data-conversation-row="chan:sp_ops"] [data-conversation-last]').waitFor()
+      // real sender attribution in conversation list: alert bot & Steve persona keep their own names (never "我")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_ops"] [data-conversation-author="other"]').innerText(), "告警机器人：[P1] CPU > 95%")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_rel"] [data-conversation-author="steve"]').innerText(), "值班小运：巡检正常")
       await page.evaluate(() => { location.hash = "#/" })
       await tabs.locator('[data-channel="con_bot"]').click()
       await page.waitForFunction(() => location.hash === "#/im/con_bot", undefined, { timeout: 3000 })
@@ -199,6 +212,9 @@ try {
       await page.waitForFunction(() => location.hash === "#/im/con_me")
       await page.locator('[data-conversation-row="chan:sp_dm"]').waitFor()
       assert.equal(lists.at(-1), "con_me")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_dm"] [data-conversation-author="other"]').innerText(), "明天见")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_ops"] [data-conversation-author="me"]').innerText(), "我：我来看下")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_proxy"] [data-conversation-author="steve"]').innerText(), "Steve：已代发确认")
       assert.match(await page.locator('[data-channel-tabs] [aria-current="page"]').innerText(), /飞书 · 我的飞书/)
       // #11: opening a shared group (whose primary connection is con_bot) from con_me's list keeps con_me active
       const listLenBeforeOpen = lists.length
@@ -218,6 +234,7 @@ try {
       await page.waitForFunction(() => location.hash === "#/im")
       await page.locator('[data-conversation-row="chan:sp_off"]').waitFor()
       assert.equal(lists.at(-1), "")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_off"] [data-conversation-author="other"]').innerText(), "断开前留存的消息")
       await page.locator('[data-conversation-row="chan:sp_off"] button').first().click()
       await page.waitForFunction(() => location.hash === "#/c/chan:sp_off")
       await page.locator('[data-msg="cm_off1"]').waitFor()

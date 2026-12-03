@@ -26,7 +26,7 @@ import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { MineButton, useMe } from "@/mine"
 import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
-import { answersOf, canStopHandling, handlingWorthSaying, imTimeline, outStatusText, type ImItem } from "@/thread/channel-record"
+import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, type ImItem } from "@/thread/channel-record"
 import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
 import { Empty, go, SearchField } from "@/ui"
@@ -317,7 +317,9 @@ function ConversationList({ connection, current, backHref, hidden, externalChang
 
 const ConversationRow = memo(function ConversationRow({ r, on, busy, onOpen, onClosed }: { r: ConvRow; on: boolean; busy: boolean; onOpen: () => void; onClosed: (closed: boolean) => void }) {
   const t = useT()
+  const steveName = useShellSelector(() => st.bots.steve?.n ?? "Steve")
   const I = r.dm ? UserIcon : UsersIcon
+  const preview = r.closed ? null : conversationPreview(r, steveName)
   return (
     <div className={cn("group/row flex min-w-0 items-center rounded-lg pr-1.5 transition-colors", on ? "bg-accent" : "hover:bg-accent/60")} data-conversation-row={r.space} aria-current={on ? "true" : undefined}>
       <button type="button" disabled={busy} onClick={onOpen} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-2.5 pr-1 text-left disabled:opacity-60"
@@ -329,7 +331,11 @@ const ConversationRow = memo(function ConversationRow({ r, on, busy, onOpen, onC
             {r.last > 0 && <time className="shrink-0 type-footnote tabular-nums text-tertiary" dateTime={new Date(r.last).toISOString()} data-conversation-last>{tm(r.last)}</time>}
           </span>
           <span className="flex min-w-0 items-center gap-2">
-            <span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{r.closed ? t("thread:conv.rowMetaClosed", { provider: r.provider, kind: kindLabel(r) }) : r.last_text || t("thread:conv.noPreview")}</span>
+            <span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground" data-conversation-author={r.closed ? undefined : r.last_author}>
+              {preview
+                ? <>{preview.sender && <span className="text-foreground/75">{t("thread:conv.senderPrefix", { sender: preview.sender })}</span>}{preview.text}</>
+                : t("thread:conv.rowMetaClosed", { provider: r.provider, kind: kindLabel(r) })}
+            </span>
             {!!r.unread && <Badge tone="info" count={r.unread} aria-label={t("thread:conv.unread", { count: r.unread })} data-conversation-unread={r.unread} />}
           </span>
         </span>
