@@ -1664,7 +1664,7 @@ mod tests {
         k.db()
             .store()
             .write::<_, steve_store::StoreError>(|tx| {
-                for (id, name) in [("mini", "Mac-Mini"), ("mbp", "HOME-MBP")] {
+                for (id, name) in [("mini", "Mac-Mini"), ("mbp", "Studio-Mac")] {
                     let code = format!("code-{id}");
                     steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
                     steve_store::nodes::claim_pairing(
@@ -1693,15 +1693,15 @@ mod tests {
             })
             .unwrap();
 
-        // 1. ST-346 regression: project is bound ONLY to `local`, while model chooses `HOME-MBP`
-        //    and explains "跑在空闲的 HOME-MBP 上". Dispatch MUST refuse (fail closed) with
+        // 1. ST-346 regression: project is bound ONLY to `local`, while model chooses `Studio-Mac`
+        //    and explains "跑在空闲的 Studio-Mac 上". Dispatch MUST refuse (fail closed) with
         //    `project_node_unbound` instead of silently falling back to `local`.
         let item1 = k
             .core
             .create_item(CreateItem {
                 ws: WS.into(),
                 title: "ST-346 truthful dispatch".into(),
-                goal: "Must not silently fall back from unbound HOME-MBP to local".into(),
+                goal: "Must not silently fall back from unbound Studio-Mac to local".into(),
                 project: Some(Some(proj.id.clone())),
                 ..Default::default()
             })
@@ -1713,7 +1713,7 @@ mod tests {
             .unwrap()
             .expect("claimed job1");
         k.gw.set(|_, _| {
-            Ok(r#"{"bot":"review","node":"HOME-MBP","why":"这次跑在空闲的 HOME-MBP 上"}"#.into())
+            Ok(r#"{"bot":"review","node":"Studio-Mac","why":"这次跑在空闲的 Studio-Mac 上"}"#.into())
         });
         k.core.run_dispatch_job(job1).await;
         let item1_after = k.db().item(&item1.id).unwrap().unwrap();
@@ -1784,7 +1784,7 @@ mod tests {
             .unwrap();
         assert!(tags2.is_empty());
 
-        // 3. Once `mbp` is actively bound to the project, model choosing display name `HOME-MBP`
+        // 3. Once `mbp` is actively bound to the project, model choosing display name `Studio-Mac`
         //    + valid `gpu` tag succeeds, pins `required_node = Some("mbp")`, and records the node.
         k.db()
             .store()
@@ -1815,8 +1815,8 @@ mod tests {
             .core
             .create_item(CreateItem {
                 ws: WS.into(),
-                title: "Valid HOME-MBP choice".into(),
-                goal: "Run on HOME-MBP once bound".into(),
+                title: "Valid Studio-Mac choice".into(),
+                goal: "Run on Studio-Mac once bound".into(),
                 project: Some(Some(proj.id.clone())),
                 ..Default::default()
             })
@@ -1829,7 +1829,7 @@ mod tests {
             .expect("claimed job3");
         k.gw.set(|_, _| {
             Ok(
-                r#"{"bot":"review","node":"HOME-MBP","node_tags":["gpu"],"why":"跑在 HOME-MBP"}"#
+                r#"{"bot":"review","node":"Studio-Mac","node_tags":["gpu"],"why":"跑在 Studio-Mac"}"#
                     .into(),
             )
         });
@@ -1846,7 +1846,7 @@ mod tests {
             Some("mbp"),
             "explicit model node selection must pin required_node so execution matches why"
         );
-        assert_eq!(init3.explanation.why.as_deref(), Some("跑在 HOME-MBP"));
+        assert_eq!(init3.explanation.why.as_deref(), Some("跑在 Studio-Mac"));
         let tags3 = k
             .db()
             .store()
@@ -1940,7 +1940,7 @@ mod tests {
                     "code-mbp",
                     &steve_store::nodes::NewNode {
                         node_id: "mbp",
-                        name: "HOME-MBP",
+                        name: "Studio-Mac",
                         pubkey: &[0u8; 32],
                         fingerprint: "mbp",
                     },
@@ -2021,7 +2021,7 @@ mod tests {
                     "code-mbp",
                     &steve_store::nodes::NewNode {
                         node_id: "mbp",
-                        name: "HOME-MBP",
+                        name: "Studio-Mac",
                         pubkey: &[0u8; 32],
                         fingerprint: "mbp",
                     },
@@ -2061,7 +2061,7 @@ mod tests {
             .unwrap()
             .expect("claimed job");
         k.gw.set(|_, _| {
-            Ok(r#"{"bot":"review","node":"HOME-MBP","why":"try overriding pinned node"}"#.into())
+            Ok(r#"{"bot":"review","node":"Studio-Mac","why":"try overriding pinned node"}"#.into())
         });
         k.core.run_dispatch_job(job).await;
 
