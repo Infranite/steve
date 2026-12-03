@@ -84,6 +84,7 @@
   "knowledge.memory.source_not_memory": "This source is not a memory folder and cannot be written to",
   "knowledge.memory.write_mode_refused": "Read-only sources cannot be modified",
   "knowledge.proposal.already_handled": "This proposal has already been handled",
+  "knowledge.proposal.file_changed": "This memory file changed on disk and no longer matches the proposal",
   "knowledge.proposal.skill_target": "Cross-repo skill guideline (SKILL.md)",
   "knowledge.record.entry": "Knowledge entry",
   "knowledge.record.memory": "Long-term memory",

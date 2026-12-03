@@ -2182,7 +2182,20 @@ pub fn apply_proposed_revision(
     let existing_raw = read_memory_file_from_disk(&src, &rev.rel_path)?;
     let (subject_type, subject_id) = infer_subject(&rev.rel_path, &FrontMatter::default());
     let updated_md = if rev.reason == REASON_MIGRATE_SPLIT_RULES_PREFS {
-        rev.after_block.clone()
+        match existing_raw.as_deref() {
+            Some(cur) if cur == rev.before_block => rev.after_block.clone(),
+            Some(cur) => {
+                let entries = MemoryEntries(tx).active_by_source_path(&src.id, &rev.rel_path)?;
+                split_rules_and_preferences_markdown(cur, &entries).ok_or_else(|| {
+                    ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed"))
+                })?
+            }
+            None => {
+                return Err(ApiError::conflict(steve_i18n::t!(
+                    "knowledge.proposal.file_changed"
+                )));
+            }
+        }
     } else if rev.op == RevisionOp::OverviewRefresh {
         render_replace_overview(existing_raw.as_deref().unwrap_or(""), &rev.after_block)
     } else {

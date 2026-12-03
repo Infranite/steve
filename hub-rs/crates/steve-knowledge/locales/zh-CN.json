@@ -84,6 +84,7 @@
   "knowledge.memory.source_not_memory": "该来源不是记忆目录，无法写入记忆",
   "knowledge.memory.write_mode_refused": "只读来源不允许写入",
   "knowledge.proposal.already_handled": "这条提议已经处理过了",
+  "knowledge.proposal.file_changed": "这份记忆文件在磁盘上已被修改，与提议不再一致",
   "knowledge.proposal.skill_target": "通用技能方法（SKILL.md）",
   "knowledge.record.entry": "知识条目",
   "knowledge.record.memory": "长期记忆",

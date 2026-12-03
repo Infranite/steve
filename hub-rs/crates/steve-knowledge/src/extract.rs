@@ -253,18 +253,14 @@ impl Names {
     }
 
     fn prompt_lines(&self, source_text: &str) -> String {
-        let src_lower = source_text.to_lowercase();
+        let haystack = collapse_ws_lower(source_text);
         let mut matched: Vec<usize> = Vec::new();
         let mut rest: Vec<usize> = Vec::new();
         for (idx, (name, _, obj, _)) in self.entries.iter().enumerate() {
-            let name_lc = name.trim().to_lowercase();
-            let direct_hit = name_lc.chars().count() >= 2 && src_lower.contains(name_lc.as_str());
+            let direct_hit = entity_mentioned_in_normalized(&haystack, name);
             let alias_hit = !direct_hit
                 && self.keys.iter().any(|(k, r, _)| {
-                    r == obj
-                        && k != "me"
-                        && k.chars().count() >= 2
-                        && src_lower.contains(k.as_str())
+                    r == obj && k != "me" && entity_mentioned_in_normalized(&haystack, k)
                 });
             if direct_hit || alias_hit {
                 matched.push(idx);
@@ -549,16 +545,9 @@ const MIN_UNRESOLVED_ASCII_CHARS: usize = 3;
 const TAG_ITEM_GOAL: &str = "[ITEM_GOAL]";
 const TAG_OWNER_PREFIX: &str = "[OWNER_";
 
-/// Deterministic boundary-aware check verifying that an unresolved open-world entity `name`
-/// genuinely appears in `source`:
-/// - Non-ASCII / CJK names require at least [`MIN_UNRESOLVED_CJK_CHARS`] alphanumeric characters
-///   (rejecting single-character collisions such as `"会"` inside `"会议"`).
-/// - Pure-ASCII names require at least [`MIN_UNRESOLVED_ASCII_CHARS`] alphanumeric characters AND
-///   ASCII-alphanumeric word boundaries on any ASCII-alphanumeric start/end (rejecting `"ai"`
-///   inside `"container"`).
-pub(crate) fn entity_mentioned_with_boundary(source: &str, name: &str) -> bool {
+fn entity_mentioned_in_normalized(haystack: &str, name: &str) -> bool {
     let needle = collapse_ws_lower(name);
-    if needle.is_empty() {
+    if needle.is_empty() || haystack.is_empty() {
         return false;
     }
     let has_non_ascii_alnum = needle.chars().any(|c| !c.is_ascii() && c.is_alphanumeric());
@@ -571,10 +560,6 @@ pub(crate) fn entity_mentioned_with_boundary(source: &str, name: &str) -> bool {
         return false;
     }
 
-    let haystack = collapse_ws_lower(source);
-    if haystack.is_empty() {
-        return false;
-    }
     let first_is_ascii_alnum = needle
         .chars()
         .next()
@@ -605,6 +590,18 @@ pub(crate) fn entity_mentioned_with_boundary(source: &str, name: &str) -> bool {
         offset = start + step;
     }
     false
+}
+
+/// Deterministic boundary-aware check verifying that an unresolved open-world entity `name`
+/// genuinely appears in `source`:
+/// - Non-ASCII / CJK names require at least [`MIN_UNRESOLVED_CJK_CHARS`] alphanumeric characters
+///   (rejecting single-character collisions such as `"会"` inside `"会议"`).
+/// - Pure-ASCII names require at least [`MIN_UNRESOLVED_ASCII_CHARS`] alphanumeric characters AND
+///   ASCII-alphanumeric word boundaries on any ASCII-alphanumeric start/end (rejecting `"ai"`
+///   inside `"container"`).
+pub(crate) fn entity_mentioned_with_boundary(source: &str, name: &str) -> bool {
+    let haystack = collapse_ws_lower(source);
+    entity_mentioned_in_normalized(&haystack, name)
 }
 
 fn strip_exact_tag<'a>(line: &'a str, tag: &str) -> &'a str {
@@ -1731,5 +1728,34 @@ Also Sarah Chen is now VP of Procurement at Acme.
             check(&pref, item_src, Task::default(), &[]),
             Err(Dropped::AgentSummaryNotOwner)
         );
+    }
+
+    #[test]
+    fn prompt_lines_uses_word_boundaries_instead_of_substrings() {
+        let mut entries = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..MAX_NAMES {
+            let name = format!("Filler Person {i:02}");
+            let obj = ObjRef::new("party", &format!("ct_fill_{i:02}"));
+            keys.push((name.to_lowercase(), obj.clone(), EntityKind::Person));
+            entries.push((name, "person", obj, EntityKind::Person));
+        }
+        for (id, name) in [("ct_ai", "Ai"), ("ct_bob", "Bob"), ("ct_lin", "林思远")] {
+            let obj = ObjRef::new("party", id);
+            keys.push((name.to_lowercase(), obj.clone(), EntityKind::Person));
+            entries.push((name.into(), "person", obj, EntityKind::Person));
+        }
+        let names = Names { entries, keys };
+
+        // Substrings "ai" in "container" and "bob" in "kabob" must NOT boost those contacts into
+        // the top MAX_NAMES, while an actual mention of "林思远" MUST be boosted.
+        let lines = names.prompt_lines("Check the container and kabob order with 林思远.");
+        assert!(lines.contains("- 林思远 (person)"), "{lines}");
+        assert!(!lines.contains("- Ai (person)"), "{lines}");
+        assert!(!lines.contains("- Bob (person)"), "{lines}");
+
+        // Exact word-bounded mention of "Bob" MUST boost Bob into the top MAX_NAMES.
+        let lines_bob = names.prompt_lines("Please ask Bob to review the PR.");
+        assert!(lines_bob.contains("- Bob (person)"), "{lines_bob}");
     }
 }

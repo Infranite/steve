@@ -4614,3 +4614,231 @@ fn gate_s2_and_s3_auto_ceiling_and_diagnostics_viewer_isolation() {
     assert_eq!(diag_svc.revisions_proposed, 0);
     assert_eq!(diag_svc.tombstones, 0);
 }
+
+#[test]
+fn gate_r2_s1_propose_split_approval_preserves_post_proposal_disk_edits_and_conflicts_if_already_split()
+ {
+    let e = setup();
+    let now = e.env.modules.clock.now();
+
+    // Case A: Owner edits me.md after split proposal is created, while legacy section still exists.
+    let prop_dir_a = e.home.join("r2_s1_propose_a");
+    fs::create_dir_all(&prop_dir_a).unwrap();
+    let me_a = prop_dir_a.join("me.md");
+    let legacy_a = "\
+---
+subject_type: me
+subject_id: me
+---
+
+# Me
+
+## Rules & Preferences
+
+- Always write concise status notes ^r2s1-rule
+- Prefer dark terminal themes ^r2s1-pref
+";
+    fs::write(&me_a, legacy_a).unwrap();
+
+    let src_a = e
+        .env
+        .store()
+        .write(|tx| {
+            let sid = steve_store::uid("ks");
+            Documents(tx).insert_source(
+                &sid,
+                WS,
+                "folder",
+                "R2 S1 Propose A",
+                &json!({ "path": prop_dir_a.to_string_lossy(), "include": ["**/*.md"] }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::Propose,
+                ME,
+                now,
+            )?;
+            let doc_id = steve_store::uid("kd");
+            Documents(tx).insert_doc(
+                WS,
+                &steve_store::knowledge::NewDoc {
+                    id: doc_id.clone(),
+                    source_id: sid.clone(),
+                    r#ref: "me.md".into(),
+                    title: "Me".into(),
+                    mime: "text/markdown".into(),
+                    size: legacy_a.len() as i64,
+                    mtime: Some(now),
+                    created_by: ME.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            for (text, oid, kind, line) in [
+                (
+                    "Always write concise status notes",
+                    "^r2s1-rule",
+                    MemoryKind::Rule,
+                    10,
+                ),
+                (
+                    "Prefer dark terminal themes",
+                    "^r2s1-pref",
+                    MemoryKind::Preference,
+                    11,
+                ),
+            ] {
+                let sha_t = memory_file::block_sha256(text);
+                let bg = memory_file::bigram_hashes(text);
+                MemoryEntries(tx).insert(&steve_store::knowledge::NewMemoryEntry {
+                    id: None,
+                    workspace_id: WS,
+                    source_id: &sid,
+                    doc_id: Some(&doc_id),
+                    rel_path: "me.md",
+                    block_anchor: oid,
+                    obsidian_id: Some(oid),
+                    heading_path: "Rules & Preferences",
+                    line_start: line,
+                    line_end: line,
+                    content_sha256: &sha_t,
+                    simhash: memory_file::compute_simhash(&bg),
+                    bigram_fingerprint: &memory_file::encode_bigram_fingerprint(&bg),
+                    kind,
+                    subject_type: "me",
+                    subject_id: "me",
+                    scope_hint: "",
+                    confidence_tier: ConfidenceTier::Verified,
+                    origin_class: OriginClass::OwnerFile,
+                    source_tier: SourceTrustTier::Tier1Owner,
+                    episode_count: 1,
+                    correction_count: 0,
+                    has_conflict: false,
+                    level: Level::Reasoning,
+                    visibility: &Visibility::Private,
+                    pinned: false,
+                    status: EntryStatus::Active,
+                    verified_at: Some(now),
+                    created_by: ME,
+                    now,
+                })?;
+            }
+            Ok::<_, steve_modules::ApiError>(sid)
+        })
+        .unwrap();
+
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+    let rev_a = e
+        .env
+        .store()
+        .read(|r| MemoryRevisions(r).list(WS, Some(RevisionStatus::Proposed), 50))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.source_id == src_a && r.reason == memory_file::REASON_MIGRATE_SPLIT_RULES_PREFS)
+        .expect("propose split revision created for src_a");
+
+    // Owner manually edits me.md BEFORE clicking Approve.
+    let owner_edited_a = "\
+---
+subject_type: me
+subject_id: me
+---
+
+# Me
+
+## Rules & Preferences
+
+- Always write concise status notes ^r2s1-rule
+- Prefer dark terminal themes ^r2s1-pref
+- Always verify backup checksums before deleting archives
+
+## Facts & Context
+
+- Owner hand-added note after proposal was generated
+";
+    fs::write(&me_a, owner_edited_a).unwrap();
+
+    e.env
+        .store()
+        .write(|tx| memory_file::apply_proposed_revision(tx, WS, &rev_a.id, ME, now + 10))
+        .unwrap();
+
+    let final_a = fs::read_to_string(&me_a).unwrap();
+    assert!(!final_a.contains("## Rules & Preferences"), "{final_a}");
+    assert!(final_a.contains("## Rules"), "{final_a}");
+    assert!(final_a.contains("## Preferences"), "{final_a}");
+    assert!(
+        final_a.contains("Owner hand-added note after proposal was generated"),
+        "post-proposal owner edit must NOT be overwritten: {final_a}"
+    );
+    assert!(
+        final_a.contains("Always verify backup checksums before deleting archives"),
+        "new bullet added before approval must be preserved: {final_a}"
+    );
+    let entries_a = e
+        .env
+        .store()
+        .read(|r| MemoryEntries(r).active_by_source_path(&src_a, "me.md"))
+        .unwrap();
+    let pref_after = entries_a
+        .iter()
+        .find(|entry| entry.block_anchor == "^r2s1-pref")
+        .expect("preference entry kept after live-recomputed split");
+    assert_eq!(pref_after.kind, MemoryKind::Preference);
+
+    // Case B: Owner manually split/removed legacy section before clicking Approve -> Conflict, no clobber.
+    let prop_dir_b = e.home.join("r2_s1_propose_b");
+    fs::create_dir_all(&prop_dir_b).unwrap();
+    let me_b = prop_dir_b.join("me.md");
+    fs::write(&me_b, legacy_a).unwrap();
+
+    let src_b = e
+        .env
+        .store()
+        .write(|tx| {
+            let sid = steve_store::uid("ks");
+            Documents(tx).insert_source(
+                &sid,
+                WS,
+                "folder",
+                "R2 S1 Propose B",
+                &json!({ "path": prop_dir_b.to_string_lossy(), "include": ["**/*.md"] }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::Propose,
+                ME,
+                now + 20,
+            )?;
+            Ok::<_, steve_modules::ApiError>(sid)
+        })
+        .unwrap();
+
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+    let rev_b = e
+        .env
+        .store()
+        .read(|r| MemoryRevisions(r).list(WS, Some(RevisionStatus::Proposed), 50))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.source_id == src_b && r.reason == memory_file::REASON_MIGRATE_SPLIT_RULES_PREFS)
+        .expect("propose split revision created for src_b");
+
+    let manually_migrated = "# Me\n\n## Rules\n\n- Owner already reorganized this file manually\n";
+    fs::write(&me_b, manually_migrated).unwrap();
+
+    let err = e
+        .env
+        .store()
+        .write(|tx| memory_file::apply_proposed_revision(tx, WS, &rev_b.id, ME, now + 30))
+        .unwrap_err();
+    assert!(
+        matches!(err, steve_modules::ApiError::Conflict(_)),
+        "expected Conflict when legacy section is already gone, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&me_b).unwrap(),
+        manually_migrated,
+        "disk file must remain untouched on Conflict"
+    );
+}
