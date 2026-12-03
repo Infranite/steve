@@ -3275,6 +3275,162 @@ cat >/dev/null
     p.stop_all().await;
 }
 
+/// Generous test-only readiness deadline for E2E tests that spawn real Python companion processes
+/// under heavy CI host load (e.g. hosted macOS runners), keeping production
+/// [`companion::COMPANION_READY_WITHIN`] unchanged at 20 s.
+#[cfg(unix)]
+const TEST_COMPANION_READY_WITHIN: Duration = Duration::from_secs(60);
+/// Per-attempt slice while awaiting a child's explicit ready-pipe signal inside `Runner`'s probe
+/// callback. Normal startup still wakes immediately (< 1 ms) via `kqueue`/`epoll`; capping each
+/// slice lets `wait_ready_pid_with` surface early child exits (`Status::Waiting`) within 1 s
+/// instead of waiting out the full [`TEST_COMPANION_READY_WITHIN`] budget.
+#[cfg(unix)]
+const TEST_READY_SIGNAL_STEP: Duration = Duration::from_secs(1);
+
+/// Event-driven Unix FIFO carrying explicit readiness lines from spawned E2E child processes.
+///
+/// The parent opens the FIFO `O_RDWR | O_NONBLOCK | O_CLOEXEC` before spawning any child so:
+/// 1. Child writers opening `O_WRONLY` never block waiting for a reader or hit `ENXIO`.
+/// 2. Holding an `O_RDWR` descriptor in the parent prevents premature EOF across child restarts.
+/// 3. A background reader drains newline-delimited notifications via `AsyncFd` (`kqueue`/`epoll`)
+///    into a `watch` channel instead of polling with fixed-interval `sleep` loops.
+#[cfg(unix)]
+struct ReadyPipeInner {
+    path: PathBuf,
+    tx: tokio::sync::watch::Sender<Vec<String>>,
+    rx: tokio::sync::watch::Receiver<Vec<String>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for ReadyPipeInner {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct ReadyPipe(Arc<ReadyPipeInner>);
+
+#[cfg(unix)]
+impl ReadyPipe {
+    fn create(path: PathBuf) -> Self {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use tokio::io::{Interest, unix::AsyncFd};
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("valid fifo path");
+        // SAFETY: `c_path` is a NUL-terminated path for creating a private 0600 FIFO.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: opening the freshly created FIFO `O_RDWR | O_NONBLOCK | O_CLOEXEC` never blocks.
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(
+            raw >= 0,
+            "open({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `raw` is a valid newly opened descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `owned` is an `OwnedFd` moved into `AsyncFd` and remains open and valid until
+        // the `AsyncFd` itself is dropped.
+        let async_fd = unsafe { AsyncFd::register_with_interest(owned, Interest::READABLE) }
+            .expect("register FIFO AsyncFd");
+        let (tx, rx) = tokio::sync::watch::channel(Vec::<String>::new());
+        let tx_bg = tx.clone();
+        let reader = tokio::spawn(async move {
+            let mut pending = Vec::<u8>::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok(mut guard) = async_fd.readable().await else {
+                    break;
+                };
+                let read_res = guard.try_io(|inner| {
+                    let fd = inner.get_ref().as_raw_fd();
+                    // SAFETY: `fd` is a valid non-blocking owned FIFO descriptor.
+                    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                });
+                match read_res {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        let mut lines = Vec::new();
+                        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                            lines.push(String::from_utf8_lossy(&pending[..pos]).into_owned());
+                            pending.drain(..=pos);
+                        }
+                        if !lines.is_empty() {
+                            tx_bg.send_modify(|seen| seen.extend(lines));
+                        }
+                    }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Err(_)) => break,
+                    Err(_would_block) => continue,
+                }
+            }
+        });
+        Self(Arc::new(ReadyPipeInner {
+            path,
+            tx,
+            rx,
+            reader,
+        }))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    fn clear(&self) {
+        self.0.tx.send_modify(|seen| seen.clear());
+    }
+
+    async fn wait_for(&self, expected: &str, within: Duration) -> Result<(), String> {
+        let mut rx = self.0.rx.clone();
+        let expected_owned = expected.to_owned();
+        tokio::time::timeout(within, async move {
+            loop {
+                {
+                    let seen = rx.borrow_and_update();
+                    if seen.iter().any(|line| line == &expected_owned) {
+                        return Ok(());
+                    }
+                    if let Some(err) = seen.iter().find(|line| line.starts_with("err:")) {
+                        return Err(format!("child reported startup error: {err}"));
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return Err("ready pipe reader closed".into());
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            let seen = self.0.rx.borrow().clone();
+            format!("timed out waiting for ready signal `{expected}` (seen: {seen:?})")
+        })?
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn real_unix_socket_and_ephemeral_http_companion_e2e_with_private_permissions() {
@@ -3294,35 +3450,55 @@ async fn real_unix_socket_and_ephemeral_http_companion_e2e_with_private_permissi
     let owner = who();
     vault.init(&owner.ws, &owner.me).unwrap();
 
-    // Real AF_UNIX socket listener in Python (exits cleanly when stdin hits EOF or SIGTERM).
-    let unix_comp = br#"#!/bin/sh
+    let signals_dir = tempfile::tempdir().unwrap();
+    let ready = ReadyPipe::create(signals_dir.path().join("ready.fifo"));
+
+    // Real AF_UNIX socket listener in Python that explicitly signals readiness over `ReadyPipe`
+    // immediately after `bind()` + `listen()` (exits cleanly when stdin hits EOF or SIGTERM).
+    let unix_comp = format!(
+        r#"#!/bin/sh
+export STEVE_TEST_READY_PIPE="{pipe}"
 exec python3 -c '
 import os, select, socket, sys
-sock_path = os.environ["STEVE_COMPANION_LISTEN"]
-open(os.environ["STEVE_COMPANION_CONFIG"], "rb").read()
-open(os.environ["STEVE_COMPANION_TOKEN_FILE"], "rb").read()
+ready_pipe = os.environ["STEVE_TEST_READY_PIPE"]
+def notify(line):
+    fd = os.open(ready_pipe, os.O_WRONLY)
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
 try:
-    os.unlink(sock_path)
-except FileNotFoundError:
-    pass
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path)
-s.listen(8)
-s.setblocking(False)
-while True:
-    r, _, _ = select.select([s, sys.stdin], [], [], 1.0)
-    if s in r:
-        try:
-            conn, _ = s.accept()
-            conn.close()
-        except OSError:
-            pass
-    if sys.stdin in r:
-        if not os.read(sys.stdin.fileno(), 1):
-            break
-s.close()
+    sock_path = os.environ["STEVE_COMPANION_LISTEN"]
+    open(os.environ["STEVE_COMPANION_CONFIG"], "rb").read()
+    open(os.environ["STEVE_COMPANION_TOKEN_FILE"], "rb").read()
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(sock_path)
+    s.listen(8)
+    s.setblocking(False)
+    notify(f"unix:{{sock_path}}")
+    while True:
+        r, _, _ = select.select([s, sys.stdin], [], [], 1.0)
+        if s in r:
+            try:
+                conn, _ = s.accept()
+                conn.close()
+            except OSError:
+                pass
+        if sys.stdin in r:
+            if not os.read(sys.stdin.fileno(), 1):
+                break
+    s.close()
+except Exception as exc:
+    notify(f"err:{{exc}}")
+    raise
 '
-"#;
+"#,
+        pipe = ready.path().display()
+    );
     let unix_lib = companion_library(
         home.path(),
         "realunixlib",
@@ -3330,11 +3506,44 @@ s.close()
         "shared",
         json!({"kind": "unix_socket", "socket": "gateway.sock"}),
         json!([]),
-        &[("0.1.0", b"#!/bin/sh\ncat >/dev/null\n", unix_comp)],
+        &[(
+            "0.1.0",
+            b"#!/bin/sh\ncat >/dev/null\n",
+            unix_comp.as_bytes(),
+        )],
     );
 
-    // REAL Runner::default() — real UnixStream::connect and real HTTP GET /healthz!
-    let p = Plugins::new(&deep_home, Some("off".into()), store.clone(), vault.clone()).unwrap();
+    // Wait deterministically for each child's explicit ready-pipe signal, then verify with the
+    // REAL production probe (`run::probe_once`: real `UnixStream::connect` and HTTP `GET /healthz`).
+    let ready_for_probe = ready.clone();
+    let runner = Runner::with_probe(Arc::new(move |probe| {
+        let probe = probe.clone();
+        let ready = ready_for_probe.clone();
+        Box::pin(async move {
+            let expected = match &probe {
+                run::ReadinessProbe::UnixSocket(path) => format!("unix:{}", path.display()),
+                run::ReadinessProbe::Http { port, .. } => format!("http:127.0.0.1:{port}"),
+                run::ReadinessProbe::TcpPort(port) => format!("tcp:127.0.0.1:{port}"),
+            };
+            if ready
+                .wait_for(&expected, TEST_READY_SIGNAL_STEP)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            run::probe_once(&probe).await
+        })
+    }));
+    let p = Plugins::new_with_runner_and_companion_ready_within(
+        &deep_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        runner,
+        TEST_COMPANION_READY_WITHIN,
+    )
+    .unwrap();
     p.add_store(&owner, unix_lib.to_str().unwrap(), None)
         .await
         .unwrap();
@@ -3384,38 +3593,75 @@ s.close()
         "stale unix socket must be unlinked on uninstall"
     );
 
-    // Real ephemeral HTTP /healthz companion + dynamic STEVE_PLUGIN_COMPANION_ENDPOINT
-    let capture = tempfile::tempdir().unwrap();
-    let ep_cap = capture.path().join("plug_ep.txt");
-    let http_comp = br#"#!/bin/sh
+    // Real ephemeral HTTP /healthz companion using raw TCP socket + select (avoids Python
+    // `http.server.HTTPServer.server_bind()` calling `socket.getfqdn("127.0.0.1")`, which can
+    // stall in macOS mDNS/reverse-DNS lookups on loaded runners) + explicit ready-pipe signal.
+    ready.clear();
+    let http_comp = format!(
+        r#"#!/bin/sh
+export STEVE_TEST_READY_PIPE="{pipe}"
 exec python3 -c '
-import http.server, os, sys, threading
-host, port = os.environ["STEVE_COMPANION_LISTEN"].rsplit(":", 1)
-open(os.environ["STEVE_COMPANION_CONFIG"], "rb").read()
-open(os.environ["STEVE_COMPANION_TOKEN_FILE"], "rb").read()
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200 if self.path == "/healthz" else 404)
-        self.end_headers()
-    def log_message(self, *args):
-        pass
-srv = http.server.HTTPServer((host, int(port)), H)
-def watch():
-    sys.stdin.read()
-    srv.shutdown()
-threading.Thread(target=watch, daemon=True).start()
-srv.serve_forever()
+import os, select, socket, sys
+ready_pipe = os.environ["STEVE_TEST_READY_PIPE"]
+def notify(line):
+    fd = os.open(ready_pipe, os.O_WRONLY)
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
+try:
+    host, port = os.environ["STEVE_COMPANION_LISTEN"].rsplit(":", 1)
+    open(os.environ["STEVE_COMPANION_CONFIG"], "rb").read()
+    open(os.environ["STEVE_COMPANION_TOKEN_FILE"], "rb").read()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, int(port)))
+    s.listen(8)
+    s.setblocking(False)
+    notify(f"http:{{host}}:{{port}}")
+    while True:
+        r, _, _ = select.select([s, sys.stdin], [], [], 1.0)
+        if s in r:
+            try:
+                conn, _ = s.accept()
+                try:
+                    conn.settimeout(2.0)
+                    req = b""
+                    while b"\r\n\r\n" not in req and len(req) < 4096:
+                        chunk = conn.recv(1024)
+                        if not chunk:
+                            break
+                        req += chunk
+                    first = req.split(b"\r\n", 1)[0]
+                    if first.startswith(b"GET /healthz "):
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    else:
+                        conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+        if sys.stdin in r:
+            if not os.read(sys.stdin.fileno(), 1):
+                break
+    s.close()
+except Exception as exc:
+    notify(f"err:{{exc}}")
+    raise
 '
-"#;
+"#,
+        pipe = ready.path().display()
+    );
     let http_plug = format!(
         r#"#!/bin/sh
-printf '%s' "$STEVE_PLUGIN_COMPANION_ENDPOINT" > "{cap}"
+set -eu
 cat "$STEVE_PLUGIN_CONFIG" >/dev/null
 cat "$STEVE_PLUGIN_TOKEN_FILE" >/dev/null
 cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE" >/dev/null
+printf 'plugin:%s\n' "$STEVE_PLUGIN_COMPANION_ENDPOINT" > "{pipe}"
 exec cat >/dev/null
 "#,
-        cap = ep_cap.display()
+        pipe = ready.path().display()
     );
     let http_lib = companion_library(
         home.path(),
@@ -3424,7 +3670,7 @@ exec cat >/dev/null
         "shared",
         json!({"kind": "http", "path": "/healthz"}),
         json!([]),
-        &[("0.1.0", http_plug.as_bytes(), http_comp)],
+        &[("0.1.0", http_plug.as_bytes(), http_comp.as_bytes())],
     );
     p.add_store(&owner, http_lib.to_str().unwrap(), None)
         .await
@@ -3450,7 +3696,7 @@ exec cat >/dev/null
         "{disk}"
     );
 
-    // Start a dependent plugin instance and verify it receives ep1
+    // Start a dependent plugin instance and wait deterministically on its ready-pipe notification.
     let inst_item = vault
         .create_credential(
             &owner.ws,
@@ -3482,29 +3728,24 @@ exec cat >/dev/null
     )
     .unwrap();
     p.0.runner.ensure(p.spec(&inst));
-    for _ in 0..80 {
-        if std::fs::read_to_string(&ep_cap).is_ok_and(|s| s == ep1) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(std::fs::read_to_string(&ep_cap).unwrap(), ep1);
+    ready
+        .wait_for(&format!("plugin:{ep1}"), TEST_COMPANION_READY_WITHIN)
+        .await
+        .unwrap();
 
-    // Reconfigure restarts companion onto a fresh ephemeral port and dependent plugin dynamically
-    // receives the NEW endpoint via Spec.extra_env!
+    // Clear prior signals before reconfigure so both the restarted companion and restarted
+    // dependent plugin must emit fresh readiness notifications (even if the OS reuses a port).
+    ready.clear();
     let r2 = p
         .configure_companion(&owner, "realhttplib", "httpbridge", BTreeMap::new())
         .await
         .unwrap();
     let ep2 = r2["endpoint"].as_str().unwrap().to_owned();
     assert!(ep2.starts_with("http://127.0.0.1:"), "{ep2}");
-    for _ in 0..80 {
-        if std::fs::read_to_string(&ep_cap).is_ok_and(|s| s == ep2) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(std::fs::read_to_string(&ep_cap).unwrap(), ep2);
+    ready
+        .wait_for(&format!("plugin:{ep2}"), TEST_COMPANION_READY_WITHIN)
+        .await
+        .unwrap();
 
     p.stop_all().await;
 }

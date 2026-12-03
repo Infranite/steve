@@ -23,6 +23,9 @@ pub(crate) const COMPANION_START_SECRET_PURPOSE: &str = "plugin.companion.start"
 /// Purpose recorded in the Vault secret-use log when injecting the companion token into a plugin.
 pub(crate) const PLUGIN_COMPANION_SECRET_PURPOSE: &str = "plugin.companion.connect";
 /// How long a companion daemon gets to pass its readiness probe on start or reconfigure.
+/// Matches `READY_WITHIN` / `UPGRADE_READY_WITHIN` (20 s): gives compiled companions ample margin
+/// on slower disks to read `/dev/fd/3..4` secret pipes and bind their local listener, while still
+/// bounding synchronous owner-initiated HTTP configure/connect calls well inside client timeouts.
 pub(crate) const COMPANION_READY_WITHIN: Duration = Duration::from_secs(20);
 /// State file persisted inside each companion daemon directory (`daemon.json`).
 pub(crate) const COMPANION_STATE_FILE: &str = "daemon.json";
