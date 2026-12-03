@@ -1870,8 +1870,14 @@ impl CoreDomain {
     ) -> BResult<Obj> {
         if let steve_core::DecisionCommand::Resolve { ref choice, .. } = command {
             self.core
-                .git_before_decision_async(&caller.ws, &id, revision, choice)
-                .await;
+                .git_before_decision_async(
+                    steve_core::DecisionGitCaller::User(&caller),
+                    &id,
+                    revision,
+                    choice,
+                )
+                .await
+                .map_err(cerr)?;
         }
         let core = self.core.clone();
         to_obj(

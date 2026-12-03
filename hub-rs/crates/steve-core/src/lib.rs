@@ -67,6 +67,7 @@ pub use context_handoff::{
 };
 pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
+pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
     CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
     compose_fenced_goal, design_pending, split_goal_trust, supports_inline_untrusted_fences,

@@ -26,6 +26,48 @@ use crate::repo::Item;
 use crate::util::now;
 use crate::{Core, Tx, detach};
 
+/// Caller identity for [`Core::git_before_decision_async`], explicitly separating interactive
+/// callers from the system delegated-approval worker (`DELEGATED_APPROVAL_ACTOR`) so permission
+/// and policy gates fail closed before any Node git RPC runs.
+#[derive(Debug, Clone, Copy)]
+pub enum DecisionGitCaller<'a> {
+    /// Interactive caller settling a decision through `Core::decision_command`.
+    User(&'a steve_modules::Caller),
+    /// System delegated-approval worker (`DELEGATED_APPROVAL_ACTOR`) settling an eligible
+    /// decision category through `Core::settle_delegated_decision`.
+    Delegated {
+        ws: &'a str,
+        category: steve_types::DelegatedApprovalCategory,
+        confidence_pct: Option<u8>,
+    },
+}
+
+enum OwnedDecisionGitCaller {
+    User(steve_modules::Caller),
+    Delegated {
+        ws: String,
+        category: steve_types::DelegatedApprovalCategory,
+        confidence_pct: Option<u8>,
+    },
+}
+
+impl From<DecisionGitCaller<'_>> for OwnedDecisionGitCaller {
+    fn from(caller: DecisionGitCaller<'_>) -> Self {
+        match caller {
+            DecisionGitCaller::User(c) => Self::User(c.clone()),
+            DecisionGitCaller::Delegated {
+                ws,
+                category,
+                confidence_pct,
+            } => Self::Delegated {
+                ws: ws.to_owned(),
+                category,
+                confidence_pct,
+            },
+        }
+    }
+}
+
 /// How long a remote fetch + rebase on a Node may take before its outcome counts as unknown.
 const REBASE_DEADLINE: Duration = Duration::from_secs(180);
 /// A gathering that has not come back after this is taken for lost.
@@ -504,48 +546,113 @@ impl Core {
         }
     }
 
-    /// Asynchronously gathers fresh git facts for the item attached to open decision `id` in
-    /// workspace `ws` when resolving at `revision` with `choice` decides on the item's result
-    /// (acceptance, release, failure choice). Pre-validates workspace ownership, open status,
-    /// revision, non-module ownership, and choice validity so cross-workspace or stale requests
-    /// never trigger a Node RPC.
+    /// Asynchronously gathers fresh git facts for the item attached to open decision `id` when
+    /// resolving at `revision` with `choice` decides on the item's result (acceptance, release,
+    /// failure choice). Pre-validates caller authorization (including `release_owner` for `release`
+    /// cards and explicit `CandidateClassification`/policy checks for delegated approval), workspace
+    /// ownership, open status, revision, non-module ownership, and choice validity so unauthorized,
+    /// cross-workspace, or stale requests fail closed and never trigger a Node RPC.
     pub async fn git_before_decision_async(
         &self,
-        ws: &str,
+        caller: DecisionGitCaller<'_>,
         id: &str,
         revision: Option<i64>,
         choice: &str,
-    ) {
-        if self.node_git().is_none() {
-            return;
-        }
+    ) -> crate::error::Result<()> {
         let core = self.clone();
-        let ws_owned = ws.to_string();
+        let owned_caller = OwnedDecisionGitCaller::from(caller);
         let id_owned = id.to_string();
         let choice_owned = choice.to_string();
-        let item_id = tokio::task::spawn_blocking(move || {
-            let Ok(Some(d)) = core.store().decision(&id_owned) else {
-                return None;
-            };
-            if d.workspace_id != ws_owned
-                || d.status != steve_types::DecisionStatus::Open
-                || revision.is_some_and(|r| d.revision != r)
-                || core
-                    .modules()
-                    .is_some_and(|m| m.registry.handles_decision(&d.subject_type))
-                || crate::orchestrator::validate_decision_choice(&d, &choice_owned).is_err()
-                || !crate::orchestrator::decides_on_result(&d.kind, &d.subject_type, &choice_owned)
-            {
-                return None;
-            }
-            d.item_id
-        })
+        let item_id = tokio::task::spawn_blocking(steve_i18n::carry(
+            move || -> crate::error::Result<Option<String>> {
+                let Some(d) = core.store().decision(&id_owned)? else {
+                    return Ok(None);
+                };
+                match owned_caller {
+                    OwnedDecisionGitCaller::User(caller) => {
+                        if d.workspace_id != caller.ws {
+                            return Ok(None);
+                        }
+                        core.check_decision_caller_permission(&caller, &d)?;
+                        if d.status != steve_types::DecisionStatus::Open
+                            || revision.is_some_and(|r| d.revision != r)
+                            || core
+                                .modules()
+                                .is_some_and(|m| m.registry.handles_decision(&d.subject_type))
+                            || crate::orchestrator::validate_decision_choice(&d, &choice_owned)
+                                .is_err()
+                            || !crate::orchestrator::decides_on_result(
+                                &d.kind,
+                                &d.subject_type,
+                                &choice_owned,
+                            )
+                        {
+                            return Ok(None);
+                        }
+                        Ok(d.item_id)
+                    }
+                    OwnedDecisionGitCaller::Delegated {
+                        ws,
+                        category,
+                        confidence_pct,
+                    } => {
+                        if d.workspace_id != ws
+                            || d.status != steve_types::DecisionStatus::Open
+                            || revision.is_some_and(|r| d.revision != r)
+                        {
+                            return Ok(None);
+                        }
+                        if d.subject_type == "release" {
+                            return Err(crate::error::CoreError::Status(
+                                403,
+                                "only the owner can answer a release approval card".into(),
+                            ));
+                        }
+                        if crate::delegated_approval::classify_decision(&d)
+                            != crate::delegated_approval::CandidateClassification::Eligible(
+                                category,
+                            )
+                        {
+                            return Err(crate::error::CoreError::Status(
+                                400,
+                                format!(
+                                    "unsupported delegated decision: {}/{}",
+                                    d.kind, d.subject_type
+                                ),
+                            ));
+                        }
+                        let active = core.store().store().read(|r| {
+                            steve_store::delegated_approval::is_active_for(
+                                r,
+                                &ws,
+                                category,
+                                confidence_pct,
+                            )
+                        })?;
+                        if !active
+                            || crate::orchestrator::validate_decision_choice(&d, &choice_owned)
+                                .is_err()
+                            || !crate::orchestrator::decides_on_result(
+                                &d.kind,
+                                &d.subject_type,
+                                &choice_owned,
+                            )
+                        {
+                            return Ok(None);
+                        }
+                        Ok(d.item_id)
+                    }
+                }
+            },
+        ))
         .await
-        .ok()
-        .flatten();
-        if let Some(item) = item_id {
+        .map_err(|e| crate::error::CoreError::Msg(format!("git_before_decision task: {e}")))??;
+        if let Some(item) = item_id
+            && self.node_git().is_some()
+        {
             self.git_before_async(&item).await;
         }
+        Ok(())
     }
 
     fn prepare_git_before(&self, item: &str) -> Option<(Arc<dyn NodeGit>, u64, Want, Duration)> {

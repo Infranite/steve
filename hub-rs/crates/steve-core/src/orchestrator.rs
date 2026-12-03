@@ -590,19 +590,14 @@ impl Core {
         self.decision_command_inner(caller, id, revision, command, false)
     }
 
-    fn decision_command_inner(
+    /// Enforces interactive caller authorization for decision commands (fail-closed 403):
+    /// `release` cards require both instance owner and workspace owner (`release_owner`);
+    /// other owner-only cards require workspace owner (`owner`).
+    pub(crate) fn check_decision_caller_permission(
         &self,
         caller: &steve_modules::Caller,
-        id: &str,
-        revision: Option<i64>,
-        command: DecisionCommand,
-        gather_git: bool,
-    ) -> Result<Decision> {
-        let d = self
-            .store()
-            .decision(id)?
-            .filter(|d| d.workspace_id == caller.ws)
-            .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        d: &Decision,
+    ) -> Result<()> {
         if d.subject_type == "release"
             && !self
                 .store()
@@ -631,6 +626,23 @@ impl Core {
                 "only the workspace owner can answer this card".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn decision_command_inner(
+        &self,
+        caller: &steve_modules::Caller,
+        id: &str,
+        revision: Option<i64>,
+        command: DecisionCommand,
+        gather_git: bool,
+    ) -> Result<Decision> {
+        let d = self
+            .store()
+            .decision(id)?
+            .filter(|d| d.workspace_id == caller.ws)
+            .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        self.check_decision_caller_permission(caller, &d)?;
         let revision = revision.unwrap_or(d.revision);
         if d.revision != revision {
             return Err(CoreError::Status(
