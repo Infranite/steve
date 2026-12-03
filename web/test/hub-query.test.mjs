@@ -95,3 +95,36 @@ test("useHubQuery routes Unauthenticated to sign-in without exposing an error st
   assert.equal(h.st.login, "/auth/dev")
   assert.equal(h.emitted, 1)
 })
+
+test("useHubQuery only reads lazy ctx.signal when the fetcher accepts a signal parameter", async () => {
+  const baseQuery = {
+    data: undefined,
+    error: null,
+    isPending: false,
+    dataUpdatedAt: 0,
+    refetch: async () => {},
+  }
+  const ac = new AbortController()
+  let reads = 0
+  const makeCtx = () => {
+    const ctx = {}
+    Object.defineProperty(ctx, "signal", {
+      enumerable: true,
+      get() {
+        reads++
+        return ac.signal
+      },
+    })
+    return ctx
+  }
+
+  const h0 = harness(baseQuery, 1)
+  h0.exports.useHubQuery(["no-signal"], async () => "ok")
+  assert.equal(await h0.lastQueryOpts.queryFn(makeCtx()), "ok")
+  assert.equal(reads, 0)
+
+  const h1 = harness(baseQuery, 1)
+  h1.exports.useHubQuery(["with-signal"], async (signal) => signal)
+  assert.equal(await h1.lastQueryOpts.queryFn(makeCtx()), ac.signal)
+  assert.equal(reads, 1)
+})

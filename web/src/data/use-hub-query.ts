@@ -59,9 +59,10 @@ export function useHubQuery<T>(
 
   const q = useQuery<T, Error>({
     queryKey: fullKey,
-    queryFn: async ({ signal }) => {
+    queryFn: async (ctx) => {
       try {
-        return await fnRef.current(signal)
+        const read = fnRef.current
+        return await (read.length > 0 ? read(ctx.signal) : (read as () => Promise<T>)())
       } catch (e) {
         if (e instanceof Unauthenticated) {
           st.login = e.login ?? "/auth/login"

@@ -137,6 +137,17 @@ export function providerPluginsForPlatform(
   return installedProviderPlugins(view).filter(({ plugin }) => plugin.platform === platformId)
 }
 
+/** Whether any installed provider plugin owns one of the given connection ids. */
+export function pluginsReferenceAnyConnection(
+  view: PluginsView | null | undefined,
+  connectionIds: ReadonlySet<string>,
+): boolean {
+  if (!view || connectionIds.size === 0) return false
+  return installedProviderPlugins(view).some((entry) =>
+    entry.plugin.connections.some((c) => c.connection !== null && connectionIds.has(c.connection)),
+  )
+}
+
 /** Whether a plugin declares a shared companion daemon that must be enabled before connecting. */
 export function isSharedCompanionUnconfigured(plugin: Plugin): boolean {
   const comp = plugin.installed?.companion

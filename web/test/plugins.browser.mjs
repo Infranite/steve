@@ -533,6 +533,11 @@ try {
   /* Owner enables zero-field shared companion from #/integrations, then connects with optional fields left blank */
   {
     const { page, calls } = await openIntegrations({ owner: true, initialConfigured: false })
+    assert.equal(
+      calls.filter((c) => c.method === "GET" && c.path === "/api/plugins").length,
+      1,
+      "overview must fetch /api/plugins once",
+    )
     assert.equal(await page.locator('[data-integrations-plugin-companion="bridge-im"]').count(), 1)
     await page.locator('[data-integrations-plugin-connect="bridge-im"]').click()
     await page.locator('[data-plugin-connect-dialog="companion-required"]').waitFor()
@@ -562,6 +567,7 @@ try {
     /* Leave optional gateway_url / gateway_token blank and submit */
     await connDlg.locator("[data-plugin-connect-submit]").click()
     await page.locator('[data-connection-detail="con_plugin_1"]').waitFor()
+    await page.locator("[data-conn-owner]").waitFor()
     assert.deepEqual(
       calls.find((c) => c.method === "POST" && c.path === "/api/plugins/installed/private-lib/bridge-im/connect"),
       {
@@ -569,6 +575,11 @@ try {
         path: "/api/plugins/installed/private-lib/bridge-im/connect",
         body: { config: {}, identity: "self" },
       },
+    )
+    assert.equal(
+      calls.filter((c) => c.method === "GET" && c.path === "/api/plugins").length,
+      3,
+      "only initial load, companion reload, and connect reload should fetch /api/plugins (not detail route)",
     )
 
     /* Platform-specific provider route surfaces installed plugin for that platform */

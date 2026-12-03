@@ -2,7 +2,7 @@
  * 任务/会议与审批) rather than vendor. Each account connection projects into the domains it actually serves and opens
  * the same single-connection detail page (#/integrations/connections/:id?focus=<domain>).
  * Routes: #/integrations, #/integrations/connections/:id, #/integrations/:provider. */
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import {
   ArrowUpRightIcon,
   CalendarIcon,
@@ -36,6 +36,7 @@ import {
   installedProviderPlugins,
   isSharedCompanionUnconfigured,
   pluginEntryKey,
+  pluginsReferenceAnyConnection,
   providerPluginsForPlatform,
   resolvePluginText,
   summarizeCompanion,
@@ -95,6 +96,7 @@ export const ProviderGlyph = ({ id }: { id: string }) => {
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
 const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
+const PLUGIN_EVENTS = ["connection"] as const
 
 type LiftedDisconnect = { req: DisconnectRequest; afterDone?: () => void }
 type PluginModal =
@@ -104,14 +106,20 @@ type PluginModal =
 /** #/integrations, #/integrations/connections/:id(?focus=...), and #/integrations/:provider */
 export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   const t = useT()
+  const isConnectionDetail = id === "connections" && Boolean(sub)
+  const needsPlugins = !isConnectionDetail
   const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const hasProviderPluginsRef = useRef(false)
   const P = useHubQuery(["integrations", "plugins"], () => pluginsApi.list().catch(() => null), {
-    events: INTEGRATIONS_EVENTS,
+    events: PLUGIN_EVENTS,
+    enabled: needsPlugins,
+    filter: () => hasProviderPluginsRef.current,
   })
   const [leave, setLeave] = useState<LiftedDisconnect | null>(null)
   const [pluginModal, setPluginModal] = useState<PluginModal | null>(null)
   const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
   const pluginsView = P.data ?? null
+  hasProviderPluginsRef.current = installedProviderPlugins(pluginsView).length > 0
   const pluginOwner = Boolean(pluginsView?.owner)
   const modalEntry = pluginModal ? findPluginEntry(pluginsView, pluginModal.storeId, pluginModal.pluginId) : null
 
@@ -126,8 +134,10 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
       onClose={() => setLeave(null)}
       onDone={() => {
         const after = leave.afterDone
+        const leavingIds = new Set(leave.req.leaving.map((l) => l.id))
+        const shouldReloadPlugins = needsPlugins && pluginsReferenceAnyConnection(pluginsView, leavingIds)
         setLeave(null)
-        void Promise.all([L.reload(), P.reload()])
+        void (shouldReloadPlugins ? Promise.all([L.reload(), P.reload()]) : L.reload())
         after?.()
       }}
     />
@@ -205,7 +215,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           connId={connId}
           focus={focus}
           x={L.data}
-          reload={() => void Promise.all([L.reload(), P.reload()])}
+          reload={() => void L.reload()}
           onDisconnect={(req) => setLeave({ req, afterDone: () => go("#/integrations") })}
         />
         {disconnectModal}

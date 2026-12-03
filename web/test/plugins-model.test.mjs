@@ -379,3 +379,40 @@ test("provider plugin discovery, shared companion gating, and optional blank con
     ["chat-gw-plugin"],
   )
 })
+
+test("pluginsReferenceAnyConnection matches only installed provider plugin connection ids", () => {
+  const installedProvider = makePlugin({
+    id: "bridge-im",
+    kind: "provider",
+    installed: { version: "1.0.0", installed: 1, config: [] },
+    connections: [
+      { instance: "inst-1", connection: "con_1", status: { state: "running" } },
+      { instance: "inst-2", connection: null, status: { state: "waiting" } },
+    ],
+  })
+  const uninstalledProvider = makePlugin({
+    id: "old-im",
+    kind: "provider",
+    installed: null,
+    connections: [{ instance: "inst-3", connection: "con_uninstalled", status: { state: "stopped" } }],
+  })
+  const theme = makePlugin({
+    id: "ocean",
+    kind: "theme",
+    installed: { version: "1.0.0", installed: 1, config: [] },
+    connections: [{ instance: "inst-4", connection: "con_theme", status: { state: "running" } }],
+  })
+  const view = {
+    target: "aarch64-apple-darwin",
+    owner: true,
+    stores: [makeStore({ id: "s1", plugins: [installedProvider, uninstalledProvider, theme] })],
+  }
+
+  assert.equal(m.pluginsReferenceAnyConnection(view, new Set(["con_1"])), true)
+  assert.equal(m.pluginsReferenceAnyConnection(view, new Set(["other", "con_1"])), true)
+  assert.equal(m.pluginsReferenceAnyConnection(view, new Set(["other"])), false)
+  assert.equal(m.pluginsReferenceAnyConnection(view, new Set(["con_uninstalled"])), false)
+  assert.equal(m.pluginsReferenceAnyConnection(view, new Set(["con_theme"])), false)
+  assert.equal(m.pluginsReferenceAnyConnection(view, new Set()), false)
+  assert.equal(m.pluginsReferenceAnyConnection(null, new Set(["con_1"])), false)
+})
