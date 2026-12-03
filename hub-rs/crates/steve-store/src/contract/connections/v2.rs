@@ -241,8 +241,8 @@ pub fn update_capabilities(
     Ok(changed > 0)
 }
 
-/// Cleans up orphaned `channel_tenant` handles and `org_domains` on `org_party_id` once the last
-/// workspace connection bound to that enterprise tenant is permanently disconnected.
+/// Cleans up orphaned `channel_tenant` accounts/handles and `org_domains` on `org_party_id` once
+/// the last workspace connection bound to that enterprise tenant is permanently disconnected.
 pub fn cleanup_orphaned_tenant_org(w: &mut W<'_>, ws: &str, org_party_id: &str) -> Result<bool> {
     let still_bound: i64 = w
         .one(
@@ -257,13 +257,18 @@ pub fn cleanup_orphaned_tenant_org(w: &mut W<'_>, ws: &str, org_party_id: &str) 
     if still_bound > 0 {
         return Ok(false);
     }
-    w.exec(
-        Query::delete()
-            .from_table("accounts")
+    let tenant_accounts: Vec<String> = w.all(
+        Query::select()
+            .column("id")
+            .from("accounts")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("party_id").eq(org_party_id))
             .and_where(Expr::col("system_id").eq("channel_tenant")),
+        |row| row.get(0),
     )?;
+    for account_id in tenant_accounts {
+        crate::contract::account_rows::Accounts(w).delete(&account_id)?;
+    }
     w.exec(
         Query::delete()
             .from_table("org_domains")

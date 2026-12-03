@@ -4573,6 +4573,7 @@ mod socket_fallback_tests {
                     auth: "credential".into(),
                     granted_scopes: Vec::new(),
                     caps: vec!["msg.receive".into()],
+                    disabled_caps: Vec::new(),
                     credential_item: Some(cred_item.clone()),
                     status: "ok".into(),
                     health: steve_store::HealthState::default(),

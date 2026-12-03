@@ -291,6 +291,23 @@ enum DeliverError {
     Retryable(String),
 }
 
+/// Canonical namespace prefix for terminal item outbox idempotency keys (`item-term:<task>:<stage>`).
+const TERMINAL_IDEMPOTENCY_PREFIX: &str = "item-term:";
+
+fn terminal_idempotency_key(task_id: &str, stage: TaskStage) -> String {
+    format!("{TERMINAL_IDEMPOTENCY_PREFIX}{task_id}:{}", stage.as_str())
+}
+
+fn is_terminal_idempotency_key(key: &str, task_id: &str) -> bool {
+    let Some(rest) = key.strip_prefix(TERMINAL_IDEMPOTENCY_PREFIX) else {
+        return false;
+    };
+    let Some(stage_str) = rest.strip_prefix(task_id).and_then(|s| s.strip_prefix(':')) else {
+        return false;
+    };
+    matches!(stage_str, "completed" | "failed" | "cancelled")
+}
+
 async fn deliver_one_record(
     store: &Store,
     bound: &BoundDriver,
@@ -299,7 +316,7 @@ async fn deliver_one_record(
 ) -> Result<Option<String>, DeliverError> {
     // Re-verify task binding before delivery: binding must still exist, belong to the same
     // (connection_id, space_id), be Bot LiveTurn mode, and be active (or be the single claimed
-    // terminal notification `item-term:*` while draining).
+    // terminal notification while draining).
     if let Some(task_id) = record.task_id.as_deref() {
         let binding = store
             .read(|r| bindings_repo::get(r, &record.workspace_id, task_id))
@@ -313,8 +330,8 @@ async fn deliver_one_record(
         {
             return Err(DeliverError::Permanent("binding_target_mismatch".into()));
         }
-        let is_claimed_terminal =
-            binding.terminal_delivered && record.idempotency_key.starts_with("item-term:");
+        let is_claimed_terminal = binding.terminal_delivered
+            && is_terminal_idempotency_key(&record.idempotency_key, task_id);
         if !binding.active && !is_claimed_terminal {
             return Err(DeliverError::Permanent("binding_inactive".into()));
         }
@@ -764,7 +781,7 @@ async fn handle_bot_terminal(
         _ => ProactiveNotifyKind::Attention,
     };
     let summary = bounded_summary(&summary_raw);
-    let idem = format!("item-term:{}:{}", binding.task_id, stage.as_str());
+    let idem = terminal_idempotency_key(&binding.task_id, stage);
     let admitted = store.write(|w| {
         let id = steve_store::uid("po");
         outbox_repo::admit(

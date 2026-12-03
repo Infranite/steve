@@ -35,8 +35,42 @@ export type ActorResolveContext = {
   delegatedApprovalName?: string
 }
 
-const SAFE_URL = /^(https?:\/\/|\/(?!\/)|data:image\/)/i
-const CONTROL_OR_SPACE = /[\u0000-\u001f\u007f\s]/
+const PARTY_AVATAR_PREFIX = "/api/parties/"
+const PARTY_AVATAR_SUFFIX = "/avatar"
+
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function isSafeAvatarUrlScheme(value: string): boolean {
+  const low = value.toLowerCase()
+  if (low.startsWith("https://") || low.startsWith("http://") || low.startsWith("data:image/")) {
+    return true
+  }
+  return value.startsWith("/") && !value.startsWith("//")
+}
+
+function isValidPartyAvatarPath(value: string): boolean {
+  if (!value.startsWith(PARTY_AVATAR_PREFIX) || !value.endsWith(PARTY_AVATAR_SUFFIX)) return false
+  const id = value.slice(PARTY_AVATAR_PREFIX.length, value.length - PARTY_AVATAR_SUFFIX.length)
+  if (!id || id === "." || id === "..") return false
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i)
+    const isOk =
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      code === 0x2e ||
+      code === 0x5f ||
+      code === 0x2d
+    if (!isOk) return false
+  }
+  return true
+}
 
 /** Picture URL for an avatar ref: Hub-uploaded file takes precedence over a provider URL. */
 export function avatarSrc(a: unknown): string | undefined {
@@ -45,11 +79,8 @@ export function avatarSrc(a: unknown): string | undefined {
   if (typeof ref.file === "string" && ref.file.trim()) return fileUrl(ref.file.trim())
   if (typeof ref.url === "string") {
     const trimmed = ref.url.trim()
-    if (!trimmed || CONTROL_OR_SPACE.test(trimmed) || !SAFE_URL.test(trimmed)) return undefined
-    if (trimmed.startsWith("/api/parties/")) {
-      const m = /^\/api\/parties\/([A-Za-z0-9._-]+)\/avatar$/.exec(trimmed)
-      if (!m || m[1] === "." || m[1] === "..") return undefined
-    }
+    if (!trimmed || hasControlOrSpace(trimmed) || !isSafeAvatarUrlScheme(trimmed)) return undefined
+    if (trimmed.startsWith(PARTY_AVATAR_PREFIX) && !isValidPartyAvatarPath(trimmed)) return undefined
     return trimmed
   }
   return undefined

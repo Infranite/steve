@@ -970,7 +970,7 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
         name: "bash".into(),
         brief: "cargo test".into(),
         ok: true,
-        kind: "bash".into(),
+        kind: "exec".into(),
         running: true,
         call: Some(1),
         started_at: None,

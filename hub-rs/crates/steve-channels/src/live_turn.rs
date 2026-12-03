@@ -53,65 +53,29 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Deterministic, platform-agnostic classifier mapping Steve tool names and kinds into
-/// [`ToolCategory`]. Plugins map these semantic categories onto native icons/labels.
-pub fn classify_tool_category(name: &str, kind: &str) -> ToolCategory {
-    let n = name.trim().to_ascii_lowercase();
-    let k = kind.trim().to_ascii_lowercase();
-
-    if k.contains("workflow") || n.contains("workflow") {
-        return ToolCategory::Workflow;
+/// Deterministic mapping from Steve's structured tool `kind` (serialized from
+/// `steve-node-api::ToolCategory` or `steve-channel-api::ToolCategory`) into [`ToolCategory`].
+///
+/// Plugins map these semantic categories onto native icons/labels. Unknown or absent structured
+/// kinds fall back cleanly to [`ToolCategory::Other`] without substring guessing on tool names.
+pub fn classify_tool_category(kind: &str) -> ToolCategory {
+    match kind.trim() {
+        "read" => ToolCategory::Read,
+        "write" => ToolCategory::Write,
+        "edit" | "delete" | "move" => ToolCategory::Edit,
+        "search" => ToolCategory::Search,
+        "exec" | "shell" => ToolCategory::Shell,
+        "command" => ToolCategory::Command,
+        "fetch" | "web" => ToolCategory::Web,
+        "send" => ToolCategory::Send,
+        "subtask" | "subagent" => ToolCategory::Subtask,
+        "workflow" => ToolCategory::Workflow,
+        "compaction" => ToolCategory::Compaction,
+        "retry" => ToolCategory::Retry,
+        "hook" => ToolCategory::Hook,
+        "goal" => ToolCategory::Goal,
+        _ => ToolCategory::Other,
     }
-    if k.contains("subagent") || k.contains("subtask") || n.contains("subagent") {
-        return ToolCategory::Subtask;
-    }
-    if k.contains("compact") || n.contains("compact") {
-        return ToolCategory::Compaction;
-    }
-    if k.contains("retry") || n.contains("retry") {
-        return ToolCategory::Retry;
-    }
-    if k.contains("hook") || n.contains("hook") {
-        return ToolCategory::Hook;
-    }
-    if k.contains("goal") || n.contains("goal") {
-        return ToolCategory::Goal;
-    }
-    if n.contains("reply") || n.contains("send") || n.contains("notify") || n.contains("post") {
-        return ToolCategory::Send;
-    }
-    if n.contains("bash")
-        || n.contains("shell")
-        || n.contains("exec")
-        || n.contains("run_command")
-        || n.contains("terminal")
-        || k == "shell"
-        || k == "command"
-    {
-        return ToolCategory::Shell;
-    }
-    if n.contains("read") || n.contains("view") || n.contains("cat") || n.contains("get_file") {
-        return ToolCategory::Read;
-    }
-    if n.contains("edit") || n.contains("patch") || n.contains("replace") || n.contains("diff") {
-        return ToolCategory::Edit;
-    }
-    if n.contains("write") || n.contains("create_file") || n.contains("save") {
-        return ToolCategory::Write;
-    }
-    if n.contains("search")
-        || n.contains("grep")
-        || n.contains("find")
-        || n.contains("glob")
-        || n.contains("lookup")
-        || n.contains("query")
-    {
-        return ToolCategory::Search;
-    }
-    if n.contains("web") || n.contains("http") || n.contains("fetch") || n.contains("browse") {
-        return ToolCategory::Web;
-    }
-    ToolCategory::Other
 }
 
 /// Space-level placement policy for Bot live turns.
@@ -2205,7 +2169,7 @@ fn translate_work_live_event(turn: &ActiveTurn, live: &WorkLiveEvent) -> Vec<Tur
                 if is_new {
                     out.push(TurnEvent::ActivityStarted {
                         activity_id,
-                        category: classify_tool_category(name, kind),
+                        category: classify_tool_category(kind),
                         name: name.clone(),
                         detail: detail_text,
                     });
@@ -2219,7 +2183,7 @@ fn translate_work_live_event(turn: &ActiveTurn, live: &WorkLiveEvent) -> Vec<Tur
                 if is_new {
                     out.push(TurnEvent::ActivityStarted {
                         activity_id: activity_id.clone(),
-                        category: classify_tool_category(name, kind),
+                        category: classify_tool_category(kind),
                         name: name.clone(),
                         detail: None,
                     });

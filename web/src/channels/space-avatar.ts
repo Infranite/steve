@@ -6,11 +6,31 @@ export const MAX_SPACE_AVATAR_URL_CHARS = 2048
 
 const SPACE_AVATAR_PREFIX = "/api/spaces/"
 const SPACE_AVATAR_SUFFIX = "/avatar"
-const SPACE_AVATAR_API_RE = /^\/api\/spaces\/[A-Za-z0-9._-]+\/avatar$/
 const PARTY_AVATAR_PREFIX = "/api/parties/"
 const PARTY_AVATAR_SUFFIX = "/avatar"
-const PARTY_AVATAR_API_RE = /^\/api\/parties\/[A-Za-z0-9._-]+\/avatar$/
-const CONTROL_OR_SPACE_RE = /[\u0000-\u001f\u007f\s]/
+
+/** Exact mirror of Rust's `steve_channel_api::is_valid_path_segment_id` without regexes. */
+function isValidPathSegmentId(segment: string): boolean {
+  if (!segment || segment === "." || segment === "..") return false
+  for (let i = 0; i < segment.length; i++) {
+    const code = segment.charCodeAt(i)
+    const isDigit = code >= 0x30 && code <= 0x39
+    const isUpper = code >= 0x41 && code <= 0x5a
+    const isLower = code >= 0x61 && code <= 0x7a
+    const isPunct = code === 0x2e || code === 0x5f || code === 0x2d // '.', '_', '-'
+    if (!isDigit && !isUpper && !isLower && !isPunct) return false
+  }
+  return true
+}
+
+function parseHubAvatarRoute(raw: unknown, prefix: string, suffix: string): string | undefined {
+  if (typeof raw !== "string") return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_SPACE_AVATAR_URL_CHARS) return undefined
+  if (!trimmed.startsWith(prefix) || !trimmed.endsWith(suffix)) return undefined
+  const segment = trimmed.slice(prefix.length, trimmed.length - suffix.length)
+  return isValidPathSegmentId(segment) ? trimmed : undefined
+}
 
 export type SpaceAvatarCounterpart = {
   account_id?: string
@@ -47,28 +67,12 @@ export type ResolvedSpaceAvatar =
 
 /** Strict allowlist: accepts ONLY same-origin Hub-proxied `/api/spaces/:id/avatar` routes (rejects dot segments). */
 export function safeSpaceAvatarUrl(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > MAX_SPACE_AVATAR_URL_CHARS || CONTROL_OR_SPACE_RE.test(trimmed)) {
-    return undefined
-  }
-  if (!SPACE_AVATAR_API_RE.test(trimmed)) return undefined
-  const spaceId = trimmed.slice(SPACE_AVATAR_PREFIX.length, -SPACE_AVATAR_SUFFIX.length)
-  if (spaceId === "." || spaceId === "..") return undefined
-  return trimmed
+  return parseHubAvatarRoute(raw, SPACE_AVATAR_PREFIX, SPACE_AVATAR_SUFFIX)
 }
 
 /** Strict allowlist: accepts ONLY same-origin Hub-proxied `/api/parties/:id/avatar` routes (rejects dot segments). */
 export function safePartyAvatarUrl(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > MAX_SPACE_AVATAR_URL_CHARS || CONTROL_OR_SPACE_RE.test(trimmed)) {
-    return undefined
-  }
-  if (!PARTY_AVATAR_API_RE.test(trimmed)) return undefined
-  const partyId = trimmed.slice(PARTY_AVATAR_PREFIX.length, -PARTY_AVATAR_SUFFIX.length)
-  if (partyId === "." || partyId === "..") return undefined
-  return trimmed
+  return parseHubAvatarRoute(raw, PARTY_AVATAR_PREFIX, PARTY_AVATAR_SUFFIX)
 }
 
 /** Filters an IM contact/sender avatar to Hub-uploaded `file` or same-origin `/api/parties/:id/avatar` only. */

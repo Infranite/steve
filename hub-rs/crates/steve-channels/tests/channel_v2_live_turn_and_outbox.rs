@@ -250,7 +250,7 @@ async fn bot_live_turn_streams_work_events_without_redundant_trigger_reactions()
                 name: "read_file".to_owned(),
                 brief: "Cargo.toml".to_owned(),
                 ok: true,
-                kind: "file".to_owned(),
+                kind: "read".to_owned(),
                 running: true,
                 call: Some(1),
                 started_at: None,
@@ -276,7 +276,7 @@ async fn bot_live_turn_streams_work_events_without_redundant_trigger_reactions()
                 name: "read_file".to_owned(),
                 brief: "Cargo.toml".to_owned(),
                 ok: true,
-                kind: "file".to_owned(),
+                kind: "read".to_owned(),
                 running: false,
                 call: Some(1),
                 started_at: None,
@@ -476,21 +476,18 @@ async fn bot_placement_matches_dsh_and_supports_auto_thread_for_long_tasks() {
     );
     assert_eq!(group_auto_thread.reply_to, Some(loc));
 
-    // Verify tool category classification is deterministic and platform-agnostic.
+    // Verify tool category mapping relies strictly on structured `kind` (never substring guessing).
+    assert_eq!(classify_tool_category("exec"), ToolCategory::Shell);
+    assert_eq!(classify_tool_category("read"), ToolCategory::Read);
+    assert_eq!(classify_tool_category("edit"), ToolCategory::Edit);
+    assert_eq!(classify_tool_category("delete"), ToolCategory::Edit);
+    assert_eq!(classify_tool_category("search"), ToolCategory::Search);
+    assert_eq!(classify_tool_category("fetch"), ToolCategory::Web);
+    assert_eq!(classify_tool_category("workflow"), ToolCategory::Workflow);
+    assert_eq!(classify_tool_category(""), ToolCategory::Other);
     assert_eq!(
-        classify_tool_category("run_command", ""),
-        ToolCategory::Shell
-    );
-    assert_eq!(classify_tool_category("read_file", ""), ToolCategory::Read);
-    assert_eq!(classify_tool_category("edit_file", ""), ToolCategory::Edit);
-    assert_eq!(
-        classify_tool_category("grep_search", ""),
-        ToolCategory::Search
-    );
-    assert_eq!(classify_tool_category("web_fetch", ""), ToolCategory::Web);
-    assert_eq!(
-        classify_tool_category("custom", "native_workflow"),
-        ToolCategory::Workflow
+        classify_tool_category("custom_unknown"),
+        ToolCategory::Other
     );
 }
 

@@ -128,15 +128,15 @@ test("safeSpaceAvatarUrl enforces strict same-origin Hub proxy allowlist and rej
   assert.equal(safePartyAvatarUrl("//evil.example/a.png"), undefined)
   assert.equal(safePartyAvatarUrl("https://evil.example/a.png"), undefined)
   assert.deepEqual(
-    sameOriginPartyAvatar({ url: "/api/parties/ct_1/avatar", seed: "s1" }),
+    { ...sameOriginPartyAvatar({ url: "/api/parties/ct_1/avatar", seed: "s1" }) },
     { url: "/api/parties/ct_1/avatar", seed: "s1" },
   )
   assert.deepEqual(
-    sameOriginPartyAvatar({ url: "https://evil.example/tracker.png", seed: "s1" }),
+    { ...sameOriginPartyAvatar({ url: "https://evil.example/tracker.png", seed: "s1" }) },
     { seed: "s1" },
   )
   assert.deepEqual(
-    sameOriginPartyAvatar({ file: "f_up", url: "https://evil.example/ignored.png", seed: "s1" }),
+    { ...sameOriginPartyAvatar({ file: "f_up", url: "https://evil.example/ignored.png", seed: "s1" }) },
     { file: "f_up", seed: "s1" },
   )
 })

@@ -393,16 +393,30 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
         res.headers()
             .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("private, no-store")
+        Some("private, max-age=300")
     );
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
         .await
         .expect("png bytes");
     assert_eq!(bytes.as_ref(), SAMPLE_PNG);
 
-    // 5. Fail-closed on SVG/HTML payload even if upstream claims image/svg+xml.
+    // 5. Fail-closed on SVG/HTML payload even if upstream claims image/svg+xml (using a fresh
+    //    uncached asset id so the bounded LRU avatar cache from step 4 is bypassed).
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_spaces::v2::update_presentation_meta(
+                w,
+                WS,
+                &proxied_space,
+                Some("a.c.oc_group_proxy.c3Zn"),
+                None,
+                now + 5,
+            )
+        })
+        .expect("update proxied_space to fresh svg asset id");
     h.driver.seed_media(
-        "a.c.oc_group_proxy.YWJj",
+        "a.c.oc_group_proxy.c3Zn",
         "image/svg+xml",
         b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec(),
     );
