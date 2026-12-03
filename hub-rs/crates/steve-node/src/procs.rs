@@ -46,44 +46,11 @@ fn probe(pgid: i64) -> Probe {
 }
 
 /// The start time of process `pid` (seconds since the epoch, with sub-second precision folded in),
-/// `None` when it does not exist or cannot be read.
+/// `None` when it does not exist or cannot be read. Delegates to `steve_runtime::process::start_time`
+/// so Hub and Node share one kernel identity implementation.
 pub(crate) fn start_time(pid: i64) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid as libc::c_int,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                &mut info as *mut _ as *mut libc::c_void,
-                size,
-            )
-        };
-        if n != size {
-            return None;
-        }
-        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // field 22 of /proc/<pid>/stat, after the command in parentheses
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = &s[s.rfind(')')? + 2..];
-        let ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
-        let boot: u64 = std::fs::read_to_string("/proc/stat")
-            .ok()?
-            .lines()
-            .find_map(|l| l.strip_prefix("btime "))?
-            .parse()
-            .ok()?;
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if hz <= 0 {
-            return None;
-        }
-        boot.checked_mul(hz as u64)?.checked_add(ticks)
-    }
+    let pid = u32::try_from(pid).ok()?;
+    steve_runtime::process::start_time(pid)
 }
 
 /// The recorded group is still the one the Node started: its leader, if alive, began when recorded.

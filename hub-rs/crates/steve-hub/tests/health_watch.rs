@@ -15,15 +15,18 @@ use steve_hub::bus::Bus;
 use steve_hub::config::Config;
 use steve_hub::health_watch::{
     HealthWatch, HealthWatchConfig, HealthWatchDeps, HostInspector, HostVolumeSample,
-    NodeHealthInput, OrphanObservation, RECLAIM_ACTOR_HEALTH_WATCH, ReclaimAttempt,
-    SystemHostInspector, evaluate,
+    NodeHealthInput, OrphanInspectContext, OrphanObservation, RECLAIM_ACTOR_HEALTH_WATCH,
+    ReclaimAttempt, SystemHostInspector, evaluate,
 };
 use steve_runtime::Clock;
+use steve_runtime::process::{
+    OwnedProcessKind, OwnedProcessRecord, OwnedProcessRegistry, OwnedProcessState,
+    OwnedServiceUnit, REHEARSAL_LEASES_SUBDIR, start_time,
+};
 use steve_store::account_rows::NewAccount;
 use steve_store::channel_message_repo::{ingress, outbound};
 use steve_store::channel_spaces;
 use steve_store::health_watch as hw_store;
-use steve_store::health_watch::ClosedItemDir;
 use steve_store::testkit::stats::seed_active_node;
 use steve_store::{
     Accounts, ConnRow, Connections, Contacts, DecisionRows, HealthState, Members, NewParty,
@@ -107,20 +110,10 @@ impl HostInspector for FakeInspector {
     fn inspect_volumes(&self) -> Vec<HostVolumeSample> {
         self.volumes.lock().unwrap().clone()
     }
-    fn inspect_orphans(
-        &self,
-        _managed: &BTreeSet<u32>,
-        _closed_item_dirs: &[ClosedItemDir],
-        _min_age: u64,
-    ) -> Vec<OrphanObservation> {
+    fn inspect_orphans(&self, _ctx: &OrphanInspectContext) -> Vec<OrphanObservation> {
         self.orphans.lock().unwrap().clone()
     }
-    fn reclaim_owned_orphans(
-        &self,
-        _managed: &BTreeSet<u32>,
-        _closed_item_dirs: &[ClosedItemDir],
-        _min_age: u64,
-    ) -> Vec<ReclaimAttempt> {
+    fn reclaim_owned_orphans(&self, _ctx: &OrphanInspectContext) -> Vec<ReclaimAttempt> {
         *self.reclaim_calls.lock().unwrap() += 1;
         let mut guard = self.orphans.lock().unwrap();
         let mut remaining = Vec::new();
@@ -228,8 +221,6 @@ async fn setup_hub(start_ms: i64) -> TestHub {
         cfg: HealthWatchConfig::with_disk(cfg.disk),
         home: cfg.home.clone(),
         data_dir: cfg.data_dir.clone(),
-        worktrees: cfg.worktrees.clone(),
-        scratch: cfg.scratch.clone(),
         hub_version: "0.23.0".into(),
         nodes: w.nodes.clone(),
         plugins: Some(w.domain.plugins.clone()),
@@ -947,6 +938,11 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             detail: "node vite --port 4173".into(),
             pid: Some(41202),
             pgid: Some(41202),
+            leader_started: Some(1_000),
+            record_id: Some("node-sess1-41202".into()),
+            is_rehearsal_lease: false,
+            lease_owner_pid: None,
+            lease_owner_started: None,
             unit_path: None,
             age_secs: 900,
         },
@@ -959,6 +955,11 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             detail: "steve-hub --home /tmp/steve-rehearsal-01".into(),
             pid: Some(41209),
             pgid: Some(41209),
+            leader_started: Some(2_000),
+            record_id: Some("rehearsal-01".into()),
+            is_rehearsal_lease: true,
+            lease_owner_pid: Some(99999),
+            lease_owner_started: Some(1),
             unit_path: None,
             age_secs: 1800,
         },
@@ -971,6 +972,11 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             detail: "io.github.infranite.steve-rehearsal-01.plist".into(),
             pid: None,
             pgid: None,
+            leader_started: None,
+            record_id: Some("rehearsal-01".into()),
+            is_rehearsal_lease: true,
+            lease_owner_pid: Some(99999),
+            lease_owner_started: Some(1),
             unit_path: None,
             age_secs: 3600,
         },
@@ -1056,6 +1062,11 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
         detail: "python3 -m http.server 8099".into(),
         pid: Some(52104),
         pgid: Some(52001),
+        leader_started: None,
+        record_id: None,
+        is_rehearsal_lease: false,
+        lease_owner_pid: None,
+        lease_owner_started: None,
         unit_path: None,
         age_secs: 600,
     }]);
@@ -1145,13 +1156,8 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
         0
     );
 
-    // 4. Real store test for `closed_item_isolated_dirs`: closed worktree is included, open item
-    // worktree and user's main repo outside worktrees/scratch are strictly excluded.
-    let wt_root = hub._home.path().join("steve/worktrees");
-    let sc_root = hub._home.path().join("steve/scratch");
-    let closed_wt = wt_root.join("wt-closed-1").display().to_string();
-    let open_wt = wt_root.join("wt-open-1").display().to_string();
-    let user_repo = hub._home.path().join("user-repo").display().to_string();
+    // 4. Real store test for structured session/item lifecycle lookup (`session_item_lifecycles`
+    // and `closed_item_ids`): only ended sessions belonging to closed/archived items qualify.
     let closed_item = hub
         .store
         .items()
@@ -1178,82 +1184,144 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
         )
         .unwrap()
         .unwrap();
-    let external_closed = hub
+    let s_closed = hub
         .store
-        .items()
-        .create(
-            WS,
-            &steve_store::NewItem {
-                title: "Closed in user repo".into(),
-                phase: Some(steve_types::ItemPhase::Closed),
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: Some(closed_item.id.clone()),
+            harness: "claude".into(),
+            title: "closed-sess".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    hub.store
+        .sessions()
+        .patch(
+            &s_closed.id,
+            &steve_store::SessionPatch {
+                status: Some("ended".into()),
                 ..Default::default()
             },
         )
-        .unwrap()
         .unwrap();
-    for (id, cwd) in [
-        (&closed_item.id, &closed_wt),
-        (&open_item.id, &open_wt),
-        (&external_closed.id, &user_repo),
-    ] {
-        hub.store
-            .items()
-            .patch(
-                id,
-                &steve_store::ItemPatch {
-                    cwd: Some(Some(cwd.clone())),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    let dirs = hub
+    let s_open = hub
         .store
-        .read(|r| {
-            hw_store::closed_item_isolated_dirs(
-                r,
-                &wt_root.display().to_string(),
-                &sc_root.display().to_string(),
-            )
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: Some(open_item.id.clone()),
+            harness: "claude".into(),
+            title: "open-sess".into(),
+            ..Default::default()
         })
         .unwrap();
-    assert_eq!(
-        dirs.len(),
-        1,
-        "only closed isolated worktree must match: {dirs:?}"
-    );
-    assert_eq!(dirs[0].dir_path, closed_wt);
 
-    // 5. Real filesystem safety test: non-rehearsal plists & symlinks are NEVER touched!
+    let lifecycles = hub
+        .store
+        .read(|r| hw_store::session_item_lifecycles(r, &[s_closed.id.clone(), s_open.id.clone()]))
+        .unwrap();
+    assert!(lifecycles[&s_closed.id].session_ended);
+    assert!(lifecycles[&s_closed.id].item_closed);
+    assert_eq!(
+        lifecycles[&s_closed.id].item_id.as_deref(),
+        Some(closed_item.id.as_str())
+    );
+    assert!(!lifecycles[&s_open.id].session_ended);
+    assert!(!lifecycles[&s_open.id].item_closed);
+
+    let closed_set = hub
+        .store
+        .read(|r| hw_store::closed_item_ids(r, &[closed_item.id.clone(), open_item.id.clone()]))
+        .unwrap();
+    assert!(closed_set.contains(&closed_item.id));
+    assert!(!closed_set.contains(&open_item.id));
+
+    // 5. Real filesystem safety test: dead-driver registered rehearsal plist is reclaimed,
+    // unregistered rehearsal plist is notify-only, non-rehearsal plists & symlinks are NEVER touched!
     let agents_dir = tempfile::tempdir().unwrap();
     let keep_prod = agents_dir
         .path()
         .join("io.github.infranite.steve.hub.plist");
-    let rehearsal = agents_dir
+    let rehearsal_leased = agents_dir
         .path()
         .join("io.github.infranite.steve-rehearsal-test99.plist");
+    let rehearsal_unregistered = agents_dir
+        .path()
+        .join("io.github.infranite.steve-rehearsal-unreg.plist");
     let symlink_target = tempfile::NamedTempFile::new().unwrap();
     let evil_symlink = agents_dir
         .path()
         .join("io.github.infranite.steve-rehearsal-symlink.plist");
     std::fs::write(&keep_prod, "prod").unwrap();
-    std::fs::write(&rehearsal, "rehearsal").unwrap();
+    std::fs::write(&rehearsal_leased, "rehearsal").unwrap();
+    std::fs::write(&rehearsal_unregistered, "unregistered").unwrap();
     std::os::unix::fs::symlink(symlink_target.path(), &evil_symlink).unwrap();
+
+    let my_pid = std::process::id();
+    let my_started = start_time(my_pid).unwrap();
+    let lease_reg = OwnedProcessRegistry::new(hub._home.path().join(REHEARSAL_LEASES_SUBDIR));
+    lease_reg
+        .write(&OwnedProcessRecord {
+            record_id: "rehearsal-test99".into(),
+            owner_kind: OwnedProcessKind::UpgradeRehearsal,
+            pgid: 0,
+            leader_pid: 0,
+            leader_started: 0,
+            command_summary: "upgrade-rehearsal:io.github.infranite.steve-rehearsal-test99".into(),
+            state: OwnedProcessState::Active,
+            item_id: None,
+            session_id: None,
+            plugin_id: None,
+            node_incarnation: None,
+            service_unit: Some(OwnedServiceUnit {
+                label: "io.github.infranite.steve-rehearsal-test99".into(),
+                unit_path: rehearsal_leased.to_string_lossy().into_owned(),
+            }),
+            // Dead driver proof (mismatched kernel start_time).
+            lease_owner_pid: Some(my_pid),
+            lease_owner_started: Some(my_started.wrapping_add(1)),
+            created_at: t0 - 600_000,
+        })
+        .unwrap();
 
     let real_inspector = SystemHostInspector::with_scoped_agents_dir(
         hub._home.path().to_path_buf(),
         hub._home.path().to_path_buf(),
         Some(agents_dir.path().to_path_buf()),
     );
-    let found = real_inspector.inspect_orphans(&BTreeSet::new(), &[], 0);
-    assert_eq!(found.len(), 1);
-    assert!(found[0].steve_owned);
-    assert_eq!(found[0].label, "io.github.infranite.steve-rehearsal-test99");
+    let ctx = OrphanInspectContext {
+        now_ms: t0,
+        min_age_secs: 0,
+        ..Default::default()
+    };
+    let found = real_inspector.inspect_orphans(&ctx);
+    assert_eq!(found.len(), 2, "expected leased + unregistered: {found:?}");
+    let leased_obs = found
+        .iter()
+        .find(|o| o.label == "io.github.infranite.steve-rehearsal-test99")
+        .unwrap();
+    assert!(leased_obs.steve_owned);
+    let unreg_obs = found
+        .iter()
+        .find(|o| o.label == "io.github.infranite.steve-rehearsal-unreg")
+        .unwrap();
+    assert!(
+        !unreg_obs.steve_owned,
+        "unregistered rehearsal plist must be notify-only"
+    );
 
-    let attempts = real_inspector.reclaim_owned_orphans(&BTreeSet::new(), &[], 0);
+    let attempts = real_inspector.reclaim_owned_orphans(&ctx);
     assert_eq!(attempts.len(), 1);
     assert!(attempts[0].error.is_none());
-    assert!(!rehearsal.exists(), "rehearsal plist must be removed");
+    assert!(
+        !rehearsal_leased.exists(),
+        "dead-driver leased rehearsal plist must be removed"
+    );
+    assert!(
+        rehearsal_unregistered.exists(),
+        "unregistered rehearsal plist must NEVER be removed"
+    );
     assert!(
         keep_prod.exists(),
         "production hub plist must never be touched"
@@ -1448,13 +1516,14 @@ async fn class6_credentials_empty_reauth_zero_repo_and_recovery() {
 }
 
 /// HTTP API contract: GET /api/system/health-watch & POST /api/system/health-watch/check
-/// enforce owner authz and return typed snapshot.
+/// strictly enforce instance-owner authz (956-B2), return typed snapshot, and prevent
+/// non-instance workspace owners from triggering host-wide process reclaim via `recheck`.
 #[tokio::test]
 async fn http_api_authz_and_snapshot_contract() {
     let t0 = 1_765_000_000_000_i64;
     let hub = setup_hub(t0).await;
 
-    // Non-owner gets 403 on both GET and POST.
+    // 1. Plain member gets 403 on both GET and POST.
     let (c1, _, _) = req(
         &hub.app,
         Some(&hub.member_cookie),
@@ -1474,7 +1543,86 @@ async fn http_api_authz_and_snapshot_contract() {
     assert_eq!(c1, 403);
     assert_eq!(c2, 403);
 
-    // Owner GET works read-only before any sweep, POST triggers sweep and populates swept_at.
+    // 2. Workspace owner who is NOT instance owner ALSO gets 403 on both GET and POST (956-B2).
+    let (c_ws_get, _, _) = req(
+        &hub.app,
+        Some(&hub.ws_owner_non_instance_cookie),
+        "GET",
+        "/api/system/health-watch",
+        None,
+    )
+    .await;
+    let (c_ws_post, _, _) = req(
+        &hub.app,
+        Some(&hub.ws_owner_non_instance_cookie),
+        "POST",
+        "/api/system/health-watch/check",
+        None,
+    )
+    .await;
+    assert_eq!(
+        c_ws_get, 403,
+        "non-instance workspace owner must not read cross-workspace health-watch snapshot"
+    );
+    assert_eq!(
+        c_ws_post, 403,
+        "non-instance workspace owner must not trigger host-wide health-watch sweep"
+    );
+
+    // 3. Non-instance workspace owner resolving a card with `recheck` must NOT trigger host
+    // process reclaim (OrphanSweepMode::Skip).
+    seed_channel_connection(
+        &hub.store,
+        "conn_recheck",
+        "Work Feishu",
+        "feishu_app",
+        "ok",
+        "none",
+        None,
+        t0,
+        "",
+    );
+    hub.clock.advance(25 * HOUR_MS);
+    hub.hw.sweep(false).await.unwrap();
+    let ch_card = open_alerts(&hub.store)
+        .into_iter()
+        .find(|d| d.subject_id == "channel_inbound:conn_recheck")
+        .expect("channel inbound card");
+    let reclaims_before = hub.inspector.reclaim_calls();
+    hub.inspector.set_orphans(vec![OrphanObservation {
+        kind: HealthOrphanKind::Process,
+        steve_owned: true,
+        reason: HealthReclaimReason::OrphanedSteveProcess,
+        item_id: None,
+        label: "pgid:55555".into(),
+        detail: "plugin:test".into(),
+        pid: Some(55555),
+        pgid: Some(55555),
+        leader_started: Some(100),
+        record_id: Some("plugin-test-55555".into()),
+        is_rehearsal_lease: false,
+        lease_owner_pid: None,
+        lease_owner_started: None,
+        unit_path: None,
+        age_secs: 600,
+    }]);
+    let (c_recheck, _, body_recheck) = req(
+        &hub.app,
+        Some(&hub.ws_owner_non_instance_cookie),
+        "POST",
+        &format!("/api/decisions/{}", ch_card.id),
+        Some(json!({ "choice": "recheck", "text": "", "revision": ch_card.revision })),
+    )
+    .await;
+    assert_eq!(c_recheck, 200, "{body_recheck}");
+    assert_eq!(
+        hub.inspector.reclaim_calls(),
+        reclaims_before,
+        "non-instance workspace owner recheck MUST NOT trigger host orphan reclaim"
+    );
+    hub.inspector.set_orphans(vec![]);
+
+    // 4. Instance owner GET works read-only, POST triggers full sweep and populates swept_at.
     let (c3, _, body3) = req(
         &hub.app,
         Some(&hub.owner_cookie),
@@ -1498,6 +1646,64 @@ async fn http_api_authz_and_snapshot_contract() {
     .await;
     assert_eq!(c4, 200, "{body4}");
     let v4: Value = serde_json::from_str(&body4).unwrap();
-    assert_eq!(v4["swept_at"], t0);
-    assert_eq!(v4["active"].as_array().unwrap().len(), 0);
+    assert_eq!(v4["swept_at"], t0 + 25 * HOUR_MS);
+}
+
+/// Regression test for 956-S1: when an installation has 2+ workspaces and none is named "default",
+/// installation-level alerts (disk/node/orphans) still attach deterministically to `primary_ws`.
+#[tokio::test]
+async fn multi_workspace_without_default_attaches_installation_alerts_to_primary_ws() {
+    let t0 = 1_765_000_000_000_i64;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("multi.sqlite3"), steve_store::NoPublisher).unwrap();
+    steve_store::testkit::hub::seed_custom_workspaces(&store, &["ws_alpha", "ws_beta"], t0)
+        .unwrap();
+
+    let clock = Arc::new(FakeClock::new(t0));
+    let inspector = Arc::new(FakeInspector::healthy());
+    inspector.set_volumes(vec![HostVolumeSample {
+        volume_id: "dev:777".into(),
+        mount_display: "/srv/steve".into(),
+        free_bytes: 10 * GIB,
+        total_bytes: 500 * GIB,
+    }]);
+    let hw = HealthWatch::new(HealthWatchDeps {
+        store: store.clone(),
+        cfg: HealthWatchConfig::default(),
+        home: tmp.path().to_path_buf(),
+        data_dir: tmp.path().to_path_buf(),
+        hub_version: "0.23.0".into(),
+        nodes: None,
+        plugins: None,
+        lifecycle: None,
+        channels: None,
+        vault: None,
+        inspector,
+        clock,
+    });
+
+    let snap = hw.sweep(false).await.unwrap();
+    assert!(
+        snap.active
+            .iter()
+            .any(|a| a.fault_key == "disk_low:local:dev:777"),
+        "disk alert must be present in snapshot: {:?}",
+        snap.active
+    );
+
+    let alpha_alerts = store
+        .read(|r| hw_store::open_health_alerts(r, "ws_alpha"))
+        .unwrap();
+    let beta_alerts = store
+        .read(|r| hw_store::open_health_alerts(r, "ws_beta"))
+        .unwrap();
+    assert_eq!(
+        alpha_alerts.len(),
+        1,
+        "installation-level disk alert must attach to primary_ws (ws_alpha)"
+    );
+    assert!(
+        beta_alerts.is_empty(),
+        "installation-level alert must not duplicate onto secondary workspace ws_beta"
+    );
 }

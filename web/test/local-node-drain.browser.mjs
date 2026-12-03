@@ -97,6 +97,7 @@ async function wireRoutes(page) {
     if (p === "/api/node-tags") return json(route, { tags: {} })
     if (p === "/api/access") return json(route, { tokens: [], clients: [], current: null })
     if (p === "/api/system/health") return json(route, { status: "ok", warnings: [] })
+    if (p === "/api/system/health-watch") return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { channel_inbound_silence_hours: 24, outbound_consecutive_fails: 3, disk_low_gb: 40, disk_floor_gb: 10, node_version_behind_mins: 30, node_offline_mins: 15, orphan_min_age_secs: 120 } })
     return json(route, {}, 404)
   })
 }

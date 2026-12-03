@@ -61,6 +61,7 @@ import {
 import { useT } from "@/i18n"
 import { date, longDur, msDur } from "@/i18n/format"
 import { Meter, type Tone } from "@/panel"
+import { st } from "@/store"
 import { Notice, go } from "@/ui"
 
 const POLL_MS = 60_000
@@ -156,6 +157,7 @@ export function MonitorTab() {
   const [data, setData] = useState<HubHealth | null>(() => defaultHealth)
   const [watchSnap, setWatchSnap] = useState<HealthWatchSnapshot | null>(null)
   const [watchBusy, setWatchBusy] = useState(false)
+  const [watchError, setWatchError] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [forbidden, setForbidden] = useState(false)
@@ -168,6 +170,13 @@ export function MonitorTab() {
   }, [win, defaultHealth, data])
 
   const load = useCallback(async (target: HealthWindow) => {
+    if (!st.owner) {
+      setForbidden(true)
+      setData(null)
+      setWatchSnap(null)
+      setError("")
+      return
+    }
     const seq = ++seqRef.current
     setBusy(true)
     try {
@@ -197,9 +206,12 @@ export function MonitorTab() {
 
   const runHealthWatchNow = useCallback(async () => {
     setWatchBusy(true)
+    setWatchError("")
     try {
       const next = await systemApi.checkHealthWatch()
       setWatchSnap(next)
+    } catch (e) {
+      setWatchError(e instanceof Error ? e.message : String(e))
     } finally {
       setWatchBusy(false)
     }
@@ -446,6 +458,13 @@ export function MonitorTab() {
           )}
           data-monitor-reclaim-audit
         >
+          {watchError && (
+            <div className="border-t border-border/70 px-5 py-3">
+              <Notice role="alert" tone="attention" data-monitor-reclaim-error>
+                {watchError}
+              </Notice>
+            </div>
+          )}
           {watchSnap.recent_reclaims.length === 0 ? (
             <div className="px-5 pb-5">
               <EmptyState bare icon={<ShieldCheckIcon />} title={t("devices:monitor.reclaimAudit.empty")} />

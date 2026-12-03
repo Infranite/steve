@@ -23,8 +23,6 @@ install! { install(reg, cx) [auth, backend, built, core, harnesses, jobs, local_
             cfg: hw_cfg,
             home: cx.cfg.home.clone(),
             data_dir: cx.cfg.data_dir.clone(),
-            worktrees: cx.cfg.worktrees.clone(),
-            scratch: cx.cfg.scratch.clone(),
             hub_version,
             nodes: nodes.clone(),
             plugins: Some(built.plugins.clone()),

@@ -263,11 +263,17 @@ test("HealthAlertDecisionBody renders plain-language what/impact/fix and links i
     for (const needle of tc.expectZh) {
       assert.ok(zhHtml.includes(needle), `${tc.name} zh-CN missing "${needle}" in ${zhHtml}`)
     }
+    if (tc.name === "orphan_resources_non_steve") {
+      assert.ok(!zhHtml.includes("0 个"), `should omit zero failed-reclaim count in zh-CN: ${zhHtml}`)
+    }
     assert.ok(zhHtml.includes(`href="${tc.expectHref}"`), `${tc.name} missing href ${tc.expectHref}`)
 
     const enHtml = await renderIn("en")
     for (const needle of tc.expectEn) {
       assert.ok(enHtml.includes(needle), `${tc.name} en missing "${needle}" in ${enHtml}`)
+    }
+    if (tc.name === "orphan_resources_non_steve") {
+      assert.ok(!enHtml.includes("0 failed"), `should omit zero failed-reclaim count in en: ${enHtml}`)
     }
   }
 })

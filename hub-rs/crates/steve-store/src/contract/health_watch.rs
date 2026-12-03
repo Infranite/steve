@@ -26,11 +26,12 @@ const HEALTH_NOTICE_CAUSAL_PREFIX: &str = "health_alert:";
 const OUTBOUND_SCAN_FLOOR: u64 = 16;
 const BYTES_PER_GIB_F64: f64 = (1024_u64 * 1024 * 1024) as f64;
 
-/// Isolated Steve worktree or scratch directory owned strictly by a closed/archived item.
+/// Structured lifecycle status of a registered Steve session and its owning item.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClosedItemDir {
-    pub item_id: String,
-    pub dir_path: String,
+pub struct SessionItemLifecycle {
+    pub session_ended: bool,
+    pub item_id: Option<String>,
+    pub item_closed: bool,
 }
 
 /// Active connection with its latest live (non-history) inbound message timestamp.
@@ -787,121 +788,90 @@ fn post_synced_notice(w: &mut W<'_>, ws: &str, fault: &HealthAlertPrompt, at: i6
     Ok(())
 }
 
-/// Returns isolated worktree/scratch directories strictly owned by closed/archived items
-/// and NOT referenced by any active item or non-ended session.
-pub fn closed_item_isolated_dirs(
+type SessionLifecycleRow = (String, String, Option<String>, Option<String>, Option<i64>);
+
+/// Resolves structured session + item lifecycle status for the given registered session IDs.
+/// Used by HealthWatch to verify whether a registered `OwnedProcessRecord` belongs to an ended
+/// session of a closed/archived item (zero path or argv guessing).
+pub fn session_item_lifecycles(
     r: &mut impl Read,
-    worktrees_root: &str,
-    scratch_root: &str,
-) -> Result<Vec<ClosedItemDir>> {
-    let wt_root = worktrees_root.trim_end_matches('/');
-    let sc_root = scratch_root.trim_end_matches('/');
-    if wt_root.is_empty() && sc_root.is_empty() {
-        return Ok(Vec::new());
+    session_ids: &[String],
+) -> Result<BTreeMap<String, SessionItemLifecycle>> {
+    if session_ids.is_empty() {
+        return Ok(BTreeMap::new());
     }
-
-    let mut active_cwds: BTreeSet<String> = BTreeSet::new();
-    let active_item_cwds: Vec<String> = r.all(
+    let rows: Vec<SessionLifecycleRow> = r.all(
         Query::select()
-            .distinct()
-            .column("cwd")
-            .from("items")
-            .and_where(Expr::col("phase").ne("closed"))
-            .and_where(Expr::col("archived").eq(0_i64))
-            .and_where(Expr::col("cwd").is_not_null())
-            .and_where(Expr::col("cwd").ne("")),
-        |row| row.get(0),
-    )?;
-    active_cwds.extend(
-        active_item_cwds
-            .into_iter()
-            .map(|c| c.trim_end_matches('/').to_owned()),
-    );
-
-    let active_session_cwds: Vec<String> = r.all(
-        Query::select()
-            .distinct()
-            .column("cwd")
-            .from("sessions")
-            .and_where(Expr::col("status").ne("ended"))
-            .and_where(Expr::col("cwd").is_not_null())
-            .and_where(Expr::col("cwd").ne("")),
-        |row| row.get(0),
-    )?;
-    active_cwds.extend(
-        active_session_cwds
-            .into_iter()
-            .map(|c| c.trim_end_matches('/').to_owned()),
-    );
-
-    let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
-    let closed_items: Vec<(String, String)> = r.all(
-        Query::select()
-            .columns(["id", "cwd"])
-            .from("items")
-            .and_where(
-                Expr::col("phase")
-                    .eq("closed")
-                    .or(Expr::col("archived").eq(1_i64)),
-            )
-            .and_where(Expr::col("cwd").is_not_null())
-            .and_where(Expr::col("cwd").ne("")),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let closed_sessions: Vec<(String, String)> = r.all(
-        Query::select()
-            .columns([("i", "id"), ("s", "cwd")])
+            .columns([("s", "id"), ("s", "status"), ("s", "item_id")])
+            .columns([("i", "phase"), ("i", "archived")])
             .from_as("sessions", "s")
             .join_as(
-                JoinType::InnerJoin,
+                JoinType::LeftJoin,
                 "items",
                 "i",
                 Expr::col(("i", "id")).eq(Expr::col(("s", "item_id"))),
             )
-            .and_where(
-                Expr::col(("i", "phase"))
-                    .eq("closed")
-                    .or(Expr::col(("i", "archived")).eq(1_i64)),
-            )
-            .and_where(Expr::col(("s", "status")).eq("ended"))
-            .and_where(Expr::col(("s", "cwd")).is_not_null())
-            .and_where(Expr::col(("s", "cwd")).ne("")),
-        |row| Ok((row.get(0)?, row.get(1)?)),
+            .and_where(Expr::col(("s", "id")).is_in(session_ids.iter().cloned())),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
 
-    for (item_id, raw_cwd) in closed_items.into_iter().chain(closed_sessions) {
-        let dir = raw_cwd.trim_end_matches('/');
-        if dir.is_empty()
-            || active_cwds.contains(dir)
-            || !is_proper_isolated_descendant(dir, wt_root, sc_root)
-        {
-            continue;
-        }
-        by_dir.entry(dir.to_owned()).or_insert(item_id);
+    let mut out = BTreeMap::new();
+    for (sid, status, item_id, phase, archived) in rows {
+        let item_closed = phase.as_deref() == Some("closed") || archived.unwrap_or(0) != 0;
+        out.insert(
+            sid,
+            SessionItemLifecycle {
+                session_ended: status == "ended",
+                item_id,
+                item_closed,
+            },
+        );
     }
-
-    Ok(by_dir
-        .into_iter()
-        .map(|(dir_path, item_id)| ClosedItemDir { item_id, dir_path })
-        .collect())
+    Ok(out)
 }
 
-fn is_proper_isolated_descendant(path: &str, worktrees_root: &str, scratch_root: &str) -> bool {
-    if path.split('/').any(|seg| seg == "..") {
-        return false;
+/// Returns the subset of `item_ids` that are closed or archived and have zero non-ended sessions.
+pub fn closed_item_ids(r: &mut impl Read, item_ids: &[String]) -> Result<BTreeSet<String>> {
+    if item_ids.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    for root in [worktrees_root, scratch_root] {
-        if root.is_empty() {
-            continue;
-        }
-        if let Some(rest) = path.strip_prefix(root)
-            && let Some(rel) = rest.strip_prefix('/')
-            && !rel.is_empty()
-        {
-            return true;
-        }
+    let closed: Vec<String> = r.all(
+        Query::select()
+            .column("id")
+            .from("items")
+            .and_where(Expr::col("id").is_in(item_ids.iter().cloned()))
+            .and_where(
+                Expr::col("phase")
+                    .eq("closed")
+                    .or(Expr::col("archived").eq(1_i64)),
+            ),
+        |row| row.get(0),
+    )?;
+    if closed.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    false
+    let active_session_items: Vec<String> = r.all(
+        Query::select()
+            .distinct()
+            .column("item_id")
+            .from("sessions")
+            .and_where(Expr::col("item_id").is_in(closed.iter().cloned()))
+            .and_where(Expr::col("status").ne("ended")),
+        |row| row.get(0),
+    )?;
+    let active: BTreeSet<String> = active_session_items.into_iter().collect();
+    Ok(closed
+        .into_iter()
+        .filter(|id| !active.contains(id))
+        .collect())
 }
 
 /// Loads the persisted bounded audit log of automatic Steve process-group reclaims (newest first).

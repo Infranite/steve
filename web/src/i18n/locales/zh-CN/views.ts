@@ -109,6 +109,7 @@ export default {
         nodeOutdated: "设备「{{node}}」版本落后（{{nodeVersion}} → {{hubVersion}}）",
         nodeOffline: "设备「{{node}}」已离线 {{minutes}} 分钟",
         orphanResources: "发现 {{processes}} 个非 Steve 残留进程（未触碰）",
+        orphanResourcesAgentsOnly: "发现 {{agents}} 个未登记演练服务项（未触碰）",
         pluginCredential: "{{name}} 凭据异常或存在空值",
       },
       what: {
@@ -121,7 +122,9 @@ export default {
         nodeOutdated: "设备「{{node}}」当前运行 {{nodeVersion}}，落后于 Hub {{hubVersion}} 已持续 {{minutes}} 分钟。",
         nodeUpgradeOnly: "设备「{{node}}」当前运行 {{nodeVersion}}，与 Hub {{hubVersion}} 协议版本不兼容，已进入仅升级模式。",
         nodeOffline: "设备「{{node}}」已连续 {{minutes}} 分钟未与 Hub 保持连接（阈值 {{threshold}} 分钟）。",
-        orphanResources: "检测到 {{processes}} 个不属于 Steve 进程组的残留进程（以及 {{agents}} 个回收失败项）。因不属于 Steve 自己的进程组，Steve 未触碰它们。",
+        orphanResources: "检测到 {{processes}} 个不属于 Steve 进程组的残留进程（以及 {{agents}} 个未登记演练服务或回收失败项）。因不属于 Steve 自己的进程组，Steve 未触碰它们。",
+        orphanResourcesProcessesOnly: "检测到 {{processes}} 个不属于 Steve 进程组的残留进程。因不属于 Steve 自己的进程组，Steve 未触碰它们。",
+        orphanResourcesAgentsOnly: "检测到 {{agents}} 个未登记租约的演练服务项或回收失败项，需你手动核对。",
         pluginCredential: "「{{name}}」的凭据检查未通过：{{problem}}。",
         pluginCredentialFields: "「{{name}}」的凭据检查未通过：{{problem}}（涉及字段：{{fields}}）。",
       },

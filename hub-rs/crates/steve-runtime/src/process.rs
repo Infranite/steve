@@ -8,6 +8,8 @@
 pub(crate) mod bounded;
 #[cfg(target_os = "macos")]
 pub mod macos_spawn;
+#[cfg(unix)]
+pub mod registry;
 
 #[cfg(unix)]
 pub use bounded::{
@@ -18,6 +20,13 @@ pub use bounded::{
     require_absolute_program, resolve_program, run_bounded, run_bounded_async,
     run_bounded_observed, run_bounded_zeroizing, run_detached, run_detached_async, spawn_detached,
     stop_child_group_sync,
+};
+#[cfg(unix)]
+pub use registry::{
+    ENV_OWNED_PROCS_DIR, GroupState, GroupStopResult, KILL_CONFIRM_WAIT, OWNED_PROCS_SUBDIR,
+    OwnedProcessKind, OwnedProcessRecord, OwnedProcessRegistry, OwnedProcessState,
+    OwnedServiceUnit, REHEARSAL_LEASES_SUBDIR, current_pgid, group_state, now_unix_ms,
+    process_alive_with_start_time, sanitize_record_id, start_time, stop_verified_group,
 };
 
 /// One process's use, or the sum over a process group's members.

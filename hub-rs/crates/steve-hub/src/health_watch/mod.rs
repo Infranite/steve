@@ -41,8 +41,20 @@ use crate::plugins::Plugins;
 pub use config::HealthWatchConfig;
 pub use evaluate::{ChannelInboundInput, CredentialFinding, NodeHealthInput, VolumeInput};
 pub use inspect::{
-    HostInspector, HostVolumeSample, OrphanObservation, ReclaimAttempt, SystemHostInspector,
+    HostInspector, HostVolumeSample, OrphanInspectContext, OrphanObservation, ReclaimAttempt,
+    SystemHostInspector,
 };
+
+/// Controls whether a health watch sweep evaluates and reclaims host-wide orphan processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanSweepMode {
+    /// Periodic background sweep: run orphan inspection on the configured cadence.
+    Cadence,
+    /// Explicit instance-owner sweep: always run orphan inspection and reclaim now.
+    Force,
+    /// Workspace-scoped recheck (non-instance owner or disk-only): never touch host processes.
+    Skip,
+}
 
 /// Actor recorded in automatic reclaim audit entries and UI notices.
 pub const RECLAIM_ACTOR_HEALTH_WATCH: &str = "hub.health_watch";
@@ -64,8 +76,6 @@ pub struct HealthWatchDeps {
     pub cfg: HealthWatchConfig,
     pub home: PathBuf,
     pub data_dir: PathBuf,
-    pub worktrees: PathBuf,
-    pub scratch: PathBuf,
     pub hub_version: String,
     pub nodes: Option<Arc<NodeService>>,
     pub plugins: Option<Plugins>,
@@ -81,8 +91,6 @@ pub struct HealthWatch {
     store: Store,
     cfg: HealthWatchConfig,
     data_dir: PathBuf,
-    worktrees: PathBuf,
-    scratch: PathBuf,
     hub_version: String,
     hub_started_at: i64,
     nodes: Option<Arc<NodeService>>,
@@ -116,8 +124,6 @@ impl HealthWatch {
             store: deps.store,
             cfg: deps.cfg,
             data_dir: deps.data_dir,
-            worktrees: deps.worktrees,
-            scratch: deps.scratch,
             hub_version: deps.hub_version,
             hub_started_at: now,
             nodes: deps.nodes,
@@ -169,9 +175,22 @@ impl HealthWatch {
 
     /// Runs one deterministic sweep across all workspaces and fault classes.
     pub async fn sweep(&self, force_orphans: bool) -> Result<HealthWatchSnapshot, BackendError> {
+        let mode = if force_orphans {
+            OrphanSweepMode::Force
+        } else {
+            OrphanSweepMode::Cadence
+        };
+        self.sweep_with_mode(mode).await
+    }
+
+    /// Runs one deterministic sweep with explicit orphan-reclaim mode.
+    pub async fn sweep_with_mode(
+        &self,
+        orphan_mode: OrphanSweepMode,
+    ) -> Result<HealthWatchSnapshot, BackendError> {
         let _guard = self.sweep_lock.lock().await;
         let started = Instant::now();
-        let res = self.sweep_locked(force_orphans).await;
+        let res = self.sweep_locked(orphan_mode).await;
         let elapsed = started.elapsed().as_secs_f64();
         metrics::histogram!("steve_health_watch_sweep_duration_seconds").record(elapsed);
         match &res {
@@ -184,13 +203,24 @@ impl HealthWatch {
         res
     }
 
-    async fn sweep_locked(&self, force_orphans: bool) -> Result<HealthWatchSnapshot, BackendError> {
+    async fn sweep_locked(
+        &self,
+        orphan_mode: OrphanSweepMode,
+    ) -> Result<HealthWatchSnapshot, BackendError> {
         let now = self.clock.now();
-        let seq = self.sweep_count.fetch_add(1, Ordering::Relaxed);
-        let scan_orphans = force_orphans
-            || seq == 0
-            || (self.cfg.orphan_scan_every_sweeps > 0
-                && seq.is_multiple_of(self.cfg.orphan_scan_every_sweeps as u64));
+        let scan_orphans = match orphan_mode {
+            OrphanSweepMode::Skip => false,
+            OrphanSweepMode::Force => {
+                let _ = self.sweep_count.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            OrphanSweepMode::Cadence => {
+                let seq = self.sweep_count.fetch_add(1, Ordering::Relaxed);
+                seq == 0
+                    || (self.cfg.orphan_scan_every_sweeps > 0
+                        && seq.is_multiple_of(self.cfg.orphan_scan_every_sweeps as u64))
+            }
+        };
 
         let mut evaluated_classes = vec![
             HealthFaultClass::ChannelInbound,
@@ -207,7 +237,10 @@ impl HealthWatch {
         let workspaces = self.read_store(|r| hw_store::workspace_ids(r)).await?;
         let open_disk_keys = self.read_open_disk_keys(&workspaces).await?;
 
-        let host_volumes = self.inspector.inspect_volumes();
+        let inspector_vols = self.inspector.clone();
+        let host_volumes = tokio::task::spawn_blocking(move || inspector_vols.inspect_volumes())
+            .await
+            .map_err(|e| BackendError::msg(format!("volume inspection task failed: {e}")))?;
         let node_volumes = self.collect_node_volumes(now).await?;
         let merged_volumes = evaluate::merge_local_and_node_volumes(host_volumes, node_volumes);
         let disk_faults = evaluate::evaluate_disks(&merged_volumes, &open_disk_keys, &self.cfg);
@@ -229,21 +262,42 @@ impl HealthWatch {
             .unwrap_or_else(|| steve_store::WS.to_owned());
 
         let (orphan_faults, recent_reclaims) = if scan_orphans {
-            let wt = self.worktrees.to_string_lossy().into_owned();
-            let sc = self.scratch.to_string_lossy().into_owned();
-            let closed_dirs = self
-                .read_store(move |r| hw_store::closed_item_isolated_dirs(r, &wt, &sc))
-                .await?;
-            let managed = self.managed_pids();
+            let inspector_refs = self.inspector.clone();
+            let (session_ids, item_ids) =
+                tokio::task::spawn_blocking(move || inspector_refs.registered_refs())
+                    .await
+                    .map_err(|e| BackendError::msg(format!("orphan refs task failed: {e}")))?;
+            let (session_statuses, closed_item_ids) =
+                if session_ids.is_empty() && item_ids.is_empty() {
+                    (BTreeMap::new(), BTreeSet::new())
+                } else {
+                    self.read_store(move |r| {
+                        let sessions = hw_store::session_item_lifecycles(r, &session_ids)?;
+                        let items = hw_store::closed_item_ids(r, &item_ids)?;
+                        Ok((sessions, items))
+                    })
+                    .await?
+                };
+            let active_local_node_pid =
+                crate::wire::local_service::active_pid(&self.data_dir.join("node"));
+            let local_node_draining = self
+                .nodes
+                .as_ref()
+                .is_some_and(|svc| svc.local_status.get().is_some());
+            let ctx = OrphanInspectContext {
+                managed_pids: self.managed_pids(),
+                active_local_node_pid,
+                local_node_draining,
+                session_statuses,
+                closed_item_ids,
+                now_ms: now,
+                min_age_secs: self.cfg.orphan_min_age_secs,
+            };
             let inspector = self.inspector.clone();
-            let min_age = self.cfg.orphan_min_age_secs;
-            let closed_for_scan = closed_dirs.clone();
-            let managed_for_scan = managed.clone();
-            let obs = tokio::task::spawn_blocking(move || {
-                inspector.inspect_orphans(&managed_for_scan, &closed_for_scan, min_age)
-            })
-            .await
-            .map_err(|e| BackendError::msg(format!("orphan scan task failed: {e}")))?;
+            let ctx_for_scan = ctx.clone();
+            let obs = tokio::task::spawn_blocking(move || inspector.inspect_orphans(&ctx_for_scan))
+                .await
+                .map_err(|e| BackendError::msg(format!("orphan scan task failed: {e}")))?;
 
             let has_owned = obs.iter().any(|o| o.steve_owned);
             let mut alert_items: Vec<HealthOrphanItem> = Vec::new();
@@ -252,7 +306,7 @@ impl HealthWatch {
             if has_owned {
                 let inspector_reclaim = self.inspector.clone();
                 let attempts = tokio::task::spawn_blocking(move || {
-                    inspector_reclaim.reclaim_owned_orphans(&managed, &closed_dirs, min_age)
+                    inspector_reclaim.reclaim_owned_orphans(&ctx)
                 })
                 .await
                 .map_err(|e| BackendError::msg(format!("orphan reclaim task failed: {e}")))?;
@@ -357,8 +411,8 @@ impl HealthWatch {
             ws_active.extend(inbound_faults);
             ws_active.extend(outbound_faults);
             ws_active.extend(cred_faults);
-            // Installation-level faults attach to the primary workspace (`default`) or all if no default.
-            let is_primary_ws = ws == steve_store::WS || workspaces.len() == 1;
+            // Installation-level faults attach strictly to `primary_ws`.
+            let is_primary_ws = ws == &primary_ws;
             if is_primary_ws {
                 ws_active.extend(disk_faults.iter().cloned());
                 ws_active.extend(node_faults.iter().cloned());
@@ -961,19 +1015,23 @@ async fn require_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError>
     Ok(())
 }
 
+fn is_instance_owner(c: &Ctx) -> bool {
+    c.user.get("role").and_then(Value::as_str) == Some("owner")
+}
+
 fn require_instance_owner(c: &Ctx) -> Result<(), ApiError> {
-    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !is_instance_owner(c) {
         return Err(ApiError::Json(
             403,
-            "only the instance owner can execute host maintenance actions".into(),
+            "only the instance owner can access installation health watch".into(),
         ));
     }
     Ok(())
 }
 
-/// `GET /api/system/health-watch`: strictly read-only status snapshot.
+/// `GET /api/system/health-watch`: strictly read-only status snapshot (instance owner only).
 async fn get_status(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
-    require_workspace_owner(&st, &c).await?;
+    require_instance_owner(&c)?;
     let snap = match &st.health_watch {
         Some(hw) => hw.snapshot(),
         None => HealthWatchSnapshot {
@@ -986,14 +1044,15 @@ async fn get_status(State(st): State<AppState>, Extension(c): Extension<Ctx>) ->
     ok(serde_json::to_value(snap).map_err(|e| ApiError::internal(e.to_string()))?)
 }
 
-/// `POST /api/system/health-watch/check`: runs an immediate sweep including host orphan scan.
+/// `POST /api/system/health-watch/check`: runs an immediate sweep including host orphan scan
+/// (instance owner only).
 async fn trigger_check(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
-    require_workspace_owner(&st, &c).await?;
+    require_instance_owner(&c)?;
     let hw = st
         .health_watch
         .as_ref()
         .ok_or_else(|| ApiError::internal("health watch is not enabled"))?;
-    let snap = hw.sweep(true).await?;
+    let snap = hw.sweep_with_mode(OrphanSweepMode::Force).await?;
     ok(serde_json::to_value(snap).map_err(|e| ApiError::internal(e.to_string()))?)
 }
 
@@ -1060,13 +1119,28 @@ pub async fn handle_decision_resolve(
     match choice {
         "reclaim_disk" => {
             require_instance_owner(c)?;
-            let _ = st.domain.reclaim_workspaces().await;
-            let _ = hw.sweep(false).await?;
+            if let Err(e) = st.domain.reclaim_workspaces().await {
+                tracing::warn!(error = %e, "reclaim_workspaces failed during health_watch disk reclaim");
+            }
+            let _ = hw.sweep_with_mode(OrphanSweepMode::Skip).await?;
             let updated = load_decision_obj(st, c, id).await?;
             Ok(Some(updated))
         }
         "recheck" => {
-            let _ = hw.sweep(true).await?;
+            let is_orphan_card = matches!(
+                d.question_template,
+                Some(DecisionPrompt::HealthAlert(ref p))
+                    if p.class == HealthFaultClass::OrphanResources
+            );
+            if is_orphan_card {
+                require_instance_owner(c)?;
+            }
+            let mode = if is_instance_owner(c) {
+                OrphanSweepMode::Force
+            } else {
+                OrphanSweepMode::Skip
+            };
+            let _ = hw.sweep_with_mode(mode).await?;
             let updated = load_decision_obj(st, c, id).await?;
             Ok(Some(updated))
         }

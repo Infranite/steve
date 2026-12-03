@@ -112,6 +112,7 @@ export default {
         nodeOutdated: "Node “{{node}}” is behind Hub ({{nodeVersion}} → {{hubVersion}})",
         nodeOffline: "Node “{{node}}” has been offline for {{minutes}} min",
         orphanResources: "Found {{processes}} non-Steve residual process(es) (untouched)",
+        orphanResourcesAgentsOnly: "Found {{agents}} unregistered rehearsal unit(s) (untouched)",
         pluginCredential: "Credential issue on {{name}}",
       },
       what: {
@@ -124,7 +125,9 @@ export default {
         nodeOutdated: "Node “{{node}}” is running {{nodeVersion}}, behind Hub {{hubVersion}} for {{minutes}} minutes.",
         nodeUpgradeOnly: "Node “{{node}}” is running {{nodeVersion}}, incompatible with Hub {{hubVersion}}, and is in upgrade-only mode.",
         nodeOffline: "Node “{{node}}” has been disconnected from the Hub for {{minutes}} minutes (threshold {{threshold}} minutes).",
-        orphanResources: "Detected {{processes}} residual process(es) outside Steve's own process groups (and {{agents}} failed reclaim item(s)). Steve left non-Steve processes untouched.",
+        orphanResources: "Detected {{processes}} residual process(es) outside Steve's own process groups (and {{agents}} unregistered rehearsal unit(s) or failed reclaim item(s)). Steve left non-Steve processes untouched.",
+        orphanResourcesProcessesOnly: "Detected {{processes}} residual process(es) outside Steve's own process groups. Steve left them untouched.",
+        orphanResourcesAgentsOnly: "Detected {{agents}} unregistered rehearsal unit(s) or failed reclaim item(s) requiring manual review.",
         pluginCredential: "Credential check failed for “{{name}}”: {{problem}}.",
         pluginCredentialFields: "Credential check failed for “{{name}}”: {{problem}} (fields: {{fields}}).",
       },

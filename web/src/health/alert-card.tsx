@@ -161,15 +161,25 @@ export function healthAlertCopy(
         fix: t("views:decision.healthAlert.fix.nodeOffline"),
       }
     }
-    case "orphan_resources":
+    case "orphan_resources": {
+      const what = d.process_count > 0 && d.launch_agent_count > 0
+        ? t("views:decision.healthAlert.what.orphanResources", {
+            processes: d.process_count,
+            agents: d.launch_agent_count,
+          })
+        : d.process_count > 0
+          ? t("views:decision.healthAlert.what.orphanResourcesProcessesOnly", {
+              processes: d.process_count,
+            })
+          : t("views:decision.healthAlert.what.orphanResourcesAgentsOnly", {
+              agents: d.launch_agent_count,
+            })
       return {
-        what: t("views:decision.healthAlert.what.orphanResources", {
-          processes: d.process_count,
-          agents: d.launch_agent_count,
-        }),
+        what,
         impact: t("views:decision.healthAlert.impact.orphanResources"),
         fix: t("views:decision.healthAlert.fix.orphanResources"),
       }
+    }
     case "plugin_credential": {
       const problem = t(`views:decision.healthAlert.credentialProblem.${d.problem}`)
       const fields = d.field_labels.join(", ")

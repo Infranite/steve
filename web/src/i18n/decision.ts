@@ -130,10 +130,14 @@ export function decisionText(said: Said): string {
           return t("views:decision.healthAlert.title.nodeOffline", { node, minutes: d.offline_mins })
         }
         case "orphan_resources":
-          return t("views:decision.healthAlert.title.orphanResources", {
-            processes: d.process_count,
-            agents: d.launch_agent_count,
-          })
+          return d.process_count === 0 && d.launch_agent_count > 0
+            ? t("views:decision.healthAlert.title.orphanResourcesAgentsOnly", {
+                agents: d.launch_agent_count,
+              })
+            : t("views:decision.healthAlert.title.orphanResources", {
+                processes: d.process_count,
+                agents: d.launch_agent_count,
+              })
         case "plugin_credential":
           return t("views:decision.healthAlert.title.pluginCredential", { name: d.name })
       }
