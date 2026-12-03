@@ -757,3 +757,63 @@ async fn timer_failure_is_reported_by_the_shared_alarm() {
     // The connection is still owned by the mutex and poison remains recoverable.
     assert!(j.read(|t| t.heads()).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn durable_commits_and_compacting_acks_notify_waiters_without_waking_on_reads() {
+    let (_dir, j) = journal();
+    let committed = j.committed();
+
+    // Deferred read transactions never wake durable-commit observers.
+    {
+        let notified = committed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(j.read(|t| t.heads()).unwrap().is_empty());
+        tokio::select! {
+            biased;
+            _ = &mut notified => panic!("read-only transaction must not fire durable-commit notification"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    // Immediate write transactions wake observers once durable.
+    let mark = {
+        let notified = committed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        j.events(
+            vec![(
+                subject(),
+                EventBody::MessageCompleted {
+                    message: "durable".into(),
+                },
+            )],
+            None,
+        )
+        .unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut notified => {}
+            _ = std::future::ready(()) => panic!("durable write must notify waiters"),
+        }
+        events(&j)[0].cursor.clone()
+    };
+
+    // Delivery acks + compaction commit as one Immediate transaction and wake observers.
+    {
+        let notified = committed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(
+            j.acknowledge(&EventAck {
+                durable: vec![mark],
+            })
+            .unwrap()
+        );
+        tokio::select! {
+            biased;
+            _ = &mut notified => {}
+            _ = std::future::ready(()) => panic!("ack + compaction commit must notify waiters"),
+        }
+    }
+}

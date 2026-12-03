@@ -101,6 +101,11 @@ pub fn register_hub(r: &StoreBackend, name: &str, os: &str, version: &str) -> BR
 
 /// How long a probe result counts as current; an older one is still served while a new probe runs.
 const RUNTIMES_MAX_AGE: Duration = Duration::from_secs(300);
+/// Timeout for probing the local Node's runtime capabilities (may invoke local CLI/ACP discovery).
+const LOCAL_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Per-Node hard timeout for probing a remote Node's runtime capabilities over its WebSocket link
+/// so a stalled or half-open link cannot block `/api/system/models?fresh=1` or background refresh.
+pub(crate) const REMOTE_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The single capability report used by runtime display, model selection and dispatch.
 #[derive(Clone)]
@@ -134,6 +139,10 @@ pub(crate) struct RuntimeReports {
     pub cache: steve_runtime::cache::Cached<String, RuntimeReport>,
     caches: Arc<steve_runtime::cache::Caches>,
     nodes: std::sync::RwLock<std::collections::BTreeSet<String>>,
+    /// Last known successful probe timestamp per Node, kept purely for read-only staleness display
+    /// after a failed/timed-out refresh invalidates the admission cache. Never used for admission.
+    last_known_at: std::sync::RwLock<std::collections::HashMap<String, i64>>,
+    remote_probe_timeout_ms: std::sync::atomic::AtomicU64,
     updated: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     model_node: std::sync::OnceLock<String>,
 }
@@ -143,9 +152,29 @@ impl RuntimeReports {
             cache: caches.space(&RUNTIME_SPACE),
             caches,
             nodes: Default::default(),
+            last_known_at: Default::default(),
+            remote_probe_timeout_ms: std::sync::atomic::AtomicU64::new(
+                REMOTE_RUNTIME_PROBE_TIMEOUT.as_millis() as u64,
+            ),
             updated: Default::default(),
             model_node: Default::default(),
         })
+    }
+    pub(crate) fn set_remote_probe_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.remote_probe_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+    fn probe_timeout(&self, id: &str) -> Duration {
+        if id == "local" {
+            LOCAL_RUNTIME_PROBE_TIMEOUT
+        } else {
+            Duration::from_millis(self.remote_probe_timeout_ms.load(Ordering::Relaxed))
+        }
+    }
+    pub(crate) fn last_known_at(&self, node: &str) -> Option<i64> {
+        self.last_known_at.read().unwrap().get(node).copied()
     }
     pub(crate) fn bind_model_node(&self, id: &str) {
         let _ = self.model_node.set(id.to_owned());
@@ -217,20 +246,52 @@ impl RuntimeReports {
                 let version = self.caches.generation(&tag);
                 let caps = match node {
                     Some(node) => {
-                        match tokio::time::timeout(Duration::from_secs(45), node.probe(fresh)).await
-                        {
-                            Ok(Ok(report)) if report.node.as_str() == id => report.harnesses,
+                        let started = std::time::Instant::now();
+                        let probed =
+                            tokio::time::timeout(self.probe_timeout(id), node.probe(fresh)).await;
+                        let elapsed = started.elapsed();
+                        match probed {
+                            Ok(Ok(report)) if report.node.as_str() == id => {
+                                crate::metrics::record_node_probe(
+                                    id,
+                                    crate::metrics::NodeProbeKind::Runtime,
+                                    crate::metrics::NodeProbeOutcome::Ok,
+                                    elapsed,
+                                );
+                                report.harnesses
+                            }
                             Ok(Ok(report)) => {
+                                crate::metrics::record_node_probe(
+                                    id,
+                                    crate::metrics::NodeProbeKind::Runtime,
+                                    crate::metrics::NodeProbeOutcome::Error,
+                                    elapsed,
+                                );
                                 tracing::warn!(node=id, reported=%report.node, "runtime probe returned another Node identity");
-                                self.invalidate(id); return Err(ReportError::Unavailable);
+                                self.invalidate(id);
+                                return Err(ReportError::Unavailable);
                             }
                             Ok(Err(error)) => {
+                                crate::metrics::record_node_probe(
+                                    id,
+                                    crate::metrics::NodeProbeKind::Runtime,
+                                    crate::metrics::NodeProbeOutcome::Error,
+                                    elapsed,
+                                );
                                 tracing::debug!(node=id, "runtime probe failed: {}", error.safe_detail);
-                                self.invalidate(id); return Err(ReportError::Unavailable);
+                                self.invalidate(id);
+                                return Err(ReportError::Unavailable);
                             }
                             Err(_) => {
+                                crate::metrics::record_node_probe(
+                                    id,
+                                    crate::metrics::NodeProbeKind::Runtime,
+                                    crate::metrics::NodeProbeOutcome::Timeout,
+                                    elapsed,
+                                );
                                 tracing::warn!(node=id, "runtime probe timed out");
-                                self.invalidate(id); return Err(ReportError::Unavailable);
+                                self.invalidate(id);
+                                return Err(ReportError::Unavailable);
                             }
                         }
                     }
@@ -246,9 +307,14 @@ impl RuntimeReports {
                 if self.caches.generation(&tag) != version {
                     return Err(ReportError::Superseded);
                 }
+                let checked_at = steve_store::now();
+                self.last_known_at
+                    .write()
+                    .unwrap()
+                    .insert(id.to_owned(), checked_at);
                 Ok(RuntimeReport {
                     caps,
-                    checked_at: steve_store::now(),
+                    checked_at,
                     received: tokio::time::Instant::now(),
                     link_generation: generation,
                 })
@@ -268,11 +334,16 @@ impl RuntimeReports {
     ) {
         self.nodes.write().unwrap().insert(node.to_owned());
         self.invalidate(node);
+        let checked_at = steve_store::now();
+        self.last_known_at
+            .write()
+            .unwrap()
+            .insert(node.to_owned(), checked_at);
         self.cache
             .get_or_load(node.to_owned(), || async {
                 Ok::<_, ()>(RuntimeReport {
                     caps,
-                    checked_at: steve_store::now(),
+                    checked_at,
                     received: tokio::time::Instant::now(),
                     link_generation: generation,
                 })
@@ -304,6 +375,10 @@ impl Runtimes {
     }
     pub fn set_node(&self, node: Arc<dyn steve_node_api::Node>) {
         let _ = self.node.set(node);
+    }
+    /// Overrides the per-Node remote runtime probe deadline (used by deterministic timeout tests).
+    pub fn set_remote_probe_timeout(&self, timeout: Duration) {
+        self.reports.set_remote_probe_timeout(timeout);
     }
     /// Both views must read the same report handle, never publish into one another.
     pub fn set_harnesses(&self, harnesses: Arc<crate::harnesses::HubHarnesses>) {

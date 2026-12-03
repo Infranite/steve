@@ -151,7 +151,10 @@ impl ConnSink {
     /// An incoming reaction creation or removal on a message.
     pub async fn reaction(&self, ev: ReactionEvent) -> ChannelResult<()> {
         self.open()?;
-        self.channels.on_reaction(&self.ws, &self.conn, ev)
+        let (ws, conn) = (self.ws.clone(), self.conn.clone());
+        self.channels
+            .blocking(move |ch| ch.on_reaction(&ws, &conn, ev))
+            .await
     }
 }
 

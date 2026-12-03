@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import json
 import math
@@ -23,7 +24,9 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
+import urllib.error
+import urllib.request
 
 HOSTED_MACOS_RUNNER = "macos-15"
 HOSTED_LINUX_RUNNER = "ubuntu-22.04"
@@ -31,11 +34,22 @@ HOSTED_LINUX_RUNNER = "ubuntu-22.04"
 # operators who want to pin a specific machine label configure repository variable `MACOS_RUNNER_LABELS`.
 DEFAULT_SELF_HOSTED_LABELS: tuple[str, ...] = ("self-hosted", "macOS", "ARM64")
 
-# Freshness window for `MACOS_RUNNER_STATUS.checked_at` (seconds). A heartbeat written
-# every minute allows up to 5 missed probes before falling back to GitHub-hosted macOS.
+# Freshness window for `MACOS_RUNNER_STATUS.checked_at` relative to `reference_time` (the workflow
+# run's `created_at`, when GitHub resolved `vars.MACOS_RUNNER_STATUS`). A heartbeat written every
+# minute allows up to 5 missed probes before falling back to GitHub-hosted macOS.
 STATUS_MAX_AGE_SECONDS = 300
+# Absolute freshness ceiling against current wall-clock time (`now`). Even if the status was fresh
+# when the run was created, a run queued past 30 minutes relies on an overly old snapshot and
+# falls back to GitHub-hosted macOS directly (while shorter waits remain protected by the watchdog).
+STATUS_ABSOLUTE_MAX_AGE_SECONDS = 30 * 60
 # Reject timestamps far in the future (corrupt clock or millisecond epoch passed as seconds).
 STATUS_MAX_FUTURE_SKEW_SECONDS = 60
+
+# Bounded GitHub API lookup for the workflow run's `created_at` timestamp.
+RUN_API_TIMEOUT_SECONDS = 10
+RUN_API_TRIES = 2
+RUN_API_RETRY_DELAY_SECONDS = 1
+DEFAULT_GITHUB_API_URL = "https://api.github.com"
 
 SELF_HOSTED_MACOS_SHARDS = 1
 DEFAULT_HOSTED_MACOS_SHARDS = 2
@@ -69,6 +83,7 @@ class RunnerDecision:
     detail: str
     busy: bool | None = None
     age_seconds: float | None = None
+    wall_age_seconds: float | None = None
 
     @property
     def runner_mode(self) -> str:
@@ -85,6 +100,7 @@ def _hosted(
     *,
     busy: bool | None = None,
     age_seconds: float | None = None,
+    wall_age_seconds: float | None = None,
 ) -> RunnerDecision:
     return RunnerDecision(
         runs_on=HOSTED_MACOS_RUNNER,
@@ -93,6 +109,7 @@ def _hosted(
         detail=detail,
         busy=busy,
         age_seconds=age_seconds,
+        wall_age_seconds=wall_age_seconds,
     )
 
 
@@ -122,6 +139,122 @@ def is_disabled(raw: str | None) -> bool:
     return (raw or "").strip().lower() in DISABLED_VALUES
 
 
+def parse_timestamp(raw: str | int | float | None) -> float | None:
+    """Parse a finite Unix epoch timestamp (seconds) or timezone-aware ISO-8601 timestamp."""
+    if raw is None or type(raw) is bool:
+        return None
+    if type(raw) in (int, float):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        pass
+    else:
+        return val if math.isfinite(val) else None
+    iso_text = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso_text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc).timestamp()
+
+
+def fetch_run_created_at(
+    repository: str,
+    run_id: str,
+    token: str | None,
+    *,
+    api_url: str = DEFAULT_GITHUB_API_URL,
+    tries: int = RUN_API_TRIES,
+    timeout: float = RUN_API_TIMEOUT_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    opener: Callable[..., object] = urllib.request.urlopen,
+) -> float | None:
+    """Fetch the current workflow run's `created_at` timestamp from the GitHub Actions API.
+
+    GitHub resolves repository `vars.*` when the workflow run is created, so `created_at` is the
+    exact snapshot timestamp for `MACOS_RUNNER_STATUS`. Fails softly to `None` (caller falls back to
+    wall-clock `now`, preserving fail-closed behaviour on API errors).
+    """
+    repo = repository.strip()
+    rid = run_id.strip()
+    if "/" not in repo or not rid.isdigit():
+        return None
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token and token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    url = f"{api_url.rstrip('/')}/repos/{repo}/actions/runs/{rid}"
+    request = urllib.request.Request(url, method="GET", headers=headers)
+    for left in reversed(range(max(1, tries))):
+        try:
+            with opener(request, timeout=timeout) as answer:  # type: ignore[operator]
+                body = answer.read()
+            payload = json.loads(body) if body else None
+            if isinstance(payload, dict):
+                return parse_timestamp(payload.get("created_at"))
+            return None
+        except urllib.error.HTTPError as err:
+            code = err.code
+            err.close()
+            if code < 500 or not left:
+                print(
+                    f"warning: failed to fetch workflow run created_at (HTTP {code}); "
+                    "falling back to job wall clock",
+                    file=sys.stderr,
+                )
+                return None
+        except (OSError, json.JSONDecodeError) as err:
+            if not left:
+                print(
+                    f"warning: failed to fetch workflow run created_at ({err}); "
+                    "falling back to job wall clock",
+                    file=sys.stderr,
+                )
+                return None
+        sleep(RUN_API_RETRY_DELAY_SECONDS)
+    return None
+
+
+def _ref_allowed(ref: str, allowed_ref: str | None, allowed_ref_prefix: str | None) -> bool:
+    if allowed_ref is not None and ref == allowed_ref:
+        return True
+    if allowed_ref_prefix is not None and ref.startswith(allowed_ref_prefix):
+        return True
+    return False
+
+
+def _needs_run_created_at(
+    *,
+    event_name: str,
+    ref: str,
+    allowed_ref: str | None,
+    allowed_ref_prefix: str | None,
+    status_raw: str | None,
+    disabled_raw: str | None,
+    labels_raw: str | None,
+    attempt: int,
+) -> bool:
+    """Return True only when this invocation will actually evaluate `MACOS_RUNNER_STATUS` freshness."""
+    return (
+        event_name == "push"
+        and _ref_allowed(ref, allowed_ref, allowed_ref_prefix)
+        and attempt <= 1
+        and not is_disabled(disabled_raw)
+        and parse_self_hosted_labels(labels_raw) is not None
+        and status_raw is not None
+        and bool(status_raw.strip())
+    )
+
+
 def select_macos_runner(
     *,
     event_name: str,
@@ -132,6 +265,7 @@ def select_macos_runner(
     disabled_raw: str | None = None,
     labels_raw: str | None = None,
     attempt: int = 1,
+    reference_time: float | None = None,
     now: float | None = None,
 ) -> RunnerDecision:
     """Decide whether this workflow attempt may use the self-hosted macOS runner."""
@@ -141,12 +275,7 @@ def select_macos_runner(
             SelectionReason.UNTRUSTED_EVENT,
             f"event {event_name!r} is not a trusted push",
         )
-    ref_ok = False
-    if allowed_ref is not None and ref == allowed_ref:
-        ref_ok = True
-    if allowed_ref_prefix is not None and ref.startswith(allowed_ref_prefix):
-        ref_ok = True
-    if not ref_ok:
+    if not _ref_allowed(ref, allowed_ref, allowed_ref_prefix):
         return _hosted(
             SelectionReason.UNTRUSTED_REF,
             f"ref {ref!r} is outside allowed self-hosted push refs",
@@ -215,38 +344,81 @@ def select_macos_runner(
         )
 
     now_s = time.time() if now is None else float(now)
-    age_s = now_s - float(checked_at)
+    ref_s = now_s if reference_time is None else float(reference_time)
+    ref_age_s = ref_s - float(checked_at)
+    wall_age_s = now_s - float(checked_at)
 
     if not online:
         return _hosted(
             SelectionReason.RUNNER_OFFLINE,
-            f"self-hosted macOS runner reported offline (age={age_s:.0f}s)",
+            f"self-hosted macOS runner reported offline (age={ref_age_s:.0f}s)",
             busy=busy_val,
-            age_seconds=age_s,
+            age_seconds=ref_age_s,
+            wall_age_seconds=wall_age_s,
         )
-    if age_s > STATUS_MAX_AGE_SECONDS:
-        return _hosted(
-            SelectionReason.STATUS_STALE,
-            f"MACOS_RUNNER_STATUS is stale (age={age_s:.0f}s > {STATUS_MAX_AGE_SECONDS}s)",
-            busy=busy_val,
-            age_seconds=age_s,
+    if ref_age_s < -STATUS_MAX_FUTURE_SKEW_SECONDS:
+        skew_detail = (
+            f"MACOS_RUNNER_STATUS.checked_at is {-ref_age_s:.0f}s ahead of run creation"
+            if reference_time is not None
+            else f"MACOS_RUNNER_STATUS.checked_at is {-ref_age_s:.0f}s in the future"
         )
-    if age_s < -STATUS_MAX_FUTURE_SKEW_SECONDS:
         return _hosted(
             SelectionReason.STATUS_FUTURE_SKEW,
-            f"MACOS_RUNNER_STATUS.checked_at is {-age_s:.0f}s in the future",
+            skew_detail,
             busy=busy_val,
-            age_seconds=age_s,
+            age_seconds=ref_age_s,
+            wall_age_seconds=wall_age_s,
+        )
+    if wall_age_s < -STATUS_MAX_FUTURE_SKEW_SECONDS:
+        return _hosted(
+            SelectionReason.STATUS_FUTURE_SKEW,
+            f"MACOS_RUNNER_STATUS.checked_at is {-wall_age_s:.0f}s in the future",
+            busy=busy_val,
+            age_seconds=ref_age_s,
+            wall_age_seconds=wall_age_s,
+        )
+    if ref_age_s > STATUS_MAX_AGE_SECONDS:
+        stale_detail = (
+            f"MACOS_RUNNER_STATUS was stale at run creation "
+            f"(age={ref_age_s:.0f}s > {STATUS_MAX_AGE_SECONDS}s, wall_age={wall_age_s:.0f}s)"
+            if reference_time is not None
+            else f"MACOS_RUNNER_STATUS is stale (age={ref_age_s:.0f}s > {STATUS_MAX_AGE_SECONDS}s)"
+        )
+        return _hosted(
+            SelectionReason.STATUS_STALE,
+            stale_detail,
+            busy=busy_val,
+            age_seconds=ref_age_s,
+            wall_age_seconds=wall_age_s,
+        )
+    if reference_time is not None and wall_age_s > STATUS_ABSOLUTE_MAX_AGE_SECONDS:
+        return _hosted(
+            SelectionReason.STATUS_STALE,
+            f"MACOS_RUNNER_STATUS exceeded absolute age cap "
+            f"(wall_age={wall_age_s:.0f}s > {STATUS_ABSOLUTE_MAX_AGE_SECONDS}s, run_create_age={ref_age_s:.0f}s)",
+            busy=busy_val,
+            age_seconds=ref_age_s,
+            wall_age_seconds=wall_age_s,
         )
 
     busy_note = f", busy={busy_val}" if busy_val is not None else ""
+    if reference_time is not None:
+        queue_wait_s = max(0.0, now_s - ref_s)
+        detail = (
+            f"selected self-hosted macOS runner {list(labels)} "
+            f"(age={ref_age_s:.0f}s at run creation, wall_age={wall_age_s:.0f}s, "
+            f"queue_wait={queue_wait_s:.0f}s{busy_note})"
+        )
+    else:
+        detail = f"selected self-hosted macOS runner {list(labels)} (age={ref_age_s:.0f}s{busy_note})"
     return RunnerDecision(
         runs_on=labels,
         self_hosted=True,
         reason=SelectionReason.SELF_HOSTED_ONLINE,
-        detail=f"selected self-hosted macOS runner {list(labels)} (age={age_s:.0f}s{busy_note})",
+        detail=detail,
         busy=busy_val,
-        age_seconds=age_s,
+        age_seconds=ref_age_s,
+        wall_age_seconds=wall_age_s,
     )
 
 
@@ -321,26 +493,77 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("ci", "release"), required=True)
     parser.add_argument("--allowed-ref", default=None, help="exact trusted ref (e.g. refs/heads/main)")
     parser.add_argument("--allowed-ref-prefix", default=None, help="trusted ref prefix (e.g. refs/tags/v)")
+    parser.add_argument(
+        "--reference-time",
+        default=None,
+        help="override freshness reference timestamp (ISO-8601 UTC or Unix epoch seconds; defaults to run created_at)",
+    )
     parser.add_argument("--now", type=float, default=None, help="override current Unix timestamp (seconds, for tests)")
     parser.add_argument("--github-output", type=Path, default=None, help="path to GITHUB_OUTPUT file")
     return parser
 
 
-def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    env: Mapping[str, str] = os.environ,
+    *,
+    opener: Callable[..., object] = urllib.request.urlopen,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
     args = build_parser().parse_args(argv)
     if args.allowed_ref is None and args.allowed_ref_prefix is None:
         print("error: supply --allowed-ref or --allowed-ref-prefix", file=sys.stderr)
         return 2
 
+    event_name = env.get("GITHUB_EVENT_NAME", "")
+    ref = env.get("GITHUB_REF", "")
+    status_raw = env.get("MACOS_RUNNER_STATUS")
+    disabled_raw = env.get("MACOS_RUNNER_DISABLED")
+    labels_raw = env.get("MACOS_RUNNER_LABELS")
+    attempt = _parse_attempt(env.get("GITHUB_RUN_ATTEMPT"))
+
+    reference_time: float | None = None
+    explicit_ref = args.reference_time if args.reference_time is not None else env.get("MACOS_RUNNER_STATUS_REFERENCE_TIME")
+    if explicit_ref is not None and str(explicit_ref).strip():
+        reference_time = parse_timestamp(explicit_ref)
+        if reference_time is None:
+            print(
+                f"warning: ignoring unparseable reference time {explicit_ref!r}; falling back to job wall clock",
+                file=sys.stderr,
+            )
+    elif (
+        _needs_run_created_at(
+            event_name=event_name,
+            ref=ref,
+            allowed_ref=args.allowed_ref,
+            allowed_ref_prefix=args.allowed_ref_prefix,
+            status_raw=status_raw,
+            disabled_raw=disabled_raw,
+            labels_raw=labels_raw,
+            attempt=attempt,
+        )
+        and env.get("GITHUB_REPOSITORY")
+        and env.get("GITHUB_RUN_ID")
+    ):
+        reference_time = fetch_run_created_at(
+            env["GITHUB_REPOSITORY"],
+            env["GITHUB_RUN_ID"],
+            env.get("GITHUB_TOKEN"),
+            api_url=env.get("GITHUB_API_URL", DEFAULT_GITHUB_API_URL),
+            opener=opener,
+            sleep=sleep,
+        )
+
     decision = select_macos_runner(
-        event_name=env.get("GITHUB_EVENT_NAME", ""),
-        ref=env.get("GITHUB_REF", ""),
+        event_name=event_name,
+        ref=ref,
         allowed_ref=args.allowed_ref,
         allowed_ref_prefix=args.allowed_ref_prefix,
-        status_raw=env.get("MACOS_RUNNER_STATUS"),
-        disabled_raw=env.get("MACOS_RUNNER_DISABLED"),
-        labels_raw=env.get("MACOS_RUNNER_LABELS"),
-        attempt=_parse_attempt(env.get("GITHUB_RUN_ATTEMPT")),
+        status_raw=status_raw,
+        disabled_raw=disabled_raw,
+        labels_raw=labels_raw,
+        attempt=attempt,
+        reference_time=reference_time,
         now=args.now,
     )
     outputs = build_outputs(

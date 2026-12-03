@@ -385,6 +385,7 @@
   "hub.project.no_release": "This project has no release method, so there is nothing to set a done condition on",
   "hub.project.node_remote_unsupported": "A project can only be created on the Hub's built-in Node for now: sessions do not run on other Nodes yet",
   "hub.project.project_dir_missing": "Project directory doesn't exist: %{path}",
+  "hub.project.release_owner_only": "Only the owner can change a project's release step.",
   "hub.project.setup_auth": "The repository is not accessible. Check its address, Git credentials, SSH host trust and repository access on the Hub Node, then retry.",
   "hub.project.setup_branch": "The branch was not found or its name is invalid. Leave it blank for the remote default.",
   "hub.project.setup_busy": "The Hub Node is cloning other repositories. Try again shortly.",

@@ -179,7 +179,9 @@ impl ChangeOp for Permission {
                 row.disabled_caps.push(spaces::SEND_AS_USER_CAP.into());
                 row.disabled_caps.sort();
             }
-            if let Some(ch) = self.0.get() {
+            if let Some(ch) = self.0.get()
+                && ch.connections().provider(&row.adapter).is_some()
+            {
                 row.caps = ch.connections().effective_caps(&row);
             }
             Connections(w).update(&row, steve_store::now())?;

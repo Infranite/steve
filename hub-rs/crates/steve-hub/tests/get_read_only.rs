@@ -437,6 +437,57 @@ async fn get_me_attention_and_feed_execute_zero_sqlite_write_transactions() {
     assert_eq!(status, 200, "{marked}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_personas_is_read_only_in_steady_state_and_never_blocks_on_writer_lock() {
+    let e = start_hub().await;
+
+    // First GET /api/personas seeds the workspace default persona once.
+    let (status, seeded) = e.call("GET", "/api/personas", None).await;
+    assert_eq!(status, 200, "{seeded}");
+    let list = seeded.as_array().expect("personas array");
+    assert_eq!(list.len(), 1);
+    let pid = list[0]["id"].as_str().expect("persona id").to_string();
+
+    let tx_baseline = e.store.write_tx_count();
+    let (status, again) = e.call("GET", "/api/personas", None).await;
+    assert_eq!(status, 200, "{again}");
+    let (status, detail) = e.call("GET", &format!("/api/personas/{pid}"), None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(
+        e.store.write_tx_count(),
+        tx_baseline,
+        "steady-state GET /api/personas and GET /api/personas/{{id}} must execute 0 SQLite writes"
+    );
+
+    // Hold the global SQLite writer mutex on another thread; GET /api/personas must still return
+    // immediately from WAL readers without waiting on the writer lock.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let store = e.store.clone();
+    let holder = std::thread::spawn(move || {
+        store
+            .write(|_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .expect("writer holder");
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("writer lock acquired");
+
+    let (status, while_locked) =
+        tokio::time::timeout(Duration::from_secs(2), e.call("GET", "/api/personas", None))
+            .await
+            .expect("GET /api/personas must not block on SQLite writer lock");
+    assert_eq!(status, 200, "{while_locked}");
+    assert_eq!(while_locked, seeded);
+
+    let _ = release_tx.send(());
+    holder.join().expect("writer holder join");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn seventeen_concurrent_sessions_with_attention_polls_never_hit_a_locked_database() {
     let e = start_hub().await;

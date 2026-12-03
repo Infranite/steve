@@ -353,6 +353,23 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Deterministic owner recovery actions invoked on skipped channel replies. Labels: action (draft_for_approval), result (ok, reused, forbidden, error).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_supersession_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel presence supersession checks and updates. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_supersession_total",
+        Count,
+        "Channel presence supersession passes by caller and outcome. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_supersession_write_lock_seconds",
+        Seconds,
+        Buckets::Default,
+        "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
+    ),
     MetricSpec::counter(
         "steve_connection_upstream_revoke_total",
         Count,
@@ -1076,6 +1093,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Hub-submitted policy change proposals processed by a Node. Label: outcome (queued, cancelled).",
     ),
+    MetricSpec::histogram(
+        "steve_node_probe_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a Hub-to-Node discovery probe. Labels: node, kind (build, harness, removal, runtime), outcome (ok, timeout, error, stale_generation).",
+    ),
+    MetricSpec::counter(
+        "steve_node_probes_total",
+        Count,
+        "Hub-to-Node discovery probes completed by kind and outcome. Labels: node, kind (build, harness, removal, runtime), outcome (ok, timeout, error, stale_generation).",
+    ),
     MetricSpec::gauge(
         "steve_node_process_cpu_seconds",
         Seconds,
@@ -1488,6 +1516,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         Buckets::Count,
         "Store connections the snapshot handler took after authorization.",
+    ),
+    MetricSpec::counter(
+        "steve_release_config_mutations_total",
+        Count,
+        "Project release step configuration mutations at the API boundary. Labels: action (update, clear), outcome (ok, forbidden, invalid).",
+    ),
+    MetricSpec::histogram(
+        "steve_release_execution_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of a Node-executed project release step. Labels: outcome (exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
+        "steve_release_executions_total",
+        Count,
+        "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
     ),
     MetricSpec::counter(
         "steve_retention_affected_total",

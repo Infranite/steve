@@ -3,10 +3,11 @@
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, patch};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::connections::Connections;
 use super::service::{self as svc, AccountsParams};
 use crate::{ApiResult, Body, Caller, Modules};
 
@@ -15,7 +16,7 @@ fn to<T: Serialize>(v: T) -> ApiResult<Json<Value>> {
 }
 
 /// The A1 routes, relative to `/api`.
-pub fn routes() -> Router<Modules> {
+pub fn routes(conns: Connections) -> Router<Modules> {
     Router::new()
         .route("/systems", get(systems))
         .route("/accounts", get(list).post(create))
@@ -25,6 +26,7 @@ pub fn routes() -> Router<Modules> {
         )
         .route("/match-rules", get(rules))
         .route("/match-rules/{id}", patch(patch_rule))
+        .layer(Extension(conns))
 }
 
 async fn systems(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>> {
@@ -33,35 +35,43 @@ async fn systems(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>
 
 async fn list(
     State(m): State<Modules>,
+    Extension(conns): Extension<Connections>,
     who: Caller,
     Query(q): Query<AccountsParams>,
 ) -> ApiResult<Json<Value>> {
-    m.blocking(move |m| to(svc::list(m, &who, q)?)).await
+    m.blocking(move |m| to(svc::list(m, &conns, &who, q)?))
+        .await
 }
 
 async fn get_one(
     State(m): State<Modules>,
+    Extension(conns): Extension<Connections>,
     who: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    m.blocking(move |m| to(svc::get(m, &who, &id)?)).await
+    m.blocking(move |m| to(svc::get(m, &conns, &who, &id)?))
+        .await
 }
 
 async fn create(
     State(m): State<Modules>,
+    Extension(conns): Extension<Connections>,
     who: Caller,
     Body(b): Body<svc::NewAccountBody>,
 ) -> ApiResult<Json<Value>> {
-    m.blocking(move |m| to(svc::create(m, &who, b)?)).await
+    m.blocking(move |m| to(svc::create(m, &conns, &who, b)?))
+        .await
 }
 
 async fn patch_one(
     State(m): State<Modules>,
+    Extension(conns): Extension<Connections>,
     who: Caller,
     Path(id): Path<String>,
     Body(b): Body<svc::AccountPatchBody>,
 ) -> ApiResult<Json<Value>> {
-    m.blocking(move |m| to(svc::patch(m, &who, &id, b)?)).await
+    m.blocking(move |m| to(svc::patch(m, &conns, &who, &id, b)?))
+        .await
 }
 
 async fn delete_one(

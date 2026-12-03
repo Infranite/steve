@@ -298,12 +298,7 @@ async fn serve_after(
     if node.as_str() != crate::wire::local_service::NODE_ID
         && let Some(up) = svc.upgrades.get().cloned()
     {
-        let (store, id) = (svc.store.clone(), node.to_string());
-        tokio::spawn(async move {
-            if up.look(&id).await.is_some() {
-                super::tell(&store, &id).await;
-            }
-        });
+        up.spawn_look_if_idle(svc.store.clone(), node.to_string());
     }
     // an upgrade-only link serves the upgrade methods and nothing else
     if conn.is_upgrade() {

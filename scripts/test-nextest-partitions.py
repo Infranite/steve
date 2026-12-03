@@ -401,9 +401,9 @@ class WorkflowArchiveTests(unittest.TestCase):
         self.assertIsNotNone(shards_match)
         self.assertEqual(json.loads(shards_match.group(1)), {"ubuntu-22.04": 4, "macos-15": 2})
 
-        for build_job, runner, min_timeout in (
-            ("rust-build-linux", "ubuntu-22.04", 45),
-            ("rust-build-macos", "macos-15", 60),
+        for build_job, runner, min_timeout, archive_arg in (
+            ("rust-build-linux", "ubuntu-22.04", 45, "rust-test-archive.tar.zst"),
+            ("rust-build-macos", "macos-15", 60, '"$ARCHIVE_FILE"'),
         ):
             body = self.job_block(build_job)
             timeout = re.search(r"^\s+timeout-minutes:\s*(\d+)\b", body, re.MULTILINE)
@@ -411,8 +411,8 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertGreaterEqual(int(timeout.group(1)), min_timeout)
             self.assertIn("cargo nextest archive", body)
             self.assertIn("--zstd-level 1", body)
-            self.assertIn("--archive-file rust-test-archive.tar.zst", body)
-            self.assertIn("python3 scripts/slim-nextest-archive.py repack rust-test-archive.tar.zst", body)
+            self.assertIn(f"--archive-file {archive_arg}", body)
+            self.assertIn(f"python3 scripts/slim-nextest-archive.py repack {archive_arg}", body)
             self.assertIn("full.json", body)
             self.assertIn(
                 'python3 scripts/nextest-partitions.py --summarize-full ci-build-artifacts/full.json --github-output "$GITHUB_OUTPUT"',

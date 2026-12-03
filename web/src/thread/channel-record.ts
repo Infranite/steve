@@ -1,7 +1,7 @@
 /* A channel conversation's record (#243, #706) as the IM page reads it: every message of the chat once, by time, on its
  * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
  * is tested without a page. */
-import type { ConvRecord, Handling, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
+import type { ConvRecord, ConvRow, Handling, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
 import { t as tr } from "../i18n/index.ts"
 
 /** what the read marker needs of a conversation message */
@@ -214,4 +214,26 @@ export const handlingWorthSaying = (state: HandlingState | undefined, mine = fal
  *  outbound sends already handed to the outbox (`pending`) and turns running in the main conversation cannot */
 export function canStopHandling(h?: Pick<Handling, "state" | "out_status" | "main_turn"> | null): boolean {
   return h?.state === "working" && h.out_status !== "pending" && !h.main_turn
+}
+
+/** Sidebar preview line for one conversation row: attributes the latest visible message to `me`,
+ *  `steve` (or its speaking persona), or another sender's display name without repeating the
+ *  counterpart's name in a 1:1 DM or prefixing an empty preview. */
+export function conversationPreview(
+  r: Pick<ConvRow, "dm" | "name" | "last_text" | "last_author" | "last_sender_name">,
+  steveName?: string,
+): { sender: string | null; text: string } {
+  const text = r.last_text.trim()
+  if (!text) return { sender: null, text: tr("thread:conv.noPreview") }
+  if (r.last_author === "me") {
+    return { sender: tr("thread:conv.lastAuthorMe"), text }
+  }
+  if (r.last_author === "steve") {
+    return { sender: r.last_sender_name?.trim() || steveName?.trim() || "Steve", text }
+  }
+  const other = r.last_sender_name?.trim() || null
+  if (r.dm && other && other === r.name.trim()) {
+    return { sender: null, text }
+  }
+  return { sender: other, text }
 }

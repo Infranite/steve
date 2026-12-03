@@ -22,6 +22,7 @@ from enum import Enum
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -186,6 +187,170 @@ def _format_mib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MiB"
 
 
+def _is_sigpipe_returncode(rc: int) -> bool:
+    """Return True when a child process terminated with SIGPIPE because its reader closed the pipe."""
+    sigpipe = getattr(signal, "SIGPIPE", None)
+    return sigpipe is not None and rc == -sigpipe
+
+
+def _is_decompressor_pipe_consequence(rc: int, stderr: str) -> bool:
+    """Return True when the decompressor died only because the consumer closed its stdout pipe."""
+    return _is_sigpipe_returncode(rc) or (rc != 0 and "broken pipe" in stderr.lower())
+
+
+def _format_exception(err: BaseException | None) -> str:
+    if err is None:
+        return "none"
+    return f"{type(err).__name__}: {err}"
+
+
+def _format_proc_status(
+    label: str,
+    rc: int,
+    stderr: str,
+    *,
+    sigpipe_consequence: bool = False,
+) -> str:
+    if _is_sigpipe_returncode(rc):
+        note = "SIGPIPE after consumer failed" if sigpipe_consequence else "SIGPIPE"
+        suffix = f": {stderr}" if stderr else ""
+        return f"{label} rc={rc} ({note}){suffix}"
+    if sigpipe_consequence and rc != 0 and "broken pipe" in stderr.lower():
+        return f"{label} rc={rc} (pipe closed after consumer failed): {stderr}"
+    if stderr:
+        return f"{label} rc={rc}: {stderr}"
+    return f"{label} rc={rc}"
+
+
+def _format_free_disk(directory: Path) -> str | None:
+    try:
+        free_bytes = shutil.disk_usage(directory).free
+    except OSError:
+        return None
+    return _format_mib(free_bytes)
+
+
+def _format_context(last_member: str | None, free_disk: str | None) -> str:
+    parts: list[str] = []
+    if last_member is not None:
+        parts.append(f"last_member={last_member!r}")
+    if free_disk is not None:
+        parts.append(f"free_disk={free_disk}")
+    return f"; {', '.join(parts)}" if parts else ""
+
+
+def _resolve_repack_error(
+    *,
+    tar_error: Exception | None,
+    enc_rc: int,
+    enc_err: str,
+    dec_rc: int,
+    dec_err: str,
+    last_member: str | None = None,
+    free_disk: str | None = None,
+) -> ArchiveError | None:
+    """Resolve repack pipeline failures in causal order without masking root causes behind SIGPIPE."""
+    if enc_rc == 0 and tar_error is None and dec_rc == 0:
+        return None
+
+    dec_pipe_closed = _is_decompressor_pipe_consequence(dec_rc, dec_err)
+    consumer_failed = tar_error is not None or enc_rc != 0
+    ctx_suffix = _format_context(last_member, free_disk)
+    tar_summary = f"tar_error={_format_exception(tar_error)}"
+    enc_summary = _format_proc_status("zstd compress", enc_rc, enc_err)
+    dec_summary = _format_proc_status(
+        "zstd decompress",
+        dec_rc,
+        dec_err,
+        sigpipe_consequence=consumer_failed and dec_pipe_closed,
+    )
+
+    # 1. Compressor failure (`enc_rc != 0`) is always a downstream process failure (e.g. disk full,
+    #    OOM/signal kill, invalid options). It causes `BrokenPipeError` in the tar writer and, once
+    #    `finally` closes `dec.stdout`, SIGPIPE in the decompressor; report the compressor first.
+    if enc_rc != 0:
+        return ArchiveError(
+            ArchiveErrorKind.PROCESS_FAILED,
+            f"zstd compress failed (rc={enc_rc}): {enc_err or '<no stderr>'}; "
+            f"{tar_summary}; {dec_summary}{ctx_suffix}",
+        )
+
+    # 2. Genuine non-SIGPIPE decompressor failure (corrupt or truncated zstd input) precedes any
+    #    downstream `tarfile` read/EOF error it caused.
+    if dec_rc != 0 and not dec_pipe_closed:
+        return ArchiveError(
+            ArchiveErrorKind.CORRUPT_ARCHIVE,
+            f"zstd decompress failed (rc={dec_rc}): {dec_err or '<no stderr>'}; "
+            f"{tar_summary}; {enc_summary}{ctx_suffix}",
+        )
+
+    # 3. Tar loop failure while compressor exited 0 and decompressor either succeeded or only hit
+    #    SIGPIPE after the consumer closed `dec.stdout`.
+    if tar_error is not None:
+        kind = (
+            ArchiveErrorKind.CORRUPT_ARCHIVE
+            if isinstance(tar_error, (tarfile.TarError, EOFError))
+            else ArchiveErrorKind.PROCESS_FAILED
+        )
+        return ArchiveError(
+            kind,
+            f"tar stream failed: {_format_exception(tar_error)}; "
+            f"{enc_summary}; {dec_summary}{ctx_suffix}",
+        )
+
+    # 4. Decompressor failed after the tar stream finished cleanly (e.g. frame checksum mismatch).
+    return ArchiveError(
+        ArchiveErrorKind.CORRUPT_ARCHIVE,
+        f"zstd decompress failed (rc={dec_rc}): {dec_err or '<no stderr>'}; "
+        f"{tar_summary}; {enc_summary}{ctx_suffix}",
+    )
+
+
+def _resolve_extract_error(
+    *,
+    tar_error: Exception | None,
+    dec_rc: int,
+    dec_err: str,
+    last_member: str | None = None,
+    free_disk: str | None = None,
+) -> ArchiveError | None:
+    """Resolve extract pipeline failures in causal order without masking consumer errors behind SIGPIPE."""
+    if tar_error is None and dec_rc == 0:
+        return None
+
+    dec_pipe_closed = _is_decompressor_pipe_consequence(dec_rc, dec_err)
+    ctx_suffix = _format_context(last_member, free_disk)
+    tar_summary = f"tar_error={_format_exception(tar_error)}"
+    dec_summary = _format_proc_status(
+        "zstd decompress",
+        dec_rc,
+        dec_err,
+        sigpipe_consequence=tar_error is not None and dec_pipe_closed,
+    )
+
+    if dec_rc != 0 and not dec_pipe_closed:
+        return ArchiveError(
+            ArchiveErrorKind.CORRUPT_ARCHIVE,
+            f"zstd decompress failed (rc={dec_rc}): {dec_err or '<no stderr>'}; "
+            f"{tar_summary}{ctx_suffix}",
+        )
+    if tar_error is not None:
+        kind = (
+            ArchiveErrorKind.CORRUPT_ARCHIVE
+            if isinstance(tar_error, (tarfile.TarError, EOFError))
+            else ArchiveErrorKind.PROCESS_FAILED
+        )
+        return ArchiveError(
+            kind,
+            f"tar extract failed: {_format_exception(tar_error)}; {dec_summary}{ctx_suffix}",
+        )
+    return ArchiveError(
+        ArchiveErrorKind.CORRUPT_ARCHIVE,
+        f"zstd decompress failed (rc={dec_rc}): {dec_err or '<no stderr>'}; "
+        f"{tar_summary}{ctx_suffix}",
+    )
+
+
 def _append_step_summary(line: str) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
@@ -225,6 +390,7 @@ def repack_archive(
     dec: subprocess.Popen[bytes] | None = None
     enc: subprocess.Popen[bytes] | None = None
     tar_error: Exception | None = None
+    last_member: str | None = None
     try:
         dec = subprocess.Popen(
             [zstd, "-dq", f"--long={max(window_log, 27)}", "--stdout", str(src)],
@@ -248,6 +414,7 @@ def repack_archive(
                 ) as writer,
             ):
                 for member in reader:
+                    last_member = member.name
                     rel = normalize_tar_member_name(member.name)
                     _validate_tar_member(rel, member)
                     if member.isfile() and should_drop_member(member.name):
@@ -293,12 +460,17 @@ def repack_archive(
             enc.stderr.close()
         dec_rc = dec.wait()
         enc_rc = enc.wait()
-        if dec_rc != 0:
-            raise ArchiveError(ArchiveErrorKind.CORRUPT_ARCHIVE, f"zstd decompress failed (rc={dec_rc}): {dec_err}")
-        if tar_error is not None:
-            raise ArchiveError(ArchiveErrorKind.CORRUPT_ARCHIVE, f"tar stream failed: {tar_error}") from None
-        if enc_rc != 0:
-            raise ArchiveError(ArchiveErrorKind.PROCESS_FAILED, f"zstd compress failed (rc={enc_rc}): {enc_err}")
+        repack_err = _resolve_repack_error(
+            tar_error=tar_error,
+            enc_rc=enc_rc,
+            enc_err=enc_err,
+            dec_rc=dec_rc,
+            dec_err=dec_err,
+            last_member=last_member,
+            free_disk=_format_free_disk(dst.parent) if (enc_rc != 0 or tar_error is not None) else None,
+        )
+        if repack_err is not None:
+            raise repack_err from None
         if kept_entries == 0:
             raise ArchiveError(ArchiveErrorKind.CORRUPT_ARCHIVE, "repacked archive contains zero entries")
 
@@ -369,6 +541,7 @@ def extract_archive(
 
     dec: subprocess.Popen[bytes] | None = None
     tar_error: Exception | None = None
+    last_member: str | None = None
     extracted_entries = 0
     extracted_files = 0
     extracted_bytes = 0
@@ -382,6 +555,7 @@ def extract_archive(
         try:
             with tarfile.open(fileobj=dec.stdout, mode="r|") as reader:
                 for member in reader:
+                    last_member = member.name
                     rel = normalize_tar_member_name(member.name)
                     _validate_tar_member(rel, member)
                     if str(rel) == ".":
@@ -443,10 +617,15 @@ def extract_archive(
         if dec.stderr:
             dec.stderr.close()
         dec_rc = dec.wait()
-        if dec_rc != 0:
-            raise ArchiveError(ArchiveErrorKind.CORRUPT_ARCHIVE, f"zstd decompress failed (rc={dec_rc}): {dec_err}")
-        if tar_error is not None:
-            raise ArchiveError(ArchiveErrorKind.CORRUPT_ARCHIVE, f"tar extract failed: {tar_error}") from None
+        extract_err = _resolve_extract_error(
+            tar_error=tar_error,
+            dec_rc=dec_rc,
+            dec_err=dec_err,
+            last_member=last_member,
+            free_disk=_format_free_disk(dest) if tar_error is not None else None,
+        )
+        if extract_err is not None:
+            raise extract_err from None
         if extracted_entries == 0:
             raise ArchiveError(ArchiveErrorKind.CORRUPT_ARCHIVE, "extracted archive contained zero entries")
     except BaseException:

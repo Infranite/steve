@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use steve_node_api::testkit::FakeNode;
 use steve_node_api::*;
@@ -14,6 +14,7 @@ pub struct Delayed {
     disconnected: std::sync::Mutex<Option<Code>>,
     pub entered: tokio::sync::Notify,
     pub gate: tokio::sync::Semaphore,
+    pub probe_calls: AtomicUsize,
 }
 impl Delayed {
     pub fn new(base: Arc<FakeNode>) -> Arc<Self> {
@@ -23,6 +24,7 @@ impl Delayed {
             disconnected: std::sync::Mutex::new(None),
             entered: tokio::sync::Notify::new(),
             gate: tokio::sync::Semaphore::new(0),
+            probe_calls: AtomicUsize::new(0),
         })
     }
     pub fn disconnect(&self, code: Code) {
@@ -149,6 +151,7 @@ impl Discovery for Delayed {
     }
 
     async fn probe(&self, _fresh: bool) -> ApiResult<Capabilities> {
+        self.probe_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(code) = *self.disconnected.lock().unwrap() {
             return Err(Error::new(code, "persistent disconnect"));
         }

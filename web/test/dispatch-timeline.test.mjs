@@ -5,7 +5,7 @@ import { formatDispatchTimelineEvent } from "../src/dispatch-timeline.ts"
 
 const NODES = [
   { id: "local", name: "Hub" },
-  { id: "nod_mbp_1", name: "HOME-MBP" },
+  { id: "nod_mbp_1", name: "Studio-Mac" },
   { id: "nod_unnamed", name: "   " },
 ]
 
@@ -20,7 +20,7 @@ test("dispatch timeline displays friendly remote Node names, localized local lab
       botLabel,
       NODES,
     )
-    assert.ok(selectedRemote.includes("HOME-MBP"), selectedRemote)
+    assert.ok(selectedRemote.includes("Studio-Mac"), selectedRemote)
     assert.ok(!selectedRemote.includes("nod_mbp_1"), selectedRemote)
 
     const selectedLocal = formatDispatchTimelineEvent(
@@ -45,7 +45,7 @@ test("dispatch timeline displays friendly remote Node names, localized local lab
       botLabel,
       NODES,
     )
-    assert.ok(invalidMismatch.includes("HOME-MBP"), invalidMismatch)
+    assert.ok(invalidMismatch.includes("Studio-Mac"), invalidMismatch)
     assert.ok(!invalidMismatch.includes("nod_mbp_1"), invalidMismatch)
     assert.ok(invalidMismatch.includes("冲突"), invalidMismatch)
 
@@ -56,7 +56,7 @@ test("dispatch timeline displays friendly remote Node names, localized local lab
       botLabel,
       NODES,
     )
-    assert.ok(invalidMismatchEn.includes("HOME-MBP"), invalidMismatchEn)
+    assert.ok(invalidMismatchEn.includes("Studio-Mac"), invalidMismatchEn)
     assert.ok(invalidMismatchEn.includes("pinned"), invalidMismatchEn)
   } finally {
     await i18n.changeLanguage("zh-CN")

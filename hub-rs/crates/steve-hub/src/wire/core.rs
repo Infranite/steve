@@ -93,6 +93,7 @@ pub struct BotNodeCandidate {
     pub state: BotNodeState,
     pub reason: Option<steve_types::PlacementRejection>,
     pub checked_at: Option<i64>,
+    pub stale: bool,
     pub provider_verified: bool,
 }
 

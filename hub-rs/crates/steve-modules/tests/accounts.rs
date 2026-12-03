@@ -3,8 +3,14 @@
 //! proposal), handle conflicts 409, accounts following a merge and coming back on split — plus the REST
 //! branches, the contacts ports and the change operations. Tables from migration 5 (steve-store).
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use axum::Router;
 use serde_json::{Value, json};
+use steve_modules::accounts::connections::{
+    AccountInfo, AuthKind, ConnCx, ConnectionProvider, ProviderError,
+};
 use steve_modules::accounts::{self, AccountHooks, ExtraHandle, Hints, Identified, identify};
 use steve_modules::changes::{self, Origin, Plan, Prepared};
 use steve_modules::contacts::{self, PartyHooks};
@@ -12,13 +18,39 @@ use steve_modules::testkit::{ME, OTHER, TestEnv, WS, WS2, call, caller};
 use steve_modules::{ApiError, Caller};
 use steve_store::testkit::modules::accounts as fixtures;
 
+struct TestGmailProvider;
+
+#[async_trait]
+impl ConnectionProvider for TestGmailProvider {
+    fn id(&self) -> &str {
+        "gmail"
+    }
+    fn system(&self) -> &str {
+        "gmail"
+    }
+    fn name(&self) -> &str {
+        "Gmail"
+    }
+    fn caps(&self) -> &[&'static str] {
+        &["mail.read"]
+    }
+    fn auth(&self) -> AuthKind {
+        AuthKind::Credential
+    }
+    async fn verify(&self, _cx: &ConnCx) -> Result<AccountInfo, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+}
+
 fn env() -> TestEnv {
     TestEnv::new(accounts::register)
 }
 
 fn app(t: &TestEnv) -> Router {
     contacts::routes(accounts::ports())
-        .merge(accounts::routes())
+        .merge(accounts::routes(
+            t.connections_with(vec![Arc::new(TestGmailProvider)]),
+        ))
         .with_state(t.modules.clone())
 }
 
@@ -895,9 +927,27 @@ async fn cards_keep_only_the_last_four_digits() {
     let a = fixtures::sole_handle(t.store()).unwrap();
     let (h, d) = (a.0, a.1);
     assert_eq!((h.as_str(), d.as_str()), ("card:4821:bank", "•••• 4821"));
-    // the full number is nowhere in the database
+    // The full card number (in any formatting) and its non-last-4 digit runs must never appear
+    // anywhere in the database (accounts, handles, audit, revisions). Check 8+ digit runs and
+    // spaced/hyphenated pairs rather than an isolated 4-digit fragment that can collide with
+    // generated IDs or timestamps.
     let dump = fixtures::account_storage_text(t.store()).unwrap();
-    assert!(!dump.contains("6225") && !dump.contains("88123456"));
+    for forbidden in [
+        "6225881234564821",
+        "6225 8812 3456 4821",
+        "6225-8812-3456-4821",
+        "62258812",
+        "88123456",
+        "34564821",
+        "6225 8812",
+        "8812 3456",
+        "3456 4821",
+    ] {
+        assert!(
+            !dump.contains(forbidden),
+            "card number fragment {forbidden:?} leaked into account storage dump: {dump}"
+        );
+    }
     let (s, _) = req(
         &r,
         &me(),
@@ -2182,4 +2232,106 @@ async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_i
         .expect("merge proposal");
     assert_eq!(proposal["from_nameless"], true);
     assert_eq!(proposal["from_label"], "未知飞书用户");
+}
+
+#[tokio::test]
+async fn account_connection_out_converges_caps_and_hides_uninstalled_adapter_caps() {
+    struct ConvergingProvider;
+
+    #[async_trait]
+    impl ConnectionProvider for ConvergingProvider {
+        fn id(&self) -> &str {
+            "gmail"
+        }
+        fn system(&self) -> &str {
+            "gmail"
+        }
+        fn name(&self) -> &str {
+            "Gmail"
+        }
+        fn caps(&self) -> &[&'static str] {
+            &["mail.read", "cal.read"]
+        }
+        fn default_caps_for(&self, available: &[String], _config: &Value) -> Vec<String> {
+            available
+                .iter()
+                .filter(|c| c.as_str() == "cal.read")
+                .cloned()
+                .collect()
+        }
+        fn auth(&self) -> AuthKind {
+            AuthKind::Credential
+        }
+        async fn verify(&self, _cx: &ConnCx) -> Result<AccountInfo, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+    }
+
+    let t = env();
+    let r = contacts::routes(accounts::ports())
+        .merge(accounts::routes(
+            t.connections_with(vec![Arc::new(ConvergingProvider)]),
+        ))
+        .with_state(t.modules.clone());
+    let mine = ok(
+        &r,
+        "POST",
+        "/accounts",
+        json!({ "system_id": "gmail", "kind": "personal", "handle": "conv@example.test" }),
+    )
+    .await;
+    let acc_id = id(&mine);
+    fixtures::gmail_connection(t.store(), &acc_id, true).unwrap();
+
+    // Inject stale unavailable cap alongside `mail.read`, without disabling default `cal.read`.
+    t.store()
+        .write(|w| {
+            let mut row = steve_store::Connections(w)
+                .get("con_1")?
+                .expect("connection exists");
+            row.caps = vec!["mail.read".into(), "stale.legacy".into()];
+            row.disabled_caps = Vec::new();
+            steve_store::Connections(w).update(&row, steve_store::now())
+        })
+        .unwrap();
+
+    let got = ok(&r, "GET", &format!("/accounts/{acc_id}"), Value::Null).await;
+    assert_eq!(got["connection"]["caps"], json!(["mail.read", "cal.read"]));
+    let listed = ok(&r, "GET", "/accounts?scope=mine", Value::Null).await;
+    let listed_acc = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == acc_id)
+        .expect("account in list");
+    assert_eq!(
+        listed_acc["connection"]["caps"],
+        json!(["mail.read", "cal.read"])
+    );
+
+    // Explicitly disabling `cal.read` suppresses the default on both detail and list.
+    t.store()
+        .write(|w| {
+            let mut row = steve_store::Connections(w)
+                .get("con_1")?
+                .expect("connection exists");
+            row.disabled_caps = vec!["cal.read".into()];
+            steve_store::Connections(w).update(&row, steve_store::now())
+        })
+        .unwrap();
+    let got_off = ok(&r, "GET", &format!("/accounts/{acc_id}"), Value::Null).await;
+    assert_eq!(got_off["connection"]["caps"], json!(["mail.read"]));
+
+    // Uninstalled adapter reports `[]` without touching stored rows.
+    let uninstalled = contacts::routes(accounts::ports())
+        .merge(accounts::routes(t.connections()))
+        .with_state(t.modules.clone());
+    let got_uninstalled = ok(
+        &uninstalled,
+        "GET",
+        &format!("/accounts/{acc_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(got_uninstalled["connection"]["caps"], json!([]));
 }

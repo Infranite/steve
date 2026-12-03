@@ -2,15 +2,19 @@
 """Unit tests for `scripts/slim-nextest-archive.py`."""
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("slim-nextest-archive.py")
 spec = importlib.util.spec_from_file_location("slim_nextest_archive", SCRIPT)
@@ -364,6 +368,188 @@ class SlimNextestArchiveTests(unittest.TestCase):
             with self.assertRaises(slim.ArchiveError) as ctx4:
                 slim.extract_archive(zero_bin, dest_dir=root / "out2", window_log=27, out=io.StringIO())
             self.assertEqual(ctx4.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+
+    def test_repack_reports_compressor_failure_mid_stream_over_decompressor_sigpipe(self) -> None:
+        real_zstd = shutil.which("zstd")
+        self.assertIsNotNone(real_zstd, "zstd must be installed to run this test")
+        assert real_zstd is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "big.tar.zst"
+            # Multi-MiB distinct payload so `zstd -dq` is actively blocked writing to the pipe
+            # when the compressor aborts mid-stream, triggering a real OS SIGPIPE (rc=-13).
+            chunk_a = bytes(range(256)) * (4 * 1024)  # 1 MiB
+            make_tar_zst(
+                archive,
+                [
+                    ("target/debug/deps/bin_a-111", chunk_a * 4, 0o755),
+                    ("target/debug/deps/bin_b-222", chunk_a * 4, 0o755),
+                    ("target/debug/deps/bin_c-333", chunk_a * 4, 0o755),
+                ],
+            )
+            original_bytes = archive.read_bytes()
+
+            fake_zstd = root / "fake-zstd.py"
+            fake_zstd.write_text(
+                f"#!{sys.executable}\n"
+                "import os, signal, sys\n"
+                f"REAL_ZSTD = {real_zstd!r}\n"
+                "if any(a == '-d' or (a.startswith('-') and not a.startswith('--') and 'd' in a) for a in sys.argv[1:]):\n"
+                "    if hasattr(signal, 'SIGPIPE'):\n"
+                "        signal.signal(signal.SIGPIPE, signal.SIG_DFL)\n"
+                "    os.execv(REAL_ZSTD, [REAL_ZSTD, *sys.argv[1:]])\n"
+                "# Compressor mode: consume a small prefix, then abort mid-stream like ENOSPC.\n"
+                "sys.stdin.buffer.read(131072)\n"
+                "sys.stderr.write('zstd: error 70 : Write error : No space left on device\\n')\n"
+                "sys.stderr.flush()\n"
+                "raise SystemExit(70)\n",
+                encoding="utf-8",
+            )
+            fake_zstd.chmod(0o755)
+
+            with mock.patch.object(slim, "_require_tool", return_value=str(fake_zstd)):
+                with self.assertRaises(slim.ArchiveError) as ctx:
+                    slim.repack_archive(archive, zstd_level=3, window_log=27, out=io.StringIO())
+
+            self.assertEqual(ctx.exception.kind, slim.ArchiveErrorKind.PROCESS_FAILED)
+            msg = str(ctx.exception)
+            self.assertTrue(
+                msg.startswith("zstd compress failed (rc=70): zstd: error 70 : Write error : No space left on device"),
+                msg,
+            )
+            self.assertIn("tar_error=", msg)
+            self.assertIn("BrokenPipeError", msg)
+            sigpipe = getattr(signal, "SIGPIPE", None)
+            if sigpipe is not None:
+                self.assertIn(f"zstd decompress rc={-sigpipe} (SIGPIPE after consumer failed)", msg)
+            self.assertIn("last_member=", msg)
+            self.assertIn("free_disk=", msg)
+            # Original archive must remain intact and no temp file left behind.
+            self.assertEqual(archive.read_bytes(), original_bytes)
+            self.assertEqual(list(root.glob("*.repack.*.tmp")), [])
+
+    def test_repack_reports_tar_error_over_decompressor_sigpipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "bad-tar-midstream.tar.zst"
+            # Invalid tar header at offset 0 followed by several MiB of valid zstd payload so
+            # `tarfile` raises ReadError immediately while `zstd -dq` is still streaming and hits
+            # real OS SIGPIPE when `finally` closes `dec.stdout`.
+            raw_tar = (b"X" * 512) + (bytes(range(256)) * (16 * 1024))
+            compress_raw_tar(archive, raw_tar)
+
+            with self.assertRaises(slim.ArchiveError) as ctx:
+                slim.repack_archive(archive, zstd_level=3, window_log=27, out=io.StringIO())
+
+            self.assertEqual(ctx.exception.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith("tar stream failed: ReadError:"), msg)
+            self.assertIn("zstd compress rc=0", msg)
+            sigpipe = getattr(signal, "SIGPIPE", None)
+            if sigpipe is not None:
+                self.assertIn(f"zstd decompress rc={-sigpipe} (SIGPIPE after consumer failed)", msg)
+
+    def test_extract_reports_consumer_oserror_over_decompressor_sigpipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "extract-enospc.tar.zst"
+            chunk = bytes(range(256)) * (4 * 1024)  # 1 MiB
+            make_tar_zst(
+                archive,
+                [
+                    ("target/debug/deps/first-111", chunk * 2, 0o755),
+                    ("target/debug/deps/second-222", chunk * 4, 0o755),
+                    ("target/debug/deps/third-333", chunk * 4, 0o755),
+                ],
+            )
+            dest = root / "hub-rs"
+            real_open = Path.open
+
+            def fail_on_second(path_self: Path, *args: object, **kwargs: object) -> object:
+                if path_self.name == "second-222":
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_open(path_self, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(Path, "open", fail_on_second):
+                with self.assertRaises(slim.ArchiveError) as ctx:
+                    slim.extract_archive(archive, dest_dir=dest, window_log=27, remove_archive=True, out=io.StringIO())
+
+            self.assertEqual(ctx.exception.kind, slim.ArchiveErrorKind.PROCESS_FAILED)
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith("tar extract failed: OSError:"), msg)
+            self.assertIn("No space left on device", msg)
+            sigpipe = getattr(signal, "SIGPIPE", None)
+            if sigpipe is not None:
+                self.assertIn(f"zstd decompress rc={-sigpipe} (SIGPIPE after consumer failed)", msg)
+            self.assertIn("last_member='target/debug/deps/second-222'", msg)
+            self.assertTrue(archive.exists(), "failed extract must not remove archive")
+
+    def test_resolve_repack_and_extract_error_causal_matrix(self) -> None:
+        sigpipe_rc = -getattr(signal, "SIGPIPE", 13)
+
+        self.assertIsNone(
+            slim._resolve_repack_error(tar_error=None, enc_rc=0, enc_err="", dec_rc=0, dec_err="")
+        )
+        self.assertIsNone(
+            slim._resolve_extract_error(tar_error=None, dec_rc=0, dec_err="")
+        )
+
+        # Compressor fails on flush after tar finished cleanly (`tar_error=None, dec_rc=0`).
+        err_flush = slim._resolve_repack_error(
+            tar_error=None,
+            enc_rc=70,
+            enc_err="Write error : No space left on device",
+            dec_rc=0,
+            dec_err="",
+            free_disk="0.0 MiB",
+        )
+        assert err_flush is not None
+        self.assertEqual(err_flush.kind, slim.ArchiveErrorKind.PROCESS_FAILED)
+        self.assertIn("zstd compress failed (rc=70): Write error : No space left on device", str(err_flush))
+        self.assertIn("tar_error=none", str(err_flush))
+        self.assertIn("zstd decompress rc=0", str(err_flush))
+        self.assertIn("free_disk=0.0 MiB", str(err_flush))
+
+        # Genuine non-SIGPIPE decompressor failure causes downstream tar ReadError.
+        err_dec = slim._resolve_repack_error(
+            tar_error=tarfile.ReadError("empty file"),
+            enc_rc=0,
+            enc_err="",
+            dec_rc=39,
+            dec_err="Unknown frame descriptor",
+        )
+        assert err_dec is not None
+        self.assertEqual(err_dec.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+        self.assertTrue(str(err_dec).startswith("zstd decompress failed (rc=39): Unknown frame descriptor"))
+        self.assertIn("tar_error=ReadError: empty file", str(err_dec))
+        self.assertIn("zstd compress rc=0", str(err_dec))
+
+        # Consumer OSError while compressor exited 0 and decompressor died of SIGPIPE.
+        err_os = slim._resolve_repack_error(
+            tar_error=OSError("disk I/O error"),
+            enc_rc=0,
+            enc_err="",
+            dec_rc=sigpipe_rc,
+            dec_err="",
+            last_member="target/debug/deps/hub-1",
+        )
+        assert err_os is not None
+        self.assertEqual(err_os.kind, slim.ArchiveErrorKind.PROCESS_FAILED)
+        self.assertTrue(str(err_os).startswith("tar stream failed: OSError: disk I/O error"))
+        self.assertIn("SIGPIPE after consumer failed", str(err_os))
+
+        # Decompressor fails at frame checksum after tar completed cleanly.
+        err_eof = slim._resolve_repack_error(
+            tar_error=None,
+            enc_rc=0,
+            enc_err="",
+            dec_rc=39,
+            dec_err="Data corruption detected",
+        )
+        assert err_eof is not None
+        self.assertEqual(err_eof.kind, slim.ArchiveErrorKind.CORRUPT_ARCHIVE)
+        self.assertTrue(str(err_eof).startswith("zstd decompress failed (rc=39): Data corruption detected"))
 
 
 if __name__ == "__main__":

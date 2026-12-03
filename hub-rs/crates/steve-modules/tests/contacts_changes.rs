@@ -502,7 +502,7 @@ async fn me_keeps_its_relation_and_accounts_are_offered_with_the_module() {
     let r = app(&t);
     let w = world(&r).await;
     // account.add's validation needs the built-in systems, which the accounts routes seed on first use
-    let acc = accounts::routes().with_state(t.modules.clone());
+    let acc = accounts::routes(t.connections()).with_state(t.modules.clone());
     ok(&acc, "GET", "/systems", Value::Null).await;
     let mine = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
     let p = draft(

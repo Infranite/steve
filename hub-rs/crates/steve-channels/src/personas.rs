@@ -475,10 +475,10 @@ pub(crate) fn sent(v: Option<String>, field: &str) -> Option<String> {
     v.map(|v| seeded::stored(&v, keys).unwrap_or(v))
 }
 
-pub fn out(
+fn out_with_used(
     r: &mut impl steve_store::Read,
-    viewer: &Viewer,
     p: &PersonaRow,
+    used_by: UsedBy,
 ) -> ChannelResult<PersonaOut> {
     let owner = owner_name_in(r, &p.workspace_id, Some(&p.id), None)?;
     Ok(PersonaOut {
@@ -493,9 +493,52 @@ pub fn out(
         signature: p.signature.clone(),
         is_default: p.is_default,
         intro_preview: intro_of(&p.name, &p.intro, &p.reveal, &owner),
-        used_by: bindings::used_by(r, viewer, p)?,
+        used_by,
         revision: p.revision,
     })
+}
+
+pub fn out(
+    r: &mut impl steve_store::Read,
+    viewer: &Viewer,
+    p: &PersonaRow,
+) -> ChannelResult<PersonaOut> {
+    let used_by = bindings::used_by(r, viewer, p)?;
+    out_with_used(r, p, used_by)
+}
+
+/// Renders every live persona of `viewer.ws` in a single batched read pass.
+pub fn list_out(r: &mut impl steve_store::Read, viewer: &Viewer) -> ChannelResult<Vec<PersonaOut>> {
+    let rows = list(r, &viewer.ws)?;
+    let mut used = bindings::used_by_all(r, viewer, &rows)?;
+    rows.iter()
+        .map(|p| out_with_used(r, p, used.remove(&p.id).unwrap_or_default()))
+        .collect()
+}
+
+/// Whether `ws` has a Bot that can back the default persona yet has not seeded one.
+pub fn needs_default_seed(r: &mut impl Read, ws: &str) -> ChannelResult<bool> {
+    Ok(default_persona(r, ws)?.is_none() && BotRows(r).persona_seed(ws)?.is_some())
+}
+
+/// Read-only fast path for `GET /personas`: uses the WAL reader pool whenever the default persona
+/// already exists (or no Bot exists yet). Only a cold workspace with a Bot performs the one-time
+/// `ensure_default` write, releases the writer lock immediately, and then renders from a reader.
+pub fn list_for_api(
+    store: &steve_store::Store,
+    viewer: &Viewer,
+    now: i64,
+) -> ChannelResult<Vec<PersonaOut>> {
+    if let Some(out) = store.read(|r| -> ChannelResult<Option<Vec<PersonaOut>>> {
+        if needs_default_seed(r, &viewer.ws)? {
+            return Ok(None);
+        }
+        Ok(Some(list_out(r, viewer)?))
+    })? {
+        return Ok(out);
+    }
+    store.write(|tx| ensure_default(tx, &viewer.ws, now))?;
+    store.read(|r| list_out(r, viewer))
 }
 
 #[cfg(test)]

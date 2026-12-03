@@ -221,6 +221,115 @@ pub fn set_account_default(
     Ok(())
 }
 
+/// Batched `Persona.used_by` for every live persona in the workspace: loads bot connections,
+/// accounts, connections, and active spaces once instead of repeating queries per persona.
+pub fn used_by_all(
+    r: &mut impl Read,
+    viewer: &Viewer,
+    personas: &[PersonaRow],
+) -> ChannelResult<HashMap<String, UsedBy>> {
+    let mut out: HashMap<String, UsedBy> = personas
+        .iter()
+        .map(|p| (p.id.clone(), UsedBy::default()))
+        .collect();
+    if personas.is_empty() {
+        return Ok(out);
+    }
+    let ws = &viewer.ws;
+    let live_ids: HashSet<&str> = personas.iter().map(|p| p.id.as_str()).collect();
+    let default_id: Option<&str> = personas
+        .iter()
+        .find(|p| p.is_default)
+        .map(|p| p.id.as_str());
+
+    let bot_connections: HashSet<_> = account_settings::bot_connections(r, ws)?
+        .into_iter()
+        .collect();
+    let accounts: HashMap<_, _> = Accounts(r)
+        .list(viewer, &AccountQuery::default())?
+        .into_iter()
+        .map(|account| (account.id.clone(), account))
+        .collect();
+    let mut connections: Vec<_> = Connections(r)
+        .list(ws)?
+        .into_iter()
+        .filter(|conn| conn.status != "revoked" && bot_connections.contains(&conn.id))
+        .filter_map(|conn| accounts.get(&conn.account_id))
+        .collect();
+    connections.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut account_effective_cache: HashMap<String, Option<String>> = HashMap::new();
+    let resolve_account = |r: &mut _,
+                           cache: &mut HashMap<String, Option<String>>,
+                           account: &str|
+     -> ChannelResult<Option<String>> {
+        if let Some(cached) = cache.get(account) {
+            return Ok(cached.clone());
+        }
+        let resolved = match repo::bound_id(r, ws, account, "")? {
+            Some(id) if live_ids.contains(id.as_str()) => Some(id),
+            _ => default_id.map(str::to_owned),
+        };
+        cache.insert(account.to_owned(), resolved.clone());
+        Ok(resolved)
+    };
+
+    for account in connections {
+        if let Some(pid) = resolve_account(r, &mut account_effective_cache, &account.id)?
+            && let Some(bucket) = out.get_mut(&pid)
+        {
+            bucket.accounts.push(UsedAccount {
+                account_id: account.id.clone(),
+                name: if account.display_name.is_empty() {
+                    account.handle_display.clone()
+                } else {
+                    account.display_name.clone()
+                },
+            });
+        }
+    }
+
+    let mut conn_account_cache: HashMap<String, (String, Mode)> = HashMap::new();
+    for s in rows::list(r, ws, None, None)? {
+        if s.status != "active" || s.connection_id.is_empty() {
+            continue;
+        }
+        let (account, mode) = match conn_account_cache.get(&s.connection_id) {
+            Some(entry) => entry.clone(),
+            None => {
+                let entry = connection_account(r, ws, &s.connection_id)?;
+                conn_account_cache.insert(s.connection_id.clone(), entry.clone());
+                entry
+            }
+        };
+        if mode == Mode::Own {
+            continue;
+        }
+        let (pid, own) = match repo::bound_id(r, ws, &account, &s.id)? {
+            Some(id) if live_ids.contains(id.as_str()) => (Some(id), true),
+            _ => (
+                resolve_account(r, &mut account_effective_cache, &account)?,
+                false,
+            ),
+        };
+        if let Some(pid) = pid
+            && let Some(bucket) = out.get_mut(&pid)
+        {
+            bucket.spaces.push(UsedSpace {
+                own,
+                id: s.id,
+                name: s.name,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
 /// `Persona.used_by`: bot accounts whose default it is (for the default persona also those with
 /// no default bound), and the active spaces the viewer sees where it speaks.
 pub fn used_by(r: &mut impl Read, viewer: &Viewer, p: &PersonaRow) -> ChannelResult<UsedBy> {

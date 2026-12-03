@@ -39,7 +39,7 @@ env:
   #   or .cargo/config.toml);
   # - cached paths/layout, or periodic slimming to clear stale third-party artifacts accumulated
   #   via incremental restore-keys.
-  RUST_CACHE_VERSION: 'v3'
+  RUST_CACHE_VERSION: 'v4'
   # How many runners share each platform's Rust tests (`--partition hash:k/N`). Linux runners are
   # plentiful; macOS ones are scarce (and run only on main), so it builds once and runs 2 shards.
   RUST_TEST_SHARDS: '{"ubuntu-22.04": 4, "macos-15": 2}'
@@ -66,6 +66,8 @@ jobs:
       - name: Install Linux test prerequisites
         run: sh scripts/install-ci-zsh.sh
       - name: Boundary and release scripts
+        env:
+          STEVE_PUBLIC_BOUNDARY_PATTERNS: ${{ secrets.STEVE_PUBLIC_BOUNDARY_PATTERNS }}
         run: sh scripts/ci-script-checks.sh
   # Lightweight Linux web asset build: produces `ci-web-dist` in ~25s so `release-check` and `apple`
   # start immediately instead of waiting for Playwright Chromium and browser smoke tests in `web`.
@@ -208,6 +210,9 @@ jobs:
   rust-plan:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       linux_shards: ${{ steps.plan.outputs.linux_shards }}
       macos_shards: ${{ steps.plan.outputs.macos_shards }}
@@ -221,6 +226,7 @@ jobs:
       - name: Select macOS runner and shard matrices
         id: plan
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           MACOS_RUNNER_STATUS: ${{ vars.MACOS_RUNNER_STATUS }}
           MACOS_RUNNER_DISABLED: ${{ vars.MACOS_RUNNER_DISABLED }}
           MACOS_RUNNER_LABELS: ${{ vars.MACOS_RUNNER_LABELS }}
@@ -366,22 +372,39 @@ jobs:
       binaries: ${{ steps.rust-build.outputs.binaries }}
       total_tests: ${{ steps.rust-build.outputs.total_tests }}
       selected_tests: ${{ steps.rust-build.outputs.selected_tests }}
-    # macOS keeps line tables: its linker leaves them in the object files anyway, and without them
-    # Cargo strips the debug info of the standard library from every test binary, which made the
-    # integration tests slower to build there.
+    # macOS matches Linux (`debug = 0`, `strip = symbols`): local ARM64 measurements on `steve-types`
+    # showed `debug = 0` + `strip = symbols` cuts `target/` by 44.5% (177.7 -> 98.7 MB), cuts test
+    # binaries by 43.3% (28.2 -> 16.0 MB), and speeds up compilation (86.5 -> 53.3 s) while preserving
+    # panic file:line (`core::panic::Location` lives in `__TEXT,__const`).
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_STRIP: 'symbols'
+      CARGO_PROFILE_TEST_STRIP: 'symbols'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # `actions/setup-python@v5` unconditionally hardcodes `/Users/runner/hostedtoolcache` on macOS
+      # and invokes `sudo installer -pkg ... -target /`; hosted macOS uses it, while self-hosted
+      # macOS selects a verified local Python 3.13+ interpreter without sudo or system writes.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         with:
           python-version: '3.13'
+      - name: Select local Python 3.13+ on self-hosted macOS runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
+        run: sh scripts/setup-self-hosted-python.sh
       # The `scripts` job's checks, on macOS, before compiling: they need nothing built and fail within a minute.
       - name: Boundary and release scripts (macOS)
+        env:
+          STEVE_PUBLIC_BOUNDARY_PATTERNS: ${{ secrets.STEVE_PUBLIC_BOUNDARY_PATTERNS }}
         run: sh scripts/ci-script-checks.sh
+      # Hosted `macos-15` runners ship ~9 Xcode versions, simulators, Android, .NET, Java, and browsers;
+      # reclaim that headroom before restoring caches or building. Never runs on self-hosted macOS.
+      - name: Free unused disk space on hosted macOS runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
+        run: python3 scripts/free-hosted-macos-disk.py
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: 1.99.1
@@ -424,23 +447,50 @@ jobs:
           key: ${{ steps.nextest-cache.outputs.cache-primary-key }}
       - name: Compile, archive Rust tests, and record the full inventory
         id: rust-build
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst
         run: |
+          df -h . "${RUNNER_TEMP:-/tmp}"
           mkdir -p ci-build-artifacts
-          cargo nextest archive --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --timings --zstd-level 1 --archive-file rust-test-archive.tar.zst
-          python3 scripts/slim-nextest-archive.py repack rust-test-archive.tar.zst
+          cargo nextest archive --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --timings --zstd-level 1 --archive-file "$ARCHIVE_FILE"
           cargo nextest list --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --message-format json > ci-build-artifacts/full.json
           python3 scripts/nextest-partitions.py --summarize-full ci-build-artifacts/full.json --github-output "$GITHUB_OUTPUT"
           cp "${CARGO_TARGET_DIR:-hub-rs/target}/cargo-timings/cargo-timing.html" ci-build-artifacts/
+          ls -lh "$ARCHIVE_FILE"
+          df -h . "${RUNNER_TEMP:-/tmp}"
       - name: Rust doctests (reuse the compiled workspace)
         run: cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc
+      # Free compiled workspace binaries after archiving and doctests on hosted macOS so long-distance
+      # zstd repacking runs with maximum disk headroom and only third-party dependencies enter cache.
+      # Keep `!cancelled() && steps.rust-build.outcome == 'success'` so even if doctests fail before
+      # `actions/cache/save`, workspace crates are still stripped before saving the dependency cache.
+      - name: Keep only dependency artifacts before repacking and caching
+        if: ${{ !cancelled() && needs.rust-plan.outputs.macos_self_hosted != 'true' && steps.rust-build.outcome == 'success' }}
+        run: |
+          cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+          df -h . "${RUNNER_TEMP:-/tmp}"
+      - name: Repack Rust test archive with long-distance zstd
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst
+        run: |
+          python3 scripts/slim-nextest-archive.py repack "$ARCHIVE_FILE"
+          ls -lh "$ARCHIVE_FILE"
+          df -h . "${RUNNER_TEMP:-/tmp}"
       - name: Upload compiled Rust test archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-archive-macos-15
-          path: rust-test-archive.tar.zst
+          path: ${{ runner.temp }}/rust-test-archive.tar.zst
           compression-level: 0
           retention-days: 2
           if-no-files-found: error
+      - name: Remove uploaded test archive before saving cache
+        if: ${{ always() }}
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst
+        run: |
+          rm -f "$ARCHIVE_FILE"
+          df -h . "${RUNNER_TEMP:-/tmp}"
       - name: Upload full test inventory and build timings
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -448,9 +498,6 @@ jobs:
           path: ci-build-artifacts/
           retention-days: 7
           if-no-files-found: error
-      - name: Keep only dependency artifacts in the cache
-        if: ${{ !cancelled() && needs.rust-plan.outputs.macos_self_hosted != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: ${{ !cancelled() && needs.rust-plan.outputs.macos_self_hosted != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
         with:
@@ -640,9 +687,19 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
         with:
           python-version: '3.13'
+      - name: Select local Python 3.13+ on self-hosted macOS runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
+        run: sh scripts/setup-self-hosted-python.sh
+      - name: Free unused disk space on hosted macOS runner
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}
+        run: python3 scripts/free-hosted-macos-disk.py
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          AGENT_TOOLSDIRECTORY: ${{ runner.tool_cache }}
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
@@ -673,6 +730,7 @@ jobs:
         run: |
           mkdir -p ci-artifacts
           python3 scripts/slim-nextest-archive.py extract rust-test-archive.tar.zst --to hub-rs --remove-archive
+          df -h .
           cargo nextest list \
             --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
             --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \

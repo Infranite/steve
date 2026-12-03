@@ -308,6 +308,7 @@ struct Inner {
     first: Option<String>,
     auto_sync: AtomicBool,
     upgrade_ready_within: Duration,
+    companion_ready_within: Duration,
     /// One lifecycle mutation (`reconcile`, `install`, `rollback`, `uninstall`, `configure_companion`,
     /// `connect`, or `stores.json` write) at a time. Network store sync fetches and periodic
     /// reconcile companion readiness probes run OUTSIDE this lock.
@@ -467,6 +468,24 @@ impl Plugins {
         vault: steve_modules::vault::Vault,
         runner: Runner,
     ) -> Result<Plugins> {
+        Self::new_with_runner_and_companion_ready_within(
+            home,
+            first,
+            store,
+            vault,
+            runner,
+            companion::COMPANION_READY_WITHIN,
+        )
+    }
+
+    fn new_with_runner_and_companion_ready_within(
+        home: &Path,
+        first: Option<String>,
+        store: steve_store::Store,
+        vault: steve_modules::vault::Vault,
+        runner: Runner,
+        companion_ready_within: Duration,
+    ) -> Result<Plugins> {
         let home = crate::config::resolve(home);
         let first = match first.as_deref().map(str::trim) {
             Some("off") | Some("") => None,
@@ -484,6 +503,7 @@ impl Plugins {
             first,
             auto_sync: AtomicBool::new(true),
             upgrade_ready_within: UPGRADE_READY_WITHIN,
+            companion_ready_within,
             change: tokio::sync::Mutex::new(()),
             companion_endpoint_gen: AtomicU64::new(1),
             companion_endpoints: RwLock::new(HashMap::new()),
@@ -2774,7 +2794,7 @@ impl Plugins {
                 &candidate,
                 ddir.clone(),
                 comp,
-                companion::COMPANION_READY_WITHIN,
+                self.0.companion_ready_within,
                 true,
                 None,
                 Some(committed.clone()),
@@ -2800,7 +2820,7 @@ impl Plugins {
                         prev,
                         ddir.clone(),
                         comp,
-                        companion::COMPANION_READY_WITHIN,
+                        self.0.companion_ready_within,
                         true,
                         None,
                         None,
@@ -2845,7 +2865,7 @@ impl Plugins {
                         prev,
                         ddir.clone(),
                         comp,
-                        companion::COMPANION_READY_WITHIN,
+                        self.0.companion_ready_within,
                         true,
                         None,
                         None,
@@ -3417,7 +3437,7 @@ impl Plugins {
                             &state,
                             ddir,
                             comp,
-                            companion::COMPANION_READY_WITHIN,
+                            self.0.companion_ready_within,
                             false,
                             None,
                             None,
@@ -3548,7 +3568,7 @@ impl Plugins {
                     &cstate,
                     cdir,
                     comp,
-                    companion::COMPANION_READY_WITHIN,
+                    self.0.companion_ready_within,
                     false,
                     None,
                     None,
