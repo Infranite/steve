@@ -554,6 +554,7 @@ impl Core {
             d.subject_type.as_str(),
             "question"
                 | "tool_call"
+                | "release"
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | crate::workflow_run::WF_RUN_SUBJECT
@@ -4001,7 +4002,11 @@ impl Tx<'_> {
             return Err(crate::cycle::conflict("wf_child_publish_forbidden"));
         }
         let p = self.db().project(item.project_id.as_deref())?;
-        let Some(p) = p.filter(|p| p.release.is_some()) else {
+        let plan = match &p {
+            Some(p) => crate::release::resolve_release_command(self.cfg(), p, branch, item_id)?,
+            None => None,
+        };
+        let Some((p, plan)) = p.zip(plan) else {
             self.db().event_add(
                 &s.id,
                 "system",
@@ -4038,7 +4043,7 @@ impl Tx<'_> {
             item_id: Some(item_id.into()),
             session_id: Some(s.id.clone()),
             question: format!("发布新版本（{} · 分支 {branch}）", p.name),
-            draft: Some(format!("{summary}\n\n只改了前端时不重启，切到新前端后刷新页面即可；改到 Hub 时 Steve 会重启一次，大约一分钟。检查不通过会自动回到当前版本。")),
+            draft: Some(crate::release::approval_draft(summary, &plan)),
             options: Some(vec!["yes".into(), "no".into()]),
             requested_by: Self::by(s),
             question_template: None,

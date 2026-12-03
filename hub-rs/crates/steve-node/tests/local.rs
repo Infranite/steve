@@ -4781,6 +4781,8 @@ async fn the_owners_ceiling_refuses_what_is_over_it() {
                 limits: limits(),
                 env: vec![],
                 secrets: vec![],
+                unsandboxed: false,
+                env_mode: ExecEnvMode::Inherit,
             },
         ))
         .await

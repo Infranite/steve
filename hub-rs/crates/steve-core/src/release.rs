@@ -1,30 +1,42 @@
-//! Releases (orchestrator.ts): run the project's release script detached; it restarts the Hub, so the outcome
-//! is reported on the next boot from `releases/last.json`.
+//! Releases: execute the project's release step through the Hub-Node execution contract
+//! (`ExecutionPolicy` decided by Hub, enforced by Node) with an explicit minimal environment and
+//! a wall-clock timeout. Hub's own binary restart stays a separate Hub-owned upgrade step.
 //!
-//! Hand-off: the script builds first, then asks this Hub over loopback (with a one-off token) to drain — no new
-//! turns, new prompts queue — and polls until the running turns have ended (bounded by the script), then restarts.
+//! Hand-off: a release step may ask this Hub over loopback (with a one-off token) to drain — no new
+//! turns, new prompts queue — and poll until running turns have ended. Results written to
+//! `releases/last.json` (or `releases/rollback.json`) are reported once.
 //!
-//! The script is a Hub-host operation: it runs on the Hub's own machine, outlives the Hub and restarts it, so
-//! only a project on the Hub's device (`projects.device_id = "hub"`) can release or roll back. A project on a
-//! remote Node is refused before anything runs; an in-process Node dies with the Hub, so it can't host it either.
+//! Only a project on the Hub's device (`projects.device_id = "hub"`) can run a release step.
 
 use crate::error::Result;
 use crate::gateway::{jstr, truthy};
 use crate::git::Rebase;
 use crate::occupancy::Hold;
 use crate::orchestrator::To;
-use crate::repo::{Decision, Item, WS};
+use crate::repo::{Decision, Item, Project, WS};
 use crate::util::{now, token};
 use crate::{Core, Releasing, Tx};
+use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use steve_node_api::{
+    ExecutionPolicy, GrantId, NetworkScope, PermissionMode, Revision, SandboxRequirement,
+};
 
-/// The Hub's own device (`projects.device_id`), the only one a release script runs for.
+/// The Hub's own device (`projects.device_id`), the only one a release step runs for.
 pub(crate) const HUB_DEVICE: &str = "hub";
 
-/// The outcome of an approved release whose script is running.
+/// Default wall-clock limit for a single project release step (matches [`PENDING_LIMIT_S`]).
+/// Enforced by the Node: on expiry, the entire process group is terminated.
+pub const RELEASE_EXEC_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Maximum stdout / stderr bytes kept per stream from a release step execution.
+pub const RELEASE_OUTPUT_CAP_BYTES: u64 = 64 * 1024;
+
+/// The outcome of an approved release whose step is running.
 const RELEASING: &str = "releasing";
 
 /// Why a release that never reported a result failed.
@@ -33,11 +45,200 @@ pub(crate) const NO_RESULT: &str = "发布脚本没有报告结果就退出了";
 /// A `pending` last.json older than this is given up on even if the lock looks held.
 const PENDING_LIMIT_S: i64 = 30 * 60;
 
-/// How long a drain hold lasts if the script neither restarts the Hub nor exits.
+/// How long a drain hold lasts if the step neither restarts the Hub nor exits.
 const HOLD_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// How often the running-turn count of a hold is published while it lasts.
 const HOLD_TICK: Duration = Duration::from_secs(2);
+
+/// Request passed from `steve-core` to the Node-backed release step executor.
+///
+/// Hub decides the exact command, explicit minimal contract environment, [`ExecutionPolicy`],
+/// and wall-clock limit; Node enforces them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseExecRequest {
+    pub operation_id: String,
+    pub item_id: String,
+    pub project_id: String,
+    pub project_path: String,
+    /// POSIX shell command passed to `/bin/sh -c` on the Node.
+    pub command: String,
+    /// Exact human-readable command shown on the approval card and recorded in operation evidence.
+    pub display_command: String,
+    /// Explicit minimal contract environment variables (never carries Hub secrets).
+    pub env: Vec<(String, String)>,
+    /// Execution policy decided by Hub and enforced by Node.
+    pub policy: ExecutionPolicy,
+    /// Wall-clock time limit enforced by Node (process group killed on expiry).
+    pub timeout: Duration,
+    /// Per-stream output byte cap enforced by Node.
+    pub max_output_bytes: u64,
+}
+
+/// Typed outcome returned by [`ReleaseExecutor::run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseExecOutcome {
+    /// The command exited before the deadline.
+    Exited {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+    },
+    /// The command exceeded `timeout` and the Node killed its process group.
+    TimedOut {
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+    },
+    /// Execution never started (Node offline, unsupported capability, or policy refusal).
+    NotStarted { reason: String },
+    /// Execution started, but the Node stopped or disconnected before returning a final outcome.
+    Unknown { reason: String },
+}
+
+/// Port implemented by `steve-hub` (`NodeReleaseExecutor`) to run project release steps through
+/// the unified Hub-Node execution contract.
+#[async_trait]
+pub trait ReleaseExecutor: Send + Sync {
+    async fn run(&self, req: ReleaseExecRequest) -> ReleaseExecOutcome;
+}
+
+/// Canonical [`ExecutionPolicy`] for project release steps: decided by Hub, enforced by Node.
+/// Release steps run explicitly outside the OS sandbox (`unsandboxed: true`,
+/// `SandboxRequirement::None`, `PermissionMode::FullAccess`) with an explicit minimal environment.
+pub fn release_execution_policy() -> ExecutionPolicy {
+    ExecutionPolicy {
+        revision: Revision::new("release-step").expect("constant id"),
+        permissions: PermissionMode::FullAccess,
+        sandbox: SandboxRequirement::None,
+        readable: vec![],
+        network: NetworkScope::Unrestricted,
+        tools: GrantId::new("hub").expect("constant id"),
+    }
+}
+
+/// Deterministic execution plan shared by `tool_publish` (approval card) and `start_release`
+/// (execution) so what the owner approves is byte-for-byte what runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseCommandPlan {
+    pub script_path: PathBuf,
+    pub maintainer_cut: bool,
+    pub cwd: String,
+    pub shell_command: String,
+    pub display_command: String,
+    pub timeout: Duration,
+}
+
+/// Unconditional POSIX single-quote escaping for shell execution.
+fn sh_quote_strict(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Human-readable POSIX quoting for displaying the exact command on approval cards.
+fn sh_quote_display(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'+' | b'@')
+        })
+    {
+        s.to_string()
+    } else {
+        sh_quote_strict(s)
+    }
+}
+
+fn format_timeout_zh(timeout: Duration) -> String {
+    let secs = timeout.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} 分钟", secs / 60)
+    } else if secs >= 1 {
+        format!("{secs} 秒")
+    } else {
+        format!("{} 毫秒", timeout.as_millis())
+    }
+}
+
+/// Resolves the exact release command for `(project, branch, item_id)` without executing anything.
+pub(crate) fn resolve_release_command(
+    cfg: &crate::CoreConfig,
+    project: &Project,
+    branch: &str,
+    item_id: &str,
+) -> Result<Option<ReleaseCommandPlan>> {
+    let Some(script) = project
+        .release
+        .as_ref()
+        .map(|r| r.cmd.trim().to_string())
+        .filter(|c| !c.is_empty())
+    else {
+        return Ok(None);
+    };
+    if script.contains('\0')
+        || script.contains('\r')
+        || script.contains('\n')
+        || branch.contains('\0')
+        || item_id.contains('\0')
+    {
+        return Err(crate::error::msg(
+            "release command contains control characters",
+        ));
+    }
+    let legacy_steve_script = is_legacy_steve_release_cmd(&script)
+        || (crate::config::is_steve_project(&project.path, &cfg.steve_repo)
+            && !Path::new(&script).exists()
+            && Path::new(&project.path)
+                .join("ops/cut-release.py")
+                .is_file());
+    let (script_path, maintainer_cut, program, args) = if legacy_steve_script {
+        if !cfg.maintainer_workflow {
+            return Err(crate::error::CoreError::MaintainerWorkflowRequired);
+        }
+        let cut_release = Path::new(&project.path).join("ops/cut-release.py");
+        (
+            cut_release.clone(),
+            true,
+            "python3".to_string(),
+            vec![cut_release.to_string_lossy().into_owned(), "cut".into()],
+        )
+    } else {
+        (
+            PathBuf::from(&script),
+            false,
+            "/bin/zsh".to_string(),
+            vec![script, branch.to_owned(), item_id.to_owned()],
+        )
+    };
+    let mut shell_parts = Vec::with_capacity(args.len() + 2);
+    shell_parts.push("exec".to_string());
+    shell_parts.push(sh_quote_strict(&program));
+    for arg in &args {
+        shell_parts.push(sh_quote_strict(arg));
+    }
+    let mut display_parts = Vec::with_capacity(args.len() + 1);
+    display_parts.push(sh_quote_display(&program));
+    for arg in &args {
+        display_parts.push(sh_quote_display(arg));
+    }
+    Ok(Some(ReleaseCommandPlan {
+        script_path,
+        maintainer_cut,
+        cwd: project.path.clone(),
+        shell_command: shell_parts.join(" "),
+        display_command: display_parts.join(" "),
+        timeout: cfg.release_timeout,
+    }))
+}
+
+/// Renders the release approval card body so the owner sees the exact command, working directory,
+/// minimal-environment guarantee, timeout, and the fact that it runs outside the OS sandbox.
+pub(crate) fn approval_draft(summary: &str, plan: &ReleaseCommandPlan) -> String {
+    let timeout = format_timeout_zh(plan.timeout);
+    format!(
+        "{summary}\n\n**执行命令（沙箱外执行，无 OS 沙箱隔离）**\n```sh\n{}\n```\n- 工作目录：`{}`\n- 环境与上限：显式最小环境变量（不继承 Hub 凭据），最长运行 {timeout}，超时或退出时终止整个进程组\n- Hub 自身重启由 Hub 托管升级流程单独处理；若仅改前端则无需重启，检查不通过会保留或回滚当前版本",
+        plan.display_command, plan.cwd
+    )
+}
 
 /// What the Hub is holding for (`/api/summary` `hold`, SSE `release.hold`): the releasing item, the turns
 /// still running that the restart waits for, and since when new turns wait.
@@ -56,6 +257,14 @@ pub struct DrainStatus {
 }
 
 impl Core {
+    /// Wires the Hub's Node-backed release step executor in (once).
+    pub fn set_release_executor(&self, executor: Arc<dyn ReleaseExecutor>) {
+        let _ = self.0.release_executor.set(executor);
+    }
+
+    pub(crate) fn release_executor(&self) -> Option<Arc<dyn ReleaseExecutor>> {
+        self.0.release_executor.get().cloned()
+    }
     /// A release is running or the Hub holds new turns for one.
     pub fn release_busy(&self) -> bool {
         let t = self.tx();
@@ -370,11 +579,7 @@ impl Tx<'_> {
                 ),
             );
         }
-        let script = p
-            .as_ref()
-            .and_then(|p| p.release.as_ref())
-            .map(|r| r.cmd.clone());
-        let Some((p, script)) = p.zip(script) else {
+        let Some(p) = p else {
             let shown = item_project_script(self, &item.project_id)?;
             return self.refuse_release(
                 item_id,
@@ -382,42 +587,33 @@ impl Tx<'_> {
                 &format!("这个项目的发布脚本不存在（{shown}），无法发布"),
             );
         };
-        let legacy_steve_script = is_legacy_steve_release_cmd(&script)
-            || (crate::config::is_steve_project(&p.path, &self.cfg().steve_repo)
-                && !Path::new(&script).exists()
-                && Path::new(&p.path).join("ops/cut-release.py").is_file());
-        let (program, cmd_args): (&str, Vec<String>) = if legacy_steve_script {
-            if !self.cfg().maintainer_workflow {
-                return Err(crate::error::CoreError::MaintainerWorkflowRequired);
-            }
-            let cut_release = Path::new(&p.path).join("ops/cut-release.py");
-            if !cut_release.is_file() {
+        let Some(plan) = resolve_release_command(self.cfg(), &p, branch, item_id)? else {
+            let shown = item_project_script(self, &item.project_id)?;
+            return self.refuse_release(
+                item_id,
+                &format!("发布脚本不存在（{shown}）"),
+                &format!("这个项目的发布脚本不存在（{shown}），无法发布"),
+            );
+        };
+        if plan.maintainer_cut {
+            if !plan.script_path.is_file() {
                 return self.refuse_release(
                     item_id,
-                    &format!("发布脚本不存在（{}）", cut_release.display()),
+                    &format!("发布脚本不存在（{}）", plan.script_path.display()),
                     &format!(
                         "这个项目的维护者发布工具不存在（{}），无法发布",
-                        cut_release.display()
+                        plan.script_path.display()
                     ),
                 );
             }
-            (
-                "python3",
-                vec![cut_release.to_string_lossy().into_owned(), "cut".into()],
-            )
-        } else if Path::new(&script).exists() {
-            (
-                "/bin/zsh",
-                vec![script, branch.to_owned(), item_id.to_owned()],
-            )
-        } else {
+        } else if !plan.script_path.exists() {
             let shown = item_project_script(self, &item.project_id)?;
             return self.refuse_release(
                 item_id,
                 &format!("发布脚本不存在（{shown}）"),
                 &format!("这个项目的发布脚本不存在（{shown}），无法发布"),
             );
-        };
+        }
         if let Some(r) = &self.st.releasing {
             let other = r.item.clone();
             return self.refuse_release(
@@ -426,33 +622,16 @@ impl Tx<'_> {
                 &format!("另一个发布（{other}）正在进行；它结束后选“继续”，让它重新请求发布"),
             );
         }
+        let Some(executor) = self.c.release_executor() else {
+            metrics::counter!("steve_release_executions_total", "outcome" => "not_started")
+                .increment(1);
+            let reason = steve_i18n::t!("core.release.no_node_executor");
+            return self.refuse_release(item_id, &reason, &reason);
+        };
         let logs = self.cfg().home.join("logs");
         std::fs::create_dir_all(&logs)?;
         let log = logs.join(format!("release-{}.log", now()));
-        let out = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)?;
         let tok = token();
-        let mut cmd = std::process::Command::new(program);
-        for key in [
-            "STEVE_UPGRADE_CONTROL_TOKEN",
-            "STEVE_SUPERVISOR_PID",
-            "STEVE_UPGRADE_ID",
-        ] {
-            cmd.env_remove(key);
-        }
-        cmd.args(&cmd_args)
-            .current_dir(&p.path)
-            .stdin(std::process::Stdio::null())
-            .stdout(out.try_clone()?)
-            .stderr(out)
-            .env("STEVE_REPO", &p.path)
-            .env("STEVE_HOME", &self.cfg().home)
-            .env("STEVE_PORT", self.cfg().port.to_string())
-            .env("STEVE_DRAIN_TOKEN", &tok);
-        /* detached: its own process group, so it outlives the Hub it restarts */
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         self.st.release_generation += 1;
         let generation = self.st.release_generation;
         let (operation, fresh) = self.record_item_operation(
@@ -462,59 +641,24 @@ impl Tx<'_> {
             false,
             "running",
             "发布",
-            json!({"log": log.to_string_lossy(), "branch": branch, "scope": self.scope_revision(item_id)?}),
+            json!({
+                "log": log.to_string_lossy(),
+                "branch": branch,
+                "scope": self.scope_revision(item_id)?,
+                "command": plan.display_command,
+                "unsandboxed": true,
+            }),
         )?;
         if !fresh {
             return Ok(());
         }
-        cmd.env("STEVE_RELEASE_OPERATION", &operation.id);
         self.st.releasing = Some(Releasing {
-            token: tok,
+            token: tok.clone(),
             item: item_id.into(),
             operation: Some(operation.id.clone()),
             generation,
             hold_since: None,
         });
-        let core = self.c.clone();
-        match cmd.spawn() {
-            Ok(mut child) => {
-                #[cfg(test)]
-                let pid = test_spawned::add(&self.cfg().home, child.id());
-                /* the script ended while we are still running: it failed before the restart, or it only switched the
-                 * web build (its result is in last.json) — lift the hold */
-                crate::detach(move || {
-                    let _ = child.wait();
-                    #[cfg(test)]
-                    test_spawned::remove(pid);
-                    core.release_done(generation);
-                });
-            }
-            Err(e) => {
-                tracing::error!("release spawn {e}");
-                self.st.releasing = None;
-                let reason = format!("发布脚本没有启动（{e}）");
-                self.settle_item_operation(&operation.id, "failed", json!({"reason": reason}))?;
-                self.release_outcome(item_id, "not_released", json!({"reason": reason}))?;
-                let ws = item.workspace_id.clone();
-                let text = format!("The release was approved but did not go out: {reason}");
-                let params = json!({ "reason": reason });
-                steve_store::notify::notify_with_code(
-                    self.db().store(),
-                    &ws,
-                    "release",
-                    "fail",
-                    &text,
-                    "hub.notice.not_released",
-                    &params,
-                    Some(item_id),
-                )?;
-                return self.fail(
-                    item_id,
-                    crate::marks::fail_reason::RELEASE,
-                    &format!("{reason}，没有发布"),
-                );
-            }
-        }
         self.release_outcome(item_id, RELEASING, json!({"log": log.to_string_lossy()}))?;
         self.db().timeline_add(
             item_id,
@@ -523,6 +667,55 @@ impl Tx<'_> {
             &format!("开始发布 {branch}，日志 {}", log.display()),
             None,
         )?;
+        metrics::counter!("steve_release_executions_total", "outcome" => "started").increment(1);
+        let timeout = plan.timeout;
+        let req = ReleaseExecRequest {
+            operation_id: operation.id.clone(),
+            item_id: item_id.to_owned(),
+            project_id: p.id.clone(),
+            project_path: p.path.clone(),
+            command: plan.shell_command,
+            display_command: plan.display_command,
+            env: vec![
+                ("STEVE_REPO".into(), p.path.clone()),
+                (
+                    "STEVE_HOME".into(),
+                    self.cfg().home.to_string_lossy().into_owned(),
+                ),
+                ("STEVE_PORT".into(), self.cfg().port.to_string()),
+                ("STEVE_DRAIN_TOKEN".into(), tok),
+                ("STEVE_RELEASE_OPERATION".into(), operation.id.clone()),
+            ],
+            policy: release_execution_policy(),
+            timeout,
+            max_output_bytes: RELEASE_OUTPUT_CAP_BYTES,
+        };
+        let core = self.c.clone();
+        let started_at = Instant::now();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    let outcome = executor.run(req).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        write_release_log(&log, &outcome);
+                        core.finish_release_exec(generation, started_at, timeout, outcome);
+                    })
+                    .await;
+                });
+            }
+            Err(_) => {
+                crate::detach(move || {
+                    let outcome =
+                        crate::node_git::block_on(executor.run(req)).unwrap_or_else(|| {
+                            ReleaseExecOutcome::NotStarted {
+                                reason: "no async runtime".into(),
+                            }
+                        });
+                    write_release_log(&log, &outcome);
+                    core.finish_release_exec(generation, started_at, timeout, outcome);
+                });
+            }
+        }
         Ok(())
     }
 
@@ -943,6 +1136,183 @@ impl Tx<'_> {
             Ok(())
         })
     }
+
+    /// The Node refused or failed to start the release step before any command ran.
+    fn release_not_started(&mut self, item: &str, operation: &str, reason: &str) -> Result<()> {
+        let Some((op, approval)) = self.running_release(operation, item)? else {
+            return Ok(());
+        };
+        let i = self.item(item)?;
+        let current = self.release_is_current(&i, &op)?;
+        let text = format!("The release was approved but did not go out: {reason}");
+        let params = json!({ "reason": reason });
+        self.settle_item_operation(&op.id, "failed", json!({"reason": reason}))?;
+        let store = self.db().store().clone();
+        store.write(|w| {
+            self.record_release_outcome(approval, item, "not_released", json!({"reason": reason}))?;
+            steve_store::notify::notify_in_with_code(
+                w,
+                &i.workspace_id,
+                "release",
+                "fail",
+                &text,
+                "hub.notice.not_released",
+                &params,
+                Some(item),
+            )?;
+            if current {
+                self.fail(
+                    item,
+                    crate::marks::fail_reason::RELEASE,
+                    &format!("{reason}，没有发布"),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The Node terminated the release step's process group when it exceeded its time limit.
+    fn release_timed_out(&mut self, item: &str, operation: &str, timeout: Duration) -> Result<()> {
+        let Some((op, approval)) = self.running_release(operation, item)? else {
+            return Ok(());
+        };
+        let i = self.item(item)?;
+        let limit = format_timeout_zh(timeout);
+        let reason = steve_i18n::t!("core.release.timed_out", limit = limit);
+        let why = format!("{reason}；请看发布日志");
+        let current = self.release_is_current(&i, &op)?;
+        let store = self.db().store().clone();
+        store.write(|w| {
+            steve_store::operation_repo::set(
+                w,
+                &op.id,
+                "failed",
+                &json!({"reason": reason, "timed_out": true}),
+            )?;
+            self.record_release_outcome(
+                approval,
+                item,
+                "failed",
+                json!({"reason": reason, "timed_out": true}),
+            )?;
+            if current {
+                self.fail(item, crate::marks::fail_reason::RELEASE, &why)?;
+            }
+            steve_store::notify::notify_in(
+                w,
+                &i.workspace_id,
+                "release",
+                "fail",
+                &why,
+                Some(item),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Execution started on the Node, but ended with an unknown outcome: never retry blindly.
+    fn release_unknown_exec(&mut self, item: &str, operation: &str, detail: &str) -> Result<()> {
+        let Some((op, approval)) = self.running_release(operation, item)? else {
+            return Ok(());
+        };
+        let i = self.item(item)?;
+        let reason = format!("发布结果未知（{detail}）");
+        let current = self.release_is_current(&i, &op)?;
+        let approval_id = approval.id.clone();
+        let store = self.db().store().clone();
+        store.write(|w| {
+            steve_store::operation_repo::set(w, &op.id, "unknown", &json!({"reason": reason}))?;
+            self.record_release_outcome(approval, item, "unknown", json!({"reason": reason}))?;
+            if current {
+                self.release_unknown_for(
+                    item,
+                    &reason,
+                    Some(steve_store::DecisionSource::Revision {
+                        revision: format!("release_unknown:{approval_id}"),
+                    }),
+                )?;
+            }
+            steve_store::notify::notify_in(
+                w,
+                &i.workspace_id,
+                "release",
+                "fail",
+                &reason,
+                Some(item),
+            )?;
+            Ok(())
+        })
+    }
+}
+
+/// Appends the Node-captured release output and status summary to the release log file.
+fn write_release_log(log: &Path, outcome: &ReleaseExecOutcome) {
+    let mut buf = String::new();
+    match outcome {
+        ReleaseExecOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+            truncated,
+        } => {
+            if !stdout.is_empty() {
+                buf.push_str(stdout);
+                if !stdout.ends_with('\n') {
+                    buf.push('\n');
+                }
+            }
+            if !stderr.is_empty() {
+                buf.push_str(stderr);
+                if !stderr.ends_with('\n') {
+                    buf.push('\n');
+                }
+            }
+            if *truncated {
+                buf.push_str("[output truncated at cap]\n");
+            }
+            if let Some(c) = code {
+                buf.push_str(&format!("[exit status: {c}]\n"));
+            } else {
+                buf.push_str("[terminated by signal]\n");
+            }
+        }
+        ReleaseExecOutcome::TimedOut {
+            stdout,
+            stderr,
+            truncated,
+        } => {
+            if !stdout.is_empty() {
+                buf.push_str(stdout);
+                if !stdout.ends_with('\n') {
+                    buf.push('\n');
+                }
+            }
+            if !stderr.is_empty() {
+                buf.push_str(stderr);
+                if !stderr.ends_with('\n') {
+                    buf.push('\n');
+                }
+            }
+            if *truncated {
+                buf.push_str("[output truncated at cap]\n");
+            }
+            buf.push_str("[timed out; process group terminated]\n");
+        }
+        ReleaseExecOutcome::NotStarted { reason } => {
+            buf.push_str(&format!("[not started: {reason}]\n"));
+        }
+        ReleaseExecOutcome::Unknown { reason } => {
+            buf.push_str(&format!("[unknown outcome: {reason}]\n"));
+        }
+    }
+    if let Err(e) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, buf.as_bytes()))
+    {
+        tracing::warn!(path = %log.display(), "write release log failed: {e}");
+    }
 }
 
 /// last.json says a release is in progress.
@@ -1021,31 +1391,114 @@ fn pretty1(v: &Value) -> String {
 }
 
 impl Core {
-    /// The release script exited while this Hub is still running: clear the release and lift the hold.
-    fn release_done(&self, generation: u64) {
+    /// Settles a Node-executed release step after [`ReleaseExecutor::run`] returns.
+    fn finish_release_exec(
+        &self,
+        generation: u64,
+        started_at: Instant,
+        timeout: Duration,
+        outcome: ReleaseExecOutcome,
+    ) {
         let mut t = self.tx();
-        if t.st
+        if !t
+            .st
             .releasing
             .as_ref()
             .is_some_and(|r| r.generation == generation)
         {
-            let release = t.st.releasing.take();
-            if let Err(e) = t.end_hold() {
-                tracing::error!("end hold {e}");
-            }
-            /* its result may have just been written: report it now rather than on the next poll; a script that
-             * ended without one must not leave the item "正在发布" for ever */
-            if let Err(e) = t.report_release().and_then(|()| {
-                if let Some(release) = release
-                    && let Some(operation) = release.operation
-                {
-                    t.unreported(&release.item, &operation)?;
-                }
-                Ok(())
-            }) {
-                tracing::error!("release done {e}");
-            }
+            return;
         }
+        let release = t.st.releasing.take();
+        if let Err(e) = t.end_hold() {
+            tracing::error!("end hold {e}");
+        }
+        let elapsed_s = started_at.elapsed().as_secs_f64();
+        let Some(release) = release else {
+            return;
+        };
+        let Some(operation) = release.operation else {
+            return;
+        };
+        let metric_outcome: &'static str = match outcome {
+            ReleaseExecOutcome::NotStarted { reason } => {
+                let why = format!("发布脚本没有启动（{reason}）");
+                if let Err(e) = t.release_not_started(&release.item, &operation, &why) {
+                    tracing::error!("release not started {e}");
+                }
+                "not_started"
+            }
+            ReleaseExecOutcome::TimedOut { .. } => {
+                if let Err(e) = t
+                    .report_release()
+                    .and_then(|()| t.release_timed_out(&release.item, &operation, timeout))
+                {
+                    tracing::error!("release timed out {e}");
+                }
+                match t
+                    .db()
+                    .store()
+                    .items()
+                    .operation(&operation)
+                    .ok()
+                    .flatten()
+                    .map(|op| op.status)
+                    .as_deref()
+                {
+                    Some("succeeded") => "exited",
+                    _ => "timed_out",
+                }
+            }
+            ReleaseExecOutcome::Unknown { reason } => {
+                if let Err(e) = t
+                    .report_release()
+                    .and_then(|()| t.release_unknown_exec(&release.item, &operation, &reason))
+                {
+                    tracing::error!("release unknown {e}");
+                }
+                match t
+                    .db()
+                    .store()
+                    .items()
+                    .operation(&operation)
+                    .ok()
+                    .flatten()
+                    .map(|op| op.status)
+                    .as_deref()
+                {
+                    Some("succeeded") => "exited",
+                    Some("failed") => "failed",
+                    _ => "unknown",
+                }
+            }
+            ReleaseExecOutcome::Exited { .. } => {
+                /* its result may have just been written: report it now rather than on the next poll;
+                 * a step that ended without one must not leave the item "正在发布" forever */
+                if let Err(e) = t
+                    .report_release()
+                    .and_then(|()| t.unreported(&release.item, &operation))
+                {
+                    tracing::error!("release done {e}");
+                }
+                match t
+                    .db()
+                    .store()
+                    .items()
+                    .operation(&operation)
+                    .ok()
+                    .flatten()
+                    .map(|op| op.status)
+                    .as_deref()
+                {
+                    Some("succeeded") => "exited",
+                    Some("unknown") => "unknown",
+                    _ => "failed",
+                }
+            }
+        };
+        metrics::counter!("steve_release_executions_total", "outcome" => metric_outcome)
+            .increment(1);
+        metrics::histogram!("steve_release_execution_duration_seconds", "outcome" => metric_outcome)
+            .record(elapsed_s);
     }
 }
 
@@ -1079,50 +1532,5 @@ impl Tx<'_> {
             ..Default::default()
         })?;
         Ok(())
-    }
-}
-
-/// Release scripts spawned in tests, by `STEVE_HOME`. A script runs in its own process group so it outlives the
-/// Hub it restarts; in a test nothing restarts, so the test kit kills the groups it started when it drops,
-/// before its temp dir goes (else the fake scripts poll a deleted directory forever).
-#[cfg(test)]
-pub(crate) mod test_spawned {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    static SPAWNED: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
-
-    fn list() -> std::sync::MutexGuard<'static, Vec<(PathBuf, u32)>> {
-        SPAWNED.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    pub(crate) fn add(home: &Path, pid: u32) -> u32 {
-        list().push((home.to_path_buf(), pid));
-        pid
-    }
-    /// The script was reaped: its pid may be reused, so it must never be killed by number again.
-    pub(crate) fn remove(pid: u32) {
-        list().retain(|(_, p)| *p != pid);
-    }
-    /// Process groups of scripts started under `home` and not yet reaped.
-    pub(crate) fn of(home: &Path) -> Vec<u32> {
-        list()
-            .iter()
-            .filter(|(h, _)| h == home)
-            .map(|(_, p)| *p)
-            .collect()
-    }
-    /// SIGKILL every process group started under `home`; the list lock is held so a reap can't race the kill.
-    pub(crate) fn kill(home: &Path) {
-        let mut l = list();
-        l.retain(|(h, pid)| {
-            if h != home {
-                return true;
-            }
-            if let Ok(g) = i32::try_from(*pid) {
-                // SAFETY: plain kill(2) on a process group this test started and that was not reaped yet.
-                unsafe { libc::kill(-g, libc::SIGKILL) };
-            }
-            false
-        });
     }
 }

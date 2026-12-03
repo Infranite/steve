@@ -456,6 +456,8 @@ impl UseNodes for VaultNodes {
             },
             env: vec![],
             secrets: refs_of(&u),
+            unsandboxed: false,
+            env_mode: ExecEnvMode::Inherit,
         };
         let op = op_of(&u.use_id);
         let subject = format!("vault_use:{}", u.use_id);

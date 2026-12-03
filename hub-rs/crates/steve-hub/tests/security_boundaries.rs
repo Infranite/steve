@@ -1072,3 +1072,186 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
         "expected structured 403 error on /api/projects/describe: {body}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_682_release_config_and_approval_are_owner_only() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub._home.path().join("release-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let script_path = proj_dir.join("release.sh");
+    std::fs::write(&script_path, "#!/bin/zsh\nexit 0\n").unwrap();
+
+    let (s, proj) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "RelProj",
+                "description": "initial",
+                "path": proj_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "owner creates project: {proj}");
+    let proj_id = proj["id"].as_str().unwrap().to_string();
+
+    let bob_token = "tok_bob_issue_682";
+    let _bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_682",
+        "Bob682",
+        &["default"],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    // 1) Non-owner cannot set project release script.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": { "kind": "script", "cmd": "/tmp/evil.sh" } })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set project release script: {body}"
+    );
+
+    // 2) Non-owner can still edit ordinary project metadata without `release`.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "description": "member note" })),
+        )
+        .await;
+    assert_eq!(s, 200, "non-owner description edit should succeed: {body}");
+    assert_eq!(body["description"], "member note");
+
+    // 3) Owner cannot store control characters (newlines) in release command.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": { "kind": "script", "cmd": "/tmp/a.sh\nrm -rf /" } })),
+        )
+        .await;
+    assert_eq!(s, 400, "newline in release cmd must be rejected: {body}");
+
+    // 4) Owner can set project release script, and audit records the mutation.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": { "kind": "script", "cmd": script_path.display().to_string() } })),
+        )
+        .await;
+    assert_eq!(s, 200, "owner release update should succeed: {body}");
+    assert_eq!(body["release"]["cmd"], script_path.display().to_string());
+
+    // 5) Non-owner cannot clear project release script.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": Value::Null })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not clear project release script: {body}"
+    );
+    let stored = hub
+        .store
+        .projects()
+        .get(&proj_id)
+        .unwrap()
+        .expect("project exists");
+    assert_eq!(
+        stored.release.as_ref().map(|r| r.cmd.as_str()),
+        Some(script_path.to_str().unwrap())
+    );
+
+    // 6) Non-owner cannot approve a release decision card via POST /api/decisions/{id}.
+    let item = hub
+        .store
+        .items()
+        .create(
+            "default",
+            &steve_store::NewItem {
+                title: "Ship".into(),
+                project_id: Some(proj_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("created item");
+    let dec = hub
+        .store
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: "default".into(),
+            kind: "approve".into(),
+            subject_type: "release".into(),
+            subject_id: "steve/test".into(),
+            item_id: Some(item.id.clone()),
+            question: "Release?".into(),
+            draft: Some("cmd".into()),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .expect("created release decision");
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/decisions/{}", dec.id),
+            Some(json!({ "choice": "yes" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not resolve a release approval card: {body}"
+    );
+
+    // 7) Owner can clear project release script, and both update + clear are audited.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": Value::Null })),
+        )
+        .await;
+    assert_eq!(s, 200, "owner release clear should succeed: {body}");
+    assert!(body["release"].is_null());
+
+    let audits = hub
+        .store
+        .audit_page("default", "owner", None, 50)
+        .unwrap()
+        .entries;
+    let actions: Vec<&str> = audits
+        .iter()
+        .filter(|a| a.target == proj_id)
+        .map(|a| a.action.as_str())
+        .collect();
+    assert!(
+        actions.contains(&"project.release.update"),
+        "missing project.release.update audit: {actions:?}"
+    );
+    assert!(
+        actions.contains(&"project.release.clear"),
+        "missing project.release.clear audit: {actions:?}"
+    );
+}

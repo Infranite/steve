@@ -154,6 +154,8 @@ fn spec(w: &WorkspaceRef, command: &str, within: Duration) -> ExecSpec {
         },
         env: vec![],
         secrets: vec![],
+        unsandboxed: false,
+        env_mode: ExecEnvMode::Inherit,
     }
 }
 
@@ -750,4 +752,89 @@ async fn a_command_cannot_reach_the_control_plane() {
     )
     .await;
     assert_eq!((r.exit_code, r.stdout.as_str()), (Some(0), "hi\n"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
+    let t = T::new();
+    let n = t.node();
+    let caps = n.probe(true).await.unwrap();
+    assert!(
+        caps.supports_exec_policy_contract(),
+        "node must advertise exec-policy-contract-v1: {:?}",
+        caps.features
+    );
+    let w = workspace(&n).await;
+
+    // 1. unsandboxed=true without FullAccess is refused with Code::Invalid.
+    let mut bad_perm = spec(&w, "true", Duration::from_secs(5));
+    bad_perm.unsandboxed = true;
+    bad_perm.policy.permissions = PermissionMode::Ask;
+    let err = n
+        .exec(now_cmd("op_unsbx_bad_perm", bad_perm))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Invalid, "{err:?}");
+
+    // 2. unsandboxed=true with SandboxRequirement::Required is refused.
+    let mut bad_sbx = spec(&w, "true", Duration::from_secs(5));
+    bad_sbx.unsandboxed = true;
+    bad_sbx.policy.permissions = PermissionMode::FullAccess;
+    bad_sbx.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec!["fs-readonly".into()],
+    };
+    let err = n
+        .exec(now_cmd("op_unsbx_bad_sbx", bad_sbx))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Unsupported, "{err:?}");
+
+    // 3. A Node whose ceiling caps permissions at Auto refuses FullAccess unsandboxed exec.
+    let t_cap = T::new();
+    let mut cfg = t_cap.config(4);
+    cfg.ceiling = steve_node::PolicyCeiling {
+        max_permissions: PermissionMode::Auto,
+        full_network: true,
+        exec: true,
+        jobs: false,
+    };
+    let n_cap = LocalNode::open(cfg).unwrap();
+    n_cap.connect(Arc::new(RecordingSink::default()), None);
+    let w_cap = workspace(&n_cap).await;
+    let mut capped = spec(&w_cap, "true", Duration::from_secs(5));
+    capped.unsandboxed = true;
+    capped.policy.permissions = PermissionMode::FullAccess;
+    let err = n_cap
+        .exec(now_cmd("op_unsbx_capped", capped))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden, "{err:?}");
+    n_cap.shutdown().await;
+
+    // 4. ExecEnvMode::Minimal clears inherited parent secrets while keeping minimal POSIX + explicit env.
+    // SAFETY: unique test-only variable name; removed right after the assertion.
+    unsafe {
+        std::env::set_var("STEVE_TEST_HUB_ENV_SECRET_682", "do-not-leak-682");
+    }
+    let mut min_spec = spec(
+        &w,
+        "printf 'SECRET=%s|OP=%s|HAS_PATH=%s' \"${STEVE_TEST_HUB_ENV_SECRET_682:-}\" \"${STEVE_RELEASE_OPERATION:-}\" \"$([ -n \"$PATH\" ] && echo yes || echo no)\"",
+        Duration::from_secs(10),
+    );
+    min_spec.unsandboxed = true;
+    min_spec.env_mode = ExecEnvMode::Minimal;
+    min_spec.policy.permissions = PermissionMode::FullAccess;
+    min_spec.policy.sandbox = SandboxRequirement::None;
+    min_spec.env = vec![("STEVE_RELEASE_OPERATION".into(), "op_rel_682".into())];
+    let (outcome, ran) = run(&n, "op_min_env", min_spec).await;
+    unsafe {
+        std::env::remove_var("STEVE_TEST_HUB_ENV_SECRET_682");
+    }
+    assert_eq!(outcome, Outcome::Succeeded);
+    assert_eq!(ran.exit_code, Some(0));
+    assert_eq!(
+        ran.stdout, "SECRET=|OP=op_rel_682|HAS_PATH=yes",
+        "Minimal env must strip parent secrets and pass explicit env: {ran:?}"
+    );
+    n.shutdown().await;
 }

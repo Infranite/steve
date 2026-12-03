@@ -769,7 +769,22 @@ fn publish_needs_a_release_action() {
     k.core.tool_publish(&s, "steve/x", "新功能").unwrap();
     let d = k.db().decisions_of_item(&x.id).unwrap().pop().unwrap();
     assert_eq!(d.question, "发布新版本（P · 分支 steve/x）");
-    assert!(d.draft.starts_with("新功能\n\n只改了前端时不重启"));
+    let expected_cmd = format!(
+        "/bin/zsh {} steve/x {}",
+        k.home().join("release.sh").display(),
+        x.id
+    );
+    assert!(d.draft.starts_with("新功能\n\n"), "draft={}", d.draft);
+    assert!(
+        d.draft.contains("沙箱外执行"),
+        "release approval card must state it runs unsandboxed: {}",
+        d.draft
+    );
+    assert!(
+        d.draft.contains(&expected_cmd),
+        "release approval card must show exact command `{expected_cmd}`, got: {}",
+        d.draft
+    );
 }
 
 fn itemless_session(k: &Kit, status: &str) -> crate::repo::Session {

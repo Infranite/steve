@@ -716,3 +716,235 @@ fn legacy_steve_release_script_requires_maintainer_workflow_and_uses_cut_release
         std::fs::read_to_string(&marker_m).is_ok_and(|s| s == "cut")
     });
 }
+
+#[test]
+fn release_step_times_out_kills_process_group_and_settles_failed() {
+    let k = Kit::with(|cfg| {
+        cfg.release_timeout = std::time::Duration::from_millis(400);
+    });
+    let script = k.home().join("slow-release.sh");
+    std::fs::write(
+        &script,
+        "/bin/sleep 30 & child=$!\nprintf '%s\n' \"$$\" > \"$STEVE_HOME/pgid\"\nwait \"$child\"\n",
+    )
+    .unwrap();
+    let rel = Release {
+        kind: "script".into(),
+        cmd: script.to_string_lossy().into(),
+    };
+    let p = k
+        .db()
+        .project_create(
+            WS,
+            "Slow",
+            "",
+            &k.home().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            Some(&rel),
+        )
+        .unwrap()
+        .id;
+    let (i, _, d) = asking(&k, &p, "steve/slow", None);
+    k.core.resolve(&d, "yes", "", "me").unwrap();
+    steve_runtime::testkit::eventually_blocking("release times out and settles failed", || {
+        result(&k, &d)["outcome"] == "failed"
+    });
+    let res = result(&k, &d);
+    assert_eq!(res["timed_out"], json!(true));
+    assert!(!k.core.release_busy(), "release slot must clear on timeout");
+    assert_eq!(k.open_kinds(&i), vec!["fail"]);
+    if let Ok(raw) = std::fs::read_to_string(k.home().join("pgid"))
+        && let Ok(pgid) = raw.trim().parse::<i32>()
+    {
+        steve_runtime::testkit::eventually_blocking("timed-out process group is dead", || {
+            // SAFETY: signal 0 only checks process group existence.
+            unsafe { libc::kill(-pgid, 0) != 0 }
+        });
+    }
+}
+
+#[test]
+fn release_step_without_node_executor_refuses_without_hub_fallback() {
+    let k = Kit::without_release_executor();
+    let marker = k.home().join("ran");
+    let script = k.home().join("release.sh");
+    std::fs::write(&script, format!(": > '{}'\n", marker.display())).unwrap();
+    let rel = Release {
+        kind: "script".into(),
+        cmd: script.to_string_lossy().into(),
+    };
+    let p = k
+        .db()
+        .project_create(
+            WS,
+            "NoExec",
+            "",
+            &k.home().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            Some(&rel),
+        )
+        .unwrap()
+        .id;
+    let (i, _, d) = asking(&k, &p, "steve/x", None);
+    k.core.resolve(&d, "yes", "", "me").unwrap();
+    assert_eq!(result(&k, &d)["outcome"], "not_released");
+    assert_eq!(k.open_kinds(&i), vec!["fail"]);
+    assert!(!k.core.release_busy());
+    assert!(
+        !marker.exists(),
+        "release must never fall back to direct Hub spawn when Node executor is absent"
+    );
+}
+
+#[test]
+fn release_step_carries_execution_policy_and_minimal_env_without_parent_vars() {
+    let k = Kit::new();
+    let script = k.home().join("env-check.sh");
+    std::fs::write(&script, "env > \"$STEVE_HOME/env.txt\"\nexit 0\n").unwrap();
+    let rel = Release {
+        kind: "script".into(),
+        cmd: script.to_string_lossy().into(),
+    };
+    let p = k
+        .db()
+        .project_create(
+            WS,
+            "Env",
+            "",
+            &k.home().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            Some(&rel),
+        )
+        .unwrap()
+        .id;
+    let (i, _, d) = asking(&k, &p, "steve/env", None);
+    k.core.resolve(&d, "yes", "", "me").unwrap();
+    steve_runtime::testkit::eventually_blocking("env-check script finished", || {
+        k.home().join("env.txt").is_file() && !k.core.release_busy()
+    });
+    let reqs = k.release_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].policy, crate::release_execution_policy());
+    let env_txt = std::fs::read_to_string(k.home().join("env.txt")).unwrap();
+    let keys: std::collections::HashSet<&str> = env_txt
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    for required in [
+        "STEVE_REPO",
+        "STEVE_HOME",
+        "STEVE_PORT",
+        "STEVE_DRAIN_TOKEN",
+        "STEVE_RELEASE_OPERATION",
+    ] {
+        assert!(
+            keys.contains(required),
+            "missing required contract env {required}; saw: {keys:?}"
+        );
+    }
+    // `cargo test` always sets CARGO_MANIFEST_DIR and CARGO_PKG_NAME in the parent Hub process;
+    // minimal env isolation must prevent inheriting ambient parent environment variables.
+    assert!(
+        !keys.contains("CARGO_MANIFEST_DIR") && !keys.contains("CARGO_PKG_NAME"),
+        "ambient parent process env leaked into release script: {keys:?}"
+    );
+    let ops = k.db().store().items().operations(&i, 1).unwrap();
+    let op = ops.iter().find(|o| o.kind == "release").unwrap();
+    assert_eq!(op.evidence["unsandboxed"], json!(true));
+    assert_eq!(
+        op.evidence["command"].as_str().unwrap(),
+        format!("/bin/zsh {} steve/env {i}", script.display())
+    );
+}
+
+#[test]
+fn non_owner_cannot_resolve_release_approval_card() {
+    let k = Kit::new();
+    let p = project(&k, k.home());
+    let (_, _, d) = asking(&k, &p, "steve/x", None);
+    let guest_id = steve_store::testkit::hub::api::seed_member_session(
+        k.db().store(),
+        "sub_guest_release",
+        "Guest",
+        &[WS],
+        "tok_guest_release",
+    )
+    .unwrap();
+    let caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: guest_id,
+    };
+    let err = k
+        .core
+        .decision_command(
+            &caller,
+            &d,
+            None,
+            crate::DecisionCommand::Resolve {
+                choice: "yes".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(403, _)),
+        "expected 403 for non-owner release approval, got {err:?}"
+    );
+    assert!(k.release_requests().is_empty());
+    assert!(!k.core.release_busy());
+}
+
+#[test]
+fn changeset_core_project_patch_rejects_release_key() {
+    let k = Kit::new();
+    let p = project(&k, k.home());
+    let mut reg = steve_modules::Registry::default();
+    k.core.register_change_ops(&mut reg);
+    let modules = steve_modules::Modules::new(k.db().store().clone(), k.core.module_gateway(), reg);
+    let caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let prepared = steve_modules::changes::Prepared {
+        target_id: Some(p.clone()),
+        revision: None,
+        title: "Patch release".into(),
+        href: String::new(),
+        subject: String::new(),
+        fields: vec![],
+        ops: vec![],
+        free_text: None,
+        context: Value::Null,
+    };
+    let plan = steve_modules::changes::Plan {
+        ops: vec![json!({
+            "op": "core.project.patch",
+            "id": p,
+            "patch": {
+                "release": { "kind": "script", "cmd": "/tmp/evil.sh" }
+            }
+        })],
+        changes: vec![],
+    };
+    let proposal = steve_modules::changes::store_plan_with_request(
+        &modules,
+        &caller,
+        "project",
+        &prepared,
+        plan,
+        steve_modules::changes::Origin::default(),
+        "set release",
+    )
+    .unwrap();
+    let err = steve_modules::changes::apply(&modules, &caller, &proposal.id).unwrap_err();
+    assert!(
+        matches!(err, steve_modules::ApiError::Rule(_)),
+        "expected Rule error when applying project release patch via changeset, got {err:?}"
+    );
+}

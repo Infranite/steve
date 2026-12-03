@@ -1,9 +1,8 @@
-//! Release scripts run in their own process group so they outlive the Hub they restart. In tests nothing
-//! restarts: a script a test started must be gone when its kit drops, and a fake one left behind must stop by itself.
+//! Release steps run through the Node executor (`WorkspaceExecutor::exec`): on timeout, exit, or
+//! Node shutdown the whole process group is terminated so no script outlives its test kit.
 
 use crate::git::tests::{branch_with, g, repo};
 use crate::patch;
-use crate::release::test_spawned;
 use crate::repo::{Release, WS};
 use crate::testkit::Kit;
 use std::time::{Duration, Instant};
@@ -34,7 +33,7 @@ fn a_release_script_does_not_outlive_its_test_kit() {
     // The child of the script holds the group open but exits after 30 s if cleanup fails.
     std::fs::write(
         &script,
-        "/bin/sleep 30 & child=$!\n: > \"$STEVE_HOME/running\"\nwait \"$child\"\n",
+        "/bin/sleep 30 & child=$!\nprintf '%s\n' \"$$\" > \"$STEVE_HOME/pgid\"\n: > \"$STEVE_HOME/running\"\nwait \"$child\"\n",
     )
     .unwrap();
     let rel = Release {
@@ -65,13 +64,16 @@ fn a_release_script_does_not_outlive_its_test_kit() {
         steve_store::core_fixture::DecisionState::Subject("steve/x"),
     );
     k.core.resolve(&r, "yes", "", "me").unwrap();
-    let groups = test_spawned::of(k.home());
-    assert_eq!(groups.len(), 1, "one release script started");
-    let g = groups[0];
     assert!(
         until(5, || k.home().join("running").is_file()),
         "the release script did not start its child"
     );
+    assert_eq!(k.release_requests().len(), 1, "one release step submitted");
+    let g: u32 = std::fs::read_to_string(k.home().join("pgid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     assert!(
         group_alive(g),
         "the script keeps running while the kit lives"
@@ -179,7 +181,7 @@ fn a_project_on_a_remote_device_is_refused_and_starts_no_script() {
         k.timeline_texts(&i)
     );
 
-    assert!(test_spawned::of(k.home()).is_empty(), "no script started");
+    assert!(k.release_requests().is_empty(), "no script started");
     assert!(!k.core.release_busy());
     let res = k.db().decision(&r).unwrap().unwrap().result;
     assert_eq!(res["outcome"], "not_released");
@@ -195,6 +197,6 @@ fn a_project_on_a_remote_device_is_refused_and_starts_no_script() {
         vec!["这个项目在设备 mac-2 上；发布脚本只能在 Hub 所在的设备上运行，无法发布"]
     );
 
-    assert!(test_spawned::of(k.home()).is_empty(), "no rollback started");
+    assert!(k.release_requests().is_empty(), "no rollback started");
     assert!(!k.core.release_busy());
 }

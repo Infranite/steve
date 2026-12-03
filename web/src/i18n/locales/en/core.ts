@@ -696,6 +696,7 @@ export default {
     replyHistory: "View earlier conversation",
     starredContact: "⭐ Starred contact",
     approveRelease: "Approve release",
+    releaseUnsandboxed: "Runs unsandboxed",
     approveMerge: "Approve merge",
     approve: "Approve",
     approveEdited: "Approve edited",

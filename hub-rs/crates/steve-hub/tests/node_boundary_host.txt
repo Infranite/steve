@@ -124,7 +124,6 @@ Spawn	steve-acp/src/managed.rs	1
 Spawn	steve-acp/src/rpc.rs	1
 Spawn	steve-confine/src/lib.rs	4
 Spawn	steve-confine/src/probe.rs	1
-Spawn	steve-core/src/release.rs	1
 Spawn	steve-hub/src/backup/engine.rs	1
 Spawn	steve-hub/src/check.rs	1
 Spawn	steve-hub/src/nodes/install.rs	2
