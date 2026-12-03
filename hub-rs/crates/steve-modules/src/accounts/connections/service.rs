@@ -713,8 +713,11 @@ impl Connections {
     }
 
     fn out(&self, r: &ConnRow) -> ConnectionOut {
+        let installed = self.provider(&r.adapter).is_some();
         let (caps, available) = self.effective_caps_and_available(r);
-        record_caps_convergence("read", &r.caps, &caps);
+        if installed {
+            record_caps_convergence("read", &r.caps, &caps);
+        }
         let detail = self.provider(&r.adapter).and_then(|p| {
             let integ = p.integration_for(&r.config);
             let states = p.connection_capabilities(&integ, &caps, &available, &r.config);
@@ -734,7 +737,7 @@ impl Connections {
                 error_at: r.health.error_at,
             },
             last_sync: r.last_sync,
-            installed: self.provider(&r.adapter).is_some(),
+            installed,
             detail,
         }
     }
@@ -877,7 +880,9 @@ impl Connections {
             .filter(|r| r.workspace_id == ws)
             .ok_or_else(|| ApiError::not_found("连接"))?;
         let caps = self.effective_caps(&r);
-        record_caps_convergence("read", &r.caps, &caps);
+        if self.provider(&r.adapter).is_some() {
+            record_caps_convergence("read", &r.caps, &caps);
+        }
         may_write_with_caps(&r.status, &caps, cap).map_err(ApiError::from)?;
         Ok(self.cx_of(&r))
     }
@@ -1944,8 +1949,16 @@ impl Connections {
         let r = self.0.m.store.write(|tx| {
             let mut r = self.own(tx, &viewer, id)?;
             let before = (r.status.clone(), r.caps.clone(), r.disabled_caps.clone());
-            let (effective_before, available) = self.effective_caps_and_available(&r);
+            let installed = self.provider(&r.adapter).is_some();
             if let Some(c) = &caps {
+                if !installed {
+                    return Err(ApiError::rule(steve_i18n::t!(
+                        "modules.connections.not_installed",
+                        adapter = r.adapter.as_str()
+                    ))
+                    .into());
+                }
+                let (_, available) = self.effective_caps_and_available(&r);
                 let mut ck = Check::new();
                 ck.that("caps", c.len() <= 20);
                 for (i, x) in c.iter().enumerate() {
@@ -1955,7 +1968,8 @@ impl Connections {
                 let (enabled, disabled) = apply_explicit_caps(&available, c, &r.disabled_caps);
                 r.caps = enabled;
                 r.disabled_caps = disabled;
-            } else {
+            } else if installed {
+                let (effective_before, _) = self.effective_caps_and_available(&r);
                 record_caps_convergence("patch", &r.caps, &effective_before);
                 r.caps = effective_before;
             }
@@ -2418,19 +2432,27 @@ impl Connections {
                         return Ok(());
                     }
                     let config_changed = f(&mut r.config);
-                    let converged = c.effective_caps(&r);
-                    let caps_changed = converged != r.caps;
-                    if !config_changed && !caps_changed {
-                        return Ok(());
-                    }
-                    let gained = converged
-                        .iter()
-                        .any(|cap| !r.caps.iter().any(|old| old == cap));
-                    record_caps_convergence("update_config", &r.caps, &converged);
-                    // learned, not edited: no revision bump (see repo::set_config_and_caps)
-                    ConnectionRows(tx).set_config_and_caps(&id, &r.config, &converged, now)?;
-                    if gained {
-                        ConnectionRows(tx).set_enabled_at(&id, now)?;
+                    if c.provider(&r.adapter).is_some() {
+                        let converged = c.effective_caps(&r);
+                        let caps_changed = converged != r.caps;
+                        if !config_changed && !caps_changed {
+                            return Ok(());
+                        }
+                        let gained = converged
+                            .iter()
+                            .any(|cap| !r.caps.iter().any(|old| old == cap));
+                        record_caps_convergence("update_config", &r.caps, &converged);
+                        // learned, not edited: no revision bump (see repo::set_config_and_caps)
+                        ConnectionRows(tx).set_config_and_caps(&id, &r.config, &converged, now)?;
+                        if gained {
+                            ConnectionRows(tx).set_enabled_at(&id, now)?;
+                        }
+                    } else {
+                        if !config_changed {
+                            return Ok(());
+                        }
+                        // Uninstalled adapter: preserve stored caps intact until the adapter returns.
+                        ConnectionRows(tx).set_config(&id, &r.config, now)?;
                     }
                     tx.emit(steve_types::DomainEvent::from(
                         steve_types::ChannelsEvent::Connection {

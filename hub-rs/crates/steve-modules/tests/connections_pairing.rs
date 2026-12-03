@@ -629,6 +629,102 @@ async fn a_connection_without_its_adapter_is_listed_as_not_installed() {
     assert_eq!(listed[0]["installed"], false);
     assert_eq!(listed[0]["adapter"], "test_gone");
     assert_eq!(listed[0]["capabilities"], json!([]));
+    assert_eq!(listed[0]["caps"], json!([]));
+    assert_eq!(listed[0]["available_caps"], json!([]));
+
+    // Pausing, resuming, empty PATCH, and update_config on an uninstalled adapter must NEVER wipe
+    // stored `connections.caps` in SQLite; explicit `caps` PATCH is refused until the adapter returns.
+    assert_eq!(
+        fixture::raw_caps_and_disabled(h.env.store(), &mine).expect("raw before"),
+        (vec!["msg.receive".to_string()], Vec::<String>::new())
+    );
+    let (s, v, _) = send(
+        &h.api,
+        Some(&caller(WS, ME)),
+        "PATCH",
+        &format!("/connections/{mine}"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        fixture::raw_caps_and_disabled(h.env.store(), &mine).expect("after empty patch"),
+        (vec!["msg.receive".to_string()], Vec::<String>::new()),
+        "empty PATCH on uninstalled adapter must preserve stored caps"
+    );
+    let (s, v, _) = send(
+        &h.api,
+        Some(&caller(WS, ME)),
+        "PATCH",
+        &format!("/connections/{mine}"),
+        Some(json!({"paused": true})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["status"], "paused");
+    assert_eq!(
+        fixture::raw_caps_and_disabled(h.env.store(), &mine).expect("after pause"),
+        (vec!["msg.receive".to_string()], Vec::<String>::new()),
+        "PATCH paused=true on uninstalled adapter must preserve stored caps"
+    );
+    let (s, v, _) = send(
+        &h.api,
+        Some(&caller(WS, ME)),
+        "PATCH",
+        &format!("/connections/{mine}"),
+        Some(json!({"paused": false})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(
+        fixture::raw_caps_and_disabled(h.env.store(), &mine).expect("after resume"),
+        (vec!["msg.receive".to_string()], Vec::<String>::new()),
+        "PATCH paused=false on uninstalled adapter must preserve stored caps"
+    );
+    let (s, v, _) = send(
+        &h.api,
+        Some(&caller(WS, ME)),
+        "PATCH",
+        &format!("/connections/{mine}"),
+        Some(json!({"caps": []})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 400, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("适配器未安装（test_gone）")),
+        "{v}"
+    );
+    assert_eq!(
+        fixture::raw_caps_and_disabled(h.env.store(), &mine).expect("after refused caps patch"),
+        (vec!["msg.receive".to_string()], Vec::<String>::new())
+    );
+    h.conns
+        .update_config(WS, &mine, |cfg| {
+            cfg["note"] = json!("retained");
+            true
+        })
+        .await;
+    assert_eq!(
+        fixture::raw_caps_and_disabled(h.env.store(), &mine).expect("after update_config"),
+        (vec!["msg.receive".to_string()], Vec::<String>::new()),
+        "update_config on uninstalled adapter must preserve stored caps"
+    );
+
+    // Once the adapter returns, the original stored caps are immediately live again.
+    fixture::set_adapter(h.env.store(), &mine, "test_self").expect("restore");
+    let (s, restored) = get(format!("/connections/{mine}")).await;
+    assert_eq!(s, 200, "{restored}");
+    assert_eq!(restored["installed"], true);
+    assert_eq!(restored["caps"], json!(["msg.receive"]));
+    fixture::unregister_adapter(h.env.store(), &mine).expect("unregister again");
+
     let (s, v, _) = send(
         &h.api,
         Some(&caller(WS, ME)),

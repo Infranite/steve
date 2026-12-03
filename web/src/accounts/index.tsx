@@ -24,6 +24,7 @@ import { num } from "@/i18n/format"
 import { accountRowDisplay, matchesRawHandle } from "@/people/identities"
 import { UpstreamPreDisconnectSection } from "@/integrations/disconnect"
 import { summarizeDisconnectToast } from "@/integrations/disconnect-upstream"
+import { toggleSingleCap } from "@/integrations/connections-model"
 
 const SYS_I: Record<string, any> = { comm: MailIcon, code: CodeIcon, cloud: CloudIcon, finance: CreditCardIcon, calendar: CalendarIcon }
 const iconOf = (a: { system: { id: string; kind: string } }) => a.system.id === "phone" ? PhoneIcon : /feishu|slack/.test(a.system.id) ? MessageSquareIcon : SYS_I[a.system.kind] ?? KeyRoundIcon
@@ -297,7 +298,11 @@ function Connection({ c, adapter, mine, onChange, onDisconnect }: { c: RConnecti
   /* from the 待处理 card: “重新授权” lands here with /reauth and goes on directly */
   useEffect(() => { if (reauthFor === c.account_id) { reauthFor = null; void reauth() } }, [])
   const askDisconnect = async () => { setAsking(true); try { onDisconnect(await accountsApi.usage(c.id)) } catch (e) { report(e) } finally { setAsking(false) } }
-  const toggleCap = (cap: string, on: boolean) => void act(() => accountsApi.patchConnection(c.id, { caps: on ? [...c.caps, cap] : c.caps.filter((x) => x !== cap) })).then((r) => r && onChange())
+  const toggleCap = (cap: string, on: boolean) => {
+    if (!c.available_caps.includes(cap)) return
+    const next = toggleSingleCap(c.caps, c.available_caps, cap, on)
+    void act(() => accountsApi.patchConnection(c.id, { caps: next })).then((r) => r && onChange())
+  }
   const pause = (on: boolean) => void act(() => accountsApi.patchConnection(c.id, { paused: !on }), on ? t("accounts:conn.resumed") : t("accounts:conn.paused")).then((r) => r && onChange())
   const meta = <Meta inline><span className="inline-flex items-center gap-1" data-conn-state><StatusDot s={dot} />{s}</span>{c.last_sync ? <span>{t("accounts:conn.lastSync", { time: tm(c.last_sync) })}</span> : null}{c.health.last_ok ? <span>{t("accounts:conn.lastOk", { time: tm(c.health.last_ok) })}</span> : null}</Meta>
   return (

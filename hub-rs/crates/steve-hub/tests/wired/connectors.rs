@@ -769,3 +769,67 @@ async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_
         )
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_v1_with_empty_profile_caps_defaults_to_cal_read_source() {
+    let fake = FakeExtWs::start().await.unwrap();
+    let now = steve_store::now();
+    fake.with(|w| {
+        w.platform = Some("feishu".into());
+        w.features = vec!["me".into(), "changes".into()];
+        // `profile.caps: []` defaults to `cal.read` across ExtWs, migration 161, and ProfileSource.
+        w.connector = Some(json!({
+            "version": 2,
+            "id": "openlark-connector",
+            "profiles": [
+                { "id": "calendar.v1", "caps": [], "features": ["instances"] }
+            ]
+        }));
+        w.connector_results.insert(
+            "calendar.v1 cal.calendars.list".into(),
+            json!({"calendars":[{"id":"primary","name":"Implicit CalRead","role":"owner"}]}),
+        );
+        w.connector_results.insert(
+            "calendar.v1 cal.events.list".into(),
+            json!({"events":[{"id":"ev_imp","title":"Review","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]}),
+        );
+    });
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (status, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let conn = created["id"].as_str().unwrap();
+
+    let (s, one) = e
+        .call("GET", &format!("/api/connections/{conn}"), None)
+        .await;
+    assert_eq!(s, 200, "{one}");
+    assert_eq!(one["caps"], json!(["msg.receive", "cal.read"]));
+    assert_eq!(one["available_caps"], json!(["msg.receive", "cal.read"]));
+
+    let (s, sources) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(s, 200, "{sources}");
+    let source_ids: Vec<&str> = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["connection_id"].as_str())
+        .collect();
+    assert_eq!(
+        source_ids,
+        vec![conn],
+        "calendar.v1 with empty profile.caps must be exposed as a calendar source: {sources}"
+    );
+
+    let (s, synced) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{synced}");
+    assert_eq!(synced["calendars"][0]["name"], "Implicit CalRead");
+}
