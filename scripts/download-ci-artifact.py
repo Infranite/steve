@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Resilient GitHub Actions artifact downloader with independent timeout, low-speed abort, and retry.
+"""Resilient GitHub Actions artifact downloader with total time budget, budget-aware abort, and HTTP Range resume.
 
-Replaces unguarded `actions/download-artifact` calls for multi-GB test archives so a throttled
-or stalled Azure Blob Storage edge fails fast and retries on a fresh SAS URL instead of burning
-a 45-minute test shard.
+Replaces unguarded `actions/download-artifact` calls for multi-GB test archives so a stalled
+or severely throttled Azure Blob Storage edge fails fast and switches to a fresh SAS URL while
+preserving already-downloaded bytes via HTTP `Range` resume instead of discarding progress or
+aborting viable transfers.
 
 Security and integrity invariants:
 - Only HTTPS URLs on the GitHub API host (`api.github.com` or `GITHUB_API_URL`),
-  `*.githubusercontent.com`, and `*.blob.core.windows.net` are permitted.
-- `Authorization` is stripped on every redirect away from the GitHub API host.
+  `*.githubusercontent.com`, `*.blob.core.windows.net`, and `*.blob.storage.azure.net` are permitted.
+- `Authorization`, `X-GitHub-Api-Version`, and `Accept` are stripped on every redirect away from
+  the GitHub API host (while `Range` is forwarded to the storage URL for resume).
 - Redirect URLs and SAS query parameters are never printed in logs or errors.
-- Downloaded ZIPs verify `Content-Length`, SHA-256 `digest` (when reported by GitHub),
-  safe relative member paths (no `..`, no absolute paths, no symlinks), and expected file presence.
+- Downloaded ZIPs verify `Content-Length` / `Content-Range`, full-file SHA-256 `digest` (when
+  reported by GitHub), safe relative member paths (no `..`, no absolute paths, no symlinks),
+  and expected file presence.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import ssl
 import stat
@@ -36,20 +40,22 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-# Three attempts tolerate two degraded/throttled Azure Blob edges while keeping worst-case
-# wall-clock bounded (~12m15s max < 15m step timeout).
-DEFAULT_MAX_ATTEMPTS = 3
-# Four minutes per attempt gives >3x headroom for a 2-3 GiB archive at healthy speeds while
-# preventing any single stalled transfer from consuming the test budget.
-DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 240.0
+# Five attempts tolerate transient Azure Blob edge stalls or resets while HTTP Range resume keeps
+# progress across attempts; overall wall-clock is hard-capped by `DEFAULT_TOTAL_TIMEOUT_SECONDS`.
+DEFAULT_MAX_ATTEMPTS = 5
+# 13-minute total download budget stays safely inside the 15-minute CI step timeout while giving
+# a ~2.7 GiB archive ample headroom even on a slower ~4-5 MiB/s edge (~9.2 min at 5 MiB/s).
+DEFAULT_TOTAL_TIMEOUT_SECONDS = 780.0
 # Individual socket read timeout to catch silent TCP hangs promptly.
 DEFAULT_SOCKET_TIMEOUT_SECONDS = 30.0
-# Sustained throughput below 5 MiB/s over a 30-second rolling window indicates a degraded edge
-# (would take >10 minutes for a 3 GiB archive; healthy runners see 30-200 MiB/s).
-DEFAULT_LOW_SPEED_BYTES_PER_SEC = 5 * 1024 * 1024
-DEFAULT_LOW_SPEED_WINDOW_SECONDS = 30.0
-DEFAULT_BACKOFF_INITIAL_SECONDS = 5.0
+# Hard abnormal-stall floor: sustained throughput below 1 MiB/s over 45s indicates a wedged flow
+# (>45 min for 2.7 GiB) and always aborts to avoid burning the remaining budget.
+DEFAULT_MIN_SPEED_BYTES_PER_SEC = 1 * 1024 * 1024
+# 45-second rolling window smooths short TCP congestion dips without waiting minutes on a bad edge.
+DEFAULT_LOW_SPEED_WINDOW_SECONDS = 45.0
+DEFAULT_BACKOFF_INITIAL_SECONDS = 3.0
 DEFAULT_BACKOFF_MULTIPLIER = 2.0
+DEFAULT_BACKOFF_MAX_SECONDS = 15.0
 # Brief grace window in case GitHub's artifact metadata index lags a few seconds behind upload.
 DEFAULT_LOOKUP_GRACE_SECONDS = 30.0
 DEFAULT_LOOKUP_POLL_INTERVAL_SECONDS = 3.0
@@ -58,8 +64,9 @@ CHUNK_BYTES = 1024 * 1024
 MAX_REDIRECTIONS = 5
 MAX_REDIRECT_REPEATS = 2
 GITHUB_API_VERSION = "2022-11-28"
-DEFAULT_USER_AGENT = "Steve-CI-artifact/1"
+DEFAULT_USER_AGENT = "Steve-CI-artifact/2"
 _HEX_DIGITS = frozenset("0123456789abcdef")
+_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
 
 class DownloadFailureKind(str, Enum):
@@ -67,8 +74,10 @@ class DownloadFailureKind(str, Enum):
     HTTP_RETRYABLE = "http_retryable"
     HTTP_TERMINAL = "http_terminal"
     NETWORK_ERROR = "network_error"
-    ATTEMPT_TIMEOUT = "attempt_timeout"
+    TOTAL_TIMEOUT = "total_timeout"
     LOW_SPEED_ABORT = "low_speed_abort"
+    TRUNCATED_STREAM = "truncated_stream"
+    RANGE_MISMATCH = "range_mismatch"
     INTEGRITY_ERROR = "integrity_error"
     SECURITY_ERROR = "security_error"
 
@@ -76,9 +85,18 @@ class DownloadFailureKind(str, Enum):
 RETRYABLE_FAILURES: frozenset[DownloadFailureKind] = frozenset({
     DownloadFailureKind.HTTP_RETRYABLE,
     DownloadFailureKind.NETWORK_ERROR,
-    DownloadFailureKind.ATTEMPT_TIMEOUT,
     DownloadFailureKind.LOW_SPEED_ABORT,
+    DownloadFailureKind.TRUNCATED_STREAM,
+    DownloadFailureKind.RANGE_MISMATCH,
     DownloadFailureKind.INTEGRITY_ERROR,
+})
+
+# Failures where bytes already written to `.part` remain valid and can be resumed via HTTP Range.
+RESUMABLE_FAILURES: frozenset[DownloadFailureKind] = frozenset({
+    DownloadFailureKind.HTTP_RETRYABLE,
+    DownloadFailureKind.NETWORK_ERROR,
+    DownloadFailureKind.LOW_SPEED_ABORT,
+    DownloadFailureKind.TRUNCATED_STREAM,
 })
 
 
@@ -97,10 +115,28 @@ class ArtifactMeta:
 
 
 @dataclass(frozen=True)
+class SpeedDecision:
+    abort: bool
+    rate_bytes_per_sec: float
+    required_bytes_per_sec: float | None
+    effective_floor_bytes_per_sec: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class StreamOutcome:
+    bytes_written_this_attempt: int
+    final_size: int
+    total_size: int | None
+    resumed_from: int
+
+
+@dataclass(frozen=True)
 class AttemptMetric:
     attempt: int
     succeeded: bool
     bytes_downloaded: int
+    resumed_from: int
     elapsed_seconds: float
     failure_kind: DownloadFailureKind | None = None
     detail: str = ""
@@ -171,7 +207,7 @@ def build_opener(*, api_host: str):
     )
 
 
-def _api_headers(token: str | None) -> dict[str, str]:
+def _api_headers(token: str | None, *, resume_offset: int = 0) -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": GITHUB_API_VERSION,
@@ -179,6 +215,8 @@ def _api_headers(token: str | None) -> dict[str, str]:
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if resume_offset > 0:
+        headers["Range"] = f"bytes={resume_offset}-"
     return headers
 
 
@@ -191,6 +229,107 @@ def _parse_sha256_digest(raw: object) -> str | None:
     if len(hex_part) != 64 or any(c not in _HEX_DIGITS for c in hex_part):
         return None
     return hex_part
+
+
+def _parse_content_range(raw: str | None) -> tuple[int, int, int]:
+    """Parse an RFC 9110 `Content-Range: bytes start-end/total` header."""
+    if not isinstance(raw, str):
+        raise ArtifactDownloadError(DownloadFailureKind.RANGE_MISMATCH, "missing Content-Range header on HTTP 206")
+    match = _CONTENT_RANGE_RE.match(raw.strip())
+    if not match:
+        raise ArtifactDownloadError(DownloadFailureKind.RANGE_MISMATCH, f"invalid Content-Range header: {raw!r}")
+    start, end, total = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if start < 0 or end < start or total <= end:
+        raise ArtifactDownloadError(DownloadFailureKind.RANGE_MISMATCH, f"inconsistent Content-Range header: {raw!r}")
+    return start, end, total
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def evaluate_transfer_speed(
+    *,
+    rate_bytes_per_sec: float,
+    window_seconds: float,
+    bytes_downloaded_total: int,
+    expected_total_bytes: int | None,
+    remaining_budget_seconds: float,
+    min_speed_bytes_per_sec: int,
+    can_retry: bool,
+) -> SpeedDecision:
+    """Decide whether sustained throughput should abort this connection and switch edges.
+
+    Rules:
+    1. Below `min_speed_bytes_per_sec` (hard abnormal stall floor, default 1 MiB/s) always aborts
+       so a wedged connection fails fast rather than consuming the remaining step budget.
+    2. When a retry remains (`can_retry=True`) and `expected_total_bytes` is known, compute the
+       minimum sustained rate needed to finish the remaining bytes within `remaining_budget_seconds`:
+           required_rate = remaining_bytes / max(1.0, remaining_budget_seconds)
+       If `rate_bytes_per_sec < required_rate`, abort early to switch to a fresh SAS URL / storage
+       edge while keeping the downloaded bytes on disk for HTTP `Range` resume.
+    3. On the final attempt (`can_retry=False`), never abort above `min_speed_bytes_per_sec`:
+       with no edge switch left, letting a >1 MiB/s transfer run up to `total_timeout_seconds`
+       guarantees retrying never fails a download that would have finished without retries.
+    """
+    required_rate: float | None = None
+    remaining_bytes: int | None = None
+    if expected_total_bytes is not None:
+        remaining_bytes = max(0, expected_total_bytes - bytes_downloaded_total)
+        if remaining_bytes == 0:
+            return SpeedDecision(
+                abort=False,
+                rate_bytes_per_sec=rate_bytes_per_sec,
+                required_bytes_per_sec=0.0,
+                effective_floor_bytes_per_sec=float(min_speed_bytes_per_sec),
+                reason="",
+            )
+        required_rate = remaining_bytes / max(1.0, remaining_budget_seconds)
+
+    if min_speed_bytes_per_sec > 0 and rate_bytes_per_sec < min_speed_bytes_per_sec:
+        mib_s = rate_bytes_per_sec / (1024 * 1024)
+        floor_mib_s = min_speed_bytes_per_sec / (1024 * 1024)
+        pos_mib = bytes_downloaded_total / (1024 * 1024)
+        return SpeedDecision(
+            abort=True,
+            rate_bytes_per_sec=rate_bytes_per_sec,
+            required_bytes_per_sec=required_rate,
+            effective_floor_bytes_per_sec=float(min_speed_bytes_per_sec),
+            reason=(
+                f"sustained speed {mib_s:.2f} MiB/s over {window_seconds:.0f}s "
+                f"below {floor_mib_s:.1f} MiB/s abnormal stall floor at {pos_mib:.1f} MiB"
+            ),
+        )
+
+    if can_retry and required_rate is not None and rate_bytes_per_sec < required_rate:
+        assert remaining_bytes is not None
+        mib_s = rate_bytes_per_sec / (1024 * 1024)
+        req_mib_s = required_rate / (1024 * 1024)
+        rem_mib = remaining_bytes / (1024 * 1024)
+        pos_mib = bytes_downloaded_total / (1024 * 1024)
+        return SpeedDecision(
+            abort=True,
+            rate_bytes_per_sec=rate_bytes_per_sec,
+            required_bytes_per_sec=required_rate,
+            effective_floor_bytes_per_sec=max(float(min_speed_bytes_per_sec), required_rate),
+            reason=(
+                f"sustained speed {mib_s:.2f} MiB/s over {window_seconds:.0f}s cannot finish "
+                f"remaining {rem_mib:.1f} MiB within {max(0.0, remaining_budget_seconds):.0f}s budget "
+                f"(need >= {req_mib_s:.2f} MiB/s) at {pos_mib:.1f} MiB"
+            ),
+        )
+
+    eff_floor = float(min_speed_bytes_per_sec)
+    if can_retry and required_rate is not None:
+        eff_floor = max(eff_floor, required_rate)
+    return SpeedDecision(
+        abort=False,
+        rate_bytes_per_sec=rate_bytes_per_sec,
+        required_bytes_per_sec=required_rate,
+        effective_floor_bytes_per_sec=eff_floor,
+        reason="",
+    )
 
 
 def resolve_artifact(
@@ -280,27 +419,41 @@ def _stream_zip_once(
     api_host: str,
     token: str | None,
     dest_zip: Path,
+    resume_offset: int,
+    known_total_bytes: int | None,
+    fallback_total_bytes: int | None,
     expected_sha256: str | None,
-    attempt_timeout_seconds: float,
+    overall_deadline: float,
+    total_timeout_seconds: float,
     socket_timeout_seconds: float,
-    low_speed_bytes_per_sec: int,
+    min_speed_bytes_per_sec: int,
     low_speed_window_seconds: float,
+    can_retry: bool,
     monotonic: Callable[[], float],
-) -> int:
-    """Download one attempt of an artifact ZIP with hard timeout and rolling low-speed abort."""
+) -> StreamOutcome:
+    """Download or resume an artifact ZIP within `overall_deadline` using budget-aware speed checks."""
     validate_artifact_url(zip_url, api_host=api_host)
     started = monotonic()
-    deadline = started + attempt_timeout_seconds
-    req = urllib.request.Request(zip_url, headers=_api_headers(token))
+    remaining_before_open = overall_deadline - started
+    if remaining_before_open <= 0:
+        raise ArtifactDownloadError(
+            DownloadFailureKind.TOTAL_TIMEOUT,
+            f"download exceeded {total_timeout_seconds:.0f}s total budget at {resume_offset / (1024 * 1024):.1f} MiB",
+        )
 
+    req = urllib.request.Request(zip_url, headers=_api_headers(token, resume_offset=resume_offset))
     try:
-        remaining = max(1.0, deadline - monotonic())
-        response = opener.open(req, timeout=min(socket_timeout_seconds, remaining))
+        response = opener.open(req, timeout=min(socket_timeout_seconds, max(1.0, remaining_before_open)))
     except ArtifactDownloadError:
         raise
     except urllib.error.HTTPError as err:
         code = err.code
         err.close()
+        if code == 416 and resume_offset > 0:
+            raise ArtifactDownloadError(
+                DownloadFailureKind.RANGE_MISMATCH,
+                f"artifact download HTTP 416 for resume offset {resume_offset}",
+            ) from None
         kind = DownloadFailureKind.HTTP_RETRYABLE if (code == 429 or code >= 500) else DownloadFailureKind.HTTP_TERMINAL
         raise ArtifactDownloadError(kind, f"artifact download HTTP {code}") from None
     except (TimeoutError, OSError, http.client.HTTPException) as err:
@@ -314,13 +467,6 @@ def _stream_zip_once(
         if final_url:
             validate_artifact_url(final_url, api_host=api_host)
         status = getattr(response, "status", 200)
-        if status != 200:
-            kind = (
-                DownloadFailureKind.HTTP_RETRYABLE
-                if (status == 429 or status >= 500)
-                else DownloadFailureKind.HTTP_TERMINAL
-            )
-            raise ArtifactDownloadError(kind, f"unexpected HTTP status {status}")
 
         declared_len: int | None = None
         raw_len = response.headers.get("Content-Length") if response.headers else None
@@ -329,72 +475,151 @@ def _stream_zip_once(
                 raise ArtifactDownloadError(DownloadFailureKind.INTEGRITY_ERROR, "invalid Content-Length header")
             declared_len = int(raw_len)
 
+        effective_resume = 0
+        response_total_bytes: int | None = known_total_bytes if known_total_bytes is not None else fallback_total_bytes
+        if status == 206:
+            if resume_offset <= 0:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.INTEGRITY_ERROR,
+                    "unexpected HTTP 206 without Range request",
+                )
+            start, end, range_total = _parse_content_range(
+                response.headers.get("Content-Range") if response.headers else None
+            )
+            if start != resume_offset or end != range_total - 1:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.RANGE_MISMATCH,
+                    f"unexpected Content-Range {start}-{end}/{range_total} for resume offset {resume_offset}",
+                )
+            expected_part_len = end - start + 1
+            if declared_len is not None and declared_len != expected_part_len:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.INTEGRITY_ERROR,
+                    f"Content-Length {declared_len} disagrees with Content-Range length {expected_part_len}",
+                )
+            if known_total_bytes is not None and range_total != known_total_bytes:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.INTEGRITY_ERROR,
+                    f"artifact total size changed across attempts ({known_total_bytes} -> {range_total})",
+                )
+            effective_resume = resume_offset
+            response_total_bytes = range_total
+            declared_len = expected_part_len
+        elif status == 200:
+            # Either fresh download or server ignored Range and returned the full representation.
+            effective_resume = 0
+            if declared_len is not None:
+                if known_total_bytes is not None and declared_len != known_total_bytes:
+                    raise ArtifactDownloadError(
+                        DownloadFailureKind.INTEGRITY_ERROR,
+                        f"artifact total size changed across attempts ({known_total_bytes} -> {declared_len})",
+                    )
+                response_total_bytes = declared_len
+        elif status == 416 and resume_offset > 0:
+            raise ArtifactDownloadError(
+                DownloadFailureKind.RANGE_MISMATCH,
+                f"artifact download HTTP 416 for resume offset {resume_offset}",
+            )
+        else:
+            kind = (
+                DownloadFailureKind.HTTP_RETRYABLE
+                if (status == 429 or status >= 500)
+                else DownloadFailureKind.HTTP_TERMINAL
+            )
+            raise ArtifactDownloadError(kind, f"unexpected HTTP status {status}")
+
         read_chunk = getattr(response, "read1", response.read)
-        sha = hashlib.sha256() if expected_sha256 else None
-        total = 0
+        sha = hashlib.sha256() if (expected_sha256 and effective_resume == 0) else None
+        written_this_attempt = 0
         samples: deque[tuple[float, int]] = deque([(started, 0)])
 
-        with dest_zip.open("wb") as out_file:
+        open_mode = "r+b" if effective_resume > 0 else "wb"
+        with dest_zip.open(open_mode) as out_file:
+            if effective_resume > 0:
+                out_file.seek(effective_resume)
+                out_file.truncate(effective_resume)
             while True:
                 now = monotonic()
-                if now > deadline:
+                if now > overall_deadline:
+                    pos_mib = (effective_resume + written_this_attempt) / (1024 * 1024)
                     raise ArtifactDownloadError(
-                        DownloadFailureKind.ATTEMPT_TIMEOUT,
-                        f"download exceeded {attempt_timeout_seconds:.0f}s attempt timeout at {total / (1024 * 1024):.1f} MiB",
+                        DownloadFailureKind.TOTAL_TIMEOUT,
+                        f"download exceeded {total_timeout_seconds:.0f}s total budget at {pos_mib:.1f} MiB",
                     )
                 try:
                     block = read_chunk(CHUNK_BYTES)
                 except (TimeoutError, OSError, http.client.HTTPException) as err:
+                    pos_mib = (effective_resume + written_this_attempt) / (1024 * 1024)
                     raise ArtifactDownloadError(
                         DownloadFailureKind.NETWORK_ERROR,
-                        f"stream read failed ({type(err).__name__}) at {total / (1024 * 1024):.1f} MiB",
+                        f"stream read failed ({type(err).__name__}) at {pos_mib:.1f} MiB",
                     ) from None
                 if not block:
                     break
                 out_file.write(block)
                 if sha is not None:
                     sha.update(block)
-                total += len(block)
+                written_this_attempt += len(block)
+                total_on_disk = effective_resume + written_this_attempt
 
                 now = monotonic()
-                if now > deadline:
+                if now > overall_deadline:
                     raise ArtifactDownloadError(
-                        DownloadFailureKind.ATTEMPT_TIMEOUT,
-                        f"download exceeded {attempt_timeout_seconds:.0f}s attempt timeout at {total / (1024 * 1024):.1f} MiB",
+                        DownloadFailureKind.TOTAL_TIMEOUT,
+                        f"download exceeded {total_timeout_seconds:.0f}s total budget at {total_on_disk / (1024 * 1024):.1f} MiB",
                     )
                 if not samples or now - samples[-1][0] >= 1.0:
-                    samples.append((now, total))
-                if low_speed_bytes_per_sec > 0 and now - started >= low_speed_window_seconds:
+                    samples.append((now, written_this_attempt))
+                if low_speed_window_seconds > 0 and now - started >= low_speed_window_seconds:
                     cutoff = now - low_speed_window_seconds
                     while len(samples) >= 2 and samples[1][0] <= cutoff:
                         samples.popleft()
                     ref_t, ref_b = samples[0]
                     window_dt = now - ref_t
                     if window_dt >= low_speed_window_seconds:
-                        rate = (total - ref_b) / window_dt
-                        if rate < low_speed_bytes_per_sec:
-                            raise ArtifactDownloadError(
-                                DownloadFailureKind.LOW_SPEED_ABORT,
-                                (
-                                    f"sustained speed {rate / (1024 * 1024):.2f} MiB/s over {window_dt:.0f}s "
-                                    f"below {low_speed_bytes_per_sec / (1024 * 1024):.1f} MiB/s floor "
-                                    f"at {total / (1024 * 1024):.1f} MiB"
-                                ),
-                            )
+                        rate = (written_this_attempt - ref_b) / window_dt
+                        decision = evaluate_transfer_speed(
+                            rate_bytes_per_sec=rate,
+                            window_seconds=window_dt,
+                            bytes_downloaded_total=total_on_disk,
+                            expected_total_bytes=response_total_bytes,
+                            remaining_budget_seconds=overall_deadline - now,
+                            min_speed_bytes_per_sec=min_speed_bytes_per_sec,
+                            can_retry=can_retry,
+                        )
+                        if decision.abort:
+                            raise ArtifactDownloadError(DownloadFailureKind.LOW_SPEED_ABORT, decision.reason)
 
-        if total == 0:
+        final_size = effective_resume + written_this_attempt
+        if final_size == 0:
             raise ArtifactDownloadError(DownloadFailureKind.INTEGRITY_ERROR, "downloaded artifact ZIP is empty")
-        if declared_len is not None and total != declared_len:
-            raise ArtifactDownloadError(
-                DownloadFailureKind.INTEGRITY_ERROR,
-                f"truncated artifact ZIP: got {total} bytes, expected Content-Length {declared_len}",
-            )
-        if sha is not None and sha.hexdigest() != expected_sha256:
-            raise ArtifactDownloadError(
-                DownloadFailureKind.INTEGRITY_ERROR,
-                "downloaded artifact ZIP SHA-256 digest mismatch",
-            )
-        return total
+        if declared_len is not None:
+            if written_this_attempt < declared_len:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.TRUNCATED_STREAM,
+                    (
+                        f"stream ended early at {final_size / (1024 * 1024):.1f} MiB "
+                        f"(received {written_this_attempt} of {declared_len} bytes)"
+                    ),
+                )
+            if written_this_attempt > declared_len:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.INTEGRITY_ERROR,
+                    f"oversized artifact stream: got {written_this_attempt} bytes, expected Content-Length {declared_len}",
+                )
+        if expected_sha256 is not None:
+            digest = sha.hexdigest() if sha is not None else _sha256_file(dest_zip)
+            if digest != expected_sha256:
+                raise ArtifactDownloadError(
+                    DownloadFailureKind.INTEGRITY_ERROR,
+                    "downloaded artifact ZIP SHA-256 digest mismatch",
+                )
+        return StreamOutcome(
+            bytes_written_this_attempt=written_this_attempt,
+            final_size=final_size,
+            total_size=response_total_bytes,
+            resumed_from=effective_resume,
+        )
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path, *, expect_file: str | None) -> tuple[str, ...]:
@@ -497,12 +722,13 @@ def download_artifact(
     token: str | None,
     expect_file: str | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    attempt_timeout_seconds: float = DEFAULT_ATTEMPT_TIMEOUT_SECONDS,
+    total_timeout_seconds: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
     socket_timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT_SECONDS,
-    low_speed_bytes_per_sec: int = DEFAULT_LOW_SPEED_BYTES_PER_SEC,
+    min_speed_bytes_per_sec: int = DEFAULT_MIN_SPEED_BYTES_PER_SEC,
     low_speed_window_seconds: float = DEFAULT_LOW_SPEED_WINDOW_SECONDS,
     backoff_initial_seconds: float = DEFAULT_BACKOFF_INITIAL_SECONDS,
     backoff_multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+    backoff_max_seconds: float = DEFAULT_BACKOFF_MAX_SECONDS,
     lookup_grace_seconds: float = DEFAULT_LOOKUP_GRACE_SECONDS,
     poll_interval_seconds: float = DEFAULT_LOOKUP_POLL_INTERVAL_SECONDS,
     opener=None,
@@ -510,12 +736,15 @@ def download_artifact(
     sleep: Callable[[float], None] = time.sleep,
     out: TextIO = sys.stdout,
 ) -> DownloadResult:
-    """Resolve, download (with retry + low-speed abort), verify, and extract a run artifact."""
+    """Resolve, download (with total budget, budget-aware abort, and Range resume), verify, and extract."""
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
+    if total_timeout_seconds <= 0:
+        raise ValueError("total_timeout_seconds must be > 0")
     api_host = (urllib.parse.urlsplit(api_base).hostname or "api.github.com").lower()
     client = opener if opener is not None else build_opener(api_host=api_host)
     overall_start = monotonic()
+    overall_deadline = overall_start + total_timeout_seconds
 
     meta = resolve_artifact(
         client,
@@ -534,73 +763,127 @@ def download_artifact(
     attempts: list[AttemptMetric] = []
     dest = dest_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
+    part_zip = dest / f".artifact-{meta.artifact_id}-{os.getpid()}.zip.part"
+    known_total_bytes: int | None = None
     last_error: ArtifactDownloadError | None = None
 
-    for attempt in range(1, max_attempts + 1):
-        att_start = monotonic()
-        tmp_zip = dest / f".artifact-{meta.artifact_id}-attempt-{attempt}-{os.getpid()}.zip.part"
-        try:
-            nbytes = _stream_zip_once(
-                client,
-                zip_url=zip_url,
-                api_host=api_host,
-                token=token,
-                dest_zip=tmp_zip,
-                expected_sha256=meta.sha256_digest,
-                attempt_timeout_seconds=attempt_timeout_seconds,
-                socket_timeout_seconds=socket_timeout_seconds,
-                low_speed_bytes_per_sec=low_speed_bytes_per_sec,
-                low_speed_window_seconds=low_speed_window_seconds,
-                monotonic=monotonic,
-            )
-            extracted = _safe_extract_zip(tmp_zip, dest, expect_file=expect_file)
-            elapsed = max(0.001, monotonic() - att_start)
-            metric = AttemptMetric(
-                attempt=attempt,
-                succeeded=True,
-                bytes_downloaded=nbytes,
-                elapsed_seconds=elapsed,
-            )
-            attempts.append(metric)
-            mib = nbytes / (1024 * 1024)
-            summary = (
-                f"artifact download {artifact_name!r}: ok on attempt {attempt}/{max_attempts} "
-                f"({mib:.1f} MiB in {elapsed:.1f}s, {mib / elapsed:.1f} MiB/s)"
-            )
-            print(summary, file=out, flush=True)
-            _append_step_summary(f"- {summary}")
-            return DownloadResult(
-                artifact=meta,
-                extracted_files=extracted,
-                attempts=tuple(attempts),
-                total_elapsed_seconds=max(0.001, monotonic() - overall_start),
-            )
-        except ArtifactDownloadError as err:
-            elapsed = max(0.001, monotonic() - att_start)
-            partial_bytes = tmp_zip.stat().st_size if tmp_zip.exists() else 0
-            metric = AttemptMetric(
-                attempt=attempt,
-                succeeded=False,
-                bytes_downloaded=partial_bytes,
-                elapsed_seconds=elapsed,
-                failure_kind=err.kind,
-                detail=str(err),
-            )
-            attempts.append(metric)
-            last_error = err
-            print(
-                f"artifact download {artifact_name!r}: attempt {attempt}/{max_attempts} failed "
-                f"[{err.kind.value}] after {elapsed:.1f}s: {err}",
-                file=out,
-                flush=True,
-            )
-            if err.kind not in RETRYABLE_FAILURES or attempt >= max_attempts:
-                break
-            delay = backoff_initial_seconds * (backoff_multiplier ** (attempt - 1))
-            print(f"artifact download {artifact_name!r}: retrying in {delay:.0f}s with a fresh SAS URL", file=out, flush=True)
-            sleep(delay)
-        finally:
-            tmp_zip.unlink(missing_ok=True)
+    try:
+        for attempt in range(1, max_attempts + 1):
+            att_start = monotonic()
+            resume_offset = part_zip.stat().st_size if part_zip.exists() else 0
+            expected_cap = known_total_bytes if known_total_bytes is not None else meta.size_in_bytes
+            if resume_offset > 0 and expected_cap is not None and resume_offset >= expected_cap:
+                part_zip.unlink(missing_ok=True)
+                resume_offset = 0
+
+            can_retry = attempt < max_attempts
+            try:
+                outcome = _stream_zip_once(
+                    client,
+                    zip_url=zip_url,
+                    api_host=api_host,
+                    token=token,
+                    dest_zip=part_zip,
+                    resume_offset=resume_offset,
+                    known_total_bytes=known_total_bytes,
+                    fallback_total_bytes=meta.size_in_bytes,
+                    expected_sha256=meta.sha256_digest,
+                    overall_deadline=overall_deadline,
+                    total_timeout_seconds=total_timeout_seconds,
+                    socket_timeout_seconds=socket_timeout_seconds,
+                    min_speed_bytes_per_sec=min_speed_bytes_per_sec,
+                    low_speed_window_seconds=low_speed_window_seconds,
+                    can_retry=can_retry,
+                    monotonic=monotonic,
+                )
+                if outcome.total_size is not None:
+                    known_total_bytes = outcome.total_size
+                extracted = _safe_extract_zip(part_zip, dest, expect_file=expect_file)
+                elapsed = max(0.001, monotonic() - att_start)
+                total_elapsed = max(0.001, monotonic() - overall_start)
+                metric = AttemptMetric(
+                    attempt=attempt,
+                    succeeded=True,
+                    bytes_downloaded=outcome.bytes_written_this_attempt,
+                    resumed_from=outcome.resumed_from,
+                    elapsed_seconds=elapsed,
+                )
+                attempts.append(metric)
+                mib = outcome.final_size / (1024 * 1024)
+                resume_note = (
+                    f"; resumed from {outcome.resumed_from / (1024 * 1024):.1f} MiB"
+                    if outcome.resumed_from > 0
+                    else ""
+                )
+                summary = (
+                    f"artifact download {artifact_name!r}: ok on attempt {attempt}/{max_attempts} "
+                    f"({mib:.1f} MiB in {total_elapsed:.1f}s, {mib / total_elapsed:.1f} MiB/s{resume_note})"
+                )
+                print(summary, file=out, flush=True)
+                _append_step_summary(f"- {summary}")
+                return DownloadResult(
+                    artifact=meta,
+                    extracted_files=extracted,
+                    attempts=tuple(attempts),
+                    total_elapsed_seconds=total_elapsed,
+                )
+            except ArtifactDownloadError as err:
+                elapsed = max(0.001, monotonic() - att_start)
+                on_disk = part_zip.stat().st_size if part_zip.exists() else 0
+                metric = AttemptMetric(
+                    attempt=attempt,
+                    succeeded=False,
+                    bytes_downloaded=max(0, on_disk - resume_offset),
+                    resumed_from=resume_offset,
+                    elapsed_seconds=elapsed,
+                    failure_kind=err.kind,
+                    detail=str(err),
+                )
+                attempts.append(metric)
+                last_error = err
+
+                remaining_budget = max(0.0, overall_deadline - monotonic())
+                total_hint = known_total_bytes if known_total_bytes is not None else meta.size_in_bytes
+                progress = (
+                    f"{on_disk / (1024 * 1024):.1f}/{total_hint / (1024 * 1024):.1f} MiB"
+                    if total_hint is not None
+                    else f"{on_disk / (1024 * 1024):.1f} MiB"
+                )
+                print(
+                    f"artifact download {artifact_name!r}: attempt {attempt}/{max_attempts} failed "
+                    f"[{err.kind.value}] after {elapsed:.1f}s (progress {progress}, "
+                    f"{remaining_budget:.0f}s budget left): {err}",
+                    file=out,
+                    flush=True,
+                )
+
+                keep_partial = err.kind in RESUMABLE_FAILURES
+                if not keep_partial:
+                    part_zip.unlink(missing_ok=True)
+                    known_total_bytes = None
+
+                if err.kind not in RETRYABLE_FAILURES or attempt >= max_attempts or remaining_budget <= 1.0:
+                    break
+
+                delay = min(
+                    backoff_initial_seconds * (backoff_multiplier ** (attempt - 1)),
+                    backoff_max_seconds,
+                    max(0.0, remaining_budget - 1.0),
+                )
+                next_offset = part_zip.stat().st_size if (keep_partial and part_zip.exists()) else 0
+                resume_msg = (
+                    f"resuming from {next_offset / (1024 * 1024):.1f} MiB"
+                    if next_offset > 0
+                    else "starting fresh from byte 0"
+                )
+                print(
+                    f"artifact download {artifact_name!r}: retrying in {delay:.0f}s with a fresh SAS URL ({resume_msg})",
+                    file=out,
+                    flush=True,
+                )
+                sleep(delay)
+    finally:
+        part_zip.unlink(missing_ok=True)
 
     assert last_error is not None
     raise last_error
@@ -615,9 +898,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dest", type=Path, default=Path("."), help="destination directory")
     parser.add_argument("--expect-file", help="relative file path required inside the downloaded ZIP")
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
-    parser.add_argument("--attempt-timeout", type=float, default=DEFAULT_ATTEMPT_TIMEOUT_SECONDS)
+    parser.add_argument("--total-timeout", type=float, default=DEFAULT_TOTAL_TIMEOUT_SECONDS)
     parser.add_argument("--socket-timeout", type=float, default=DEFAULT_SOCKET_TIMEOUT_SECONDS)
-    parser.add_argument("--low-speed-bytes", type=int, default=DEFAULT_LOW_SPEED_BYTES_PER_SEC)
+    parser.add_argument("--min-speed-bytes", type=int, default=DEFAULT_MIN_SPEED_BYTES_PER_SEC)
     parser.add_argument("--low-speed-window", type=float, default=DEFAULT_LOW_SPEED_WINDOW_SECONDS)
     return parser
 
@@ -641,9 +924,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
             token=token,
             expect_file=args.expect_file,
             max_attempts=args.max_attempts,
-            attempt_timeout_seconds=args.attempt_timeout,
+            total_timeout_seconds=args.total_timeout,
             socket_timeout_seconds=args.socket_timeout,
-            low_speed_bytes_per_sec=args.low_speed_bytes,
+            min_speed_bytes_per_sec=args.min_speed_bytes,
             low_speed_window_seconds=args.low_speed_window,
         )
     except ArtifactDownloadError as err:
