@@ -78,8 +78,16 @@ const todos = () => { n = 0; return [
 
 const errors = []
 /* mode: "full" (the fixture above), "none" (no source yet), "fail" (calendar API returns 404) */
-async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ, rangeTz = TZ, extraEvents = [], delayEventsFor = null, delayDetailFor = null } = {}) {
+async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ, rangeTz = TZ, extraEvents = [], holdEventsFor = null, failEventsFor = null, delayDetailFor = null } = {}) {
   const m = { calls: [], sources: sources(), events: [...events(), ...extraEvents], todos: todos() }
+  let markEventsRequested = () => {}
+  let releaseEvents = () => {}
+  let eventsRequested = Promise.resolve()
+  let eventsGate = Promise.resolve()
+  if (holdEventsFor) {
+    eventsRequested = new Promise((r) => { markEventsRequested = r })
+    eventsGate = new Promise((r) => { releaseEvents = r })
+  }
   const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme: theme, reducedMotion: "reduce", locale: lang, timezoneId: zone })
   page.setDefaultTimeout(12000)
   await page.clock.setFixedTime(NOW)
@@ -118,7 +126,11 @@ async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang 
       }
       if (path === "/api/calendar/events") {
         const from = url.searchParams.get("from") ?? "2026-11-18", to = url.searchParams.get("to") ?? from
-        if (delayEventsFor && from === delayEventsFor) await new Promise((r) => setTimeout(r, 150))
+        if (holdEventsFor && from === holdEventsFor) {
+          markEventsRequested()
+          await eventsGate
+        }
+        if (failEventsFor && from === failEventsFor) return json({ error: "calendar upstream failed" }, 500)
         const inRange = m.events.filter((e) => (e.all_day ? e.end >= from && e.start <= to : e.start.slice(0, 10) <= to && e.end.slice(0, 10) >= from))
         return json({ range: { from: from + " 00:00", to: to + " 24:00", tz: rangeTz, from_ms: 0, to_ms: 0 }, events: mode === "none" ? [] : inRange, calendars: [] })
       }
@@ -134,7 +146,7 @@ async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang 
     return json({ error: "fixture route absent" }, 404)
   })
   await page.goto(base + hash)
-  return { page, m }
+  return { page, m, eventsRequested, releaseEvents }
 }
 const fits = async (page) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no horizontal overflow")
 const shot = async (page, name) => { await fits(page); if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true }) }
@@ -145,7 +157,7 @@ try {
   for (const theme of ["light", "dark"]) {
     {
       const { page, m } = await open({ theme })
-      await page.locator('[data-cal-view="day"] [data-cal-event="ev_yf"]').waitFor()
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-event="ev_yf"]').waitFor()
       assert.equal(await page.locator("[data-nav-next]").innerText(), "10:30", "the sidebar names the next meeting's time")
       assert.equal(await page.locator("[data-cal-label]").innerText(), "11月18日 周三")
       assert.equal(await page.locator('[data-cal-event="ev_nb"]').getAttribute("data-cal-invite"), "true")
@@ -195,7 +207,7 @@ try {
 
       /* the week: the month, the sources by person, seven days with deadlines and a goal */
       await page.locator('[data-seg="week"]').click()
-      await page.locator('[data-cal-view="week"] [data-cal-grid="7"]').waitFor()
+      await page.locator('[data-cal-view="week"][data-cal-ready="true"] [data-cal-grid="7"]').waitFor()
       const weekToday = await page.evaluate(() => {
         const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
         const todayNum = document.querySelector('[data-cal-day-head="2026-11-18"] > span:last-child')
@@ -238,8 +250,10 @@ try {
       assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("steve-cal-rail-groups"))), { managed: true, subscribed: true })
       /* changing a subscribed calendar's color calls PATCH with hex and updates */
       await page.locator('[data-cal-color-trigger="cal_allhands"]').click({ force: true })
-      await page.locator('[data-cal-color-popover="cal_allhands"] [data-cal-color-opt="#8b5cf6"]').click()
-      await page.waitForFunction(() => true)
+      await Promise.all([
+        page.waitForResponse((r) => new URL(r.url()).pathname === "/api/calendar/calendars/cal_allhands" && r.request().method() === "PATCH" && r.status() === 200),
+        page.locator('[data-cal-color-popover="cal_allhands"] [data-cal-color-opt="#8b5cf6"]').click(),
+      ])
       assert.ok(m.calls.some((c) => c.method === "PATCH" && c.path === "/api/calendar/calendars/cal_allhands" && c.body?.color === "#8b5cf6"), "color picker persists custom hex via PATCH")
       /* hiding a managed calendar hides its events, and stays hidden */
       const homes = await page.locator('[data-cal-event]').filter({ hasText: "羽毛球" }).count()
@@ -251,12 +265,12 @@ try {
       /* a day head opens that day */
       await page.locator('[data-cal-day-head="2026-11-19"]').click()
       await page.waitForURL(/#\/calendar\?view=day&d=2026-11-19$/)
-      await page.locator('[data-cal-summary="2026-11-19"]').waitFor()
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-summary="2026-11-19"]').waitFor()
       assert.equal(await page.locator("[data-cal-next]").count(), 0, "another day has no next meeting")
 
       /* the month: five/six weeks, spanning multi-day bar, compact timed rows, overflow popover & day drilldown */
       await page.locator('[data-seg="month"]').click()
-      await page.locator('[data-cal-view="month"] [data-cal-month-grid="2026-11"]').waitFor()
+      await page.locator('[data-cal-view="month"][data-cal-ready="true"] [data-cal-month-grid="2026-11"]').waitFor()
       assert.equal(await page.locator("[data-cal-label]").innerText(), "2026年11月")
       assert.equal(await page.locator('[data-cal-month-grid="2026-11"] [data-cal-allday="ev_freeze"]').count(), 1, "month view draws multi-day bar as one span")
       assert.equal(await page.locator('[data-cal-month-grid="2026-11"] [data-cal-allday="ev_freeze"]').getAttribute("data-cal-span"), "3")
@@ -269,11 +283,11 @@ try {
       await page.locator('[data-cal-month-more="2026-11-18"]').click()
       await page.locator('[data-cal-month-popover-day="2026-11-18"]').click()
       await page.waitForURL(/#\/calendar\?view=day$/)
-      await page.locator('[data-cal-view="day"] [data-cal-event="ev_yf"]').waitFor()
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-event="ev_yf"]').waitFor()
 
       /* the agenda */
       await page.goto(base + "/#/calendar?view=agenda")
-      await page.locator("[data-cal-agenda]").waitFor()
+      await page.locator('[data-cal-view="agenda"][data-cal-ready="true"] [data-cal-agenda]').waitFor()
       const agendaToday = await page.evaluate(() => {
         const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
         const badge = document.querySelector('[data-cal-agenda-day="2026-11-18"] > a > span')
@@ -294,7 +308,7 @@ try {
     {
       /* a phone: the agenda first, under a week strip; an event is its own page; 3 日 for conflicts */
       const { page } = await open({ theme, width: 390 })
-      await page.locator('[data-cal-view="agenda"] [data-cal-strip]').waitFor()
+      await page.locator('[data-cal-view="agenda"][data-cal-ready="true"] [data-cal-strip]').waitFor()
       assert.deepEqual(await ids(page, "[data-mobile-tabs] a", "data-tab"), ["chat", "inbox", "items", "calendar", "todos"])
       assert.equal(await page.locator('[data-tab="calendar"]').getAttribute("aria-current"), "page")
       assert.deepEqual(await ids(page, "[data-cal-toolbar] [data-seg]", "data-seg"), ["agenda", "day", "three"])
@@ -319,16 +333,16 @@ try {
       await page.locator("[data-back]").first().click()
       await page.locator("[data-cal-agenda]").waitFor()
       await page.locator('[data-seg="three"]').click()
-      await page.locator('[data-cal-grid="3"]').waitFor()
+      await page.locator('[data-cal-view="three"][data-cal-ready="true"] [data-cal-grid="3"]').waitFor()
       await shot(page, `calendar-three-390-${theme}`)
       await page.locator('[data-seg="day"]').click()
-      await page.locator('[data-cal-grid="1"]').waitFor()
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-grid="1"]').waitFor()
       await shot(page, `calendar-day-390-${theme}`)
       /* week and month links become 3 日 on a phone */
       await page.goto(base + "/#/calendar?view=week")
-      await page.locator('[data-cal-grid="3"]').waitFor()
+      await page.locator('[data-cal-view="three"][data-cal-ready="true"] [data-cal-grid="3"]').waitFor()
       await page.goto(base + "/#/calendar?view=month")
-      await page.locator('[data-cal-grid="3"]').waitFor()
+      await page.locator('[data-cal-view="three"][data-cal-ready="true"] [data-cal-grid="3"]').waitFor()
       await page.close()
     }
   }
@@ -353,7 +367,7 @@ try {
   /* rapid desktop event switching: a slow earlier detail response never overwrites the newly selected event */
   {
     const { page } = await open({ delayDetailFor: "ev_yf" })
-    await page.locator('[data-cal-view="day"] [data-cal-event="ev_yf"]').waitFor()
+    await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-event="ev_yf"]').waitFor()
     await page.locator('[data-cal-event="ev_yf"]').click()
     await page.waitForURL(/#\/calendar\/e\/ev_yf\?view=day$/)
     await page.locator('[data-cal-event="ev_hub"]').click()
@@ -367,10 +381,10 @@ try {
   /* DST regression: GMT badge follows the viewed range's season, not today's clock */
   {
     const { page } = await open({ zone: "America/New_York", rangeTz: "America/New_York", hash: "/#/calendar?view=day&d=2026-07-15" })
-    await page.locator('[data-cal-view="day"] [data-cal-day-head="2026-07-15"]').waitFor()
+    await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-day-head="2026-07-15"]').waitFor()
     assert.equal(await page.locator("[data-cal-tz-badge]").innerText(), "GMT-4", "summer date shows EDT GMT-4 even when today is November")
     await page.goto(base + "/#/calendar?view=day&d=2026-11-18")
-    await page.locator('[data-cal-view="day"] [data-cal-day-head="2026-11-18"]').waitFor()
+    await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-day-head="2026-11-18"]').waitFor()
     assert.equal(await page.locator("[data-cal-tz-badge]").innerText(), "GMT-5", "November date shows EST GMT-5")
     await page.close()
   }
@@ -378,21 +392,73 @@ try {
   /* Async navigation regression: paging into a day with an early (<08:00) event scrolls up once its fresh agenda arrives */
   {
     const dawn = ev(19, 5, 30, 6, 15, "早班航班", { id: "ev_dawn" })
-    const { page } = await open({ hash: "/#/calendar?view=day", extraEvents: [dawn], delayEventsFor: "2026-11-19" })
-    await page.locator('[data-cal-view="day"] [data-cal-event="ev_yf"]').waitFor()
-    const initialTop = await page.locator("[data-cal-scroll]").evaluate((el) => el.scrollTop)
-    assert.ok(initialTop >= 360, `regular day opens near 07:30 (got ${initialTop})`)
-    await page.locator('[data-cal-step="next"]').click()
-    await page.locator('[data-cal-event="ev_dawn"]').waitFor()
-    const dawnTop = await page.locator("[data-cal-scroll]").evaluate((el) => el.scrollTop)
-    assert.ok(dawnTop <= 250, `navigating to 05:30 event pulls scrollTop up to ~04:30 once loaded (got ${dawnTop})`)
-    /* manual scroll is not hijacked when selecting an event on the same day */
-    await page.locator("[data-cal-scroll]").evaluate((el) => { el.scrollTop = 500 })
-    await page.locator('[data-cal-event]').filter({ hasText: "季度预算" }).click()
-    await page.locator("[data-cal-panel]").waitFor()
-    const afterSelectTop = await page.locator("[data-cal-scroll]").evaluate((el) => el.scrollTop)
-    assert.equal(afterSelectTop, 500, "selecting an event preserves the user's manual scroll position")
-    await page.close()
+    const { page, eventsRequested, releaseEvents } = await open({ hash: "/#/calendar?view=day", extraEvents: [dawn], holdEventsFor: "2026-11-19" })
+    try {
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-event="ev_yf"]').waitFor()
+      const initialTop = await page.locator("[data-cal-scroll]").evaluate((el) => el.scrollTop)
+      assert.ok(initialTop >= 360, `regular day opens near 07:30 (got ${initialTop})`)
+      await page.locator('[data-cal-step="next"]').click()
+      await eventsRequested
+      await page.locator('[data-cal-view="day"][data-cal-ready="false"][aria-busy="true"]').waitFor()
+      releaseEvents()
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-event="ev_dawn"]').waitFor()
+      const dawnTop = await page.locator("[data-cal-scroll]").evaluate((el) => el.scrollTop)
+      assert.ok(dawnTop <= 250, `navigating to 05:30 event pulls scrollTop up to ~04:30 once loaded (got ${dawnTop})`)
+      /* manual scroll is not hijacked when selecting an event on the same day */
+      await page.locator("[data-cal-scroll]").evaluate((el) => { el.scrollTop = 500 })
+      await page.locator('[data-cal-event]').filter({ hasText: "季度预算" }).click()
+      await page.locator("[data-cal-panel]").waitFor()
+      const afterSelectTop = await page.locator("[data-cal-scroll]").evaluate((el) => el.scrollTop)
+      assert.equal(afterSelectTop, 500, "selecting an event preserves the user's manual scroll position")
+    } finally {
+      releaseEvents()
+      await page.close()
+    }
+  }
+
+  /* Held month switch & cross-month multi-day bar: stale day agenda never satisfies month readiness */
+  {
+    const crossMonth = { ...ev(28, 0, 0, 0, 0, "跨月演练", { id: "ev_cross_month", cal: "cal_holidays" }), all_day: true, start: "2026-11-28", end: "2026-12-02" }
+    const { page, eventsRequested, releaseEvents } = await open({ hash: "/#/calendar?view=day&d=2026-11-19", extraEvents: [crossMonth], holdEventsFor: "2026-10-26" })
+    try {
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-summary="2026-11-19"]').waitFor()
+      await page.locator('[data-seg="month"]').click()
+      await eventsRequested
+      await page.locator('[data-cal-view="month"][data-cal-ready="false"][aria-busy="true"]').waitFor()
+      releaseEvents()
+      await page.locator('[data-cal-view="month"][data-cal-ready="true"] [data-cal-month-grid="2026-11"]').waitFor()
+      assert.equal(await page.locator('[data-cal-month-grid="2026-11"] [data-cal-allday="ev_freeze"]').count(), 1)
+      assert.equal(await page.locator('[data-cal-month-grid="2026-11"] [data-cal-allday="ev_freeze"]').getAttribute("data-cal-span"), "3")
+      assert.equal(await page.locator('[data-cal-month-week="2026-11-23"] [data-cal-allday="ev_cross_month"]').count(), 1)
+      assert.equal(await page.locator('[data-cal-month-week="2026-11-23"] [data-cal-allday="ev_cross_month"]').getAttribute("data-cal-span"), "2")
+      assert.equal(await page.locator('[data-cal-month-week="2026-11-30"] [data-cal-allday="ev_cross_month"]').count(), 1)
+      assert.equal(await page.locator('[data-cal-month-week="2026-11-30"] [data-cal-allday="ev_cross_month"]').getAttribute("data-cal-span"), "3")
+    } finally {
+      releaseEvents()
+      await page.close()
+    }
+  }
+
+  /* View-switch failure keeps stale agenda with data-cal-ready="false" and clears aria-busy once loading ends */
+  {
+    const { page, eventsRequested, releaseEvents } = await open({
+      hash: "/#/calendar?view=day&d=2026-11-19",
+      holdEventsFor: "2026-10-26",
+      failEventsFor: "2026-10-26",
+    })
+    try {
+      await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-summary="2026-11-19"]').waitFor()
+      await page.locator('[data-seg="month"]').click()
+      await eventsRequested
+      await page.locator('[data-cal-view="month"][data-cal-ready="false"][aria-busy="true"]').waitFor()
+      const failed = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/calendar/events" && r.status() === 500)
+      releaseEvents()
+      await failed
+      await page.locator('[data-cal-view="month"][data-cal-ready="false"]:not([aria-busy])').waitFor()
+    } finally {
+      releaseEvents()
+      await page.close()
+    }
   }
 
   /* no calendar yet, and a Hub without calendars */
@@ -424,11 +490,11 @@ try {
   /* English */
   {
     const { page } = await open({ lang: "en", hash: "/#/calendar?view=week" })
-    await page.locator('[data-cal-grid="7"]').waitFor()
+    await page.locator('[data-cal-view="week"][data-cal-ready="true"] [data-cal-grid="7"]').waitFor()
     assert.equal(await page.locator("[data-cal-label]").innerText(), "Nov 16 – Nov 22")
     assert.equal(await page.locator('[data-cal-source-state="error"]').innerText(), "Sync failed")
     await page.goto(base + "/#/calendar?view=day")
-    await page.locator("[data-cal-sum-head]").waitFor()
+    await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-sum-head]').waitFor()
     assert.equal(await page.locator("[data-cal-sum-head]").innerText(), "7 meetings, 1 conflict, 1 invitation to answer, 1 todo due, 1 overdue.")
     await page.close()
   }
