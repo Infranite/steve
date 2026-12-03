@@ -263,16 +263,32 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const phone = useIsMobile()
   const wideXl = useDesktopLayout(DESKTOP_XL_BREAKPOINT_PX)
   const composer = useRef<ComposerHandle | null>(null)
+  const focusTimer = useRef<number | null>(null)
+  const cancelScheduledFocus = () => {
+    if (focusTimer.current !== null) {
+      window.clearTimeout(focusTimer.current)
+      focusTimer.current = null
+    }
+  }
+  const scheduleFocus = (fn: () => void, delayMs: number) => {
+    cancelScheduledFocus()
+    focusTimer.current = window.setTimeout(() => {
+      focusTimer.current = null
+      fn()
+    }, delayMs)
+  }
   const totalsResult = useHubQuery(["stats", "session", k, !!s, s?.st === "run" ? 0 : s?.at], () => (s ? stats.session(k) : Promise.resolve(null)), { events: ["stats"], debounceMs: 200, live: !!s })
   const totals = totalsResult.data ?? undefined
   useSessionQueue(s?.id)
   const scroller = useRef<HTMLDivElement>(null)
   useEffect(() => {
+    cancelScheduledFocus()
     setDebugOpen(false)
     setInfoOpen(false)
     setSheetTab("session")
     setSheetPreview(null)
     setComposerRef(null)
+    return cancelScheduledFocus
   }, [k])
   const devices = useDeviceInventory(!!s?.node)
   const itemSummary = useItem(s?.item) ?? null
@@ -305,9 +321,15 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const siblingIds = i?.ss ?? []
 
   const handleAttachRef = (ref: ComposerRefAttachment) => {
+    cancelScheduledFocus()
     setComposerRef(ref)
-    if (infoOpen) setInfoOpen(false)
-    window.setTimeout(() => composer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
+    if (infoOpen) {
+      setInfoOpen(false)
+      scheduleFocus(() => composer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
+    } else {
+      // When the sheet is not open, the composer is already mounted; focus synchronously.
+      composer.current?.focus()
+    }
   }
 
   const exportMd = async () => {
@@ -488,7 +510,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                 onCloseTab={wb.closeTab}
                 onSelectSession={(sid) => go("#/sessions/" + sid)}
                 onAttachRef={handleAttachRef}
-                onReviewOutput={() => { wb.closeTab(wb.activeTab); window.setTimeout(() => composer.current?.focus(), SHEET_CLOSE_FOCUS_DELAY_MS) }}
+                onReviewOutput={() => { cancelScheduledFocus(); wb.closeTab(wb.activeTab); composer.current?.focus() }}
                 workflow={wfData}
                 workflowLoading={wfQuery.loading}
                 workflowError={wfQuery.error?.message ?? null}
@@ -582,7 +604,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                   out={sheetPreview.o}
                   focus={sheetPreview.focus}
                   onOpenOther={(o, focus) => setSheetPreview({ o, focus })}
-                  onReview={() => { setSheetPreview(null); setInfoOpen(false); window.setTimeout(() => composer.current?.focus(), SHEET_CLOSE_FOCUS_DELAY_MS) }}
+                  onReview={() => { setSheetPreview(null); setInfoOpen(false); scheduleFocus(() => composer.current?.focus(), SHEET_CLOSE_FOCUS_DELAY_MS) }}
                 />
               ) : sheetTab === "session" ? (
                 <SessionPanel k={k} tot={totals} showOutputs={!i} />

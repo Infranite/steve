@@ -26,27 +26,46 @@ import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sor
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { RunningNowPill } from "@/running-pill"
 import { reducedMotion } from "@/lib/motion"
+import { hubNavigationAllowed } from "@/hub"
 
 /* ───────── routing ───────── */
 /* a route change cross-fades the content area (view-transition-name: page) while the sidebar stays; without view
- * transitions, or with reduced motion, it just changes */
-const hashSub = (cb: () => void) => {
-  const on = () => {
-    const d = document as Document & { startViewTransition?: (f: () => void) => { ready: Promise<void>; finished: Promise<void> } }
-    /* a transition the browser skips (a second route change before the first one drew) rejects its promises: nothing failed */
-    if (d.startViewTransition && !reducedMotion()) {
-      const v = d.startViewTransition(() => flushSync(cb))
-      const logUnexpected = (e: unknown) => {
-        if (!(e instanceof DOMException && e.name === "AbortError")) console.warn("view transition failed", e)
-      }
-      v.ready.catch(logUnexpected)
-      v.finished.catch(logUnexpected)
+ * transitions, or with reduced motion, it just changes. One single hashchange listener runs the navigation guard
+ * before updating `routeHash` or notifying subscribers (or starting a View Transition), so a declined navigation
+ * never starts a stale transition or unmounts a guarded view — including under prefers-reduced-motion. */
+let routeHash = typeof location !== "undefined" ? location.hash : ""
+const routeListeners = new Set<() => void>()
+const notifyRoute = () => {
+  const flush = () => { for (const cb of routeListeners) cb() }
+  const d = document as Document & { startViewTransition?: (f: () => void) => { ready: Promise<void>; finished: Promise<void> } }
+  /* a transition the browser skips (a second route change before the first one drew) rejects its promises: nothing failed */
+  if (d.startViewTransition && !reducedMotion()) {
+    const v = d.startViewTransition(() => flushSync(flush))
+    const logUnexpected = (e: unknown) => {
+      if (!(e instanceof DOMException && e.name === "AbortError")) console.warn("view transition failed", e)
     }
-    else cb()
+    v.ready.catch(logUnexpected)
+    v.finished.catch(logUnexpected)
+  } else {
+    flush()
   }
-  window.addEventListener("hashchange", on); return () => window.removeEventListener("hashchange", on)
 }
-export function useRoute() { const h = useSyncExternalStore(hashSub, () => location.hash); return h.replace(/^#\/?/, "").split("/") }
+if (typeof window !== "undefined") {
+  window.addEventListener("hashchange", (e: HashChangeEvent) => {
+    if (!hubNavigationAllowed()) {
+      e.stopImmediatePropagation()
+      history.replaceState(null, "", location.pathname + location.search + routeHash)
+      return
+    }
+    routeHash = location.hash
+    notifyRoute()
+  }, true)
+}
+const hashSub = (cb: () => void) => {
+  routeListeners.add(cb)
+  return () => { routeListeners.delete(cb) }
+}
+export function useRoute() { const h = useSyncExternalStore(hashSub, () => routeHash); return h.replace(/^#\/?/, "").split("/") }
 export const go = (h: string) => { location.hash = h }
 
 /* ───────── theme (light default, follows system) ───────── */
