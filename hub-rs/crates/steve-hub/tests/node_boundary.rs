@@ -283,6 +283,9 @@ const RATIONALE: &[Entry] = &[
     e(Spawn, "steve-core/src/release.rs", Hub, "D12: the release script stays Hub-host for device=hub"),
     e(Fs, "steve-core/src/release.rs", Hub, "D12: release logs and manifests in the Hub home"),
     /* Hub-host work */
+    e(Dir, "steve-hub/src/health_watch/inspect.rs", Hub, "scans user LaunchAgents / systemd user unit dir strictly for leftover io.github.infranite.steve-rehearsal-* files; never touches workspaces"),
+    e(Fs, "steve-hub/src/health_watch/inspect.rs", Hub, "reads Hub host volume st_dev/statvfs, local node service.pid, and removes verified non-symlink rehearsal agent files during owner-authorized cleanup"),
+    e(Spawn, "steve-hub/src/health_watch/inspect.rs", Hub, "invokes bounded absolute-path ps/launchctl/systemctl for Steve-owned orphan discovery and owner-authorized rehearsal agent bootout"),
     e(Spawn, "steve-hub/src/system.rs", Hub, "host facts (sw_vers, sysctl, uname, hostname)"),
     e(Fs, "steve-hub/src/nodes/fleet.rs", Hub, "reads `<data>/node/link-status.json` written by the colocated service Node"),
     e(Spawn, "steve-hub/src/wire/local_service.rs", Hub, "starting the Hub's own Node in a process of its own (B1)"),

@@ -10,6 +10,7 @@ Dir	steve-hub/src/api/outputs.rs	1
 Dir	steve-hub/src/backup.rs	1
 Dir	steve-hub/src/backup/engine.rs	1
 Dir	steve-hub/src/backup/files.rs	1
+Dir	steve-hub/src/health_watch/inspect.rs	1
 Dir	steve-hub/src/metrics/backup.rs	1
 Dir	steve-hub/src/nodes/install.rs	1
 Dir	steve-hub/src/plugins/mod.rs	1
@@ -60,6 +61,7 @@ Fs	steve-hub/src/deliveries/mod.rs	12
 Fs	steve-hub/src/extension.rs	1
 Fs	steve-hub/src/files.rs	6
 Fs	steve-hub/src/harnesses.rs	4
+Fs	steve-hub/src/health_watch/inspect.rs	6
 Fs	steve-hub/src/metrics.rs	1
 Fs	steve-hub/src/metrics/backup.rs	2
 Fs	steve-hub/src/nodes/fleet.rs	1
@@ -127,6 +129,7 @@ Spawn	steve-confine/src/probe.rs	1
 Spawn	steve-core/src/release.rs	1
 Spawn	steve-hub/src/backup/engine.rs	1
 Spawn	steve-hub/src/check.rs	1
+Spawn	steve-hub/src/health_watch/inspect.rs	3
 Spawn	steve-hub/src/nodes/install.rs	2
 Spawn	steve-hub/src/nodes/tailcat.rs	2
 Spawn	steve-hub/src/plugins/run.rs	1

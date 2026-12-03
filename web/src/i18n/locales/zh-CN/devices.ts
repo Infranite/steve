@@ -976,6 +976,33 @@ export default {
     staleError: "刷新失败：{{error}}（当前展示上次结果）",
     forbiddenTitle: "仅实例管理员可查看",
     forbiddenText: "系统监控包含全局指标、Node 与插件状态，需要实例管理员权限。",
+    reclaimAudit: {
+      title: "残留进程自动回收留痕",
+      sub: "只回收 Steve 自己起的残留进程组与演练自启项，非 Steve 进程一律不碰；每次回收均记录执行者、对象与原因",
+      recheck: "立即巡检",
+      empty: "暂无自动回收记录。已关闭事项残留的测试服务或中断演练留下的自启项会在巡检时自动回收并在此留痕。",
+      actorHealthWatch: "Steve 自动巡检",
+      colWho: "谁",
+      colWhat: "回收对象",
+      colWhy: "为什么",
+      colTime: "时间",
+      colOutcome: "结果",
+      outcome: {
+        reclaimed: "已回收",
+        failed: "回收失败",
+      },
+      kind: {
+        process: "进程组",
+        launch_agent: "自启项",
+      },
+      reason: {
+        closed_item_process: "已关闭事项残留测试服务",
+        rehearsal_process: "中断升级演练残留进程组",
+        rehearsal_launch_agent: "中断升级演练残留自启项",
+        orphaned_steve_process: "脱离托管的 Steve 孤儿进程组",
+        foreign_process: "非 Steve 进程组",
+      },
+    },
   },
   cmd: { hub: "设备 · Hub", clients: "设备 · 客户端与令牌", monitor: "设备 · 监控" },
   switcher: {

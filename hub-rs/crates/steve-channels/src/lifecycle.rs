@@ -24,6 +24,7 @@
 //! [`ConnSink`]) are part of the public extension API (`ext`); the runtime itself is the Hub's.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -303,6 +304,7 @@ impl RuntimeBuilder {
                 tasks: Mutex::default(),
                 running: Mutex::default(),
                 seen: Mutex::default(),
+                started: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
             }),
         }
@@ -327,6 +329,8 @@ struct Inner {
     running: Mutex<HashSet<String>>,
     /// Each connection's change signature when last seen (names are looked up again on a change).
     seen: Mutex<HashMap<String, String>>,
+    /// True once `start_all()` has executed on a live runtime.
+    started: AtomicBool,
     shutdown: CancellationToken,
 }
 
@@ -361,6 +365,23 @@ impl ConnectionRuntime {
         let mut v: Vec<String> = lock(&self.inner.running).iter().cloned().collect();
         v.sort();
         v
+    }
+
+    /// True once `run()` / `start_all()` has started supervising connections in this process.
+    pub fn is_started(&self) -> bool {
+        self.inner.started.load(Ordering::Acquire)
+    }
+
+    /// Returns whether this started runtime expects a live supervisor task for `id`.
+    /// Returns `None` if the runtime has not been started, the connection does not exist,
+    /// or the connection's adapter does not register a lifecycle hook.
+    pub fn wants_supervisor(&self, id: &str) -> Option<bool> {
+        if !self.is_started() {
+            return None;
+        }
+        let state = self.state(id).ok()??;
+        let reg = self.inner.hooks.get(&state.adapter)?;
+        Some(reg.hook.wants(&state))
     }
 
     /// Starts every wanted run, then follows `events` (the Hub bus's `connection` events, tapped
@@ -403,6 +424,7 @@ impl ConnectionRuntime {
 
     /// Every connection of an adapter with a hook, brought in step.
     fn start_all(&self) {
+        self.inner.started.store(true, Ordering::Release);
         let ids = self
             .inner
             .channels

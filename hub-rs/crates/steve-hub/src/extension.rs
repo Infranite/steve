@@ -1323,7 +1323,8 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
         .with_modules(w.modules)
         .with_optional_modules(asm.optional_modules())
         .with_history(w.history)
-        .with_workspaces(Some(w.workspaces));
+        .with_workspaces(Some(w.workspaces))
+        .with_health_watch(w.health_watch);
     *supervised_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.clone());
     st.runtimes.set_harnesses(w.harnesses);
     crate::upgrades::clear_abandoned_maintenance(&cfg, st.domain.core.store().store());

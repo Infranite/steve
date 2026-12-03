@@ -1363,6 +1363,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   party_merge: ["merge", "not_same"],
   release: ["no"],
   no_executor: ["assign_bot", "confirm_proposal", "later"],
+  health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
 }

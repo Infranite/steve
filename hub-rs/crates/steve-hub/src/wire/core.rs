@@ -2320,12 +2320,13 @@ impl steve_mcp::Backend for CoreMcp {
         let (c, s) = (self.core.clone(), s.clone());
         observation
             .run(tool(move || {
-                c.tool_ask_with(
+                c.tool_ask_with_health_key(
                     &s,
                     &question,
                     &options,
                     hint.recommended.as_deref(),
                     hint.why.as_deref(),
+                    hint.health_fault_key.as_deref(),
                 )
             }))
             .await
@@ -2335,12 +2336,20 @@ impl steve_mcp::Backend for CoreMcp {
         s: &steve_store::Session,
         action: String,
         detail: String,
+        health_fault_key: Option<String>,
     ) -> ToolResult {
         let observation =
             super::diagnostics::ToolObservation::new(&self.store, s, "steve_request_approval");
         let (c, s) = (self.core.clone(), s.clone());
         observation
-            .run(tool(move || c.tool_request_approval(&s, &action, &detail)))
+            .run(tool(move || {
+                c.tool_request_approval_with_health_key(
+                    &s,
+                    &action,
+                    &detail,
+                    health_fault_key.as_deref(),
+                )
+            }))
             .await
     }
     async fn deliver(

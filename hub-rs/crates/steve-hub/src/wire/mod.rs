@@ -108,6 +108,8 @@ pub struct Wired {
     /// What runs for each connection of an adapter with a connection hook (stopped by the
     /// domain's shutdown).
     pub lifecycle: Option<steve_channels::lifecycle::ConnectionRuntime>,
+    /// Unified deterministic health watch & silent-failure alert engine (B-24).
+    pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
     /// Steve's tools as a Node reaches them (in-crate tests drive the bridge with them).
     #[cfg(test)]
     pub(crate) tool_service: Arc<tool_service::ToolService>,

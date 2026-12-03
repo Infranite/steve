@@ -3653,6 +3653,11 @@ impl Plugins {
         self.0.runner.running_pids()
     }
 
+    /// System vault handle shared by this plugin manager (used by health watch credential audits).
+    pub fn vault(&self) -> steve_modules::vault::Vault {
+        self.0.vault.clone()
+    }
+
     /// Brings the processes in line with the instances and companion daemons on disk:
     /// 1. Under `change` lock, cleans up all disconnected/orphan instances FIRST (so a hung
     ///    companion can never delay disconnect cleanup), stops unneeded shared daemons, and
