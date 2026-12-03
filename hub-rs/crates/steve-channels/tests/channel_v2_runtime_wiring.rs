@@ -382,10 +382,6 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
         .expect("get_meta")
         .expect("meta present");
     assert_eq!(meta.avatar_asset_id.as_deref(), Some("a.c.oc_v2_all_16.v1"));
-    assert_eq!(
-        meta.avatar_url, None,
-        "raw external avatar_url must never be persisted"
-    );
 
     // 2. MessageCreated (Peer, rich Layer-1 blocks)
     let msg_loc =
@@ -1318,7 +1314,6 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                 WS,
                 &group_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -1353,7 +1348,6 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                 WS,
                 &group_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -1388,7 +1382,6 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                 WS,
                 &group_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -1422,7 +1415,6 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                 WS,
                 &group_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     external_boundary: ExternalBoundary::HasExternal,
@@ -1457,7 +1449,6 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                 WS,
                 &dm_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     external_boundary: ExternalBoundary::Unknown,

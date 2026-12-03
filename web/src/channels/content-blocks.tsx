@@ -44,9 +44,51 @@ export function mentionLabel(target: MentionTarget): string {
   }
 }
 
-/** Formats a Unicode or custom emoji inline node. */
+function stripColons(raw: string): string {
+  let s = raw.trim()
+  while (s.startsWith(":")) s = s.slice(1)
+  while (s.endsWith(":")) s = s.slice(0, -1)
+  return s
+}
+
+/** Formats a Unicode or custom emoji reference without exposing internal storage keys. */
 export function emojiLabel(emoji: EmojiRef): string {
-  return emoji.kind === "unicode" ? emoji.glyph : `:${emoji.shortcode}:`
+  if (emoji.kind === "unicode") return emoji.glyph
+  const sc = stripColons(emoji.shortcode)
+  return sc ? `:${sc}:` : `:${emoji.key}:`
+}
+
+/** Collects `ContentBlock::Attachment` refs in deterministic pre-order DFS matching the Hub's
+ *  `media::collect_v2_attachments` order, so `ChannelMessageBody` can bind each inline block
+ *  1:1 to its Hub-proxied resource without duplicate rendering. */
+export function collectContentAttachments(content: MessageContent): AttachmentRef[] {
+  const out: AttachmentRef[] = []
+  const walk = (blocks: readonly ContentBlock[], depth: number) => {
+    if (depth > MAX_BLOCK_DEPTH) return
+    for (const block of blocks.slice(0, MAX_RENDERED_BLOCKS)) {
+      switch (block.type) {
+        case "attachment":
+          out.push(block.attachment)
+          break
+        case "list":
+          for (const item of block.items) walk(item, depth + 1)
+          break
+        case "block_quote":
+          walk(block.blocks, depth + 1)
+          break
+        case "card":
+          if (block.card.body?.length) walk(block.card.body, depth + 1)
+          break
+        case "forwarded_bundle":
+          for (const item of (block.bundle.items ?? []).slice(0, 50)) {
+            if (item.content.blocks.length) walk(item.content.blocks, depth + 1)
+          }
+          break
+      }
+    }
+  }
+  walk(content.blocks, 0)
+  return out
 }
 
 function SafeLink({ url, className, children }: { url?: string | null; className?: string; children: ReactNode }) {
@@ -104,7 +146,17 @@ function Inlines({ nodes }: { nodes: readonly InlineNode[] }) {
 function AttachmentCard({ attachment, app }: { attachment: AttachmentRef; app: string }) {
   const t = useT()
   const label = attachment.name?.trim()
-    || t(attachment.kind === "image" ? "channels:body.image" : attachment.kind === "audio" ? "channels:body.audio" : attachment.kind === "video" ? "channels:body.video" : "channels:body.file")
+    || t(
+      attachment.kind === "image"
+        ? "channels:body.image"
+        : attachment.kind === "audio"
+          ? "channels:body.audio"
+          : attachment.kind === "video"
+            ? "channels:body.video"
+            : attachment.kind === "sticker"
+              ? "channels:body.sticker"
+              : "channels:body.file",
+    )
   return (
     <div className="flex items-start gap-2 rounded-lg bg-muted/60 px-2.5 py-2 text-muted-foreground" data-v2-attachment={attachment.kind}>
       {attachment.kind === "image" ? <ImageIcon className="mt-0.5 size-4 shrink-0" /> : <FileIcon className="mt-0.5 size-4 shrink-0" />}
@@ -158,7 +210,9 @@ function CardActionsView({ actions, app }: { actions: readonly CardAction[]; app
   )
 }
 
-function SemanticCardView({ card, app, depth }: { card: SemanticCard; app: string; depth: number }) {
+type AttachmentRenderer = (attachment: AttachmentRef) => ReactNode
+
+function SemanticCardView({ card, app, depth, renderAttachment }: { card: SemanticCard; app: string; depth: number; renderAttachment?: AttachmentRenderer }) {
   const t = useT()
   const toneBar = card.header ? CARD_TONE_BAR[card.header.tone] : undefined
   return (
@@ -170,7 +224,7 @@ function SemanticCardView({ card, app, depth }: { card: SemanticCard; app: strin
           {card.header.subtitle && <div className="break-words type-footnote text-muted-foreground">{card.header.subtitle}</div>}
         </header>
       )}
-      {!!card.body?.length && <BlockList blocks={card.body} app={app} depth={depth + 1} />}
+      {!!card.body?.length && <BlockList blocks={card.body} app={app} depth={depth + 1} renderAttachment={renderAttachment} />}
       {!!card.fields?.length && (
         <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2" data-v2-card-fields>
           {card.fields.map((f, idx) => (
@@ -191,7 +245,7 @@ function SemanticCardView({ card, app, depth }: { card: SemanticCard; app: strin
   )
 }
 
-function ForwardedBundleView({ bundle, app, depth }: { bundle: ForwardedBundle; app: string; depth: number }) {
+function ForwardedBundleView({ bundle, app, depth, renderAttachment }: { bundle: ForwardedBundle; app: string; depth: number; renderAttachment?: AttachmentRenderer }) {
   const t = useT()
   const heading = bundle.title?.trim() || t("channels:body.forwarded", { count: bundle.item_count })
   const items = bundle.items ?? []
@@ -214,7 +268,7 @@ function ForwardedBundleView({ bundle, app, depth }: { bundle: ForwardedBundle; 
               <div key={idx} className="flex min-w-0 flex-col gap-0.5">
                 <div className="type-footnote font-medium text-muted-foreground">{item.sender.display_name?.trim() || item.sender.id}</div>
                 {item.content.blocks.length > 0
-                  ? <BlockList blocks={item.content.blocks} app={app} depth={depth + 1} />
+                  ? <BlockList blocks={item.content.blocks} app={app} depth={depth + 1} renderAttachment={renderAttachment} />
                   : <div className="whitespace-pre-wrap break-words type-footnote">{item.content.plain_fallback}</div>}
               </div>
             ))}
@@ -267,7 +321,7 @@ function UnsupportedView({ unsupported, app }: { unsupported: UnsupportedBlock; 
   )
 }
 
-function BlockList({ blocks, app, depth }: { blocks: readonly ContentBlock[]; app: string; depth: number }) {
+function BlockList({ blocks, app, depth, renderAttachment }: { blocks: readonly ContentBlock[]; app: string; depth: number; renderAttachment?: AttachmentRenderer }) {
   const t = useT()
   if (depth > MAX_BLOCK_DEPTH) {
     return <p className="type-footnote text-muted-foreground">{t("channels:card.tooDeep", { app })}</p>
@@ -289,7 +343,7 @@ function BlockList({ blocks, app, depth }: { blocks: readonly ContentBlock[]; ap
                 className={block.ordered ? "flex list-decimal flex-col gap-1 pl-5 type-body" : "flex list-disc flex-col gap-1 pl-5 type-body"}>
                 {block.items.map((itemBlocks, itemIdx) => (
                   <li key={itemIdx} className="min-w-0">
-                    <BlockList blocks={itemBlocks} app={app} depth={depth + 1} />
+                    <BlockList blocks={itemBlocks} app={app} depth={depth + 1} renderAttachment={renderAttachment} />
                   </li>
                 ))}
               </Tag>
@@ -298,7 +352,7 @@ function BlockList({ blocks, app, depth }: { blocks: readonly ContentBlock[]; ap
           case "block_quote":
             return (
               <blockquote key={idx} className="border-l-2 border-border pl-3 text-muted-foreground">
-                <BlockList blocks={block.blocks} app={app} depth={depth + 1} />
+                <BlockList blocks={block.blocks} app={app} depth={depth + 1} renderAttachment={renderAttachment} />
               </blockquote>
             )
           case "code_block":
@@ -309,12 +363,15 @@ function BlockList({ blocks, app, depth }: { blocks: readonly ContentBlock[]; ap
             )
           case "divider":
             return <hr key={idx} className="border-border/70" />
-          case "attachment":
+          case "attachment": {
+            const custom = renderAttachment?.(block.attachment)
+            if (custom != null) return <Fragment key={idx}>{custom}</Fragment>
             return <AttachmentCard key={idx} attachment={block.attachment} app={app} />
+          }
           case "card":
-            return <SemanticCardView key={idx} card={block.card} app={app} depth={depth} />
+            return <SemanticCardView key={idx} card={block.card} app={app} depth={depth} renderAttachment={renderAttachment} />
           case "forwarded_bundle":
-            return <ForwardedBundleView key={idx} bundle={block.bundle} app={app} depth={depth} />
+            return <ForwardedBundleView key={idx} bundle={block.bundle} app={app} depth={depth} renderAttachment={renderAttachment} />
           case "shared_object":
             return <SharedObjectView key={idx} object={block.object} />
           case "footer":
@@ -328,11 +385,19 @@ function BlockList({ blocks, app, depth }: { blocks: readonly ContentBlock[]; ap
 }
 
 /** Native renderer for `channel.v2` structured three-layer [`MessageContent`]. */
-export function ContentBlocks({ content, app }: { content: MessageContent; app: string }) {
+export function ContentBlocks({
+  content,
+  app,
+  renderAttachment,
+}: {
+  content: MessageContent
+  app: string
+  renderAttachment?: AttachmentRenderer
+}) {
   if (!content.blocks.length) {
     return content.plain_fallback
       ? <div className="whitespace-pre-wrap break-words type-body">{content.plain_fallback}</div>
       : null
   }
-  return <div className="flex min-w-0 max-w-full flex-col gap-2" data-v2-content><BlockList blocks={content.blocks} app={app} depth={0} /></div>
+  return <div className="flex min-w-0 max-w-full flex-col gap-2" data-v2-content><BlockList blocks={content.blocks} app={app} depth={0} renderAttachment={renderAttachment} /></div>
 }

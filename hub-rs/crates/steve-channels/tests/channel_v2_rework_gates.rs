@@ -577,7 +577,6 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                 WS,
                 &space_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     member_count: Some(3),
@@ -742,7 +741,6 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                 WS,
                 &space_id,
                 &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
                     avatar_asset_id: None,
                     native_url: None,
                     member_count: Some(3),
@@ -1416,14 +1414,25 @@ async fn s7_lifecycle_edge_cases_ttls_unnamed_tools_attachments_and_thread_appen
         "Audio attachment must be projected as file/audio without raw provider key: {atts:?}"
     );
     assert!(
-        atts.iter()
-            .any(|a| a["type"] == "link" && a["url"] == "https://example.invalid/ok"),
-        "safe https CardAction::Link must be collected: {atts:?}"
+        atts.iter().any(|a| {
+            a["type"] == "card"
+                && a["blocks"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b["t"] == "buttons"
+                            && b["items"].as_array().is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item["url"] == "https://example.invalid/ok")
+                            })
+                    })
+                })
+        }),
+        "safe https CardAction::Link must be collected in card buttons: {atts:?}"
     );
     assert!(
-        !atts.iter().any(|a| a["url"]
-            .as_str()
-            .is_some_and(|u| u.starts_with("javascript:"))),
+        !serde_json::to_string(atts)
+            .unwrap()
+            .contains("javascript:"),
         "unsafe javascript: CardAction::Link must be dropped: {atts:?}"
     );
 

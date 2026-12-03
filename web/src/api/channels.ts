@@ -1,4 +1,5 @@
 import type { ChannelAttachment } from "@/api/channel-content"
+import type { EmojiRef } from "@/gen/channel-v2/EmojiRef"
 import type { MessageContent } from "@/gen/channel-v2/MessageContent"
 /** Channel accounts, spaces, personas and message controls. */
 import { modReq, qs, type Proposal } from "@/api"
@@ -59,7 +60,10 @@ export type BasisEntry = { source_type: string; source_id: string; source_label:
 export type Basis = { verdict: "pass" | "rewritten" | "drafted" | "unchecked" | "checking"; entries: BasisEntry[]; rewrites: { from: string; to: string; reason: string }[] }
 export type ChanReaction = {
   actor: { name: string; party_id: string | null; account_id?: string | null }
-  emoji: string; origin: string; at: number
+  emoji: string
+  emoji_ref?: EmojiRef | null
+  origin: string
+  at: number
 }
 export type ChanMessage = {
   attachments?: ChannelAttachment[]

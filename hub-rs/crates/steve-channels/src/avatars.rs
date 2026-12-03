@@ -112,7 +112,6 @@ pub fn sync_space_v2_metadata(
         ws,
         space_id,
         &SpaceV2MetaUpdate {
-            avatar_url: None,
             avatar_asset_id: avatar_asset_id.as_deref(),
             native_url: native_url.as_deref(),
             external_boundary: meta.external_boundary,
@@ -351,8 +350,7 @@ mod tests {
 
     #[test]
     fn resolve_space_avatar_url_uses_hub_proxy_only_and_never_forwards_external_urls() {
-        let with_asset_and_url = SpaceV2Meta {
-            avatar_url: Some("https://evil.example/pixel.png".into()),
+        let with_asset = SpaceV2Meta {
             avatar_asset_id: Some("a.c.oc_1.a2V5".into()),
             native_url: None,
             external_boundary: ExternalBoundary::Unknown,
@@ -361,21 +359,19 @@ mod tests {
             bot_member_count: None,
         };
         assert_eq!(
-            resolve_space_avatar_url("spc_1", Some(&with_asset_and_url)).as_deref(),
+            resolve_space_avatar_url("spc_1", Some(&with_asset)).as_deref(),
             Some("/api/spaces/spc_1/avatar")
         );
 
         let url_only = SpaceV2Meta {
-            avatar_url: Some("https://metadata.google.internal/computeMetadata/v1".into()),
             avatar_asset_id: None,
-            ..with_asset_and_url.clone()
+            ..with_asset.clone()
         };
         assert_eq!(resolve_space_avatar_url("spc_1", Some(&url_only)), None);
 
         let invalid_asset = SpaceV2Meta {
-            avatar_url: None,
             avatar_asset_id: Some("bad asset id with spaces".into()),
-            ..with_asset_and_url
+            ..with_asset
         };
         assert_eq!(
             resolve_space_avatar_url("spc_1", Some(&invalid_asset)),

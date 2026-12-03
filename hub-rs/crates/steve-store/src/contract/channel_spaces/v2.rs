@@ -1,5 +1,6 @@
-//! Strongly-typed `channel.v2` metadata persistence on `spaces`: avatar URL, native deep link,
-//! fail-closed [`ExternalBoundary`], `members_complete`, and human/bot member split counts.
+//! Strongly-typed `channel.v2` metadata persistence on `spaces`: proxied avatar asset id, native
+//! deep link, fail-closed [`ExternalBoundary`], `members_complete`, and human/bot member split
+//! counts.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +30,6 @@ pub fn parse_external_boundary(raw: &str) -> ExternalBoundary {
 /// Hydrated `channel.v2` metadata fields of a `spaces` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceV2Meta {
-    pub avatar_url: Option<String>,
     pub avatar_asset_id: Option<String>,
     pub native_url: Option<String>,
     pub external_boundary: ExternalBoundary,
@@ -41,7 +41,6 @@ pub struct SpaceV2Meta {
 /// Upsert payload for `channel.v2` space metadata.
 #[derive(Debug, Clone)]
 pub struct SpaceV2MetaUpdate<'a> {
-    pub avatar_url: Option<&'a str>,
     pub avatar_asset_id: Option<&'a str>,
     pub native_url: Option<&'a str>,
     pub external_boundary: ExternalBoundary,
@@ -51,8 +50,8 @@ pub struct SpaceV2MetaUpdate<'a> {
     pub bot_member_count: Option<u32>,
     /// Connection whose live `channel.v2` sync verified this space's complete internal membership.
     /// Written to `membership_verified_conn` / `membership_verified_at` ONLY when
-    /// `members_complete == true && external_boundary == InternalOnly`; cleared fail-closed
-    /// whenever membership is incomplete or not proven internal-only.
+    /// `members_complete == true && external_boundary == InternalOnly && verified_conn.is_some()`;
+    /// cleared fail-closed otherwise.
     pub verified_conn: Option<&'a str>,
 }
 
@@ -65,7 +64,7 @@ pub struct SpaceV2MetaUpdate<'a> {
 ///   audience safety.
 /// - `membership_verified_conn` / `membership_verified_at` are populated ONLY when
 ///   `members_complete && effective_boundary == InternalOnly && verified_conn.is_some()`, and
-///   explicitly cleared (`NULL`) whenever `!members_complete || effective_boundary != InternalOnly`.
+///   explicitly cleared (`NULL`) otherwise.
 pub fn update_meta(
     w: &mut W<'_>,
     ws: &str,
@@ -173,7 +172,6 @@ pub fn get_meta(r: &mut impl Read, space_id: &str) -> Result<Option<SpaceV2Meta>
             let human: Option<i64> = row.get(4)?;
             let bot: Option<i64> = row.get(5)?;
             Ok(SpaceV2Meta {
-                avatar_url: None,
                 avatar_asset_id: row.get(0)?,
                 native_url: row.get(1)?,
                 external_boundary: parse_external_boundary(&boundary_raw),
@@ -212,7 +210,6 @@ pub fn list_meta(r: &mut impl Read, space_ids: &[String]) -> Result<BTreeMap<Str
             Ok((
                 id,
                 SpaceV2Meta {
-                    avatar_url: None,
                     avatar_asset_id: row.get(1)?,
                     native_url: row.get(2)?,
                     external_boundary: parse_external_boundary(&boundary_raw),

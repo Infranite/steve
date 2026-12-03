@@ -298,17 +298,16 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
         })
         .expect("write v2 space metadata");
 
-    // Verify stored avatar_url column stayed NULL across all spaces.
+    // Verify raw external avatar_url is never stored as an asset id.
     h.env
         .store()
         .read(|r| {
-            for sid in [&url_only_space, &proxied_space, &dm_space] {
-                let meta = steve_store::channel_spaces::v2::get_meta(r, sid)?.expect("meta");
-                assert!(
-                    meta.avatar_url.is_none(),
-                    "Hub must never persist untrusted external avatar_url"
-                );
-            }
+            let url_only_meta =
+                steve_store::channel_spaces::v2::get_meta(r, &url_only_space)?.expect("meta");
+            assert!(
+                url_only_meta.avatar_asset_id.is_none(),
+                "Hub must never store raw external avatar_url as avatar_asset_id"
+            );
             Ok::<_, StoreError>(())
         })
         .expect("verify db meta");

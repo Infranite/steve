@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 import ts from "typescript"
 import React from "react"
+import * as jsxRuntime from "react/jsx-runtime"
 import { renderToStaticMarkup } from "react-dom/server"
 
 function loadTs(relPath, mocks) {
@@ -37,12 +38,12 @@ const { safeSpaceAvatarUrl, resolveSpaceAvatar } = spaceAvatarMod
 
 const affectAvatarMod = loadTs("../src/components/affect/avatar-clean.tsx", {
   react: React,
-  "react/jsx-runtime": { jsx: React.createElement, jsxs: React.createElement, Fragment: React.Fragment },
+  "react/jsx-runtime": jsxRuntime,
 })
 
 const uiAvatarMod = loadTs("../src/components/ui/avatar.tsx", {
   react: React,
-  "react/jsx-runtime": { jsx: React.createElement, jsxs: React.createElement, Fragment: React.Fragment },
+  "react/jsx-runtime": jsxRuntime,
   "@/i18n": { useT: () => (k) => k },
   "@/components/affect/avatar-clean": affectAvatarMod,
 })
@@ -51,7 +52,7 @@ const stub = (name) => (props) => React.createElement("span", { "data-stub": nam
 
 const spaceBitsMod = loadTs("../src/channels/space-bits.tsx", {
   react: React,
-  "react/jsx-runtime": { jsx: React.createElement, jsxs: React.createElement, Fragment: React.Fragment },
+  "react/jsx-runtime": jsxRuntime,
   cn: { cn: (...xs) => xs.filter(Boolean).join(" ") },
   "lucide-react": {
     BanIcon: stub("ban"),
@@ -106,6 +107,7 @@ const { SpaceAvatar, ConversationAvatar } = spaceBitsMod
 
 test("safeSpaceAvatarUrl enforces strict same-origin Hub proxy allowlist and rejects all external URLs", () => {
   assert.equal(safeSpaceAvatarUrl("/api/spaces/spc_123/avatar"), "/api/spaces/spc_123/avatar")
+  assert.equal(safeSpaceAvatarUrl("/api/spaces/spc.1_a/avatar"), "/api/spaces/spc.1_a/avatar")
   assert.equal(safeSpaceAvatarUrl("https://evil.example/pixel.png"), undefined)
   assert.equal(safeSpaceAvatarUrl("https://metadata.google.internal/computeMetadata/v1"), undefined)
   assert.equal(safeSpaceAvatarUrl("https://127.0.0.1.nip.io/a.png"), undefined)
@@ -114,6 +116,8 @@ test("safeSpaceAvatarUrl enforces strict same-origin Hub proxy allowlist and rej
   assert.equal(safeSpaceAvatarUrl("http://cdn.example.com/chat.png"), undefined)
   assert.equal(safeSpaceAvatarUrl("javascript:alert(1)"), undefined)
   assert.equal(safeSpaceAvatarUrl("data:image/svg+xml,<svg/>"), undefined)
+  assert.equal(safeSpaceAvatarUrl("/api/spaces/../avatar"), undefined)
+  assert.equal(safeSpaceAvatarUrl("/api/spaces/./avatar"), undefined)
   assert.equal(safeSpaceAvatarUrl("/api/spaces/../other/avatar"), undefined)
   assert.equal(safeSpaceAvatarUrl("/api/files/f_1"), undefined)
 })

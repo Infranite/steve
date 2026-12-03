@@ -14,6 +14,7 @@ export default {
     saveRules: "保存规则",
     rulesSaved: "已保存规则",
     feishu: "飞书",
+    sourceApp: "原应用",
     /* opens the chat (or message) in its platform client: desktop on a computer, the app on a phone */
     openInFeishu: "在飞书中打开",
     openInProvider: "在 {{provider}} 中打开",
@@ -223,6 +224,7 @@ export default {
     image: "图片",
     audio: "音频",
     video: "视频",
+    sticker: "表情包",
     file: "附件",
     edited: "已编辑",
     forwarded: "合并转发（{{count}} 条消息）",

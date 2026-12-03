@@ -162,10 +162,11 @@ export function answersOf<M extends AnswerTurnLike>(
 }
 
 /** a channel conversation laid out as the chat itself (#706): a day's divider, a run of messages whose text is gone
- *  (folded into one line), or a message on its side, heading a run of the same sender's or not */
+ *  (folded into one line), a centered system notice line, or a message on its side, heading a run of the same sender's or not */
 export type ImItem =
   | { k: "day"; at: number }
   | { k: "purged"; count: number; first: number; last: number }
+  | { k: "system"; r: ConvRecord }
   | { k: "msg"; r: ConvRecord; mine: boolean; head: boolean; asYou: boolean }
 
 /** messages of one sender this close together read as one run under one name */
@@ -177,7 +178,7 @@ export function imMine(r: Pick<ConvRecord, "direction" | "on_behalf" | "sender">
   return !!me && r.sender.party_id === me
 }
 
-const gone = (r: ConvRecord) => !!r.purged || (r.text === null && !r.attachments?.length)
+const gone = (r: ConvRecord) => !!r.purged || (r.text === null && !r.attachments?.length && !r.content_v2?.blocks?.length)
 const senderKey = (r: ConvRecord, mine: boolean) => mine ? "me" : r.sender.party_id || (r.direction === "out" ? "out:" + (r.persona_id ?? r.sender.name) : "name:" + r.sender.name)
 
 /** the record (oldest first) as the IM reads: `me` is your party id */
@@ -190,6 +191,11 @@ export function imTimeline(records: readonly ConvRecord[], me: string | null | u
     if (gone(r)) {
       const last = out.at(-1)
       if (last?.k === "purged") { last.count++; last.last = r.created } else out.push({ k: "purged", count: 1, first: r.created, last: r.created })
+      prev = null
+      continue
+    }
+    if (r.kind === "system_notice") {
+      out.push({ k: "system", r })
       prev = null
       continue
     }

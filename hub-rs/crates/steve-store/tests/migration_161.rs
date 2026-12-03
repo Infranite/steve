@@ -182,7 +182,22 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
     .unwrap();
     drop(c);
 
-    // 1. Space metadata: fail-closed when members_complete=false, then complete sync with human/bot split.
+    // 1. Space metadata: fail-closed when members_complete=false, complete sync with human/bot split,
+    //    and clearing membership_verified_conn when verified_conn=None (S2). Also verify dead spaces.avatar_url is absent (B5).
+    {
+        let c = Connection::open(&path).unwrap();
+        let has_avatar_url: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('spaces') WHERE name = 'avatar_url')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !has_avatar_url,
+            "migration 161 must not add dead legacy spaces.avatar_url column"
+        );
+    }
     store
         .write(|w| {
             let ok = update_meta(
@@ -190,7 +205,6 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                 "default",
                 "spc_1",
                 &SpaceV2MetaUpdate {
-                    avatar_url: Some("https://cdn.example.invalid/a.png"),
                     avatar_asset_id: Some("a.c.chat_1.YWJj"),
                     native_url: Some("https://chat.example.invalid/c/chat_1"),
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -215,7 +229,6 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                 "default",
                 "spc_1",
                 &SpaceV2MetaUpdate {
-                    avatar_url: Some("https://cdn.example.invalid/a.png"),
                     avatar_asset_id: Some("a.c.chat_1.YWJj"),
                     native_url: Some("https://chat.example.invalid/c/chat_1"),
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -236,15 +249,32 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             assert!(m.members_complete);
             assert_eq!(m.human_member_count, Some(2));
             assert_eq!(m.bot_member_count, Some(1));
-            assert_eq!(
-                m.avatar_url.as_deref(),
-                Some("https://cdn.example.invalid/a.png")
-            );
             assert_eq!(m.avatar_asset_id.as_deref(), Some("a.c.chat_1.YWJj"));
             assert_eq!(
                 m.native_url.as_deref(),
                 Some("https://chat.example.invalid/c/chat_1")
             );
+
+            // S2: verified_conn=None must explicitly clear prior membership_verified_conn/at.
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                220,
+            )?;
+            let row = steve_store::channel_spaces::rows::get(w, "spc_1")?.unwrap();
+            assert_eq!(row.membership_verified_conn, None);
+            assert_eq!(row.membership_verified_at, None);
             Ok::<_, StoreError>(())
         })
         .unwrap();
@@ -623,11 +653,14 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             )?;
             assert!(matches!(dup, AdmitOutcome::Duplicate(r) if r.id == "po_1"));
 
-            // Claim and simulate crash while inflight -> startup recover_inflight requeues it.
+            // Claim and simulate crash while inflight -> active lease is protected, and startup
+            // `recover_inflight` requeues once the inflight lease TTL expires (B3).
             let claimed = claim_due(w, base + 200, 10)?;
             assert_eq!(claimed.len(), 1);
             assert_eq!(claimed[0].status, ProactiveOutboxStatus::Inflight);
-            let (requeued, expired) = recover_inflight(w, base + 300)?;
+            assert_eq!(recover_inflight(w, base + 300)?, (0, 0));
+            let t_rec = base + 200 + steve_store::channel_proactive_outbox::PROACTIVE_INFLIGHT_LEASE_MS;
+            let (requeued, expired) = recover_inflight(w, t_rec)?;
             assert_eq!((requeued, expired), (1, 0));
             assert_eq!(
                 outbox_get(w, "po_1")?.unwrap().status,
@@ -635,19 +668,20 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             );
 
             // Claim -> retry with 1s backoff -> deliver.
-            let _ = claim_due(w, base + 400, 10)?;
-            let retry = schedule_retry_or_fail(w, "po_1", "transient_timeout", base + 450, policy)?;
+            let _ = claim_due(w, t_rec + 200, 10)?;
+            let retry =
+                schedule_retry_or_fail(w, "po_1", "transient_timeout", t_rec + 250, policy)?;
             assert_eq!(
                 retry,
                 RetryOutcome::Scheduled {
-                    next_attempt_at: base + 1_450,
+                    next_attempt_at: t_rec + 1_250,
                     attempts: 1,
                 }
             );
-            assert!(claim_due(w, base + 1_000, 10)?.is_empty());
-            let due_again = claim_due(w, base + 1_450, 10)?;
+            assert!(claim_due(w, t_rec + 800, 10)?.is_empty());
+            let due_again = claim_due(w, t_rec + 1_250, 10)?;
             assert_eq!(due_again.len(), 1);
-            assert!(mark_delivered(w, "po_1", Some("cm_out"), base + 1_500)?);
+            assert!(mark_delivered(w, "po_1", Some("cm_out"), t_rec + 1_300)?);
             assert_eq!(
                 outbox_get(w, "po_1")?.unwrap().status,
                 ProactiveOutboxStatus::Delivered
@@ -709,6 +743,173 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                 outbox_get(w, "po_3")?.unwrap().status,
                 ProactiveOutboxStatus::Expired
             );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn retention_purge_clears_content_json_and_load_v2_filters_purged() {
+    use steve_channel_api::{CardHeader, CardTone, SemanticCard};
+    use steve_store::channel_message_repo::retention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve_retention.sqlite3");
+    let store = Store::open(&path, NoPublisher).unwrap();
+
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        r#"INSERT INTO workspaces(id, name, created) VALUES('ws_1', 'Retention', 1);
+           INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated)
+             VALUES('p_1', 'ws_1', 'person', 'Owner', 'owner', 1, 1);
+           INSERT INTO systems(id, workspace_id, name, kind, family, created)
+             VALUES('chat', 'ws_1', 'Chat', 'comm', 'other', 1);
+           INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated)
+             VALUES('acc_1', 'ws_1', 'chat', 'other', 'p_1', 'personal', 'u1', 'u1', 'Owner', 'connect', 1, 1);
+           INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, caps, created_by, created, updated)
+             VALUES('conn_1', 'ws_1', 'acc_1', 'ext_ws', 'credential', 'ok', '[]', 'owner', 1, 1);
+           INSERT INTO spaces(id, workspace_id, system_id, connection_id, kind, external_id, name, member_count, has_external, created, updated)
+             VALUES('spc_1', 'ws_1', 'chat', 'conn_1', 'group', 'chat_1', 'Ops', 2, 0, 1, 1);
+           INSERT INTO chan_messages(id, workspace_id, space_id, external_id, direction, text, attachments, status, created)
+             VALUES
+               ('cm_due', 'ws_1', 'spc_1', 'ext_due', 'in', 'placeholder', '[{"type":"image","key":"k"}]', 'received', 1000),
+               ('cm_stale_purged', 'ws_1', 'spc_1', 'ext_stale', 'in', NULL, '[]', 'received', 1000),
+               ('cm_fresh', 'ws_1', 'spc_1', 'ext_fresh', 'in', 'keep me', '[]', 'received', 2500);"#,
+    )
+    .unwrap();
+    drop(c);
+
+    let card_content = MessageContent::from_blocks(
+        vec![ContentBlock::Card {
+            card: SemanticCard {
+                header: Some(CardHeader {
+                    title: "Incident Alert".into(),
+                    subtitle: None,
+                    tone: CardTone::Danger,
+                }),
+                body: vec![ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::text("Sensitive body text past retention")],
+                }],
+                fields: vec![],
+                actions: vec![],
+                footer: None,
+            },
+        }],
+        ContentProvenance::default(),
+    );
+
+    store
+        .write(|w| {
+            record_v2_fields(
+                w,
+                "ws_1",
+                "spc_1",
+                "cm_due",
+                &V2MessagePatch {
+                    content: &card_content,
+                    kind: MessageRowKind::Message,
+                    actor_origin: ActorOrigin::Peer,
+                    reply_to_message_id: None,
+                },
+            )?;
+            record_v2_fields(
+                w,
+                "ws_1",
+                "spc_1",
+                "cm_fresh",
+                &V2MessagePatch {
+                    content: &MessageContent::plain("keep me"),
+                    kind: MessageRowKind::Message,
+                    actor_origin: ActorOrigin::Peer,
+                    reply_to_message_id: None,
+                },
+            )?;
+            // Simulate a row purged by an older Hub version that left content_json behind.
+            record_v2_fields(
+                w,
+                "ws_1",
+                "spc_1",
+                "cm_stale_purged",
+                &V2MessagePatch {
+                    content: &card_content,
+                    kind: MessageRowKind::Message,
+                    actor_origin: ActorOrigin::Peer,
+                    reply_to_message_id: None,
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // Mark cm_stale_purged as already purged with stale content_json still present on disk.
+    let c = Connection::open(&path).unwrap();
+    c.execute(
+        "UPDATE chan_messages SET text = NULL, purged = 1500 WHERE id = 'cm_stale_purged'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+
+    // 1. Even before clear_purged_attachments runs, load_v2_by_ids must hide purged content_json.
+    store
+        .read(|r| {
+            let loaded = load_v2_by_ids(r, &["cm_stale_purged".to_string()], -1)?;
+            let stale = loaded.get("cm_stale_purged").unwrap();
+            assert!(!stale.has_stored_content);
+            assert_eq!(stale.content, MessageContent::plain(""));
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // 2. clear_purged_attachments scrubs leftover content_json on previously purged rows,
+    //    and purge_before clears text, attachments, AND content_json on newly expired rows.
+    store
+        .write(|w| {
+            retention::clear_purged_attachments(w)?;
+            let n = retention::purge_before(w, "ws_1", 2000, 3000, 100)?;
+            assert_eq!(n, 1);
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let c = Connection::open(&path).unwrap();
+    for id in ["cm_due", "cm_stale_purged"] {
+        let (text, content_json, attachments, purged): (
+            Option<String>,
+            Option<String>,
+            String,
+            Option<i64>,
+        ) = c
+            .query_row(
+                "SELECT text, content_json, attachments, purged FROM chan_messages WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(text, None, "{id}");
+        assert_eq!(content_json, None, "{id}");
+        assert_eq!(attachments, "[]", "{id}");
+        assert!(purged.is_some(), "{id}");
+    }
+    let fresh_json: Option<String> = c
+        .query_row(
+            "SELECT content_json FROM chan_messages WHERE id = 'cm_fresh'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(fresh_json.is_some());
+    drop(c);
+
+    store
+        .read(|r| {
+            let loaded = load_v2_by_ids(r, &["cm_due".to_string(), "cm_fresh".to_string()], -1)?;
+            let due = loaded.get("cm_due").unwrap();
+            assert!(!due.has_stored_content);
+            assert_eq!(due.content, MessageContent::plain(""));
+            let fresh = loaded.get("cm_fresh").unwrap();
+            assert!(fresh.has_stored_content);
+            assert_eq!(fresh.content.plain_fallback, "keep me");
             Ok::<_, StoreError>(())
         })
         .unwrap();

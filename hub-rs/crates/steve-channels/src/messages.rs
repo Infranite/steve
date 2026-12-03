@@ -211,6 +211,26 @@ fn projected(r: &mut impl Read, row: projection::Message) -> ChannelResult<ChanM
     Ok(m)
 }
 
+fn display_reaction_emoji(emoji: Option<&steve_channel_api::EmojiRef>, emoji_key: &str) -> String {
+    if let Some(er) = emoji {
+        return match er {
+            steve_channel_api::EmojiRef::Unicode { glyph } => glyph.clone(),
+            steve_channel_api::EmojiRef::Custom { key, shortcode, .. } => {
+                let sc = shortcode.trim().trim_matches(':');
+                if !sc.is_empty() {
+                    format!(":{sc}:")
+                } else {
+                    format!(":{key}:")
+                }
+            }
+        };
+    }
+    match emoji_key.strip_prefix("custom:") {
+        Some(raw) if !raw.is_empty() => format!(":{raw}:"),
+        _ => emoji_key.to_owned(),
+    }
+}
+
 fn hydrate_v2(r: &mut impl Read, msgs: &mut [ChanMessage]) -> ChannelResult<()> {
     if msgs.is_empty() {
         return Ok(());
@@ -231,6 +251,27 @@ fn hydrate_v2(r: &mut impl Read, msgs: &mut [ChanMessage]) -> ChannelResult<()> 
         }
         m.edited_at = v2.edited_at;
         m.deleted_at = v2.deleted_at;
+        m.reactions = v2
+            .reactions
+            .into_iter()
+            .map(|rx| {
+                let emoji = display_reaction_emoji(rx.emoji.as_ref(), &rx.emoji_key);
+                crate::incoming_reactions::IncomingReaction {
+                    actor: SenderOut {
+                        account_id: Some(rx.actor_account_id),
+                        party_id: rx.actor_party_id,
+                        name: rx.actor_name,
+                        avatar: Value::Object(Default::default()),
+                    },
+                    emoji,
+                    emoji_ref: rx.emoji,
+                    origin: rx.origin,
+                    at: rx.at,
+                    time_source: rx.time_source,
+                    revision: rx.revision,
+                }
+            })
+            .collect();
     }
     Ok(())
 }
@@ -291,8 +332,6 @@ fn with_basis(r: &mut impl Read, m: &mut ChanMessage) -> ChannelResult<()> {
     }
     if m.direction == "out" {
         m.basis = crate::basis::summary_of(r, &m.id)?;
-    } else {
-        m.reactions = crate::incoming_reactions::list(r, &m.id, -1)?;
     }
     if let Some((text, atts)) = crate::media::present(r, &m.id) {
         m.text = text;

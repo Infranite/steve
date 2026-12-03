@@ -21,12 +21,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use steve_channel_api::{
-    ActorOrigin, AuthState, CardAction, CommandEvent, ContentBlock, ExternalBoundary,
-    IdempotencyKey, IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck,
-    InteractionEvent, MediaKind, MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget,
-    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind,
-    PrincipalRef, ReactionChangedEvent, ReactionOp, SpaceChangeKind, SpaceKind as V2SpaceKind,
-    SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
+    ActorOrigin, AuthState, CommandEvent, ContentBlock, ExternalBoundary, IdempotencyKey,
+    IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck, InteractionEvent,
+    MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget, MessageCreatedEvent,
+    MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind, PrincipalRef,
+    ReactionChangedEvent, ReactionOp, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
+    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
 };
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::{
@@ -332,67 +332,6 @@ pub(crate) fn principal_to_sender(system: &str, realm: &str, principal: &Princip
     sender
 }
 
-fn is_safe_http_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.starts_with("https://") || trimmed.starts_with("http://")
-}
-
-fn collect_attachments(blocks: &[ContentBlock], out: &mut Vec<Value>) {
-    for block in blocks {
-        match block {
-            ContentBlock::Attachment { attachment } => match attachment.kind {
-                MediaKind::Image => {
-                    out.push(json!({
-                        "type": "image",
-                        "key": attachment.asset_id.as_str(),
-                        "name": attachment.name,
-                        "mime": attachment.mime,
-                        "size_bytes": attachment.size_bytes,
-                    }));
-                }
-                MediaKind::File | MediaKind::Audio | MediaKind::Video | MediaKind::Sticker => {
-                    out.push(json!({
-                        "type": "file",
-                        "kind": attachment.kind.code(),
-                        "key": attachment.asset_id.as_str(),
-                        "name": attachment.name,
-                        "mime": attachment.mime,
-                        "size_bytes": attachment.size_bytes,
-                    }));
-                }
-            },
-            ContentBlock::List { items, .. } => {
-                for item in items {
-                    collect_attachments(item, out);
-                }
-            }
-            ContentBlock::BlockQuote { blocks } => collect_attachments(blocks, out),
-            ContentBlock::Card { card } => {
-                collect_attachments(&card.body, out);
-                for action in &card.actions {
-                    if let CardAction::Link { label, url } = action
-                        && is_safe_http_url(url)
-                    {
-                        out.push(json!({
-                            "type": "link",
-                            "label": label,
-                            "url": url.trim(),
-                        }));
-                    }
-                }
-            }
-            ContentBlock::Paragraph { .. }
-            | ContentBlock::Heading { .. }
-            | ContentBlock::CodeBlock { .. }
-            | ContentBlock::Divider
-            | ContentBlock::ForwardedBundle { .. }
-            | ContentBlock::SharedObject { .. }
-            | ContentBlock::Footer { .. }
-            | ContentBlock::Unsupported { .. } => {}
-        }
-    }
-}
-
 fn collect_inline_mentions(
     system: &str,
     realm: &str,
@@ -544,7 +483,8 @@ pub(crate) fn message_created_to_inbound(
             .or_else(|| reply.source_id.as_ref().map(|s| s.as_str().to_owned()));
     }
 
-    collect_attachments(&ev.content.blocks, &mut msg.attachments);
+    msg.attachments
+        .extend(crate::media::collect_v2_attachments(&ev.content.blocks));
     collect_block_mentions(system_id, realm, &ev.content.blocks, &mut msg.mentions);
     if ev.mentions_self && !msg.mentions_connection() {
         msg.mentions.push(Mention {
@@ -1306,7 +1246,6 @@ async fn handle_membership_changed(
             ws,
             &space_id,
             &space_v2::SpaceV2MetaUpdate {
-                avatar_url: None,
                 avatar_asset_id: prev.as_ref().and_then(|p| p.avatar_asset_id.as_deref()),
                 native_url: prev.as_ref().and_then(|p| p.native_url.as_deref()),
                 external_boundary: boundary,
