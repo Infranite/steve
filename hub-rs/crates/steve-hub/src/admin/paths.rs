@@ -145,14 +145,15 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
 
 /// Tightens a Unix domain socket owned by the current effective user to mode `0600`, refusing
 /// symlinks, non-sockets, and paths owned by other users.
-pub(crate) fn tighten_owned_socket(path: &Path) {
+pub(crate) fn tighten_owned_socket(path: &Path) -> bool {
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_symlink()
         && meta.file_type().is_socket()
         && meta.uid() == super::euid()
     {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        return fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_ok();
     }
+    false
 }
 
 /// Removes a stale Unix domain socket at `path` only when it is a real socket owned by the

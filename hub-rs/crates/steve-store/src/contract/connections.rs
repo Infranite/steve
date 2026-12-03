@@ -4,6 +4,7 @@ use crate::contract::{Json, Row};
 use crate::{Read, Result};
 
 pub mod lifecycle;
+pub mod v2;
 
 pub struct Connections<'a, C>(&'a mut C);
 

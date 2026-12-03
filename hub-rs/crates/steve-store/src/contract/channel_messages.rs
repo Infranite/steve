@@ -28,6 +28,7 @@ pub mod starred;
 pub mod transcript;
 pub mod trigger;
 pub mod turns;
+pub mod v2;
 pub mod voice;
 
 pub fn emit(w: &mut crate::W<'_>, ws: &str, space: &str, id: &str) {

@@ -14,7 +14,7 @@ use steve_store::{Accounts, Systems, W};
 use super::service as asvc;
 use crate::ApiResult;
 use crate::contacts::PartyHooks;
-use crate::contacts::merge::merge_tx;
+use crate::contacts::merge::merge_tx_confirmed;
 use crate::contacts::profile;
 use crate::contacts::repo::Party;
 
@@ -69,7 +69,7 @@ pub fn claim_self(
         if p.id == me.id || !claimable(tx, ws, &p)? || !viewer.sees(&p.visibility, &p.created_by) {
             continue;
         }
-        let id = merge_tx(tx, hooks, viewer, actor, &p.id, &me.id)?;
+        let id = merge_tx_confirmed(tx, hooks, viewer, actor, &p.id, &me.id)?;
         tracing::info!(merge = %id, "accounts: your unconfirmed contact merged into 我");
         merged.push(id);
     }

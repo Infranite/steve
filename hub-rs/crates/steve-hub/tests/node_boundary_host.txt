@@ -37,6 +37,7 @@ Fs	steve-acp/src/rollout.rs	2
 Fs	steve-acp/src/state_dir.rs	1
 Fs	steve-acp/src/transcript.rs	9
 Fs	steve-auth/src/config.rs	2
+Fs	steve-channel-wire/src/server.rs	7
 Fs	steve-confine/src/control.rs	4
 Fs	steve-confine/src/lib.rs	4
 Fs	steve-confine/src/probe.rs	2

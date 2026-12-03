@@ -29,6 +29,7 @@ steve-knowledge = { path = "../steve-knowledge" }
 steve-digest = { path = "../steve-digest" }
 steve-calendar = { path = "../steve-calendar" }
 steve-github = { path = "../steve-github" }
+steve-channel-wire = { path = "../steve-channel-wire" }
 steve-channels = { path = "../steve-channels" }
 steve-mail = { path = "../steve-mail" }
 steve-vault = { path = "../steve-vault" }
@@ -102,3 +103,5 @@ syn = { version = "=2.0.119", features = ["full", "visit"] }
 steve-mail = { path = "../steve-mail", features = ["fake"] }
 steve-vault = { path = "../steve-vault" }
 steve-channels = { path = "../steve-channels", features = ["fake"] }
+steve-channel-api = { path = "../steve-channel-api" }
+steve-channel-wire = { path = "../steve-channel-wire", features = ["ws-server"] }

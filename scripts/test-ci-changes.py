@@ -111,6 +111,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "hub-rs/crates/steve-store/src/lib.rs",
             "hub-rs/crates/steve-store-sqlite/src/lib.rs",
             "hub-rs/crates/steve-node-api/src/lib.rs",
+            "hub-rs/crates/steve-channel-api/src/lib.rs",
             "hub-rs/Cargo.toml",
             "hub-rs/Cargo.lock",
         ):

@@ -16,7 +16,6 @@
 //!   strictly excluding messages at equal or later timestamps outside that burst.
 
 use serde::Serialize;
-use serde_json::Value;
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::incoming_reactions::{self as repo, UpsertReaction};
 use steve_store::{Read, W};
@@ -35,6 +34,9 @@ const MAX_EXT_ID_LEN: usize = 1024;
 pub struct IncomingReaction {
     pub actor: messages::SenderOut,
     pub emoji: String,
+    /// Structured `channel.v2` [`steve_channel_api::EmojiRef`] when persisted alongside the reaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji_ref: Option<steve_channel_api::EmojiRef>,
     pub origin: String,
     pub at: i64,
     pub time_source: String,
@@ -45,27 +47,6 @@ pub struct IncomingReaction {
 /// account and not Steve's own outgoing lifecycle echo).
 pub fn qualifies_as_handled(origin: &str) -> bool {
     matches!(origin, "manual" | "unknown")
-}
-
-/// Active visible incoming reactions on `message` for visibility `mask` (`-1` for internal full
-/// view). Visibility is applied before folding so private identities never leak across members.
-pub fn list(r: &mut impl Read, message: &str, mask: i64) -> ChannelResult<Vec<IncomingReaction>> {
-    Ok(repo::list_visible(r, message, mask)?
-        .into_iter()
-        .map(|row| IncomingReaction {
-            actor: messages::SenderOut {
-                account_id: Some(row.actor_account_id),
-                party_id: row.actor_party_id,
-                name: row.actor_name,
-                avatar: Value::Object(Default::default()),
-            },
-            emoji: row.emoji,
-            origin: row.origin,
-            at: row.at,
-            time_source: row.time_source,
-            revision: row.revision,
-        })
-        .collect())
 }
 
 /// The original message only in groups; in DMs also the same sender's earlier unanswered burst.

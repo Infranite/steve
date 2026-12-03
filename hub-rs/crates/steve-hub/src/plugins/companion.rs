@@ -178,31 +178,24 @@ fn is_allowed_socket_path(steve_home: &Path, path: &Path) -> bool {
         .any(|dir| dir == parent)
 }
 
-/// Derives and prepares a short, `0700`-protected Unix socket path guaranteed to fit within the
-/// platform's `AF_UNIX` `sun_path` ceiling (103 usable bytes on macOS).
-///
-/// Prefers `<steve_home>/run/c-<12hex>.sock`. If `<steve_home>` itself is too deep to fit under
-/// `sun_path`, falls back in order to user-private `$XDG_RUNTIME_DIR/stv`, `<TMPDIR>/stv-<euid>`,
-/// and finally `/tmp/stv-<euid>`, creating and verifying each directory via TOCTOU-free
-/// `O_DIRECTORY | O_NOFOLLOW` + `fstat` + `fchmod(0o700)`.
 #[cfg(unix)]
-pub(crate) fn allocate_unix_socket_path(
+fn allocate_prefixed_unix_socket_path(
     steve_home: &Path,
-    runner_id: &str,
-    socket_name: &str,
+    prefix: char,
+    hash_input: &str,
 ) -> std::io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let limit = max_unix_socket_bytes();
-    let key_hash = short_hex(&format!("{runner_id}\0{socket_name}"), 12);
+    let key_hash = short_hex(hash_input, 12);
     let home_hash = short_hex(&steve_home.to_string_lossy(), 6);
     let primary_dir = steve_home.join("run");
 
     let mut last_err: Option<std::io::Error> = None;
     for dir in allowed_socket_dirs(steve_home) {
         let file = if dir == primary_dir {
-            format!("c-{key_hash}.sock")
+            format!("{prefix}-{key_hash}.sock")
         } else {
-            format!("c-{home_hash}-{key_hash}.sock")
+            format!("{prefix}-{home_hash}-{key_hash}.sock")
         };
         let candidate = dir.join(file);
         if candidate.as_os_str().as_bytes().len() > limit {
@@ -216,11 +209,59 @@ pub(crate) fn allocate_unix_socket_path(
     Err(last_err.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!(
-                "no companion unix socket directory fits platform AF_UNIX limit ({limit} bytes)"
-            ),
+            format!("no unix socket directory fits platform AF_UNIX limit ({limit} bytes)"),
         )
     }))
+}
+
+/// Derives and prepares a short, `0700`-protected Unix socket path guaranteed to fit within the
+/// platform's `AF_UNIX` `sun_path` ceiling (103 usable bytes on macOS).
+///
+/// Prefers `<steve_home>/run/c-<12hex>.sock`. If `<steve_home>` itself is too deep to fit under
+/// `sun_path`, falls back in order to user-private `$XDG_RUNTIME_DIR/stv`, `<TMPDIR>/stv-<euid>`,
+/// and finally `/tmp/stv-<euid>`, creating and verifying each directory via TOCTOU-free
+/// `O_DIRECTORY | O_NOFOLLOW` + `fstat` + `fchmod(0o700)`.
+#[cfg(unix)]
+pub(crate) fn allocate_unix_socket_path(
+    steve_home: &Path,
+    runner_id: &str,
+    socket_name: &str,
+) -> std::io::Result<PathBuf> {
+    allocate_prefixed_unix_socket_path(steve_home, 'c', &format!("{runner_id}\0{socket_name}"))
+}
+
+/// Derives and prepares a short, `0700`-protected Unix socket path for a `channel.v2` provider
+/// plugin instance (`<steve_home>/run/p-<12hex>.sock`, with short user-private fallback).
+#[cfg(unix)]
+pub(crate) fn allocate_plugin_socket_path(
+    steve_home: &Path,
+    instance_id: &str,
+) -> std::io::Result<PathBuf> {
+    allocate_prefixed_unix_socket_path(steve_home, 'p', instance_id)
+}
+
+/// Validates a persisted plugin instance socket path, ensures its `0700` parent directory exists,
+/// and unlinks any stale leftover owned socket file before launching the plugin process.
+#[cfg(unix)]
+pub(crate) fn prepare_plugin_socket(
+    steve_home: &Path,
+    instance_id: &str,
+    persisted_socket: &str,
+) -> std::io::Result<PathBuf> {
+    let persisted = Path::new(persisted_socket);
+    let path = if !persisted_socket.is_empty()
+        && persisted_socket.len() <= max_unix_socket_bytes()
+        && is_allowed_socket_path(steve_home, persisted)
+        && persisted
+            .parent()
+            .is_some_and(|p| run::ensure_private_dir(p).is_ok())
+    {
+        persisted.to_path_buf()
+    } else {
+        allocate_plugin_socket_path(steve_home, instance_id)?
+    };
+    unlink_stale_socket(&path);
+    Ok(path)
 }
 
 /// Removes a stale socket file at `path` only if it is a real Unix socket owned by the current

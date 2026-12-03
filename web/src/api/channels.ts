@@ -1,4 +1,6 @@
 import type { ChannelAttachment } from "@/api/channel-content"
+import type { EmojiRef } from "@/gen/channel-v2/EmojiRef"
+import type { MessageContent } from "@/gen/channel-v2/MessageContent"
 /** Channel accounts, spaces, personas and message controls. */
 import { modReq, qs, type Proposal } from "@/api"
 import { accountsApi, type RAccount, type RConnection, type RDevice, type RDeviceStatus } from "@/api/accounts"
@@ -46,6 +48,8 @@ export type Space = {
   open_url: string | null
   /** platform id owning `open_url` (e.g. `feishu`, `slack`) */
   open_provider?: string | null
+  /** same-origin Hub-proxied space avatar URL (`/api/spaces/:id/avatar`) */
+  avatar_url?: string | null
   /** per-space `[AI]` prefix override on your own account (`null` = follow account) */
   ai_mark?: boolean | null
   /** resolved `[AI]` prefix setting for outgoing replies in this space */
@@ -56,7 +60,10 @@ export type BasisEntry = { source_type: string; source_id: string; source_label:
 export type Basis = { verdict: "pass" | "rewritten" | "drafted" | "unchecked" | "checking"; entries: BasisEntry[]; rewrites: { from: string; to: string; reason: string }[] }
 export type ChanReaction = {
   actor: { name: string; party_id: string | null; account_id?: string | null }
-  emoji: string; origin: string; at: number
+  emoji: string
+  emoji_ref?: EmojiRef | null
+  origin: string
+  at: number
 }
 export type ChanMessage = {
   attachments?: ChannelAttachment[]
@@ -70,6 +77,14 @@ export type ChanMessage = {
   open_provider?: string | null
   /** active incoming reactions on this message (#277) */
   reactions?: ChanReaction[]
+  /** structured channel.v2 three-layer content AST, when stored */
+  content_v2?: MessageContent | null
+  /** message row kind ("message" or "system_notice") */
+  kind?: "message" | "system_notice" | string | null
+  /** unix ms of the latest edit, when edited */
+  edited_at?: number | null
+  /** unix ms of recall/deletion, when deleted */
+  deleted_at?: number | null
 }
 export type SpaceDetail = Space & { recent: ChanMessage[] }
 export type Reveal = { name: boolean; role: boolean; ai: boolean; steve: boolean; owner: boolean }

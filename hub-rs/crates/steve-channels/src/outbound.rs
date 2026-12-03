@@ -2108,7 +2108,10 @@ impl Outbox {
 
 impl SendAttempt<'_> {
     fn cap(&self) -> Option<&'static str> {
-        (self.prepared.mode == Mode::Own).then_some(spaces::SEND_AS_USER_CAP)
+        match self.prepared.mode {
+            Mode::Own => Some(spaces::SEND_AS_USER_CAP),
+            Mode::Bot => Some(spaces::SEND_CAP),
+        }
     }
 
     async fn review_retry(&self) -> ChannelResult<Option<SendOutcome>> {
@@ -2678,77 +2681,179 @@ impl Outbox {
         ch: &Channels,
         req: &OutRequest,
         prepared: &PreparedDelivery,
-        mut text: String,
+        text: String,
     ) -> ChannelResult<CheckedDelivery> {
-        let t = &req.target;
-        let cx = &prepared.cx;
-        let audience = &prepared.audience;
-        let knowledge = &prepared.knowledge;
-        let original_text = text.clone();
-        // 1. disclosure (and the rewrites)
-        let later = prepared.later;
-        let now_cx = if later {
-            CheckCx {
-                skip_model: true,
-                ..cx.clone()
-            }
-        } else {
-            cx.clone()
-        };
-        let mut res = b1::check(ch.modules(), &now_cx, &audience, &text, &knowledge).await;
-        let mut rewrites: Vec<Rewrite> = Vec::new();
-        // a text that waits for the owner whatever the check says is not rewritten: they see the original
-        // with the parts marked, and the card offers the rewrite. A rewrite may only delete; one left empty means
-        // there is nothing to say (recorded); one that leaves only hedges is not used: the original
-        // stays flagged and waits for the owner
-        if res.verdict == Verdict::Leak
-            && !later
-            && req.generation.is_some()
-            && !disclosure::not_run(&res)
-            && !prepared.will_draft
-        {
-            for _ in 0..MAX_REWRITES {
-                let Some(judged) = rewrite_once(ch, &audience, &text, &res).await else {
-                    break;
-                };
-                let new = match judged {
-                    disclosure::Rewrite::Kept(t) => t,
-                    disclosure::Rewrite::Added => break,
-                    disclosure::Rewrite::Hollow(_) => {
-                        tracing::info!(space = t.space_id, "a rewrite left only hedges: not used");
-                        break;
-                    }
-                    disclosure::Rewrite::Empty => {
-                        tracing::info!(space = t.space_id, "not said: {BY_NOTHING_LEFT}");
-                        let detail = SkipDetail::disclosure_nothing_left(
-                            audience,
-                            prepared.p.space.people(),
-                            &res,
-                            &original_text,
-                            t.source_message_id.clone(),
-                        );
-                        note_empty_delivery(ch, req, &res, &detail).await?;
-                        return Ok(CheckedDelivery::Skipped(res, detail));
-                    }
-                };
-                rewrites.push(Rewrite {
-                    from: text.clone(),
-                    to: new.clone(),
-                    reason: reasons(&res),
-                });
-                text = new;
-                res = b1::check(ch.modules(), &cx, &audience, &text, &knowledge).await;
-                if res.verdict != Verdict::Leak || disclosure::not_run(&res) {
+        check_delivery_text_inner(ch, req, prepared, text).await
+    }
+}
+
+async fn check_delivery_text_inner(
+    ch: &Channels,
+    req: &OutRequest,
+    prepared: &PreparedDelivery,
+    mut text: String,
+) -> ChannelResult<CheckedDelivery> {
+    let t = &req.target;
+    let cx = &prepared.cx;
+    let audience = &prepared.audience;
+    let knowledge = &prepared.knowledge;
+    let original_text = text.clone();
+    // 1. disclosure (and the rewrites)
+    let later = prepared.later;
+    let now_cx = if later {
+        CheckCx {
+            skip_model: true,
+            ..cx.clone()
+        }
+    } else {
+        cx.clone()
+    };
+    let mut res = b1::check(ch.modules(), &now_cx, &audience, &text, &knowledge).await;
+    let mut rewrites: Vec<Rewrite> = Vec::new();
+    // a text that waits for the owner whatever the check says is not rewritten: they see the original
+    // with the parts marked, and the card offers the rewrite. A rewrite may only delete; one left empty means
+    // there is nothing to say (recorded); one that leaves only hedges is not used: the original
+    // stays flagged and waits for the owner
+    if res.verdict == Verdict::Leak
+        && !later
+        && req.generation.is_some()
+        && !disclosure::not_run(&res)
+        && !prepared.will_draft
+    {
+        for _ in 0..MAX_REWRITES {
+            let Some(judged) = rewrite_once(ch, &audience, &text, &res).await else {
+                break;
+            };
+            let new = match judged {
+                disclosure::Rewrite::Kept(t) => t,
+                disclosure::Rewrite::Added => break,
+                disclosure::Rewrite::Hollow(_) => {
+                    tracing::info!(space = t.space_id, "a rewrite left only hedges: not used");
                     break;
                 }
+                disclosure::Rewrite::Empty => {
+                    tracing::info!(space = t.space_id, "not said: {BY_NOTHING_LEFT}");
+                    let detail = SkipDetail::disclosure_nothing_left(
+                        audience,
+                        prepared.p.space.people(),
+                        &res,
+                        &original_text,
+                        t.source_message_id.clone(),
+                    );
+                    note_empty_delivery(ch, req, &res, &detail).await?;
+                    return Ok(CheckedDelivery::Skipped(res, detail));
+                }
+            };
+            rewrites.push(Rewrite {
+                from: text.clone(),
+                to: new.clone(),
+                reason: reasons(&res),
+            });
+            text = new;
+            res = b1::check(ch.modules(), &cx, &audience, &text, &knowledge).await;
+            if res.verdict != Verdict::Leak || disclosure::not_run(&res) {
+                break;
             }
         }
-        Ok(CheckedDelivery::Ready {
-            text,
-            res,
-            rewrites,
-        })
     }
+    Ok(CheckedDelivery::Ready {
+        text,
+        res,
+        rewrites,
+    })
+}
+
+/// Outcome of running the full B1 Disclosure + authorization preflight before closing an open
+/// Bot live turn with final reply text.
+pub(crate) enum LiveTurnDisclosure {
+    Pass {
+        text: String,
+        basis: NewBasis,
+        show_ai_mark: bool,
+        signature: Option<String>,
+    },
+    HoldAsDraft,
+    Skipped(SkipDetail),
+}
+
+/// Runs the exact same preparation, authorization, and B1 Disclosure check (+ rewrite loop) as
+/// [`Outbox::deliver`] before a Bot live turn may close with user-facing final markdown.
+/// Any non-`Pass` verdict or approval requirement returns [`LiveTurnDisclosure::HoldAsDraft`] so
+/// the caller freezes the live card as `Blocked` and hands off to [`Outbox`] for draft review.
+pub(crate) async fn check_bot_live_turn_disclosure(
+    ch: &Channels,
+    req: &OutRequest,
+) -> ChannelResult<LiveTurnDisclosure> {
+    let mut text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Ok(LiveTurnDisclosure::HoldAsDraft);
+    }
+    if text.chars().count() > TEXT_MAX {
+        text = text.chars().take(TEXT_MAX).collect();
+    }
+    let prepared = match prepare_delivery(ch, req, ch.now())? {
+        Ok(p) => p,
+        Err(detail) => return Ok(LiveTurnDisclosure::Skipped(detail)),
+    };
+    if prepared.p.mode != Mode::Bot || prepared.will_draft || prepared.approve {
+        return Ok(LiveTurnDisclosure::HoldAsDraft);
+    }
+    // Check space mute / flow / rules consistency with `verify` for `Auth::Rule`.
+    if let Auth::Rule { .. } = &req.auth {
+        let muted_or_flow = ch.store().read(|r| -> ChannelResult<bool> {
+            let set = spaces::settings(r, &req.target.space_id)?;
+            Ok(set.muted || set.flow_id.is_some())
+        })?;
+        if muted_or_flow {
+            return Ok(LiveTurnDisclosure::HoldAsDraft);
+        }
+    }
+    let (checked_text, res, rewrites) =
+        match check_delivery_text_inner(ch, req, &prepared, text).await? {
+            CheckedDelivery::Skipped(_, detail) => return Ok(LiveTurnDisclosure::Skipped(detail)),
+            CheckedDelivery::Ready {
+                text,
+                res,
+                rewrites,
+            } => (text, res, rewrites),
+        };
+    if res.verdict != Verdict::Pass {
+        return Ok(LiveTurnDisclosure::HoldAsDraft);
+    }
+    let verdict = verdict_code(&res, !rewrites.is_empty());
+    let (show_ai_mark, signature) = ch
+        .store()
+        .read(|r| -> ChannelResult<(bool, Option<String>)> {
+            let set = spaces::settings(r, &req.target.space_id)?;
+            let mark = match set.ai_mark {
+                Some(b) => b,
+                None => spaces::channel_settings(r, &req.target.ws, &req.target.connection_id)?
+                    .is_some_and(|c| c.ai_mark),
+            };
+            let sig = prepared
+                .p
+                .persona
+                .as_ref()
+                .map(|p| p.name.clone())
+                .filter(|s| !s.trim().is_empty());
+            Ok((mark, sig))
+        })
+        .unwrap_or((false, None));
+    Ok(LiveTurnDisclosure::Pass {
+        text: checked_text,
+        basis: NewBasis {
+            ws: req.target.ws.clone(),
+            message_id: String::new(),
+            entries: res.entries,
+            rewrites,
+            verdict: verdict.into(),
+            answer_model: prepared.draft_model,
+            check_model: res.check_model,
+            spans: Vec::new(),
+        },
+        show_ai_mark,
+        signature,
+    })
 }
 
 impl DeliveryWrite<'_> {
@@ -2949,8 +3054,18 @@ impl Outbox {
         &self.link
     }
 
+    /// Binds the shared live `channel.v2` [`crate::drivers::DriverRegistry`] onto all registered
+    /// [`ActAsUser`] senders so delegated-user (`Mode::Own`) outbound writes reuse the live session's
+    /// runtime-gated [`crate::drivers::BoundDriver`].
+    pub fn bind_drivers(&self, drivers: &crate::drivers::DriverRegistry) {
+        for a in self.as_user.values() {
+            a.bind_drivers(drivers);
+        }
+    }
+
     fn bind(&self, ch: &Channels) {
         self.link.bind_clock(ch.modules().clock.clone());
+        self.bind_drivers(ch.drivers());
     }
 
     /// [`Outbound::deliver`] with the check result (for `steve_reply_source`'s answer).
@@ -3883,6 +3998,12 @@ impl Outbox {
             return Ok(None);
         }
         let found = ch.store().read(|r| -> ChannelResult<_> {
+            // Items bound to a `channel.v2` task-channel binding (`LiveTurn` or `ThreadAppend`)
+            // have their single terminal delivery owned by `channels.proactive_outbox` /
+            // `thread_append`; never emit a duplicate completion notification or stray draft here.
+            if steve_store::channel_task_bindings::get(r, &item.workspace_id, &item.id)?.is_some() {
+                return Ok(None);
+            }
             let Some(msg) = source_message(r, &item.workspace_id, &item.id)? else {
                 return Ok(None);
             };

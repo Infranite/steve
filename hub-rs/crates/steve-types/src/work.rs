@@ -251,6 +251,10 @@ pub enum WorkLiveEvent {
     SteveThinking {
         on: bool,
         ws: WorkspaceId,
+        /// Optional conversation space (`None` = main web thread; `Some("chan:...")` = channel conversation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        space: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         phase: Option<String>,
@@ -264,6 +268,9 @@ pub enum WorkLiveEvent {
     #[serde(rename = "steve.draft")]
     SteveDraft {
         ws: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        space: Option<String>,
         mid: MessageId,
         thought: String,
         text: String,
@@ -271,6 +278,9 @@ pub enum WorkLiveEvent {
     #[serde(rename = "steve.tool")]
     SteveTool {
         ws: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        space: Option<String>,
         mid: MessageId,
         run: String,
         name: String,
@@ -307,6 +317,9 @@ pub enum WorkLiveEvent {
     #[serde(rename = "steve.progress")]
     SteveProgress {
         ws: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        space: Option<String>,
         mid: MessageId,
         run: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +366,18 @@ impl WorkLiveEvent {
             Self::SteveDraft { .. } => "steve.draft",
             Self::SteveTool { .. } => "steve.tool",
             Self::SteveProgress { .. } => "steve.progress",
+        }
+    }
+
+    /// Conversation space scoped to this live event (`None` = main web thread, `Some("chan:...")`
+    /// = guest channel conversation).
+    pub fn space(&self) -> Option<&str> {
+        match self {
+            Self::Event { .. } => None,
+            Self::SteveThinking { space, .. }
+            | Self::SteveDraft { space, .. }
+            | Self::SteveTool { space, .. }
+            | Self::SteveProgress { space, .. } => space.as_deref(),
         }
     }
 }

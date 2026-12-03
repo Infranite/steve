@@ -1,6 +1,6 @@
 import { notices, useShellSelector, useShellStore, useNotices } from "@/store"
 import { onViewKind, table } from "@/data/sync"
-import { useChatLive } from "@/data/live"
+import { useChatLive, useSpaceLive } from "@/data/live"
 import { getItems, getItem, type Item } from "@/store"
 import { useWorkSummary } from "@/running-pill"
 /* Chat page, second pass (ST-6): what Steve did for each message, folded like an agent transcript; notifications and a
@@ -9,7 +9,7 @@ import { useWorkSummary } from "@/running-pill"
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { itemDisplayStatus } from "@/store"
 import { cn } from "cn"
-import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, SendIcon, SlidersHorizontalIcon, XIcon } from "lucide-react"
+import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import { type TrailItem } from "@/components/work-trail"
 import { SILENCE_HINT_THRESHOLD_S, recoveredCalls } from "@/thread/chat-progress"
@@ -186,17 +186,12 @@ const PHASE_STAGE: Record<string, ThreadResearchStage> = {
   config: "calling_tool",
   item: "calling_tool",
 }
-export function LiveSteps({ memory }: { memory: ProcessMemory }) {
-  const l = useChatLive((s) => s.live), t = useT()
-  const mid = useChatLive((s) => s.draft?.mid)
-  const t0 = useChatLive((s) => s.draft?.t0)
-  const thinkingStartedAt = useChatLive((s) => s.thinkingStartedAt)
-  const thinkingAt = useChatLive((s) => s.thinkingAt)
-  const thinkingStage = useChatLive((s) => s.thinkingStage)
-  const thought = useChatLive((s) => (l?.thoughts?.length ? "" : s.draft?.thought))
-  const reply = useChatLive((s) => !!s.draft?.text)
-  const phase = useChatLive((s) => s.draft?.text ? "reply" : s.live ? "research" : s.phase || "start")
-  const rawPhase = useChatLive((s) => s.phase)
+function LiveStepsView({ l, mid, t0, thinkingStartedAt, thinkingAt, thinkingStage, thought, reply, phase, rawPhase, memory, action }: {
+  l: ReturnType<typeof useChatLive<import("@/thread/chat-progress").LiveRun | null>>
+  mid?: string; t0?: number; thinkingStartedAt?: number; thinkingAt?: number; thinkingStage?: ThreadResearchStage
+  thought?: string; reply: boolean; phase: string; rawPhase: string; memory: ProcessMemory; action?: ReactNode
+}) {
+  const t = useT()
   const down = useShellSelector(() => st.down)
   useShellSelector(() => st.bots.steve)
   const items = useMemo<TrailItem[]>(() => {
@@ -207,23 +202,70 @@ export function LiveSteps({ memory }: { memory: ProcessMemory }) {
     return out
   }, [l, thought, reply, t0, t])
   const kind = down ? undefined : l?.now?.kind
-  const action = kind && Object.hasOwn(ACTIVE_KIND, kind) ? ACTIVE_KIND[kind as keyof typeof ACTIVE_KIND] : undefined
+  const actionKind = kind && Object.hasOwn(ACTIVE_KIND, kind) ? ACTIVE_KIND[kind as keyof typeof ACTIVE_KIND] : undefined
   const stage = l?.stage ?? thinkingStage ?? (rawPhase && Object.hasOwn(PHASE_STAGE, rawPhase) ? PHASE_STAGE[rawPhase] : undefined)
   const label = down ? t("thread:progress.unavailable")
     : reply ? t("pages:chat.doing.reply")
-    : action ? t(`thread:progress.action.${action}`)
+    : actionKind ? t(`thread:progress.action.${actionKind}`)
     : stage ? t(`thread:progress.stage.${stage}`)
     : t("thread:thinking.working")
   const process = useProcess(memory, l ? "run:" + l.run : mid && t0 != null ? draftKeyOf(mid, t0) : "starting")
   const totalStartedAt = !down ? (l?.startedAt ?? thinkingStartedAt ?? t0) : undefined
   const lastActivity = !down ? maxDefined(l?.at, thinkingAt) : undefined
   const planEntries = l?.plan ?? []
-  return <div className="w-full min-w-0 self-start" data-live-steps={phase} data-research-live={l?.run}>
-    <ChatThinking items={items} label={`${(st.bots.steve ? botName("steve") : "Steve")} · ${label}`}
-      summary={l ? liveCountsSummary(l, t) : undefined}
-      pinned={planEntries.length > 0 ? <PinnedPlan entries={planEntries} /> : undefined}
-      startedAt={totalStartedAt} lastActivity={lastActivity} silenceThresholdSeconds={SILENCE_HINT_THRESHOLD_S}
-      {...process} headerAttrs={{ "data-steps-toggle": "" }} />
+  return <div className="flex w-full min-w-0 items-start gap-2 self-start" data-live-steps={phase} data-research-live={l?.run}>
+    <div className="min-w-0 flex-1">
+      <ChatThinking items={items} label={`${(st.bots.steve ? botName("steve") : "Steve")} · ${label}`}
+        summary={l ? liveCountsSummary(l, t) : undefined}
+        pinned={planEntries.length > 0 ? <PinnedPlan entries={planEntries} /> : undefined}
+        startedAt={totalStartedAt} lastActivity={lastActivity} silenceThresholdSeconds={SILENCE_HINT_THRESHOLD_S}
+        {...process} headerAttrs={{ "data-steps-toggle": "" }} />
+    </div>
+    {action}
+  </div>
+}
+
+export function LiveSteps({ memory }: { memory: ProcessMemory }) {
+  const l = useChatLive((s) => s.live)
+  const mid = useChatLive((s) => s.draft?.mid)
+  const t0 = useChatLive((s) => s.draft?.t0)
+  const thinkingStartedAt = useChatLive((s) => s.thinkingStartedAt)
+  const thinkingAt = useChatLive((s) => s.thinkingAt)
+  const thinkingStage = useChatLive((s) => s.thinkingStage)
+  const thought = useChatLive((s) => (l?.thoughts?.length ? "" : s.draft?.thought))
+  const reply = useChatLive((s) => !!s.draft?.text)
+  const phase = useChatLive((s) => s.draft?.text ? "reply" : s.live ? "research" : s.phase || "start")
+  const rawPhase = useChatLive((s) => s.phase)
+  return <LiveStepsView l={l} mid={mid} t0={t0} thinkingStartedAt={thinkingStartedAt} thinkingAt={thinkingAt}
+    thinkingStage={thinkingStage} thought={thought} reply={reply} phase={phase} rawPhase={rawPhase} memory={memory} />
+}
+
+/** Real-time thinking / tool-call progress for an IM channel conversation (`chan:<space_id>`). */
+export function SpaceLiveSteps({ space, memory, onStop, stopping }: {
+  space: string; memory: ProcessMemory; onStop?: () => void; stopping?: boolean
+}) {
+  const t = useT()
+  const active = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
+  const l = useSpaceLive(space, (s) => s.live)
+  const mid = useSpaceLive(space, (s) => s.draft?.mid)
+  const t0 = useSpaceLive(space, (s) => s.draft?.t0)
+  const thinkingStartedAt = useSpaceLive(space, (s) => s.thinkingStartedAt)
+  const thinkingAt = useSpaceLive(space, (s) => s.thinkingAt)
+  const thinkingStage = useSpaceLive(space, (s) => s.thinkingStage)
+  const thought = useSpaceLive(space, (s) => (l?.thoughts?.length ? "" : s.draft?.thought))
+  const draftText = useSpaceLive(space, (s) => s.draft?.text ?? "")
+  const reply = !!draftText
+  const phase = useSpaceLive(space, (s) => s.draft?.text ? "reply" : s.live ? "research" : s.phase || "start")
+  const rawPhase = useSpaceLive(space, (s) => s.phase)
+  if (!active) return null
+  return <div className="mt-4 flex w-full min-w-0 max-w-[682px] flex-col gap-2 pl-[42px]" data-im-live-steps={space}>
+    <LiveStepsView l={l} mid={mid} t0={t0} thinkingStartedAt={thinkingStartedAt} thinkingAt={thinkingAt}
+      thinkingStage={thinkingStage} thought={thought} reply={reply} phase={phase} rawPhase={rawPhase} memory={memory}
+      action={onStop ? <Button type="button" size="xs" variant="ghost" disabled={stopping} onClick={onStop} className="mt-0.5 shrink-0 gap-1 text-muted-foreground hover:text-destructive" data-im-live-stop>
+        <SquareIcon className="size-3 fill-current" />
+        <span>{t("channels:body.stopLive")}</span>
+      </Button> : undefined} />
+    {draftText && <div className="min-w-0 max-w-[min(640px,100%)] whitespace-pre-wrap break-words rounded-2xl rounded-tl-md bg-card px-3.5 py-2 type-body shadow-[var(--lift)]" data-im-live-draft>{draftText}</div>}
   </div>
 }
 

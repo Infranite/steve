@@ -202,3 +202,117 @@ pub fn touch_first_watched_row(store: &Store, tables: &[&str]) -> Result<usize> 
         Ok(0)
     })
 }
+
+/// Replaces `connections.caps` for a connection in tests without exposing raw SQL outside Store.
+pub fn set_connection_caps(store: &Store, conn_id: &str, caps: &[&str]) -> Result<()> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    let caps_json = serde_json::to_string(caps)?;
+    store.write(|w| {
+        w.exec(
+            Query::update()
+                .table("connections")
+                .value("caps", caps_json)
+                .and_where(Expr::col("id").eq(conn_id)),
+        )?;
+        Ok(())
+    })
+}
+
+/// Seeds a `spaces` row (and optional `space_identities` row) with explicit IDs/ownership for tests.
+#[allow(clippy::too_many_arguments)]
+pub fn seed_space_with_identity(
+    store: &Store,
+    id: &str,
+    ws: &str,
+    system_id: &str,
+    conn_id: Option<&str>,
+    kind: &str,
+    external_id: &str,
+    name: &str,
+    member_count: i64,
+    verified_conn: Option<&str>,
+    verified_at: Option<i64>,
+    identity_conn: Option<&str>,
+    identity_owner_user: Option<&str>,
+) -> Result<()> {
+    use sea_query::Query;
+
+    store.write(|w| {
+        w.exec(
+            Query::insert()
+                .into_table("spaces")
+                .columns([
+                    "id",
+                    "workspace_id",
+                    "system_id",
+                    "connection_id",
+                    "kind",
+                    "external_id",
+                    "name",
+                    "member_count",
+                    "has_external",
+                    "status",
+                    "membership_verified_conn",
+                    "membership_verified_at",
+                    "created",
+                    "updated",
+                ])
+                .values_panic([
+                    id.into(),
+                    ws.into(),
+                    system_id.into(),
+                    conn_id.into(),
+                    kind.into(),
+                    external_id.into(),
+                    name.into(),
+                    member_count.into(),
+                    0i64.into(),
+                    "active".into(),
+                    verified_conn.into(),
+                    verified_at.into(),
+                    1i64.into(),
+                    1i64.into(),
+                ]),
+        )?;
+        if let Some(iconn) = identity_conn {
+            w.exec(
+                Query::insert()
+                    .into_table("space_identities")
+                    .columns([
+                        "space_id",
+                        "workspace_id",
+                        "connection_id",
+                        "ordinal",
+                        "owner_user",
+                        "joined",
+                    ])
+                    .values_panic([
+                        id.into(),
+                        ws.into(),
+                        iconn.into(),
+                        0i64.into(),
+                        identity_owner_user.into(),
+                        1i64.into(),
+                    ]),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Counts `chan_messages` rows matching `external_id` for test assertions.
+pub fn count_messages_by_external_id(store: &Store, external_id: &str) -> Result<i64> {
+    use sea_query::{Expr, ExprTrait, Func, Query};
+
+    store.read(|r| {
+        Ok(r.one(
+            Query::select()
+                .expr(Func::count(Expr::col("id")))
+                .from("chan_messages")
+                .and_where(Expr::col("external_id").eq(external_id)),
+            |row| row.get(0),
+        )?
+        .unwrap_or_default())
+    })
+}

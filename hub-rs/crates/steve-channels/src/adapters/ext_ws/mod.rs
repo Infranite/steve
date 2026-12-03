@@ -1,29 +1,28 @@
-//! The external channel (`ext_ws`): a messaging system bridged by a separate channel service,
-//! which the Hub dials over a WebSocket and talks to in the protocol of [`protocol`]. The service
-//! runs on its own (on your machine or LAN, with its own sign-in at the messaging system); a crash
-//! or a disconnect of it never affects the Hub.
+//! The external channel (`ext_ws`): a messaging system or connector bridged by a separate
+//! `channel.v2` plugin or remote gateway spoken to via [`steve_channel_wire::WireChannelDriver`].
 //!
-//! A connection is explicitly self (`ext_ws`, `Mode::Own`) or bot (`ext_ws.bot`, `Mode::Bot`).
-//! You enter the service's URL, access token and optional certificate pin. Both share the changes
-//! feed and stable delivery receipts; only self registers ActAsUser, while bot uses ChannelAdapter.
-//! The service declares the same identity in hello and me.get (protocol §15).
+//! Two transports share the exact same `channel.v2` contract:
+//! - Local Hub-supervised plugins over a `0600` Unix Domain Socket (NDJSON JSON-RPC 2.0 + `SMV2`
+//!   binary media side-channel), connected in-process by `steve-hub::plugins`.
+//! - Remote self-hosted gateways over WebSocket (`wss://` with webpki or leaf certificate pin, or
+//!   literal loopback `ws://`) + same-origin HTTP `/v2/media`, connected via credential form.
 //!
-//! - [`ExtWs`]: the provider and the views of the channel side;
-//! - [`ExtWsHook`]: the feed of each receiving connection;
-//! - [`decl`]: the side's declaration.
+//! A connection is explicitly self (`ext_ws`, `Mode::Own` / `AccountMode::DelegatedUser`) or bot
+//! (`ext_ws.bot`, `Mode::Bot` / `AccountMode::Bot`). Only self registers [`ActAsUser`]; bot uses
+//! [`ChannelAdapter`]. Both share [`ExtWsHook`] (`v2_session`), media, history, profiles, and
+//! non-IM coexisting profiles (`calendar.v1`, `workspace_ops.v1`).
 
-pub mod endpoint;
 mod feed;
-pub mod protocol;
 mod provider;
-pub mod session;
 pub mod wire;
 
 pub use feed::{CURSOR, ExtWsHook};
 pub use provider::{
-    ExtWs, ME, Me, PIN, PLUGIN_ID, REALM, REVOKE_HINT, SUPPORTS_REVOKE, TOKEN, URL,
+    CHANNEL_MESSAGING, ExtWs, ME, PIN, PLATFORM, PLUGIN_ID, REALM, REVOKE_HINT, SOCK,
+    SUPPORTS_REVOKE, TOKEN, URL,
 };
-pub use session::Timing;
+pub(crate) use provider::{WRITE_POLICY, WRITE_POLICY_AT, write_policy_name};
+pub use steve_channel_wire::WireTiming as Timing;
 
 use crate::channel::ChannelFeatures;
 use crate::ext::{ChannelDecl, MessageIds, Mode, Receive, StartMethod};
@@ -37,10 +36,7 @@ pub const SYSTEM: &str = "ext_ws";
 /// The system's label.
 pub const SYSTEM_LABEL: &str = "其他聊天工具";
 
-/// You, through a channel service: a long connection the Hub keeps open while `msg.receive` is
-/// on; sends, replies in threads, reacts and recalls as you (a service that lacks one of them
-/// answers `Unsupported` locally); messages carry a delivery id and maybe a platform id; made from
-/// the credential form.
+/// You, through a `channel.v2` plugin or gateway (`AccountMode::DelegatedUser`).
 pub fn decl() -> ChannelDecl {
     ChannelDecl::new(ADAPTER)
         .handle_system(SYSTEM)
@@ -58,7 +54,8 @@ pub fn decl() -> ChannelDecl {
         .start(StartMethod::Form)
 }
 
-/// A bot through the same service protocol; selected explicitly at connect time.
+/// A bot through the same `channel.v2` contract (`AccountMode::Bot`); selected explicitly at
+/// connect time.
 pub fn bot_decl() -> ChannelDecl {
     ChannelDecl::new(BOT_ADAPTER)
         .handle_system(SYSTEM)
@@ -87,6 +84,7 @@ mod tests {
         let side = ChannelSide::new(decl(), ext.clone())
             .act_as_user(ext.clone())
             .media(ext.clone())
+            .connector(ext.clone())
             .history(ext.clone())
             .profiles(ext);
         assert_eq!(side.check(), Ok(()));

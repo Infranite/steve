@@ -110,6 +110,7 @@ async fn an_explicit_target_supplements_the_item() {
                 steve_types::WorkLiveEvent::SteveThinking {
                     on: true,
                     ws,
+                    space: None,
                     phase: Some(phase),
                     started_at: Some(_),
                     at: Some(_),
@@ -154,6 +155,7 @@ async fn chat_is_answered_with_history_and_can_be_promoted() {
                         let value: String = WS.into();
                         steve_types::WorkspaceId::from(value)
                     },
+                    space: None,
                     mid: {
                         let value: String = ms[0].id.clone();
                         steve_types::MessageId::from(value)

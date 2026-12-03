@@ -20,8 +20,8 @@ pub const KIND_DRIVER: &str = "driver";
 pub const KIND_THEME: &str = "theme";
 
 /// Single integer protocol versions supported by this Hub per kind.
-/// Provider wire protocol advances to `2` when the Hub cuts over to `channel.v2` over Unix sockets.
-pub const PROVIDER_PROTOCOL: u32 = 1;
+/// Provider plugins speak `channel.v2` over Hub-allocated `0600` Unix Domain Sockets (`protocol: 2`).
+pub const PROVIDER_PROTOCOL: u32 = 2;
 pub const DRIVER_PROTOCOL: u32 = 1;
 pub const THEME_PROTOCOL: u32 = 1;
 
@@ -887,7 +887,7 @@ mod tests {
                 "versions": [{
                     "version": "0.2.0",
                     "released_at": 1796140800000u64,
-                    "protocol": 1,
+                    "protocol": PROVIDER_PROTOCOL,
                     "min_hub": "0.8.0",
                     "entry": "bin/echo",
                     "changelog": {"en": "Second release", "zh-CN": "第二个版本"},
@@ -937,21 +937,21 @@ mod tests {
         v["plugins"][0]["versions"] = serde_json::json!([
             {
                 "version": "0.3.0",
-                "protocol": 2,
+                "protocol": PROVIDER_PROTOCOL + 1,
                 "min_hub": "0.9.0",
                 "entry": "bin/echo",
                 "artifacts": {"aarch64-apple-darwin": {"url": "echo-0.3.0.tar.gz", "sha256": "2".repeat(64)}}
             },
             {
                 "version": "0.2.0",
-                "protocol": 1,
+                "protocol": PROVIDER_PROTOCOL,
                 "min_hub": "0.8.0",
                 "entry": "bin/echo",
                 "artifacts": {"aarch64-apple-darwin": {"url": "echo-0.2.0.tar.gz", "sha256": "1".repeat(64)}}
             },
             {
                 "version": "0.1.0",
-                "protocol": 1,
+                "protocol": PROVIDER_PROTOCOL,
                 "min_hub": "0.7.0",
                 "entry": "bin/echo",
                 "artifacts": {"aarch64-apple-darwin": {"url": "echo-0.1.0.tar.gz", "sha256": "0".repeat(64)}}
@@ -968,6 +968,13 @@ mod tests {
         let h06 = semver::Version::parse("0.6.0").unwrap();
         assert!(p.compatible_version(Some(&h06)).is_none());
         assert_eq!(p.unsupported(Some(&h06)), Some("protocol"));
+
+        // Legacy protocol: 1 provider plugins are rejected fail-closed after channel.v2 cutover.
+        let mut legacy = sample();
+        legacy["plugins"][0]["versions"][0]["protocol"] = 1.into();
+        let legacy_p = &parsed(&legacy).unwrap().plugins[0];
+        assert!(legacy_p.compatible_version(None).is_none());
+        assert_eq!(legacy_p.unsupported(None), Some("protocol"));
     }
 
     #[test]
@@ -1011,6 +1018,7 @@ mod tests {
         drv["plugins"][0]["kind"] = "driver".into();
         drv["plugins"][0]["platform"] = serde_json::Value::Null;
         drv["plugins"][0]["identities"] = serde_json::json!([]);
+        drv["plugins"][0]["versions"][0]["protocol"] = 1.into();
         let d = &parsed(&drv).unwrap().plugins[0];
         assert!(!d.runs());
         assert!(d.is_executable());
@@ -1021,6 +1029,7 @@ mod tests {
         th["plugins"][0]["kind"] = "theme".into();
         th["plugins"][0]["platform"] = serde_json::Value::Null;
         th["plugins"][0]["identities"] = serde_json::json!([]);
+        th["plugins"][0]["versions"][0]["protocol"] = 1.into();
         th["plugins"][0]["versions"][0]["entry"] = "theme.json".into();
         th["plugins"][0]["versions"][0]["artifacts"] =
             serde_json::json!({"any": {"url": "ocean.tar.gz", "sha256": "1".repeat(64)}});

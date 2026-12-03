@@ -3,18 +3,105 @@
  * notes for settings that are on but do not apply here. Generic: nothing here knows a provider. */
 import type { ReactNode } from "react"
 import { cn } from "cn"
-import { BanIcon, BellOffIcon, CheckIcon, EllipsisIcon, InfoIcon, TriangleAlertIcon, UsersIcon } from "lucide-react"
+import { BanIcon, BellOffIcon, BotIcon, CheckIcon, EllipsisIcon, InfoIcon, TriangleAlertIcon } from "lucide-react"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { partyActor } from "@/actor"
+import { Avatar } from "@/components/ui/avatar"
+import { avatarSrc, partyActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { ATTENTION, SPACE_KIND, attentionOf, isDm, spaceTitle, type Attention, type ChannelAccount, type Conflict, type Space } from "@/api/channels"
+import type { ConvBadge } from "@/api/conversations"
+import { resolveSpaceAvatar } from "@/channels/space-avatar"
+import { st } from "@/store"
 import { t, useT } from "@/i18n"
 
-/** group: a group icon; DM: the other party's avatar; your chat with yourself: your own avatar */
+/** group: group photo or initials on stable color; DM: counterpart photo/avatar or initials; self chat: your own avatar */
 export function SpaceAvatar({ s, size = 32 }: { s: Space; size?: number }) {
-  if (s.self_chat || s.kind === "self_dm") return <ActorAvatar actorId="me" size={size} />
-  if (isDm(s)) return <ActorAvatar actor={partyActor({ id: s.counterpart?.party_id, name: s.counterpart?.name || spaceTitle(s), contactKind: s.counterpart?.is_bot ? "bot" : undefined, avatar: s.counterpart?.avatar })} size={size} />
-  return <span className={cn("inline-flex shrink-0 items-center justify-center bg-muted text-muted-foreground", size >= 48 ? "rounded-xl" : "rounded-lg")} style={{ width: size, height: size }} aria-hidden><UsersIcon style={{ width: size * 0.5, height: size * 0.5 }} strokeWidth={1.5} /></span>
+  const res = resolveSpaceAvatar({
+    id: s.id,
+    kind: s.kind,
+    dm: isDm(s),
+    self_chat: s.self_chat,
+    name: spaceTitle(s),
+    avatar_url: s.avatar_url,
+    counterpart: s.counterpart,
+  })
+  if (res.kind === "me") return <ActorAvatar actorId="me" size={size} />
+  if (res.kind === "dm") {
+    if (res.isBot && res.src) {
+      return <Avatar name={res.name} src={res.src} seed={res.seed} size={size} shape="circle" aria-label="" className="shrink-0" />
+    }
+    return <ActorAvatar actor={partyActor({ id: res.partyId, name: res.name, contactKind: res.isBot ? "bot" : undefined, avatar: res.avatar })} size={size} />
+  }
+  return <Avatar name={res.name} src={res.src} seed={res.seed} size={size} shape="square" aria-label="" className="shrink-0" />
+}
+
+/** Decorative conversation avatar for IM sidebar rows and chat headers (real photo with initials fallback on error). */
+export function ConversationAvatar({
+  b,
+  size = 36,
+  className,
+  head = false,
+}: {
+  b: Pick<ConvBadge, "space" | "space_id" | "name" | "kind" | "dm" | "self_chat" | "avatar_url" | "counterpart">
+  size?: number
+  className?: string
+  head?: boolean
+}) {
+  const me = st.me
+  const res = resolveSpaceAvatar({
+    space: b.space,
+    space_id: b.space_id,
+    kind: b.kind,
+    dm: b.dm,
+    self_chat: b.self_chat,
+    name: b.name,
+    avatar_url: b.avatar_url,
+    counterpart: b.counterpart,
+  })
+  const marker = head ? { "data-im-head-avatar": "" } : { "data-conversation-avatar": "" }
+  if (res.kind === "me") {
+    const meName = me?.name || res.name
+    const meSeed = me?.avatar?.seed || me?.party_id || me?.user_id || res.seed
+    return (
+      <Avatar
+        name={meName}
+        src={avatarSrc(me?.avatar)}
+        seed={meSeed}
+        size={size}
+        shape="circle"
+        aria-label=""
+        className={cn("shrink-0", className)}
+        {...marker}
+      />
+    )
+  }
+  if (res.kind === "dm") {
+    return (
+      <Avatar
+        name={res.name}
+        src={res.src}
+        seed={res.seed}
+        size={size}
+        shape="circle"
+        icon={res.isBot && !res.src ? <BotIcon strokeWidth={1.75} /> : undefined}
+        aria-label=""
+        className={cn("shrink-0", className)}
+        {...marker}
+      />
+    )
+  }
+  return (
+    <Avatar
+      name={res.name}
+      src={res.src}
+      seed={res.seed}
+      size={size}
+      shape="square"
+      aria-label=""
+      className={cn("shrink-0", className)}
+      {...marker}
+    />
+  )
 }
 
 /** a name that never pushes the layout sideways: one line, ellipsis, full name on hover */

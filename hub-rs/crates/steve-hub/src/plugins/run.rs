@@ -48,6 +48,14 @@ const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 const DROP_REAP_POLL: Duration = Duration::from_millis(5);
 /// Interval between readiness probe attempts while waiting for a child to start serving.
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Poll interval for tightening a newly spawned plugin's Unix socket to `0600` (covers `reconcile`
+/// startup and `supervise` crash-restarts where macOS `posix_spawn` inherits the parent umask).
+#[cfg(unix)]
+const SOCKET_TIGHTEN_POLL: Duration = Duration::from_millis(25);
+/// Bounded window after each plugin spawn during which the Hub watches for the plugin's Unix
+/// socket to appear and tightens its permissions to `0600`.
+#[cfg(unix)]
+const SOCKET_TIGHTEN_WINDOW: Duration = Duration::from_secs(15);
 /// Per-attempt connection/response timeout for every readiness probe (`TcpPort`, `UnixSocket`, `Http`).
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum bytes read from an HTTP health probe status line (`HTTP/1.x 2xx`).
@@ -101,6 +109,11 @@ pub enum ReadinessProbe {
     TcpPort(u16),
     #[cfg(unix)]
     UnixSocket(PathBuf),
+    #[cfg(unix)]
+    ChannelV2UnixSocket {
+        path: PathBuf,
+        plugin: String,
+    },
     Http {
         port: u16,
         path: String,
@@ -115,7 +128,9 @@ pub type ProbeFn = dyn Fn(&ReadinessProbe) -> ProbeFuture + Send + Sync;
 /// the pipe writer task.
 pub struct PreparedSecrets {
     pub config_json: Zeroizing<Vec<u8>>,
-    pub token: Zeroizing<Vec<u8>>,
+    /// Optional primary bearer token (`fd 4`): set for companion daemons; `None` for local
+    /// `channel.v2` Unix-socket plugins authenticated by `0700`/`0600` socket permissions.
+    pub token: Option<Zeroizing<Vec<u8>>>,
     pub companion_token: Option<Zeroizing<Vec<u8>>>,
 }
 
@@ -374,6 +389,30 @@ pub(crate) async fn probe_once(probe: &ReadinessProbe) -> bool {
                 .await
                 .is_ok_and(|res| res.is_ok())
         }
+        #[cfg(unix)]
+        ReadinessProbe::ChannelV2UnixSocket { path, plugin } => {
+            let Ok(transport) = steve_channel_wire::ChannelTransport::unix(path) else {
+                return false;
+            };
+            let timing = steve_channel_wire::WireTiming {
+                hello: PROBE_CONNECT_TIMEOUT,
+                call: PROBE_CONNECT_TIMEOUT,
+                ..steve_channel_wire::WireTiming::default()
+            };
+            if steve_channel_wire::WireChannelDriver::probe_hello(
+                &transport,
+                plugin.clone(),
+                timing,
+            )
+            .await
+            .is_ok()
+            {
+                crate::admin::tighten_owned_socket(path);
+                true
+            } else {
+                false
+            }
+        }
         ReadinessProbe::Http { port, path } => probe_http_2xx(*port, path).await,
     }
 }
@@ -392,8 +431,12 @@ fn environment(
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
     let prefix = role.env_prefix();
+    let listen_key = match role {
+        Role::Plugin => "STEVE_PLUGIN_SOCK".to_owned(),
+        Role::Companion => format!("{prefix}LISTEN"),
+    };
     env.extend([
-        (format!("{prefix}LISTEN"), listen.to_owned()),
+        (listen_key, listen.to_owned()),
         (
             format!("{prefix}DATA"),
             dir.join("data").display().to_string(),
@@ -401,10 +444,7 @@ fn environment(
         (format!("{prefix}SUPERVISED"), "1".into()),
     ]);
     #[cfg(unix)]
-    env.extend([
-        (format!("{prefix}TOKEN_FILE"), TOKEN_FD_PATH.into()),
-        (format!("{prefix}CONFIG"), CONFIG_FD_PATH.into()),
-    ]);
+    env.push((format!("{prefix}CONFIG"), CONFIG_FD_PATH.into()));
     env.extend(extra_env.iter().cloned());
     env
 }
@@ -803,6 +843,12 @@ fn spawn_resolved(
     }
     #[cfg(unix)]
     {
+        if prepared.token.is_some() {
+            plan.env.push((
+                format!("{}TOKEN_FILE", plan.role.env_prefix()),
+                TOKEN_FD_PATH.to_owned(),
+            ));
+        }
         if plan.role == Role::Plugin && prepared.companion_token.is_some() {
             plan.env.push((
                 "STEVE_PLUGIN_COMPANION_TOKEN_FILE".to_owned(),
@@ -811,7 +857,11 @@ fn spawn_resolved(
         }
 
         let (cfg_r, cfg_w) = make_cloexec_pipe()?;
-        let (tok_r, tok_w) = make_cloexec_pipe()?;
+        let tok_pipe = if prepared.token.is_some() {
+            Some(make_cloexec_pipe()?)
+        } else {
+            None
+        };
         let comp_pipe = if prepared.companion_token.is_some() {
             Some(make_cloexec_pipe()?)
         } else {
@@ -831,10 +881,10 @@ fn spawn_resolved(
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)))
                 .collect();
             let args_os: Vec<&OsStr> = plan.args.iter().map(OsStr::new).collect();
-            let mut fd_map: Vec<(RawFd, RawFd)> = vec![
-                (cfg_r.as_raw_fd(), CONFIG_FD),
-                (tok_r.as_raw_fd(), TOKEN_FD),
-            ];
+            let mut fd_map: Vec<(RawFd, RawFd)> = vec![(cfg_r.as_raw_fd(), CONFIG_FD)];
+            if let Some((tok_r, _)) = &tok_pipe {
+                fd_map.push((tok_r.as_raw_fd(), TOKEN_FD));
+            }
             if let Some((comp_r, _)) = &comp_pipe {
                 fd_map.push((comp_r.as_raw_fd(), COMPANION_TOKEN_FD));
             }
@@ -873,13 +923,16 @@ fn spawn_resolved(
             // Stage read descriptors strictly above stdio (`0..=2`) and target secret fds (`3..=5`)
             // before `spawn()` so neither stdio redirection nor `dup2` can alias a source fd.
             let cfg_r = stage_cloexec_fd(&cfg_r, SAFE_MIN_FD)?;
-            let tok_r = stage_cloexec_fd(&tok_r, SAFE_MIN_FD)?;
+            let tok_r_staged = match tok_pipe.as_ref() {
+                Some((r, _)) => Some(stage_cloexec_fd(r, SAFE_MIN_FD)?),
+                None => None,
+            };
             let comp_r_staged = match comp_pipe.as_ref() {
                 Some((r, _)) => Some(stage_cloexec_fd(r, SAFE_MIN_FD)?),
                 None => None,
             };
             let cfg_r_raw = cfg_r.as_raw_fd();
-            let tok_r_raw = tok_r.as_raw_fd();
+            let tok_r_raw = tok_r_staged.as_ref().map(AsRawFd::as_raw_fd);
             let comp_r_raw = comp_r_staged.as_ref().map(AsRawFd::as_raw_fd);
 
             let exe = steve_runtime::process::require_absolute_program(
@@ -912,7 +965,9 @@ fn spawn_resolved(
                         let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
                     }
                     dup2_retry(cfg_r_raw, CONFIG_FD)?;
-                    dup2_retry(tok_r_raw, TOKEN_FD)?;
+                    if let Some(tr) = tok_r_raw {
+                        dup2_retry(tr, TOKEN_FD)?;
+                    }
                     if let Some(cs) = comp_r_raw {
                         dup2_retry(cs, COMPANION_TOKEN_FD)?;
                     }
@@ -921,7 +976,7 @@ fn spawn_resolved(
             }
             let spawned = cmd.spawn()?;
             drop(cfg_r);
-            drop(tok_r);
+            drop(tok_r_staged);
             drop(comp_r_staged);
             PluginChild { child: spawned }
         };
@@ -929,7 +984,6 @@ fn spawn_resolved(
         #[cfg(target_os = "macos")]
         {
             drop(cfg_r);
-            drop(tok_r);
         }
 
         let PreparedSecrets {
@@ -941,8 +995,13 @@ fn spawn_resolved(
         tokio::task::spawn_blocking(move || {
             write_pipe_bounded(cfg_w, config_json, plugin_cfg, "config")
         });
-        let plugin_tok = plugin.clone();
-        tokio::task::spawn_blocking(move || write_pipe_bounded(tok_w, token, plugin_tok, "token"));
+        if let (Some((tok_r, tok_w)), Some(tok)) = (tok_pipe, token) {
+            drop(tok_r);
+            let plugin_tok = plugin.clone();
+            tokio::task::spawn_blocking(move || {
+                write_pipe_bounded(tok_w, tok, plugin_tok, "token")
+            });
+        }
         if let (Some((comp_r, comp_w)), Some(comp_tok)) = (comp_pipe, companion_token) {
             drop(comp_r);
             tokio::task::spawn_blocking(move || {
@@ -971,6 +1030,26 @@ async fn end(mut child: PluginChild, stdin: Option<PluginStdin>) {
         .is_err()
     {
         child.kill_and_wait().await;
+    }
+}
+
+/// Watches for a freshly spawned plugin's Unix socket to appear and tightens its permissions to
+/// `0600` (`reconcile` boot and `supervise` crash-restart paths never call `probe_once`, and macOS
+/// `posix_spawn` has no per-child `umask`).
+#[cfg(unix)]
+async fn tighten_plugin_socket_after_spawn(path: PathBuf, cancel: CancellationToken) {
+    let deadline = tokio::time::Instant::now() + SOCKET_TIGHTEN_WINDOW;
+    loop {
+        if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        if crate::admin::tighten_owned_socket(&path) {
+            return;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(SOCKET_TIGHTEN_POLL) => {}
+        }
     }
 }
 
@@ -1048,13 +1127,23 @@ fn register_owned_proc(spec: &Spec, pid: u32) -> Option<OwnedProcGuard> {
         None
     }
 }
-
 /// One run of the child process, to its exit; `None` when it was stopped instead.
 async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> Option<String> {
     let plan = match resolve_launch(spec) {
         Ok(plan) => plan,
         Err(e) => return Some(format!("not started: {e:#}")),
     };
+    #[cfg(unix)]
+    let plugin_sock = (spec.role == Role::Plugin)
+        .then(|| {
+            plan.env
+                .iter()
+                .find(|(k, _)| k == "STEVE_PLUGIN_SOCK")
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .flatten();
     let secrets = spec.secrets.clone();
     let prepared = match tokio::task::spawn_blocking(move || secrets()).await {
         Ok(Ok(prepared)) => prepared,
@@ -1068,6 +1157,16 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
     let pid = child.id().unwrap_or_default();
     let _owned_guard = register_owned_proc(spec, pid);
     *lock(status) = Status::Running { pid };
+    #[cfg(unix)]
+    let _tighten_guard = plugin_sock.as_ref().map(|sock| {
+        let cancel = stop.child_token();
+        let sock_bg = sock.clone();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tighten_plugin_socket_after_spawn(sock_bg, cancel_bg).await;
+        });
+        cancel.drop_guard()
+    });
     // Held here for as long as it runs: closing stdin is the contract signal that the Hub is
     // going away.
     let stdin = child.take_stdin();
@@ -1083,6 +1182,10 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
                 Err(e) => format!("not waited for: {e}"),
             }),
             _ = tidy.tick() => {
+                #[cfg(unix)]
+                if let Some(ref sock) = plugin_sock {
+                    crate::admin::tighten_owned_socket(sock);
+                }
                 if let Err(e) = log_file(&spec.dir, spec.role) {
                     tracing::debug!(id = %spec.id, "supervised log not looked at: {e}");
                 }
@@ -1560,9 +1663,49 @@ impl Runner {
     }
 
     /// Waits until something accepts TCP connections on `port`.
+    #[cfg(test)]
     pub async fn ready(&self, id: &str, port: u16, within: Duration) -> Result<(), String> {
         self.wait_ready(id, &ReadinessProbe::TcpPort(port), within)
             .await
+    }
+
+    /// Waits until a `channel.v2` provider plugin binds `socket` and answers a valid `hello`
+    /// handshake (`protocol_version == 2`).
+    #[cfg(unix)]
+    pub async fn ready_plugin(
+        &self,
+        id: &str,
+        socket: &Path,
+        plugin: &str,
+        within: Duration,
+    ) -> Result<(), String> {
+        let fixed = socket.to_path_buf();
+        self.ready_plugin_with(id, move || Some(fixed.clone()), plugin, within)
+            .await
+    }
+
+    /// Waits until a `channel.v2` provider plugin binds its dynamically resolved live socket
+    /// (`socket_of`) and answers a valid `hello` handshake (`protocol_version == 2`).
+    #[cfg(unix)]
+    pub async fn ready_plugin_with(
+        &self,
+        id: &str,
+        socket_of: impl Fn() -> Option<PathBuf>,
+        plugin: &str,
+        within: Duration,
+    ) -> Result<(), String> {
+        let plugin = plugin.to_owned();
+        self.wait_ready_with(
+            id,
+            move || {
+                socket_of().map(|path| ReadinessProbe::ChannelV2UnixSocket {
+                    path,
+                    plugin: plugin.clone(),
+                })
+            },
+            within,
+        )
+        .await
     }
 }
 
@@ -1617,7 +1760,7 @@ mod tests {
             plugin: "p1".into(),
             companion: None,
             dir: dir.to_path_buf(),
-            listen: static_listen("127.0.0.1:1"),
+            listen: static_listen("/tmp/steve-test-plugin.sock"),
             args: Vec::new(),
             extra_env: static_extra_env(Vec::new()),
             exe: Box::new(move || Ok(exe.clone())),
@@ -1626,7 +1769,7 @@ mod tests {
                     config_json: Zeroizing::new(
                         br#"{"address":"wss://example","gateway_token":"top-secret-gw"}"#.to_vec(),
                     ),
-                    token: Zeroizing::new(b"loopback-bearer-secret".to_vec()),
+                    token: None,
                     companion_token: None,
                 })
             }),
@@ -1651,21 +1794,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = script(
             dir.path(),
-            "env > env.txt; pwd > pwd.txt; cat \"$STEVE_PLUGIN_CONFIG\" > cfg.json; cat \"$STEVE_PLUGIN_TOKEN_FILE\" > tok.txt; cat >/dev/null",
+            "env > env.txt; pwd > pwd.txt; cat \"$STEVE_PLUGIN_CONFIG\" > cfg.json; cat >/dev/null",
         );
         let r = Runner::default();
         r.ensure(spec(dir.path(), exe));
         let env_file = dir.path().join("data/env.txt");
         let cfg_file = dir.path().join("data/cfg.json");
-        let tok_file = dir.path().join("data/tok.txt");
         until(
-            "the plugin wrote its environment and read both secret pipes",
+            "the plugin wrote its environment and read its config pipe",
             || {
                 std::fs::read_to_string(&env_file)
                     .is_ok_and(|s| s.contains("STEVE_PLUGIN_SUPERVISED"))
                     && std::fs::read_to_string(&cfg_file).is_ok_and(|s| s.contains("top-secret-gw"))
-                    && std::fs::read_to_string(&tok_file)
-                        .is_ok_and(|s| s == "loopback-bearer-secret")
             },
         )
         .await;
@@ -1684,18 +1824,18 @@ mod tests {
         );
         let env = std::fs::read_to_string(&env_file).unwrap();
         for want in [
-            "STEVE_PLUGIN_LISTEN=127.0.0.1:1".to_string(),
-            format!("STEVE_PLUGIN_TOKEN_FILE={TOKEN_FD_PATH}"),
+            "STEVE_PLUGIN_SOCK=/tmp/steve-test-plugin.sock".to_string(),
             format!("STEVE_PLUGIN_CONFIG={CONFIG_FD_PATH}"),
             format!("STEVE_PLUGIN_DATA={}", dir.path().join("data").display()),
             "STEVE_PLUGIN_SUPERVISED=1".to_string(),
         ] {
             assert!(env.lines().any(|l| l == want), "{want} in {env}");
         }
+        assert!(!env.contains("STEVE_PLUGIN_LISTEN="));
+        assert!(!env.contains("STEVE_PLUGIN_TOKEN_FILE="));
         assert!(!dir.path().join("config.json").exists());
         assert!(!dir.path().join("token").exists());
         assert!(!env.contains("top-secret-gw"));
-        assert!(!env.contains("loopback-bearer-secret"));
         for line in env.lines() {
             let name = line.split('=').next().unwrap_or_default();
             assert!(
@@ -1737,7 +1877,7 @@ mod tests {
             secrets: Arc::new(|| {
                 Ok(PreparedSecrets {
                     config_json: Zeroizing::new(br#"{"upstream_key":"daemon-secret-42"}"#.to_vec()),
-                    token: Zeroizing::new(b"companion-auth-token-99".to_vec()),
+                    token: Some(Zeroizing::new(b"companion-auth-token-99".to_vec())),
                     companion_token: None,
                 })
             }),
@@ -1779,11 +1919,11 @@ mod tests {
         assert!(!c_env.contains("companion-auth-token-99"));
         assert!(log_tail_role(comp_dir.path(), Role::Companion, 5).contains("companion-started"));
 
-        // Dependent plugin gets STEVE_PLUGIN_COMPANION_ENDPOINT + third secret pipe (/dev/fd/5)
+        // Dependent plugin gets STEVE_PLUGIN_COMPANION_ENDPOINT + companion secret pipe (/dev/fd/5)
         let plug_dir = tempfile::tempdir().unwrap();
         let plug_exe = script(
             plug_dir.path(),
-            "env > env.txt; cat \"$STEVE_PLUGIN_CONFIG\" > cfg.json; cat \"$STEVE_PLUGIN_TOKEN_FILE\" > tok.txt; cat \"$STEVE_PLUGIN_COMPANION_TOKEN_FILE\" > comp_tok.txt; cat >/dev/null",
+            "env > env.txt; cat \"$STEVE_PLUGIN_CONFIG\" > cfg.json; cat \"$STEVE_PLUGIN_COMPANION_TOKEN_FILE\" > comp_tok.txt; cat >/dev/null",
         );
         let endpoint = format!("unix://{comp_listen}");
         let mut p_spec = spec(plug_dir.path(), plug_exe);
@@ -1794,16 +1934,14 @@ mod tests {
         p_spec.secrets = Arc::new(|| {
             Ok(PreparedSecrets {
                 config_json: Zeroizing::new(br#"{"mode":"bridge"}"#.to_vec()),
-                token: Zeroizing::new(b"hub-token-abc".to_vec()),
+                token: None,
                 companion_token: Some(Zeroizing::new(b"companion-auth-token-99".to_vec())),
             })
         });
         r.ensure(p_spec);
-        until("plugin read all three secret pipes", || {
+        until("plugin read config and companion secret pipes", || {
             std::fs::read_to_string(plug_dir.path().join("data/comp_tok.txt"))
                 .is_ok_and(|s| s == "companion-auth-token-99")
-                && std::fs::read_to_string(plug_dir.path().join("data/tok.txt"))
-                    .is_ok_and(|s| s == "hub-token-abc")
                 && std::fs::read_to_string(plug_dir.path().join("data/cfg.json"))
                     .is_ok_and(|s| s == r#"{"mode":"bridge"}"#)
         })
@@ -2270,6 +2408,32 @@ while :; do sleep 0.05; done
         let other = tempfile::tempdir().unwrap();
         let err = ensure_private_tree(root.path(), other.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn supervise_tightens_plugin_socket_to_0600_without_probe_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("reconciled.sock");
+        // Simulate a plugin spawned via `reconcile` or crash-restarted via `supervise` that creates
+        // its Unix socket with permissive `0755` permissions (e.g. macOS posix_spawn umask).
+        let exe = script(
+            dir.path(),
+            "python3 -c 'import os, socket, sys\np = os.environ[\"STEVE_PLUGIN_SOCK\"]\ntry:\n os.unlink(p)\nexcept FileNotFoundError:\n pass\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(p)\nos.chmod(p, 0o755)\ns.listen(1)\nsys.stdin.read()\n'",
+        );
+        let mut sp = spec(dir.path(), exe);
+        sp.listen = static_listen(&sock.display().to_string());
+        let runner = Runner::default();
+        runner.ensure(sp);
+        until(
+            "supervised plugin socket tightened to 0600 without probe_once",
+            || {
+                std::fs::symlink_metadata(&sock)
+                    .ok()
+                    .is_some_and(|m| (m.permissions().mode() & 0o777) == 0o600)
+            },
+        )
+        .await;
+        runner.stop_all().await;
     }
 
     #[tokio::test]
