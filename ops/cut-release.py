@@ -225,6 +225,10 @@ class OutageBudget:
             self.used += seconds
 
 
+def _resolve_outage_budget(outage_budget: OutageBudget | None) -> OutageBudget:
+    return outage_budget if outage_budget is not None else OutageBudget(GITHUB_OUTAGE_WAIT)
+
+
 @dataclass(frozen=True)
 class OpenReleasePr:
     number: str
@@ -1364,7 +1368,6 @@ def wait_for_github_actions(
     *,
     initial_status=None,
     status_url=None,
-    outage_wait=GITHUB_OUTAGE_WAIT,
     outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
     open_pr=False,
@@ -1374,13 +1377,13 @@ def wait_for_github_actions(
     """Suspend while GitHub Actions is degraded or down, polling until it recovers.
 
     Returns the monotonic seconds spent suspended (`0.0` when Actions is already healthy or status
-    is unreachable). Consumes time from the shared `outage_budget` (or a fresh budget of
-    `outage_wait` seconds when omitted) so total outage suspension across all phases of one `cut`
-    strictly respects `--outage-wait`. Raises `PendingReleasePr` when `open_pr` is True and the
-    budget expires so the caller keeps the release PR and `release/vX.Y.Z` branch open for the next
-    `cut` to resume.
+    is unreachable). Consumes time from the shared `outage_budget` (defaulting to a fresh budget of
+    `GITHUB_OUTAGE_WAIT` seconds when omitted) so total outage suspension across all phases of one
+    `cut` strictly respects `--outage-wait`. Raises `PendingReleasePr` when `open_pr` is True and
+    the budget expires so the caller keeps the release PR and `release/vX.Y.Z` branch open for the
+    next `cut` to resume.
     """
-    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
+    budget = _resolve_outage_budget(outage_budget)
     st = initial_status if initial_status is not None else check_github_status(status_url)
     if st.healthy:
         return 0.0
@@ -1439,14 +1442,13 @@ def ci_gate(
     ci_appear=CI_APPEAR,
     *,
     status_url=None,
-    outage_wait=GITHUB_OUTAGE_WAIT,
     outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
     """Return once the CI workflow passed on `sha`; refuse when it failed, is missing, or still runs after
     `wait` seconds. Suspends without burning the CI wait budget while GitHub Actions is degraded or down.
     This is the workflow conclusion, never a successful job."""
-    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
+    budget = _resolve_outage_budget(outage_budget)
     short = sha[:7]
     ci_elapsed = 0.0
     appear_elapsed = 0.0
@@ -1542,13 +1544,12 @@ def release_base(
     ci_appear=CI_APPEAR,
     *,
     status_url=None,
-    outage_wait=GITHUB_OUTAGE_WAIT,
     outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
     """The newest first-parent commit since the last release that has new changes and whose own
     push run passed, else the head once its run passes. Cancelled and PR-only runs never count."""
-    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
+    budget = _resolve_outage_budget(outage_budget)
     exclude = _exclude_args(None)
     # Chronological list of first-parent commits since the last tag, with a flag for non-release merges.
     chron = git("rev-list", "--first-parent", "--reverse", head, *exclude, cwd=repo).stdout.split()
@@ -1777,7 +1778,6 @@ def release_pr(
     ci_appear=CI_APPEAR,
     *,
     status_url=None,
-    outage_wait=GITHUB_OUTAGE_WAIT,
     outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
@@ -1790,7 +1790,7 @@ def release_pr(
     (Ctrl-C / SIGTERM) keep the PR and branch open so the next `cut` can resume them; terminal CI
     failures or merge races close the PR and delete its branch.
     """
-    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
+    budget = _resolve_outage_budget(outage_budget)
     rb = f"release/v{version}"
     notes_rel = f"{NOTES}/{version}.md"
     remote_sha = remote_ref(repo, f"refs/heads/{rb}")
@@ -1888,7 +1888,6 @@ def notes_ci(
     release_branch=None,
     appear_retries=CI_APPEAR_RETRIES,
     status_url=None,
-    outage_wait=GITHUB_OUTAGE_WAIT,
     outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
@@ -1905,7 +1904,7 @@ def notes_ci(
     transient GitHub read failures raise `PendingReleasePr` so the caller keeps the PR and its
     branch open for the next `cut` to resume.
     """
-    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
+    budget = _resolve_outage_budget(outage_budget)
     ci_elapsed = 0.0
     appear_elapsed = 0.0
     said = None
@@ -2158,11 +2157,10 @@ def cut_once(
     ci_appear=CI_APPEAR,
     *,
     status_url=None,
-    outage_wait=GITHUB_OUTAGE_WAIT,
     outage_budget=None,
     status_poll=GITHUB_STATUS_POLL,
 ):
-    budget = outage_budget if outage_budget is not None else OutageBudget(outage_wait)
+    budget = _resolve_outage_budget(outage_budget)
     if not dry and offline:
         raise Refused("--offline is only allowed with --dry-run")
     if offline:
