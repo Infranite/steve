@@ -251,10 +251,23 @@ impl Confine {
             }
             _ => None,
         };
-        let hidden_cli = if hide_cli_creds {
-            user_home.map(cli_credential_paths).unwrap_or_default()
+        let (cli_homes, cli_home_policy) = if hide_cli_creds {
+            (
+                user_home.map(cli_credential_paths).unwrap_or_default(),
+                profile::CliHomePolicy::Mask,
+            )
+        } else if isolated_state && writes.is_some() {
+            (
+                user_home.map(cli_credential_paths).unwrap_or_default(),
+                profile::CliHomePolicy::ReadOnly,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), profile::CliHomePolicy::Mask)
+        };
+        let hidden_cli = if hide_cli_creds {
+            cli_homes.as_slice()
+        } else {
+            &[]
         };
         match &self.sandbox {
             Backend::Off(_) => (program, args),
@@ -262,7 +275,7 @@ impl Confine {
                 let profile = profile::seatbelt_run(
                     rules,
                     writes.as_ref(),
-                    &hidden_cli,
+                    hidden_cli,
                     readable,
                     writable,
                     login,
@@ -293,7 +306,8 @@ impl Confine {
                 let a = profile::bwrap_run(
                     &plan,
                     writes.as_ref(),
-                    &hidden_cli,
+                    &cli_homes,
+                    cli_home_policy,
                     readable,
                     writable,
                     cwd,
@@ -2052,35 +2066,74 @@ print("ALL_BLOCKED")
                 .store_names(),
             scope: LoginStoreScope::DirectoryEntries,
         };
-        // Even if a caller passes a DirectoryEntries store directly under ReadOnlyOthers
-        // (owner mode), bwrap_login must never emit `--bind <dir> <dir>` or any writable bind
-        // under `<dir>`.
-        let (_, args) = c.wrap_in_mode(
-            "/bin/tool".into(),
-            vec![],
-            &[],
-            &[principal_state],
-            Some(&work),
-            true,
-            false,
-            Some(&user),
-            Some(&login),
-        );
-        let args: Vec<String> = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        // Both the normal owner path (login = None via opens_principal_login_store == false) and
+        // the defense-in-depth path (login = Some(&login)) — including when cwd is `$HOME` itself
+        // — must keep `<codex>` explicitly `--ro-bind`ed after any writable ancestor bind and
+        // never emit `--bind <dir> <dir>` or any writable bind under `<dir>`.
+        for (cwd_arg, login_arg) in [
+            (&work, None),
+            (&work, Some(&login)),
+            (&user, None),
+            (&user, Some(&login)),
+        ] {
+            let (_, args) = c.wrap_in_mode(
+                "/bin/tool".into(),
+                vec![],
+                &[],
+                std::slice::from_ref(&principal_state),
+                Some(cwd_arg),
+                true,
+                false,
+                Some(&user),
+                login_arg,
+            );
+            let args: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
 
-        assert!(!has_arg_triple(&args, "--bind", &codex, &codex), "{args:?}");
-        assert!(
-            has_arg_triple(&args, "--ro-bind", &codex, &codex),
-            "{args:?}"
-        );
-        assert!(
-            !args.windows(3).any(|w| w[0] == "--bind"
-                && (Path::new(&w[1]).starts_with(&codex) || Path::new(&w[2]).starts_with(&codex))),
-            "must not emit any writable --bind under DirectoryEntries store in owner mode: {args:?}"
-        );
+            assert!(!has_arg_triple(&args, "--bind", &codex, &codex), "{args:?}");
+            let ro_count = args
+                .windows(3)
+                .filter(|w| {
+                    w[0] == "--ro-bind"
+                        && w[1] == codex.to_string_lossy()
+                        && w[2] == codex.to_string_lossy()
+                })
+                .count();
+            assert_eq!(
+                ro_count, 1,
+                "expected exactly one --ro-bind for {codex:?}: {args:?}"
+            );
+            if cwd_arg == &user {
+                let home_bind = args
+                    .windows(3)
+                    .position(|w| {
+                        w[0] == "--bind"
+                            && w[1] == user.to_string_lossy()
+                            && w[2] == user.to_string_lossy()
+                    })
+                    .expect("expected writable bind on cwd == user_home");
+                let codex_ro = args
+                    .windows(3)
+                    .position(|w| {
+                        w[0] == "--ro-bind"
+                            && w[1] == codex.to_string_lossy()
+                            && w[2] == codex.to_string_lossy()
+                    })
+                    .expect("expected --ro-bind on codex");
+                assert!(
+                    home_bind < codex_ro,
+                    "--ro-bind on codex must override writable --bind on user_home: {args:?}"
+                );
+            }
+            assert!(
+                !args.windows(3).any(|w| w[0] == "--bind"
+                    && (Path::new(&w[1]).starts_with(&codex)
+                        || Path::new(&w[2]).starts_with(&codex))),
+                "must not emit any writable --bind under DirectoryEntries store in owner mode: {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -2223,6 +2276,34 @@ print("ALL_BLOCKED")
                 }
             }
         }
+
+        // 3. A symlinked owner harness home pointing into the control plane (e.g. ~/.codex ->
+        //    steve_home/signing) must not receive `--ro-bind` over `--tmpfs steve_home`.
+        std::os::unix::fs::symlink(steve_home.join("signing"), user.join(".codex")).unwrap();
+        let (_, owner_args) = c.wrap_in_mode(
+            "/bin/tool".into(),
+            vec![],
+            &[],
+            std::slice::from_ref(&principal_state),
+            Some(&work),
+            true,
+            false,
+            Some(&user),
+            None,
+        );
+        let owner_args: Vec<String> = owner_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !has_arg_triple(
+                &owner_args,
+                "--ro-bind",
+                &steve_home.join("signing"),
+                &steve_home.join("signing")
+            ),
+            "must not --ro-bind control-plane target via symlinked harness home: {owner_args:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -2355,7 +2436,17 @@ print("ALL_BLOCKED")
     #[cfg(target_os = "linux")]
     #[test]
     fn owner_and_non_owner_bwrap_allow_kimi_oauth_refresh_and_protect_directory_entries() {
-        let t = tempfile::tempdir().unwrap();
+        // Prefer a tempdir outside /tmp and /var/tmp (beside the test binary under target/) so
+        // fake_home and dotfiles sit under `--ro-bind / /` just like a real Linux `/home/<user>`
+        // instead of inheriting `writable_places()`'s `/tmp` bind.
+        let exe_parent = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| p.is_dir() && !p.starts_with("/tmp") && !p.starts_with("/var/tmp"));
+        let t = exe_parent
+            .as_deref()
+            .and_then(|dir| tempfile::tempdir_in(dir).ok())
+            .unwrap_or_else(|| tempfile::tempdir().unwrap());
         let root = t.path().canonicalize().unwrap();
         let steve_home = root.join("steve");
         let node_home = steve_home.join("data/node");
@@ -2417,19 +2508,23 @@ print("ALL_BLOCKED")
                 .store_names(),
             scope: LoginStoreScope::SubdirsOnly,
         };
+        let run_bwrap_in =
+            |cwd_dir: &Path, state: &PathBuf, login: Option<&LoginStore>, hide: bool, cmd: &str| {
+                let (p, a) = c.wrap_in_mode(
+                    "/bin/sh".into(),
+                    vec!["-c".into(), cmd.into()],
+                    &[],
+                    std::slice::from_ref(state),
+                    Some(cwd_dir),
+                    true,
+                    hide,
+                    Some(&fake_home),
+                    login,
+                );
+                std::process::Command::new(p).args(a).output().unwrap()
+            };
         let run_bwrap = |state: &PathBuf, login: Option<&LoginStore>, hide: bool, cmd: &str| {
-            let (p, a) = c.wrap_in_mode(
-                "/bin/sh".into(),
-                vec!["-c".into(), cmd.into()],
-                &[],
-                std::slice::from_ref(state),
-                Some(&ws),
-                true,
-                hide,
-                Some(&fake_home),
-                login,
-            );
-            std::process::Command::new(p).args(a).output().unwrap()
+            run_bwrap_in(&ws, state, login, hide, cmd)
         };
 
         let ks = principal_kimi.display();
@@ -2551,8 +2646,15 @@ print("ALL_BLOCKED")
         };
         assert!(!c.opens_principal_login_store(false, codex_login.scope));
         let cd = codex_store.display();
-        for login_arg in [None, Some(&codex_login)] {
-            let agents_out = run_bwrap(
+        // Verify normal workspace cwd (None + Some defense-in-depth) AND worst-case cwd == $HOME
+        // (writable ancestor over fake_home) all keep `.codex` strictly read-only.
+        for (cwd_dir, login_arg) in [
+            (ws.as_path(), None),
+            (ws.as_path(), Some(&codex_login)),
+            (fake_home.as_path(), None),
+        ] {
+            let agents_out = run_bwrap_in(
+                cwd_dir,
                 &principal_codex,
                 login_arg,
                 false,
@@ -2560,7 +2662,8 @@ print("ALL_BLOCKED")
             );
             assert!(agents_out.status.success(), "{agents_out:?}");
             assert_eq!(String::from_utf8_lossy(&agents_out.stdout), "owner-agents");
-            let skill_out = run_bwrap(
+            let skill_out = run_bwrap_in(
+                cwd_dir,
                 &principal_codex,
                 login_arg,
                 false,
@@ -2581,14 +2684,36 @@ print("ALL_BLOCKED")
                 format!("rm {cd}/dangling.toml && printf hack > {cd}/dangling.toml"),
             ] {
                 assert!(
-                    !run_bwrap(&principal_codex, login_arg, false, &blocked)
+                    !run_bwrap_in(cwd_dir, &principal_codex, login_arg, false, &blocked)
                         .status
                         .success(),
-                    "expected blocked owner write in Codex store (login={:?}): {blocked}",
+                    "expected blocked owner write in Codex store (cwd={cwd_dir:?}, login={:?}): {blocked}",
                     login_arg.is_some()
                 );
             }
         }
+        // Even with cwd == $HOME, Kimi Code (SubdirsOnly) still allows OAuth refresh inside
+        // credentials/oauth while keeping the `.kimi-code` root read-only.
+        let home_kimi_ok = run_bwrap_in(
+            &fake_home,
+            &principal_kimi,
+            Some(&kimi_login),
+            false,
+            &kimi_refresh("owner-home-cwd"),
+        );
+        assert!(home_kimi_ok.status.success(), "{home_kimi_ok:?}");
+        assert!(
+            !run_bwrap_in(
+                &fake_home,
+                &principal_kimi,
+                Some(&kimi_login),
+                false,
+                &format!("printf hack > {kd}/new.txt"),
+            )
+            .status
+            .success(),
+            "Kimi store root must stay read-only even when cwd == fake_home"
+        );
         assert!(!codex_store.join("config.toml").exists());
         assert!(!codex_store.join("AGENTS.override.md").exists());
         assert_eq!(

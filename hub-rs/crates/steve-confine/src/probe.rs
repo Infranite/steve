@@ -45,6 +45,7 @@ fn try_backend(backend: &Backend, full: bool) -> Result<(), String> {
                 &plan,
                 None,
                 &[],
+                super::profile::CliHomePolicy::Mask,
                 &[],
                 &[],
                 None,
