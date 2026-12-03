@@ -714,12 +714,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_knowledge_extract_dropped_total",
         Count,
-        "Extraction outputs dropped by deterministic validation. Labels: reason (duplicate, shape, no_evidence, one_off, restates_goal, missing_about, unresolved_about, cap_reached).",
+        "Extraction outputs dropped by deterministic validation. Labels: reason (duplicate, shape, invalid_scope, no_evidence, noop, agent_summary_not_owner, blocked_external, restates_goal, missing_about, unresolved_about, cap_reached).",
     ),
     MetricSpec::counter(
         "steve_knowledge_extract_produced_total",
         Count,
-        "Knowledge items produced by extraction. Labels: kind (fact, preference, rule, event, agents_proposal).",
+        "Knowledge items produced by extraction. Labels: kind (fact, decision, preference, rule, event, agents_proposal, skill_proposal).",
     ),
     MetricSpec::counter(
         "steve_knowledge_proposals_total",
@@ -789,6 +789,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_mail_sync_total",
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
+    ),
+    MetricSpec::gauge(
+        "steve_memory_observations_pending",
+        Count,
+        "Pending memory observations awaiting corroboration across workspaces.",
     ),
     MetricSpec::counter(
         "steve_memory_reconcile_total",
