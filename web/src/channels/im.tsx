@@ -10,6 +10,7 @@ import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, M
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState, type RecordAroundFallback } from "@/api/conversations"
 import { partyActor } from "@/actor"
 import { ChannelMessageBody } from "@/channels/message-body"
+import { activeFocusFallback, isOwnedDraftAnchor, isOwnedDraftRecord } from "@/channels/conversation-link"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
 import { ChatRail, RailToggle, StepsBlock, type ProcessMemory } from "@/chat2"
 import { Hero } from "@/chat-view"
@@ -382,7 +383,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
   const visibleRecords = useMemo(() => {
     if (!data) return []
     if (!ownedDrafts.decisions.size) return data.records
-    return data.records.filter((r) => !(r.direction === "out" && r.out?.status === "draft" && ((r.out.decision && ownedDrafts.decisions.has(r.out.decision)) || ownedDrafts.subjects.has(r.id))))
+    return data.records.filter((r) => !isOwnedDraftRecord(r, ownedDrafts))
   }, [data, ownedDrafts])
   const items = useMemo(() => imTimeline(visibleRecords, me), [visibleRecords, me])
   const shownOut = useMemo(() => {
@@ -399,7 +400,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(!focusKey), fromEnd = useRef(0), prepending = useRef(false)
   const scrolledFocus = useRef<string | null>(null)
-  const [unresolvedFallback, setUnresolvedFallback] = useState<RecordAroundFallback | null>(null)
+  const [unresolvedFallback, setUnresolvedFallback] = useState<{ focus: string; reason: RecordAroundFallback } | null>(null)
   const lastTop = useRef(0), lastHeight = useRef(0)
   const pinBottom = useCallback((el: HTMLDivElement) => {
     el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
@@ -449,11 +450,11 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
         // settle `scrolledFocus` so earlier-page anchoring and auto-pin never stall.
         scrolledFocus.current = focusKey
         stuck.current = true
-        if (ownedDrafts.subjects.has(focus!)) {
+        if (isOwnedDraftAnchor(focus!, data.records, ownedDrafts)) {
           setUnresolvedFallback(null)
         } else {
           const purged = data.records.some((r) => r.id === focus && (!!r.purged || (r.text === null && !r.attachments?.length)))
-          setUnresolvedFallback(purged ? "purged" : "missing")
+          setUnresolvedFallback({ focus: focus!, reason: purged ? "purged" : "missing" })
         }
         pinBottom(el)
       }
@@ -558,7 +559,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     } catch (e) { setCloseError(e instanceof Error ? e.message : tr("thread:conv.saveFailed")) }
     finally { setClosing(false) }
   }
-  const focusFallback = data?.aroundFallback ?? unresolvedFallback
+  const focusFallback = activeFocusFallback(focus, data?.anchoredTo, data?.aroundFallback, unresolvedFallback)
   return (
     <section className="flex min-w-0 flex-1 flex-col" aria-label={badge?.name} data-im-conversation={space}>
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border/60 px-3 sm:px-5" data-im-head>

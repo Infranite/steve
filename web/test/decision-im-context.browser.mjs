@@ -129,6 +129,16 @@ const purgedInlineWindow = [
   ...latestWindow.slice(6),
 ]
 
+const draftNoSubWindow = [
+  ...latestWindow,
+  rec("cm_draft_nosub", 1, "out", "你本人", "草稿内容：周四下午三点可以评审。", {
+    status: "draft",
+    sent: null,
+    decision_id: "dc_draft_nosub",
+    out: { status: "draft", decision: "dc_draft_nosub", error: null },
+  }),
+]
+
 const assertNoOverflow = async (page, label) => {
   const fit = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
   assert.ok(fit, `no horizontal overflow (${label})`)
@@ -148,6 +158,10 @@ try {
     page.setDefaultTimeout(15_000)
     const errors = []
     const recordQueries = []
+    let holdTargetAround = null
+    let releaseTargetAround = null
+    let targetAroundStartedResolve = null
+    let targetAroundStarted = null
     page.on("pageerror", (e) => errors.push(e.message))
 
     await page.route("**/*", async (route) => {
@@ -212,6 +226,10 @@ try {
         const afterId = u.searchParams.get("after_id")
         recordQueries.push({ around, afterId })
         if (around === "cm_target") {
+          if (holdTargetAround) {
+            targetAroundStartedResolve?.()
+            await holdTargetAround
+          }
           return route.fulfill({
             json: {
               records: aroundWindow,
@@ -219,6 +237,18 @@ try {
               next: { before: aroundWindow[0].created, before_id: aroundWindow[0].id },
               has_newer: true,
               newer: { after: aroundWindow.at(-1).created, after_id: aroundWindow.at(-1).id },
+              around_found: true,
+            },
+          })
+        }
+        if (around === "cm_draft_nosub") {
+          return route.fulfill({
+            json: {
+              records: draftNoSubWindow,
+              has_more: true,
+              next: { before: draftNoSubWindow[0].created, before_id: draftNoSubWindow[0].id },
+              has_newer: false,
+              newer: null,
               around_found: true,
             },
           })
@@ -479,6 +509,56 @@ try {
     await page.locator('[data-msg="cm_older_01"]').waitFor()
     const afterPrependTop = await page.evaluate(() => document.querySelector("[data-chat-scroll]")?.scrollTop ?? 0)
     assert.ok(afterPrependTop > 0, `OlderRecords prepend must preserve scroll anchor after purged fallback (got scrollTop=${afterPrependTop})`)
+
+    // Same-space transition from a missing anchor (`?m=cm_missing`) to a valid anchor (`?m=cm_target`):
+    // while the new `around=cm_target` request is still in flight, the stale missing banner must not flash.
+    await page.goto(`${base}/test/fixtures/chat-layout.html#/c/chan%3Asp_ops?m=cm_missing`)
+    await applyTheme()
+    await page.locator('[data-im-focus-missing="missing"]').waitFor()
+    holdTargetAround = new Promise((resolve) => { releaseTargetAround = resolve })
+    targetAroundStarted = new Promise((resolve) => { targetAroundStartedResolve = resolve })
+    await page.evaluate(() => { location.hash = "#/c/chan%3Asp_ops?m=cm_target" })
+    await targetAroundStarted
+    assert.equal(
+      await page.locator("[data-im-focus-missing]").count(),
+      0,
+      "previous anchor's fallback banner must clear immediately when switching `?m=` within the same space",
+    )
+    releaseTargetAround()
+    holdTargetAround = null
+    await page.locator('[data-msg="cm_target"][data-im-focused="true"]').waitFor()
+    assert.equal(await page.locator("[data-im-focus-missing]").count(), 0)
+
+    // Decision-only owned draft without `subject_id`: filtered out of `visibleRecords` by `out.decision`,
+    // rendered once by `<ConversationDraft>`, shows no false missing banner, pins to bottom, and keeps OlderRecords working.
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-seed-decisions", {
+        detail: [{
+          type: "approve",
+          subject: "chan_message",
+          subjectId: "",
+          q: "草稿待发送",
+          draft: "草稿内容：周四下午三点可以评审。",
+          since: "刚刚",
+          decision: "dc_draft_nosub",
+          session: null,
+          options: ["yes", "no"],
+          by: "steve",
+          tier: "draft",
+          space: "sp_ops",
+        }],
+      }))
+      location.hash = "#/c/chan%3Asp_ops?m=cm_draft_nosub"
+    })
+    await page.locator('[data-conversation-draft="dc_draft_nosub"]').waitFor()
+    await settle(page)
+    assert.equal(await page.locator('[data-msg="cm_draft_nosub"]').count(), 0, "owned draft rendered once by ConversationDraft")
+    assert.equal(await page.locator("[data-im-focus-missing]").count(), 0, "decision-only owned draft anchor must not show missing banner")
+    await page.evaluate(() => { const s = document.querySelector("[data-chat-scroll]"); if (s) s.scrollTop = 0 })
+    await page.locator("[data-record-older] button").click()
+    await page.locator('[data-msg="cm_older_01"]').waitFor()
+    const draftPrependTop = await page.evaluate(() => document.querySelector("[data-chat-scroll]")?.scrollTop ?? 0)
+    assert.ok(draftPrependTop > 0, `OlderRecords prepend must stay anchored after decision-only draft focus (got scrollTop=${draftPrependTop})`)
 
     assert.deepEqual(errors, [], `zero page errors at ${width} ${theme}`)
     await page.close()
