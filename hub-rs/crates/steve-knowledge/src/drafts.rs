@@ -399,6 +399,41 @@ impl DraftTarget for SourceTarget {
         })
     }
 
+    fn pre_plan<'a>(
+        &'a self,
+        p: &'a Prepared,
+        raw: &'a [Value],
+    ) -> steve_modules::changes::BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move {
+            if p.target_id.is_some() {
+                return Ok(Value::Null);
+            }
+            pre_plan_folder_creates(&self.0, raw, &["kb_source.create"]).await
+        })
+    }
+
+    fn plan_with_context(
+        &self,
+        _store: &steve_store::Store,
+        r: &mut steve_store::R<'_>,
+        viewer: &Viewer,
+        p: &Prepared,
+        raw: Vec<Value>,
+        pre: Value,
+    ) -> ApiResult<Plan> {
+        if p.target_id.is_none() {
+            return plan_ops(
+                &self.0,
+                r,
+                viewer,
+                raw,
+                &["kb_source.create"],
+                pre.as_object(),
+            );
+        }
+        self.plan(_store, r, viewer, p, raw)
+    }
+
     fn plan(
         &self,
         _store: &steve_store::Store,
@@ -408,7 +443,7 @@ impl DraftTarget for SourceTarget {
         raw: Vec<Value>,
     ) -> ApiResult<Plan> {
         let Some(id) = &p.target_id else {
-            return plan_ops(&self.0, r, viewer, raw, &["kb_source.create"]);
+            return plan_ops(&self.0, r, viewer, raw, &["kb_source.create"], None);
         };
         let s = folder::own_source_in(r, &caller_of(viewer), id)?;
         let mut plan = Plan::default();
@@ -722,6 +757,26 @@ impl DraftTarget for KnowledgeTarget {
         })
     }
 
+    fn pre_plan<'a>(
+        &'a self,
+        _: &'a Prepared,
+        raw: &'a [Value],
+    ) -> steve_modules::changes::BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move { pre_plan_folder_creates(&self.0, raw, &KNOWLEDGE_OPS).await })
+    }
+
+    fn plan_with_context(
+        &self,
+        _store: &steve_store::Store,
+        r: &mut steve_store::R<'_>,
+        viewer: &Viewer,
+        _: &Prepared,
+        raw: Vec<Value>,
+        pre: Value,
+    ) -> ApiResult<Plan> {
+        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS, pre.as_object())
+    }
+
     fn plan(
         &self,
         _store: &steve_store::Store,
@@ -730,7 +785,7 @@ impl DraftTarget for KnowledgeTarget {
         _: &Prepared,
         raw: Vec<Value>,
     ) -> ApiResult<Plan> {
-        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS)
+        plan_ops(&self.0, r, viewer, raw, &KNOWLEDGE_OPS, None)
     }
 
     fn revision(
@@ -756,6 +811,45 @@ impl DraftTarget for KnowledgeTarget {
     }
 }
 
+/// Pre-probes folder paths for any `kb_source.create` operations asynchronously *before*
+/// `changes::draft` opens a SQLite read transaction, so Node path checks never run inside
+/// `store.read` or invoke `block_in_place`.
+async fn pre_plan_folder_creates(
+    kb: &Knowledge,
+    raw: &[Value],
+    allowed: &[&str],
+) -> ApiResult<Value> {
+    if !allowed.contains(&"kb_source.create") {
+        return Ok(Value::Null);
+    }
+    let mut probed = Map::new();
+    for op in raw {
+        if op_name(op) != "kb_source.create" {
+            continue;
+        }
+        let said = op.get("path").and_then(text_of).unwrap_or_default();
+        if said.is_empty() {
+            continue;
+        }
+        let expanded = expand_home(kb, &said);
+        if probed.contains_key(&expanded) {
+            continue;
+        }
+        let entry = match folder::check_path_via_node_async(
+            kb,
+            &expanded,
+            steve_store::knowledge::SourceRole::Knowledge,
+        )
+        .await?
+        {
+            Ok(path) => json!({ "ok": path.to_string_lossy() }),
+            Err(why) => json!({ "err": why }),
+        };
+        probed.insert(expanded, entry);
+    }
+    Ok(Value::Object(probed))
+}
+
 /// Plans the creating operations `allowed` on this target; others are “（没认出）” lines.
 fn plan_ops(
     kb: &Knowledge,
@@ -763,6 +857,7 @@ fn plan_ops(
     viewer: &Viewer,
     raw: Vec<Value>,
     allowed: &[&str],
+    pre: Option<&Map<String, Value>>,
 ) -> ApiResult<Plan> {
     let mut plan = Plan::default();
     for op in raw {
@@ -773,7 +868,7 @@ fn plan_ops(
             continue;
         }
         let (stored, lines) = match name.as_str() {
-            "kb_source.create" => plan_create(kb, r, viewer, &op)?,
+            "kb_source.create" => plan_create(kb, r, viewer, &op, pre)?,
             "mem.add" => plan_mem(r, viewer, &op)?,
             "note.create" => plan_note(r, viewer, &op)?,
             "doc.patch" => plan_doc(r, viewer, &op)?,
@@ -837,12 +932,14 @@ fn folder_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| "文件夹".into())
 }
 
-/// `kb_source.create`: the path is checked now; a refusal is the only line, with no op.
+/// `kb_source.create`: the path is checked now (preferring the pre-probed async result collected
+/// by `pre_plan` outside any SQLite read transaction); a refusal is the only line, with no op.
 fn plan_create(
     kb: &Knowledge,
     r: &mut impl steve_store::Read,
     viewer: &Viewer,
     op: &Value,
+    pre: Option<&Map<String, Value>>,
 ) -> ApiResult<Planned> {
     let said = op.get("path").and_then(text_of).unwrap_or_default();
     if said.is_empty() {
@@ -866,12 +963,28 @@ fn plan_create(
             )],
         ))
     };
-    let path =
-        match folder::check_path_via_node(kb, &raw, steve_store::knowledge::SourceRole::Knowledge)?
-        {
-            Ok(p) => p,
-            Err(why) => return refused(why),
-        };
+    let checked = match pre.and_then(|m| m.get(&raw)) {
+        Some(v) => {
+            if let Some(ok) = v.get("ok").and_then(Value::as_str) {
+                Ok(std::path::PathBuf::from(ok))
+            } else if let Some(err) = v.get("err").and_then(Value::as_str) {
+                Err(err.to_string())
+            } else {
+                folder::check_path_via_node(
+                    kb,
+                    &raw,
+                    steve_store::knowledge::SourceRole::Knowledge,
+                )?
+            }
+        }
+        None => {
+            folder::check_path_via_node(kb, &raw, steve_store::knowledge::SourceRole::Knowledge)?
+        }
+    };
+    let path = match checked {
+        Ok(p) => p,
+        Err(why) => return refused(why),
+    };
     if let Some(why) = folder::overlap_reason_in(r, &viewer.ws, &path)? {
         return refused(why);
     }
@@ -1259,6 +1372,18 @@ impl ChangeOp for SourceCreateOp {
         // SQLite writer connection is never held across a Node RPC.
         let f = folder::check_new(&self.0, &source_body(op)?)?;
         serde_json::to_value(&f).map_err(|e| ApiError::Internal(e.to_string()))
+    }
+
+    fn prepare_async<'a>(
+        &'a self,
+        op: &'a Value,
+    ) -> steve_modules::changes::BoxFuture<'a, ApiResult<Value>> {
+        Box::pin(async move {
+            // Native async probe *before* opening the SQLite write transaction: never holds a
+            // blocking-pool thread or calls `block_in_place` while waiting on the Node link.
+            let f = folder::check_new_async(&self.0, &source_body(op)?).await?;
+            serde_json::to_value(&f).map_err(|e| ApiError::Internal(e.to_string()))
+        })
     }
 
     fn apply(&self, w: &mut steve_store::W<'_>, cx: &OpCx, _op: &Value) -> ApiResult<Value> {

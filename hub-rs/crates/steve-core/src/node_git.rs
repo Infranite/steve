@@ -26,8 +26,8 @@ use crate::repo::Item;
 use crate::util::now;
 use crate::{Core, Tx, detach};
 
-/// How long one gathering (or a rebase) may take before it counts as unknown.
-const GATHER_DEADLINE: Duration = Duration::from_secs(180);
+/// How long a remote fetch + rebase on a Node may take before its outcome counts as unknown.
+const REBASE_DEADLINE: Duration = Duration::from_secs(180);
 /// A gathering that has not come back after this is taken for lost.
 const GATHER_STUCK_MS: i64 = 5 * 60_000;
 
@@ -130,16 +130,33 @@ pub(crate) struct Slot {
     running: Option<(u64, i64, Want)>,
 }
 
-/// Runs `f` to completion from synchronous code that holds no lock: on the caller's runtime when
-/// there is one (a blocking thread of it), else on a small one of its own.
-pub(crate) fn block_on<F: std::future::Future>(f: F) -> Option<F::Output> {
+/// Runs `f` to completion from synchronous code that holds NO `Core::lock` or SQLite write lock.
+///
+/// Async request and event paths must use native `.await` counterparts (`*_async`) instead of
+/// calling this bridge. On a multi-thread runtime (e.g. inside `spawn_blocking`), `block_in_place`
+/// runs directly on the blocking thread without stalling Tokio async workers; on a `current_thread`
+/// runtime (unit tests), a short helper thread avoids panicking inside `Handle::block_on`.
+pub(crate) fn block_on<F>(f: F) -> Option<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
     match tokio::runtime::Handle::try_current() {
-        Ok(h) => Some(match h.runtime_flavor() {
+        Ok(h) => match h.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| h.block_on(f))
+                Some(tokio::task::block_in_place(|| h.block_on(f)))
             }
-            _ => h.block_on(f),
-        }),
+            _ => std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .map(|rt| rt.block_on(f))
+            })
+            .join()
+            .ok()
+            .flatten(),
+        },
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -380,16 +397,72 @@ impl Core {
     /// freezing its result, a publish, an answered card). Never under the lock: the caller holds
     /// none. Nothing for an item that is not on a Node.
     pub(crate) fn git_before(&self, item: &str) {
-        let Some(port) = self.node_git() else {
+        let Some((port, ask, want, deadline)) = self.prepare_git_before(item) else {
             return;
         };
-        if !port.on_node(item) {
+        let item_owned = item.to_string();
+        let want_for_rpc = want.clone();
+        let Some(got) = block_on(async move {
+            match tokio::time::timeout(deadline, gather(&*port, &item_owned, want_for_rpc)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(
+                        item = %item_owned,
+                        timeout_ms = deadline.as_millis() as u64,
+                        "node git_before timed out"
+                    );
+                    Err("timed out".into())
+                }
+            }
+        }) else {
+            self.clear_git_running(item, ask);
             return;
+        };
+        self.finish_git_before(item, ask, want, got);
+    }
+
+    /// Native async counterpart to [`Self::git_before`] so async callers never invoke `block_on`
+    /// or `block_in_place` on a Tokio worker thread.
+    pub async fn git_before_async(&self, item: &str) {
+        let core = self.clone();
+        let item_owned = item.to_string();
+        let Some((port, ask, want, deadline)) =
+            tokio::task::spawn_blocking(move || core.prepare_git_before(&item_owned))
+                .await
+                .ok()
+                .flatten()
+        else {
+            return;
+        };
+        let got = match tokio::time::timeout(deadline, gather(&*port, item, want.clone())).await {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    item,
+                    timeout_ms = deadline.as_millis() as u64,
+                    "node git_before_async timed out"
+                );
+                Err("timed out".into())
+            }
+        };
+        let core = self.clone();
+        let item_owned = item.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            core.finish_git_before(&item_owned, ask, want, got);
+        })
+        .await;
+    }
+
+    fn prepare_git_before(&self, item: &str) -> Option<(Arc<dyn NodeGit>, u64, Want, Duration)> {
+        let port = self.node_git()?;
+        if !port.on_node(item) {
+            return None;
         }
+        let deadline = self.git_gather_timeout();
         let (ask, want) = {
             let mut t = self.tx();
             let Ok(Some(i)) = t.db().item(item) else {
-                return;
+                return None;
             };
             let want = t.git_want(&i);
             let s = t.st.git.entry(item.into()).or_default();
@@ -397,19 +470,19 @@ impl Core {
             s.running = Some((s.asked, now(), want.clone()));
             (s.asked, want)
         };
-        let Some(got) = block_on(async {
-            tokio::time::timeout(GATHER_DEADLINE, gather(&*port, item, want.clone()))
-                .await
-                .unwrap_or_else(|_| Err("timed out".into()))
-        }) else {
-            let mut t = self.tx();
-            if let Some(s) = t.st.git.get_mut(item)
-                && s.running.as_ref().is_some_and(|(a, _, _)| *a == ask)
-            {
-                s.running = None;
-            }
-            return;
-        };
+        Some((port, ask, want, deadline))
+    }
+
+    fn clear_git_running(&self, item: &str, ask: u64) {
+        let mut t = self.tx();
+        if let Some(s) = t.st.git.get_mut(item)
+            && s.running.as_ref().is_some_and(|(a, _, _)| *a == ask)
+        {
+            s.running = None;
+        }
+    }
+
+    fn finish_git_before(&self, item: &str, ask: u64, want: Want, got: Gathered) {
         let mut t = self.tx();
         let s = t.st.git.entry(item.into()).or_default();
         if s.running.as_ref().is_some_and(|(a, _, _)| *a == ask) {
@@ -510,14 +583,24 @@ impl Tx<'_> {
         s.asked += 1;
         let ask = s.asked;
         s.running = Some((ask, t, want.clone()));
-        let (core, item) = (self.c.clone(), i.id.clone());
+        let (core, item, deadline) = (self.c.clone(), i.id.clone(), self.c.git_gather_timeout());
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
                     let got =
-                        tokio::time::timeout(GATHER_DEADLINE, gather(&*port, &item, want.clone()))
+                        match tokio::time::timeout(deadline, gather(&*port, &item, want.clone()))
                             .await
-                            .unwrap_or_else(|_| Err("timed out".into()));
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                tracing::warn!(
+                                    item = %item,
+                                    timeout_ms = deadline.as_millis() as u64,
+                                    "node git_gather timed out"
+                                );
+                                Err("timed out".into())
+                            }
+                        };
                     let _ = tokio::task::spawn_blocking(move || {
                         core.git_arrived(&item, ask, want, got)
                     })
@@ -526,8 +609,10 @@ impl Tx<'_> {
             }
             Err(_) => {
                 detach(move || {
-                    let got = block_on(async {
-                        tokio::time::timeout(GATHER_DEADLINE, gather(&*port, &item, want.clone()))
+                    let item_for_rpc = item.clone();
+                    let want_for_rpc = want.clone();
+                    let got = block_on(async move {
+                        tokio::time::timeout(deadline, gather(&*port, &item_for_rpc, want_for_rpc))
                             .await
                             .unwrap_or_else(|_| Err("timed out".into()))
                     })
@@ -599,7 +684,7 @@ impl Tx<'_> {
             Ok(rt) => {
                 rt.spawn(async move {
                     let outcome = tokio::time::timeout(
-                        GATHER_DEADLINE,
+                        REBASE_DEADLINE,
                         rebase(&*port, &item_for_run, &operation),
                     )
                     .await
@@ -611,9 +696,9 @@ impl Tx<'_> {
             }
             Err(_) => {
                 detach(move || {
-                    let outcome = block_on(async {
+                    let outcome = block_on(async move {
                         tokio::time::timeout(
-                            GATHER_DEADLINE,
+                            REBASE_DEADLINE,
                             rebase(&*port, &item_for_run, &operation),
                         )
                         .await

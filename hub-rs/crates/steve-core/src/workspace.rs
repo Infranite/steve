@@ -254,6 +254,192 @@ fn localize_kept_reason(code: &str) -> String {
     }
 }
 
+/// Drop guard that always releases the `Core` single-flight reclaim flag on return, error, panic,
+/// or async task cancellation.
+struct ReclaimGuard(Core);
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        self.0.0.reclaiming.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Snapshot collected under `Core::lock` for a Node-managed closed worktree before off-lock branch
+/// inspection and re-validated backend dispatch.
+struct ReclaimBackendCandidate {
+    item_id: String,
+    cycle: i64,
+    repo: String,
+    branch: Option<String>,
+    cwd: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendDispatch {
+    Dispatched,
+    Fallback,
+    Skip,
+}
+
+fn map_housekeeping_error(e: steve_node_api::Error) -> CoreError {
+    if e.code == steve_node_api::Code::Unavailable {
+        CoreError::NoNodeAvailable(steve_i18n::t!(
+            "core.workspace.node_offline",
+            detail = e.safe_detail.as_str()
+        ))
+    } else {
+        CoreError::Msg(e.safe_detail)
+    }
+}
+
+fn map_housekeeping_timeout(op: &'static str, timeout: Duration) -> CoreError {
+    let detail = format!("{op} timed out after {}ms", timeout.as_millis());
+    tracing::warn!(
+        op,
+        timeout_ms = timeout.as_millis() as u64,
+        "node housekeeping rpc timed out"
+    );
+    CoreError::NoNodeAvailable(steve_i18n::t!(
+        "core.workspace.node_offline",
+        detail = detail.as_str()
+    ))
+}
+
+async fn call_disk_inspect(
+    port: Arc<dyn NodeHousekeeping>,
+    req: DiskInspectRequest,
+    timeout: Duration,
+) -> Result<DiskInspectResponse> {
+    let started = std::time::Instant::now();
+    let res = match tokio::time::timeout(timeout, port.disk_inspect(req)).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(map_housekeeping_error(e)),
+        Err(_) => Err(map_housekeeping_timeout("disk_inspect", timeout)),
+    };
+    tracing::debug!(
+        op = "disk_inspect",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        ok = res.is_ok(),
+        "node housekeeping rpc finished"
+    );
+    res
+}
+
+async fn call_disk_reclaim(
+    port: Arc<dyn NodeHousekeeping>,
+    req: DiskReclaimRequest,
+    timeout: Duration,
+) -> Result<DiskReclaimResponse> {
+    let started = std::time::Instant::now();
+    let res = match tokio::time::timeout(timeout, port.disk_reclaim(req)).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(map_housekeeping_error(e)),
+        Err(_) => Err(map_housekeeping_timeout("disk_reclaim", timeout)),
+    };
+    tracing::debug!(
+        op = "disk_reclaim",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        ok = res.is_ok(),
+        "node housekeeping rpc finished"
+    );
+    res
+}
+
+fn build_reclaimed(mut extra_kept: Vec<Kept>, resp: &DiskReclaimResponse) -> Reclaimed {
+    extra_kept.extend(resp.kept.iter().map(|k| Kept {
+        item: k.item.clone(),
+        reason: localize_kept_reason(&k.reason),
+    }));
+    Reclaimed {
+        skipped: false,
+        free_before: resp.free_before,
+        free_after: resp.free_after,
+        freed: resp
+            .freed
+            .iter()
+            .map(|f| Freed {
+                item: f.item.clone(),
+                caches: f.caches.clone(),
+                bytes: f.bytes,
+            })
+            .collect(),
+        removed: resp.removed.clone(),
+        kept: extra_kept,
+    }
+}
+
+fn build_disk_inspect_request(
+    root: &str,
+    entries: &[Entry],
+    scratch: &[Entry],
+) -> DiskInspectRequest {
+    DiskInspectRequest {
+        worktrees_root: root.to_string(),
+        entries: entries
+            .iter()
+            .map(|e| steve_node_api::DiskInspectTarget {
+                item: e.item.clone(),
+                path: e.path.clone(),
+                repo: String::new(),
+                branch: String::new(),
+            })
+            .collect(),
+        scratch: scratch
+            .iter()
+            .map(|e| steve_node_api::DiskInspectTarget {
+                item: e.item.clone(),
+                path: e.path.clone(),
+                repo: String::new(),
+                branch: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn finish_disk_report(
+    root: String,
+    pol: DiskPolicy,
+    mut entries: Vec<Entry>,
+    mut scratch: Vec<Entry>,
+    resp: DiskInspectResponse,
+) -> DiskReport {
+    let apply = |list: &mut [Entry], measures: Vec<steve_node_api::DiskEntryMeasure>| {
+        let mut by_item: HashMap<String, steve_node_api::DiskEntryMeasure> =
+            measures.into_iter().map(|m| (m.item.clone(), m)).collect();
+        for e in list {
+            if let Some(m) = by_item.remove(&e.item) {
+                e.exists = m.exists;
+                e.bytes = m.bytes;
+                e.cache_bytes = m.cache_bytes;
+                e.caches = m.caches;
+                e.in_use = m.in_use;
+            }
+        }
+    };
+    apply(&mut entries, resp.entries);
+    apply(&mut scratch, resp.scratch);
+    DiskReport {
+        root,
+        free: resp.free,
+        total: resp.total,
+        pressure: resp.free.map(|f| pol.pressure(f)),
+        policy: pol,
+        git: resp.git,
+        trash: resp.trash,
+        entries,
+        scratch,
+        orphans: resp
+            .orphans
+            .into_iter()
+            .map(|o| Orphan {
+                path: o.path,
+                bytes: o.bytes,
+            })
+            .collect(),
+        measured_at: now(),
+    }
+}
+
 impl Core {
     /// Wires the colocated Node's workspace housekeeping port (once).
     pub fn set_housekeeping(&self, h: Arc<dyn NodeHousekeeping>) {
@@ -277,14 +463,26 @@ impl Core {
     }
 
     /// Why no new worktree is made with `free` bytes left (below the floor), and a pass starts
-    /// giving space back.
+    /// giving space back. Spawns an async task on the current Tokio runtime when available so
+    /// reclaim RPCs never hold a blocking thread; falls back to [`crate::detach`] in sync tests.
     pub(crate) fn disk_low(&self, free: u64) -> String {
         let c = self.clone();
-        crate::detach(move || {
-            if let Err(e) = c.reclaim_workspaces() {
-                tracing::debug!("reclaim {e}");
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    if let Err(e) = c.reclaim_workspaces_async().await {
+                        tracing::debug!("reclaim {e}");
+                    }
+                });
             }
-        });
+            Err(_) => {
+                crate::detach(move || {
+                    if let Err(e) = c.reclaim_workspaces() {
+                        tracing::debug!("reclaim {e}");
+                    }
+                });
+            }
+        }
         steve_i18n::t!(
             "core.workspace.disk_low",
             free = human(free),
@@ -292,7 +490,28 @@ impl Core {
         )
     }
 
+    /// Inspect a batch of worktree paths (and optional branch states) on the colocated Node
+    /// asynchronously, bounded by `housekeeping_inspect_timeout`. Must never be called while
+    /// holding `Core::lock`.
+    pub(crate) async fn inspect_worktrees_async(
+        &self,
+        entries: Vec<steve_node_api::DiskInspectTarget>,
+    ) -> Result<DiskInspectResponse> {
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_inspect"
+            )));
+        };
+        let req = DiskInspectRequest {
+            worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
+            entries,
+            scratch: vec![],
+        };
+        call_disk_inspect(port, req, self.housekeeping_inspect_timeout()).await
+    }
+
     /// Inspect a batch of worktree paths (and optional branch states) on the colocated Node.
+    /// Must only be called from blocking/non-async contexts without holding `Core::lock`.
     pub(crate) fn inspect_worktrees(
         &self,
         entries: Vec<steve_node_api::DiskInspectTarget>,
@@ -307,22 +526,38 @@ impl Core {
             entries,
             scratch: vec![],
         };
-        crate::node_git::block_on(port.disk_inspect(req))
+        let timeout = self.housekeeping_inspect_timeout();
+        crate::node_git::block_on(call_disk_inspect(port, req, timeout))
             .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?
-            .map_err(|e| {
-                if e.code == steve_node_api::Code::Unavailable {
-                    CoreError::NoNodeAvailable(steve_i18n::t!(
-                        "core.workspace.node_offline",
-                        detail = e.safe_detail.as_str()
-                    ))
-                } else {
-                    CoreError::Msg(e.safe_detail)
-                }
-            })
+    }
+
+    /// Async counterpart to [`Self::inspect_branch`]: asks the colocated Node whether `branch` in
+    /// `repo` is merged into its default base and what its short head SHA is (`None` head means
+    /// the branch no longer exists). Bounded by `housekeeping_inspect_timeout`.
+    pub(crate) async fn inspect_branch_async(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Option<(bool, Option<String>)> {
+        if repo.is_empty() || branch.is_empty() {
+            return None;
+        }
+        let resp = self
+            .inspect_worktrees_async(vec![steve_node_api::DiskInspectTarget {
+                item: String::new(),
+                path: String::new(),
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+            }])
+            .await
+            .ok()?;
+        let m = resp.entries.into_iter().next()?;
+        m.branch_merged.map(|merged| (merged, m.branch_head))
     }
 
     /// Ask the colocated Node whether `branch` in `repo` is merged into its default base and what
-    /// its short head SHA is (`None` head means the branch no longer exists).
+    /// its short head SHA is (`None` head means the branch no longer exists). Must never be called
+    /// while holding `Core::lock`.
     pub(crate) fn inspect_branch(
         &self,
         repo: &str,
@@ -343,7 +578,31 @@ impl Core {
         m.branch_merged.map(|merged| (merged, m.branch_head))
     }
 
+    /// Async counterpart to [`Self::reclaim_single_closed`]: deterministically reclaims a single
+    /// closed item's worktree and branch on the colocated Node, bounded by
+    /// `housekeeping_reclaim_timeout`. Must never be called while holding `Core::lock`.
+    pub(crate) async fn reclaim_single_closed_async(
+        &self,
+        target: ReclaimClosedTarget,
+    ) -> Result<DiskReclaimResponse> {
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_clean"
+            )));
+        };
+        let req = DiskReclaimRequest {
+            worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
+            git_projects: vec![],
+            closed_worktrees: vec![target],
+            idle_worktrees: vec![],
+            ended_scratch: vec![],
+            low_bytes: u64::MAX,
+        };
+        call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await
+    }
+
     /// Deterministically reclaim a single closed item's worktree and branch on the colocated Node.
+    /// Must never be called while holding `Core::lock`.
     pub(crate) fn reclaim_single_closed(
         &self,
         target: ReclaimClosedTarget,
@@ -361,18 +620,72 @@ impl Core {
             ended_scratch: vec![],
             low_bytes: u64::MAX,
         };
-        crate::node_git::block_on(port.disk_reclaim(req))
+        let timeout = self.housekeeping_reclaim_timeout();
+        crate::node_git::block_on(call_disk_reclaim(port, req, timeout))
             .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))?
-            .map_err(|e| {
-                if e.code == steve_node_api::Code::Unavailable {
-                    CoreError::NoNodeAvailable(steve_i18n::t!(
-                        "core.workspace.node_offline",
-                        detail = e.safe_detail.as_str()
-                    ))
-                } else {
-                    CoreError::Msg(e.safe_detail)
-                }
+    }
+
+    /// Native async counterpart to [`Self::reclaim_workspaces`]: acquires `Core::lock` only in
+    /// short `spawn_blocking` critical sections to collect candidates and apply outcomes, while
+    /// awaiting bounded Node housekeeping RPCs natively off the lock.
+    pub async fn reclaim_workspaces_async(&self) -> Result<Reclaimed> {
+        if self.0.reclaiming.swap(true, Ordering::SeqCst) {
+            return Ok(Reclaimed {
+                skipped: true,
+                ..Default::default()
+            });
+        }
+        let _guard = ReclaimGuard(self.clone());
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_reclaim"
+            )));
+        };
+        let this = self.clone();
+        let (mut req, extra_kept, backend_candidates) =
+            tokio::task::spawn_blocking(move || this.tx().build_reclaim_request())
+                .await
+                .map_err(|e| CoreError::Msg(format!("reclaim prepare task: {e}")))??;
+        for cand in backend_candidates {
+            let keep_branch = match cand.branch.as_deref() {
+                Some(b) => !self
+                    .inspect_branch_async(&cand.repo, b)
+                    .await
+                    .is_some_and(|(merged, _)| merged),
+                None => true,
+            };
+            let this = self.clone();
+            let dispatch = tokio::task::spawn_blocking(move || {
+                let outcome = this
+                    .tx()
+                    .dispatch_reclaim_backend_candidate(&cand, keep_branch)?;
+                Ok::<_, CoreError>((cand, outcome))
             })
+            .await
+            .map_err(|e| CoreError::Msg(format!("reclaim backend dispatch task: {e}")))??;
+            if dispatch.1 == BackendDispatch::Fallback {
+                let cand = dispatch.0;
+                req.closed_worktrees.push(ReclaimClosedTarget {
+                    item: cand.item_id,
+                    path: cand.cwd,
+                    repo: cand.repo,
+                    branch: cand.branch.unwrap_or_default(),
+                    keep_unmerged: false,
+                });
+            }
+        }
+        let resp = call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await?;
+        let reclaimed = build_reclaimed(extra_kept, &resp);
+        self.record_free(reclaimed.free_after.or(reclaimed.free_before));
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let t = this.tx();
+            t.note_freed(&resp.freed)?;
+            t.note_reclaim_outcomes(&resp)
+        })
+        .await
+        .map_err(|e| CoreError::Msg(format!("reclaim commit task: {e}")))??;
+        Ok(reclaimed)
     }
 
     /// One pass on the colocated Node: deletes trash, reclaims closed worktrees/caches, and under
@@ -385,9 +698,8 @@ impl Core {
                 ..Default::default()
             });
         }
-        let r = self.reclaim_pass();
-        self.0.reclaiming.store(false, Ordering::SeqCst);
-        let (reclaimed, resp) = r?;
+        let _guard = ReclaimGuard(self.clone());
+        let (reclaimed, resp) = self.reclaim_pass()?;
         self.record_free(reclaimed.free_after.or(reclaimed.free_before));
         let t = self.tx();
         t.note_freed(&resp.freed)?;
@@ -401,72 +713,63 @@ impl Core {
                 "core.workspace.node_unconnected_reclaim"
             )));
         };
-        let (mut req, mut extra_kept, backend_candidates) = self.tx().build_reclaim_request()?;
+        let (mut req, extra_kept, backend_candidates) = self.tx().build_reclaim_request()?;
         // Dispatch Node-managed closed worktrees through the Node workspace ledger (`tidy_workspace`)
         // while keeping branch inspection off the Core lock; anything the backend does not own falls
-        // through to `disk_reclaim`.
-        for (item, project, branch, cwd) in backend_candidates {
-            let keep_branch = branch.as_deref().is_none_or(|b| {
+        // through to `disk_reclaim` after re-validating the item under the lock.
+        for cand in backend_candidates {
+            let keep_branch = cand.branch.as_deref().is_none_or(|b| {
                 !self
-                    .inspect_branch(&project.path, b)
+                    .inspect_branch(&cand.repo, b)
                     .is_some_and(|(merged, _)| merged)
             });
-            match self
+            if self
                 .tx()
-                .tidy_by_backend_with_branch(&item, branch.as_deref(), &cwd, keep_branch)
+                .dispatch_reclaim_backend_candidate(&cand, keep_branch)?
+                == BackendDispatch::Fallback
             {
-                Ok(true) => continue,
-                Ok(false) => {
-                    req.closed_worktrees.push(ReclaimClosedTarget {
-                        item: item.id,
-                        path: cwd,
-                        repo: project.path,
-                        branch: branch.unwrap_or_default(),
-                        keep_unmerged: false,
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        item = %item.id,
-                        error = %e,
-                        "reclaim skipped closed item whose node tidy dispatch failed"
-                    );
-                }
+                req.closed_worktrees.push(ReclaimClosedTarget {
+                    item: cand.item_id,
+                    path: cand.cwd,
+                    repo: cand.repo,
+                    branch: cand.branch.unwrap_or_default(),
+                    keep_unmerged: false,
+                });
             }
         }
-        let resp = crate::node_git::block_on(port.disk_reclaim(req))
-            .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))?
-            .map_err(|e| {
-                if e.code == steve_node_api::Code::Unavailable {
-                    CoreError::NoNodeAvailable(steve_i18n::t!(
-                        "core.workspace.node_offline",
-                        detail = e.safe_detail.as_str()
-                    ))
-                } else {
-                    CoreError::Msg(e.safe_detail)
-                }
-            })?;
-        extra_kept.extend(resp.kept.iter().map(|k| Kept {
-            item: k.item.clone(),
-            reason: localize_kept_reason(&k.reason),
-        }));
-        let reclaimed = Reclaimed {
-            skipped: false,
-            free_before: resp.free_before,
-            free_after: resp.free_after,
-            freed: resp
-                .freed
-                .iter()
-                .map(|f| Freed {
-                    item: f.item.clone(),
-                    caches: f.caches.clone(),
-                    bytes: f.bytes,
-                })
-                .collect(),
-            removed: resp.removed.clone(),
-            kept: extra_kept,
-        };
+        let timeout = self.housekeeping_reclaim_timeout();
+        let resp = crate::node_git::block_on(call_disk_reclaim(port, req, timeout))
+            .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))??;
+        let reclaimed = build_reclaimed(extra_kept, &resp);
         Ok((reclaimed, resp))
+    }
+
+    /// Native async counterpart to [`Self::disk_report`]: reads workspace entries in a short
+    /// `spawn_blocking` lock section, then awaits the bounded `disk_inspect` Node RPC off lock.
+    pub async fn disk_report_async(&self) -> Result<DiskReport> {
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_disk"
+            )));
+        };
+        let root = self.config().worktrees.to_string_lossy().into_owned();
+        let this = self.clone();
+        let (entries, scratch) = tokio::task::spawn_blocking(move || {
+            let t = this.tx();
+            Ok::<_, CoreError>((t.workspace_entries()?, t.scratch_entries()?))
+        })
+        .await
+        .map_err(|e| CoreError::Msg(format!("disk report prepare task: {e}")))??;
+        let req = build_disk_inspect_request(&root, &entries, &scratch);
+        let resp = call_disk_inspect(port, req, self.housekeeping_inspect_timeout()).await?;
+        self.record_free(resp.free);
+        Ok(finish_disk_report(
+            root,
+            self.config().disk,
+            entries,
+            scratch,
+            resp,
+        ))
     }
 
     /// Every worktree of an item, its size, caches and state, and what is in the folder besides,
@@ -478,80 +781,22 @@ impl Core {
             )));
         };
         let root = self.config().worktrees.to_string_lossy().into_owned();
-        let (mut entries, mut scratch) = {
+        let (entries, scratch) = {
             let t = self.tx();
             (t.workspace_entries()?, t.scratch_entries()?)
         };
-        let req = DiskInspectRequest {
-            worktrees_root: root.clone(),
-            entries: entries
-                .iter()
-                .map(|e| steve_node_api::DiskInspectTarget {
-                    item: e.item.clone(),
-                    path: e.path.clone(),
-                    repo: String::new(),
-                    branch: String::new(),
-                })
-                .collect(),
-            scratch: scratch
-                .iter()
-                .map(|e| steve_node_api::DiskInspectTarget {
-                    item: e.item.clone(),
-                    path: e.path.clone(),
-                    repo: String::new(),
-                    branch: String::new(),
-                })
-                .collect(),
-        };
-        let resp = crate::node_git::block_on(port.disk_inspect(req))
-            .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?
-            .map_err(|e| {
-                if e.code == steve_node_api::Code::Unavailable {
-                    CoreError::NoNodeAvailable(steve_i18n::t!(
-                        "core.workspace.node_offline",
-                        detail = e.safe_detail.as_str()
-                    ))
-                } else {
-                    CoreError::Msg(e.safe_detail)
-                }
-            })?;
+        let req = build_disk_inspect_request(&root, &entries, &scratch);
+        let timeout = self.housekeeping_inspect_timeout();
+        let resp = crate::node_git::block_on(call_disk_inspect(port, req, timeout))
+            .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))??;
         self.record_free(resp.free);
-        let apply = |list: &mut [Entry], measures: Vec<steve_node_api::DiskEntryMeasure>| {
-            let mut by_item: HashMap<String, steve_node_api::DiskEntryMeasure> =
-                measures.into_iter().map(|m| (m.item.clone(), m)).collect();
-            for e in list {
-                if let Some(m) = by_item.remove(&e.item) {
-                    e.exists = m.exists;
-                    e.bytes = m.bytes;
-                    e.cache_bytes = m.cache_bytes;
-                    e.caches = m.caches;
-                    e.in_use = m.in_use;
-                }
-            }
-        };
-        apply(&mut entries, resp.entries);
-        apply(&mut scratch, resp.scratch);
-        let pol = self.config().disk;
-        Ok(DiskReport {
+        Ok(finish_disk_report(
             root,
-            free: resp.free,
-            total: resp.total,
-            pressure: resp.free.map(|f| pol.pressure(f)),
-            policy: pol,
-            git: resp.git,
-            trash: resp.trash,
+            self.config().disk,
             entries,
             scratch,
-            orphans: resp
-                .orphans
-                .into_iter()
-                .map(|o| Orphan {
-                    path: o.path,
-                    bytes: o.bytes,
-                })
-                .collect(),
-            measured_at: now(),
-        })
+            resp,
+        ))
     }
 
     /// At boot, then every ten minutes: a reclaim pass; when it leaves the disk below the floor, the
@@ -572,20 +817,14 @@ impl Core {
                 let warned = warned.clone();
                 async move {
                     let mut level = *warned.lock().unwrap_or_else(|e| e.into_inner());
-                    let c = this.clone();
-                    let r = match tokio::task::spawn_blocking(move || c.reclaim_workspaces()).await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(CoreError::NoNodeAvailable(why))) => {
+                    let r = match this.reclaim_workspaces_async().await {
+                        Ok(r) => r,
+                        Err(CoreError::NoNodeAvailable(why)) => {
                             tracing::debug!("reclaim skipped: {why}");
                             return;
                         }
-                        Ok(Err(e)) => {
-                            tracing::error!("reclaim {e}");
-                            return;
-                        }
                         Err(e) => {
-                            tracing::error!("reclaim task {e}");
+                            tracing::error!("reclaim {e}");
                             return;
                         }
                     };
@@ -596,14 +835,22 @@ impl Core {
                     match r.free_after.map(|f| pol.pressure(f)) {
                         Some(Pressure::Floor) if level != Pressure::Floor => {
                             level = Pressure::Floor;
-                            if let Err(e) = this.warn_floor(r.free_after.unwrap_or(0)) {
-                                tracing::error!("disk notice {e}");
+                            let free = r.free_after.unwrap_or(0);
+                            let c = this.clone();
+                            match tokio::task::spawn_blocking(move || c.warn_floor(free)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => tracing::error!("disk notice {e}"),
+                                Err(e) => tracing::error!("disk notice task {e}"),
                             }
                         }
                         Some(Pressure::Low) if level == Pressure::Ok => {
                             level = Pressure::Low;
-                            if let Err(e) = this.warn_low(r.free_after.unwrap_or(0)) {
-                                tracing::error!("disk notice {e}");
+                            let free = r.free_after.unwrap_or(0);
+                            let c = this.clone();
+                            match tokio::task::spawn_blocking(move || c.warn_low(free)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => tracing::error!("disk notice {e}"),
+                                Err(e) => tracing::error!("disk notice task {e}"),
                             }
                         }
                         Some(Pressure::Ok) => level = Pressure::Ok,
@@ -685,19 +932,9 @@ impl Tx<'_> {
         Path::new(cwd) == self.cfg().scratch.join(item)
     }
 
-    #[allow(clippy::type_complexity)]
     fn build_reclaim_request(
         &self,
-    ) -> Result<(
-        DiskReclaimRequest,
-        Vec<Kept>,
-        Vec<(
-            crate::repo::Item,
-            crate::repo::Project,
-            Option<String>,
-            String,
-        )>,
-    )> {
+    ) -> Result<(DiskReclaimRequest, Vec<Kept>, Vec<ReclaimBackendCandidate>)> {
         let pol = self.cfg().disk;
         let at = now();
         let mut git_projects = Vec::new();
@@ -739,12 +976,13 @@ impl Tx<'_> {
                         if let Some(p) = project.as_ref()
                             && self.has_backend_workspace(&i.id)?
                         {
-                            backend_candidates.push((
-                                i.clone(),
-                                p.clone(),
+                            backend_candidates.push(ReclaimBackendCandidate {
+                                item_id: i.id.clone(),
+                                cycle: i.cycle,
+                                repo: p.path.clone(),
                                 branch,
-                                cwd.to_string(),
-                            ));
+                                cwd: cwd.to_string(),
+                            });
                             continue;
                         }
                         let repo = project.map(|p| p.path).unwrap_or_default();
@@ -792,6 +1030,47 @@ impl Tx<'_> {
             extra_kept,
             backend_candidates,
         ))
+    }
+
+    /// Re-validates a backend-owned closed worktree candidate after off-lock branch inspection and
+    /// dispatches cleanup to the Node backend if the item is still closed and idle.
+    fn dispatch_reclaim_backend_candidate(
+        &self,
+        cand: &ReclaimBackendCandidate,
+        keep_branch: bool,
+    ) -> Result<BackendDispatch> {
+        let Some(item) = self.db().item(&cand.item_id)? else {
+            return Ok(BackendDispatch::Skip);
+        };
+        if !item.is_closed() || item.cycle != cand.cycle {
+            return Ok(BackendDispatch::Skip);
+        }
+        let sessions = self.db().sessions_of_item(&item.id)?;
+        if sessions.iter().any(|s| self.busy(&s.id)) {
+            return Ok(BackendDispatch::Skip);
+        }
+        for s in &sessions {
+            if self.rt().release(&s.id)? != crate::Released::Gone {
+                return Ok(BackendDispatch::Skip);
+            }
+        }
+        match self.tidy_by_backend_with_branch(
+            &item,
+            cand.branch.as_deref(),
+            &cand.cwd,
+            keep_branch,
+        ) {
+            Ok(true) => Ok(BackendDispatch::Dispatched),
+            Ok(false) => Ok(BackendDispatch::Fallback),
+            Err(e) => {
+                tracing::warn!(
+                    item = %item.id,
+                    error = %e,
+                    "reclaim skipped closed item whose node tidy dispatch failed"
+                );
+                Ok(BackendDispatch::Skip)
+            }
+        }
     }
 
     fn scratch_entries(&self) -> Result<Vec<Entry>> {

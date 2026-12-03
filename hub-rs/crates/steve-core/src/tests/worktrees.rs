@@ -191,7 +191,7 @@ fn a_finished_items_worktree_goes_back_through_its_backend_preserving_unmerged_b
     g(&r, &["merge", "-q", "--ff-only", &branch]);
     let s = k.session(&done, "ended");
     k.rt.st().node_made.insert(s.clone());
-    assert!(k.core.tx().tidy_branch_now(&done).unwrap());
+    assert!(k.core.tidy_branch_now(&done).unwrap());
     assert_eq!(k.rt.st().tidies, vec![(s.clone(), false)]);
     assert!(wt.exists(), "the core removed nothing itself");
     // what the backend did is written when it says so
@@ -216,7 +216,7 @@ fn a_finished_items_worktree_goes_back_through_its_backend_preserving_unmerged_b
         .unwrap();
     let s2 = k.session(&open, "ended");
     k.rt.st().node_made.insert(s2.clone());
-    assert!(k.core.tx().tidy_branch_now(&open).unwrap());
+    assert!(k.core.tidy_branch_now(&open).unwrap());
     assert!(k.rt.st().tidies.contains(&(s2.clone(), true)));
     g(&r, &["worktree", "remove", &wt2.to_string_lossy()]);
     k.core.workspace_tidied(&open, true, None).unwrap();
@@ -266,7 +266,7 @@ fn a_busy_session_keeps_the_worktree_and_nothing_is_asked() {
     let s = k.session(&done, "running");
     k.rt.st().node_made.insert(s.clone());
     k.rt.st().turning.insert(s);
-    assert!(!k.core.tx().tidy_branch_now(&done).unwrap());
+    assert!(!k.core.tidy_branch_now(&done).unwrap());
     assert!(k.rt.st().tidies.is_empty());
     assert!(wt.exists());
 }
@@ -489,7 +489,7 @@ fn worktree_cleanup_failure_is_displayed_on_item_and_not_swallowed() {
         "cleanup failure must be shown on item: {tl:?}"
     );
     // Running tidy again does not spam duplicate identical failure lines.
-    assert!(k.core.tx().tidy_branch_now(&id).unwrap());
+    assert!(k.core.tidy_branch_now(&id).unwrap());
     let fail_count = k
         .timeline_texts(&id)
         .iter()
@@ -626,4 +626,230 @@ fn worktree_cleanup_timeline_deduplicates_across_locales_and_renders_per_request
     assert!(zh.contains("worktree locked"), "{zh}");
     assert!(en.contains("Workspace cleanup failed"), "{en}");
     assert!(en.contains("worktree locked"), "{en}");
+}
+
+struct HangingHousekeeping {
+    inspect_entered: tokio::sync::Notify,
+    inspect_release: tokio::sync::Notify,
+    reclaim_entered: tokio::sync::Notify,
+    reclaim_release: tokio::sync::Notify,
+    inspect_calls: std::sync::atomic::AtomicUsize,
+    reclaim_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl HangingHousekeeping {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inspect_entered: tokio::sync::Notify::new(),
+            inspect_release: tokio::sync::Notify::new(),
+            reclaim_entered: tokio::sync::Notify::new(),
+            reclaim_release: tokio::sync::Notify::new(),
+            inspect_calls: std::sync::atomic::AtomicUsize::new(0),
+            reclaim_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::workspace::NodeHousekeeping for HangingHousekeeping {
+    async fn disk_inspect(
+        &self,
+        _req: steve_node_api::DiskInspectRequest,
+    ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
+        self.inspect_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inspect_entered.notify_waiters();
+        self.inspect_release.notified().await;
+        Ok(steve_node_api::DiskInspectResponse {
+            free: None,
+            total: None,
+            git: None,
+            trash: 0,
+            entries: vec![],
+            scratch: vec![],
+            orphans: vec![],
+        })
+    }
+
+    async fn disk_reclaim(
+        &self,
+        _req: steve_node_api::DiskReclaimRequest,
+    ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
+        self.reclaim_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reclaim_entered.notify_waiters();
+        self.reclaim_release.notified().await;
+        Ok(steve_node_api::DiskReclaimResponse {
+            free_before: None,
+            free_after: None,
+            freed: vec![],
+            removed: vec![],
+            kept: vec![],
+            deleted_branches: vec![],
+            kept_branches: vec![],
+            branch_delete_failed: vec![],
+            absent_deleted_branches: vec![],
+            absent_branch_delete_failed: vec![],
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_tidy_branch_reclaim_does_not_hold_core_lock_and_times_out() {
+    use std::time::{Duration, Instant};
+
+    let hk = HangingHousekeeping::new();
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    let timeout = Duration::from_millis(200);
+    k.core.set_rpc_timeouts(timeout, timeout, timeout);
+
+    let (_, p) = project(&k);
+    let done = k.item("done", "收尾", Some(&p));
+    let wt = k.core.config().worktrees.join(&done);
+    k.db()
+        .item_patch(
+            &done,
+            patch![cwd: wt.to_string_lossy().to_string(), branch: "steve/done"],
+        )
+        .unwrap();
+
+    let entered = hk.reclaim_entered.notified();
+    let core = k.core.clone();
+    let done_id = done.clone();
+    let started = Instant::now();
+    let task = tokio::spawn(async move { core.tidy_branch_outcome_async(&done_id).await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("tidy_branch_outcome_async entered disk_reclaim");
+
+    // Core::lock must remain immediately acquirable while disk_reclaim is hung on the Node.
+    let lock_start = Instant::now();
+    let item = {
+        let tx = k.core.tx();
+        tx.db().item(&done).unwrap()
+    };
+    assert!(item.is_some());
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled for {:?} during hung disk_reclaim",
+        lock_start.elapsed()
+    );
+
+    // Without releasing the hung Node RPC, tidy_branch_outcome_async must time out cleanly.
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("tidy_branch_outcome_async must not hang past timeout")
+        .expect("task did not panic")
+        .expect_err("hung disk_reclaim must surface timeout error");
+    assert!(
+        matches!(err, crate::error::CoreError::NoNodeAvailable(_)),
+        "expected NoNodeAvailable on timeout, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_tidy_branch_backend_inspect_and_workspace_tidied_do_not_hold_core_lock() {
+    use std::time::{Duration, Instant};
+
+    let hk = HangingHousekeeping::new();
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    {
+        let mut st = k.rt.st();
+        st.makes_worktrees = true;
+        st.binds_worktrees = true;
+    }
+    k.core.set_rpc_timeouts(
+        Duration::from_millis(250),
+        Duration::from_millis(250),
+        Duration::from_millis(250),
+    );
+
+    let (_, p) = project(&k);
+    let done = k.item("done", "收尾", Some(&p));
+    let wt = k.core.config().worktrees.join(&done);
+    k.db()
+        .item_patch(
+            &done,
+            patch![cwd: wt.to_string_lossy().to_string(), branch: "steve/backend"],
+        )
+        .unwrap();
+    let s = k.session(&done, "ended");
+    k.rt.st().node_made.insert(s.clone());
+
+    // 1. tidy_branch_outcome_async (backend-owned path): inspect_branch runs off Core::lock, and
+    //    re-validation after re-acquiring Core::lock aborts dispatch if the session becomes busy.
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let done_id = done.clone();
+    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&done_id).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("tidy_branch entered inspect_branch");
+
+    let lock_start = Instant::now();
+    {
+        let tx = k.core.tx();
+        assert!(tx.db().item(&done).unwrap().is_some());
+    }
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled during hung backend inspect_branch"
+    );
+    // Mark session busy while inspect_branch is in flight, then release inspect_branch.
+    k.rt.st().turning.insert(s.clone());
+    hk.inspect_release.notify_waiters();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
+        .await
+        .expect("tidy task finished")
+        .expect("tidy task ok")
+        .expect("tidy result ok");
+    assert_eq!(
+        outcome,
+        crate::worktrees::TidyOutcome::Busy,
+        "re-validation under Core::lock must abort backend dispatch when session became busy"
+    );
+    assert!(
+        k.rt.st().tidies.is_empty(),
+        "must not dispatch tidy after session became busy"
+    );
+
+    // 2. workspace_tidied_async: inspect_branch runs off Core::lock and times out gracefully.
+    let entered = hk.inspect_entered.notified();
+    let core = k.core.clone();
+    let done_id = done.clone();
+    let tidied_task =
+        tokio::spawn(async move { core.workspace_tidied_async(&done_id, true, None).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("workspace_tidied entered inspect_branch");
+
+    let lock_start = Instant::now();
+    {
+        let tx = k.core.tx();
+        assert!(tx.db().item(&done).unwrap().is_some());
+    }
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled during hung workspace_tidied inspect_branch"
+    );
+
+    // Do not release inspect_branch: it must time out cleanly and record fallback timeline note.
+    tokio::time::timeout(Duration::from_secs(2), tidied_task)
+        .await
+        .expect("workspace_tidied must not hang past timeout")
+        .expect("task ok")
+        .expect("workspace_tidied records unavailable branch status on timeout");
+    let rows = k.db().timeline(&done).unwrap();
+    assert!(
+        rows.iter()
+            .any(|e| e.code.as_deref() == Some("core.worktree.removed_unmerged_no_sha")),
+        "expected fallback unmerged_no_sha note after inspect_branch timeout, got {rows:?}"
+    );
 }

@@ -659,6 +659,12 @@ impl Kit {
         Kit::with(|_| {})
     }
     pub fn with(f: impl FnOnce(&mut CoreConfig)) -> Kit {
+        Kit::with_housekeeping(Arc::new(TestNodeHousekeeping), f)
+    }
+    pub fn with_housekeeping(
+        housekeeping: Arc<dyn crate::workspace::NodeHousekeeping>,
+        f: impl FnOnce(&mut CoreConfig),
+    ) -> Kit {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = CoreConfig::for_home(dir.path());
         /* the boot resume runs when a test says so (`core.fire_resume()`), not on a clock */
@@ -701,7 +707,7 @@ impl Kit {
             reported: Mutex::new(Some("fake-model".into())),
         });
         let core = Core::new(store, rt.clone(), gw.clone(), cfg);
-        core.set_housekeeping(Arc::new(TestNodeHousekeeping));
+        core.set_housekeeping(housekeeping);
         core.seed().unwrap();
         /* the second Bot the tests give work to: an installation has it only beside Steve's own source */
         core.store()

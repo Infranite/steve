@@ -1453,13 +1453,19 @@ async fn module_change(st: &AppState, c: &Ctx, id: &str, act: Act) -> ApiResult 
         },
         id.to_string(),
     );
-    let r = tokio::task::spawn_blocking(steve_i18n::carry(move || match act {
-        Act::Apply => steve_modules::changes::apply(&m, &caller, &cid),
-        Act::Undo => steve_modules::changes::undo(&m, &caller, &cid),
-        Act::Drop => steve_modules::changes::drop_draft(&m, &caller, &cid),
-    }))
-    .await
-    .map_err(|e| ApiError::internal(format!("config change task: {e}")))?;
+    let r = match act {
+        Act::Apply => steve_modules::changes::apply_async(&m, &caller, &cid).await,
+        Act::Undo => tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            steve_modules::changes::undo(&m, &caller, &cid)
+        }))
+        .await
+        .map_err(|e| ApiError::internal(format!("config change task: {e}")))?,
+        Act::Drop => tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            steve_modules::changes::drop_draft(&m, &caller, &cid)
+        }))
+        .await
+        .map_err(|e| ApiError::internal(format!("config change task: {e}")))?,
+    };
     Ok(match r {
         Ok(v) => {
             let state = match act {

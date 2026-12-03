@@ -654,4 +654,74 @@ fn stale_no_git_result_from_prior_cwd_is_not_reused_after_worktree_attaches() {
     assert_eq!(Some(&frozen), probe.fingerprint_dir(&wt).as_ref());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_node_git_before_does_not_hold_core_lock_and_bounds_wait() {
+    use std::time::Instant;
+
+    struct HangingGit {
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl NodeGit for HangingGit {
+        fn on_node(&self, _item: &str) -> bool {
+            true
+        }
+        async fn facts(&self, _item: &str, _q: Ask) -> ApiResult<GitFacts> {
+            self.entered.notify_waiters();
+            std::future::pending().await
+        }
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &GitFacts,
+            _action: GitAction,
+        ) -> Applied {
+            std::future::pending().await
+        }
+    }
+
+    let k = Kit::new();
+    let port = Arc::new(HangingGit {
+        entered: tokio::sync::Notify::new(),
+    });
+    k.core.set_node_git(port.clone());
+    let timeout = Duration::from_millis(180);
+    k.core.set_rpc_timeouts(timeout, timeout, timeout);
+
+    let i = k.item("run", "挂起 git 采集超时回归", None);
+    let entered = port.entered.notified();
+    let core = k.core.clone();
+    let item_id = i.clone();
+    let started = Instant::now();
+    let task = tokio::spawn(async move { core.git_before_async(&item_id).await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("git_before_async entered NodeGit::facts");
+
+    // Core::lock must stay free while NodeGit::facts hangs.
+    let lock_start = Instant::now();
+    {
+        let tx = k.core.tx();
+        assert!(tx.db().item(&i).unwrap().is_some());
+    }
+    assert!(
+        lock_start.elapsed() < Duration::from_millis(100),
+        "Core::lock stalled during hung git_before_async"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("git_before_async must respect git_gather_timeout, not 180s rebase deadline")
+        .expect("task ok");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "git_before_async took {:?}",
+        started.elapsed()
+    );
+}
+
 /* ── what the goal asks to be shown (ST-57), for an item whose git is on a Node ── */

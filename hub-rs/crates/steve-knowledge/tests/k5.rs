@@ -615,3 +615,177 @@ async fn source_create_draft_apply_probes_node_outside_write_transaction() {
         "apply probed path outside SQLite write transaction"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_folder_probe_in_draft_and_apply_async_does_not_hold_sqlite_or_stall_workers() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use steve_knowledge::sources::folder_node::{FolderPlace, FolderPlaces, Unplaced};
+
+    struct ToggleHangPlaces {
+        inner: common::TestDiskRouter,
+        hang: AtomicBool,
+        entered: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FolderPlaces for ToggleHangPlaces {
+        async fn place(
+            &self,
+            source: &str,
+            scanning: bool,
+        ) -> Result<Option<FolderPlace>, Unplaced> {
+            self.inner.place(source, scanning).await
+        }
+
+        async fn check_path(
+            &self,
+            path: &str,
+        ) -> Result<Option<steve_node_api::PathCheckResponse>, Unplaced> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.hang.load(Ordering::SeqCst) {
+                self.entered.notify_waiters();
+                std::future::pending().await
+            }
+            self.inner.check_path(path).await
+        }
+    }
+
+    let kb = Knowledge::new(|_| {});
+    kb.set_folder_probe_timeout(Duration::from_millis(200));
+    let k2 = kb.clone();
+    let env = TestEnv::new(move |r| drafts::register(r, k2));
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(home_dir.path()).unwrap();
+    for d in [".steve", "wiki/客户"] {
+        fs::create_dir_all(home.join(d)).unwrap();
+    }
+    assert!(kb.set_folder_policy(FolderPolicy::new(&home, home.join(".steve"))));
+    let places = Arc::new(ToggleHangPlaces {
+        inner: common::TestDiskRouter(common::TestDiskPlaces::new(env.store().clone())),
+        hang: AtomicBool::new(true),
+        entered: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    assert!(kb.set_folder_places(places.clone()));
+    fixture::seed_draft_org(env.store()).unwrap();
+
+    let wiki = home.join("wiki/客户").to_string_lossy().into_owned();
+
+    // 1. Draft planning (both `kb_source` and `knowledge` targets) runs check_path natively async
+    //    in `pre_plan` before any SQLite transaction and times out cleanly at folder_probe_timeout.
+    for target in ["kb_source", "knowledge"] {
+        env.gateway.reply(
+            json!({ "ops": [{"op": "kb_source.create", "path": wiki, "name": "客户资料"}] })
+                .to_string(),
+        );
+        let entered = places.entered.notified();
+        let mods = env.modules.clone();
+        let started = Instant::now();
+        let draft_task = tokio::spawn(async move {
+            changes::draft(
+                &mods,
+                &caller(WS, ME),
+                target,
+                None,
+                "把客户资料加入知识库",
+                Origin::default(),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("draft entered pre_plan check_path");
+
+        // SQLite reads & writes AND async workers must remain completely unblocked.
+        let rw_start = Instant::now();
+        env.store()
+            .write(|_tx| Ok::<(), steve_store::StoreError>(()))
+            .expect("SQLite write lock must stay free during draft path probe");
+        let tick = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            42usize
+        })
+        .await
+        .unwrap();
+        assert_eq!(tick, 42);
+        assert!(
+            rw_start.elapsed() < Duration::from_millis(120),
+            "SQLite or async worker stalled for {:?}",
+            rw_start.elapsed()
+        );
+
+        let err = tokio::time::timeout(Duration::from_secs(2), draft_task)
+            .await
+            .expect("draft must time out cleanly")
+            .expect("task ok")
+            .expect_err("hung folder probe must return offline rule error");
+        assert!(
+            matches!(err, steve_modules::ApiError::Rule(_)),
+            "expected Rule error on probe timeout, got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    // 2. Now create a valid draft while Node is responsive, then hang the Node during apply_async.
+    places.hang.store(false, Ordering::SeqCst);
+    env.gateway.reply(
+        json!({ "ops": [{"op": "kb_source.create", "path": wiki, "name": "客户资料"}] })
+            .to_string(),
+    );
+    let proposal = changes::draft(
+        &env.modules,
+        &caller(WS, ME),
+        "kb_source",
+        None,
+        "把客户资料加入知识库",
+        Origin::default(),
+    )
+    .await
+    .expect("draft succeeds when Node is responsive");
+
+    places.hang.store(true, Ordering::SeqCst);
+    let entered = places.entered.notified();
+    let mods = env.modules.clone();
+    let pid = proposal.id.clone();
+    let started = Instant::now();
+    let apply_task =
+        tokio::spawn(async move { changes::apply_async(&mods, &caller(WS, ME), &pid).await });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("apply_async entered SourceCreateOp::prepare_async");
+
+    // SQLite write lock AND async workers remain unblocked while apply_async waits on the Node.
+    let rw_start = Instant::now();
+    env.store()
+        .write(|_tx| Ok::<(), steve_store::StoreError>(()))
+        .expect("SQLite write lock must stay free during apply_async path probe");
+    let tick = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        7usize
+    })
+    .await
+    .unwrap();
+    assert_eq!(tick, 7);
+    assert!(rw_start.elapsed() < Duration::from_millis(120));
+
+    let err = tokio::time::timeout(Duration::from_secs(2), apply_task)
+        .await
+        .expect("apply_async must time out cleanly")
+        .expect("task ok")
+        .expect_err("hung folder probe must fail apply_async");
+    assert!(
+        matches!(err, steve_modules::ApiError::Rule(_)),
+        "expected Rule error on apply_async probe timeout, got {err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // Once the Node recovers, applying the same still-draft changeset succeeds via apply_async.
+    places.hang.store(false, Ordering::SeqCst);
+    let applied = changes::apply_async(&env.modules, &caller(WS, ME), &proposal.id)
+        .await
+        .expect("apply_async succeeds once Node recovers");
+    assert_eq!(applied["ok"], json!(true));
+}

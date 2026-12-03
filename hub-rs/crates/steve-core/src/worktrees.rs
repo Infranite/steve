@@ -31,7 +31,7 @@ pub struct WorktreeBackfillReport {
     pub failed: usize,
 }
 
-/// Typed outcome of [`Tx::tidy_branch_outcome`].
+/// Typed outcome of [`Core::tidy_branch_outcome`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TidyOutcome {
     /// A session of the item is still busy or releasing; caller must retry later.
@@ -46,6 +46,30 @@ pub(crate) enum TidyOutcome {
     Dispatched,
     /// Worktree could not be removed (dirty, missing repo, git failure); shown on the item.
     Failed,
+}
+
+/// Snapshot collected under `Core::lock` before running off-lock Node housekeeping RPCs for a
+/// closed item's worktree cleanup.
+pub(crate) struct TidyPlan {
+    pub(crate) cycle: i64,
+    pub(crate) cwd: String,
+    pub(crate) repo: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) backend_owned: bool,
+}
+
+/// Result of Phase 1 (`Tx::prepare_tidy_branch`) under `Core::lock`.
+pub(crate) enum TidyPrep {
+    Immediate(TidyOutcome),
+    Proceed(TidyPlan),
+}
+
+/// Snapshot collected under `Core::lock` when `workspace_tidied` needs an off-lock `inspect_branch`
+/// RPC to record whether the branch was deleted or preserved.
+struct WorkspaceTidiedInspect {
+    cwd: String,
+    repo: String,
+    branch: String,
 }
 
 struct BackfillCandidate {
@@ -100,8 +124,50 @@ impl Core {
     }
 
     /// The item's worktree was given back by its backend (`removed`), or failed/kept with `detail`.
+    /// Collects item metadata under a short `Core::lock`, runs any required `inspect_branch` Node
+    /// RPC off the lock with a bounded timeout, and re-acquires `Core::lock` to record the note.
     pub fn workspace_tidied(&self, item: &str, removed: bool, detail: Option<&str>) -> Result<()> {
-        self.tx().workspace_tidied(item, removed, detail)
+        let Some(inspect) = self.tx().prepare_workspace_tidied(item, removed, detail)? else {
+            return Ok(());
+        };
+        let inspected = self.inspect_branch(&inspect.repo, &inspect.branch);
+        self.tx()
+            .apply_workspace_tidied_inspect(item, &inspect, inspected)
+    }
+
+    /// Native async counterpart to [`Self::workspace_tidied`] so async callers never invoke
+    /// `block_on` or hold `Core::lock` across `inspect_branch`.
+    pub async fn workspace_tidied_async(
+        &self,
+        item: &str,
+        removed: bool,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let this = self.clone();
+        let item_owned = item.to_string();
+        let detail_owned = detail.map(str::to_string);
+        let Some(inspect) = tokio::task::spawn_blocking(move || {
+            this.tx()
+                .prepare_workspace_tidied(&item_owned, removed, detail_owned.as_deref())
+        })
+        .await
+        .map_err(|e| {
+            crate::error::CoreError::Msg(format!("workspace_tidied prepare task: {e}"))
+        })??
+        else {
+            return Ok(());
+        };
+        let inspected = self
+            .inspect_branch_async(&inspect.repo, &inspect.branch)
+            .await;
+        let this = self.clone();
+        let item_owned = item.to_string();
+        tokio::task::spawn_blocking(move || {
+            this.tx()
+                .apply_workspace_tidied_inspect(&item_owned, &inspect, inspected)
+        })
+        .await
+        .map_err(|e| crate::error::CoreError::Msg(format!("workspace_tidied apply task: {e}")))?
     }
 
     /// One-time idempotent backfill for already-closed items whose worktree still exists on the
@@ -222,7 +288,7 @@ impl Core {
                 needs_outbox = true;
             }
             if !needs_outbox {
-                match self.tx().tidy_branch_outcome(&cand.id) {
+                match self.tidy_branch_outcome(&cand.id) {
                     Ok(TidyOutcome::Cleaned | TidyOutcome::Dispatched) => {
                         report.cleaned += 1;
                     }
@@ -538,27 +604,6 @@ impl Tx<'_> {
         )))
     }
 
-    /// A closed item's worktree that its backend made is given back by it. `true`: dispatched to
-    /// the backend; `false`: fall through to Node housekeeping (`disk_reclaim`).
-    pub(crate) fn tidy_by_backend(
-        &self,
-        i: &Item,
-        p: &crate::repo::Project,
-        branch: Option<&str>,
-        cwd: &str,
-    ) -> Result<bool> {
-        if !self.has_backend_workspace(&i.id)? {
-            return Ok(false);
-        }
-        let keep_branch = branch.is_none_or(|b| {
-            !self
-                .c
-                .inspect_branch(&p.path, b)
-                .is_some_and(|(merged, _)| merged)
-        });
-        self.tidy_by_backend_with_branch(i, branch, cwd, keep_branch)
-    }
-
     /// Whether the backend tracks a prepared workspace for any session of `item_id`.
     pub(crate) fn has_backend_workspace(&self, item_id: &str) -> Result<bool> {
         if !self.rt().makes_worktrees() {
@@ -698,9 +743,16 @@ impl Tx<'_> {
         )
     }
 
-    fn workspace_tidied(&self, item_id: &str, removed: bool, detail: Option<&str>) -> Result<()> {
+    /// Phase 1 of [`Core::workspace_tidied`]: handles outcomes that need no Node RPC immediately
+    /// under `Core::lock`, or returns the `(cwd, repo, branch)` snapshot to inspect off the lock.
+    fn prepare_workspace_tidied(
+        &self,
+        item_id: &str,
+        removed: bool,
+        detail: Option<&str>,
+    ) -> Result<Option<WorkspaceTidiedInspect>> {
         let Some(i) = self.db().item(item_id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let cwd = self
             .item_worktree_dir(&i)?
@@ -729,15 +781,15 @@ impl Tx<'_> {
             )
             .increment(1);
             let note = WorktreeNote::CleanupFailed {
-                cwd: cwd.clone(),
+                cwd,
                 error: reason.into(),
             };
             self.note_cleanup_once(item_id, &note)?;
-            return Ok(());
+            return Ok(None);
         }
 
         let partial_error = detail.map(str::trim).filter(|s| !s.is_empty());
-        let (note, outcome, branch_label) = match (project.as_ref(), branch) {
+        match (project.as_ref(), branch) {
             (Some(_), Some(branch)) if partial_error.is_some() => {
                 let err = partial_error.unwrap_or_default();
                 tracing::warn!(
@@ -747,74 +799,104 @@ impl Tx<'_> {
                     error = err,
                     "node removed worktree but failed to delete branch"
                 );
-                (
-                    WorktreeNote::RemovedBranchFailed {
-                        cwd: cwd.clone(),
-                        branch: branch.into(),
-                        error: err.into(),
-                    },
-                    "partial",
-                    "delete_failed",
+                metrics::counter!(
+                    "steve_worktree_cleanup_total",
+                    "backend" => "node",
+                    "outcome" => "partial",
+                    "branch" => "delete_failed"
                 )
+                .increment(1);
+                let note = WorktreeNote::RemovedBranchFailed {
+                    cwd,
+                    branch: branch.into(),
+                    error: err.into(),
+                };
+                self.note_cleanup_once(item_id, &note)?;
+                Ok(None)
             }
-            (Some(p), Some(branch)) => match self.c.inspect_branch(&p.path, branch) {
-                Some((_, Some(h))) => {
-                    tracing::info!(
-                        item = item_id,
-                        cwd = %cwd,
-                        branch,
-                        head = %h,
-                        "node removed worktree and preserved unmerged branch"
-                    );
-                    (
-                        WorktreeNote::RemovedUnmerged {
-                            cwd: cwd.clone(),
-                            branch: branch.into(),
-                            head: h,
-                        },
-                        "removed",
-                        "preserved",
-                    )
-                }
-                Some((_, None)) => {
-                    tracing::info!(
-                        item = item_id,
-                        cwd = %cwd,
-                        branch,
-                        "node removed worktree and deleted merged branch"
-                    );
-                    (
-                        WorktreeNote::RemovedMerged {
-                            cwd: cwd.clone(),
-                            branch: branch.into(),
-                        },
-                        "removed",
-                        "deleted",
-                    )
-                }
-                None => {
-                    tracing::info!(
-                        item = item_id,
-                        cwd = %cwd,
-                        branch,
-                        "node removed worktree; branch status unavailable"
-                    );
-                    (
-                        WorktreeNote::RemovedUnmergedNoSha {
-                            cwd: cwd.clone(),
-                            branch: branch.into(),
-                        },
-                        "removed",
-                        "preserved",
-                    )
-                }
-            },
+            (Some(p), Some(branch)) => Ok(Some(WorkspaceTidiedInspect {
+                cwd,
+                repo: p.path.clone(),
+                branch: branch.to_string(),
+            })),
             _ => {
                 tracing::info!(item = item_id, cwd = %cwd, "node removed worktree");
+                metrics::counter!(
+                    "steve_worktree_cleanup_total",
+                    "backend" => "node",
+                    "outcome" => "removed",
+                    "branch" => "none"
+                )
+                .increment(1);
+                let note = WorktreeNote::RemovedOnly { cwd };
+                self.note_cleanup_once(item_id, &note)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Phase 3 of [`Core::workspace_tidied`]: re-verifies the item still exists and records the
+    /// timeline note and metric from the off-lock `inspect_branch` result.
+    fn apply_workspace_tidied_inspect(
+        &self,
+        item_id: &str,
+        inspect: &WorkspaceTidiedInspect,
+        inspected: Option<(bool, Option<String>)>,
+    ) -> Result<()> {
+        if self.db().item(item_id)?.is_none() {
+            return Ok(());
+        }
+        let cwd = &inspect.cwd;
+        let branch = inspect.branch.as_str();
+        let (note, outcome, branch_label) = match inspected {
+            Some((_, Some(h))) => {
+                tracing::info!(
+                    item = item_id,
+                    cwd = %cwd,
+                    branch,
+                    head = %h,
+                    "node removed worktree and preserved unmerged branch"
+                );
                 (
-                    WorktreeNote::RemovedOnly { cwd: cwd.clone() },
+                    WorktreeNote::RemovedUnmerged {
+                        cwd: cwd.clone(),
+                        branch: branch.into(),
+                        head: h,
+                    },
                     "removed",
-                    "none",
+                    "preserved",
+                )
+            }
+            Some((_, None)) => {
+                tracing::info!(
+                    item = item_id,
+                    cwd = %cwd,
+                    branch,
+                    "node removed worktree and deleted merged branch"
+                );
+                (
+                    WorktreeNote::RemovedMerged {
+                        cwd: cwd.clone(),
+                        branch: branch.into(),
+                    },
+                    "removed",
+                    "deleted",
+                )
+            }
+            None => {
+                tracing::info!(
+                    item = item_id,
+                    cwd = %cwd,
+                    branch,
+                    "node removed worktree; branch status unavailable"
+                );
+                (
+                    WorktreeNote::RemovedUnmergedNoSha {
+                        cwd: cwd.clone(),
+                        branch: branch.into(),
+                    },
+                    "removed",
+                    "preserved",
                 )
             }
         };
