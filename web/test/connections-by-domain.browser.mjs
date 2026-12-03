@@ -273,6 +273,7 @@ async function run({ width, scheme, lang }) {
   const calPatches = []
   const channelPatches = []
   const errors = []
+  let pluginLoads = 0
   const page = await browser.newPage({ locale: lang, viewport: { width, height: 960 }, colorScheme: scheme, reducedMotion: "reduce" })
   page.setDefaultTimeout(10000)
   page.on("pageerror", (e) => errors.push(e.message))
@@ -286,6 +287,7 @@ async function run({ width, scheme, lang }) {
     const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) })
 
     if (p === "/connections/integrations" && m === "GET") return json(makeFixture(capsChat, pausedChat, capsCal, capsGh))
+    if (p === "/plugins" && m === "GET") { pluginLoads++; return json({ target: "fixture", owner: false, stores: [] }) }
     if (p === "/connections/con_29eaf" && m === "PATCH") {
       const body = req.postDataJSON()
       patches.push(body)
@@ -372,6 +374,7 @@ async function run({ width, scheme, lang }) {
     // Mail is cleanly in unconnected domains; generic ext_ws ghost card never appears.
     assert.equal(await page.locator('[data-unconnected-domain="mail"]').count(), 1)
     assert.equal(await page.getByText("其他聊天工具").count(), 0)
+    assert.equal(pluginLoads, 1, "overview loads /api/plugins once")
     await fits("overview-domain")
     await shot("after-01-connections-by-domain")
 
@@ -507,6 +510,7 @@ async function run({ width, scheme, lang }) {
     assert.ok(channelPatches.some((b) => b?.trigger?.reply === "quote"))
     await fits("detail-im-advanced")
 
+    assert.equal(pluginLoads, 1, "connection detail pages and cap toggles must not fetch /api/plugins")
     assert.deepEqual(errors, [])
   } finally {
     await page.close()
