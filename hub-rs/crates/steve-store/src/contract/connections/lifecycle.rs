@@ -3,7 +3,6 @@
 use sea_query::{Expr, ExprTrait, Order, Query, SelectStatement};
 use serde_json::Value;
 
-use crate::contract::Json;
 use crate::{Read, Result};
 
 pub(crate) fn for_account(account: &str) -> SelectStatement {
@@ -18,15 +17,6 @@ pub(crate) fn ids_for_account(r: &mut impl Read, account: &str) -> Result<Vec<St
     r.all(for_account(account).order_by("id", Order::Asc), |row| {
         row.get(0)
     })
-}
-
-pub struct RuntimeConnection {
-    pub ws: String,
-    pub adapter: String,
-    pub status: String,
-    pub caps: Vec<String>,
-    pub credential: Option<String>,
-    pub config: Value,
 }
 
 pub fn has_enabled_cap(r: &mut impl Read, id: &str, cap: &str) -> Result<bool> {
@@ -81,32 +71,6 @@ pub fn personal_user(r: &mut impl Read, ws: &str, connection: &str) -> Result<Op
         return Ok(None);
     };
     crate::parties::user_id(r, &party)
-}
-
-pub fn get(r: &mut impl Read, id: &str) -> Result<Option<RuntimeConnection>> {
-    r.one(
-        Query::select()
-            .columns([
-                "workspace_id",
-                "adapter",
-                "status",
-                "caps",
-                "credential_item",
-                "config",
-            ])
-            .from("connections")
-            .and_where(Expr::col("id").eq(id)),
-        |row| {
-            Ok(RuntimeConnection {
-                ws: row.get(0)?,
-                adapter: row.get(1)?,
-                status: row.get(2)?,
-                caps: row.get::<Json<_>>(3)?.0,
-                credential: row.get(4)?,
-                config: row.get::<Json<_>>(5)?.0,
-            })
-        },
-    )
 }
 
 pub fn adapter_ids(r: &mut impl Read) -> Result<Vec<(String, String)>> {

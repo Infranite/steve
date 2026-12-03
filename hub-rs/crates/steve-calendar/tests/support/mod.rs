@@ -307,6 +307,7 @@ impl H {
         .id;
         accounts::create(
             m,
+            &self.conns,
             &me(),
             NewAccountBody {
                 system_id: "mail".into(),

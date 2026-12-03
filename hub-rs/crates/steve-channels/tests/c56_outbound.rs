@@ -5602,6 +5602,61 @@ async fn recovery_permission_missing_is_reviewed_undoable_and_separate_from_retr
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recovery_permission_undo_preserves_saved_caps_when_adapter_is_uninstalled() {
+    let h = setup().await;
+    checks_pass(&h);
+    h.env.gateway.script(H_SAFETY, REPLY);
+    let r = push(
+        &h,
+        &h.me,
+        msg(
+            "C_DEV",
+            "permission-uninstalled-undo",
+            "ulilei",
+            "请回答",
+            true,
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    let m = r.out_message_id.unwrap();
+    decide(&h, &r.decision_id.unwrap(), "yes", "").unwrap();
+    seed::connections::set_connection_caps_msg_receive(h.env.store(), &h.me).unwrap();
+    h.env.clock.advance(11_000);
+    h.outbox.send_due(&h.ch).await;
+    assert_eq!(status(&h, &m), "failed");
+
+    let proposal = req(
+        &h.api,
+        "POST",
+        &format!("/chan-messages/{m}/authorization"),
+        Some(json!({})),
+    )
+    .await;
+    let id = proposal["id"].as_str().unwrap();
+    steve_modules::changes::apply(&h.env.modules, &caller(WS, ME), id).unwrap();
+
+    // Simulate uninstalling the adapter after applying the changeset without bumping connection revision.
+    steve_store::testkit::modules::connections_pairing::unregister_adapter(h.env.store(), &h.me)
+        .unwrap();
+    steve_modules::changes::undo(&h.env.modules, &caller(WS, ME), id).unwrap();
+
+    let (raw_caps, raw_disabled) =
+        steve_store::testkit::modules::connections_pairing::raw_caps_and_disabled(
+            h.env.store(),
+            &h.me,
+        )
+        .unwrap();
+    assert_eq!(
+        raw_caps,
+        vec!["msg.receive".to_string()],
+        "undo on an uninstalled adapter must not wipe saved caps"
+    );
+    assert_eq!(raw_disabled, vec!["msg.send_as_user".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn recovery_platform_scope_failure_cannot_be_faked_as_local_authorization() {
     for code in ["99991672", "99991679"] {
         let h = setup().await;

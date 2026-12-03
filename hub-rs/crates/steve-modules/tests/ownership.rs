@@ -26,7 +26,7 @@ fn env() -> TestEnv {
 
 fn app(t: &TestEnv) -> Router {
     contacts::routes(accounts::ports())
-        .merge(accounts::routes())
+        .merge(accounts::routes(t.connections()))
         .with_state(t.modules.clone())
 }
 
