@@ -1986,3 +1986,339 @@ async fn worktree_rebase_fetch_and_remote_tags_block_poisoned_config_and_disallo
 
     node.shutdown().await;
 }
+
+/// Regression for #809 R3-B2:
+/// A forged `.git` pointer targeting another ordinary repository, a mismatched worktree entry,
+/// a worktree missing `commondir`, or `<steve_home>/{worktrees,scratch}` / `<node_home>/worktrees`
+/// MUST be refused by `untrusted_head_of`, `LocalNode` read probes (`git_facts`), and write paths
+/// (`git_apply` / `disk_reclaim`), leaving the victim repository byte-for-byte untouched.
+#[tokio::test]
+async fn forged_cross_repo_and_steve_home_dot_git_pointers_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = steve_home.join("data/node");
+    let user_home = root.join("user");
+    let workspace_root = root.join("projects");
+    let victim_repo = workspace_root.join("victim-repo");
+    let victim_wt = workspace_root.join("victim-wt");
+    for d in [&steve_home, &node_home, &user_home, &workspace_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Set up an ordinary project repository with a remote URL, a merged branch, a real linked
+    // worktree, and an extra commit on `main`.
+    init_repo(&victim_repo);
+    git_ok(
+        &victim_repo,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://example.com/org/victim.git",
+        ],
+    );
+    git_ok(&victim_repo, &["branch", "merged-victim"]);
+    git_ok(
+        &victim_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            &victim_wt.to_string_lossy(),
+            "main",
+        ],
+    );
+    std::fs::write(victim_repo.join("tracked.txt"), "second commit\n").unwrap();
+    git_ok(&victim_repo, &["add", "tracked.txt"]);
+    git_ok(&victim_repo, &["commit", "-q", "-m", "advance main"]);
+
+    let victim_head_bytes = std::fs::read(victim_repo.join(".git/HEAD")).unwrap();
+    let victim_cfg_bytes = std::fs::read(victim_repo.join(".git/config")).unwrap();
+    let victim_idx_bytes = std::fs::read(victim_repo.join(".git/index")).unwrap();
+    let victim_merged_ref =
+        std::fs::read(victim_repo.join(".git/refs/heads/merged-victim")).unwrap();
+    let victim_head_sha = {
+        let out = StdCommand::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&victim_repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Case 1: direct cross-repo pointer (`gitdir: <victim_repo>/.git`)
+    let attacker_direct = workspace_root.join("attacker-direct");
+    std::fs::create_dir_all(&attacker_direct).unwrap();
+    std::fs::write(
+        attacker_direct.join(".git"),
+        format!("gitdir: {}\n", victim_repo.join(".git").display()),
+    )
+    .unwrap();
+
+    // Case 2: pointer into real `<victim_repo>/.git/worktrees/victim-wt`, wrong backlink
+    let attacker_wrong_backlink = workspace_root.join("attacker-wrong-backlink");
+    std::fs::create_dir_all(&attacker_wrong_backlink).unwrap();
+    std::fs::write(
+        attacker_wrong_backlink.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            victim_repo.join(".git/worktrees/victim-wt").display()
+        ),
+    )
+    .unwrap();
+
+    // Case 3: missing `commondir` file even with valid `<common>/worktrees/x` and matching backlink
+    let missing_common = workspace_root.join("missing-commondir-common.git");
+    let missing_wt_meta = missing_common.join("worktrees/x");
+    std::fs::create_dir_all(missing_common.join("objects")).unwrap();
+    std::fs::create_dir_all(&missing_wt_meta).unwrap();
+    std::fs::write(missing_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let attacker_missing_commondir = workspace_root.join("attacker-missing-commondir");
+    std::fs::create_dir_all(&attacker_missing_commondir).unwrap();
+    std::fs::write(
+        attacker_missing_commondir.join(".git"),
+        format!("gitdir: {}\n", missing_wt_meta.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        missing_wt_meta.join("gitdir"),
+        format!("{}/.git\n", attacker_missing_commondir.display()),
+    )
+    .unwrap();
+
+    // Cases 4-6: structurally valid linked metadata forged under <steve_home>/scratch,
+    // <steve_home>/worktrees, and <node_home>/worktrees.
+    let mut home_attackers = Vec::new();
+    for (label, target_common) in [
+        ("steve-scratch", steve_home.join("scratch/other-item/.git")),
+        (
+            "steve-worktrees",
+            steve_home.join("worktrees/other-item/.git"),
+        ),
+        (
+            "node-worktrees",
+            node_home.join("worktrees/other-item/.git"),
+        ),
+    ] {
+        let wt_meta = target_common.join("worktrees/x");
+        std::fs::create_dir_all(target_common.join("objects")).unwrap();
+        std::fs::create_dir_all(&wt_meta).unwrap();
+        std::fs::write(target_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let atk = workspace_root.join(format!("attacker-{label}"));
+        std::fs::create_dir_all(&atk).unwrap();
+        std::fs::write(atk.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
+        std::fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_meta.join("gitdir"), format!("{}/.git\n", atk.display())).unwrap();
+        home_attackers.push((label, atk, target_common));
+    }
+
+    // Standalone repo under `<steve_home>/scratch/standalone-ok` remains allowed as positive control.
+    let scratch_standalone = steve_home.join("scratch/standalone-ok");
+    let scratch_head = init_repo(&scratch_standalone);
+
+    let homes = (steve_home.as_path(), node_home.as_path());
+    let confine = Confine::choose(&steve_home, &node_home, Some("1".to_string()));
+    let node = LocalNode::open(make_node_config(
+        steve_home.clone(),
+        node_home.clone(),
+        user_home.clone(),
+        vec![Root {
+            id: RootId::new("proj").unwrap(),
+            path: workspace_root.clone(),
+            display: "projects".into(),
+            access: RootAccess::ReadWrite,
+        }],
+        PolicyCeiling::unlimited(),
+    ))
+    .unwrap();
+    node.enable_host_ops();
+    let t = now_ms();
+
+    let mut cases: Vec<(&str, &Path, &str)> = vec![
+        ("direct", &attacker_direct, "attacker-direct"),
+        (
+            "wrong-backlink",
+            &attacker_wrong_backlink,
+            "attacker-wrong-backlink",
+        ),
+        (
+            "missing-commondir",
+            &attacker_missing_commondir,
+            "attacker-missing-commondir",
+        ),
+    ];
+    let home_case_names: Vec<String> = home_attackers
+        .iter()
+        .map(|(l, _, _)| format!("attacker-{l}"))
+        .collect();
+    for ((label, path, _), rel) in home_attackers.iter().zip(home_case_names.iter()) {
+        cases.push((label, path.as_path(), rel.as_str()));
+    }
+
+    for (idx, (label, atk_path, rel_name)) in cases.iter().enumerate() {
+        let head_err = workspace::untrusted_head_of(
+            atk_path,
+            &confine,
+            homes,
+            Some(&user_home),
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .unwrap_err();
+        assert_eq!(
+            head_err.code,
+            Code::Forbidden,
+            "{label}: untrusted_head_of unexpectedly failed with {head_err:?}"
+        );
+        assert!(
+            workspace::untrusted_dirty_check(atk_path, &confine, homes, Some(&user_home)).is_err(),
+            "{label}: untrusted_dirty_check unexpectedly succeeded"
+        );
+
+        let op_id = OperationId::new(format!("op-prep-forged-{idx}")).unwrap();
+        node.prepare_workspace(Command {
+            id: op_id.clone(),
+            issued_at: Timestamp(t),
+            accept_before: Timestamp(t + 60_000),
+            grant: GrantId::new(format!("g-prep-forged-{idx}")).unwrap(),
+            body: Prepare {
+                resource: format!("res-forged-{idx}"),
+                kind: PrepareKind::Existing {
+                    dir: RootPath {
+                        root: RootId::new("proj").unwrap(),
+                        rel: RelPath::new(*rel_name).unwrap(),
+                    },
+                },
+            },
+        })
+        .await
+        .unwrap();
+        let view = loop {
+            let rec = node.operation(op_id.clone()).await.unwrap();
+            match rec.state {
+                Observed::Finished {
+                    result: Some(OperationResult::Workspace(v)),
+                    ..
+                } => break v,
+                Observed::Finished { error, .. } => panic!("{label}: prepare failed: {error:?}"),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+
+        let remote_err = node
+            .git_facts(GitQuery {
+                workspace: view.workspace.clone(),
+                fetch: false,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![GitRead::RemoteTags {
+                    remote: "origin".into(),
+                }],
+                heads_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            remote_err.code,
+            Code::Forbidden,
+            "{label}: RemoteTags must fail closed: {remote_err:?}"
+        );
+
+        let status_err = node
+            .git_facts(GitQuery {
+                workspace: view.workspace.clone(),
+                fetch: false,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![GitRead::Status],
+                heads_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status_err.code,
+            Code::Forbidden,
+            "{label}: Status probe must fail closed: {status_err:?}"
+        );
+
+        let rebase_op = OperationId::new(format!("op-rebase-forged-{idx}")).unwrap();
+        let rebase_err = node
+            .git_apply(Command {
+                id: rebase_op,
+                issued_at: Timestamp(t),
+                accept_before: Timestamp(t + 60_000),
+                grant: GrantId::new(format!("g-rebase-forged-{idx}")).unwrap(),
+                body: GitApply {
+                    workspace: view.workspace.clone(),
+                    expected: Revision::new("h0000000").unwrap(),
+                    expected_head: victim_head_sha.clone(),
+                    action: GitAction::Rebase {
+                        onto: "main".into(),
+                    },
+                },
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rebase_err.code,
+            Code::Forbidden,
+            "{label}: forged rebase error: {rebase_err:?}"
+        );
+    }
+
+    // Positive controls when sandbox is active on host:
+    // 1. Legitimate linked worktree `victim-wt` succeeds.
+    // 2. Legitimate standalone scratch repo inside `<steve_home>/scratch/standalone-ok` succeeds.
+    if confine.state().is_ok() {
+        let wt_head = workspace::untrusted_head_of(
+            &victim_wt,
+            &confine,
+            homes,
+            Some(&user_home),
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .expect("legitimate linked worktree head_of");
+        assert!(wt_head.is_some());
+
+        let scratch_got = workspace::untrusted_head_of(
+            &scratch_standalone,
+            &confine,
+            homes,
+            Some(&user_home),
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .expect("standalone scratch repo head_of");
+        assert_eq!(scratch_got.as_deref(), Some(scratch_head.as_str()));
+    }
+
+    // Victim repository and fake targets remain completely untouched.
+    assert_eq!(
+        std::fs::read(victim_repo.join(".git/HEAD")).unwrap(),
+        victim_head_bytes
+    );
+    assert_eq!(
+        std::fs::read(victim_repo.join(".git/config")).unwrap(),
+        victim_cfg_bytes
+    );
+    assert_eq!(
+        std::fs::read(victim_repo.join(".git/index")).unwrap(),
+        victim_idx_bytes
+    );
+    assert_eq!(
+        std::fs::read(victim_repo.join(".git/refs/heads/merged-victim")).unwrap(),
+        victim_merged_ref
+    );
+    for (label, _, target_common) in &home_attackers {
+        assert_eq!(
+            std::fs::read_to_string(target_common.join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n",
+            "{label}: target HEAD mutated"
+        );
+    }
+
+    node.shutdown().await;
+}

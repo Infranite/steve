@@ -201,23 +201,15 @@ pub(crate) struct Commands {
     pub inner: std::sync::Arc<crate::Inner>,
     pub op: OperationId,
 }
+fn is_real_dir_no_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn is_real_file_no_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
 pub(crate) fn common_git_dir(dir: &Path) -> Option<PathBuf> {
-    let resolve_common = |gitdir: &Path| -> PathBuf {
-        let common =
-            match read_regular_file_capped(&gitdir.join("commondir"), MAX_AUDIT_GIT_CONFIG_BYTES) {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let rel = Path::new(text.trim());
-                    if rel.is_absolute() {
-                        rel.to_path_buf()
-                    } else {
-                        gitdir.join(rel)
-                    }
-                }
-                Err(_) => gitdir.to_path_buf(),
-            };
-        std::fs::canonicalize(&common).unwrap_or(common)
-    };
     for cur in dir.ancestors() {
         let dot = cur.join(".git");
         if let Ok(meta) = std::fs::symlink_metadata(&dot) {
@@ -225,26 +217,25 @@ pub(crate) fn common_git_dir(dir: &Path) -> Option<PathBuf> {
                 return None;
             }
             if meta.is_dir() {
-                return Some(resolve_common(&dot));
+                if is_real_file_no_symlink(&dot.join("HEAD"))
+                    && is_real_dir_no_symlink(&dot.join("objects"))
+                {
+                    return std::fs::canonicalize(&dot).ok();
+                }
+                return None;
             }
             if meta.is_file() {
-                let bytes = read_regular_file_capped(&dot, MAX_AUDIT_GIT_CONFIG_BYTES).ok()?;
-                let text = String::from_utf8_lossy(&bytes);
-                let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-                let gitdir = if Path::new(raw).is_absolute() {
-                    PathBuf::from(raw)
-                } else {
-                    cur.join(raw)
-                };
-                return Some(resolve_common(&gitdir));
+                return steve_confine::resolve_verified_linked_worktree(cur)
+                    .ok()
+                    .map(|v| v.common_dir);
             }
+            return None;
         }
-        if cur.join("HEAD").is_file()
-            && (cur.join("commondir").is_file()
-                || cur.join("objects").is_dir()
-                || cur.join("refs").is_dir())
+        if is_real_file_no_symlink(&cur.join("HEAD"))
+            && is_real_dir_no_symlink(&cur.join("objects"))
+            && std::fs::symlink_metadata(cur.join("commondir")).is_err()
         {
-            return Some(resolve_common(cur));
+            return std::fs::canonicalize(cur).ok();
         }
     }
     None
@@ -569,6 +560,31 @@ impl Commands {
         Ok(tmp)
     }
 
+    /// Validate a Git remote name against `git-check-ref-format(1)` and refspec/glob metacharacters
+    /// before formatting `remote.<remote>.url` or `+refs/heads/*:refs/remotes/<remote>/*`.
+    fn validate_git_remote_name(remote: &str) -> ApiResult<()> {
+        if remote.is_empty()
+            || remote.len() > MAX_AUDITED_REF_VALUE_LEN
+            || remote.starts_with('-')
+            || remote.ends_with('.')
+            || remote.contains("..")
+            || remote.contains("@{")
+            || remote.contains("//")
+            || remote
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || ":*?[~^\\".contains(c))
+            || remote
+                .split('/')
+                .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"))
+        {
+            return Err(Error::new(
+                Code::Invalid,
+                format!("invalid remote name: {remote}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Read `remote.<remote>.url` through the read-only audited sandbox and validate it with
     /// [`steve_node_api::validate_git_remote`].
     pub(crate) fn audited_remote_url(
@@ -577,15 +593,7 @@ impl Commands {
         remote: &str,
         deadline: std::time::Duration,
     ) -> ApiResult<(String, bool)> {
-        if remote.is_empty()
-            || remote.starts_with('-')
-            || remote.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(Error::new(
-                Code::Invalid,
-                format!("invalid remote name: {remote}"),
-            ));
-        }
+        Self::validate_git_remote_name(remote)?;
         let key = format!("remote.{remote}.url");
         let url_ran = self
             .read_with(
@@ -842,7 +850,7 @@ impl Commands {
                 &shadow.work_tree,
                 &shadow,
                 vec![shadow.common_dir.clone()],
-                &["branch", "-d", branch],
+                &["branch", "-d", "--", branch],
                 &[],
                 HOST_GIT_SMALL_OUTPUT_CAP,
                 DEADLINE,
@@ -1864,6 +1872,9 @@ const MAX_AUDIT_GIT_CONFIG_BYTES: usize = 1024 * 1024;
 const UNTRUSTED_DIRTY_OUTPUT_CAP: usize = HOST_GIT_SMALL_OUTPUT_CAP;
 /// Maximum metadata file size copied during atomic host-side shadow Git sync (`HEAD`, `index`, `packed-refs`).
 const MAX_SYNC_GIT_METADATA_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum exclusive temp-file creation retries inside an `O_NOFOLLOW`-pinned destination directory.
+#[cfg(unix)]
+const SYNC_ATOMIC_TMP_ATTEMPTS: u32 = 32;
 /// Maximum stdout bytes accepted from `git diff-files` / `git ls-files` when building a
 /// throwaway working-tree fingerprint index (matches `git::OUT_CAP`).
 const FINGERPRINT_LIST_CAP: usize = 8 << 20;
@@ -2454,99 +2465,24 @@ pub(crate) fn discover_git_root_within(
     Ok(None)
 }
 
-/// Checks whether a linked worktree has a `.git/worktrees/<id>/locked` marker without invoking
-/// untrusted Git configuration.
+/// Checks whether a linked worktree has a `<common>/worktrees/<id>/locked` marker via
+/// [`steve_confine::resolve_verified_linked_worktree`] without invoking untrusted Git config.
 pub(crate) fn is_worktree_locked(worktree: &Path) -> bool {
-    let dot_git = worktree.join(".git");
-    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let Ok(bytes) = read_regular_file_capped(&dot_git, MAX_AUDIT_GIT_CONFIG_BYTES) else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let Some(raw) = text
-        .lines()
-        .next()
-        .and_then(|l| l.trim().strip_prefix("gitdir:"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    let gitdir = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        worktree.join(raw)
-    };
-    std::fs::symlink_metadata(gitdir.join("locked")).is_ok()
+    steve_confine::resolve_verified_linked_worktree(worktree)
+        .is_ok_and(|v| std::fs::symlink_metadata(v.real_gitdir.join("locked")).is_ok())
 }
 
-/// Safely resolve `(real_gitdir, common_dir)` for a linked worktree `.git` pointer file without
-/// following symlinked `.git`, `gitdir`, or `commondir` targets.
+/// Safely resolve `(real_gitdir, common_dir)` for a linked worktree `.git` pointer file via
+/// [`steve_confine::resolve_verified_linked_worktree`], enforcing `<common>/worktrees/<id>`,
+/// `<common>/{HEAD,objects}`, consistent non-symlink `commondir`, and matching `gitdir` backlink.
 fn parse_linked_gitdir(work_tree: &Path) -> Result<(PathBuf, PathBuf), Error> {
-    let dot_git = work_tree.join(".git");
-    let bytes = read_regular_file_capped(&dot_git, MAX_AUDIT_GIT_CONFIG_BYTES)
-        .map_err(|e| Error::new(Code::Forbidden, e))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let raw = text
-        .lines()
-        .next()
-        .and_then(|l| l.trim().strip_prefix("gitdir:"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::new(Code::Invalid, "invalid .git pointer"))?;
-    let gitdir_raw = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        work_tree.join(raw)
-    };
-    let gitdir_meta = std::fs::symlink_metadata(&gitdir_raw)
-        .map_err(|_| Error::new(Code::Invalid, "gitdir unavailable"))?;
-    if gitdir_meta.file_type().is_symlink() || !gitdir_meta.is_dir() {
-        return Err(Error::new(
-            Code::Forbidden,
-            "symlinked or non-directory gitdir is forbidden",
-        ));
-    }
-    let real_gitdir = gitdir_raw
-        .canonicalize()
-        .map_err(|e| Error::new(Code::Invalid, format!("gitdir unavailable: {e}")))?;
-    let commondir_path = real_gitdir.join("commondir");
-    let common_dir = match std::fs::symlink_metadata(&commondir_path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(Error::new(
-                Code::Forbidden,
-                "symlinked commondir is forbidden",
-            ));
-        }
-        Ok(m) if m.is_file() => {
-            let cbytes = read_regular_file_capped(&commondir_path, MAX_AUDIT_GIT_CONFIG_BYTES)
-                .map_err(|e| Error::new(Code::Forbidden, e))?;
-            let rel = String::from_utf8_lossy(&cbytes).trim().to_owned();
-            let raw_common = if Path::new(&rel).is_absolute() {
-                PathBuf::from(rel)
-            } else {
-                real_gitdir.join(rel)
-            };
-            let common_meta = std::fs::symlink_metadata(&raw_common)
-                .map_err(|_| Error::new(Code::Invalid, "commondir unavailable"))?;
-            if common_meta.file_type().is_symlink() || !common_meta.is_dir() {
-                return Err(Error::new(
-                    Code::Forbidden,
-                    "symlinked or non-directory commondir target is forbidden",
-                ));
-            }
-            raw_common
-                .canonicalize()
-                .map_err(|e| Error::new(Code::Invalid, format!("commondir unavailable: {e}")))?
-        }
-        _ => real_gitdir.clone(),
-    };
-    Ok((real_gitdir, common_dir))
+    steve_confine::resolve_verified_linked_worktree(work_tree)
+        .map(|v| (v.real_gitdir, v.common_dir))
+        .map_err(|err| match err {
+            steve_confine::LinkedGitdirError::Unavailable(msg)
+            | steve_confine::LinkedGitdirError::Invalid(msg) => Error::new(Code::Invalid, msg),
+            steve_confine::LinkedGitdirError::Forbidden(msg) => Error::new(Code::Forbidden, msg),
+        })
 }
 
 /// Result of verifying and removing an untrusted linked worktree directory.
@@ -2599,11 +2535,12 @@ pub(crate) fn verify_and_remove_linked_worktree(
     let Some(repo_common) = common_git_dir(repo) else {
         return LinkedWorktreeRemoval::Failed("repository git directory unavailable".into());
     };
-    if !steve_confine::is_safe_host_git_metadata_dir(&repo_common, ctx.homes, ctx.user_home)
+    if !steve_confine::is_safe_linked_worktree_metadata_dir(&repo_common, ctx.homes, ctx.user_home)
         || !steve_confine::is_safe_host_git_metadata_dir(&wt_canon, ctx.homes, ctx.user_home)
     {
         return LinkedWorktreeRemoval::Failed(
-            "worktree or repository points into a protected or sensitive directory".into(),
+            "worktree or repository points into a protected, sensitive, or workspace-managed directory"
+                .into(),
         );
     }
     let dot_git = wt_canon.join(".git");
@@ -2619,11 +2556,16 @@ pub(crate) fn verify_and_remove_linked_worktree(
         Ok(pair) => pair,
         Err(err) => return LinkedWorktreeRemoval::Failed(err.to_string()),
     };
-    if !steve_confine::is_safe_host_git_metadata_dir(&real_gitdir, ctx.homes, ctx.user_home)
-        || !steve_confine::is_safe_host_git_metadata_dir(&wt_common, ctx.homes, ctx.user_home)
+    if !steve_confine::is_safe_linked_worktree_metadata_dir(&real_gitdir, ctx.homes, ctx.user_home)
+        || !steve_confine::is_safe_linked_worktree_metadata_dir(
+            &wt_common,
+            ctx.homes,
+            ctx.user_home,
+        )
     {
         return LinkedWorktreeRemoval::Failed(
-            "git metadata points into a protected or sensitive directory".into(),
+            "git metadata points into a protected, sensitive, or workspace-managed directory"
+                .into(),
         );
     }
     if wt_common != repo_common
@@ -2642,7 +2584,8 @@ pub(crate) fn verify_and_remove_linked_worktree(
 
 /// Safely resolve `(work_tree, real_gitdir, common_dir)` for `dir` without invoking Git and
 /// without following symlinked `.git`, `gitdir`, or `commondir`, refusing any path overlapping
-/// protected/sealed Steve directories or sensitive `user_home` targets.
+/// protected/sealed Steve directories or sensitive `user_home` targets (plus
+/// `<steve_home>/{worktrees,scratch}` and `<node_home>/{worktrees,scratch}` for linked pointers).
 pub(crate) fn resolve_audited_repo_dirs_mode(
     dir: &Path,
     homes: (&Path, &Path),
@@ -2662,6 +2605,20 @@ pub(crate) fn resolve_audited_repo_dirs_mode(
         ));
     }
     let (real_gitdir, common_dir) = if dot_meta.is_dir() {
+        if !is_real_file_no_symlink(&dot_git.join("HEAD"))
+            || !is_real_dir_no_symlink(&dot_git.join("objects"))
+        {
+            return Err(Error::new(
+                Code::Forbidden,
+                "repository .git directory must contain non-symlink HEAD file and objects directory",
+            ));
+        }
+        if !steve_confine::is_safe_host_git_metadata_dir(&dot_git, homes, user_home) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "git metadata points into a protected or sensitive directory",
+            ));
+        }
         (dot_git.clone(), dot_git)
     } else if dot_meta.is_file() {
         if require_standalone {
@@ -2670,18 +2627,19 @@ pub(crate) fn resolve_audited_repo_dirs_mode(
                 "expected a standalone git repository",
             ));
         }
-        parse_linked_gitdir(&work_tree)?
+        let (real_gitdir, common_dir) = parse_linked_gitdir(&work_tree)?;
+        if !steve_confine::is_safe_linked_worktree_metadata_dir(&real_gitdir, homes, user_home)
+            || !steve_confine::is_safe_linked_worktree_metadata_dir(&common_dir, homes, user_home)
+        {
+            return Err(Error::new(
+                Code::Forbidden,
+                "linked worktree git metadata points into a protected, sensitive, or workspace-managed directory",
+            ));
+        }
+        (real_gitdir, common_dir)
     } else {
         return Err(Error::new(Code::Invalid, "invalid .git entry"));
     };
-    if !steve_confine::is_safe_host_git_metadata_dir(&real_gitdir, homes, user_home)
-        || !steve_confine::is_safe_host_git_metadata_dir(&common_dir, homes, user_home)
-    {
-        return Err(Error::new(
-            Code::Forbidden,
-            "git metadata points into a protected or sensitive directory",
-        ));
-    }
     Ok((work_tree, real_gitdir, common_dir))
 }
 
@@ -2693,16 +2651,154 @@ pub(crate) fn resolve_audited_repo_dirs(
     resolve_audited_repo_dirs_mode(dir, homes, user_home, false)
 }
 
-/// Atomically copy a non-symlink regular file `src` to `dst` via a temporary file + `rename` so
-/// host-side post-sandbox metadata syncs (`HEAD`, `index`, `packed-refs`) never follow symlinks.
-pub(crate) fn sync_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+#[cfg(unix)]
+fn sync_regular_file_in_parent_atomic(
+    parent: &Path,
+    dst: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::ffi::CString;
     use std::io::Write;
-    let src_meta =
-        std::fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
-    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-        return Err(format!("{} must be a regular file", src.display()));
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SYNC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct UnlinkAtGuard<'a> {
+        dir_fd: &'a OwnedFd,
+        name: CString,
+        armed: bool,
     }
-    let mode = match std::fs::symlink_metadata(dst) {
+
+    impl Drop for UnlinkAtGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), self.name.as_ptr(), 0) };
+            }
+        }
+    }
+
+    let parent_c = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid NUL in parent path {}", parent.display()))?;
+    let parent_raw = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if parent_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("open {}: {err}", parent.display()));
+    }
+    let parent_fd = unsafe { OwnedFd::from_raw_fd(parent_raw) };
+
+    let file_name = dst
+        .file_name()
+        .ok_or_else(|| format!("missing file name for {}", dst.display()))?;
+    let name_c = CString::new(file_name.as_bytes())
+        .map_err(|_| format!("invalid NUL in destination {}", dst.display()))?;
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            name_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    let mode: libc::mode_t = if stat_rc == 0 {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(format!(
+                "refusing to overwrite non-regular file {}",
+                dst.display()
+            ));
+        }
+        (st.st_mode & 0o777) as libc::mode_t
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("stat {}: {err}", dst.display()));
+        }
+        0o644
+    };
+
+    let (tmp_c, mut tmp_file) = (|| -> Result<(CString, std::fs::File), String> {
+        for _ in 0..SYNC_ATOMIC_TMP_ATTEMPTS {
+            let seq = SYNC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".steve-git-sync-{}-{seq}", std::process::id());
+            let c = CString::new(tmp_name.as_bytes())
+                .map_err(|_| "invalid NUL in sync temp name".to_string())?;
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    c.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                return Ok((c, unsafe { std::fs::File::from_raw_fd(fd) }));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!(
+                    "create sync temp file in {}: {err}",
+                    parent.display()
+                ));
+            }
+        }
+        Err(format!(
+            "exhausted unique sync temp file names in {}",
+            parent.display()
+        ))
+    })()?;
+
+    let mut guard = UnlinkAtGuard {
+        dir_fd: &parent_fd,
+        name: tmp_c.clone(),
+        armed: true,
+    };
+    tmp_file
+        .write_all(bytes)
+        .map_err(|e| format!("write sync temp file: {e}"))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| format!("sync temp file: {e}"))?;
+    if unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("chmod sync temp file: {err}"));
+    }
+    drop(tmp_file);
+    if unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            tmp_c.as_ptr(),
+            parent_fd.as_raw_fd(),
+            name_c.as_ptr(),
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("atomically persist {}: {err}", dst.display()));
+    }
+    guard.armed = false;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_regular_file_in_parent_atomic(
+    parent: &Path,
+    dst: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+    match std::fs::symlink_metadata(dst) {
         Ok(dst_meta) => {
             if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
                 return Err(format!(
@@ -2710,38 +2806,51 @@ pub(crate) fn sync_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), Str
                     dst.display()
                 ));
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                dst_meta.permissions().mode()
-            }
-            #[cfg(not(unix))]
-            0o644
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o644,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("stat {}: {e}", dst.display())),
-    };
-    let parent = dst
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", dst.display()))?;
-    let bytes = read_regular_file_capped(src, MAX_SYNC_GIT_METADATA_BYTES)?;
+    }
     let mut tmp = tempfile::Builder::new()
         .prefix(".steve-git-sync-")
         .tempfile_in(parent)
         .map_err(|e| format!("create sync temp file in {}: {e}", parent.display()))?;
-    tmp.write_all(&bytes)
+    tmp.write_all(bytes)
         .map_err(|e| format!("write sync temp file: {e}"))?;
     tmp.as_file()
         .sync_all()
         .map_err(|e| format!("sync temp file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode));
-    }
     tmp.persist(dst)
         .map_err(|e| format!("atomically persist {}: {}", dst.display(), e.error))?;
     Ok(())
+}
+
+/// Atomically copy a non-symlink regular file `src` to `dst` while pinning the non-symlink parent
+/// directory via `O_DIRECTORY | O_NOFOLLOW` and `openat`/`renameat` (Unix) so post-sandbox
+/// metadata syncs (`HEAD`, `index`, `packed-refs`) never follow symlinks or parent swaps.
+///
+/// Split-index boundary: `AuditedShadowGitDir` symlinks pre-existing validated `sharedindex.<hash>`
+/// regular files so Git can read split-index checkouts, omits `core.splitIndex` from the audited
+/// config, and syncs back only `HEAD`, `index`, and `packed-refs` (never creating or promoting
+/// newly minted `sharedindex.<hash>` companions).
+pub(crate) fn sync_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta =
+        std::fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(format!("{} must be a regular file", src.display()));
+    }
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", dst.display()))?;
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|e| format!("stat {}: {e}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "refusing to sync into symlinked or non-directory parent {}",
+            parent.display()
+        ));
+    }
+    let bytes = read_regular_file_capped(src, MAX_SYNC_GIT_METADATA_BYTES)?;
+    sync_regular_file_in_parent_atomic(parent, dst, &bytes)
 }
 
 /// Sync `<shadow>/packed-refs` back to `<common_dir>/packed-refs` when Git wrote or unlinked
@@ -3668,6 +3777,244 @@ mod tests {
                 !git_touches_worktrees(unlocked),
                 "expected unlocked for {unlocked:?}"
             );
+        }
+    }
+
+    #[test]
+    fn r3_b2_and_sf2_linked_gitdir_isolation_remote_name_and_atomic_sync_regressions() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let steve_home = root.join("steve");
+        let node_home = steve_home.join("data/node");
+        let user_home = root.join("user");
+        let victim = root.join("victim");
+        let victim_wt = root.join("victim-wt");
+        for d in [&steve_home, &node_home, &user_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        init_repo(&victim);
+        git_ok(&victim, &["branch", "merged-victim"]);
+        git_ok(
+            &victim,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                &victim_wt.to_string_lossy(),
+                "main",
+            ],
+        );
+        std::fs::write(victim.join("extra.txt"), "v2\n").unwrap();
+        git_ok(&victim, &["add", "extra.txt"]);
+        git_ok(&victim, &["commit", "-q", "-m", "v2"]);
+
+        let victim_head_before = std::fs::read(victim.join(".git/HEAD")).unwrap();
+        let victim_cfg_before = std::fs::read(victim.join(".git/config")).unwrap();
+        let victim_ref_before =
+            std::fs::read(victim.join(".git/refs/heads/merged-victim")).unwrap();
+
+        let node_cfg = crate::NodeConfig {
+            ceiling: crate::PolicyCeiling::unlimited(),
+            node: NodeId::new("n_r3").unwrap(),
+            home: node_home.clone(),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: Default::default(),
+                node: "node".into(),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: steve_home.clone(),
+                codex_home: user_home.join(".codex"),
+                user_home: user_home.clone(),
+                version: "0.0.0".into(),
+            },
+            roots: vec![Root {
+                id: RootId::new("r1").unwrap(),
+                path: root.clone(),
+                display: "root".into(),
+                access: RootAccess::ReadWrite,
+            }],
+            capacity: Capacity {
+                sessions: Capacity::SESSIONS_DEFAULT,
+                jobs: 0,
+                execs: 4,
+            },
+            storage: crate::Storage::default(),
+        };
+        let node = crate::LocalNode::open(node_cfg).unwrap();
+        let commands = Commands {
+            inner: node.0.clone(),
+            op: OperationId::new("op_r3_test").unwrap(),
+        };
+        let homes = (steve_home.as_path(), node_home.as_path());
+
+        // 1. Standalone `.git` directory must ignore any attacker-planted `commondir` inside `.git`.
+        let fake_standalone = root.join("standalone-with-commondir");
+        init_repo(&fake_standalone);
+        std::fs::write(
+            fake_standalone.join(".git/commondir"),
+            format!("{}\n", victim.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            common_git_dir(&fake_standalone),
+            Some(fake_standalone.join(".git"))
+        );
+
+        // 2. Cross-repo and <steve_home>/<node_home> linked `.git` pointers are refused by
+        //    `common_git_dir`, `resolve_audited_repo_dirs`, `is_worktree_locked`, `read_text`,
+        //    `set_branch_base_config`, `branch_delete`, and `git::rebase`.
+        std::fs::write(victim.join(".git/worktrees/victim-wt/locked"), "test\n").unwrap();
+        let attacker_wrong_backlink = root.join("atk-wrong-backlink");
+        std::fs::create_dir_all(&attacker_wrong_backlink).unwrap();
+        std::fs::write(
+            attacker_wrong_backlink.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                victim.join(".git/worktrees/victim-wt").display()
+            ),
+        )
+        .unwrap();
+
+        let attacker_direct = root.join("atk-direct");
+        std::fs::create_dir_all(&attacker_direct).unwrap();
+        std::fs::write(
+            attacker_direct.join(".git"),
+            format!("gitdir: {}\n", victim.join(".git").display()),
+        )
+        .unwrap();
+
+        let scratch_common = steve_home.join("scratch/other/.git");
+        let scratch_wt_meta = scratch_common.join("worktrees/x");
+        std::fs::create_dir_all(scratch_common.join("objects")).unwrap();
+        std::fs::create_dir_all(&scratch_wt_meta).unwrap();
+        std::fs::write(scratch_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let attacker_scratch = root.join("atk-scratch");
+        std::fs::create_dir_all(&attacker_scratch).unwrap();
+        std::fs::write(
+            attacker_scratch.join(".git"),
+            format!("gitdir: {}\n", scratch_wt_meta.display()),
+        )
+        .unwrap();
+        std::fs::write(scratch_wt_meta.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            scratch_wt_meta.join("gitdir"),
+            format!("{}/.git\n", attacker_scratch.display()),
+        )
+        .unwrap();
+
+        assert_eq!(common_git_dir(&attacker_wrong_backlink), None);
+        assert_eq!(common_git_dir(&attacker_direct), None);
+        assert!(!is_worktree_locked(&attacker_wrong_backlink));
+        assert!(is_worktree_locked(&victim_wt));
+
+        for atk in [
+            &attacker_wrong_backlink,
+            &attacker_direct,
+            &attacker_scratch,
+        ] {
+            assert_eq!(
+                resolve_audited_repo_dirs(atk, homes, Some(&user_home))
+                    .unwrap_err()
+                    .code,
+                Code::Forbidden
+            );
+            assert!(commands.read_text(atk, &["rev-parse", "HEAD"]).is_err());
+            assert!(
+                commands
+                    .set_branch_base_config(atk, "main", &"a".repeat(40))
+                    .is_err()
+            );
+            assert!(commands.branch_delete(atk, "merged-victim").is_err());
+            assert_eq!(
+                crate::git::rebase(
+                    &commands,
+                    atk,
+                    "main",
+                    &Revision::new("h0000000").unwrap(),
+                    "HEAD",
+                )
+                .unwrap_err()
+                .code,
+                Code::Forbidden
+            );
+        }
+        assert_eq!(
+            std::fs::read(victim.join(".git/HEAD")).unwrap(),
+            victim_head_before
+        );
+        assert_eq!(
+            std::fs::read(victim.join(".git/config")).unwrap(),
+            victim_cfg_before
+        );
+        assert_eq!(
+            std::fs::read(victim.join(".git/refs/heads/merged-victim")).unwrap(),
+            victim_ref_before
+        );
+
+        // Legitimate linked worktree passes `resolve_audited_repo_dirs` and `common_git_dir`.
+        let (_, wt_real, wt_common) =
+            resolve_audited_repo_dirs(&victim_wt, homes, Some(&user_home)).unwrap();
+        assert_eq!(wt_common, victim.join(".git"));
+        assert_eq!(wt_real, victim.join(".git/worktrees/victim-wt"));
+        assert_eq!(common_git_dir(&victim_wt), Some(victim.join(".git")));
+
+        // 3. `validate_git_remote_name` rejects refspec/glob metacharacters.
+        for ok in ["origin", "upstream", "team/origin-1"] {
+            assert!(Commands::validate_git_remote_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "-u", "a:b", "a*b", "a?b", "a[0]", "a..b", "a\\b", "a@{0}", "a//b", "a/.b",
+            "a.lock", "a b", "a\nb", "a.", "/a", "a/",
+        ] {
+            assert!(Commands::validate_git_remote_name(bad).is_err(), "{bad:?}");
+        }
+
+        // 4. `sync_regular_file_atomic` refuses symlinked src/dst/parent and preserves mode on valid copy.
+        let sync_dir = root.join("sync-dir");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let src = sync_dir.join("src");
+        let dst = sync_dir.join("dst");
+        let outside = root.join("outside-target");
+        std::fs::write(&src, b"new-head").unwrap();
+        std::fs::write(&dst, b"old-head").unwrap();
+        std::fs::write(&outside, b"keep-me").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        sync_regular_file_atomic(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-head");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::symlink_metadata(&dst)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+
+        #[cfg(unix)]
+        {
+            let sym_src = sync_dir.join("sym-src");
+            symlink(&src, &sym_src).unwrap();
+            assert!(sync_regular_file_atomic(&sym_src, &dst).is_err());
+
+            let sym_dst = sync_dir.join("sym-dst");
+            symlink(&outside, &sym_dst).unwrap();
+            assert!(sync_regular_file_atomic(&src, &sym_dst).is_err());
+
+            let real_sub = root.join("real-sub");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            let sym_parent = root.join("sym-parent");
+            symlink(&real_sub, &sym_parent).unwrap();
+            assert!(sync_regular_file_atomic(&src, &sym_parent.join("dst")).is_err());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
         }
     }
 }

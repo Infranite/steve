@@ -238,11 +238,7 @@ fn started_in_with_comm(table: &[(u32, u32, u32, String)], root: u32) -> Vec<u32
     let mut stack = vec![root];
     while let Some(p) = stack.pop() {
         for &c in kids.get(&p).into_iter().flatten() {
-            if !excluded.contains(&c) || seen.contains(&c) {
-                if c != root && seen.insert(c) {
-                    stack.push(c);
-                }
-            } else if seen.insert(c) {
+            if c != root && seen.insert(c) {
                 stack.push(c);
             }
         }

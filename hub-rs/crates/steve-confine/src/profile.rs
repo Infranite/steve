@@ -768,8 +768,10 @@ fn host_git_bwrap_args(
         "--proc".into(),
         "/proc".into(),
     ];
-    // Bind external safe readable/writable paths BEFORE all control/secret masks so later `--tmpfs`
-    // and `/dev/null` mounts always take precedence (matching Seatbelt last-rule-wins order).
+    // Bind safe readable/writable paths AFTER `plan.writable` read-only mounts when they live inside
+    // `plan.masked` or `plan.writable` (e.g. a sibling `node_home/worktrees/<item>`), while keeping
+    // arbitrary external paths BEFORE masks and strictly BEFORE `hidden_dirs` / `hidden_files` /
+    // `bwrap_protect_cli` (matching Seatbelt last-rule-wins order).
     let mut run_dir_readable = Vec::new();
     for path in safe_readable {
         let real = super::canonical_path(&path);
@@ -780,6 +782,8 @@ fn host_git_bwrap_args(
             if plan.writable.iter().any(|w| real.starts_with(w)) {
                 run_dir_readable.push(real);
             }
+        } else if plan.writable.iter().any(|w| real.starts_with(w)) {
+            run_dir_readable.push(real);
         } else {
             a.extend(["--ro-bind".into(), real.clone().into(), real.into()]);
         }
@@ -794,6 +798,8 @@ fn host_git_bwrap_args(
             if plan.writable.iter().any(|w| real.starts_with(w)) {
                 run_dir_writable.push(real);
             }
+        } else if plan.writable.iter().any(|w| real.starts_with(w)) {
+            run_dir_writable.push(real);
         } else {
             a.extend(["--bind".into(), real.clone().into(), real.into()]);
         }

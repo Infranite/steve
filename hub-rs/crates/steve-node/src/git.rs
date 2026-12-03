@@ -1612,6 +1612,8 @@ pub(crate) fn rebase(
             &shadow.real_gitdir.join("HEAD"),
         )
         .map_err(|e| Error::new(Code::Internal, e))?;
+        // Note: `AuditedShadowGitDir` links existing `sharedindex.<hash>` files read-only without
+        // enabling `core.splitIndex` and syncs back only `HEAD`, `index`, and `packed-refs`.
         let shadow_index = shadow.shadow_dir.join("index");
         if let Ok(m) = std::fs::symlink_metadata(&shadow_index)
             && !m.file_type().is_symlink()
@@ -1956,8 +1958,12 @@ pub(crate) fn check_push(c: &Commands, dir: &Path, apply: &GitApply) -> ApiResul
     if revision != apply.expected || head != apply.expected_head {
         return Err(Error::new(Code::Stale, "changed since"));
     }
-    let common =
-        crate::workspace::common_git_dir(dir).ok_or_else(|| invalid("not a git repository"))?;
+    let homes = c.host_git_homes();
+    let roots = c.inner.roots();
+    let repo_root = crate::workspace::discover_git_root_within(dir, Some(&roots), Some(homes))?
+        .ok_or_else(|| invalid("not a git repository"))?;
+    let (_, _, common) =
+        crate::workspace::resolve_audited_repo_dirs(&repo_root, homes, c.user_home())?;
     let to = remote_branch.clone().unwrap_or_else(|| branch.clone());
     Ok(PushPlan {
         url: url.clone(),

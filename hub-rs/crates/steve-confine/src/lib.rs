@@ -945,6 +945,44 @@ fn is_safe_git_metadata_dir_opt(
     true
 }
 
+/// Returns `true` when `path` is safe as a linked Git worktree's metadata or common directory:
+/// passes [`is_safe_host_git_metadata_dir`] and rejects `<steve_home>/{worktrees,scratch}` and
+/// `<node_home>/{worktrees,scratch}` so a forged `.git` pointer cannot target sibling workspaces.
+pub fn is_safe_linked_worktree_metadata_dir(
+    path: &Path,
+    homes: (&Path, &Path),
+    user_home: Option<&Path>,
+) -> bool {
+    is_safe_worktree_common_dir(path, Some(homes.0), Some(homes.1), user_home)
+}
+
+/// Structurally verified canonical directories of a linked Git worktree (`<work_tree>/.git` file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedLinkedWorktree {
+    /// Canonical `<common>/worktrees/<id>` directory.
+    pub real_gitdir: PathBuf,
+    /// Canonical `<common>` directory containing non-symlink `HEAD` file and `objects` dir.
+    pub common_dir: PathBuf,
+}
+
+/// Typed refusal returned by [`resolve_verified_linked_worktree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedGitdirError {
+    Unavailable(&'static str),
+    Invalid(&'static str),
+    Forbidden(&'static str),
+}
+
+impl std::fmt::Display for LinkedGitdirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(msg) | Self::Invalid(msg) | Self::Forbidden(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LinkedGitdirError {}
+
 fn is_safe_worktree_common_dir(
     common: &Path,
     steve_home: Option<&Path>,
@@ -955,10 +993,10 @@ fn is_safe_worktree_common_dir(
         return false;
     }
     let common_canon = canonical_path(common);
-    if let Some(sh) = steve_home {
-        let sh_canon = canonical_path(sh);
+    for root in [steve_home, node_home].into_iter().flatten() {
+        let root_canon = canonical_path(root);
         for sub in ["worktrees", "scratch"] {
-            let area = canonical_path(&sh_canon.join(sub));
+            let area = canonical_path(&root_canon.join(sub));
             if common_canon.starts_with(&area) {
                 return false;
             }
@@ -1006,87 +1044,166 @@ fn is_real_file_no_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
 }
 
-/// The `.git` common directory a linked worktree's `.git` file points into
-/// (`<common>/worktrees/<id>`), verified structurally (non-symlink files/dirs via `O_NOFOLLOW`,
-/// verified `<common>/{HEAD,objects}`, matching `commondir` if present, and matching back-pointer
-/// `gitdir` in `<common>/worktrees/<id>/gitdir`) so a forged `.git` can never widen sandbox writes.
-fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
-    let cwd_canon = std::fs::canonicalize(cwd).ok()?;
-    let dot_git = cwd_canon.join(".git");
-    let text = read_regular_file_nofollow_capped(&dot_git, MAX_GIT_POINTER_BYTES)?;
+/// Structurally verifies a linked Git worktree (`<work_tree>/.git` file) and resolves
+/// `(real_gitdir, common_dir)` using `O_NOFOLLOW` reads and non-symlink checks: requires
+/// `<common>/worktrees/<id>`, `<common>/{HEAD,objects}`, consistent non-symlink `commondir`, and
+/// matching back-pointer `<common>/worktrees/<id>/gitdir` -> `<work_tree>/.git`.
+pub fn resolve_verified_linked_worktree(
+    work_tree: &Path,
+) -> Result<VerifiedLinkedWorktree, LinkedGitdirError> {
+    let wt_canon = std::fs::canonicalize(work_tree)
+        .map_err(|_| LinkedGitdirError::Unavailable("worktree directory unavailable"))?;
+    let dot_git = wt_canon.join(".git");
+    let text = read_regular_file_nofollow_capped(&dot_git, MAX_GIT_POINTER_BYTES).ok_or(
+        LinkedGitdirError::Forbidden("worktree .git must be a readable non-symlink regular file"),
+    )?;
     let mut lines = text.lines();
-    let first = lines.next()?;
+    let first = lines
+        .next()
+        .ok_or(LinkedGitdirError::Invalid("empty .git pointer"))?;
     if lines.any(|l| !l.trim().is_empty()) {
-        return None;
+        return Err(LinkedGitdirError::Invalid("multi-line .git pointer"));
     }
-    let raw_gitdir = first.strip_prefix("gitdir:")?.trim();
-    if raw_gitdir.is_empty() {
-        return None;
-    }
+    let raw_gitdir = first
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(LinkedGitdirError::Invalid("invalid .git pointer"))?;
     let gitdir_path = if Path::new(raw_gitdir).is_absolute() {
         PathBuf::from(raw_gitdir)
     } else {
-        cwd_canon.join(raw_gitdir)
+        wt_canon.join(raw_gitdir)
     };
     if !is_real_dir_no_symlink(&gitdir_path) {
-        return None;
+        return Err(LinkedGitdirError::Forbidden(
+            "gitdir must be an existing non-symlink directory",
+        ));
     }
-    let gitdir = std::fs::canonicalize(&gitdir_path).ok()?;
-    if gitdir.parent()?.file_name() != Some(std::ffi::OsStr::new("worktrees")) {
-        return None;
-    }
-    let common_raw = gitdir.parent()?.parent()?;
-    if !is_real_dir_no_symlink(common_raw) {
-        return None;
-    }
-    let common = std::fs::canonicalize(common_raw).ok()?;
-    if !is_real_file_no_symlink(&common.join("HEAD"))
-        || !is_real_dir_no_symlink(&common.join("objects"))
+    let real_gitdir = std::fs::canonicalize(&gitdir_path)
+        .map_err(|_| LinkedGitdirError::Invalid("gitdir unavailable"))?;
+    let wt_parent = real_gitdir.parent().ok_or(LinkedGitdirError::Forbidden(
+        "gitdir must live under non-symlink <common>/worktrees/<id>",
+    ))?;
+    if wt_parent.file_name() != Some(std::ffi::OsStr::new("worktrees"))
+        || !is_real_dir_no_symlink(wt_parent)
     {
-        return None;
+        return Err(LinkedGitdirError::Forbidden(
+            "gitdir must live under non-symlink <common>/worktrees/<id>",
+        ));
     }
-    let commondir_path = gitdir.join("commondir");
-    if let Ok(cm) = std::fs::symlink_metadata(&commondir_path) {
-        if cm.file_type().is_symlink() || !cm.is_file() {
-            return None;
-        }
-        let commondir_text =
-            read_regular_file_nofollow_capped(&commondir_path, MAX_GIT_POINTER_BYTES)?;
-        let c_trimmed = commondir_text.trim();
-        if c_trimmed.is_empty() {
-            return None;
-        }
-        let resolved = if Path::new(c_trimmed).is_absolute() {
-            PathBuf::from(c_trimmed)
+    let common_raw = wt_parent.parent().ok_or(LinkedGitdirError::Forbidden(
+        "common gitdir must be a non-symlink directory",
+    ))?;
+    if !is_real_dir_no_symlink(common_raw) {
+        return Err(LinkedGitdirError::Forbidden(
+            "common gitdir must be a non-symlink directory",
+        ));
+    }
+    let common_dir = std::fs::canonicalize(common_raw)
+        .map_err(|_| LinkedGitdirError::Invalid("common gitdir unavailable"))?;
+    if !is_real_file_no_symlink(&common_dir.join("HEAD"))
+        || !is_real_dir_no_symlink(&common_dir.join("objects"))
+    {
+        return Err(LinkedGitdirError::Forbidden(
+            "common gitdir must contain non-symlink HEAD file and objects directory",
+        ));
+    }
+    let commondir_path = real_gitdir.join("commondir");
+    let commondir_meta = std::fs::symlink_metadata(&commondir_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            LinkedGitdirError::Forbidden("missing worktree commondir file")
         } else {
-            gitdir.join(c_trimmed)
-        };
-        if !is_real_dir_no_symlink(&resolved) {
-            return None;
+            LinkedGitdirError::Invalid("commondir unavailable")
         }
-        if std::fs::canonicalize(&resolved).ok()? != common {
-            return None;
-        }
+    })?;
+    if commondir_meta.file_type().is_symlink() || !commondir_meta.is_file() {
+        return Err(LinkedGitdirError::Forbidden(
+            "symlinked or non-regular commondir is forbidden",
+        ));
     }
-    let backlink_path = gitdir.join("gitdir");
-    let backlink_text = read_regular_file_nofollow_capped(&backlink_path, MAX_GIT_POINTER_BYTES)?;
-    let backlink_raw = backlink_text.trim();
-    if backlink_raw.is_empty() {
-        return None;
+    let commondir_text = read_regular_file_nofollow_capped(&commondir_path, MAX_GIT_POINTER_BYTES)
+        .ok_or(LinkedGitdirError::Forbidden(
+            "unreadable or oversized commondir",
+        ))?;
+    let mut clines = commondir_text.lines();
+    let c_first = clines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(LinkedGitdirError::Forbidden("empty commondir file"))?;
+    if clines.any(|l| !l.trim().is_empty()) {
+        return Err(LinkedGitdirError::Invalid("multi-line commondir"));
+    }
+    let resolved = if Path::new(c_first).is_absolute() {
+        PathBuf::from(c_first)
+    } else {
+        real_gitdir.join(c_first)
+    };
+    if !is_real_dir_no_symlink(&resolved) {
+        return Err(LinkedGitdirError::Forbidden(
+            "symlinked or non-directory commondir target is forbidden",
+        ));
+    }
+    if std::fs::canonicalize(&resolved).ok().as_ref() != Some(&common_dir) {
+        return Err(LinkedGitdirError::Forbidden(
+            "commondir does not match <common> parent",
+        ));
+    }
+    let backlink_path = real_gitdir.join("gitdir");
+    let backlink_text = read_regular_file_nofollow_capped(&backlink_path, MAX_GIT_POINTER_BYTES)
+        .ok_or(LinkedGitdirError::Forbidden(
+            "missing, symlinked, or unreadable worktree gitdir back-pointer",
+        ))?;
+    let mut blines = backlink_text.lines();
+    let backlink_raw = blines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(LinkedGitdirError::Forbidden(
+            "empty worktree gitdir back-pointer",
+        ))?;
+    if blines.any(|l| !l.trim().is_empty()) {
+        return Err(LinkedGitdirError::Forbidden(
+            "multi-line worktree gitdir back-pointer",
+        ));
     }
     let backlink_dot_git = if Path::new(backlink_raw).is_absolute() {
         PathBuf::from(backlink_raw)
     } else {
-        gitdir.join(backlink_raw)
+        real_gitdir.join(backlink_raw)
     };
     if backlink_dot_git.file_name() != Some(std::ffi::OsStr::new(".git")) {
-        return None;
+        return Err(LinkedGitdirError::Forbidden(
+            "worktree gitdir back-pointer must target .git",
+        ));
     }
-    let backlink_wt = std::fs::canonicalize(backlink_dot_git.parent()?).ok()?;
-    if backlink_wt != cwd_canon {
-        return None;
+    let backlink_parent = backlink_dot_git
+        .parent()
+        .ok_or(LinkedGitdirError::Forbidden(
+            "worktree gitdir back-pointer has no parent",
+        ))?;
+    let backlink_wt = std::fs::canonicalize(backlink_parent).map_err(|_| {
+        LinkedGitdirError::Forbidden("worktree gitdir back-pointer target unavailable")
+    })?;
+    if backlink_wt != wt_canon {
+        return Err(LinkedGitdirError::Forbidden(
+            "worktree gitdir back-pointer does not match worktree",
+        ));
     }
-    Some(common)
+    Ok(VerifiedLinkedWorktree {
+        real_gitdir,
+        common_dir,
+    })
+}
+
+/// The `.git` common directory a linked worktree's `.git` file points into
+/// (`<common>/worktrees/<id>`), verified via [`resolve_verified_linked_worktree`] so a forged
+/// `.git` can never widen sandbox writes.
+fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    resolve_verified_linked_worktree(cwd)
+        .ok()
+        .map(|v| v.common_dir)
 }
 
 /// What a new login shell of this user starts with (level 2): `$SHELL -l` from an empty
@@ -4759,6 +4876,107 @@ fn host_git_bwrap_args_binds_external_writable_before_masks_and_blocks_steve_hom
 
 #[cfg(test)]
 #[test]
+fn host_git_bwrap_args_binds_external_node_home_worktree_after_ro_bind_and_before_masks() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = root.join("node");
+    let user_home = root.join("user");
+    let wt = node_home.join("worktrees/wt1");
+    let shadow = node_home.join("staging/s1");
+    for d in [
+        &steve_home,
+        &user_home,
+        &wt,
+        &shadow,
+        &node_home.join("secrets"),
+        &node_home.join("control"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(node_home.join("node.sqlite3"), b"db").unwrap();
+
+    let confine = Confine {
+        sandbox: Backend::Bwrap {
+            bwrap: "/usr/bin/bwrap".into(),
+            steve_home: steve_home.clone(),
+            node_home: node_home.clone(),
+        },
+        files: true,
+        env: None,
+    };
+    let (_, bwrap_args) = confine
+        .wrap_confined_host_git_write(
+            PathBuf::from("/usr/bin/git"),
+            vec!["worktree".into(), "add".into()],
+            std::slice::from_ref(&wt),
+            std::slice::from_ref(&wt),
+            Some(&shadow),
+            HostGitShadowAccess::ReadWrite,
+            Some(&wt),
+            Some(&user_home),
+        )
+        .unwrap();
+    let args: Vec<String> = bwrap_args
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+    let node_ro = args
+        .windows(3)
+        .position(|w| {
+            w == [
+                "--ro-bind",
+                &node_home.to_string_lossy(),
+                &node_home.to_string_lossy(),
+            ]
+        })
+        .expect("sibling node_home --ro-bind");
+    let wt_bind = args
+        .windows(3)
+        .position(|w| w[0] == "--bind" && w[1] == wt.to_string_lossy())
+        .expect("node_home/worktrees/wt1 --bind");
+    let secrets_tmpfs = args
+        .windows(2)
+        .position(|w| w == ["--tmpfs", &node_home.join("secrets").to_string_lossy()])
+        .expect("secrets --tmpfs");
+    let control_tmpfs = args
+        .windows(2)
+        .position(|w| w == ["--tmpfs", &node_home.join("control").to_string_lossy()])
+        .expect("control --tmpfs");
+    let staging_tmpfs = args
+        .windows(2)
+        .position(|w| w == ["--tmpfs", &node_home.join("staging").to_string_lossy()])
+        .expect("staging --tmpfs");
+    let db_mask = args
+        .windows(3)
+        .position(|w| {
+            w == [
+                "--ro-bind",
+                "/dev/null",
+                &node_home.join("node.sqlite3").to_string_lossy(),
+            ]
+        })
+        .expect("node.sqlite3 mask");
+    let shadow_bind = args
+        .windows(3)
+        .position(|w| w[0] == "--bind" && w[1] == shadow.to_string_lossy())
+        .expect("validated shadow --bind");
+
+    assert!(
+        node_ro < wt_bind
+            && wt_bind < secrets_tmpfs
+            && wt_bind < control_tmpfs
+            && wt_bind < staging_tmpfs
+            && wt_bind < db_mask
+            && staging_tmpfs < shadow_bind
+            && db_mask < shadow_bind,
+        "sibling node_home worktree bind order broken: {args:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_targets() {
     use std::os::unix::fs::symlink;
 
@@ -4769,24 +4987,33 @@ fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_target
     let node_home = steve_home.join("data/node");
     let ssh_dir = user_home.join(".ssh");
     let other_ws = steve_home.join("worktrees/other-item");
+    let other_scratch = steve_home.join("scratch/other-item");
+    let node_other_ws = node_home.join("worktrees/other-item");
     let forged_base = root.join("forged");
     for d in [
         &node_home,
         &ssh_dir,
         &other_ws,
+        &other_scratch,
+        &node_other_ws,
         &forged_base,
         &ssh_dir.join("worktrees/x"),
         &user_home.join("worktrees/x"),
         &other_ws.join("worktrees/x"),
+        &other_scratch.join("worktrees/x"),
+        &node_other_ws.join("worktrees/x"),
     ] {
         std::fs::create_dir_all(d).unwrap();
     }
-    // Even if an attacker plants HEAD + objects + matching gitdir backlink inside ~/.ssh, ~/,
-    // or another session's worktree, `writable_places_with` must refuse to grant write access.
+    // Even if an attacker plants HEAD + objects + commondir + matching gitdir backlink inside
+    // ~/.ssh, ~/, <steve_home>/{worktrees,scratch}, or <node_home>/worktrees, `writable_places_with`
+    // and `is_safe_linked_worktree_metadata_dir` must refuse to grant write access.
     for (label, target_common) in [
         ("ssh", ssh_dir.clone()),
         ("user_home", user_home.clone()),
         ("other_ws", other_ws.clone()),
+        ("other_scratch", other_scratch.clone()),
+        ("node_other_ws", node_other_ws.clone()),
     ] {
         std::fs::write(target_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(target_common.join("objects")).unwrap();
@@ -4798,11 +5025,24 @@ fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_target
             format!("gitdir: {}\n", wt_meta.display()),
         )
         .unwrap();
+        std::fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
         std::fs::write(
             wt_meta.join("gitdir"),
             format!("{}/.git\n", fake_ws.display()),
         )
         .unwrap();
+        assert!(
+            resolve_verified_linked_worktree(&fake_ws).is_ok(),
+            "{label}: structural non-vacuity check failed"
+        );
+        assert!(
+            !is_safe_linked_worktree_metadata_dir(
+                &target_common,
+                (&steve_home, &node_home),
+                Some(&user_home)
+            ),
+            "{label}: is_safe_linked_worktree_metadata_dir unexpectedly allowed {target_common:?}"
+        );
 
         let places = writable_places_with(
             &fake_ws,
@@ -4823,12 +5063,15 @@ fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_target
         );
     }
 
-    // `git_common_dir` rejects non-worktree `.git` gitdir paths, symlinked commondir, and wrong
-    // back-pointers directly.
+    // `git_common_dir` / `resolve_verified_linked_worktree` rejects missing commondir, wrong
+    // back-pointers, symlinked commondir, and mismatched commondir directly.
     let valid_common = root.join("repo.git");
+    let other_repo = root.join("other-repo.git");
     std::fs::create_dir_all(valid_common.join("objects")).unwrap();
     std::fs::create_dir_all(valid_common.join("worktrees/wt1")).unwrap();
     std::fs::write(valid_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(other_repo.join("objects")).unwrap();
+    std::fs::write(other_repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     let wt = root.join("wt-check");
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(
@@ -4836,7 +5079,8 @@ fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_target
         format!("gitdir: {}\n", valid_common.join("worktrees/wt1").display()),
     )
     .unwrap();
-    // Missing backlink gitdir file -> rejected.
+    // Missing backlink gitdir and missing commondir -> rejected.
+    std::fs::write(valid_common.join("worktrees/wt1/commondir"), "../..\n").unwrap();
     assert_eq!(git_common_dir(&wt), None);
 
     // Mismatched backlink pointing to a different directory -> rejected.
@@ -4847,17 +5091,41 @@ fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_target
     .unwrap();
     assert_eq!(git_common_dir(&wt), None);
 
-    // Matching backlink, but symlinked commondir -> rejected.
+    // Matching backlink, but missing commondir -> rejected with Forbidden.
     std::fs::write(
         valid_common.join("worktrees/wt1/gitdir"),
         format!("{}/.git\n", wt.display()),
     )
     .unwrap();
+    std::fs::remove_file(valid_common.join("worktrees/wt1/commondir")).unwrap();
+    assert!(matches!(
+        resolve_verified_linked_worktree(&wt),
+        Err(LinkedGitdirError::Forbidden(_))
+    ));
+    assert_eq!(git_common_dir(&wt), None);
+
+    // Matching backlink, but symlinked commondir -> rejected.
     symlink("../..", valid_common.join("worktrees/wt1/commondir")).unwrap();
+    assert!(matches!(
+        resolve_verified_linked_worktree(&wt),
+        Err(LinkedGitdirError::Forbidden(_))
+    ));
+    assert_eq!(git_common_dir(&wt), None);
+
+    // Mismatched commondir pointing at another repository -> rejected.
+    std::fs::remove_file(valid_common.join("worktrees/wt1/commondir")).unwrap();
+    std::fs::write(
+        valid_common.join("worktrees/wt1/commondir"),
+        format!("{}\n", other_repo.display()),
+    )
+    .unwrap();
+    assert!(matches!(
+        resolve_verified_linked_worktree(&wt),
+        Err(LinkedGitdirError::Forbidden(_))
+    ));
     assert_eq!(git_common_dir(&wt), None);
 
     // Replace symlink with real `commondir` -> accepted!
-    std::fs::remove_file(valid_common.join("worktrees/wt1/commondir")).unwrap();
     std::fs::write(valid_common.join("worktrees/wt1/commondir"), "../..\n").unwrap();
     assert_eq!(git_common_dir(&wt), Some(valid_common));
 }

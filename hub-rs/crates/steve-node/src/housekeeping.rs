@@ -739,7 +739,7 @@ fn tidy_worktree(
             if matches!(wt, WorktreeTidy::Dirty(_) | WorktreeTidy::Failed(_)) {
                 BranchTidy::KeptDueToWorktree
             } else if merged {
-                match git_write(repo, &["branch", "-d", b], ctx) {
+                match git_write(repo, &["branch", "-d", "--", b], ctx) {
                     Ok(_) => BranchTidy::Deleted,
                     Err(err) => BranchTidy::DeleteFailed(err),
                 }

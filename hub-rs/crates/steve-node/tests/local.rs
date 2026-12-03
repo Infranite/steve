@@ -3736,11 +3736,24 @@ async fn a_new_branch_starts_from_the_remotes_latest_default_branch() {
     git(&seed, &["add", "."]);
     git(&seed, &["commit", "-q", "-m", "b"]);
     git(&seed, &["push", "-q", &bare.to_string_lossy(), "main"]);
+    git(&bare, &["update-server-info"]);
     let latest = git(&seed, &["rev-parse", "HEAD"]);
     assert_ne!(behind, latest);
 
+    let (port, server) = spawn_dumb_http_git_server(bare.clone()).await;
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("http://127.0.0.1:{port}/origin.git"),
+        ],
+    );
+
     std::fs::create_dir_all(t.root.join("work/wt")).unwrap();
     let n = LocalNode::open(t.config()).unwrap();
+    n.allow_loopback_http_remotes_for_test();
     n.connect(t.sink.clone(), None);
     n.prepare_workspace(now_cmd(
         "op_f1",
@@ -3763,6 +3776,7 @@ async fn a_new_branch_starts_from_the_remotes_latest_default_branch() {
     );
     // the local checkout itself is left as it was
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), behind);
+    server.abort();
 
     // no remote at all: from HEAD
     let lone = t.root.join("work/lone");
@@ -4637,25 +4651,8 @@ async fn git_facts_answer_the_tree_its_own_change_ranges_and_where_it_landed() {
     );
 }
 
-#[tokio::test]
-async fn a_fetch_and_the_remotes_tags_come_from_origin() {
+async fn spawn_dumb_http_git_server(origin_root: PathBuf) -> (u16, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let t = T::new(&[]);
-    let (n, repo) = branch_repo(&t).await;
-    n.allow_loopback_http_remotes_for_test();
-    let origin = t.root.join("origin.git");
-    git_in(&t.root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
-    git_in(
-        &repo,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    git_in(&repo, &["push", "-q", "origin", "main"]);
-    git_in(&repo, &["tag", "-a", "-m", "v", "v1.0.0", "main"]);
-    git_in(&repo, &["push", "-q", "origin", "v1.0.0"]);
-    git_in(&repo, &["tag", "local-only", "main"]);
-    git_in(&origin, &["update-server-info"]);
-
-    let origin_root = origin.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -4702,6 +4699,27 @@ async fn a_fetch_and_the_remotes_tags_come_from_origin() {
             });
         }
     });
+    (port, server)
+}
+
+#[tokio::test]
+async fn a_fetch_and_the_remotes_tags_come_from_origin() {
+    let t = T::new(&[]);
+    let (n, repo) = branch_repo(&t).await;
+    n.allow_loopback_http_remotes_for_test();
+    let origin = t.root.join("origin.git");
+    git_in(&t.root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git_in(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git_in(&repo, &["push", "-q", "origin", "main"]);
+    git_in(&repo, &["tag", "-a", "-m", "v", "v1.0.0", "main"]);
+    git_in(&repo, &["push", "-q", "origin", "v1.0.0"]);
+    git_in(&repo, &["tag", "local-only", "main"]);
+    git_in(&origin, &["update-server-info"]);
+
+    let (port, server) = spawn_dumb_http_git_server(origin).await;
 
     git_in(
         &repo,
