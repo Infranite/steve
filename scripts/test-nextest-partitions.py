@@ -465,7 +465,7 @@ class WorkflowArchiveTests(unittest.TestCase):
             )
             self.assertEqual(body.count(expected_extract), 1)
             self.assertNotIn("--archive-file rust-test-archive.tar.zst", body)
-            self.assertEqual(body.count("--binaries-metadata hub-rs/target/nextest/binaries-metadata.json"), 2 if test_job == "rust-test-macos" else 3)
+            self.assertEqual(body.count("--binaries-metadata hub-rs/target/nextest/binaries-metadata.json"), 2)
             self.assertIn("--cargo-metadata hub-rs/target/nextest/cargo-metadata.json", body)
             self.assertIn("--target-dir-remap hub-rs/target", body)
             self.assertIn("--workspace-remap hub-rs", body)
@@ -476,10 +476,22 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn("--junit ci-artifacts/junit.xml", body)
             self.assertIn("GITHUB_TOKEN", body)
             self.assertIn("STEVE_CI_TOOL_CACHE", body)
+            self.assertIn("STEVE_TEST_REQUIRE_SANDBOX: '1'", body)
+            self.assertNotIn("STEVE_TEST_REQUIRE_SANDBOX: '0'", body)
 
         macos_test = self.job_block("rust-test-macos")
         self.assertIn("max-parallel: 2", macos_test)
         self.assertIn("github.event_name != 'pull_request'", macos_test)
+
+        linux_test = self.job_block("rust-test-linux")
+        self.assertRegex(
+            linux_test,
+            r"(?s)- name: Install bubblewrap for Linux sandbox tests\n"
+            r".*?\bbubblewrap\b"
+            r".*?\bbwrap --unshare-net\b"
+            r".*?- name: Rust tests\n"
+            r".*?STEVE_TEST_REQUIRE_SANDBOX:\s*'1'",
+        )
 
         for verify_job, runner in (("rust-linux", "ubuntu-22.04"), ("rust-macos", "macos-15")):
             body = self.job_block(verify_job)

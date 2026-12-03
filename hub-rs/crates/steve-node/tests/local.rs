@@ -3736,11 +3736,24 @@ async fn a_new_branch_starts_from_the_remotes_latest_default_branch() {
     git(&seed, &["add", "."]);
     git(&seed, &["commit", "-q", "-m", "b"]);
     git(&seed, &["push", "-q", &bare.to_string_lossy(), "main"]);
+    git(&bare, &["update-server-info"]);
     let latest = git(&seed, &["rev-parse", "HEAD"]);
     assert_ne!(behind, latest);
 
+    let (port, server) = spawn_dumb_http_git_server(bare.clone()).await;
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("http://127.0.0.1:{port}/origin.git"),
+        ],
+    );
+
     std::fs::create_dir_all(t.root.join("work/wt")).unwrap();
     let n = LocalNode::open(t.config()).unwrap();
+    n.allow_loopback_http_remotes_for_test();
     n.connect(t.sink.clone(), None);
     n.prepare_workspace(now_cmd(
         "op_f1",
@@ -3763,6 +3776,7 @@ async fn a_new_branch_starts_from_the_remotes_latest_default_branch() {
     );
     // the local checkout itself is left as it was
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), behind);
+    server.abort();
 
     // no remote at all: from HEAD
     let lone = t.root.join("work/lone");
@@ -4637,10 +4651,62 @@ async fn git_facts_answer_the_tree_its_own_change_ranges_and_where_it_landed() {
     );
 }
 
+async fn spawn_dumb_http_git_server(origin_root: PathBuf) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let root = origin_root.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(read_n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..read_n]);
+                let raw_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let rel = raw_path
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .trim_start_matches('/');
+                let rel = rel.strip_prefix("origin.git/").unwrap_or(rel);
+                let candidate = root.join(rel);
+                if !rel.contains("..")
+                    && candidate.is_file()
+                    && let Ok(body) = tokio::fs::read(&candidate).await
+                {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    return;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    (port, server)
+}
+
 #[tokio::test]
 async fn a_fetch_and_the_remotes_tags_come_from_origin() {
     let t = T::new(&[]);
     let (n, repo) = branch_repo(&t).await;
+    n.allow_loopback_http_remotes_for_test();
     let origin = t.root.join("origin.git");
     git_in(&t.root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
     git_in(
@@ -4651,6 +4717,19 @@ async fn a_fetch_and_the_remotes_tags_come_from_origin() {
     git_in(&repo, &["tag", "-a", "-m", "v", "v1.0.0", "main"]);
     git_in(&repo, &["push", "-q", "origin", "v1.0.0"]);
     git_in(&repo, &["tag", "local-only", "main"]);
+    git_in(&origin, &["update-server-info"]);
+
+    let (port, server) = spawn_dumb_http_git_server(origin).await;
+
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("http://127.0.0.1:{port}/origin.git"),
+        ],
+    );
     let main = git_in(&repo, &["rev-parse", "main"]);
     let mut q = query(vec![GitRead::RemoteTags {
         remote: "origin".into(),
@@ -4665,7 +4744,7 @@ async fn a_fetch_and_the_remotes_tags_come_from_origin() {
             tags: vec![("v1.0.0".into(), main)]
         }
     );
-    // a remote that is not there: the fetch says so, nothing else is answered
+    // a remote that is not there (or a disallowed local path): fetch refuses cleanly
     git_in(
         &repo,
         &["remote", "set-url", "origin", "/nonexistent/x.git"],
@@ -4673,6 +4752,7 @@ async fn a_fetch_and_the_remotes_tags_come_from_origin() {
     let mut q = query(vec![]);
     q.fetch = true;
     assert_eq!(n.git_facts(q).await.unwrap_err().code, Code::Invalid);
+    server.abort();
 }
 
 fn rebase_onto(f: &GitFacts, onto: &str) -> GitApply {

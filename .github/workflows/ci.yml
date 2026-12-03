@@ -625,11 +625,17 @@ jobs:
         with:
           path: ~/.cache/steve-ci-tools/restic
           key: ${{ steps.restic-cache.outputs.cache-primary-key }}
+      - name: Install bubblewrap for Linux sandbox tests
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
+          bwrap --version
+          bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
       - name: Rust tests
         id: rust-tests
         env:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
-          STEVE_TEST_REQUIRE_SANDBOX: '0'
+          STEVE_TEST_REQUIRE_SANDBOX: '1'
         run: |
           # `cargo nextest archive` packs binaries under `target/debug/` without the empty
           # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
@@ -657,27 +663,6 @@ jobs:
             --expected-total "$EXPECTED_TOTAL_TESTS" \
             --expected-selected "$EXPECTED_SELECTED_TESTS" \
             --shards "$SHARDS"
-      # Run confinement and workflow-step suites under real Linux bubblewrap after the sharded
-      # junit.xml is captured in ci-artifacts/. Enabling bubblewrap globally for all Linux shards
-      # awaits separate fixes in unrelated remote-node/exec/usage tests.
-      - name: Linux bubblewrap sandbox tests (reuse extracted binaries)
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.rust-tests.outcome != 'skipped' }}
-        env:
-          STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
-          STEVE_TEST_REQUIRE_SANDBOX: '1'
-        run: |
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
-          bwrap --version
-          bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
-          cargo nextest run \
-            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
-            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
-            --target-dir-remap hub-rs/target \
-            --workspace-remap hub-rs \
-            --config-file hub-rs/.config/nextest.toml \
-            --no-fail-fast --retries 0 --failure-output immediate-final \
-            -E 'package(steve-confine) | (package(steve-node-cli) & kind(test) & binary(policy_sandbox)) | (package(steve-hub) & kind(test) & (binary(workflow_step) | binary(workflow_run_e2e)))'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         with:

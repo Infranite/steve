@@ -17,7 +17,53 @@ use steve_runtime::process::{BoundedOptions, BoundedStdin, CommandError, run_bou
 use steve_toolchains::ITEM_BUILD_DIR;
 
 use crate::space;
-use crate::workspace::common_git_dir;
+pub use crate::workspace::HostGitContext;
+use crate::workspace::{
+    AuditedShadowGitDir, HOST_GIT_STRIP_ENV, LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval,
+    ShadowBuildOptions, common_git_dir, ensure_protected_node_subdir,
+    record_host_git_security_refusal, run_untrusted_readonly_git_raw, sync_shadow_packed_refs,
+    verify_and_remove_linked_worktree,
+};
+
+/// Confined host context for standalone/test callers of [`cache_dirs_in`],
+/// [`disk_inspect_in`], and [`disk_reclaim_in`].
+pub struct HousekeepingContext {
+    confine: steve_confine::Confine,
+    steve_home: PathBuf,
+    node_home: PathBuf,
+    user_home: Option<PathBuf>,
+}
+
+impl HousekeepingContext {
+    pub fn open(
+        steve_home: PathBuf,
+        node_home: PathBuf,
+        user_home: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(&steve_home).map_err(|e| format!("steve home: {e}"))?;
+        ensure_protected_node_subdir(&node_home, crate::workspace::NODE_STAGING_DIR)
+            .map_err(|e| e.to_string())?;
+        let confine = steve_confine::Confine::open(&steve_home, &node_home);
+        Ok(Self {
+            confine,
+            steve_home,
+            node_home,
+            user_home,
+        })
+    }
+
+    pub fn host_git_context(&self) -> HostGitContext<'_> {
+        HostGitContext {
+            confine: &self.confine,
+            homes: (&self.steve_home, &self.node_home),
+            user_home: self.user_home.as_deref(),
+            roots: None,
+        }
+    }
+}
+
+/// Maximum output bytes captured from a single read-only housekeeping Git command.
+const HOUSEKEEPING_GIT_OUTPUT_CAP: usize = 4 * 1024 * 1024;
 
 /// Where removed caches wait to be deleted, inside the worktrees directory (same volume: a rename).
 const TRASH: &str = ".trash";
@@ -87,18 +133,18 @@ fn marked_caches(wt: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn rebuildable(wt: &Path, dir: &Path) -> bool {
+fn rebuildable(wt: &Path, dir: &Path, ctx: HostGitContext<'_>) -> bool {
     let Ok(rel) = dir.strip_prefix(wt) else {
         return false;
     };
     let rel = rel.to_string_lossy();
-    git_test(wt, &["check-ignore", "-q", &format!("{rel}/")]).unwrap_or(false)
-        && git_read(wt, &["ls-files", "--", &rel]).is_ok_and(|o| o.is_empty())
+    git_test(wt, &["check-ignore", "-q", &format!("{rel}/")], ctx).unwrap_or(false)
+        && git_read(wt, &["ls-files", "--", &rel], ctx).is_ok_and(|o| o.is_empty())
 }
 
-pub fn cache_dirs(wt: &Path) -> Vec<PathBuf> {
+pub fn cache_dirs_in(wt: &Path, ctx: HostGitContext<'_>) -> Vec<PathBuf> {
     let mut found = marked_caches(wt);
-    found.retain(|p| rebuildable(wt, p));
+    found.retain(|p| rebuildable(wt, p, ctx));
     found
 }
 
@@ -324,30 +370,106 @@ fn with_worktrees_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn run_git(
-    dir: Option<&Path>,
-    read_only: bool,
-    args: &[&str],
-    stdin: BoundedStdin<'_>,
-    operation: &'static str,
-    timeout: Duration,
-) -> Result<Output, String> {
+fn run_git_version() -> Result<Output, String> {
     let mut cmd = git_cmd();
-    if read_only {
-        cmd.env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_LAZY_FETCH", "1");
-    }
-    if let Some(dir) = dir {
-        cmd.arg("-C").arg(dir);
-    }
-    cmd.args(args);
+    cmd.arg("--version");
     run_bounded(
         &mut cmd,
         "git",
-        BoundedOptions {
-            stdin,
-            ..BoundedOptions::capture(operation, timeout)
-        },
+        BoundedOptions::capture("housekeeping_git_version", GIT_READ_TIMEOUT),
+    )
+    .map_err(|err| match err {
+        CommandError::TimedOut { .. } => "git --version timed out".into(),
+        other => other.to_string(),
+    })
+}
+
+/// Run a read-only housekeeping Git inspection strictly through [`AuditedShadowGitDir`] (under
+/// `<node_home>/staging/`) and `wrap_readonly_host_git` (no network, no writes, no untrusted
+/// repository `.git/config`).
+fn run_git_readonly(
+    dir: &Path,
+    args: &[&str],
+    stdin: BoundedStdin<'_>,
+    ctx: HostGitContext<'_>,
+) -> Result<Output, String> {
+    run_untrusted_readonly_git_raw(
+        "housekeeping_git_read",
+        dir,
+        args,
+        false,
+        stdin,
+        ctx,
+        GIT_READ_TIMEOUT,
+        HOUSEKEEPING_GIT_OUTPUT_CAP,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Run a local mutating housekeeping Git command (`worktree prune`, `branch -d`) strictly inside
+/// an [`AuditedShadowGitDir`] + fail-closed [`Confine::wrap_confined_host_git_write`] sandbox
+/// (no network, no untrusted `.git/config`, hidden control planes & sensitive home dirs, writes
+/// restricted strictly to `<shadow_dir>` and verified `<common_dir>`).
+fn run_confined_git_write(
+    shadow: &AuditedShadowGitDir,
+    args: &[&str],
+    ctx: HostGitContext<'_>,
+) -> Result<Output, String> {
+    let path_env = std::env::var_os("PATH");
+    let git_bin = steve_runtime::process::resolve_program(
+        std::ffi::OsStr::new("git"),
+        path_env.as_deref(),
+        None,
+    )
+    .map_err(|e| format!("resolve git: {e}"))?;
+    let mut full_args: Vec<std::ffi::OsString> = LOCAL_ISOLATED_SAFE_CONFIG
+        .iter()
+        .chain(args.iter())
+        .map(std::ffi::OsString::from)
+        .collect();
+    let readable = shadow.readable_paths();
+    let writable = vec![shadow.common_dir.clone()];
+    let (program, wrapped_args) = ctx
+        .confine
+        .wrap_confined_host_git_write(
+            git_bin,
+            std::mem::take(&mut full_args),
+            &readable,
+            &writable,
+            Some(&shadow.shadow_dir),
+            steve_confine::HostGitShadowAccess::ReadWrite,
+            Some(&shadow.work_tree),
+            ctx.user_home,
+        )
+        .map_err(|e| record_host_git_security_refusal(&e).to_string())?;
+    let program =
+        steve_runtime::process::resolve_program(program.as_os_str(), path_env.as_deref(), None)
+            .map_err(|e| format!("resolve sandbox program: {e}"))?;
+    let mut cmd = Command::new(&program);
+    cmd.args(&wrapped_args).current_dir(&shadow.work_tree);
+    for key in HOST_GIT_STRIP_ENV {
+        cmd.env_remove(key);
+    }
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env("GIT_DIR", &shadow.shadow_dir)
+        .env("GIT_WORK_TREE", &shadow.work_tree)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("LC_ALL", "C");
+    run_bounded(
+        &mut cmd,
+        "git",
+        BoundedOptions::capture("housekeeping_git_write", GIT_WRITE_TIMEOUT),
     )
     .map_err(|err| match err {
         CommandError::TimedOut { .. } => format!("git {} timed out", args.join(" ")),
@@ -355,17 +477,21 @@ fn run_git(
     })
 }
 
-fn git_write(dir: &Path, args: &[&str]) -> Result<String, String> {
+fn git_write(dir: &Path, args: &[&str], ctx: HostGitContext<'_>) -> Result<String, String> {
+    let shadow = AuditedShadowGitDir::build_for_repo_with_options(
+        dir,
+        ctx.homes,
+        ctx.user_home,
+        ShadowBuildOptions {
+            ensure_worktrees_dir: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let run = || {
-        let out = run_git(
-            Some(dir),
-            false,
-            args,
-            BoundedStdin::Null,
-            "housekeeping_git_write",
-            GIT_WRITE_TIMEOUT,
-        )?;
+        let out = run_confined_git_write(&shadow, args, ctx)?;
         if out.status.success() {
+            sync_shadow_packed_refs(&shadow)?;
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -383,15 +509,8 @@ fn git_write(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn git_read(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = run_git(
-        Some(dir),
-        true,
-        args,
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
+fn git_read(dir: &Path, args: &[&str], ctx: HostGitContext<'_>) -> Result<String, String> {
+    let out = run_git_readonly(dir, args, BoundedStdin::Null, ctx)?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -404,15 +523,8 @@ fn git_read(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn git_test(dir: &Path, args: &[&str]) -> Result<bool, String> {
-    let out = run_git(
-        Some(dir),
-        true,
-        args,
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
+fn git_test(dir: &Path, args: &[&str], ctx: HostGitContext<'_>) -> Result<bool, String> {
+    let out = run_git_readonly(dir, args, BoundedStdin::Null, ctx)?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -421,15 +533,7 @@ fn git_test(dir: &Path, args: &[&str]) -> Result<bool, String> {
 }
 
 fn git_version() -> Option<String> {
-    let out = run_git(
-        None,
-        false,
-        &["--version"],
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )
-    .ok()?;
+    let out = run_git_version().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -441,15 +545,13 @@ fn git_version() -> Option<String> {
     Some(format!("{major}.{minor}"))
 }
 
-fn merge_base(dir: &Path, a: &str, b: &str) -> Result<Option<String>, String> {
-    let out = run_git(
-        Some(dir),
-        true,
-        &["merge-base", a, b],
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
+fn merge_base(
+    dir: &Path,
+    a: &str,
+    b: &str,
+    ctx: HostGitContext<'_>,
+) -> Result<Option<String>, String> {
+    let out = run_git_readonly(dir, &["merge-base", a, b], BoundedStdin::Null, ctx)?;
     match out.status.code() {
         Some(0) => Ok(Some(
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -459,25 +561,20 @@ fn merge_base(dir: &Path, a: &str, b: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn patch_ids(dir: &Path, args: &[&str]) -> Result<Vec<(String, String)>, String> {
-    let src = run_git(
-        Some(dir),
-        true,
-        args,
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
+fn patch_ids(
+    dir: &Path,
+    args: &[&str],
+    ctx: HostGitContext<'_>,
+) -> Result<Vec<(String, String)>, String> {
+    let src = run_git_readonly(dir, args, BoundedStdin::Null, ctx)?;
     if !src.status.success() {
         return Err(format!("git {} failed", args.first().unwrap_or(&"")));
     }
-    let ids = run_git(
-        Some(dir),
-        true,
+    let ids = run_git_readonly(
+        dir,
         &["patch-id", "--stable"],
         BoundedStdin::Bytes(&src.stdout),
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
+        ctx,
     )?;
     if !ids.status.success() {
         return Err(format!("git {} failed", args.first().unwrap_or(&"")));
@@ -491,37 +588,47 @@ fn patch_ids(dir: &Path, args: &[&str]) -> Result<Vec<(String, String)>, String>
         .collect())
 }
 
-fn landed_uncached(dir: &Path, head: &str, up: &str) -> Result<bool, String> {
-    if git_test(dir, &["merge-base", "--is-ancestor", head, up])? {
+fn landed_uncached(
+    dir: &Path,
+    head: &str,
+    up: &str,
+    ctx: HostGitContext<'_>,
+) -> Result<bool, String> {
+    if git_test(dir, &["merge-base", "--is-ancestor", head, up], ctx)? {
         return Ok(true);
     }
-    let Some(mb) = merge_base(dir, head, up)? else {
+    let Some(mb) = merge_base(dir, head, up, ctx)? else {
         return Ok(false);
     };
     let range = format!("{mb}..{up}");
-    let upstream = patch_ids(dir, &["log", "--no-merges", "-p", "--no-color", &range])?;
+    let upstream = patch_ids(
+        dir,
+        &["log", "--no-merges", "-p", "--no-color", &range],
+        ctx,
+    )?;
     let has = |pid: &str| upstream.iter().any(|(p, _)| p == pid);
-    let cherry = git_read(dir, &["cherry", up, head])?;
+    let cherry = git_read(dir, &["cherry", up, head], ctx)?;
     if !cherry.is_empty() && cherry.lines().all(|l| l.starts_with('-')) {
         let tip = patch_ids(
             dir,
             &["show", "-p", "--no-color", "--format=commit %H", head],
+            ctx,
         )?;
         if tip.first().is_some_and(|(p, _)| has(p)) {
             return Ok(true);
         }
     }
-    let all = patch_ids(dir, &["diff-tree", "-p", "--no-color", &mb, head])?;
+    let all = patch_ids(dir, &["diff-tree", "-p", "--no-color", &mb, head], ctx)?;
     Ok(all.first().is_some_and(|(p, _)| has(p)))
 }
 
-fn landed(repo: &Path, branch: &str, base: &str) -> bool {
+fn landed(repo: &Path, branch: &str, base: &str, ctx: HostGitContext<'_>) -> bool {
     type Memo = HashMap<(PathBuf, String, String), bool>;
     static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     let head = format!("refs/heads/{branch}");
     let (Ok(tip), Ok(at)) = (
-        git_read(repo, &["rev-parse", "--verify", "--quiet", &head]),
-        git_read(repo, &["rev-parse", "--verify", "--quiet", base]),
+        git_read(repo, &["rev-parse", "--verify", "--quiet", &head], ctx),
+        git_read(repo, &["rev-parse", "--verify", "--quiet", base], ctx),
     ) else {
         return false;
     };
@@ -530,7 +637,7 @@ fn landed(repo: &Path, branch: &str, base: &str) -> bool {
     if let Some(v) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *v;
     }
-    let Ok(v) = landed_uncached(repo, &head, base) else {
+    let Ok(v) = landed_uncached(repo, &head, base, ctx) else {
         return false;
     };
     let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
@@ -541,10 +648,11 @@ fn landed(repo: &Path, branch: &str, base: &str) -> bool {
     v
 }
 
-fn default_base(repo: &Path) -> &'static str {
+fn default_base(repo: &Path, ctx: HostGitContext<'_>) -> &'static str {
     if git_read(
         repo,
         &["rev-parse", "--verify", "--quiet", "refs/heads/main"],
+        ctx,
     )
     .is_ok()
     {
@@ -552,6 +660,7 @@ fn default_base(repo: &Path) -> &'static str {
     } else if git_read(
         repo,
         &["rev-parse", "--verify", "--quiet", "refs/heads/master"],
+        ctx,
     )
     .is_ok()
     {
@@ -561,19 +670,24 @@ fn default_base(repo: &Path) -> &'static str {
     }
 }
 
-fn is_git(dir: &Path) -> bool {
-    git_read(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok()
+fn is_git(dir: &Path, ctx: HostGitContext<'_>) -> bool {
+    git_read(dir, &["rev-parse", "--is-inside-work-tree"], ctx).is_ok()
 }
 
-fn branch_inspect(repo: &Path, branch: &str) -> (Option<bool>, Option<String>) {
-    if repo.as_os_str().is_empty() || branch.is_empty() || !is_git(repo) {
+fn branch_inspect(
+    repo: &Path,
+    branch: &str,
+    ctx: HostGitContext<'_>,
+) -> (Option<bool>, Option<String>) {
+    if repo.as_os_str().is_empty() || branch.is_empty() || !is_git(repo, ctx) {
         return (None, None);
     }
     let head_ref = format!("refs/heads/{branch}");
-    match git_read(repo, &["rev-parse", "--short", &head_ref]) {
+    match git_read(repo, &["rev-parse", "--short", &head_ref], ctx) {
         Ok(short_sha) => {
-            let base = default_base(repo);
-            let merged = git_read(repo, &["merge-base", "--is-ancestor", &head_ref, base]).is_ok();
+            let base = default_base(repo, ctx);
+            let merged =
+                git_read(repo, &["merge-base", "--is-ancestor", &head_ref, base], ctx).is_ok();
             (Some(merged), Some(short_sha))
         }
         Err(_) => (Some(false), None),
@@ -602,41 +716,35 @@ fn tidy_worktree(
     worktree: &Path,
     branch: Option<&str>,
     base: &str,
+    ctx: HostGitContext<'_>,
 ) -> (WorktreeTidy, BranchTidy) {
     let branch_info = branch.map(|b| {
         let head_ref = format!("refs/heads/{b}");
-        let exists = git_read(repo, &["rev-parse", "--verify", "--quiet", &head_ref]).is_ok();
-        let merged =
-            exists && git_read(repo, &["merge-base", "--is-ancestor", &head_ref, base]).is_ok();
-        let _ = exists && (merged || landed(repo, b, base));
+        let exists = git_read(repo, &["rev-parse", "--verify", "--quiet", &head_ref], ctx).is_ok();
+        let merged = exists
+            && git_read(repo, &["merge-base", "--is-ancestor", &head_ref, base], ctx).is_ok();
+        let _ = exists && (merged || landed(repo, b, base, ctx));
         (b, head_ref, exists, merged)
     });
-    let mut wt = WorktreeTidy::Absent;
-    if worktree.exists() {
-        wt = match git_write(repo, &["worktree", "remove", &worktree.to_string_lossy()]) {
-            Ok(_) => WorktreeTidy::Removed,
-            Err(err) => {
-                let dirty =
-                    git_read(worktree, &["status", "--porcelain"]).is_ok_and(|out| !out.is_empty());
-                if dirty {
-                    WorktreeTidy::Dirty(err)
-                } else {
-                    WorktreeTidy::Failed(err)
-                }
-            }
-        };
-    }
+    let wt = match verify_and_remove_linked_worktree(repo, worktree, ctx, |_common| {
+        git_write(repo, &["worktree", "prune"], ctx).map(|_| ())
+    }) {
+        LinkedWorktreeRemoval::Absent => WorktreeTidy::Absent,
+        LinkedWorktreeRemoval::Removed => WorktreeTidy::Removed,
+        LinkedWorktreeRemoval::Dirty(err) => WorktreeTidy::Dirty(err),
+        LinkedWorktreeRemoval::Failed(err) => WorktreeTidy::Failed(err),
+    };
     let br = match branch_info {
         Some((b, head_ref, true, merged)) => {
             if matches!(wt, WorktreeTidy::Dirty(_) | WorktreeTidy::Failed(_)) {
                 BranchTidy::KeptDueToWorktree
             } else if merged {
-                match git_write(repo, &["branch", "-d", b]) {
+                match git_write(repo, &["branch", "-d", "--", b], ctx) {
                     Ok(_) => BranchTidy::Deleted,
                     Err(err) => BranchTidy::DeleteFailed(err),
                 }
             } else {
-                let short_sha = git_read(repo, &["rev-parse", "--short", &head_ref]).ok();
+                let short_sha = git_read(repo, &["rev-parse", "--short", &head_ref], ctx).ok();
                 BranchTidy::KeptUnmerged { short_sha }
             }
         }
@@ -647,12 +755,12 @@ fn tidy_worktree(
 
 // ── RPC entry points ──
 
-pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
+pub fn disk_inspect_in(req: &DiskInspectRequest, ctx: HostGitContext<'_>) -> DiskInspectResponse {
     let root = PathBuf::from(&req.worktrees_root);
     let procs = process_dirs();
     let measure_entry = |target: &DiskInspectTarget, in_scratch: bool| -> DiskEntryMeasure {
         let (branch_merged, branch_head) = if !in_scratch {
-            branch_inspect(Path::new(&target.repo), &target.branch)
+            branch_inspect(Path::new(&target.repo), &target.branch, ctx)
         } else {
             (None, None)
         };
@@ -672,7 +780,7 @@ pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
         let caches = if in_scratch {
             scratch_cache_dirs(wt)
         } else {
-            cache_dirs(wt)
+            cache_dirs_in(wt, ctx)
         };
         let cache_bytes = caches.iter().map(|c| dir_bytes(c)).sum();
         let cache_names = caches
@@ -725,7 +833,7 @@ pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
     }
 }
 
-pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
+pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> DiskReclaimResponse {
     let root = PathBuf::from(&req.worktrees_root);
     let trash = trash_dir(&root);
     let free = || space::free_bytes(&root);
@@ -743,7 +851,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
     for path in &req.git_projects {
         let p = Path::new(path);
         if p.is_dir()
-            && let Err(e) = git_write(p, &["worktree", "prune"])
+            && let Err(e) = git_write(p, &["worktree", "prune"], ctx)
         {
             tracing::warn!("worktree prune {}: {e}", p.display());
         }
@@ -771,7 +879,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
             continue;
         }
         let repo = Path::new(&c.repo);
-        if !is_git(repo) {
+        if !is_git(repo, ctx) {
             if wt_exists {
                 kept.push(DiskKept {
                     item: c.item.clone(),
@@ -784,17 +892,17 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
         let branch = if !c.branch.is_empty() {
             Some(c.branch.clone())
         } else if wt_exists {
-            git_read(wt, &["symbolic-ref", "--short", "HEAD"])
+            git_read(wt, &["symbolic-ref", "--short", "HEAD"], ctx)
                 .ok()
                 .filter(|b| b.starts_with("steve/"))
         } else {
             None
         };
         if wt_exists {
-            let _ = to_trash(&trash, &c.item, wt, &cache_dirs(wt));
+            let _ = to_trash(&trash, &c.item, wt, &cache_dirs_in(wt, ctx));
         }
-        let base = default_base(repo);
-        let (wt_res, br_res) = tidy_worktree(repo, wt, branch.as_deref(), base);
+        let base = default_base(repo, ctx);
+        let (wt_res, br_res) = tidy_worktree(repo, wt, branch.as_deref(), base, ctx);
         let branch_name = branch.unwrap_or_default();
         match (wt_res, br_res) {
             (WorktreeTidy::Removed, BranchTidy::Deleted) => {
@@ -850,7 +958,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
         if !wt.is_dir() || procs.as_deref().is_none_or(|p| in_use(wt, p)) {
             continue;
         }
-        let moved = to_trash(&trash, &c.item, wt, &cache_dirs(wt));
+        let moved = to_trash(&trash, &c.item, wt, &cache_dirs_in(wt, ctx));
         if !moved.is_empty() {
             merge_freed(&mut freed, purge(&trash));
         }

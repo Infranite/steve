@@ -1295,6 +1295,8 @@ For a clone, use an HTTPS URL or an SSH address (including `git@host:owner/repo.
 
 Git clones into a private temporary sibling and puts the checkout in place only after it succeeds; Steve registers the project after the directory is ready. For a failed clone, fix the credentials, address, branch or connectivity and retry the same path. If the page lost its connection, check the project list and destination before retrying; the Hub can finish without the page. If the directory is ready but registration failed, choose **Use existing folder**. An abrupt Hub or host stop during cloning can leave a hidden `.steve-clone-*` sibling; inspect it before removing it, and do not remove one for a live clone.
 
+**Linux host-side Git confinement requirement:** `steve-node` runs host-side Git inspections, worktree creation, rebase, remote-fetch preparation, and housekeeping inside a mandatory OS sandbox (`sandbox-exec` on macOS, `bubblewrap` / `bwrap` on Linux) and fails closed with `Forbidden` when the sandbox is unavailable. Linux hosts running `steve-node` (including colocated Hub nodes) must have `bubblewrap` installed with working unprivileged user namespaces; verify with `bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true`.
+
 ## Harness setup
 
 A local Node holds its home exclusively until its last handle is dropped after shutdown. The

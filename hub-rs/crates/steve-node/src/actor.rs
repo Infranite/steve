@@ -1404,13 +1404,22 @@ impl Actor {
             if let RunDirectory::Workspace { workspace } = &r.spec.run.directory {
                 let cwd = r.image_scope.cwd.clone();
                 let workspace = workspace.clone();
+                let inner_for_probe = self.inner.clone();
                 let poke = Arc::new(tokio::sync::Notify::new());
                 let poke_rx = poke.clone();
                 let tx = self.tx.clone();
                 let workspace_task = tokio::spawn(async move {
                     let mut last = tokio::task::spawn_blocking({
                         let cwd = cwd.clone();
-                        move || crate::workspace::fingerprint(&cwd)
+                        let inner = inner_for_probe.clone();
+                        move || {
+                            crate::workspace::fingerprint_in(
+                                &cwd,
+                                &inner.confine,
+                                (&inner.cfg.acp.steve_home, &inner.cfg.home),
+                                Some(&inner.cfg.acp.user_home),
+                            )
+                        }
                     })
                     .await
                     .ok()
@@ -1433,7 +1442,15 @@ impl Actor {
                         last_probe = tokio::time::Instant::now();
                         let next = tokio::task::spawn_blocking({
                             let cwd = cwd.clone();
-                            move || crate::workspace::fingerprint(&cwd)
+                            let inner = inner_for_probe.clone();
+                            move || {
+                                crate::workspace::fingerprint_in(
+                                    &cwd,
+                                    &inner.confine,
+                                    (&inner.cfg.acp.steve_home, &inner.cfg.home),
+                                    Some(&inner.cfg.acp.user_home),
+                                )
+                            }
                         })
                         .await
                         .ok()
