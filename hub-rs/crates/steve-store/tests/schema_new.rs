@@ -48,8 +48,8 @@ const NEW_TABLES: [(&str, i64); 40] = [
     ("chan_reply_sources", 146),
     ("item_dispatch_jobs", 148),
     ("wf_deferred_wakeups", 154),
-    ("task_channel_bindings", 161),
-    ("channel_proactive_outbox", 161),
+    ("task_channel_bindings", 162),
+    ("channel_proactive_outbox", 162),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -292,7 +292,7 @@ fn rerunning_the_module_migrations_changes_nothing() {
     let c = Connection::open(&path).unwrap();
     // Historical module migrations are directly repeatable, except:
     // - 012 (index 11) rebuilds `spaces` to its v12 column list, which would drop columns added by
-    //   later migrations (e.g. 160, 161);
+    //   later migrations (e.g. 160, 161, 162);
     // - 034 (index 33) contains one-shot ALTERs.
     // Their replay protection is the runner's schema_version transaction, exercised below.
     // 035 is indexes only and repeatable again (036's indexes went with their table).

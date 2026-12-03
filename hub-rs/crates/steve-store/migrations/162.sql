@@ -1,4 +1,4 @@
--- 161: channel.v2 structured content, lifecycle, space metadata, capabilities, task bindings, and proactive outbox.
+-- 162: channel.v2 structured content, lifecycle, space metadata, capabilities, task bindings, and proactive outbox.
 
 -- 1. chan_messages: three-layer MessageContent, system notice kind, echo origin, reply link, edit/delete lifecycle.
 ALTER TABLE chan_messages ADD COLUMN content_json TEXT;
