@@ -562,18 +562,6 @@ impl SupersedeCaller {
             Self::Setting => "setting",
         }
     }
-
-    fn from_reason(why: &str) -> Self {
-        if why == BY_YOU {
-            Self::OwnerMessage
-        } else if why == BY_REACTED {
-            Self::Reaction
-        } else if why == BY_LATER {
-            Self::LaterTurn
-        } else {
-            Self::Setting
-        }
-    }
 }
 
 /// Outcome of a supersession pass (`steve_channel_supersession_*` `outcome` label).
@@ -825,8 +813,8 @@ pub fn supersede(
     what: Answering<'_>,
     why: &str,
     by: &str,
+    caller: SupersedeCaller,
 ) -> ChannelResult<usize> {
-    let caller = SupersedeCaller::from_reason(why);
     let started = std::time::Instant::now();
     let _hold = WriteLockTimer { caller, started };
     let res = (|| -> ChannelResult<AppliedSupersession> {
