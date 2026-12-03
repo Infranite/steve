@@ -467,6 +467,15 @@ pub struct RunTriageContext<'a> {
     /// Structured workflow `jobs.<id>.timeout-minutes` limits (ms) keyed by `run_id` -> normalized
     /// job name, parsed from the workflow YAML at `head_sha`.
     pub job_timeouts_ms: Option<&'a BTreeMap<i64, BTreeMap<String, i64>>>,
+    /// Workflow `run_id`s whose Contents API workflow YAML fetch hit a transient error
+    /// (HTTP 408/429/5xx, rate limit, unreachable, or network timeout). `job_needs` stays
+    /// absent (fail-closed on failing gates), while `cancelled` jobs with executed steps and
+    /// no failed step fall back to [`crate::workflow_yaml::DEFAULT_ACTIONS_JOB_TIMEOUT_MINUTES`]
+    /// (360m) so a real hosted-runner hard timeout is not silently dropped as `Suppressed`.
+    /// Note: if a self-hosted job declares `timeout-minutes > 360` and is manually cancelled after
+    /// 360m during a simultaneous Contents API outage, this conservatively proposes `RerunFailedJobs`
+    /// for owner confirmation rather than suppressing a potential 360m timeout.
+    pub workflow_yaml_transient_errors: Option<&'a BTreeSet<i64>>,
 }
 
 fn contains_unacquired_phrase(text: &str) -> bool {
@@ -692,9 +701,11 @@ fn is_unacquired_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
 /// 1. a step in `/actions/runs/{id}/jobs` ended with `conclusion = "timed_out"` (without any
 ///    failed step), OR
 /// 2. the job executed steps, cancelled a step without failing any step, and its observed runtime
-///    `completed_at - started_at` reached the workflow YAML's `timeout-minutes` limit (default
-///    [`crate::workflow_yaml::DEFAULT_ACTIONS_JOB_TIMEOUT_MINUTES`]) within
-///    [`crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS`].
+///    `completed_at - started_at` reached the workflow YAML's `timeout-minutes` limit (falling back
+///    to [`crate::workflow_yaml::DEFAULT_ACTIONS_JOB_TIMEOUT_MINUTES`] when workflow YAML fetch
+///    hit a transient error recorded in `workflow_yaml_transient_errors`) within
+///    [`crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS`] (with `timeout_ms` strictly greater
+///    than the tolerance so the threshold can never become non-positive).
 pub fn is_timeout_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
     let Some(rid) = c.run_id else {
         return false;
@@ -720,19 +731,25 @@ pub fn is_timeout_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>
     if !steps.has_cancelled_step {
         return false;
     }
+    let default_timeout_ms =
+        (crate::workflow_yaml::DEFAULT_ACTIONS_JOB_TIMEOUT_MINUTES as i64) * 60_000;
     let Some(timeout_ms) = cx
         .job_timeouts_ms
         .and_then(|m| m.get(&rid))
         .and_then(|m| lookup_job_timeout_ms(m, &normalized_name(&c.name)))
-        .filter(|ms| *ms > 0)
+        .or_else(|| {
+            cx.workflow_yaml_transient_errors
+                .is_some_and(|s| s.contains(&rid))
+                .then_some(default_timeout_ms)
+        })
+        .filter(|ms| *ms > crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS)
     else {
         return false;
     };
     let (Some(started_ms), Some(completed_ms)) = job_timestamps(c, rid, cx) else {
         return false;
     };
-    let threshold_ms =
-        timeout_ms.saturating_sub(crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS);
+    let threshold_ms = timeout_ms - crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS;
     completed_ms.saturating_sub(started_ms) >= threshold_ms
 }
 
@@ -4206,5 +4223,88 @@ mod tests {
             .expect("distinct job set card");
         assert_ne!(id_diff, id_a);
         assert_eq!(store.decisions().open("default").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn timeout_cancelled_rejects_tiny_timeouts_and_uses_360m_fallback_on_transient_yaml_error() {
+        let mut job = check(
+            "slow-job",
+            "ghj_fallback_1",
+            "completed",
+            Some("cancelled"),
+            Some(901),
+        );
+        job.started = Some(1_000_000);
+        job.completed = Some(1_000_000);
+
+        let mut steps = BTreeMap::new();
+        steps.insert(job.ext_id.clone(), step_facts(true, false, true));
+
+        // 1) Guard against non-positive threshold when timeout_ms <= JOB_TIMEOUT_CLOCK_TOLERANCE_MS.
+        for tiny_ms in [
+            0,
+            1_000,
+            crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS,
+        ] {
+            let mut timeouts = BTreeMap::new();
+            timeouts.insert(901, BTreeMap::from([("slow-job".to_owned(), tiny_ms)]));
+            let ctx = RunTriageContext {
+                job_steps: Some(&steps),
+                job_timeouts_ms: Some(&timeouts),
+                ..Default::default()
+            };
+            assert!(
+                !is_timeout_cancelled_job(&job, Some(&ctx)),
+                "instant 0ms cancel with tiny timeout_ms={tiny_ms} must never trigger timeout"
+            );
+        }
+
+        // 2) Missing timeout without transient YAML fetch error stays conservative (e.g. 404 or `${{ ... }}`).
+        let mut long_job = job.clone();
+        let default_ms =
+            (crate::workflow_yaml::DEFAULT_ACTIONS_JOB_TIMEOUT_MINUTES as i64) * 60_000;
+        long_job.completed = Some(1_000_000 + default_ms + 10_000);
+        let ctx_no_err = RunTriageContext {
+            job_steps: Some(&steps),
+            ..Default::default()
+        };
+        assert!(!is_timeout_cancelled_job(&long_job, Some(&ctx_no_err)));
+
+        // 3) Transient YAML fetch error activates the Actions 360m hard-cap boundary.
+        let transient_rids = BTreeSet::from([901]);
+        let ctx_transient = RunTriageContext {
+            job_steps: Some(&steps),
+            workflow_yaml_transient_errors: Some(&transient_rids),
+            ..Default::default()
+        };
+        let mut at_360m_tol = job.clone();
+        at_360m_tol.completed =
+            Some(1_000_000 + default_ms - crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS);
+        assert!(is_timeout_cancelled_job(&at_360m_tol, Some(&ctx_transient)));
+
+        let mut below_360m_tol = job.clone();
+        below_360m_tol.completed =
+            Some(1_000_000 + default_ms - crate::workflow_yaml::JOB_TIMEOUT_CLOCK_TOLERANCE_MS - 1);
+        assert!(!is_timeout_cancelled_job(
+            &below_360m_tol,
+            Some(&ctx_transient)
+        ));
+
+        let mut manual_12m = job.clone();
+        manual_12m.completed = Some(1_000_000 + 12 * 60_000);
+        assert!(!is_timeout_cancelled_job(&manual_12m, Some(&ctx_transient)));
+
+        // 4) Explicit higher timeout-minutes (e.g. 720m self-hosted) takes precedence over 360m fallback.
+        let timeouts_720 =
+            BTreeMap::from([(901, BTreeMap::from([("slow-job".to_owned(), 720 * 60_000)]))]);
+        let ctx_explicit_720 = RunTriageContext {
+            job_steps: Some(&steps),
+            job_timeouts_ms: Some(&timeouts_720),
+            workflow_yaml_transient_errors: Some(&transient_rids),
+            ..Default::default()
+        };
+        let mut at_400m = job;
+        at_400m.completed = Some(1_000_000 + 400 * 60_000);
+        assert!(!is_timeout_cancelled_job(&at_400m, Some(&ctx_explicit_720)));
     }
 }

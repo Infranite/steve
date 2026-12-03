@@ -745,9 +745,7 @@ fn ci_failure_proposal(
         .get("suggested_action")
         .and_then(|v| serde_json::from_value::<CiSuggestedAction>(v.clone()).ok())
         .unwrap_or(match category {
-            CiFailureCategory::Infrastructure | CiFailureCategory::Timeout => {
-                CiSuggestedAction::RerunFailedJobs
-            }
+            CiFailureCategory::Infrastructure => CiSuggestedAction::RerunFailedJobs,
             CiFailureCategory::CodeFailure | CiFailureCategory::Unknown => {
                 CiSuggestedAction::FixCode
             }

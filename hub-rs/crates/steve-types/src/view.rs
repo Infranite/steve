@@ -462,7 +462,6 @@ pub struct CiFailedCheck {
 pub enum CiFailureCategory {
     CodeFailure,
     Infrastructure,
-    Timeout,
     #[default]
     Unknown,
 }
@@ -713,9 +712,8 @@ impl DecisionPrompt {
         }
         let cat_rank = |c: CiFailureCategory| match c {
             CiFailureCategory::Infrastructure => 0u8,
-            CiFailureCategory::Timeout => 1,
-            CiFailureCategory::Unknown => 2,
-            CiFailureCategory::CodeFailure => 3,
+            CiFailureCategory::Unknown => 1,
+            CiFailureCategory::CodeFailure => 2,
         };
         let act_rank = |a: CiSuggestedAction| match a {
             CiSuggestedAction::RerunFailedJobs => 0u8,

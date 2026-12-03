@@ -20,17 +20,23 @@ pub const MAX_WORKFLOW_YAML_BYTES: usize = 512 * 1024;
 /// Defensive upper bound on parsed workflow jobs per workflow file.
 pub const MAX_WORKFLOW_JOBS: usize = 256;
 
-/// Clock skew and teardown-truncation tolerance when comparing `completed_at - started_at` (ms)
+/// Whole-second ISO-8601 quantization tolerance when comparing `completed_at - started_at` (ms)
 /// against `timeout-minutes * 60_000`.
 ///
-/// GitHub REST timestamps are rounded to whole seconds and runner teardown steps run after the
-/// cancellation signal; a 5-second negative tolerance avoids false negatives from 1s boundary
-/// truncation without misclassifying earlier manual cancellations.
-pub const JOB_TIMEOUT_CLOCK_TOLERANCE_MS: i64 = 5_000;
+/// GitHub REST timestamps have 1-second resolution (`floor(end) - ceil(start)` yields a worst-case
+/// negative truncation error strictly below `2_000 ms`, whereas runner teardown only lengthens
+/// observed duration). Using `2_000 ms` prevents 1s-resolution false negatives without accepting
+/// earlier manual cancellations.
+pub const JOB_TIMEOUT_CLOCK_TOLERANCE_MS: i64 = 2_000;
+
+/// Minimum GitHub Actions `timeout-minutes` value (1 minute = 60,000 ms), guaranteeing parsed
+/// fixed timeouts always stay well above [`JOB_TIMEOUT_CLOCK_TOLERANCE_MS`].
+const MIN_TIMEOUT_MINUTES: f64 = 1.0;
 
 /// Defensive finite upper bound on `timeout-minutes` (one year in minutes) preventing arithmetic
-/// overflow on malformed decimal inputs.
-const MAX_TIMEOUT_MINUTES: f64 = 365.0 * 24.0 * 60.0;
+/// overflow on malformed inputs.
+const MAX_TIMEOUT_MINUTES_U64: u64 = 365 * 24 * 60;
+const MAX_TIMEOUT_MINUTES: f64 = MAX_TIMEOUT_MINUTES_U64 as f64;
 
 /// Internal graph-node prefix used in `job_needs` for YAML job IDs so transitive multi-hop edges
 /// remain intact across skipped intermediate jobs without colliding with display names.
@@ -319,22 +325,21 @@ fn parse_timeout_minutes(val_no_comment: &str) -> JobTimeoutSpec {
         return JobTimeoutSpec::Dynamic;
     }
     if let Ok(mins) = trimmed.parse::<u64>() {
-        if mins == 0 {
+        if mins == 0 || mins > MAX_TIMEOUT_MINUTES_U64 {
             return JobTimeoutSpec::Dynamic;
         }
         return mins
             .checked_mul(60_000)
             .and_then(|ms| i64::try_from(ms).ok())
-            .filter(|ms| *ms > 0)
+            .filter(|ms| *ms > JOB_TIMEOUT_CLOCK_TOLERANCE_MS)
             .map_or(JobTimeoutSpec::Dynamic, JobTimeoutSpec::FixedMs);
     }
     if let Ok(mins) = trimmed.parse::<f64>()
         && mins.is_finite()
-        && mins > 0.0
-        && mins <= MAX_TIMEOUT_MINUTES
+        && (MIN_TIMEOUT_MINUTES..=MAX_TIMEOUT_MINUTES).contains(&mins)
     {
         let ms = (mins * 60_000.0).round();
-        if ms.is_finite() && ms >= 1.0 && ms <= i64::MAX as f64 {
+        if ms.is_finite() && ms >= 60_000.0 && ms <= i64::MAX as f64 {
             return JobTimeoutSpec::FixedMs(ms as i64);
         }
     }
@@ -510,10 +515,12 @@ pub fn parse_workflow_yaml(yaml: &str) -> WorkflowDef {
         let val_no_comment = strip_yaml_comment(raw_val).trim();
         match key.as_str() {
             "name" => {
-                let val = unquote_yaml_scalar(val_no_comment);
-                let val = val.trim();
-                if !val.is_empty() {
-                    job.name = Some(val.to_owned());
+                if !is_block_scalar_header(val_no_comment) {
+                    let val = unquote_yaml_scalar(val_no_comment);
+                    let val = val.trim();
+                    if !val.is_empty() {
+                        job.name = Some(val.to_owned());
+                    }
                 }
             }
             "timeout-minutes" => {
@@ -528,7 +535,7 @@ pub fn parse_workflow_yaml(yaml: &str) -> WorkflowDef {
                     } else {
                         in_needs_flow = Some(val_no_comment.to_owned());
                     }
-                } else {
+                } else if !is_block_scalar_header(val_no_comment) {
                     let dep = unquote_yaml_scalar(val_no_comment);
                     let dep = dep.trim();
                     if !dep.is_empty() {
@@ -1037,5 +1044,96 @@ jobs:
         let web_needs = resolved.job_needs.get("web").unwrap();
         assert!(web_needs.iter().any(|d| d == "changes"));
         assert!(!web_needs.iter().any(|d| d == "rust-build (macos-15)"));
+    }
+
+    #[test]
+    fn rejects_sub_minute_zero_negative_and_overflow_timeout_minutes() {
+        let yaml = r#"
+jobs:
+  zero:
+    timeout-minutes: 0
+  negative:
+    timeout-minutes: -5
+  tiny_fraction:
+    timeout-minutes: 0.01
+  five_hundredths:
+    timeout-minutes: 0.05
+  below_one:
+    timeout-minutes: 0.99
+  too_large_int:
+    timeout-minutes: 525601
+  too_large_float:
+    timeout-minutes: 600000.5
+  exact_one:
+    timeout-minutes: 1
+  one_and_half:
+    timeout-minutes: 1.5
+"#;
+        let def = parse_workflow_yaml(yaml);
+        let by_id: BTreeMap<&str, &WorkflowJobDef> =
+            def.jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+        for id in [
+            "zero",
+            "negative",
+            "tiny_fraction",
+            "five_hundredths",
+            "below_one",
+            "too_large_int",
+            "too_large_float",
+        ] {
+            assert_eq!(
+                by_id[id].timeout,
+                JobTimeoutSpec::Dynamic,
+                "invalid or sub-minute timeout-minutes for `{id}` must not produce a FixedMs threshold"
+            );
+        }
+        assert_eq!(by_id["exact_one"].timeout, JobTimeoutSpec::FixedMs(60_000));
+        assert_eq!(
+            by_id["one_and_half"].timeout,
+            JobTimeoutSpec::FixedMs(90_000)
+        );
+    }
+
+    #[test]
+    fn ignores_block_scalar_headers_for_job_name_and_needs() {
+        let yaml = r#"
+jobs:
+  pipe-name:
+    name: |
+      Multiline description
+      timeout-minutes: 1
+      needs: [fake-dep]
+    timeout-minutes: 20
+    needs: |
+      ignored-body
+    steps:
+      - run: echo ok
+  folded-name:
+    name: >-
+      Folded display name
+    timeout-minutes: 15
+    needs: [pipe-name]
+  strip-name:
+    name: |-
+      Chomped display name
+    needs: folded-name
+"#;
+        let def = parse_workflow_yaml(yaml);
+        let by_id: BTreeMap<&str, &WorkflowJobDef> =
+            def.jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+
+        let pipe = by_id["pipe-name"];
+        assert_eq!(pipe.name, None, "`name: |` must not store literal \"|\"");
+        assert_eq!(pipe.timeout, JobTimeoutSpec::FixedMs(20 * 60_000));
+        assert!(pipe.needs.is_empty(), "`needs: |` must not store \"|\"");
+
+        let folded = by_id["folded-name"];
+        assert_eq!(folded.name, None);
+        assert_eq!(folded.timeout, JobTimeoutSpec::FixedMs(15 * 60_000));
+        assert_eq!(folded.needs, vec!["pipe-name"]);
+
+        let strip = by_id["strip-name"];
+        assert_eq!(strip.name, None);
+        assert_eq!(strip.needs, vec!["folded-name"]);
     }
 }

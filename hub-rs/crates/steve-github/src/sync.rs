@@ -532,6 +532,9 @@ struct Fetched {
     /// Structured workflow YAML `jobs.<id>.timeout-minutes` limits (ms) resolved onto job display
     /// names, keyed by Actions `run_id`.
     job_timeouts_ms: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// Workflow `run_id`s whose Contents API workflow YAML fetch failed with a transient error
+    /// (HTTP 408/429/5xx, rate limit, unreachable, or network timeout).
+    workflow_yaml_transient_errors: BTreeSet<i64>,
 }
 
 impl GitHub {
@@ -1045,13 +1048,31 @@ fn record_workflow_yaml_metric(outcome: &'static str) {
     .increment(1);
 }
 
+#[derive(Clone)]
+enum WorkflowYamlFetch {
+    Loaded(crate::workflow_yaml::WorkflowDef),
+    Unavailable,
+    TransientError,
+}
+
+fn is_transient_yaml_fetch_error(err: &crate::api::GhError) -> bool {
+    is_transient_gh_error(err)
+        || matches!(
+            err,
+            crate::api::GhError::Status {
+                status: 408 | 429,
+                ..
+            }
+        )
+}
+
 async fn fetch_workflow_def(
     conn: &crate::api::GhConn,
     repo: &RepoRow,
     wf_path: &str,
     ref_sha: &str,
-    cache: &mut BTreeMap<(String, String), Option<crate::workflow_yaml::WorkflowDef>>,
-) -> Option<crate::workflow_yaml::WorkflowDef> {
+    cache: &mut BTreeMap<(String, String), WorkflowYamlFetch>,
+) -> WorkflowYamlFetch {
     let key = (wf_path.to_owned(), ref_sha.to_owned());
     if let Some(cached) = cache.get(&key) {
         return cached.clone();
@@ -1065,14 +1086,14 @@ async fn fetch_workflow_def(
             "skipping unsafe or empty workflow YAML path"
         );
         record_workflow_yaml_metric("invalid_path");
-        cache.insert(key, None);
-        return None;
+        cache.insert(key, WorkflowYamlFetch::Unavailable);
+        return WorkflowYamlFetch::Unavailable;
     };
     let parsed = match conn.get(&url).await {
         Ok(body) => match crate::workflow_yaml::decode_github_contents_yaml(&body) {
             Ok(yaml) => {
                 record_workflow_yaml_metric("ok");
-                Some(crate::workflow_yaml::parse_workflow_yaml(&yaml))
+                WorkflowYamlFetch::Loaded(crate::workflow_yaml::parse_workflow_yaml(&yaml))
             }
             Err(crate::workflow_yaml::ContentsDecodeError::TooLarge) => {
                 tracing::warn!(
@@ -1082,7 +1103,7 @@ async fn fetch_workflow_def(
                     "workflow YAML exceeded max byte cap"
                 );
                 record_workflow_yaml_metric("too_large");
-                None
+                WorkflowYamlFetch::Unavailable
             }
             Err(crate::workflow_yaml::ContentsDecodeError::InvalidPayload) => {
                 tracing::warn!(
@@ -1092,7 +1113,7 @@ async fn fetch_workflow_def(
                     "unexpected GitHub contents payload for workflow YAML"
                 );
                 record_workflow_yaml_metric("decode_error");
-                None
+                WorkflowYamlFetch::Unavailable
             }
         },
         Err(crate::api::GhError::Status { status: 404, .. }) => {
@@ -1103,7 +1124,7 @@ async fn fetch_workflow_def(
                 "workflow YAML not found at ref"
             );
             record_workflow_yaml_metric("not_found");
-            None
+            WorkflowYamlFetch::Unavailable
         }
         Err(err) => {
             tracing::debug!(
@@ -1114,7 +1135,11 @@ async fn fetch_workflow_def(
                 "failed to fetch workflow YAML"
             );
             record_workflow_yaml_metric("error");
-            None
+            if is_transient_yaml_fetch_error(&err) {
+                WorkflowYamlFetch::TransientError
+            } else {
+                WorkflowYamlFetch::Unavailable
+            }
         }
     };
     cache.insert(key, parsed.clone());
@@ -1216,7 +1241,7 @@ async fn inspect_actions_run(
     f: &mut Fetched,
     failing_run_ids: &mut Vec<String>,
     cancelled_run_ids: &mut Vec<String>,
-    workflow_cache: &mut BTreeMap<(String, String), Option<crate::workflow_yaml::WorkflowDef>>,
+    workflow_cache: &mut BTreeMap<(String, String), WorkflowYamlFetch>,
 ) {
     let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
     let mut wf_path = f.webhook_workflow_paths.get(&rid).cloned();
@@ -1291,12 +1316,18 @@ async fn inspect_actions_run(
         && !jobs.is_empty()
     {
         let job_names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
-        if let Some(def) = fetch_workflow_def(conn, repo, wf_path, ref_sha, workflow_cache).await {
-            let resolved = def.resolve_for_jobs(&job_names);
-            f.job_needs.insert(rid, resolved.job_needs);
-            if !resolved.job_timeouts_ms.is_empty() {
-                f.job_timeouts_ms.insert(rid, resolved.job_timeouts_ms);
+        match fetch_workflow_def(conn, repo, wf_path, ref_sha, workflow_cache).await {
+            WorkflowYamlFetch::Loaded(def) => {
+                let resolved = def.resolve_for_jobs(&job_names);
+                f.job_needs.insert(rid, resolved.job_needs);
+                if !resolved.job_timeouts_ms.is_empty() {
+                    f.job_timeouts_ms.insert(rid, resolved.job_timeouts_ms);
+                }
             }
+            WorkflowYamlFetch::TransientError => {
+                f.workflow_yaml_transient_errors.insert(rid);
+            }
+            WorkflowYamlFetch::Unavailable => {}
         }
     }
 }
@@ -2635,6 +2666,7 @@ impl GitHub {
             run_jobs: Some(&fetched.run_jobs),
             job_needs: Some(&fetched.job_needs),
             job_timeouts_ms: Some(&fetched.job_timeouts_ms),
+            workflow_yaml_transient_errors: Some(&fetched.workflow_yaml_transient_errors),
         };
         let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
             .into_iter()
@@ -3069,7 +3101,6 @@ fn ci_category_label(category: steve_types::CiFailureCategory) -> &'static str {
     match category {
         steve_types::CiFailureCategory::Infrastructure => "infrastructure",
         steve_types::CiFailureCategory::CodeFailure => "code_failure",
-        steve_types::CiFailureCategory::Timeout => "timeout",
         steve_types::CiFailureCategory::Unknown => "unknown",
     }
 }

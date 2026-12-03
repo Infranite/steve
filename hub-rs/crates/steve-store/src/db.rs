@@ -342,6 +342,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/163.sql"),
     // 164: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
     include_str!("../migrations/164.sql"),
+    // 165: rewrite retired `ci_failure_proposal` category `"timeout"` to `"infrastructure"`.
+    include_str!("../migrations/165.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

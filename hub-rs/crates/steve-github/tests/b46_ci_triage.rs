@@ -19,7 +19,7 @@ use axum::http::{Request, header};
 use serde_json::{Value, json};
 use steve_flow::testkit::{CoreCall as FlowCall, FakeCore};
 use steve_flow::{FlowCx, FlowSetup, GraphEngine};
-use steve_github::fake::{FakeGitHub, defaults};
+use steve_github::fake::{FakeGitHub, Fault, defaults};
 use steve_github::{GitHub, GitHubEnv, accept, ci_triage, flow, hooks, manifest, repos};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::testkit::{ME, TestEnv, WS, call, caller};
@@ -2486,4 +2486,211 @@ jobs:
         1,
         "step-timeout and default-360m timeout must not open code-fix items"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_workflow_yaml_fetch_failure_stays_fail_closed_and_applies_360m_transient_fallback() {
+    let h = setup().await;
+    let verify_yaml = r#"
+jobs:
+  compile-app:
+    timeout-minutes: 30
+  final-gate:
+    name: All checks passed
+    needs: [compile-app]
+"#;
+
+    // 1) All-cancelled run (no failing gate, no timed_out step) hitting transient HTTP 500 on
+    //    workflow YAML fetch falls back to Actions' 360m limit when elapsed >= 360m - tolerance.
+    let sha1 = "5151515151515151515151515151515151515151";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha1.into());
+        }
+    });
+    h.fake
+        .set_repo_file(REPO, sha1, ".github/workflows/verify.yml", verify_yaml);
+    h.fake.fail_next_on(
+        "/contents/.github/workflows/verify.yml",
+        Fault::Status {
+            status: 500,
+            message: "internal server error".into(),
+        },
+    );
+    let c1 = h.fake.set_check(REPO, sha1, "slow-job", Some("cancelled"));
+    h.fake.set_check_steps(c1, &["Checkout", "Long job"]);
+    h.fake.set_check_duration(c1, 360 * 60 + 2);
+    let r1 = h.fake.run_of(c1).expect("r1");
+    h.fake
+        .set_run_workflow_path(r1, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r1, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha1, "main").await;
+
+    assert!(h.flow_core.created().is_empty());
+    let open1 = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(
+        open1.len(),
+        1,
+        "all-cancelled 360m run under transient YAML 500 must open a rerun proposal"
+    );
+    assert!(matches!(
+        &open1[0].question_template,
+        Some(DecisionPrompt::CiFailureProposal {
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            ..
+        })
+    ));
+
+    // 2) All-cancelled run at 12m under transient HTTP 500 remains suppressed as manual cancel.
+    let sha2 = "5252525252525252525252525252525252525252";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    h.fake
+        .set_repo_file(REPO, sha2, ".github/workflows/verify.yml", verify_yaml);
+    h.fake.fail_next_on(
+        "/contents/.github/workflows/verify.yml",
+        Fault::Status {
+            status: 500,
+            message: "internal server error".into(),
+        },
+    );
+    let c2 = h.fake.set_check(REPO, sha2, "fast-job", Some("cancelled"));
+    h.fake.set_check_steps(c2, &["Checkout", "Fast job"]);
+    h.fake.set_check_duration(c2, 12 * 60);
+    let r2 = h.fake.run_of(c2).expect("r2");
+    h.fake
+        .set_run_workflow_path(r2, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r2, "completed", Some("cancelled"), 1);
+    emit_suite_completed(&h, sha2, "main").await;
+
+    assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 1);
+    assert!(h.flow_core.created().is_empty());
+
+    // 3) All-cancelled 360m run with non-transient YAML 404 (no workflow file at SHA) stays
+    //    suppressed; fallback is strictly gated on transient fetch failures.
+    let sha3 = "5353535353535353535353535353535353535353";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha3.into());
+        }
+    });
+    let c3 = h.fake.set_check(REPO, sha3, "slow-job", Some("cancelled"));
+    h.fake.set_check_steps(c3, &["Checkout", "Long job"]);
+    h.fake.set_check_duration(c3, 360 * 60 + 2);
+    let r3 = h.fake.run_of(c3).expect("r3");
+    h.fake
+        .set_run_workflow_path(r3, ".github/workflows/missing.yml");
+    h.fake.set_run_state(r3, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha3, "main").await;
+
+    assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 1);
+    assert!(h.flow_core.created().is_empty());
+
+    // 4) Required gate failing + YAML 404 stays fail-closed: NEVER guesses `needs`, NEVER
+    //    suppresses, and opens an `Unknown` + `FixCode` item proposal.
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["All checks passed"]);
+    let sha4 = "5454545454545454545454545454545454545454";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha4.into());
+        }
+    });
+    let c4 = h
+        .fake
+        .set_check(REPO, sha4, "compile-app", Some("cancelled"));
+    h.fake.set_check_steps(c4, &["Checkout", "Build"]);
+    h.fake.set_check_duration(c4, 12 * 60);
+    let g4 = h
+        .fake
+        .set_check(REPO, sha4, "All checks passed", Some("failure"));
+    h.fake.set_check_steps(g4, &["Verify"]);
+    let r4 = h.fake.run_of(g4).expect("r4");
+    h.fake
+        .set_run_workflow_path(r4, ".github/workflows/missing.yml");
+    h.fake.set_run_state(r4, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha4, "main").await;
+
+    let created4 = h.flow_core.created();
+    assert_eq!(
+        created4.len(),
+        1,
+        "failing gate with YAML 404 must stay fail-closed and not suppress"
+    );
+    match &created4[0].proposal_prompt {
+        Some(DecisionPrompt::CiFailureProposal {
+            category,
+            suggested_action,
+            failed,
+            ..
+        }) => {
+            assert_eq!(*category, CiFailureCategory::Unknown);
+            assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
+            assert_eq!(
+                failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                vec!["All checks passed"]
+            );
+        }
+        other => panic!("expected Unknown/FixCode proposal on YAML 404: {other:?}"),
+    }
+
+    // 5) Required gate failing + YAML HTTP 500 likewise stays fail-closed (`Unknown` + `FixCode`),
+    //    even though `verify.yml` declares `All checks passed` `needs: [compile-app]`.
+    let sha5 = "5555555555555555555555555555555555555555";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha5.into());
+        }
+    });
+    h.fake
+        .set_repo_file(REPO, sha5, ".github/workflows/verify.yml", verify_yaml);
+    h.fake.fail_next_on(
+        "/contents/.github/workflows/verify.yml",
+        Fault::Status {
+            status: 500,
+            message: "internal server error".into(),
+        },
+    );
+    let c5 = h
+        .fake
+        .set_check(REPO, sha5, "compile-app", Some("cancelled"));
+    h.fake.set_check_steps(c5, &["Checkout", "Build"]);
+    h.fake.set_check_duration(c5, 12 * 60);
+    let g5 = h
+        .fake
+        .set_check(REPO, sha5, "All checks passed", Some("failure"));
+    h.fake.set_check_steps(g5, &["Verify"]);
+    let r5 = h.fake.run_of(g5).expect("r5");
+    h.fake
+        .set_run_workflow_path(r5, ".github/workflows/verify.yml");
+    h.fake.set_run_state(r5, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha5, "main").await;
+
+    let created5 = h.flow_core.created();
+    assert_eq!(
+        created5.len(),
+        2,
+        "failing gate with YAML 500 must stay fail-closed and not suppress"
+    );
+    match &created5[1].proposal_prompt {
+        Some(DecisionPrompt::CiFailureProposal {
+            category,
+            suggested_action,
+            failed,
+            ..
+        }) => {
+            assert_eq!(*category, CiFailureCategory::Unknown);
+            assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
+            assert_eq!(
+                failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                vec!["All checks passed"]
+            );
+        }
+        other => panic!("expected Unknown/FixCode proposal on YAML 500: {other:?}"),
+    }
+    assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 1);
 }

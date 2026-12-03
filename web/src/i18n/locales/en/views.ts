@@ -24,7 +24,6 @@ export default {
     ciFailureCategory: {
       code_failure: "code or test failure",
       infrastructure: "infrastructure issue",
-      timeout: "timed out",
       unknown: "unknown (treated as real failure)",
     },
     ciSuggestedAction: {
