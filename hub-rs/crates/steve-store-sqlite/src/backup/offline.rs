@@ -72,6 +72,24 @@ pub enum BackupError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
+impl BackupError {
+    /// Returns `true` when SQLite reported a busy/locked condition (`SQLITE_BUSY` or
+    /// `SQLITE_LOCKED`) either during backup stepping or when opening the read transaction.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Busy
+                | Self::Sqlite(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ErrorCode::DatabaseBusy
+                            | rusqlite::ErrorCode::DatabaseLocked,
+                        ..
+                    },
+                    _,
+                ))
+        )
+    }
+}
 fn checkpoint(
     elapsed: Duration,
     opts: &CopyOptions,

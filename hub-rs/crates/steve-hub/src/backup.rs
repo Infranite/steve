@@ -227,7 +227,13 @@ pub(crate) fn create_with_lock_wait(
         let copied = copied?;
         let mut required = vec![DATABASE_ENTRY.into(), CHECKSUM_ENTRY.into()];
         let stage_started = Instant::now();
-        let staged = files::stage(home, &stage.0.join("files"), scope(purpose));
+        let stage_deadline = repo.remaining()?;
+        let staged = files::stage(
+            home,
+            &stage.0.join("files"),
+            scope(purpose),
+            Some(stage_deadline),
+        );
         telemetry::emit(
             home,
             Event::Phase {
@@ -744,6 +750,11 @@ impl steve_channels::PreDestructiveBackup for ChannelBackup {
             .map(|receipt| receipt.snapshot_id)
             .map_err(|error| steve_modules::ApiError::Internal(format!("backup_failed: {error}")))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn stage_all_for_test(home: &Path, target: &Path) -> Result<Vec<String>> {
+    Ok(files::stage(home, target, FileScope::All, None)?.required)
 }
 
 #[cfg(test)]

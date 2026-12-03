@@ -1323,7 +1323,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_plugin_lifecycle_total",
         Count,
-        "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, uninstall), result (ok, error, auto_rollback).",
+        "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, restore, uninstall), result (ok, error, auto_rollback).",
     ),
     MetricSpec::counter(
         "steve_plugin_outbound_events_total",
