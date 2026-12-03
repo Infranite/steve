@@ -39,6 +39,8 @@ const LIST: &str =
             pm.persona_id AS preview_persona_id,
             coalesce(mm.text, '') AS msg_text,
             mm.author AS msg_author,
+            CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan') = 'object'
+              THEN 1 ELSE 0 END AS msg_has_chan,
             CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan.party') = 'text'
               THEN nullif(json_extract(mm.meta, '$.chan.party'), '') END AS msg_chan_party,
             CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan.sender') = 'text'
@@ -79,6 +81,7 @@ const LIST: &str =
             j.preview_on_behalf,
             j.preview_persona_id,
             j.msg_author,
+            j.msg_has_chan,
             j.msg_chan_party,
             j.msg_chan_sender
           FROM resolved j
@@ -138,6 +141,7 @@ pub enum PreviewSource {
     /// Fallback when a conversation has rows only in `messages` and none in `chan_messages`.
     ThreadMessage {
         author: String,
+        has_chan_meta: bool,
         chan_party_id: Option<String>,
         chan_sender_name: Option<String>,
     },
@@ -187,7 +191,8 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
         &format!(
             "{LIST} SELECT id,n,last,closed,coalesce(last_text,''),read_up_to,
                     preview_kind,preview_dir,preview_party_id,preview_account_id,
-                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_chan_sender
+                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_chan_sender,
+                    msg_has_chan
                     FROM filtered ORDER BY last DESC,space ASC LIMIT ?5 OFFSET ?6"
         ),
         &Values(args.to_vec()),
@@ -205,6 +210,7 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
                 },
                 "msg" => PreviewSource::ThreadMessage {
                     author: row.get::<Option<String>>(12)?.unwrap_or_default(),
+                    has_chan_meta: row.get::<Option<i64>>(15)?.unwrap_or(0) != 0,
                     chan_party_id: row.get(13)?,
                     chan_sender_name: row.get(14)?,
                 },

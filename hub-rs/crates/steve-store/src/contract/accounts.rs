@@ -182,6 +182,8 @@ pub fn owned_party(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<Strin
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSenderInfo {
     pub party_id: String,
+    pub family: String,
+    pub handle: String,
     pub display_name: String,
     pub handle_display: String,
 }
@@ -189,15 +191,23 @@ pub struct AccountSenderInfo {
 pub fn sender_info(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<AccountSenderInfo>> {
     c.one(
         Query::select()
-            .columns(["party_id", "display_name", "handle_display"])
+            .columns([
+                "party_id",
+                "family",
+                "handle",
+                "display_name",
+                "handle_display",
+            ])
             .from("accounts")
             .and_where(Expr::col("id").eq(id))
             .and_where(Expr::col("workspace_id").eq(ws)),
         |r| {
             Ok(AccountSenderInfo {
                 party_id: r.get(0)?,
-                display_name: r.get(1)?,
-                handle_display: r.get(2)?,
+                family: r.get(1)?,
+                handle: r.get(2)?,
+                display_name: r.get(3)?,
+                handle_display: r.get(4)?,
             })
         },
     )

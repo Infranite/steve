@@ -104,6 +104,7 @@ try {
           ? [
               row("sp_dm", "李雷", { dm: true, kind: "dm", mode: "self", connection: "con_me", unread: 1, last_author: "other", last_sender_name: "李雷", last_text: "明天见" }),
               row("sp_ops", "运维群", { unread: 0, connection: "con_bot", last_author: "me", last_sender_name: null, last_text: "我来看下" }),
+              row("sp_proxy", "值班群", { unread: 0, connection: "con_me", last_author: "steve", last_sender_name: null, last_text: "已代发确认" }),
             ]
           : conn === "con_bot"
             ? [
@@ -213,6 +214,7 @@ try {
       assert.equal(lists.at(-1), "con_me")
       assert.equal(await page.locator('[data-conversation-row="chan:sp_dm"] [data-conversation-author="other"]').innerText(), "明天见")
       assert.equal(await page.locator('[data-conversation-row="chan:sp_ops"] [data-conversation-author="me"]').innerText(), "我：我来看下")
+      assert.equal(await page.locator('[data-conversation-row="chan:sp_proxy"] [data-conversation-author="steve"]').innerText(), "Steve：已代发确认")
       assert.match(await page.locator('[data-channel-tabs] [aria-current="page"]').innerText(), /飞书 · 我的飞书/)
       // #11: opening a shared group (whose primary connection is con_bot) from con_me's list keeps con_me active
       const listLenBeforeOpen = lists.length
