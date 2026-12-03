@@ -434,8 +434,9 @@ export function consumeArrival(): boolean {
   return true
 }
 if (typeof window !== "undefined" && typeof location !== "undefined" && typeof history !== "undefined") {
+  /* Cold start strips arrival params before `route.ts` reads `location.hash`; runtime `hashchange` arrival
+   * consumption runs in `route.ts` only after `hubNavigationAllowed()` approves navigation. */
   consumeArrival()
-  window.addEventListener("hashchange", () => { consumeArrival() })
   window.addEventListener("storage", e => { if (e.key === HUBS_KEY) tell() })
 }
 
