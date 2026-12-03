@@ -52,6 +52,11 @@ const BUILD_PROBE_FRESH_MS: i64 = 5 * 60 * 1_000;
 pub trait Fleet: Send + Sync {
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery>;
     fn linked(&self, node: &str) -> bool;
+    /// Generation of the currently installed live link, if any; used to fence stale
+    /// `probe_build` outcomes across reconnects.
+    fn link_generation(&self, node: &str) -> Option<u64> {
+        self.linked(node).then_some(0)
+    }
     fn upgrade_only(&self, _node: &str) -> bool {
         false
     }
@@ -82,6 +87,9 @@ impl Fleet for LiveFleet {
     }
     fn linked(&self, node: &str) -> bool {
         self.registry.current(node).is_some()
+    }
+    fn link_generation(&self, node: &str) -> Option<u64> {
+        self.registry.current(node)
     }
     fn hold(&self, node: &str, on: bool) {
         if let Some(rt) = self.fleet.runtime_for(node) {
@@ -141,11 +149,13 @@ pub struct Upgrades {
     timing: Timing,
     probe_timeout_ms: std::sync::atomic::AtomicU64,
     seen: Mutex<HashMap<String, Seen>>,
-    /// Nodes whose latest `probe_build` failed or timed out; their last-known [`Seen`] stays
-    /// visible for display but is marked `stale: true`.
-    stale: Mutex<HashSet<String>>,
-    /// Nodes with a background `probe_build` currently in flight (deduplicates poll-driven asks).
-    in_flight: Mutex<HashSet<String>>,
+    /// Nodes whose latest `probe_build` for the recorded link generation failed or timed out;
+    /// their last-known [`Seen`] stays visible for display but is marked `stale: true` while that
+    /// generation remains current.
+    stale: Mutex<HashMap<String, u64>>,
+    /// Latest link generation with a background `probe_build` currently in flight per Node
+    /// (deduplicates same-generation polls without swallowing a higher-generation reconnect).
+    in_flight: Mutex<HashMap<String, u64>>,
     /// Upgrades the owner asked to switch now: their drain stops waiting. Kept in memory only, as
     /// an upgrade cut off by a Hub restart is settled, never run on.
     switch_now: Mutex<HashSet<String>>,
@@ -200,8 +210,8 @@ impl Upgrades {
             probe_timeout_ms: std::sync::atomic::AtomicU64::new(timing.probe.as_millis() as u64),
             timing,
             seen: Mutex::new(HashMap::new()),
-            stale: Mutex::new(HashSet::new()),
-            in_flight: Mutex::new(HashSet::new()),
+            stale: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             switch_now: Mutex::new(HashSet::new()),
         })
     }
@@ -230,34 +240,45 @@ impl Upgrades {
         self.seen.lock().unwrap().get(node).cloned()
     }
 
-    /// Spawns a background `probe_build` for `node` unless one is already in flight, preventing
-    /// repeated `GET /api/nodes` polls from stacking concurrent probes on a hanging link.
+    /// Spawns a background `probe_build` for `node` unless one is already in flight for the
+    /// current link generation, preventing repeated `GET /api/nodes` polls from stacking
+    /// concurrent probes on a hanging link while allowing a reconnect (higher generation) to
+    /// probe immediately without being dropped behind an older connection's hanging probe.
     pub fn spawn_look_if_idle(self: &Arc<Self>, store: Store, node: String) {
+        let Some(generation) = self.fleet.link_generation(&node) else {
+            return;
+        };
         {
             let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if !active.insert(node.clone()) {
+            if active
+                .get(&node)
+                .is_some_and(|&in_flight_gen| in_flight_gen >= generation)
+            {
                 return;
             }
+            active.insert(node.clone(), generation);
         }
         let up = self.clone();
         tokio::spawn(async move {
             struct Guard<'a> {
-                set: &'a Mutex<HashSet<String>>,
+                map: &'a Mutex<HashMap<String, u64>>,
                 node: String,
+                generation: u64,
             }
             impl Drop for Guard<'_> {
                 fn drop(&mut self) {
-                    self.set
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.node);
+                    let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&self.node) == Some(&self.generation) {
+                        map.remove(&self.node);
+                    }
                 }
             }
             let _guard = Guard {
-                set: &up.in_flight,
+                map: &up.in_flight,
                 node: node.clone(),
+                generation,
             };
-            if up.look(&node).await.is_some() {
+            if up.look_for_generation(&node, generation).await.is_some() {
                 super::tell(&store, &node).await;
             }
         });
@@ -265,65 +286,96 @@ impl Upgrades {
 
     /// Asks a linked Node what it runs (and remembers it).
     pub async fn look(&self, node: &str) -> Option<Seen> {
-        let id = NodeId::new(node).ok()?;
-        if !self.fleet.linked(node) {
+        let Some(generation) = self.fleet.link_generation(node) else {
             return self.seen(node);
+        };
+        self.look_for_generation(node, generation).await
+    }
+
+    fn mark_stale(&self, node: &str, generation: u64) {
+        let mut stale = self.stale.lock().unwrap_or_else(|e| e.into_inner());
+        stale
+            .entry(node.into())
+            .and_modify(|g| *g = (*g).max(generation))
+            .or_insert(generation);
+    }
+
+    fn clear_stale(&self, node: &str, generation: u64) {
+        let mut stale = self.stale.lock().unwrap_or_else(|e| e.into_inner());
+        if stale.get(node).is_some_and(|&g| g <= generation) {
+            stale.remove(node);
+        }
+    }
+
+    async fn look_for_generation(&self, node: &str, expected_gen: u64) -> Option<Seen> {
+        let id = NodeId::new(node).ok()?;
+        if self.fleet.link_generation(node) != Some(expected_gen) {
+            return None;
         }
         let started = std::time::Instant::now();
         let timeout = self.probe_timeout();
-        let probe =
-            match tokio::time::timeout(timeout, self.fleet.discovery(&id).probe_build()).await {
-                Ok(Ok(probe)) => {
-                    crate::metrics::record_node_probe(
-                        node,
-                        crate::metrics::NodeProbeKind::Build,
-                        crate::metrics::NodeProbeOutcome::Ok,
-                        started.elapsed(),
-                    );
-                    probe
-                }
-                Ok(Err(e)) => {
-                    crate::metrics::record_node_probe(
-                        node,
-                        crate::metrics::NodeProbeKind::Build,
-                        crate::metrics::NodeProbeOutcome::Error,
-                        started.elapsed(),
-                    );
-                    self.stale
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(node.into());
-                    tracing::warn!(node, error = %e, "node build probe failed");
-                    return None;
-                }
-                Err(_) => {
-                    crate::metrics::record_node_probe(
-                        node,
-                        crate::metrics::NodeProbeKind::Build,
-                        crate::metrics::NodeProbeOutcome::Timeout,
-                        started.elapsed(),
-                    );
-                    self.stale
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(node.into());
-                    tracing::warn!(
-                        node,
-                        timeout_ms = timeout.as_millis() as u64,
-                        "node build probe timed out"
-                    );
-                    return None;
-                }
-            };
+        let res = tokio::time::timeout(timeout, self.fleet.discovery(&id).probe_build()).await;
+        let elapsed = started.elapsed();
+        if self.fleet.link_generation(node) != Some(expected_gen) {
+            crate::metrics::record_node_probe(
+                node,
+                crate::metrics::NodeProbeKind::Build,
+                crate::metrics::NodeProbeOutcome::StaleGeneration,
+                elapsed,
+            );
+            tracing::debug!(
+                node,
+                expected_gen,
+                "ignoring stale-generation node build probe result"
+            );
+            return None;
+        }
+        let probe = match res {
+            Ok(Ok(probe)) => {
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Build,
+                    crate::metrics::NodeProbeOutcome::Ok,
+                    elapsed,
+                );
+                probe
+            }
+            Ok(Err(e)) => {
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Build,
+                    crate::metrics::NodeProbeOutcome::Error,
+                    elapsed,
+                );
+                self.mark_stale(node, expected_gen);
+                tracing::warn!(node, error = %e, "node build probe failed");
+                return None;
+            }
+            Err(_) => {
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Build,
+                    crate::metrics::NodeProbeOutcome::Timeout,
+                    elapsed,
+                );
+                self.mark_stale(node, expected_gen);
+                tracing::warn!(
+                    node,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "node build probe timed out"
+                );
+                return None;
+            }
+        };
         let s = Seen {
             upgradable: probe.upgradable,
             build: probe.build.map(Into::into),
             at: now(),
         };
-        self.stale
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(node);
+        if self.fleet.link_generation(node) != Some(expected_gen) {
+            return None;
+        }
+        self.clear_stale(node, expected_gen);
         self.seen.lock().unwrap().insert(node.into(), s.clone());
         if let Some(build) = &s.build {
             self.reconcile_observed(node, build).await;
@@ -908,12 +960,15 @@ impl Upgrades {
         latest: Option<&UpgradeRow>,
     ) -> Value {
         let seen = self.seen(&node.node_id);
-        let linked = self.fleet.linked(&node.node_id);
-        let probe_failed = self
-            .stale
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&node.node_id);
+        let current_gen = self.fleet.link_generation(&node.node_id);
+        let linked = current_gen.is_some();
+        let probe_failed = current_gen.is_some_and(|g| {
+            self.stale
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&node.node_id)
+                == Some(&g)
+        });
         let stale = seen.as_ref().is_some_and(|s| {
             !linked || probe_failed || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
         });
@@ -2194,5 +2249,198 @@ mod tests {
         let recovered_view = f.up.view(&node_row, "manual", None);
         assert_eq!(recovered_view["stale"], false);
         assert_eq!(recovered_view["checked_at"], recovered.at);
+    }
+
+    #[tokio::test]
+    async fn reconnect_generation_preempts_in_flight_look_and_fences_late_old_error() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::sync::{Notify, oneshot};
+
+        struct GatedDiscovery {
+            base: Arc<FakeNode>,
+            generation: Arc<AtomicU64>,
+            gated_gen: Arc<AtomicU64>,
+            entered: Arc<Notify>,
+            gate_rx: Mutex<Option<oneshot::Receiver<ApiResult<upgrade_v1::ProbeBuildResponse>>>>,
+            done: Arc<Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Discovery for GatedDiscovery {
+            async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+                self.base.history(page).await
+            }
+            async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+                self.base.import_history(c).await
+            }
+            async fn import_page(
+                &self,
+                import: OperationId,
+                page: PageRequest,
+            ) -> ApiResult<ImportedPage> {
+                self.base.import_page(import, page).await
+            }
+            async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+                self.base.locate(source).await
+            }
+            async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+                self.base.set_session_capacity(sessions).await
+            }
+            async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+                self.base.probe(fresh).await
+            }
+            async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let cur = self.generation.load(Ordering::SeqCst);
+                let rx = if cur == self.gated_gen.load(Ordering::SeqCst) {
+                    self.gate_rx.lock().unwrap().take()
+                } else {
+                    None
+                };
+                if let Some(rx) = rx {
+                    self.entered.notify_one();
+                    let res = rx.await.expect("gate sender dropped");
+                    self.done.notify_one();
+                    return res;
+                }
+                self.base.probe_build().await
+            }
+        }
+
+        struct GenFleet {
+            discovery: Arc<GatedDiscovery>,
+            generation: Arc<AtomicU64>,
+        }
+
+        impl Fleet for GenFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.discovery.clone()
+            }
+            fn linked(&self, _: &str) -> bool {
+                self.generation.load(Ordering::SeqCst) > 0
+            }
+            fn link_generation(&self, _: &str) -> Option<u64> {
+                let g = self.generation.load(Ordering::SeqCst);
+                (g > 0).then_some(g)
+            }
+            fn hold(&self, _: &str, _: bool) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+        let node_row = store
+            .read(|c| store_nodes::list_live(c))
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_id == "n_a")
+            .expect("node row");
+
+        let base = FakeNode::new("n_a");
+        base.set_upgradable(true);
+        base.set_build(Some(build("1.0.0", 'a')));
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let gated_gen = Arc::new(AtomicU64::new(0));
+        let entered = Arc::new(Notify::new());
+        let done = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let discovery = Arc::new(GatedDiscovery {
+            base: base.clone(),
+            generation: generation.clone(),
+            gated_gen: gated_gen.clone(),
+            entered: entered.clone(),
+            gate_rx: Mutex::new(None),
+            done: done.clone(),
+            calls: calls.clone(),
+        });
+        let fleet = Arc::new(GenFleet {
+            discovery: discovery.clone(),
+            generation: generation.clone(),
+        });
+        let up = Upgrades::with(
+            store.clone(),
+            dir.path().to_path_buf(),
+            fleet,
+            Timing::from_vars(|_| None),
+            Some(build("3.0.0", 'z')),
+            None,
+        );
+
+        // Seed initial gen-1 observation.
+        let initial = up.look("n_a").await.expect("initial gen-1 look");
+        assert_eq!(
+            initial.build.as_ref().map(|b| b.version.as_str()),
+            Some("1.0.0")
+        );
+
+        // Block a gen-1 background `spawn_look_if_idle` in flight.
+        let (tx1, rx1) = oneshot::channel();
+        *discovery.gate_rx.lock().unwrap() = Some(rx1);
+        gated_gen.store(1, Ordering::SeqCst);
+        let calls_before = calls.load(Ordering::SeqCst);
+        up.spawn_look_if_idle(store.clone(), "n_a".into());
+        entered.notified().await;
+        // A duplicate same-generation ask must still be deduplicated.
+        up.spawn_look_if_idle(store.clone(), "n_a".into());
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst) - calls_before, 1);
+
+        // Node reconnects to generation 2 while gen-1 probe is still blocked in flight.
+        base.set_build(Some(build("2.0.0", 'b')));
+        generation.store(2, Ordering::SeqCst);
+        up.spawn_look_if_idle(store.clone(), "n_a".into());
+
+        // Gen-2 must NOT be swallowed by gen-1's `in_flight` slot and must publish 2.0.0 cleanly.
+        steve_runtime::testkit::eventually_sync("gen-2 build observed", || {
+            up.seen("n_a")
+                .and_then(|s| s.build)
+                .is_some_and(|b| b.version == "2.0.0")
+        })
+        .await;
+        let view_gen2 = up.view(&node_row, "manual", None);
+        assert_eq!(view_gen2["stale"], false);
+        assert_eq!(view_gen2["build"]["version"], "2.0.0");
+
+        // Now gen-1 wakes up late with `Err(link lost)`: must be fenced and must NOT mark gen-2 stale.
+        tx1.send(Err(Error::new(Code::Unavailable, "link lost")))
+            .unwrap();
+        done.notified().await;
+        tokio::task::yield_now().await;
+        let view_after_late_err = up.view(&node_row, "manual", None);
+        assert_eq!(view_after_late_err["stale"], false);
+        assert_eq!(view_after_late_err["build"]["version"], "2.0.0");
+
+        // Also fence a late gen-2 `Ok(old_build)` arriving after gen-3 already observed 3.0.0.
+        let (tx2, rx2) = oneshot::channel();
+        *discovery.gate_rx.lock().unwrap() = Some(rx2);
+        gated_gen.store(2, Ordering::SeqCst);
+        up.spawn_look_if_idle(store.clone(), "n_a".into());
+        entered.notified().await;
+
+        base.set_build(Some(build("3.0.0", 'c')));
+        generation.store(3, Ordering::SeqCst);
+        up.spawn_look_if_idle(store.clone(), "n_a".into());
+        steve_runtime::testkit::eventually_sync("gen-3 build observed", || {
+            up.seen("n_a")
+                .and_then(|s| s.build)
+                .is_some_and(|b| b.version == "3.0.0")
+        })
+        .await;
+
+        tx2.send(Ok(upgrade_v1::ProbeBuildResponse {
+            build: Some(build("1.5.0", 'x').into()),
+            upgradable: true,
+            running: 0,
+        }))
+        .unwrap();
+        done.notified().await;
+        tokio::task::yield_now().await;
+        let view_after_late_ok = up.view(&node_row, "manual", None);
+        assert_eq!(view_after_late_ok["stale"], false);
+        assert_eq!(view_after_late_ok["build"]["version"], "3.0.0");
     }
 }

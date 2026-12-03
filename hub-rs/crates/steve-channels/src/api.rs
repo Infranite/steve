@@ -54,9 +54,14 @@ async fn open_url(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&ch, &who)?;
-    let ids = [id.clone()];
-    let mut links = crate::open_link::message_links(ch.store(), &v, &ids)?;
-    let link = links.remove(&id);
+    let link = ch
+        .modules()
+        .blocking(move |m| {
+            let ids = [id.clone()];
+            let mut links = crate::open_link::message_links(&m.store, &v, &ids)?;
+            Ok(links.remove(&id))
+        })
+        .await?;
     Ok(Json(json!({
         "url": link.as_ref().map(|l| l.url.as_str()),
         "provider": link.as_ref().map(|l| l.provider.as_str()),
@@ -68,9 +73,12 @@ async fn authorization(
     who: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(serde_json::to_value(crate::recovery::propose(
-        &ch, &who, &id,
-    )?)?))
+    let ch_bg = ch.clone();
+    let proposal = ch
+        .modules()
+        .blocking(move |_| crate::recovery::propose(&ch_bg, &who, &id))
+        .await?;
+    Ok(Json(serde_json::to_value(proposal)?))
 }
 
 #[derive(Debug, Default, Deserialize)]

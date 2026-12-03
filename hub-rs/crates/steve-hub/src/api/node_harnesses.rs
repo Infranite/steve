@@ -347,11 +347,11 @@ impl Inventory {
         let Some(node) = &t.node else {
             return self.view(t).await;
         };
-        let old = self.cache.peek(&t.id).await.map(|(v, _)| v);
+        let old = self.cache.peek(&t.id).await;
         let tag = steve_runtime::cache::Tag::of("node-inventory", &t.id);
         if old
             .as_ref()
-            .is_some_and(|v| fresh || v.connection != t.generation)
+            .is_some_and(|(v, current)| (*current && fresh) || v.connection != t.generation)
         {
             self.caches.invalidate(std::slice::from_ref(&tag));
         }
@@ -362,7 +362,10 @@ impl Inventory {
             let result = self
                 .cache
                 .get_or_load(t.id.clone(), || async {
-                    let mut report = old.as_ref().map(|v| v.report.clone()).unwrap_or_default();
+                    let mut report = old
+                        .as_ref()
+                        .map(|(v, _)| v.report.clone())
+                        .unwrap_or_default();
                     let started = std::time::Instant::now();
                     let result = tokio::time::timeout(deadline, node.probe(fresh)).await;
                     let elapsed = started.elapsed();

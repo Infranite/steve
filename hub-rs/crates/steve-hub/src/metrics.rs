@@ -2232,6 +2232,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remove_node_clears_node_probe_series_without_affecting_other_nodes() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for (kind, outcome) in [
+                (NodeProbeKind::Build, NodeProbeOutcome::Ok),
+                (NodeProbeKind::Harness, NodeProbeOutcome::Timeout),
+                (NodeProbeKind::Removal, NodeProbeOutcome::Error),
+                (NodeProbeKind::Runtime, NodeProbeOutcome::StaleGeneration),
+            ] {
+                record_node_probe("n_revoked", kind, outcome, Duration::from_millis(25));
+                record_node_probe("n_active", kind, outcome, Duration::from_millis(15));
+            }
+        });
+        let before = handle.render();
+        for kind in ["build", "harness", "removal", "runtime"] {
+            assert!(
+                before.lines().any(|line| {
+                    line.starts_with("steve_node_probes_total{")
+                        && line.contains("node=\"n_revoked\"")
+                        && line.contains(&format!("kind=\"{kind}\""))
+                }),
+                "missing steve_node_probes_total for n_revoked kind={kind}:\n{before}"
+            );
+            assert!(
+                before.lines().any(|line| {
+                    line.starts_with("steve_node_probe_seconds_count{")
+                        && line.contains("node=\"n_revoked\"")
+                        && line.contains(&format!("kind=\"{kind}\""))
+                }),
+                "missing steve_node_probe_seconds_count for n_revoked kind={kind}:\n{before}"
+            );
+        }
+
+        // Exact backing operation called by `metrics::remove_node`.
+        handle.remove_label("node", "n_revoked");
+        let after = handle.render();
+        assert!(
+            !after.contains("node=\"n_revoked\""),
+            "revoked node probe series must be removed completely:\n{after}"
+        );
+        for kind in ["build", "harness", "removal", "runtime"] {
+            assert!(
+                after.lines().any(|line| {
+                    line.starts_with("steve_node_probes_total{")
+                        && line.contains("node=\"n_active\"")
+                        && line.contains(&format!("kind=\"{kind}\""))
+                }),
+                "active node probe counter must stay intact for kind={kind}:\n{after}"
+            );
+            assert!(
+                after.lines().any(|line| {
+                    line.starts_with("steve_node_probe_seconds_count{")
+                        && line.contains("node=\"n_active\"")
+                        && line.contains(&format!("kind=\"{kind}\""))
+                }),
+                "active node probe histogram must stay intact for kind={kind}:\n{after}"
+            );
+        }
+    }
+
     // Catalog-wide table-driven contract tests. Adding a metric to `catalog::METRICS` is
     // automatically covered here; do not add per-metric `*_are_described_and_recorded` tests.
     #[test]

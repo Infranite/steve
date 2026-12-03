@@ -554,6 +554,13 @@ async fn hanging_remote_node_link_stays_bounded_marks_stale_and_records_probe_me
         seen.build.as_ref().map(|b| b.version.as_str()),
         Some("0.23.0")
     );
+    let _ = hub
+        .svc
+        .removals
+        .get()
+        .expect("removals")
+        .look(&hub.remote_id)
+        .await;
     let (status, nodes_ok) = hub.call("GET", "/api/nodes", None).await;
     assert_eq!(status, 200, "{nodes_ok}");
     let remote_node_ok = nodes_ok["nodes"]
@@ -727,6 +734,40 @@ async fn hanging_remote_node_link_stays_bounded_marks_stale_and_records_probe_me
             );
         }
     }
+    assert!(
+        rendered.lines().any(|line| {
+            line.starts_with("steve_node_probes_total{")
+                && line.contains(&format!("node=\"{}\"", hub.remote_id))
+                && line.contains("kind=\"removal\"")
+                && line.contains("outcome=\"ok\"")
+        }),
+        "expected removal probe counter for node={}\n{rendered}",
+        hub.remote_id
+    );
+    assert!(
+        rendered.lines().any(|line| {
+            line.starts_with("steve_node_probe_seconds_count{")
+                && line.contains(&format!("node=\"{}\"", hub.remote_id))
+                && line.contains("kind=\"removal\"")
+                && line.contains("outcome=\"ok\"")
+        }),
+        "expected removal probe histogram for node={}\n{rendered}",
+        hub.remote_id
+    );
+
+    // ── Phase 3: revoking the Node cleans up every per-Node probe metric series ──
+    hub.svc.revoked(&hub.remote_id).await;
+    let rendered_after_revoke = steve_hub::metrics::render().expect("prometheus metrics rendered");
+    let node_tag = format!("node=\"{}\"", hub.remote_id);
+    assert!(
+        !rendered_after_revoke.lines().any(|line| {
+            (line.starts_with("steve_node_probes_total{")
+                || line.starts_with("steve_node_probe_seconds"))
+                && line.contains(&node_tag)
+        }),
+        "revoking node={} must remove all steve_node_probe* series from /metrics\n{rendered_after_revoke}",
+        hub.remote_id
+    );
 }
 
 /// Acceptance test for #922 runtime starvation:

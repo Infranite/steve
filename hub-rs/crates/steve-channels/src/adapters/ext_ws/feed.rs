@@ -151,25 +151,41 @@ impl ConnectionHook for ExtWsHook {
 impl ExtWsHook {
     /// The connection's account takes the name `me.get` gives while it has none of its own (it
     /// was made with the handle's value when the service gave no name then); a name you set stays.
-    fn name_account(&self, run: &ConnRun, me: &provider::Me) {
+    async fn name_account(&self, run: &ConnRun, me: &provider::Me) {
         if !me.named {
             return;
         }
-        let (ws, conn) = (&run.state.ws, &run.state.id);
+        let ws = run.state.ws.clone();
+        let conn = run.state.id.clone();
+        let conn_for_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
             name: Some(me.display.clone()),
             ..Default::default()
         };
-        let hooks = self.channels.party_hooks();
-        let r = self.channels.store().write(|w| {
-            let Some(owner) = steve_store::connections::owner(w, ws, conn)? else {
-                return Ok(());
-            };
-            steve_modules::accounts::enrich(w, hooks, ws, &owner.user, &owner.account, &e)?;
-            Ok::<_, ApiError>(())
-        });
+        let ch = self.channels.clone();
+        let r = self
+            .channels
+            .modules()
+            .blocking(move |m| {
+                let hooks = ch.party_hooks();
+                m.store.write(|w| {
+                    let Some(owner) = steve_store::connections::owner(w, &ws, &conn)? else {
+                        return Ok(());
+                    };
+                    steve_modules::accounts::enrich(
+                        w,
+                        hooks,
+                        &ws,
+                        &owner.user,
+                        &owner.account,
+                        &e,
+                    )?;
+                    Ok::<_, ApiError>(())
+                })
+            })
+            .await;
         if let Err(e) = r {
-            tracing::warn!(conn = %conn, "ext_ws: the account's name was not updated: {e}");
+            tracing::warn!(conn = %conn_for_log, "ext_ws: the account's name was not updated: {e}");
         }
     }
 
@@ -233,7 +249,7 @@ impl ExtWsHook {
             s.close(1000, "account changed");
             return End::Auth(e);
         }
-        self.name_account(run, &me);
+        self.name_account(run, &me).await;
         self.keep_hello_meta(run, s.hello()).await;
         self.ext.set_live(&run.state.id, Some(s.clone()));
         let known = provider::known_systems(&run.cx);
@@ -450,7 +466,7 @@ impl Feed<'_> {
         let was = self.s.status().status;
         self.s.set_status(st.clone());
         ExtWs::remember_write_policy(&self.run.cx, &self.s).await;
-        self.lift_refusals(st.write_policy);
+        self.lift_refusals(st.write_policy).await;
         let cx = &self.run.cx;
         match st.status {
             SessionStatus::Ok => {
@@ -461,7 +477,7 @@ impl Feed<'_> {
                             self.s.close(1000, "account changed");
                             return Err(End::Auth(e));
                         }
-                        self.hook.name_account(self.run, &me);
+                        self.hook.name_account(self.run, &me).await;
                     }
                     self.subscribe().await?;
                     let now = self.hook.channels.now();
@@ -521,21 +537,28 @@ impl Feed<'_> {
 
     /// The service may write again (§3.6): what the Hub remembered of its refusals is lifted, the
     /// connection's at once (`restricted`), its chats' too when nothing is refused (`allowed`).
-    fn lift_refusals(&self, policy: WritePolicy) {
+    async fn lift_refusals(&self, policy: WritePolicy) {
         if policy == WritePolicy::Forbidden {
             return;
         }
         let every = policy == WritePolicy::Allowed;
-        let conn = self.conn();
+        let conn = self.conn().to_owned();
+        let conn_for_log = conn.clone();
         match self
             .hook
             .channels
-            .store()
-            .write(|w| crate::write_blocks::lift_connection(w, conn, every))
+            .modules()
+            .blocking(move |m| {
+                m.store
+                    .write(|w| Ok(crate::write_blocks::lift_connection(w, &conn, every)?))
+            })
+            .await
         {
-            Ok(true) => tracing::info!(conn, "ext_ws: writes allowed again"),
+            Ok(true) => tracing::info!(conn = %conn_for_log, "ext_ws: writes allowed again"),
             Ok(false) => {}
-            Err(e) => tracing::warn!(conn, "ext_ws: refused writes not lifted: {e}"),
+            Err(e) => {
+                tracing::warn!(conn = %conn_for_log, "ext_ws: refused writes not lifted: {e}")
+            }
         }
     }
 
