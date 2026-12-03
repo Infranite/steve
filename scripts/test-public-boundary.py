@@ -321,6 +321,43 @@ class PublicBoundaryTests(unittest.TestCase):
             self.assertEqual(bad.returncode, 2)
             self.assertIn("outside the public repository", bad.stderr)
 
+    def test_empty_patterns_env_runs_builtin_rules_only_for_fork_prs(self):
+        with tempfile.TemporaryDirectory() as repo_dir:
+            root = Path(repo_dir)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            clean_file = root / "src.rs"
+            clean_file.write_text('const NODE: &str = "Studio-Mac";\n')
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+
+            # On fork PRs GitHub Actions expands `${{ secrets.STEVE_PUBLIC_BOUNDARY_PATTERNS }}` to "".
+            for empty_val in ("", "   "):
+                with self.subTest(env_val=repr(empty_val)):
+                    res = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--root", str(root)],
+                        capture_output=True,
+                        text=True,
+                        env=_clean_env(**{boundary.ENV_RULES_PATTERNS: empty_val}),
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout)
+                    self.assertEqual(payload["private_rules_loaded"], 0)
+                    self.assertEqual(payload["violations"], [])
+
+            # Built-in rules must still catch leaks when the secret env var is empty.
+            leak_file = root / "leak.rs"
+            leak_file.write_text('const P: &str = "/' + 'Users' + '/alice/work";\n')
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            res_leak = subprocess.run(
+                [sys.executable, str(SCRIPT), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                env=_clean_env(**{boundary.ENV_RULES_PATTERNS: ""}),
+            )
+            self.assertEqual(res_leak.returncode, 1, res_leak.stderr)
+            payload_leak = json.loads(res_leak.stdout)
+            self.assertEqual(payload_leak["private_rules_loaded"], 0)
+            self.assertEqual([v["rule"] for v in payload_leak["violations"]], ["personal-home"])
+
     def test_scanner_does_not_exempt_itself_or_its_tests(self):
         repo_root = SCRIPT.resolve().parents[1]
         self.assertEqual(

@@ -883,7 +883,7 @@ fn project_node_bindings_and_workspace_node_resolution() {
     steve_store::testkit::hub::mutations::seed_users(s).unwrap();
     s.write::<_, steve_store::StoreError>(|w| {
         for (id, name) in [
-            ("nod_mbp", "HOME-MBP"),
+            ("nod_mbp", "Studio-Mac"),
             ("nod_dup_1", "SharedName"),
             ("nod_dup_2", "sharedname"),
         ] {
@@ -922,7 +922,7 @@ fn project_node_bindings_and_workspace_node_resolution() {
             Some("nod_mbp")
         );
         assert_eq!(
-            steve_store::node_directory::resolve_workspace_node(r, WS, "home-mbp")?.as_deref(),
+            steve_store::node_directory::resolve_workspace_node(r, WS, "studio-mac")?.as_deref(),
             Some("nod_mbp")
         );
         assert_eq!(

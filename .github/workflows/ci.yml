@@ -66,6 +66,8 @@ jobs:
       - name: Install Linux test prerequisites
         run: sh scripts/install-ci-zsh.sh
       - name: Boundary and release scripts
+        env:
+          STEVE_PUBLIC_BOUNDARY_PATTERNS: ${{ secrets.STEVE_PUBLIC_BOUNDARY_PATTERNS }}
         run: sh scripts/ci-script-checks.sh
   # Lightweight Linux web asset build: produces `ci-web-dist` in ~25s so `release-check` and `apple`
   # start immediately instead of waiting for Playwright Chromium and browser smoke tests in `web`.
@@ -395,6 +397,8 @@ jobs:
         run: sh scripts/setup-self-hosted-python.sh
       # The `scripts` job's checks, on macOS, before compiling: they need nothing built and fail within a minute.
       - name: Boundary and release scripts (macOS)
+        env:
+          STEVE_PUBLIC_BOUNDARY_PATTERNS: ${{ secrets.STEVE_PUBLIC_BOUNDARY_PATTERNS }}
         run: sh scripts/ci-script-checks.sh
       # Hosted `macos-15` runners ship ~9 Xcode versions, simulators, Android, .NET, Java, and browsers;
       # reclaim that headroom before restoring caches or building. Never runs on self-hosted macOS.
