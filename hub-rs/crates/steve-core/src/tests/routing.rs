@@ -3018,6 +3018,25 @@ async fn batch_offer_prevalidation_slot_reclaim_mid_batch_persistence_and_pin_cl
     );
 }
 
+/// Waits deterministically (via `FakeRuntime::stopped` `Notify`, no polling sleep) for any
+/// in-flight stop triggered by `ItemAction::Drop` / `reroute(RerouteTo::Inline)` to reach the
+/// fake runtime, ends each cancelled turn, and verifies the item reaches `drop`.
+async fn finish_dropped(k: &Kit, item_id: &str) {
+    for s in k.db().sessions_of_item(item_id).unwrap() {
+        let sid = s.id.clone();
+        steve_runtime::testkit::eventually_notified(
+            format!("Fake runtime observes cancel or terminal drop for {sid}."),
+            &k.rt.stopped,
+            || async { k.rt.st().cancelled.contains(&sid) || k.item_label(item_id) == "drop" },
+        )
+        .await;
+        if k.rt.st().cancelled.contains(&s.id) && k.item_label(item_id) != "drop" {
+            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
+        }
+    }
+    assert_eq!(k.item_label(item_id), "drop");
+}
+
 #[tokio::test]
 async fn multi_offer_confirm_guard_keys_warnings_cycles_and_batch_reroute_inline() {
     use crate::gateway::Offer;
@@ -3209,21 +3228,37 @@ async fn multi_offer_confirm_guard_keys_warnings_cycles_and_batch_reroute_inline
     let id1 = taken_offers[0].item.clone().unwrap();
     let id2 = taken_offers[1].item.clone().unwrap();
     k.gw.set(|_, _| Ok(r#"{"thought":"","answer":"改回对话的综合回答","offers":null}"#.into()));
-    k.core
-        .reroute(WS, &msg_id, RerouteTo::Inline, None)
-        .await
-        .unwrap();
-    for s in k
+    // Hold `stop_gate` on a helper thread across `reroute` (never holding a sync guard across
+    // `.await`) to deterministically exercise late cancellation delivery from `Tx::drop`'s
+    // `spawn_blocking` worker, then release and await cancellation via `FakeRuntime::stopped`.
+    let rt_for_gate = k.rt.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gate_thread = std::thread::spawn(move || {
+        let _gate = rt_for_gate.stop_gate.write().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+    let reroute_res = k.core.reroute(WS, &msg_id, RerouteTo::Inline, None).await;
+    let s1_ids: Vec<String> = k
         .db()
         .sessions_of_item(&id1)
         .unwrap()
         .into_iter()
-        .chain(k.db().sessions_of_item(&id2).unwrap())
-    {
-        if k.rt.st().cancelled.contains(&s.id) {
-            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
-        }
-    }
+        .map(|s| s.id)
+        .collect();
+    let cancel_held =
+        !s1_ids.is_empty() && s1_ids.iter().all(|sid| !k.rt.st().cancelled.contains(sid));
+    release_tx.send(()).unwrap();
+    gate_thread.join().unwrap();
+    reroute_res.unwrap();
+    assert!(
+        cancel_held,
+        "stop_gate must hold reroute's off-lock cancel until released"
+    );
+    finish_dropped(&k, &id1).await;
+    finish_dropped(&k, &id2).await;
     assert_eq!(k.item_label(&id1), "drop");
     assert_eq!(k.item_label(&id2), "drop");
     let remaining_applied = k
@@ -3243,25 +3278,6 @@ async fn multi_offer_confirm_guard_keys_warnings_cycles_and_batch_reroute_inline
 #[tokio::test]
 async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_reresearches() {
     use steve_types::{DecisionStatus, ThreadOffer};
-
-    async fn finish_dropped(k: &Kit, item_id: &str) {
-        for s in k.db().sessions_of_item(item_id).unwrap() {
-            let sid = s.id.clone();
-            steve_runtime::testkit::eventually(
-                format!("Fake runtime observes cancel or terminal drop for {sid}."),
-                || async { k.rt.st().cancelled.contains(&sid) || k.item_label(item_id) == "drop" },
-            )
-            .await;
-            if k.rt.st().cancelled.contains(&s.id) && k.item_label(item_id) != "drop" {
-                k.rt.end_turn(&k.core, &s.id, "cancelled", None);
-            }
-        }
-        steve_runtime::testkit::eventually(
-            format!("Dropped item {item_id} reaches drop state."),
-            || async { k.item_label(item_id) == "drop" },
-        )
-        .await;
-    }
 
     let k = Kit::new();
     let fr = FakeResearch::new(vec![Step::Text("重新调研方案")]);

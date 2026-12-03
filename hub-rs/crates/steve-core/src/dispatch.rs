@@ -1453,6 +1453,7 @@ mod tests {
             store: db.clone(),
             s: Mutex::new(Default::default()),
             flushed: Notify::new(),
+            stopped: Notify::new(),
             stop_gate: RwLock::new(()),
         });
         let started = Arc::new(Notify::new());

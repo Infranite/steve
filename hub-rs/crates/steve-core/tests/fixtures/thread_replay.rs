@@ -2618,6 +2618,7 @@ async fn w34_thread_replay_core_stream_01_answer_error_after_partial_draft_expli
         store: store.clone(),
         s: Default::default(),
         flushed: Notify::new(),
+        stopped: Notify::new(),
         stop_gate: std::sync::RwLock::new(()),
     });
     let gw = Arc::new(FailingStreamGateway {
