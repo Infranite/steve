@@ -1,15 +1,14 @@
-//! End-to-end acceptance tests for DelegatedUser (`Mode::Own`) same-thread key-node appends
-//! (`BOT-REPLY-EFFECTS-FROM-DSH.md` §7.2–§7.4):
-//! 1. Three-message full long-task loop matching owner's thread screenshot (handoff + single
-//!    concise milestone + mandatory `@requester` multi-paragraph final report with evidence URLs;
-//!    zero cards, zero `live_turn` calls, shared `thread_id`, Ack → Done reactions).
+//! End-to-end acceptance tests for DelegatedUser (`Mode::Own`) same-thread key-node appends:
+//! 1. Three-message full long-task loop (handoff + single concise milestone + mandatory
+//!    `@requester` multi-paragraph final report with evidence URLs; zero cards, zero `live_turn`
+//!    calls, shared `thread_id`, Ack -> Done reactions).
 //! 2. Space `[AI]` mark toggle (`show_ai_mark` on/off controls `🤖 ` prefix on every message).
 //! 3. Strict conversation-language consistency (English thread stays 100% English; Chinese thread
 //!    stays 100% Chinese).
 //! 4. Cooldown, dedup, and single-delivery terminal guard (15s milestone debounce, 5min identical
 //!    error dedup, single terminal summary even on repeated `WorkEvent::Item`).
-//! 5. Withdrawn-root fail-closed stop (`MessageNotFound` / Feishu `230011` deactivates binding and
-//!    never degrades to `ThreadTarget::MainTimeline`).
+//! 5. Withdrawn-root fail-closed stop (`MessageNotFound` deactivates binding and never degrades to
+//!    `ThreadTarget::MainTimeline`).
 //! 6. Deterministic >4000-char chunking preserving fenced code blocks, evidence links, `(k/N)`
 //!    markers, per-chunk `🤖 ` prefix, and chunk-1-only `@requester` mention.
 
@@ -68,7 +67,7 @@ fn seed_delegated_space(
                     has_external: false,
                     disclosure: "internal",
                     muted: false,
-                    platform: Some("openlark"),
+                    platform: Some("example"),
                     now: now_ms,
                 },
             )?;
@@ -289,8 +288,15 @@ async fn acceptance_1_three_message_chinese_thread_loop_matches_owner_example() 
             .plain_fallback
             .contains("https://example.invalid/org/repo/actions/runs/987654")
     );
-    // Ack + Done reactions on trigger message.
-    assert!(fake.stored_message(&trigger_loc).unwrap().reactions.len() >= 2);
+    // Ack replaced by Done reaction on trigger message (no stale Ack remaining).
+    let final_reactions = fake.stored_message(&trigger_loc).unwrap().reactions;
+    assert_eq!(final_reactions.len(), 1);
+    assert_eq!(
+        final_reactions[0].2,
+        steve_channel_api::EmojiRef::unicode(
+            steve_channel_api::SemanticReaction::Done.default_unicode()
+        )
+    );
 }
 
 #[tokio::test]
@@ -781,7 +787,7 @@ async fn acceptance_5_withdrawn_root_stops_fail_closed_and_never_falls_back_to_m
         .unwrap();
     assert_eq!(fake.sent_messages().len(), 1);
 
-    // Simulate upstream withdrawn root message (e.g. Feishu 230011 -> MessageNotFound).
+    // Simulate upstream withdrawn root message (MessageNotFound).
     fake.fail_next_send_with(ChannelError::simple(
         ChannelErrorCode::MessageNotFound,
         RetryDirective::Never,

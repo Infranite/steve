@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 
 use steve_channel_api::{
     AuthState, CapabilityGapReason, CapabilityKey, CapabilityState, ChannelCapabilities,
-    ChannelDriver, ChannelHello,
+    ChannelDriver, ChannelHello, WritePolicy,
 };
 
 fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -63,6 +63,13 @@ impl BoundDriver {
 
     pub fn update_auth_state(&self, auth_state: AuthState) {
         write_lock(&self.hello).auth_state = auth_state;
+    }
+
+    /// Synchronizes both `auth_state` and `write_policy` from a live `AuthStateChanged` event.
+    pub fn update_auth_and_write_policy(&self, auth_state: AuthState, write_policy: WritePolicy) {
+        let mut h = write_lock(&self.hello);
+        h.auth_state = auth_state;
+        h.write_policy = write_policy;
     }
 
     /// Sets the user-enabled capability toggle set (`None` enables all runtime-available domains).

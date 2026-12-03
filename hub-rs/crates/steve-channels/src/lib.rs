@@ -167,7 +167,6 @@ pub mod spaces;
 pub mod starred;
 pub mod syntax;
 pub mod thread_append;
-pub mod trigger_report;
 pub mod turn_router_v2;
 pub mod unsendable;
 pub mod usage;

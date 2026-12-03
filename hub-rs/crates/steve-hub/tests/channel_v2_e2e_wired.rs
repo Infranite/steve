@@ -1,8 +1,10 @@
 //! Isolated end-to-end integration harness: REAL `steve-hub` server (SQLite + all migrations,
-//! real `Bus` + `WorkEvent::Item`, real Axum HTTP API on an ephemeral loopback port != 8440,
-//! real `channels.trigger_report` background worker, real Prometheus metrics recorder) talking
-//! over REAL Unix Domain Sockets (`steve-channel-wire` NDJSON JSON-RPC 2.0 + `SMV2`) to two fake
-//! `channel.v2` plugins (`FullBot` and `DelegatedUser`).
+//! real `Bus` + `WorkEvent::Item` + `WorkEvent::Decision` + `WorkLiveEvent`, real Axum HTTP API
+//! on an ephemeral loopback port != 8440, real supervised `channels.proactive_outbox` and
+//! `channels.v2_turn_router` workers, real `steve-core` + in-memory `LocalNode` + fixture ACP
+//! adapter, real Prometheus metrics recorder) talking over REAL Unix Domain Sockets
+//! (`steve-channel-wire` NDJSON JSON-RPC 2.0 + `SMV2`) to two fake `channel.v2` plugins
+//! (`FullBot` and `DelegatedUser`).
 //!
 //! Strict isolation guarantees:
 //! - Fresh `tempfile::TempDir` for `HOME` and `STEVE_HOME` (never touches `~/.steve*`).
@@ -13,9 +15,12 @@
 
 #![cfg(unix)]
 
+#[path = "support/local_node.rs"]
+mod local_node;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,22 +28,24 @@ use serde_json::{Value, json};
 use steve_channel_api::{
     AccountMode, AckBatchReq, ActorOrigin, ApprovalDecisionKind, ApprovalOutcome,
     CapabilityGapReason, CapabilityState, ChannelDriver, ChannelError, ChannelErrorCode,
-    ContentBlock, DEFAULT_HUMAN_INPUT_TIMEOUT_SECS, DEFAULT_LIVE_TURN_MAX_ANSWER_CHARS, ErrorScope,
-    ExternalBoundary, HumanInputOption, HumanInputOutcome, HumanInputQuestion, IdempotencyKey,
-    InboundEvent, InlineNode, InteractionAction, InteractionEvent, InteractionId, MentionTarget,
-    MessageContent, MessageLocator, NoticeCode, OutboundTarget, PrincipalId, PrincipalRef,
-    ProactiveNotifyKind, PromptRequestId, RemoteSpaceId, RetryDirective, SpaceKind, SpaceMetadata,
+    ContentBlock, DEFAULT_LIVE_TURN_MAX_ANSWER_CHARS, EmojiRef, ErrorScope, ExternalBoundary,
+    HumanInputOutcome, IdempotencyKey, InboundEnvelope, InboundEvent, InlineNode,
+    InteractionAction, InteractionEvent, InteractionId, MentionTarget, MessageContent,
+    MessageLocator, NoticeCode, OutboundTarget, PrincipalId, PrincipalRef, ProactiveNotifyKind,
+    PromptRequestId, RemoteSpaceId, RetryDirective, SemanticReaction, SpaceKind, SpaceMetadata,
     SubscribeReq, ThreadId, ThreadTarget, ToolCategory, TurnEvent, TurnFooter, TurnId,
     TurnTerminalStatus, TurnUsage,
 };
 use steve_channel_wire::{UnixChannelServer, WireChannelDriver, WireTiming};
+use steve_channels::conversations::conv_space;
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::fake::v2::{
     CapabilityProfile, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID, DEFAULT_PEER_ID, FakeChannelDriver,
 };
+use steve_channels::inbound_v2::{self, InboundV2Outcome};
 use steve_channels::live_turn::{
     BotPlacementPolicy, CloseBotTurnParams, HandledInteraction, OpenBotTurnParams,
-    SendApprovalParams, SendHumanInputParams,
+    SendApprovalParams,
 };
 use steve_channels::thread_append::{
     AI_MARK_PREFIX, ConversationLanguage, TerminalSummarySections, ThreadAppendNode,
@@ -47,6 +54,9 @@ use steve_channels::thread_append::{
 use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
+use steve_hub::plugins::run::Status as PluginStatus;
+use steve_hub::wire::core::CoreDomain;
+use steve_modules::accounts::repo::NewAccount;
 use steve_runtime::testkit::eventually_sync;
 use steve_store::channel_message_repo::dialogue;
 use steve_store::channel_message_repo::ingress::{self, NewInbound};
@@ -58,14 +68,67 @@ use steve_store::channel_task_bindings::{
     self as bindings_repo, BindTaskChannel, TaskReportingMode, TaskStage,
 };
 use steve_store::testkit::hub::outbox_checks;
-use steve_store::{NewDecision, NewItem, Store, StoreError};
+use steve_store::{ItemPatch, NewDecision, NewItem, PlanStep, Store, StoreError};
 use steve_types::{
-    ItemPhase, MessageId, ThreadPlanEntry, ThreadPlanStatus, ThreadProgressKind, WorkLiveEvent,
-    WorkspaceId,
+    DecisionStatus, ItemPhase, LiveEvent, MessageId, ThreadPlanEntry, ThreadPlanStatus,
+    ThreadProgressKind, WorkLiveEvent, WorkspaceId,
 };
+
+const ADAPTER_MODELS: [&str; 2] = ["fixture-smart", "fixture-fast"];
+
+/// Deterministic fixture ACP adapter driving real `steve-core` routing, channel composer
+/// (`steve_channels::compose::H_SAFETY`), and B1 disclosure (`steve_channels::disclosure::CHECK_HEAD`)
+/// without external model APIs.
+fn fake_channel_acp_adapter(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("channel-v2-adapter.mjs");
+    let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/contract/acp-stub.mjs");
+    let body = format!(
+        r#"#!/usr/bin/env node
+import {{ serve }} from "{stub}"
+serve((head, rest) => {{
+  const all = head + "\n" + rest
+  if (all.includes("You are the router")) {{
+    const line = all.split("\n").findLast(l => l.startsWith("User message: "))
+    const text = line ? JSON.parse(line.slice("User message: ".length)) : ""
+    if (text.includes("创建事项")) {{
+      return JSON.stringify({{
+        kind: "item",
+        confidence: 0.95,
+        signals: ["change"],
+        title: "修复 CI 失败",
+        goal: "排查构建脚本回归并提交修复",
+        bot: "steve",
+        project: null,
+        explicit_no_project: true
+      }})
+    }}
+    return JSON.stringify({{ kind: "answer", confidence: 0.95, signals: ["question"] }})
+  }}
+  if (all.includes("【披露检查】")) {{
+    return JSON.stringify({{ verdict: "pass", spans: [] }})
+  }}
+  if (all.includes("【安全规则】")) {{
+    return JSON.stringify({{
+      outcome: "reply",
+      text: "已排查完成：构建参数已校验正常。",
+      needs_approval: false,
+      why: "直接回复"
+    }})
+  }}
+  return JSON.stringify({{ thought: "", answer: "已排查完成：构建参数已校验正常。", offers: [] }})
+}}, {models})
+"#,
+        models = json!(ADAPTER_MODELS)
+    );
+    std::fs::write(&p, body).expect("write fixture ACP adapter");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod adapter");
+    p
+}
 
 struct IsolatedHubEnv {
     _home: tempfile::TempDir,
+    _local_node: Option<local_node::AttachedLocalNode>,
     _bot_server: UnixChannelServer,
     _delegated_server: UnixChannelServer,
     base: String,
@@ -74,7 +137,11 @@ struct IsolatedHubEnv {
     cookie: String,
     ws: String,
     bot_id: String,
+    owner_user_id: String,
     store: Store,
+    bus: Bus,
+    domain: Arc<CoreDomain>,
+    modules: steve_modules::Modules,
     channels: steve_channels::Channels,
     bot_conn_id: String,
     delegated_conn_id: String,
@@ -86,6 +153,14 @@ struct IsolatedHubEnv {
 
 impl IsolatedHubEnv {
     async fn start() -> Self {
+        Self::start_inner(false).await
+    }
+
+    async fn start_with_local_node() -> Self {
+        Self::start_inner(true).await
+    }
+
+    async fn start_inner(with_local_node: bool) -> Self {
         steve_modules::net::forbid_in_this_process();
         steve_hub::metrics::install();
 
@@ -104,6 +179,12 @@ impl IsolatedHubEnv {
             "isolated E2E harness must never touch port 8440"
         );
 
+        let adapter_path = if with_local_node {
+            fake_channel_acp_adapter(&root).display().to_string()
+        } else {
+            "/usr/bin/false".to_owned()
+        };
+
         let mut vars: HashMap<String, String> = HashMap::new();
         for (k, v) in [
             ("HOME", root.display().to_string()),
@@ -115,13 +196,24 @@ impl IsolatedHubEnv {
             ("STEVE_REPO", "/nonexistent".into()),
             ("STEVE_VAULT_KEYSTORE", "file".into()),
             ("STEVE_FORBID_REAL_HOSTS", "1".into()),
-            ("STEVE_NO_RESUME", "1".into()),
+            (
+                "STEVE_NO_RESUME",
+                if with_local_node { "0" } else { "1" }.into(),
+            ),
+            ("STEVE_LOCAL_NODE_PORT", "0".into()),
+            ("STEVE_BACKUP", "off".into()),
             ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
-            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
-            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("CODEX_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", adapter_path.clone()),
+            ("STEVE_ADAPTER_CODEX", adapter_path),
+            ("STEVE_ADAPTER_PI", "/usr/bin/false".into()),
             ("STEVE_WEB_DIR", root.join("no-web").display().to_string()),
         ] {
             vars.insert(k.into(), v);
+        }
+        if with_local_node {
+            vars.insert("STEVE_MODELS_SMART".into(), ADAPTER_MODELS[0].into());
+            vars.insert("STEVE_MODELS_FAST".into(), ADAPTER_MODELS[1].into());
         }
         let vars = Arc::new(vars);
         let get = {
@@ -141,20 +233,34 @@ impl IsolatedHubEnv {
         let wired = steve_hub::wire::wire_assembly(&cfg, &bus, Arc::new(get), &assembly)
             .expect("wire real Hub assembly");
 
+        let attached_local_node = if with_local_node {
+            let attached = local_node::attach(&wired, &cfg, &vars).await;
+            wired
+                .domain
+                .harnesses(true)
+                .await
+                .expect("probe fixture model catalogue");
+            attached
+        } else {
+            None
+        };
+
         let channels = wired.seams.channels.clone();
-        let store = wired
-            .modules
-            .as_ref()
-            .expect("modules installed")
-            .store
-            .clone();
+        let modules = wired.modules.clone().expect("modules installed");
+        let store = modules.store.clone();
+        let domain = wired.domain.clone();
+        let bus_handle = bus.clone();
         let st = AppState::new(cfg.clone(), wired.backend, wired.domain, bus)
             .with_modules(wired.modules)
             .with_node(wired.node);
 
         steve_hub::app::boot(&st).await.expect("boot Hub");
-        for job in wired.jobs {
-            job.start(&st.jobs);
+        if with_local_node {
+            local_node::start_jobs(wired.jobs, &st.jobs);
+        } else {
+            for job in wired.jobs {
+                job.start(&st.jobs);
+            }
         }
 
         let app = steve_hub::app::app(
@@ -220,7 +326,7 @@ impl IsolatedHubEnv {
             outbox_checks::users_id_by_subject(&db_path, "dev:local").expect("dev:local user id");
         let who = steve_modules::Caller {
             ws: ws.clone(),
-            me: owner_user_id,
+            me: owner_user_id.clone(),
         };
 
         // Seed two independent Hub connections (Bot + DelegatedUser).
@@ -234,6 +340,35 @@ impl IsolatedHubEnv {
         let (delegated_conn_id, _) =
             FakeChannel::seed_connection(&store, &who, Some("u_owner_personal_e2e"))
                 .expect("seed delegated connection");
+
+        // Link `DEFAULT_OWNER_ID` ("u_owner_1") to the Hub owner's `me` party so real
+        // `inbound_v2::handle_envelope` resolves IM owner identity for item creation and
+        // bidirectional IM -> Hub decision settlement.
+        store
+            .write(|w| {
+                let me = w
+                    .contacts()
+                    .me(&ws, &owner_user_id)?
+                    .expect("owner me party");
+                steve_store::Accounts(w).insert(
+                    &ws,
+                    &NewAccount {
+                        system_id: FakeChannel::SYSTEM.into(),
+                        family: "slack_user".into(),
+                        party_id: me.id,
+                        kind: "personal".into(),
+                        handle: DEFAULT_OWNER_ID.into(),
+                        handle_display: DEFAULT_OWNER_ID.into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .expect("link DEFAULT_OWNER_ID to owner me party");
 
         // Start two real Unix Domain Socket channel.v2 plugin servers inside isolated STEVE_HOME/run.
         let bot_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
@@ -291,7 +426,7 @@ impl IsolatedHubEnv {
             .register(&delegated_conn_id, delegated_wire.clone(), delegated_hello);
 
         eprintln!(
-            "[e2e] isolated Hub running on {base} (STEVE_HOME={}, bot_sock={}, delegated_sock={})",
+            "[e2e] isolated Hub running on {base} (STEVE_HOME={}, bot_sock={}, delegated_sock={}, local_node={with_local_node})",
             steve_home.display(),
             bot_sock.display(),
             delegated_sock.display(),
@@ -299,6 +434,7 @@ impl IsolatedHubEnv {
 
         Self {
             _home: home,
+            _local_node: attached_local_node,
             _bot_server: bot_server,
             _delegated_server: delegated_server,
             base,
@@ -307,7 +443,11 @@ impl IsolatedHubEnv {
             cookie,
             ws,
             bot_id,
+            owner_user_id,
             store,
+            bus: bus_handle,
+            domain,
+            modules,
             channels,
             bot_conn_id,
             delegated_conn_id,
@@ -358,7 +498,7 @@ impl IsolatedHubEnv {
 
     /// Records the agent's delivery summary (`decisions.kind = "accept"`) and transitions the real
     /// Hub work item to `closed/done` via `POST /api/items/{id}/lifecycle`, emitting a real
-    /// `WorkEvent::Item` on Hub's `Bus` to wake `channels.trigger_report`.
+    /// `WorkEvent::Item` on Hub's `Bus` to wake `channels.proactive_outbox`.
     async fn finish_item_via_http(&self, item_id: &str, delivery_summary: &str) {
         self.store
             .decisions()
@@ -400,18 +540,15 @@ impl IsolatedHubEnv {
         assert_eq!(body["item"]["phase"], "closed", "{body}");
     }
 
-    /// Seeds a Hub space + inbound trigger message for a given connection and remote space id.
-    #[allow(clippy::too_many_arguments)]
-    fn seed_space_and_trigger(
+    /// Seeds a Hub space row for a connection and returns its `space_id`.
+    fn seed_space(
         &self,
         conn_id: &str,
         remote_space_id: &str,
         space_name: &str,
-        trigger_ext_id: &str,
-        trigger_text: &str,
         ai_mark: Option<bool>,
         now_ms: i64,
-    ) -> (String, String) {
+    ) -> String {
         self.store
             .write(|w| {
                 if !channel_spaces::rows::by_chat(w, &self.ws, remote_space_id)?
@@ -433,7 +570,7 @@ impl IsolatedHubEnv {
                             has_external: false,
                             disclosure: "internal",
                             muted: false,
-                            platform: Some("openlark"),
+                            platform: Some("example"),
                             now: now_ms,
                         },
                     )?;
@@ -452,6 +589,52 @@ impl IsolatedHubEnv {
                         now_ms,
                     )?;
                 }
+                Ok::<_, StoreError>(space_id)
+            })
+            .expect("seed space")
+    }
+
+    /// Configures a space with a catch-all `reply` rule so real inbound messages reach `converse`.
+    fn configure_space_reply_rule(&self, space_id: &str, now_ms: i64) {
+        let rules = json!([{"when": {"kind": "all"}, "act": "reply"}]);
+        let defaults = json!({});
+        self.store
+            .write(|w| {
+                space_prefs::configure(
+                    w,
+                    space_id,
+                    &space_prefs::Settings {
+                        duty: "",
+                        rules: Some(&rules),
+                        muted: false,
+                        collab: false,
+                        memory_scope: "space",
+                        disclosure: "internal",
+                        item_defaults: &defaults,
+                        revision: 1,
+                    },
+                    now_ms,
+                )
+            })
+            .expect("configure space reply rule");
+    }
+
+    /// Seeds a Hub space + inbound trigger message for a given connection and remote space id.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_space_and_trigger(
+        &self,
+        conn_id: &str,
+        remote_space_id: &str,
+        space_name: &str,
+        trigger_ext_id: &str,
+        trigger_text: &str,
+        ai_mark: Option<bool>,
+        now_ms: i64,
+    ) -> (String, String) {
+        let space_id = self.seed_space(conn_id, remote_space_id, space_name, ai_mark, now_ms);
+        let cm_id = self
+            .store
+            .write(|w| {
                 let empty = json!([]);
                 let cm_id = ingress::insert(
                     w,
@@ -474,102 +657,78 @@ impl IsolatedHubEnv {
                     },
                 )?
                 .expect("insert trigger message");
-                Ok::<_, StoreError>((space_id, cm_id))
+                Ok::<_, StoreError>(cm_id)
             })
-            .expect("seed space + trigger")
+            .expect("seed trigger");
+        (space_id, cm_id)
     }
 }
 
-async fn recv_uds_interaction(
+async fn recv_uds_envelope(
     rx: &mut tokio::sync::mpsc::Receiver<steve_channel_api::InboundBatch>,
     wire: &WireChannelDriver,
     sub_id: &steve_channel_api::SubscriptionId,
-) -> InteractionEvent {
-    let batch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("UDS interaction batch timeout")
-        .expect("UDS batch channel open");
-    let seq = batch.seq;
-    let ev = batch
-        .events
-        .into_iter()
-        .find_map(|env| match env.payload {
-            InboundEvent::InteractionTriggered(ev) => Some(ev),
-            _ => None,
+    predicate: impl Fn(&InboundEvent) -> bool,
+) -> InboundEnvelope {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for matching UDS InboundEnvelope"
+        );
+        let batch = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("UDS inbound batch timeout")
+            .expect("UDS batch channel open");
+        let seq = batch.seq;
+        wire.ack(AckBatchReq {
+            subscription: sub_id.clone(),
+            seq,
         })
-        .expect("InteractionTriggered inside UDS batch");
-    wire.ack(AckBatchReq {
-        subscription: sub_id.clone(),
-        seq,
-    })
-    .await
-    .expect("ack UDS batch");
-    ev
+        .await
+        .expect("ack UDS batch");
+        if let Some(env) = batch.events.into_iter().find(|e| predicate(&e.payload)) {
+            return env;
+        }
+    }
 }
 
-/// Scenario 1: Real isolated Hub + Bot UDS wire plugin:
-/// - dsh group landing (`MainTimeline + reply_to`) with ZERO spurious reactions;
-/// - real `WorkLiveEvent` streaming over UDS `turns.event` (monotonic seq, `ToolCategory::Command`);
-/// - real Hub HTTP `POST /api/items/{id}/lifecycle` (`finish`) -> real `Bus` `WorkEvent::Item` ->
-///   real `channels.trigger_report` worker auto-closes Bot live turn over UDS `turns.close`,
-///   persists `chan_messages`, deactivates binding (`terminal_delivered = true`);
-/// - long answer (> 6000 chars) produces continuation chunks over UDS, all persisted in SQLite;
-/// - card-open failure degrades cleanly to plain-text chunks + fallback `Ack`/`Done` reactions;
-/// - real Prometheus metrics (`steve_plugin_rpc_total`, `steve_channel_live_turn_*`) verified.
+/// Scenario 1: Real isolated Hub + real `steve-core` + in-memory `LocalNode` + Bot UDS wire plugin
+/// driven 100% through production wiring (Runtime B2):
+/// - 1A (Inline Bot live turn): UDS `changes.batch` `MessageCreated` -> REAL `inbound_v2::handle_envelope`
+///   -> REAL `Channels::converse` (`maybe_open_bot_live_turn`, `MainTimeline + reply_to`, ZERO reactions)
+///   -> REAL `steve-core` + `conv_reply` (`H_SAFETY`) + `conv_deliver` + B1 Disclosure (`CHECK_HEAD`)
+///   -> auto-closes Bot live turn over UDS (`turns.close(Completed)`), persists `chan_messages` + `reply_basis`;
+/// - 1B (Escalated Item + real `Bus` `WorkLiveEvent` + real HTTP `finish`): UDS `MessageCreated`
+///   -> REAL `inbound_v2` -> REAL `steve-core` creates Hub `Item` -> REAL `conv_deliver` binds
+///   `task_channel_bindings` (`LiveTurn` + `active_turn_id`) and keeps live card OPEN
+///   -> REAL `Bus::live(WorkLiveEvent::{SteveProgress, SteveTool, SteveDraft})` with `chan:<space_id>`
+///   -> REAL supervised `channels.v2_turn_router` forwards over UDS `turns.event` (monotonic `seq`,
+///   `ToolCategory::Shell`) -> REAL HTTP `POST /api/items/{id}/lifecycle` (`finish`)
+///   -> REAL supervised `channels.proactive_outbox` auto-closes Bot live turn over UDS;
+/// - 1C: Long answer (> 6000 chars) continuation + card-open failure fallback (`Ack` replaced by `Done`,
+///   final trigger reaction count == 1) + real Prometheus metrics verified.
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_uds() {
-    let e = IsolatedHubEnv::start().await;
+async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallback_over_uds() {
+    let e = IsolatedHubEnv::start_with_local_node().await;
     assert_ne!(e.port, 8440);
     let now = e.channels.now();
 
-    let requester = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
-    let trigger_loc = e.bot_fake.inject_message(
-        DEFAULT_GROUP_SPACE,
-        requester.clone(),
-        ActorOrigin::Peer,
-        MessageContent::plain("请排查 CI 失败并修复"),
-        None,
-        None,
-    );
-    let trigger_ext = trigger_loc
-        .platform_id
-        .as_ref()
-        .expect("trigger platform_id")
-        .as_str()
-        .to_owned();
-    let (space_id, trigger_cm_id) = e.seed_space_and_trigger(
+    let space_id = e.seed_space(
         &e.bot_conn_id,
         DEFAULT_GROUP_SPACE,
         "E2E Bot Engineering",
-        &trigger_ext,
-        "请排查 CI 失败并修复",
         None,
         now,
     );
-    let item_id = e.create_active_item("修复 CI 失败", "排查构建脚本回归并提交修复");
-
-    // Bind item to Bot LiveTurn reporting mode.
-    e.store
-        .write(|w| {
-            bindings_repo::bind(
-                w,
-                &BindTaskChannel {
-                    task_id: &item_id,
-                    workspace_id: &e.ws,
-                    connection_id: &e.bot_conn_id,
-                    space_id: &space_id,
-                    thread_key: None,
-                    root_message_id: Some(&trigger_cm_id),
-                    status_message_id: None,
-                    reporting_mode: TaskReportingMode::LiveTurn,
-                    requester_principal_id: Some(DEFAULT_PEER_ID),
-                    requester_name: Some("Ada"),
-                    now_ms: now,
-                },
-            )?;
-            Ok::<_, StoreError>(())
-        })
-        .expect("bind bot item");
+    // Real v2 membership verification -> marks `InternalOnly` + `members_complete = true`
+    // so `Channels::converse` enables research/item escalation cleanly (fail-closed B4).
+    e.channels
+        .sync_space_members_v2(&e.ws, &e.bot_conn_id, DEFAULT_GROUP_SPACE)
+        .await
+        .expect("sync_space_members_v2");
+    e.configure_space_reply_rule(&space_id, now);
 
     let bound = e
         .channels
@@ -577,163 +736,309 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         .get(&e.bot_conn_id)
         .expect("registered bot wire driver");
 
-    // 1. Open live turn over real UDS wire (dsh landing: group MainTimeline + reply_to, zero reactions).
-    let turn_id = TurnId::new("e2e_turn_http_close");
-    let handle = e
-        .channels
-        .live_turns()
-        .open_bot_turn(
-            &bound,
-            Some(&e.store),
-            OpenBotTurnParams {
-                turn_id: turn_id.clone(),
-                idempotency_key: IdempotencyKey::new("e2e-open-1"),
-                workspace_id: e.ws.clone(),
-                connection_id: e.bot_conn_id.clone(),
-                hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: SpaceKind::Group,
-                existing_thread_id: None,
-                trigger_locator: Some(trigger_loc.clone()),
-                trigger_message_id: Some(trigger_cm_id.clone()),
-                sender_account_id: None,
-                requester: requester.clone(),
-                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
-                task_id: Some(item_id.clone()),
-                placement: BotPlacementPolicy {
-                    auto_thread_for_long_task: false,
-                },
-                can_stop: true,
-                locale: Some("zh-CN".to_owned()),
-            },
-            now,
-        )
+    // Subscribe to real UDS `changes.batch` stream so inbound messages cross the wire first.
+    let (sub, mut inbound_rx) = e
+        .bot_wire
+        .subscribe(SubscribeReq {
+            from: steve_channel_api::SubscribeFrom::Now,
+        })
         .await
-        .expect("open_bot_turn over UDS");
-    assert!(handle.locator.is_some());
+        .expect("subscribe bot UDS");
 
-    let stored_open = e
+    // ── 1A: Real production inline Bot live turn (inbound_v2 -> converse -> steve-core -> conv_deliver) ──
+    let mut bot_self = bound.effective_hello().self_principal;
+    // Use a display label distinct from the default Hub bot name ("steve") so `steve-core`'s
+    // explicit `@<bot>` shortcut does not bypass the router on inline-answer turns.
+    bot_self.display_name = Some("OpsHelper".into());
+    let mention_bot = |text: &str| {
+        MessageContent::from_blocks(
+            vec![ContentBlock::Paragraph {
+                inlines: vec![
+                    InlineNode::Mention {
+                        target: MentionTarget::User {
+                            principal: bot_self.clone(),
+                            is_self: true,
+                        },
+                    },
+                    InlineNode::Text {
+                        text: format!(" {text}"),
+                    },
+                ],
+            }],
+            steve_channel_api::ContentProvenance::default(),
+        )
+    };
+    let owner = PrincipalRef::human(DEFAULT_OWNER_ID, "Owner");
+    let inline_trigger_loc = e.bot_fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        owner.clone(),
+        ActorOrigin::Peer,
+        mention_bot("请确认构建参数是否正常"),
+        None,
+        None,
+    );
+    let inline_env = recv_uds_envelope(&mut inbound_rx, &e.bot_wire, &sub.subscription, |p| {
+        matches!(p, InboundEvent::MessageCreated(_))
+    })
+    .await;
+    let inline_out = inbound_v2::handle_envelope(&e.channels, &e.ws, &bound, inline_env)
+        .await
+        .expect("handle real inline MessageCreated");
+    let inline_cm_id = match inline_out {
+        InboundV2Outcome::StoredMessage { message_id, .. } => message_id,
+        other => panic!("expected StoredMessage, got {other:?}"),
+    };
+
+    // Wait for real `converse` + `steve-core` + `conv_reply` + B1 Disclosure + `conv_deliver`
+    // to open AND close the Bot live turn over UDS automatically!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let done = e.bot_fake.live_turns().iter().any(|t| {
+            t.req.target.reply_to.as_ref() == Some(&inline_trigger_loc)
+                && t.terminal_status == Some(TurnTerminalStatus::Completed)
+        });
+        if done {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let conv = e
+                .store
+                .messages()
+                .list(&e.ws, &conv_space(&space_id), 20)
+                .unwrap_or_default();
+            let turns = e.bot_fake.live_turns();
+            panic!(
+                "timed out waiting for inline Bot live turn!\ninline_cm_id={inline_cm_id}\nlive_turns={turns:#?}\nconv_msgs={conv:#?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let inline_turn = e
         .bot_fake
-        .live_turn(&turn_id)
-        .expect("bot plugin received turns.open over UDS");
-    assert_eq!(stored_open.req.target.thread, ThreadTarget::MainTimeline);
-    assert_eq!(stored_open.req.target.reply_to.as_ref(), Some(&trigger_loc));
+        .live_turns()
+        .into_iter()
+        .find(|t| t.req.target.reply_to.as_ref() == Some(&inline_trigger_loc))
+        .expect("inline live turn recorded over UDS");
+    assert_eq!(inline_turn.req.target.thread, ThreadTarget::MainTimeline);
+    assert!(
+        inline_turn
+            .final_markdown
+            .as_deref()
+            .is_some_and(|s| s.contains("已排查完成：构建参数已校验正常。")),
+        "expected composed answer in closed live turn: {:?}",
+        inline_turn.final_markdown
+    );
     assert!(
         e.bot_fake
-            .stored_message(&trigger_loc)
-            .expect("trigger stored")
+            .stored_message(&inline_trigger_loc)
+            .expect("inline trigger stored")
             .reactions
             .is_empty(),
-        "normal Bot card must not attach extra Ack reaction on trigger message"
+        "normal Bot live card must attach zero reactions on trigger"
     );
+    // Verify `chan_messages` + B1 Disclosure `reply_basis` were persisted for the closed turn.
+    let primary_ext = inline_turn
+        .handle
+        .locator
+        .as_ref()
+        .expect("inline card locator")
+        .platform_id
+        .as_ref()
+        .expect("inline card platform_id")
+        .as_str()
+        .to_owned();
+    let inline_out_row = e
+        .store
+        .read(|r| dialogue::by_external(r, &space_id, &primary_ext))
+        .expect("query persisted inline reply")
+        .expect("inline live turn persisted in chan_messages");
+    let basis = e
+        .store
+        .read(|r| steve_channels::basis::of_message(r, &e.ws, &inline_out_row.id))
+        .expect("query reply_basis")
+        .expect("B1 Disclosure reply_basis persisted for Bot live turn");
+    assert_eq!(basis.verdict, "pass");
 
-    // 2. Stream WorkLiveEvent updates over UDS wire (`turns.event`).
-    let ws_id = WorkspaceId::from(e.ws.as_str());
-    let mid = MessageId::from("m_e2e_1");
-    e.channels
-        .live_turns()
-        .forward_work_live_event(
-            &bound,
-            &turn_id,
-            &WorkLiveEvent::SteveProgress {
-                ws: ws_id.clone(),
-                space: None,
-                mid: mid.clone(),
-                run: "run_1".into(),
-                started_at: None,
-                at: None,
-                body: ThreadProgressKind::Plan {
-                    entries: vec![
-                        ThreadPlanEntry {
-                            content: "拉取 CI 日志".into(),
-                            status: ThreadPlanStatus::Completed,
-                        },
-                        ThreadPlanEntry {
-                            content: "修复回归并跑单测".into(),
-                            status: ThreadPlanStatus::InProgress,
-                        },
-                    ],
-                },
-            },
-        )
-        .await
-        .expect("plan event over UDS");
-    e.channels
-        .live_turns()
-        .forward_work_live_event(
-            &bound,
-            &turn_id,
-            &WorkLiveEvent::SteveTool {
-                ws: ws_id.clone(),
-                space: None,
-                mid: mid.clone(),
-                run: "run_1".into(),
-                name: "bash".into(),
-                brief: "cargo test".into(),
-                ok: true,
-                kind: "bash".into(),
-                running: true,
-                call: Some(1),
-                started_at: None,
-                at: None,
-                description: String::new(),
-                step_started_at: None,
-                ms: None,
-                excerpt: None,
-                error: None,
-            },
-        )
-        .await
-        .expect("tool event over UDS");
-    e.channels
-        .live_turns()
-        .forward_work_live_event(
-            &bound,
-            &turn_id,
-            &WorkLiveEvent::SteveDraft {
-                ws: ws_id,
-                space: None,
-                mid,
-                thought: "检查构建日志与回归原因".into(),
-                text: "已定位到脚本参数回归，正在验证修复。".into(),
-            },
-        )
-        .await
-        .expect("draft event over UDS");
-
-    let mid_turn = e.bot_fake.live_turn(&turn_id).expect("mid live turn");
+    // Verify `messages.meta.chan_out.status == "sent"` in `chan:<space_id>`.
+    let conv_msgs = e
+        .store
+        .messages()
+        .list(&e.ws, &conv_space(&space_id), 20)
+        .expect("list chan:<space> messages");
     assert!(
-        mid_turn.events.len() >= 3,
-        "expected >=3 turns.event over UDS"
+        conv_msgs
+            .iter()
+            .any(|m| m.author == "steve" && m.meta["chan_out"]["status"] == "sent"),
+        "expected sent chan_out status in chan:<space_id>: {conv_msgs:?}"
     );
-    assert!(mid_turn.events.iter().any(|(_, ev)| matches!(
-        ev,
-        TurnEvent::ActivityStarted {
-            category: ToolCategory::Shell,
-            ..
-        }
-    )));
+
+    // ── 1B: Real production escalated Item + Bus WorkLiveEvent -> v2_turn_router -> HTTP finish ──
+    let item_trigger_loc = e.bot_fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        owner.clone(),
+        ActorOrigin::Peer,
+        mention_bot("请创建事项：排查构建脚本回归并提交修复"),
+        None,
+        None,
+    );
+    let item_env = recv_uds_envelope(&mut inbound_rx, &e.bot_wire, &sub.subscription, |p| {
+        matches!(p, InboundEvent::MessageCreated(_))
+    })
+    .await;
+    inbound_v2::handle_envelope(&e.channels, &e.ws, &bound, item_env)
+        .await
+        .expect("handle real escalated-item MessageCreated");
+
+    // Wait for real `steve-core` to create the Hub Item and real `conv_deliver` to bind
+    // `task_channel_bindings` (`LiveTurn` + `active_turn_id`) while keeping the live card OPEN!
+    let mut escalated_item_id = String::new();
+    let mut escalated_turn_id_str = String::new();
+    eventually_sync(
+        "real steve-core + conv_deliver creates Item and binds open Bot live turn",
+        || {
+            let msgs = e
+                .store
+                .messages()
+                .list(&e.ws, &conv_space(&space_id), 20)
+                .unwrap_or_default();
+            for m in &msgs {
+                if let Some(iid) = m.item_id.as_deref()
+                    && let Ok(Some(b)) = e.store.read(|r| bindings_repo::get(r, &e.ws, iid))
+                    && b.active
+                    && b.reporting_mode == TaskReportingMode::LiveTurn
+                    && let Some(tid) = b.active_turn_id
+                {
+                    escalated_item_id = iid.to_owned();
+                    escalated_turn_id_str = tid;
+                    return true;
+                }
+            }
+            false
+        },
+    )
+    .await;
+
+    let escalated_turn_id = TurnId::new(escalated_turn_id_str.clone());
+    let origin_msg_id = escalated_turn_id_str
+        .strip_prefix("turn_")
+        .expect("turn id derived from origin msg id")
+        .to_owned();
+    let open_turn = e
+        .bot_fake
+        .live_turn(&escalated_turn_id)
+        .expect("escalated Bot live turn opened over UDS");
+    assert!(
+        open_turn.terminal_status.is_none(),
+        "escalated Item must keep Bot live card OPEN until task completes"
+    );
+    assert_eq!(
+        open_turn.req.target.reply_to.as_ref(),
+        Some(&item_trigger_loc)
+    );
+
+    // Publish REAL `WorkLiveEvent`s onto Hub's `Bus` with `space: Some("chan:<space_id>")` ->
+    // real supervised `channels.v2_turn_router` routes them to `escalated_turn_id` over UDS!
+    let ws_id = WorkspaceId::from(e.ws.as_str());
+    let chan_conv = conv_space(&space_id);
+    let mid = MessageId::from(origin_msg_id.as_str());
+    e.bus.live(LiveEvent::Work(WorkLiveEvent::SteveProgress {
+        ws: ws_id.clone(),
+        space: Some(chan_conv.clone()),
+        mid: mid.clone(),
+        run: "run_e2e_1".into(),
+        started_at: None,
+        at: None,
+        body: ThreadProgressKind::Plan {
+            entries: vec![
+                ThreadPlanEntry {
+                    content: "拉取 CI 日志".into(),
+                    status: ThreadPlanStatus::Completed,
+                },
+                ThreadPlanEntry {
+                    content: "修复回归并跑单测".into(),
+                    status: ThreadPlanStatus::InProgress,
+                },
+            ],
+        },
+    }));
+    e.bus.live(LiveEvent::Work(WorkLiveEvent::SteveTool {
+        ws: ws_id.clone(),
+        space: Some(chan_conv.clone()),
+        mid: mid.clone(),
+        run: "run_e2e_1".into(),
+        name: "bash".into(),
+        brief: "cargo test".into(),
+        ok: true,
+        kind: "bash".into(),
+        running: true,
+        call: Some(1),
+        started_at: None,
+        at: None,
+        description: String::new(),
+        step_started_at: None,
+        ms: None,
+        excerpt: None,
+        error: None,
+    }));
+    e.bus.live(LiveEvent::Work(WorkLiveEvent::SteveDraft {
+        ws: ws_id,
+        space: Some(chan_conv),
+        mid,
+        thought: "检查构建日志与回归原因".into(),
+        text: "已定位到脚本参数回归，正在验证修复。".into(),
+    }));
+
+    eventually_sync(
+        "real supervised channels.v2_turn_router forwards Bus WorkLiveEvents over UDS",
+        || {
+            e.bot_fake.live_turn(&escalated_turn_id).is_some_and(|t| {
+                t.events.iter().any(|(_, ev)| {
+                    matches!(
+                        ev,
+                        TurnEvent::ActivityStarted {
+                            category: ToolCategory::Shell,
+                            ..
+                        }
+                    )
+                }) && t
+                    .events
+                    .iter()
+                    .any(|(_, ev)| matches!(ev, TurnEvent::AnswerDelta { .. }))
+            })
+        },
+    )
+    .await;
+
+    let mid_turn = e
+        .bot_fake
+        .live_turn(&escalated_turn_id)
+        .expect("mid escalated turn");
     for pair in mid_turn.events.windows(2) {
         assert!(pair[1].0 > pair[0].0, "seq must increase strictly");
     }
 
-    // 3. Finish the item via REAL Hub HTTP API -> Bus WorkEvent::Item -> real background worker
-    //    `channels.trigger_report` automatically closes the live turn over UDS `turns.close`!
+    // Finish the REAL escalated Item via REAL Hub HTTP API -> Bus `WorkEvent::Item` ->
+    // real supervised `channels.proactive_outbox` automatically closes the live turn over UDS!
     let finish_reason = "CI 已恢复绿灯：已修复参数传递回归并补齐回归单测。";
-    e.finish_item_via_http(&item_id, finish_reason).await;
+    e.finish_item_via_http(&escalated_item_id, finish_reason)
+        .await;
 
     eventually_sync(
-        "real Hub channels.trigger_report closes open Bot live turn over UDS",
+        "real Hub channels.proactive_outbox closes open Bot live turn over UDS",
         || {
             e.bot_fake
-                .live_turn(&turn_id)
+                .live_turn(&escalated_turn_id)
                 .and_then(|t| t.terminal_status)
                 .is_some()
         },
     )
     .await;
 
-    let closed_turn = e.bot_fake.live_turn(&turn_id).expect("closed turn");
+    let closed_turn = e
+        .bot_fake
+        .live_turn(&escalated_turn_id)
+        .expect("closed escalated turn");
     assert_eq!(
         closed_turn.terminal_status,
         Some(TurnTerminalStatus::Completed)
@@ -745,23 +1050,24 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
     );
     assert!(
         e.bot_fake
-            .stored_message(&trigger_loc)
-            .expect("trigger stored")
+            .stored_message(&item_trigger_loc)
+            .expect("item trigger stored")
             .reactions
             .is_empty(),
         "normal Bot live card close must still add zero reactions"
     );
 
-    eventually_sync("binding marked terminal_delivered=true", || {
+    eventually_sync("escalated binding marked terminal_delivered=true", || {
         e.store
-            .read(|r| bindings_repo::get(r, &e.ws, &item_id))
+            .read(|r| bindings_repo::get(r, &e.ws, &escalated_item_id))
             .ok()
             .flatten()
             .is_some_and(|b| b.terminal_delivered && !b.active)
     })
     .await;
 
-    // 4. Long answer (> 6000 chars) over UDS produces continuation chunks & persists all in SQLite.
+    // ── 1C: Long answer continuation (> 6000 chars) + card-open failure fallback ──
+    let requester = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
     let long_turn = TurnId::new("e2e_turn_long_answer");
     e.channels
         .live_turns()
@@ -777,8 +1083,8 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
                 remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
                 space_kind: SpaceKind::Group,
                 existing_thread_id: Some(ThreadId::new("th_native_long")),
-                trigger_locator: Some(trigger_loc.clone()),
-                trigger_message_id: Some(trigger_cm_id.clone()),
+                trigger_locator: Some(inline_trigger_loc.clone()),
+                trigger_message_id: Some(inline_cm_id.clone()),
                 sender_account_id: None,
                 requester: requester.clone(),
                 owner_principal_ids: vec![],
@@ -832,7 +1138,7 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         !closed_long.continuation_locators.is_empty(),
         "long answer must emit continuation messages over UDS"
     );
-    let primary_ext = closed_long
+    let long_primary_ext = closed_long
         .primary_locator
         .as_ref()
         .and_then(|l| l.platform_id.as_ref())
@@ -840,7 +1146,7 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         .expect("long primary platform_id");
     let primary_row = e
         .store
-        .read(|r| dialogue::by_external(r, &space_id, primary_ext))
+        .read(|r| dialogue::by_external(r, &space_id, long_primary_ext))
         .expect("query primary row")
         .expect("persisted primary chan_message");
     let v2_map = e
@@ -849,7 +1155,7 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         .expect("load v2 content");
     assert!(v2_map.contains_key(&primary_row.id));
 
-    // 5. Card-open failure -> degrades cleanly to plain-text + fallback Ack/Done reactions over UDS.
+    // Card-open failure -> degrades cleanly to plain-text + fallback Ack -> replaced by Done (S7).
     let fb_trigger_loc = e.bot_fake.inject_message(
         DEFAULT_GROUP_SPACE,
         requester.clone(),
@@ -876,7 +1182,7 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
                 space_kind: SpaceKind::Group,
                 existing_thread_id: None,
                 trigger_locator: Some(fb_trigger_loc.clone()),
-                trigger_message_id: Some(trigger_cm_id.clone()),
+                trigger_message_id: Some(inline_cm_id),
                 sender_account_id: None,
                 requester,
                 owner_principal_ids: vec![],
@@ -894,8 +1200,9 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         .bot_fake
         .stored_message(&fb_trigger_loc)
         .expect("fallback trigger stored");
-    assert!(
-        !fb_after_open.reactions.is_empty(),
+    assert_eq!(
+        fb_after_open.reactions.len(),
+        1,
         "card-open failure must add fallback Ack reaction"
     );
 
@@ -924,13 +1231,18 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         .bot_fake
         .stored_message(&fb_trigger_loc)
         .expect("fallback trigger after close");
-    assert!(
-        fb_after_close.reactions.len() >= 2,
-        "degraded turn close must add fallback Done reaction"
+    assert_eq!(
+        fb_after_close.reactions.len(),
+        1,
+        "degraded turn close must replace Ack with Done (no stale Ack)"
+    );
+    assert_eq!(
+        fb_after_close.reactions[0].2,
+        EmojiRef::unicode(SemanticReaction::Done.default_unicode())
     );
     e.bot_fake.set_fail_live_turn_cards(false);
 
-    // 6. Verify real Hub Prometheus boundary metrics were recorded across wire + channel layers.
+    // Verify real Hub Prometheus boundary metrics were recorded across wire + router + live_turn layers.
     let prom = steve_hub::metrics::render().expect("Prometheus metrics installed");
     assert!(
         prom.contains("steve_plugin_calls_total") && prom.contains("fake_bot_e2e"),
@@ -948,19 +1260,34 @@ async fn e2e_bot_live_turn_http_finish_long_continuation_and_card_fallback_over_
         prom.contains("steve_channel_live_turn_events_total"),
         "missing steve_channel_live_turn_events_total metric"
     );
+    assert!(
+        prom.contains("steve_channel_v2_turn_router_events_total"),
+        "missing steve_channel_v2_turn_router_events_total metric"
+    );
     eprintln!(
-        "[e2e] Scenario 1 PASS: Bot live turn + HTTP finish + continuation + fallback + metrics"
+        "[e2e] Scenario 1 PASS: real inbound_v2 -> steve-core -> conv_deliver + Bus v2_turn_router + HTTP finish + continuation + fallback + metrics"
     );
 }
 
-/// Scenario 2: Bot fail-closed interactive callbacks over REAL UDS `changes.batch` stream:
-/// - Wrong actor, wrong space, wrong card message ID all rejected fail-closed with `interactions.ack`;
-/// - Authorized approval settles in place over UDS `turns.settle_approval`;
-/// - Hub Web bidirectional settle pushes `turns.settle_input` over UDS;
-/// - Authorized `TurnStop` cancels active turn AND cascade-settles pending approval as `Cancelled`;
-/// - Graceful shutdown `shutdown_terminalize_all` flips active Bot card to `Cancelled` over UDS.
+/// Scenario 2: Bidirectional Hub <-> IM Decisions, fail-closed UDS callbacks through REAL
+/// `inbound_v2::handle_envelope`, `TurnStop` cascade, and REAL `CoreDomain::shutdown()` (B2 + B10):
+/// - 2A: Real Hub `Decision(approve/tool_call)` -> `WorkEvent::Decision` -> real supervised
+///   `channels.proactive_outbox` automatically pushes `turns.prompt_approval` over UDS;
+/// - 2B: Wrong actor, wrong space, wrong card locator over real UDS `changes.batch` -> REAL
+///   `inbound_v2::handle_envelope` rejects fail-closed while Hub `Decision` remains `Open`;
+/// - 2C: Authorized `ApprovalDecide(AllowOnce)` from linked owner over real UDS `changes.batch`
+///   -> REAL `inbound_v2::handle_envelope` settles BOTH IM card (`Approved`) AND Hub `Decision`
+///   in SQLite (`DecisionStatus::Resolved`, `choice == "a"`);
+/// - 2D: Real Hub `Decision(ask/question)` -> `channels.proactive_outbox` pushes `turns.prompt_input`
+///   over UDS -> REAL Hub HTTP `POST /api/decisions/{id}` -> `WorkEvent::Decision` ->
+///   `channels.proactive_outbox` automatically settles IM card (`turns.settle_input(Submitted)`);
+/// - 2E: Authorized `TurnStop` over real UDS `changes.batch` -> REAL `inbound_v2::handle_envelope`
+///   cancels turn token, closes card (`Cancelled`), and cascade-cancels pending approval;
+/// - 2F (B10): REAL `e.domain.shutdown().await` terminalizes remaining active Bot turn over UDS
+///   BEFORE connection lifecycles, jobs, or plugin processes shut down!
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_over_uds() {
+async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub_shutdown_over_uds()
+{
     let e = IsolatedHubEnv::start().await;
     let now = e.channels.now();
 
@@ -973,12 +1300,36 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         None,
         now,
     );
+    let item_id = e.create_active_item("部署新版本", "执行生产滚动发布");
+    e.store
+        .write(|w| {
+            bindings_repo::bind(
+                w,
+                &BindTaskChannel {
+                    task_id: &item_id,
+                    workspace_id: &e.ws,
+                    connection_id: &e.bot_conn_id,
+                    space_id: &space_id,
+                    thread_key: None,
+                    root_message_id: Some(&trigger_cm_id),
+                    status_message_id: None,
+                    reporting_mode: TaskReportingMode::LiveTurn,
+                    requester_principal_id: Some(DEFAULT_PEER_ID),
+                    requester_name: Some("Ada"),
+                    now_ms: now,
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .expect("bind item for decision flow");
+
     let bound = e
         .channels
         .drivers()
         .get(&e.bot_conn_id)
         .expect("bot wire driver");
     let requester = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
+    let owner = PrincipalRef::human(DEFAULT_OWNER_ID, "Owner");
 
     // Subscribe to real UDS `changes.batch` push stream from the fake plugin server.
     let (sub, mut inbound_rx) = e
@@ -989,7 +1340,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         .await
         .expect("subscribe over UDS");
 
-    // Open active turn + send approval prompt + send human-input prompt over UDS.
+    // Open active turn bound to `item_id`.
     let turn_id = TurnId::new("e2e_turn_interactive");
     e.channels
         .live_turns()
@@ -1010,7 +1361,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
                 sender_account_id: None,
                 requester: requester.clone(),
                 owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
-                task_id: None,
+                task_id: Some(item_id.clone()),
                 placement: BotPlacementPolicy::default(),
                 can_stop: true,
                 locale: Some("zh-CN".to_owned()),
@@ -1020,78 +1371,41 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         .await
         .expect("open interactive turn");
 
-    let approval_req_id = PromptRequestId::new("req_appr_e2e_1");
-    let approval_rcpt = e
-        .channels
-        .live_turns()
-        .send_approval_prompt(
-            &bound,
-            SendApprovalParams {
-                request_id: approval_req_id.clone(),
-                idempotency_key: IdempotencyKey::new("e2e-appr-1"),
-                decision_id: Some("dec_e2e_1".into()),
-                turn_id: Some(turn_id.clone()),
-                workspace_id: e.ws.clone(),
-                connection_id: e.bot_conn_id.clone(),
-                hub_space_id: space_id.clone(),
-                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
-                requester: requester.clone(),
-                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
-                tool_name: "deploy_prod".into(),
-                reason: "发布新镜像".into(),
-                rule_note: None,
-                locale: Some("zh-CN".to_owned()),
-            },
-        )
-        .await
-        .expect("send approval over UDS");
+    // ── 2A: Create REAL Hub approval Decision -> real supervised `channels.proactive_outbox` sends UDS card ──
+    let apr_dec = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: e.ws.clone(),
+            kind: "approve".to_owned(),
+            subject_type: "action".to_owned(),
+            subject_id: "deploy_prod".to_owned(),
+            item_id: Some(item_id.clone()),
+            session_id: None,
+            question: "允许发布新镜像到生产环境？".to_owned(),
+            question_template: None,
+            draft: None,
+            options: Some(vec!["yes".to_owned(), "no".to_owned()]),
+            requested_by: e.bot_id.clone(),
+            source: None,
+            wait: None,
+        })
+        .expect("create real approval decision")
+        .expect("approval decision row");
+    let approval_req_id = PromptRequestId::new(format!("apr_{}", apr_dec.id));
+    eventually_sync(
+        "real channels.proactive_outbox pushes approval card over UDS",
+        || e.bot_fake.approval_prompt(&approval_req_id).is_some(),
+    )
+    .await;
+    let approval_locator = e
+        .bot_fake
+        .approval_prompt(&approval_req_id)
+        .expect("approval stored")
+        .receipt
+        .locator;
 
-    let input_req_id = PromptRequestId::new("req_input_e2e_1");
-    e.channels
-        .live_turns()
-        .send_human_input_prompt(
-            &bound,
-            SendHumanInputParams {
-                request_id: input_req_id.clone(),
-                idempotency_key: IdempotencyKey::new("e2e-input-1"),
-                decision_id: Some("dec_input_1".into()),
-                turn_id: Some(turn_id.clone()),
-                workspace_id: e.ws.clone(),
-                connection_id: e.bot_conn_id.clone(),
-                hub_space_id: space_id.clone(),
-                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
-                requester: requester.clone(),
-                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
-                title: Some("选择发布窗口".into()),
-                questions: vec![HumanInputQuestion {
-                    id: "window".into(),
-                    prompt: "请选择发布时段".into(),
-                    options: vec![
-                        HumanInputOption {
-                            value: "now".into(),
-                            label: "立即".into(),
-                            description: Some("立刻滚动发布".into()),
-                        },
-                        HumanInputOption {
-                            value: "night".into(),
-                            label: "晚间".into(),
-                            description: Some("低峰期发布".into()),
-                        },
-                    ],
-                    multi_select: false,
-                    allow_free_text: false,
-                    required: true,
-                }],
-                timeout_secs: DEFAULT_HUMAN_INPUT_TIMEOUT_SECS,
-                locale: Some("zh-CN".to_owned()),
-            },
-            now,
-        )
-        .await
-        .expect("send human input over UDS");
-
-    // 1. Fail-closed tampered callbacks injected from plugin server over real UDS wire:
-    //    (a) wrong actor, (b) wrong space, (c) forged message locator.
+    // ── 2B: Fail-closed tampered UDS callbacks fed into REAL `inbound_v2::handle_envelope` ──
     let (apr_action_id, apr_values) = InteractionAction::ApprovalDecide {
         request_id: approval_req_id.clone(),
         decision: ApprovalDecisionKind::AllowOnce,
@@ -1103,21 +1417,21 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
             "ix_wrong_actor",
             PrincipalRef::human("u_intruder", "Intruder"),
             RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-            approval_rcpt.locator.clone(),
+            approval_locator.clone(),
             "actor_mismatch",
             NoticeCode::ActionUnauthorized,
         ),
         (
             "ix_wrong_space",
-            requester.clone(),
+            owner.clone(),
             RemoteSpaceId::new("oc_wrong_space"),
-            approval_rcpt.locator.clone(),
+            approval_locator.clone(),
             "space_mismatch",
             NoticeCode::ActionUnauthorized,
         ),
         (
             "ix_wrong_msg",
-            requester.clone(),
+            owner.clone(),
             RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
             MessageLocator::both(DEFAULT_GROUP_SPACE, "src_forged", "om_forged_card"),
             "message_mismatch",
@@ -1135,19 +1449,19 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
             action_id: apr_action_id.clone(),
             values: apr_values.clone(),
         });
-        let ev = recv_uds_interaction(&mut inbound_rx, &e.bot_wire, &sub.subscription).await;
-        let outcome = e
-            .channels
-            .live_turns()
-            .handle_interaction_event(&bound, &ev, now + 10)
+        let env = recv_uds_envelope(&mut inbound_rx, &e.bot_wire, &sub.subscription, |p| {
+            matches!(p, InboundEvent::InteractionTriggered(_))
+        })
+        .await;
+        let outcome = inbound_v2::handle_envelope(&e.channels, &e.ws, &bound, env)
             .await
             .expect("handle forged interaction");
         assert_eq!(
             outcome,
-            HandledInteraction::Rejected {
+            InboundV2Outcome::InteractionHandled(HandledInteraction::Rejected {
                 reason: expected_reason,
                 code: expected_code,
-            }
+            })
         );
     }
     assert!(
@@ -1158,33 +1472,43 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
             .is_none(),
         "forged callbacks must never settle the approval card"
     );
+    assert_eq!(
+        e.store
+            .decisions()
+            .get(&apr_dec.id)
+            .expect("read decision")
+            .expect("decision exists")
+            .status,
+        DecisionStatus::Open,
+        "forged callbacks must leave Hub Decision Open"
+    );
 
-    // 2. Authorized approval callback over real UDS wire settles card in place.
+    // ── 2C: Authorized IM approval over UDS -> REAL `inbound_v2` settles IM card AND Hub Decision ──
     e.bot_fake.inject_interaction(InteractionEvent {
         interaction_id: InteractionId::new("ix_auth_allow"),
         deadline_ms: 2_500,
         space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
         thread_id: None,
-        target: approval_rcpt.locator.clone(),
-        actor: requester.clone(),
+        target: approval_locator,
+        actor: owner.clone(),
         action_id: apr_action_id,
         values: apr_values,
     });
-    let auth_ev = recv_uds_interaction(&mut inbound_rx, &e.bot_wire, &sub.subscription).await;
-    let auth_out = e
-        .channels
-        .live_turns()
-        .handle_interaction_event(&bound, &auth_ev, now + 20)
+    let auth_env = recv_uds_envelope(&mut inbound_rx, &e.bot_wire, &sub.subscription, |p| {
+        matches!(p, InboundEvent::InteractionTriggered(_))
+    })
+    .await;
+    let auth_out = inbound_v2::handle_envelope(&e.channels, &e.ws, &bound, auth_env)
         .await
         .expect("handle authorized approval");
     assert_eq!(
         auth_out,
-        HandledInteraction::ApprovalDecided {
+        InboundV2Outcome::InteractionHandled(HandledInteraction::ApprovalDecided {
             request_id: approval_req_id.clone(),
-            decision_id: Some("dec_e2e_1".into()),
+            decision_id: Some(apr_dec.id.clone()),
             turn_id: Some(turn_id.clone()),
             decision: ApprovalDecisionKind::AllowOnce,
-        }
+        })
     );
     assert_eq!(
         e.bot_fake
@@ -1192,23 +1516,73 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
             .and_then(|p| p.outcome),
         Some(ApprovalOutcome::Approved)
     );
-
-    // 3. Hub Web bidirectional settle -> pushes `turns.settle_input` over UDS to IM card.
-    let settled_from_web = e
-        .channels
-        .live_turns()
-        .settle_human_input_from_hub(&bound, "dec_input_1", HumanInputOutcome::Submitted)
-        .await
-        .expect("settle human input from Hub Web");
-    assert!(settled_from_web.is_some());
+    let settled_dec = e
+        .store
+        .decisions()
+        .get(&apr_dec.id)
+        .expect("read settled decision")
+        .expect("decision exists");
     assert_eq!(
-        e.bot_fake
-            .human_input_prompt(&input_req_id)
-            .and_then(|p| p.outcome),
-        Some(HumanInputOutcome::Submitted)
+        settled_dec.status,
+        DecisionStatus::Resolved,
+        "IM approval callback must settle real Hub Decision via CoreThread::resolve_decision"
+    );
+    assert_eq!(
+        settled_dec.result["approved"],
+        json!(true),
+        "expected approved=true in Hub Decision result: {:?}",
+        settled_dec.result
     );
 
-    // 4. TurnStop over UDS cancels turn token AND cascade-settles pending approval as Cancelled.
+    // ── 2D: Real Hub `ask` Decision -> UDS prompt_input -> REAL HTTP settle -> UDS settle_input ──
+    let ask_dec = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: e.ws.clone(),
+            kind: "ask".to_owned(),
+            subject_type: "question".to_owned(),
+            subject_id: "release_window".to_owned(),
+            item_id: Some(item_id),
+            session_id: None,
+            question: "请选择发布时段".to_owned(),
+            question_template: None,
+            draft: None,
+            options: Some(vec!["now".to_owned(), "night".to_owned()]),
+            requested_by: e.bot_id.clone(),
+            source: None,
+            wait: None,
+        })
+        .expect("create real human-input decision")
+        .expect("ask decision row");
+    let input_req_id = PromptRequestId::new(format!("ask_{}", ask_dec.id));
+    eventually_sync(
+        "real channels.proactive_outbox pushes human-input card over UDS",
+        || e.bot_fake.human_input_prompt(&input_req_id).is_some(),
+    )
+    .await;
+
+    let (st_res, res_body) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", ask_dec.id),
+            Some(json!({"choice": "now", "text": "立即滚动发布"})),
+        )
+        .await;
+    assert_eq!(st_res, 200, "POST /api/decisions/{{id}} failed: {res_body}");
+
+    eventually_sync(
+        "real Hub HTTP decision resolution settles IM human-input card over UDS",
+        || {
+            e.bot_fake
+                .human_input_prompt(&input_req_id)
+                .and_then(|p| p.outcome)
+                == Some(HumanInputOutcome::Submitted)
+        },
+    )
+    .await;
+
+    // ── 2E: TurnStop over UDS -> REAL `inbound_v2` cancels turn, closes card, & cascades approval ──
     let turn_stop_id = TurnId::new("e2e_turn_stop_cascade");
     let stop_handle = e
         .channels
@@ -1226,7 +1600,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
                 space_kind: SpaceKind::Group,
                 existing_thread_id: None,
                 trigger_locator: None,
-                trigger_message_id: Some(trigger_cm_id.clone()),
+                trigger_message_id: Some(trigger_cm_id),
                 sender_account_id: None,
                 requester: requester.clone(),
                 owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
@@ -1250,6 +1624,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         .live_turns()
         .send_approval_prompt(
             &bound,
+            Some(&e.store),
             SendApprovalParams {
                 request_id: cascade_req.clone(),
                 idempotency_key: IdempotencyKey::new("e2e-appr-cascade"),
@@ -1257,7 +1632,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
                 turn_id: Some(turn_stop_id.clone()),
                 workspace_id: e.ws.clone(),
                 connection_id: e.bot_conn_id.clone(),
-                hub_space_id: space_id.clone(),
+                hub_space_id: space_id,
                 target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
                 requester,
                 owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
@@ -1266,6 +1641,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
                 rule_note: None,
                 locale: Some("zh-CN".to_owned()),
             },
+            now + 45,
         )
         .await
         .expect("send cascading approval");
@@ -1281,25 +1657,32 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
         thread_id: None,
         target: stop_card_loc,
-        actor: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        actor: owner,
         action_id: stop_action_id,
         values: stop_values,
     });
-    let stop_ev = recv_uds_interaction(&mut inbound_rx, &e.bot_wire, &sub.subscription).await;
-    let stop_out = e
-        .channels
-        .live_turns()
-        .handle_interaction_event(&bound, &stop_ev, now + 50)
+    let stop_env = recv_uds_envelope(&mut inbound_rx, &e.bot_wire, &sub.subscription, |p| {
+        matches!(p, InboundEvent::InteractionTriggered(_))
+    })
+    .await;
+    let stop_out = inbound_v2::handle_envelope(&e.channels, &e.ws, &bound, stop_env)
         .await
         .expect("handle TurnStop");
     assert!(matches!(
         stop_out,
-        HandledInteraction::TurnStopped {
+        InboundV2Outcome::InteractionHandled(HandledInteraction::TurnStopped {
             already_stopping: false,
             ..
-        }
+        })
     ));
     assert!(stop_cancel.is_cancelled());
+    assert_eq!(
+        e.bot_fake
+            .live_turn(&turn_stop_id)
+            .and_then(|t| t.terminal_status),
+        Some(TurnTerminalStatus::Cancelled),
+        "TurnStop must close live card immediately as Cancelled"
+    );
     assert_eq!(
         e.bot_fake
             .approval_prompt(&cascade_req)
@@ -1308,18 +1691,21 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         "TurnStop must cascade-cancel pending approval over UDS"
     );
 
-    // 5. Graceful shutdown terminalizes any remaining active Bot turn to Cancelled over UDS.
-    let closed_count = e
-        .channels
-        .live_turns()
-        .shutdown_terminalize_all(e.channels.drivers(), Some(&e.store), now + 60)
-        .await;
-    assert!(closed_count >= 1);
+    // ── 2F (B10): REAL `CoreDomain::shutdown()` terminalizes remaining active Bot turn over UDS ──
+    assert!(
+        e.bot_fake
+            .live_turn(&turn_id)
+            .and_then(|t| t.terminal_status)
+            .is_none(),
+        "turn_id must still be open before Hub shutdown"
+    );
+    e.domain.shutdown().await;
     assert_eq!(
         e.bot_fake
             .live_turn(&turn_id)
             .and_then(|t| t.terminal_status),
-        Some(TurnTerminalStatus::Cancelled)
+        Some(TurnTerminalStatus::Cancelled),
+        "CoreDomain::shutdown() must terminalize active Bot live turns BEFORE closing plugins/drivers"
     );
 
     let prom = steve_hub::metrics::render().expect("Prometheus metrics installed");
@@ -1327,8 +1713,12 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
         prom.contains("steve_channel_interaction_total"),
         "missing steve_channel_interaction_total metric"
     );
+    assert!(
+        prom.contains("steve_channel_v2_decision_sync_total"),
+        "missing steve_channel_v2_decision_sync_total metric"
+    );
     eprintln!(
-        "[e2e] Scenario 2 PASS: fail-closed UDS callbacks + Web settle + TurnStop cascade + shutdown terminalize"
+        "[e2e] Scenario 2 PASS: bidirectional Hub<->IM decisions + fail-closed UDS callbacks + TurnStop cascade + real CoreDomain::shutdown"
     );
 }
 
@@ -1336,7 +1726,7 @@ async fn e2e_bot_fail_closed_interactions_stop_cascade_web_settle_and_shutdown_o
 /// - Work item bound to a Bot space (no open live turn);
 /// - First UDS `turns.notify` fails with transient `RateLimited { retry_after_ms: 80 }`;
 /// - Real Hub HTTP `POST /api/items/{id}/lifecycle` (`finish`) -> real `Bus` `WorkEvent::Item` ->
-///   real `channels.trigger_report` admits target-locked outbox row -> hits transient fault ->
+///   real supervised `channels.proactive_outbox` admits target-locked outbox row -> hits transient fault ->
 ///   automatic exponential backoff retry succeeds over UDS -> single `Completion` delivered,
 ///   `chan_messages` persisted, binding deactivated, zero duplicates.
 #[tokio::test(flavor = "multi_thread")]
@@ -1447,11 +1837,15 @@ async fn e2e_bot_proactive_outbox_rate_limit_retry_and_http_finish_over_uds() {
 }
 
 /// Scenario 4: DelegatedUser (`Mode::Own` / 托管号) same-thread key-node append full lifecycle
-/// over REAL UDS `delegated.sock` + REAL Hub HTTP `finish`:
-/// - 4A: Exact owner-screenshot 3-message Chinese flow (`🤖 收到，开始处理：...` + `Ack` ->
-///   single-sentence milestone + 15s throttle/dedup -> real HTTP `POST /api/items/{id}/lifecycle`
-///   `finish` triggers `channels.trigger_report` to auto-deliver final multi-paragraph plain text
-///   with `🤖 ` + `@发起人` `InlineNode::Mention` + `Done` reaction + zero cards + zero English);
+/// over REAL UDS `delegated.sock` + REAL Hub production workers:
+/// - 4A: Driven 100% through real production paths:
+///   (1) real `WorkEvent::Message` -> `channels.conv_said` -> `conv_deliver` -> `bind_channel_task_for_item`
+///       -> immediate handoff (`🤖 收到，开始处理：...` + `Ack` reaction);
+///   (2) real `store.items().update(plan)` -> `WorkEvent::Item` -> supervised `channels.proactive_outbox`
+///       -> `thread_appends.handle_item_event` -> single-sentence milestone + 15s cooldown suppression;
+///   (3) real HTTP `POST /api/items/{id}/lifecycle` (`finish`) -> `channels.proactive_outbox` ->
+///       final multi-paragraph plain text with `🤖 ` + `@发起人` `InlineNode::Mention` + `Done`
+///       replacing `Ack` (1 reaction total) + zero cards + zero English;
 /// - 4B: `[AI]` toggle OFF + strict English thread + >4000-char code-fence safe chunking `(k/N)`;
 /// - 4C: Withdrawn root (`MessageNotFound`) fail-closed deactivation with zero `MainTimeline` leak;
 /// - Real Prometheus `steve_channel_thread_append_*` metrics verified.
@@ -1470,87 +1864,127 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
         Some(ThreadId::new("th_owner_example")),
         None,
     );
-    let trigger_ext = trigger_loc
-        .platform_id
-        .as_ref()
-        .expect("trigger platform_id")
-        .as_str()
-        .to_owned();
-    let (space_id, trigger_cm_id) = e.seed_space_and_trigger(
+    let space_id = e.seed_space(
         &e.delegated_conn_id,
         DEFAULT_GROUP_SPACE,
         "E2E Delegated Release Ops",
-        &trigger_ext,
-        "排查发布流水线为什么没有在 13:37 触发自动构建",
         Some(true),
         now,
     );
-
-    let item_zh = e.create_active_item("排查自动发布未触发", "定位触发条件并验证发布");
     let bound = e
         .channels
         .drivers()
         .get(&e.delegated_conn_id)
         .expect("delegated wire driver");
 
-    // 4A.1 Immediate handoff (`🤖 收到，开始处理：...` + Ack reaction) over UDS.
-    let start_out = e
-        .channels
-        .thread_appends()
-        .start_bound_task(
-            &e.store,
-            &bound,
-            ThreadAppendStartParams {
-                workspace_id: e.ws.clone(),
-                task_id: item_zh.clone(),
-                connection_id: e.delegated_conn_id.clone(),
-                hub_space_id: space_id.clone(),
-                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
-                space_kind: SpaceKind::Group,
-                existing_thread_id: Some(ThreadId::new("th_owner_example")),
-                trigger_locator: Some(trigger_loc.clone()),
-                trigger_message_id: Some(trigger_cm_id.clone()),
-                sender_account_id: None,
-                requester: requester.clone(),
-                trigger_text: "排查发布流水线为什么没有在 13:37 触发自动构建".into(),
-                locale: None,
-                show_ai_mark: None,
-                idempotency_key: None,
-            },
-            ThreadAppendPolicy::default(),
-            now,
-        )
-        .await
-        .expect("delegated start handoff over UDS");
-    assert!(matches!(
-        start_out,
-        ThreadAppendOutcome::Sent { chunks_sent: 1, .. }
-    ));
+    // Ingest the inbound peer message through REAL `inbound_v2::handle_envelope` so sender party,
+    // handle, and `thread_key` are persisted identically to production.
+    let trigger_cm_id = match inbound_v2::handle_envelope(
+        &e.channels,
+        &e.ws,
+        &bound,
+        InboundEnvelope {
+            event_id: steve_channel_api::EventId::new("ev_delegated_4a_trigger"),
+            cursor: None,
+            occurred_at: steve_channel_api::TimestampMs::new(now),
+            time_precision_ms: 1,
+            received_at: steve_channel_api::TimestampMs::new(now),
+            payload: InboundEvent::MessageCreated(steve_channel_api::MessageCreatedEvent {
+                locator: trigger_loc.clone(),
+                thread_id: Some(ThreadId::new("th_owner_example")),
+                root_locator: None,
+                reply_to: None,
+                sender: requester.clone(),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("排查发布流水线为什么没有在 13:37 触发自动构建"),
+                created_at: steve_channel_api::TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: true,
+                is_backfill: false,
+                deleted: None,
+                reactions: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .expect("ingest delegated 4A trigger")
+    {
+        InboundV2Outcome::StoredMessage { message_id, .. } => message_id,
+        other => panic!("expected StoredMessage, got {other:?}"),
+    };
 
-    // 4A.2 Mid-flight milestone + 15s cooldown suppression over UDS.
-    let ms_ok = e
-        .channels
-        .thread_appends()
-        .append_node(
-            &e.store,
-            &bound,
+    let item_zh = e.create_active_item("排查自动发布未触发", "定位触发条件并验证发布");
+
+    // 4A.1 Real `WorkEvent::Message` -> `channels.conv_said` -> `conv_deliver` ->
+    //      `bind_channel_task_for_item` -> `thread_appends.start_bound_task` over UDS!
+    let chan_conv = conv_space(&space_id);
+    let origin_id = e
+        .store
+        .messages()
+        .add(
             &e.ws,
-            &item_zh,
-            ThreadAppendNode::Milestone {
-                text: "修复已推送，接下来等 13:37 的自动发布跑完确认。".into(),
-                idempotency_key: Some("e2e-ms-1".into()),
-            },
+            "me",
+            "排查发布流水线为什么没有在 13:37 触发自动构建",
             None,
-            ThreadAppendPolicy::default(),
-            now + 20_000,
+            &json!({
+                "chan": {
+                    "message": trigger_cm_id,
+                    "space": space_id,
+                    "connection": e.delegated_conn_id,
+                    "mode": "self",
+                    "command": true,
+                }
+            }),
+            &chan_conv,
         )
+        .expect("insert origin conversation turn");
+    let receipt_id = e
+        .store
+        .messages()
+        .add(
+            &e.ws,
+            "steve",
+            &format!("收到，已记为 {item_zh}"),
+            Some(&item_zh),
+            &json!({"origin": origin_id}),
+            &chan_conv,
+        )
+        .expect("insert steve item receipt");
+    e.channels
+        .conv_deliver(&e.ws, &receipt_id)
         .await
-        .expect("milestone 1 over UDS");
-    assert!(matches!(
-        ms_ok,
-        ThreadAppendOutcome::Sent { chunks_sent: 1, .. }
-    ));
+        .expect("real conv_deliver triggers DelegatedUser handoff over UDS");
 
+    assert_eq!(
+        e.delegated_fake.sent_messages().len(),
+        1,
+        "real conv_deliver must deliver DelegatedUser handoff over UDS"
+    );
+
+    // 4A.2 Real `store.items().update(plan)` -> `WorkEvent::Item` -> supervised
+    //      `channels.proactive_outbox` -> `thread_appends.handle_item_event` Milestone over UDS!
+    e.store
+        .items()
+        .patch(
+            &item_zh,
+            &ItemPatch {
+                plan: Some(vec![PlanStep {
+                    step: "修复已推送，接下来等 13:37 的自动发布跑完确认。".into(),
+                    done: true,
+                    left: false,
+                }]),
+                ..ItemPatch::default()
+            },
+        )
+        .expect("update item plan for milestone");
+
+    eventually_sync(
+        "real channels.proactive_outbox delivers DelegatedUser plan milestone over UDS",
+        || e.delegated_fake.sent_messages().len() == 2,
+    )
+    .await;
+
+    // Immediate second milestone within 15s cooldown is suppressed deterministically.
     let ms_throttled = e
         .channels
         .thread_appends()
@@ -1565,14 +1999,14 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
             },
             None,
             ThreadAppendPolicy::default(),
-            now + 25_000,
+            e.channels.now(),
         )
         .await
         .expect("milestone cooldown check");
     assert_eq!(ms_throttled, ThreadAppendOutcome::SkippedCooldown);
 
-    // 4A.3 Finish via REAL Hub HTTP API -> Bus WorkEvent::Item -> real `channels.trigger_report`
-    //      automatically appends final `@发起人` multi-paragraph plain text in the SAME thread!
+    // 4A.3 Finish via REAL Hub HTTP API -> Bus `WorkEvent::Item` -> real supervised
+    //      `channels.proactive_outbox` automatically appends final `@发起人` plain text!
     let final_sections = TerminalSummarySections {
         result: "13:37 的自动发布已经成功跑完并上线。",
         cause: Some("发布过滤条件漏配了标签前缀，导致定时任务直接跳过。"),
@@ -1583,7 +2017,7 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
     e.finish_item_via_http(&item_zh, &rendered_zh).await;
 
     eventually_sync(
-        "real Hub channels.trigger_report delivers final delegated @requester summary over UDS",
+        "real Hub channels.proactive_outbox delivers final delegated @requester summary over UDS",
         || e.delegated_fake.sent_messages().len() == 3,
     )
     .await;
@@ -1653,11 +2087,15 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
     );
 
     eventually_sync(
-        "delegated trigger receives both Ack and Done reactions over UDS",
+        "delegated trigger replaces Ack with Done reaction over UDS",
         || {
             e.delegated_fake
                 .stored_message(&trigger_loc)
-                .is_some_and(|m| m.reactions.len() >= 2)
+                .is_some_and(|m| {
+                    m.reactions.len() == 1
+                        && m.reactions[0].2
+                            == EmojiRef::unicode(SemanticReaction::Done.default_unicode())
+                })
         },
     )
     .await;
@@ -1886,7 +2324,7 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
         "missing steve_channel_thread_append_chunks_total metric"
     );
     eprintln!(
-        "[e2e] Scenario 4 PASS: DelegatedUser owner example + HTTP finish + ai_mark=false + EN chunking + withdrawn root + metrics"
+        "[e2e] Scenario 4 PASS: DelegatedUser real conv_deliver + plan milestone + HTTP finish + ai_mark=false + EN chunking + withdrawn root + metrics"
     );
 }
 
@@ -2176,5 +2614,220 @@ exec cat >/dev/null
     .await;
     eprintln!(
         "[e2e] Scenario 5 PASS: Store v2 install -> STEVE_PLUGIN_SOCK UDS -> ExtWsHook -> org/directory sync -> inbound + SMV2 avatar -> revoke & cleanup"
+    );
+}
+
+/// Scenario 6 (Runtime B10): Fail-closed `protocol: 1` rejection across `rollback`, `connect`, and
+/// startup/periodic `reconcile` so legacy provider plugins can never be resurrected from disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario6_b10_plugins_reject_unsupported_protocol_on_connect_rollback_and_reconcile() {
+    use sha2::Digest;
+
+    let e = IsolatedHubEnv::start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+
+    let (s, plugins_view) = e.call("GET", "/api/plugins", None).await;
+    assert_eq!(s, 200, "{plugins_view}");
+    let target = plugins_view["target"]
+        .as_str()
+        .expect("build target")
+        .to_owned();
+
+    let lib = e._home.path().join("v2gate");
+    std::fs::create_dir_all(&lib).expect("create v2gate");
+    let script = br#"#!/bin/sh
+printf '%s' "$STEVE_PLUGIN_SOCK" > sock.txt
+exec cat >/dev/null
+"#;
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(script.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    tar.append_data(&mut header, "bin/v2gate", &script[..])
+        .expect("tar v2gate");
+    let archive = tar.into_inner().expect("tar finish").finish().expect("gz");
+    std::fs::write(lib.join("v2gate.tar.gz"), &archive).expect("write archive");
+    let sha = hex::encode(sha2::Sha256::digest(&archive));
+    let mut artifacts = serde_json::Map::new();
+    artifacts.insert(target, json!({"url": "v2gate.tar.gz", "sha256": sha}));
+
+    // Publish 0.1.0 first, install it, then publish 0.2.0 and upgrade so `installed.json` has
+    // both `current` (0.2.0) and locally cached `previous` (0.1.0).
+    let make_index = |latest: &str, versions: Value| {
+        json!({
+            "store": 2,
+            "name": "Protocol Gate Store",
+            "plugins": [{
+                "id": "v2gate",
+                "kind": "provider",
+                "platform": "example",
+                "platform_name": {"en": "Example", "zh-CN": "示例"},
+                "identities": ["bot"],
+                "name": "V2 Gate",
+                "summary": "Protocol gate test plugin",
+                "capabilities": [{"id": "im.receive", "risk": "read"}],
+                "latest": latest,
+                "versions": versions,
+            }]
+        })
+    };
+    let ver_entry = |v: &str| {
+        json!({
+            "version": v,
+            "protocol": 2,
+            "entry": "bin/v2gate",
+            "config": [],
+            "artifacts": artifacts.clone(),
+        })
+    };
+    std::fs::write(
+        lib.join("steve-store.json"),
+        make_index("0.1.0", json!([ver_entry("0.1.0")])).to_string(),
+    )
+    .expect("write 0.1.0 index");
+
+    let (s, added) = e
+        .call("POST", "/api/plugins/stores", Some(json!({"address": lib})))
+        .await;
+    assert_eq!(s, 200, "{added}");
+    let store_id = added["id"].as_str().expect("store id").to_owned();
+
+    let (s, inst1) = e
+        .call(
+            "POST",
+            &format!("/api/plugins/installed/{store_id}/v2gate"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{inst1}");
+
+    std::fs::write(
+        lib.join("steve-store.json"),
+        make_index("0.2.0", json!([ver_entry("0.2.0"), ver_entry("0.1.0")])).to_string(),
+    )
+    .expect("write 0.2.0 index");
+    let (s, refreshed) = e
+        .call(
+            "POST",
+            &format!("/api/plugins/stores/{store_id}/refresh"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{refreshed}");
+    let (s, inst2) = e
+        .call(
+            "POST",
+            &format!("/api/plugins/installed/{store_id}/v2gate"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{inst2}");
+
+    let installed_json_path = e._home.path().join(format!(
+        "steve/plugins/installed/{store_id}/v2gate/installed.json"
+    ));
+
+    // 1. Tamper cached `previous` version to legacy `protocol: 1` -> HTTP `rollback` MUST refuse!
+    let mut rec: Value = serde_json::from_str(
+        &std::fs::read_to_string(&installed_json_path).expect("read installed.json"),
+    )
+    .expect("parse installed.json");
+    assert_eq!(rec["current"]["version"]["version"], "0.2.0");
+    assert_eq!(rec["previous"]["version"]["version"], "0.1.0");
+    rec["previous"]["version"]["protocol"] = json!(1);
+    std::fs::write(
+        &installed_json_path,
+        serde_json::to_vec_pretty(&rec).unwrap(),
+    )
+    .expect("write tampered previous protocol=1");
+
+    let (st_rb, rb_body) = e
+        .call(
+            "POST",
+            &format!("/api/plugins/installed/{store_id}/v2gate/rollback"),
+            Some(json!({})),
+        )
+        .await;
+    assert!(
+        (400..500).contains(&st_rb),
+        "cached rollback to protocol: 1 must be refused with 4xx, got {st_rb}: {rb_body}"
+    );
+    let rec_after_rb: Value = serde_json::from_str(
+        &std::fs::read_to_string(&installed_json_path).expect("re-read installed.json"),
+    )
+    .expect("parse after rollback");
+    assert_eq!(
+        rec_after_rb["current"]["version"]["version"], "0.2.0",
+        "refused rollback must preserve 0.2.0 as current"
+    );
+
+    // 2. Tamper `current` version to legacy `protocol: 1` -> HTTP `connect` MUST refuse!
+    rec["current"]["version"]["protocol"] = json!(1);
+    std::fs::write(
+        &installed_json_path,
+        serde_json::to_vec_pretty(&rec).unwrap(),
+    )
+    .expect("write tampered current protocol=1");
+
+    let (st_conn, conn_body) = e
+        .call(
+            "POST",
+            &format!("/api/plugins/installed/{store_id}/v2gate/connect"),
+            Some(json!({"config": {}})),
+        )
+        .await;
+    assert!(
+        (400..500).contains(&st_conn),
+        "connect on protocol: 1 provider must be refused with 4xx, got {st_conn}: {conn_body}"
+    );
+
+    // 3. Seed a pre-existing on-disk instance referencing this `protocol: 1` plugin and invoke
+    //    `Plugins::reconcile`: reconcile MUST skip starting it (never spawns or writes sock.txt).
+    let inst_id = "inst_legacy_proto1";
+    let inst_dir = e
+        ._home
+        .path()
+        .join(format!("steve/plugins/instances/{inst_id}"));
+    let inst_data = inst_dir.join("data");
+    std::fs::create_dir_all(&inst_data).expect("create instance data dir");
+    let sock_file = e
+        ._home
+        .path()
+        .join("steve/run/p-legacyproto1.sock")
+        .display()
+        .to_string();
+    let inst_rec = json!({
+        "id": inst_id,
+        "store": store_id,
+        "plugin": "v2gate",
+        "ws": e.ws,
+        "me": e.owner_user_id,
+        "socket": sock_file,
+        "config": {},
+        "secret_item": "sec_unused_proto1",
+        "connection": e.bot_conn_id,
+        "created": 1
+    });
+    std::fs::write(
+        inst_dir.join("instance.json"),
+        serde_json::to_vec_pretty(&inst_rec).unwrap(),
+    )
+    .expect("write legacy instance.json");
+
+    e.domain.plugins.reconcile(&e.modules).await;
+    assert!(
+        matches!(e.domain.plugins.status(inst_id), PluginStatus::Stopped),
+        "reconcile must NEVER launch a protocol: 1 provider instance"
+    );
+    assert!(
+        !inst_data.join("sock.txt").exists(),
+        "protocol: 1 plugin binary must never execute during reconcile"
+    );
+    eprintln!(
+        "[e2e] Scenario 6 PASS: B10 protocol: 1 fail-closed rejection verified on rollback, connect, and reconcile"
     );
 }

@@ -1,8 +1,8 @@
-//! End-to-end tests for Step 9.3: Bot live-turn bridge (`dsh-plugin-lark` semantics),
-//! fail-closed interactive callbacks (stop, approval, structured human input + bidirectional Hub
-//! settlement), graceful shutdown terminalization, durable proactive notification outbox
-//! (target-locked, 15m TTL, 3/10m rate limit, 5-attempt exponential backoff, crash recovery),
-//! unified `WorkEvent::Item` Bot notifications, and `outbound_v2` degradation/chunking.
+//! End-to-end tests for Bot live-turn bridge, fail-closed interactive callbacks (stop, approval,
+//! structured human input + bidirectional Hub settlement), graceful shutdown terminalization,
+//! durable proactive notification outbox (target-locked, 15m TTL, 3/10m rate limit, 5-attempt
+//! exponential backoff, crash recovery), unified `WorkEvent::Item` Bot notifications, and
+//! `outbound_v2` degradation/chunking.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -79,7 +79,7 @@ fn seed_store_with_space(
                     has_external: false,
                     disclosure: "internal",
                     muted: false,
-                    platform: Some("openlark"),
+                    platform: Some("example"),
                     now: now_ms,
                 },
             )?;
@@ -625,9 +625,17 @@ async fn bot_long_answer_continuation_and_card_failure_fallback_with_reactions()
         .await
         .unwrap();
     assert!(fb_rcpt.primary_locator.is_some());
-    assert!(
-        fake.stored_message(&trigger_loc).unwrap().reactions.len() >= 2,
-        "fallback close must place Done reaction"
+    let fb_reactions = fake.stored_message(&trigger_loc).unwrap().reactions;
+    assert_eq!(
+        fb_reactions.len(),
+        1,
+        "fallback close must replace Ack with Done (no stale Ack)"
+    );
+    assert_eq!(
+        fb_reactions[0].2,
+        steve_channel_api::EmojiRef::unicode(
+            steve_channel_api::SemanticReaction::Done.default_unicode()
+        )
     );
 }
 
@@ -641,7 +649,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let bridge = LiveTurnBridge::new();
 
     let turn_id = TurnId::new("turn_interactive_1");
-    bridge
+    let turn_handle = bridge
         .open_bot_turn(
             &bound,
             None,
@@ -674,6 +682,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let apr_rcpt = bridge
         .send_approval_prompt(
             &bound,
+            None,
             SendApprovalParams {
                 request_id: apr_id.clone(),
                 idempotency_key: IdempotencyKey::new("idem-apr-1"),
@@ -690,6 +699,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
                 rule_note: Some("Authorize once.".to_owned()),
                 locale: Some("zh-CN".to_owned()),
             },
+            now,
         )
         .await
         .unwrap();
@@ -703,6 +713,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let bad_actor = bridge
         .handle_interaction_event(
             &bound,
+            None,
             &InteractionEvent {
                 interaction_id: InteractionId::new("int_bad_actor"),
                 deadline_ms: 2_500,
@@ -730,6 +741,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let bad_msg = bridge
         .handle_interaction_event(
             &bound,
+            None,
             &InteractionEvent {
                 interaction_id: InteractionId::new("int_bad_msg"),
                 deadline_ms: 2_500,
@@ -752,8 +764,8 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
         }
     );
 
-    // 3. Bidirectional sync: Web Decision Center approves `dec_100` -> Feishu card patched to
-    //    Approved, and any subsequent Feishu click returns ActionExpired!
+    // 3. Bidirectional sync: Web Decision Center approves `dec_100` -> IM card patched to
+    //    Approved, and any subsequent IM click returns ActionExpired!
     let settled = bridge
         .settle_approval_from_hub(&bound, "dec_100", ApprovalOutcome::Approved)
         .await
@@ -766,6 +778,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let stale_click = bridge
         .handle_interaction_event(
             &bound,
+            None,
             &InteractionEvent {
                 interaction_id: InteractionId::new("int_stale_apr"),
                 deadline_ms: 2_500,
@@ -793,6 +806,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let ask_rcpt = bridge
         .send_human_input_prompt(
             &bound,
+            None,
             SendHumanInputParams {
                 request_id: ask_id.clone(),
                 idempotency_key: IdempotencyKey::new("idem-ask-1"),
@@ -848,6 +862,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     let submitted = bridge
         .handle_interaction_event(
             &bound,
+            None,
             &InteractionEvent {
                 interaction_id: InteractionId::new("int_ask_ok"),
                 deadline_ms: 2_500,
@@ -877,12 +892,15 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
         Some(HumanInputOutcome::Submitted)
     );
 
-    // 5. Pending approval + requester clicks TurnStop -> cancels turn token AND cascades
+    // 5. Pending approval + requester clicks TurnStop:
+    //    First verify wrong card locator is rejected fail-closed (`message_mismatch`), then click
+    //    with the real card locator -> cancels turn token, closes card as Cancelled, AND cascades
     //    cancellation to the pending approval card!
     let apr2_id = PromptRequestId::new("apr_2");
     bridge
         .send_approval_prompt(
             &bound,
+            None,
             SendApprovalParams {
                 request_id: apr2_id.clone(),
                 idempotency_key: IdempotencyKey::new("idem-apr-2"),
@@ -899,6 +917,7 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
                 rule_note: None,
                 locale: None,
             },
+            now + 450,
         )
         .await
         .unwrap();
@@ -909,15 +928,44 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
         turn_id: turn_id.clone(),
     }
     .to_action_and_values();
+    let bad_stop = bridge
+        .handle_interaction_event(
+            &bound,
+            None,
+            &InteractionEvent {
+                interaction_id: InteractionId::new("int_stop_forged"),
+                deadline_ms: 2_500,
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_forged_card"),
+                actor: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                action_id: stop_act_id.clone(),
+                values: stop_vals.clone(),
+            },
+            now + 480,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_stop,
+        HandledInteraction::Rejected {
+            reason: "message_mismatch",
+            code: NoticeCode::ActionUnauthorized,
+        }
+    );
+    assert!(!token.is_cancelled());
+
+    let stop_card_locator = turn_handle.locator.expect("live turn card locator");
     let stopped = bridge
         .handle_interaction_event(
             &bound,
+            None,
             &InteractionEvent {
                 interaction_id: InteractionId::new("int_stop_ok"),
                 deadline_ms: 2_500,
                 space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
                 thread_id: None,
-                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_card"),
+                target: stop_card_locator,
                 actor: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
                 action_id: stop_act_id,
                 values: stop_vals,
@@ -936,6 +984,11 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
     );
     assert!(token.is_cancelled());
     assert_eq!(
+        fake.live_turn(&turn_id).unwrap().terminal_status,
+        Some(TurnTerminalStatus::Cancelled),
+        "TurnStop must close the active live turn card as Cancelled"
+    );
+    assert_eq!(
         fake.approval_prompt(&apr2_id).unwrap().outcome,
         Some(ApprovalOutcome::Cancelled)
     );
@@ -950,14 +1003,42 @@ async fn fail_closed_interactions_stop_approval_human_input_and_web_bidirectiona
             )
     }));
 
-    // 6. Graceful shutdown terminalizes all remaining active turns as Cancelled.
+    // 6. Graceful shutdown terminalizes any still-open active turns as Cancelled.
+    let turn_shutdown = TurnId::new("turn_shutdown_1");
+    bridge
+        .open_bot_turn(
+            &bound,
+            None,
+            OpenBotTurnParams {
+                turn_id: turn_shutdown.clone(),
+                idempotency_key: IdempotencyKey::new("idem-shutdown-open"),
+                workspace_id: "default".to_owned(),
+                connection_id: "conn_bot_1".to_owned(),
+                hub_space_id: "spc_1".to_owned(),
+                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                space_kind: SpaceKind::Group,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now + 550,
+        )
+        .await
+        .unwrap();
     let closed_count = bridge
         .shutdown_terminalize_all(&registry, None, now + 600)
         .await;
     assert_eq!(closed_count, 1);
     assert!(bridge.active_turn_ids().is_empty());
     assert_eq!(
-        fake.live_turn(&turn_id).unwrap().terminal_status,
+        fake.live_turn(&turn_shutdown).unwrap().terminal_status,
         Some(TurnTerminalStatus::Cancelled)
     );
 }

@@ -8,6 +8,7 @@
 
 pub mod chunk;
 pub mod degrade;
+pub mod gate;
 pub mod markdown;
 pub mod sender;
 
@@ -17,8 +18,11 @@ pub use degrade::{
     OutboundPlan, RenderTier, card_to_blocks, plan_outbound, plan_target,
     resolve_mention_placement,
 };
+pub use gate::{
+    WriteGateCx, WriteGatePath, WriteGateRequirement, check_driver_writable, enforce_write_gate,
+};
 pub use markdown::{parse_inlines, parse_markdown_blocks};
 pub use sender::{
     EditDelivery, OutboundDelivery, PersistOutboundCx, SentChunk, edit_intent, react_semantic,
-    send_intent,
+    replace_semantic_reaction, send_intent,
 };

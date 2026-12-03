@@ -13,6 +13,9 @@ use steve_store::channel_message_repo::v2::{SentOutboundV2, apply_sent_edit, rec
 use crate::drivers::BoundDriver;
 
 use super::degrade::{OutboundIntent, OutboundPlan, RenderTier, plan_outbound};
+use super::gate::{
+    WriteGateCx, WriteGatePath, WriteGateRequirement, check_driver_writable, enforce_write_gate,
+};
 
 /// Optional Hub storage context for persisting sent v2 messages into `chan_messages`.
 #[derive(Debug, Clone)]
@@ -53,6 +56,34 @@ pub async fn send_intent(
 ) -> Result<OutboundDelivery, ChannelError> {
     let hello = bound.effective_hello();
     let plan = plan_outbound(intent, &hello);
+    let combined_text: String = plan
+        .chunks
+        .iter()
+        .map(|c| c.plain_fallback.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let (Some(st), Some(pcx)) = (store, persist) {
+        let req_mode = if pcx.on_behalf == "proxy" {
+            WriteGateRequirement::DelegatedUserProxy
+        } else {
+            WriteGateRequirement::MatchingHubMode
+        };
+        enforce_write_gate(
+            WriteGatePath::SendIntent,
+            st,
+            bound,
+            &WriteGateCx {
+                ws: &pcx.ws,
+                connection_id: &pcx.connection_id,
+                hub_space_id: &pcx.space_id,
+                now_ms: steve_store::now(),
+                requirement: req_mode,
+                text: Some(&combined_text),
+            },
+        )?;
+    } else {
+        check_driver_writable(WriteGatePath::SendIntent, &hello)?;
+    }
     let mode_label = hello.account_mode.as_label();
     let tier_label = plan.tier.as_label();
 
@@ -207,6 +238,34 @@ pub async fn edit_intent(
 ) -> Result<EditDelivery, ChannelError> {
     let hello = bound.effective_hello();
     let plan = plan_outbound(intent, &hello);
+    let combined_text: String = plan
+        .chunks
+        .iter()
+        .map(|c| c.plain_fallback.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let (Some(st), Some(pcx)) = (store, persist) {
+        let req_mode = if pcx.on_behalf == "proxy" {
+            WriteGateRequirement::DelegatedUserProxy
+        } else {
+            WriteGateRequirement::MatchingHubMode
+        };
+        enforce_write_gate(
+            WriteGatePath::EditIntent,
+            st,
+            bound,
+            &WriteGateCx {
+                ws: &pcx.ws,
+                connection_id: &pcx.connection_id,
+                hub_space_id: &pcx.space_id,
+                now_ms: steve_store::now(),
+                requirement: req_mode,
+                text: Some(&combined_text),
+            },
+        )?;
+    } else {
+        check_driver_writable(WriteGatePath::EditIntent, &hello)?;
+    }
     let mode_label = hello.account_mode.as_label();
     let tier_label = plan.tier.as_label();
 
@@ -357,32 +416,82 @@ pub async fn edit_intent(
 }
 
 /// Best-effort semantic reaction update (`Ack` / `Done` / `Failed`) via `channel.v2`.
-/// Silently skips when the driver does not advertise outbound reaction support.
+/// Silently skips when the driver does not advertise outbound reaction support or writes are
+/// disallowed by `AuthState`/`WritePolicy`.
 pub async fn react_semantic(
     bound: &BoundDriver,
     target: &MessageLocator,
     semantic: SemanticReaction,
     idempotency_key: impl Into<String>,
 ) -> bool {
+    mutate_semantic_reaction(bound, target, ReactionOp::Add, semantic, idempotency_key).await
+}
+
+/// Replaces an earlier semantic reaction (e.g. removing `Ack` before adding `Done` / `Failed`)
+/// so completed or failed trigger messages do not retain stale `Ack` reactions.
+pub async fn replace_semantic_reaction(
+    bound: &BoundDriver,
+    target: &MessageLocator,
+    remove: Option<SemanticReaction>,
+    add: SemanticReaction,
+    idempotency_key: impl Into<String>,
+) -> bool {
+    let key = idempotency_key.into();
+    if let Some(prev) = remove {
+        let _ =
+            mutate_semantic_reaction(bound, target, ReactionOp::Remove, prev, format!("{key}:rm"))
+                .await;
+    }
+    mutate_semantic_reaction(bound, target, ReactionOp::Add, add, key).await
+}
+
+async fn mutate_semantic_reaction(
+    bound: &BoundDriver,
+    target: &MessageLocator,
+    op: ReactionOp,
+    semantic: SemanticReaction,
+    idempotency_key: impl Into<String>,
+) -> bool {
     let hello = bound.effective_hello();
+    if check_driver_writable(WriteGatePath::Reaction, &hello).is_err() {
+        return false;
+    }
     let Some(spec) = hello.capabilities.reactions.spec() else {
         return false;
     };
     if !spec.can_add_remove_reactions {
         return false;
     }
+    let op_label = match op {
+        ReactionOp::Add => "add",
+        ReactionOp::Remove => "remove",
+    };
     let req = ReactionReq {
         idempotency_key: IdempotencyKey::from(idempotency_key.into()),
         expected_sender: hello.self_principal.id,
         expected_mode: hello.account_mode,
         target: target.clone(),
-        op: ReactionOp::Add,
+        op,
         reaction: ReactionValue::Semantic { semantic },
         reaction_id: None,
     };
     match bound.driver().mutate_reaction(req).await {
-        Ok(_) => true,
+        Ok(_) => {
+            metrics::counter!(
+                "steve_channel_v2_reaction_total",
+                "op" => op_label,
+                "result" => "ok"
+            )
+            .increment(1);
+            true
+        }
         Err(e) => {
+            metrics::counter!(
+                "steve_channel_v2_reaction_total",
+                "op" => op_label,
+                "result" => "error"
+            )
+            .increment(1);
             tracing::debug!(error = %e, "channel.v2 semantic reaction skipped");
             false
         }

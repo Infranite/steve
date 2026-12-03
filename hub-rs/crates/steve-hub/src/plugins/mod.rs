@@ -1645,6 +1645,13 @@ impl Plugins {
         let Some(prev) = cached_prev.cloned() else {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.no_previous")));
         };
+        if prev
+            .version
+            .unsupported(&prev.plugin.kind, self.hub_version())
+            .is_some()
+        {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
         let active: Vec<Instance> = self
             .instances()
             .into_iter()
@@ -3460,6 +3467,9 @@ impl Plugins {
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
         let meta = &done.current.plugin;
         let ver = &done.current.version;
+        if ver.unsupported(&meta.kind, self.hub_version()).is_some() {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
         if !meta.runs() {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.not_connectable")));
         }
@@ -3882,6 +3892,11 @@ impl Plugins {
                     continue;
                 }
                 if let Some(done) = self.installed(&st.store, &st.plugin)
+                    && done
+                        .current
+                        .version
+                        .unsupported(&done.current.plugin.kind, self.hub_version())
+                        .is_none()
                     && let Some(comp) = done.current.version.companion
                     && comp.scope == CompanionScope::Shared
                 {
@@ -3903,6 +3918,11 @@ impl Plugins {
 
             for i in &active_instances {
                 if let Some(done) = self.installed(&i.store, &i.plugin)
+                    && done
+                        .current
+                        .version
+                        .unsupported(&done.current.plugin.kind, self.hub_version())
+                        .is_none()
                     && let Some(comp) = done.current.version.companion
                     && comp.scope == CompanionScope::PerInstance
                 {
@@ -3988,44 +4008,61 @@ impl Plugins {
                 continue;
             }
             self.record_instance_secret(&i);
-            if let Some(done) = self.installed(&i.store, &i.plugin)
-                && let Some(comp) = done.current.version.companion
-            {
-                let Some(cstate) = self
-                    .companion_state_for_scope(&i, comp.scope)
-                    .filter(|s| s.secret_item.is_some())
-                else {
-                    continue;
-                };
-                let Some(&probed_pid) = ready_pids.get(&cstate.id) else {
-                    tracing::debug!(
-                        instance = %i.id,
-                        plugin = %i.plugin,
-                        "skipping plugin start until companion is ready"
-                    );
-                    continue;
-                };
-                if !matches!(self.status(&cstate.id), Status::Running { pid } if pid == probed_pid)
+            if let Some(done) = self.installed(&i.store, &i.plugin) {
+                if let Some(reason) = done
+                    .current
+                    .version
+                    .unsupported(&done.current.plugin.kind, self.hub_version())
                 {
+                    tracing::warn!(
+                        instance = %i.id,
+                        store = %i.store,
+                        plugin = %i.plugin,
+                        version = %done.current.version.version,
+                        reason = ?reason,
+                        "skipping plugin instance during reconcile: installed version protocol is unsupported"
+                    );
                     continue;
                 }
-                let Some(live_endpoint) = self.companion_endpoint_url_for(&cstate) else {
-                    continue;
-                };
-                let inst_running = matches!(self.status(&i.id), Status::Running { .. });
-                let endpoint_changed = inst_running
-                    && self
-                        .get_instance_companion_endpoint(&i.id)
-                        .as_deref()
-                        .is_some_and(|prev_ep| prev_ep != live_endpoint);
-                if endpoint_changed {
-                    tracing::info!(
-                        instance = %i.id,
-                        plugin = %i.plugin,
-                        companion = %comp.id,
-                        "companion endpoint changed after restart; refreshing dependent plugin"
-                    );
-                    self.0.runner.restart(self.spec(&i)).await;
+                if let Some(comp) = done.current.version.companion {
+                    let Some(cstate) = self
+                        .companion_state_for_scope(&i, comp.scope)
+                        .filter(|s| s.secret_item.is_some())
+                    else {
+                        continue;
+                    };
+                    let Some(&probed_pid) = ready_pids.get(&cstate.id) else {
+                        tracing::debug!(
+                            instance = %i.id,
+                            plugin = %i.plugin,
+                            "skipping plugin start until companion is ready"
+                        );
+                        continue;
+                    };
+                    if !matches!(self.status(&cstate.id), Status::Running { pid } if pid == probed_pid)
+                    {
+                        continue;
+                    }
+                    let Some(live_endpoint) = self.companion_endpoint_url_for(&cstate) else {
+                        continue;
+                    };
+                    let inst_running = matches!(self.status(&i.id), Status::Running { .. });
+                    let endpoint_changed = inst_running
+                        && self
+                            .get_instance_companion_endpoint(&i.id)
+                            .as_deref()
+                            .is_some_and(|prev_ep| prev_ep != live_endpoint);
+                    if endpoint_changed {
+                        tracing::info!(
+                            instance = %i.id,
+                            plugin = %i.plugin,
+                            companion = %comp.id,
+                            "companion endpoint changed after restart; refreshing dependent plugin"
+                        );
+                        self.0.runner.restart(self.spec(&i)).await;
+                    } else {
+                        self.0.runner.ensure(self.spec(&i));
+                    }
                 } else {
                     self.0.runner.ensure(self.spec(&i));
                 }

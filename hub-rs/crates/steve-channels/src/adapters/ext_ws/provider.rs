@@ -65,8 +65,8 @@ pub const SUPPORTS_REVOKE: &str = "supports_revoke";
 const WORKSPACE_OPS_PROFILE: &str = "workspace_ops.v1";
 
 /// Last service-reported policy, for display only. Authorization always checks the live session.
-const WRITE_POLICY: &str = "write_policy";
-const WRITE_POLICY_AT: &str = "write_policy_checked_at";
+pub(crate) const WRITE_POLICY: &str = "write_policy";
+pub(crate) const WRITE_POLICY_AT: &str = "write_policy_checked_at";
 
 /// Upper bound on trying to revoke upstream credentials during local disconnect.
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -123,6 +123,7 @@ pub struct ExtWs {
     fields: Vec<FieldDef>,
     pub(crate) timing: WireTiming,
     pub(crate) reg: Registry,
+    drivers: std::sync::OnceLock<crate::drivers::DriverRegistry>,
 }
 
 impl Default for ExtWs {
@@ -191,6 +192,7 @@ impl ExtWs {
             ],
             timing,
             reg: Registry::default(),
+            drivers: std::sync::OnceLock::new(),
         }
     }
 
@@ -314,14 +316,13 @@ impl ExtWs {
         })
     }
 
-    /// All personal writes (sending, reactions, recall, and write connector ops) share the
-    /// account's Hub `msg.send_as_user` capability switch. Re-reads live row every time.
+    /// All outbound writes (sending, reactions, recall, and write connector ops) share the
+    /// account's Hub write capability switch (`msg.send` for Bot, `msg.send_as_user` for Self).
+    /// Re-reads the live row every time.
     fn hub_writable(&self, cx: &ConnCx) -> Result<(), ProviderError> {
-        if self.identity == Identity::Self_ {
-            cx.connections()
-                .cx_for(cx.ws(), cx.id(), Some(crate::spaces::SEND_AS_USER_CAP))
-                .map_err(|e| ProviderError::Rejected(format!("Hub: {e}")))?;
-        }
+        cx.connections()
+            .cx_for(cx.ws(), cx.id(), Some(self.write_gate_cap()))
+            .map_err(|e| ProviderError::Rejected(format!("Hub: {e}")))?;
         Ok(())
     }
 
@@ -1236,8 +1237,19 @@ impl ExtWs {
         key: &SendKey,
     ) -> Result<Sent, AdapterError> {
         self.hub_writable(cx)?;
-        let u = self.session(cx).await?;
-        let hello = u.driver.hello().await.map_err(map_channel_err)?;
+        let registered = self.drivers.get().and_then(|d| d.get(cx.id()));
+        let ephemeral: Option<Use>;
+        let (bound, hello) = if let Some(b) = registered {
+            ephemeral = None;
+            let h = b.effective_hello();
+            (b, h)
+        } else {
+            let u = self.session(cx).await?;
+            let h = u.driver.hello().await.map_err(map_channel_err)?;
+            let b = Arc::new(BoundDriver::new(cx.id(), u.driver.clone(), h.clone()));
+            ephemeral = Some(u);
+            (b, h)
+        };
         check_writable(&hello)?;
 
         let realm = hello.realm.as_str().to_owned();
@@ -1305,10 +1317,28 @@ impl ExtWs {
             OutboundBody::Blocks(blocks)
         };
 
-        let bound = BoundDriver::new(cx.id(), u.driver.clone(), hello);
+        let resolved_space_kind = cx
+            .connections()
+            .modules()
+            .store
+            .read(|r| steve_store::channel_spaces::rows::by_chat(r, cx.ws(), space_id.as_str()))
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .find(|s| s.connection_id == cx.id())
+                    .or_else(|| None)
+            })
+            .map_or(V2SpaceKind::Group, |s| {
+                if s.kind == "dm" {
+                    V2SpaceKind::Direct
+                } else {
+                    V2SpaceKind::Group
+                }
+            });
+
         let intent = OutboundIntent {
             space_id,
-            space_kind: V2SpaceKind::Group,
+            space_kind: resolved_space_kind,
             thread,
             reply_to,
             broadcast_to_space: false,
@@ -1330,7 +1360,11 @@ impl ExtWs {
                     err.code,
                     ChannelErrorCode::AuthRevoked | ChannelErrorCode::AuthExpired
                 ) {
-                    u.driver.close();
+                    if let Some(u) = ephemeral.as_ref() {
+                        u.driver.close();
+                    } else if let Some(live) = self.live(cx.id()) {
+                        live.driver.close();
+                    }
                 }
                 return Err(map_write_err(err).into());
             }
@@ -1783,13 +1817,63 @@ impl crate::connector::ConnectorTools for ExtWs {
         method: &str,
         args: Value,
     ) -> Result<Value, String> {
+        if profile == WORKSPACE_OPS_PROFILE {
+            return Err("workspace_ops.v1 must be invoked via ConnectorTools::call".into());
+        }
         let guard = self.session(cx).await.map_err(|e| e.to_string())?;
         let hello = guard.driver.hello().await.map_err(|e| e.to_string())?;
         if hello.auth_state != AuthState::Ready {
             return Err("connector session is not signed in".into());
         }
-        if !hello.profiles.iter().any(|p| p.id == profile) {
+        let profiles = non_im_profiles(&hello);
+        let Some(decl) = profiles.iter().find(|p| p.id == profile) else {
             return Err(format!("connector does not declare profile {profile}"));
+        };
+        if decl.caps.is_empty() {
+            return Err(format!(
+                "profile {profile} declares no authorized capability"
+            ));
+        }
+        let is_read_method = matches!(
+            method.rsplit('.').next(),
+            Some("list" | "get" | "read" | "instances" | "search" | "query" | "freebusy")
+        );
+        if is_read_method {
+            let read_caps: Vec<&str> = decl
+                .caps
+                .iter()
+                .map(String::as_str)
+                .filter(|c| c.ends_with(".read"))
+                .collect();
+            let required = if read_caps.is_empty() {
+                decl.caps.iter().map(String::as_str).collect()
+            } else {
+                read_caps
+            };
+            for cap in required {
+                cx.connections()
+                    .cx_for(cx.ws(), cx.id(), Some(cap))
+                    .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+            }
+        } else {
+            let write_caps: Vec<&str> = decl
+                .caps
+                .iter()
+                .map(String::as_str)
+                .filter(|c| !c.ends_with(".read"))
+                .collect();
+            if write_caps.is_empty() {
+                return Err(format!(
+                    "profile {profile} does not declare a write capability for method {method}"
+                ));
+            }
+            for cap in write_caps {
+                cx.connections()
+                    .cx_for(cx.ws(), cx.id(), Some(cap))
+                    .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+            }
+            self.hub_writable(cx).map_err(|e| e.to_string())?;
+            check_writable(&hello).map_err(|e| e.to_string())?;
         }
         let raw_args = RawJson::from_str(
             &serde_json::to_string(&args).map_err(|e| format!("encode args: {e}"))?,
@@ -1814,6 +1898,10 @@ impl ChannelAdapter for ExtWs {
         super::bot_decl().features
     }
 
+    fn bind_drivers(&self, drivers: &crate::drivers::DriverRegistry) {
+        let _ = self.drivers.set(drivers.clone());
+    }
+
     fn preserves_source_ids(&self) -> bool {
         true
     }
@@ -1823,6 +1911,18 @@ impl ChannelAdapter for ExtWs {
     }
 
     async fn space_info(&self, cx: &ConnCx, ext_id: &str) -> Result<SpaceInfo, AdapterError> {
+        let snap = self
+            .space_info_v2(cx, ext_id)
+            .await?
+            .ok_or(ProviderError::Unsupported)?;
+        Ok(snap.info)
+    }
+
+    async fn space_info_v2(
+        &self,
+        cx: &ConnCx,
+        ext_id: &str,
+    ) -> Result<Option<crate::channel::SpaceV2Snapshot>, AdapterError> {
         let u = self.session(cx).await?;
         let meta = u
             .driver
@@ -1832,21 +1932,33 @@ impl ChannelAdapter for ExtWs {
         if meta.space_id.as_str() != ext_id {
             return Err(ProviderError::Rejected("chat identity mismatch".into()).into());
         }
-        Ok(SpaceInfo {
+        let info = SpaceInfo {
             name: if meta.name.trim().is_empty() {
                 ext_id.to_owned()
             } else {
-                meta.name
+                meta.name.clone()
             },
             kind: inbound_v2::map_space_kind(meta.kind),
             member_count: meta.member_count.unwrap_or(0) as i64,
             bot_count: meta.bot_member_count.map(i64::from),
             has_external: meta.external_boundary
                 == steve_channel_api::ExternalBoundary::HasExternal,
-        })
+        };
+        Ok(Some(crate::channel::SpaceV2Snapshot {
+            info,
+            metadata: meta,
+        }))
     }
 
     async fn members(&self, cx: &ConnCx, ext_id: &str) -> Result<Vec<MemberInfo>, AdapterError> {
+        Ok(self.members_snapshot(cx, ext_id).await?.members)
+    }
+
+    async fn members_snapshot(
+        &self,
+        cx: &ConnCx,
+        ext_id: &str,
+    ) -> Result<crate::channel::MemberSnapshot, AdapterError> {
         let u = self.session(cx).await?;
         let hello = u.driver.hello().await.map_err(map_channel_err)?;
         if !hello
@@ -1860,7 +1972,8 @@ impl ChannelAdapter for ExtWs {
         let realm = hello.realm.as_str();
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
-        for _ in 0..MEMBER_MAX_PAGES {
+        let mut complete = true;
+        for page_idx in 0..MEMBER_MAX_PAGES {
             let page = u
                 .driver
                 .list_members(MemberListReq {
@@ -1870,6 +1983,7 @@ impl ChannelAdapter for ExtWs {
                 })
                 .await
                 .map_err(map_channel_err)?;
+            complete &= page.complete;
             for m in page.members {
                 let sender = inbound_v2::principal_to_sender(SYSTEM, realm, &m.principal);
                 out.push(MemberInfo {
@@ -1884,13 +1998,22 @@ impl ChannelAdapter for ExtWs {
                 });
             }
             match page.next_page_token {
-                Some(tok) if !tok.is_empty() && Some(&tok) != page_token.as_ref() => {
+                Some(tok) if !tok.is_empty() => {
+                    if Some(&tok) == page_token.as_ref() || page_idx + 1 >= MEMBER_MAX_PAGES {
+                        // Repeating cursor or hit MEMBER_MAX_PAGES cap with more pages remaining:
+                        // fail closed so audience evaluation never assumes completeness.
+                        complete = false;
+                        break;
+                    }
                     page_token = Some(tok);
                 }
                 _ => break,
             }
         }
-        Ok(out)
+        Ok(crate::channel::MemberSnapshot {
+            members: out,
+            complete,
+        })
     }
 
     fn send_dedup(&self) -> Option<Duration> {
@@ -2006,12 +2129,12 @@ mod tests {
     fn calendar_and_workspace_ops_project_capabilities_without_legacy_bridge() {
         let ext = ExtWs::new();
         let cfg = json!({
-            "platform": "feishu",
-            "plugin_id": "openlark-connector",
+            "platform": "example",
+            "plugin_id": "example-connector",
             "channel_messaging": false,
             "connector": {
                 "version": 2,
-                "id": "openlark-connector",
+                "id": "example-connector",
                 "profiles": [
                     { "id": "calendar.v1", "caps": ["cal.read"], "features": ["instances"] }
                 ]

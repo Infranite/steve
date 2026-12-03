@@ -40,7 +40,6 @@ pub use contract::channel_proactive_outbox;
 pub use contract::channel_sends;
 pub use contract::channel_spaces;
 pub use contract::channel_task_bindings;
-pub use contract::channel_trigger_report;
 pub use contract::channel_write_policy;
 pub use contract::delegated_approval;
 pub use contract::feishu_registration;

@@ -411,6 +411,21 @@ impl Replies {
         };
         ch.store()
             .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
+        let ta_started = ch.bind_channel_task_for_item(&ws, plan, &item, None).await;
+        if let Some(crate::thread_append::ThreadAppendOutcome::Sent {
+            first_message_id, ..
+        }) = ta_started
+        {
+            return Ok(Some(Acted {
+                label: format!("已转事项 {item}，已在话题内确认开始处理"),
+                decision_id: None,
+                out_message_id: first_message_id,
+                item_id: Some(item),
+                composer_skip: None,
+                skip_detail: None,
+                steps: None,
+            }));
+        }
         if !acknowledge {
             return Ok(Some(acted(
                 &Delivered::skipped(crate::skip::SkipDetail::simple(

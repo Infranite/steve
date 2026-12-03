@@ -100,55 +100,62 @@ install! { notifications(reg, cx) [channels, mut jobs, outbox] => [channels, job
             steve_channels::notifications::run(ch.clone(), out.clone())
         }));
     }
-    let Env { bus, .. } = cx.clone();
-    let initial = std::sync::Arc::new(std::sync::Mutex::new(Some(bus.tap(|event| {
-        matches!(
-            event.as_domain(),
-            Some(steve_types::DomainEvent::Work(steve_types::WorkEvent::Item { .. }))
-        )
-    }))));
-    let bus = bus.clone();
-    let (ch, out) = (channels.clone(), outbox.clone());
-    jobs.push(Job::task("channels.trigger_report", move || {
-        let events = initial
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_else(|| {
-                bus.tap(|event| {
-                    matches!(
-                        event.as_domain(),
-                        Some(steve_types::DomainEvent::Work(steve_types::WorkEvent::Item { .. }))
-                    )
-                })
-            });
-        steve_channels::trigger_report::run_with_events(ch, out, events)
-    }));
     {
         let Env { bus, .. } = cx.clone();
-        let live_events = bus.tap(|event| {
-            matches!(
-                event.as_live(),
-                Some(steve_types::LiveEvent::Work(live)) if live.space().is_some()
-            )
-        });
+        let tap_live = {
+            let bus = bus.clone();
+            move || {
+                bus.tap(|event| {
+                    matches!(
+                        event.as_live(),
+                        Some(steve_types::LiveEvent::Work(live)) if live.space().is_some()
+                    )
+                })
+            }
+        };
+        let initial_live = std::sync::Arc::new(std::sync::Mutex::new(Some(tap_live())));
         let ch = channels.clone();
-        jobs.push(Job::task("channels.v2_turn_router", move || {
-            steve_channels::turn_router_v2::spawn_v2_turn_router(ch, live_events)
+        jobs.push(Job::supervised("channels.v2_turn_router", move || {
+            let ch = ch.clone();
+            let events = initial_live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(&tap_live);
+            async move {
+                steve_channels::turn_router_v2::run_v2_turn_router(ch, events).await;
+            }
         }));
     }
     {
         let Env { bus, .. } = cx.clone();
-        let item_events = bus.tap(|event| {
-            matches!(
-                event.as_domain(),
-                Some(steve_types::DomainEvent::Work(steve_types::WorkEvent::Item { .. }))
-            )
-        });
+        let tap_work = {
+            let bus = bus.clone();
+            move || {
+                bus.tap(|event| {
+                    matches!(
+                        event.as_domain(),
+                        Some(steve_types::DomainEvent::Work(
+                            steve_types::WorkEvent::Item { .. }
+                                | steve_types::WorkEvent::Decision { .. }
+                        ))
+                    )
+                })
+            }
+        };
+        let initial_work = std::sync::Arc::new(std::sync::Mutex::new(Some(tap_work())));
         let ch = channels.clone();
-        let wake = ch.proactive_wake();
-        jobs.push(Job::task("channels.proactive_outbox", move || {
-            steve_channels::proactive_outbox::spawn_proactive_outbox_worker(ch, item_events, wake)
+        jobs.push(Job::supervised("channels.proactive_outbox", move || {
+            let ch = ch.clone();
+            let wake = ch.proactive_wake();
+            let events = initial_work
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(&tap_work);
+            async move {
+                steve_channels::proactive_outbox::run_proactive_outbox_loop(ch, events, wake).await;
+            }
         }));
     }
 }}

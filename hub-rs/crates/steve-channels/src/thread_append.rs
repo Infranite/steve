@@ -1,5 +1,5 @@
 //! Delegated-user (`Mode::Own` / `AccountMode::DelegatedUser`) long-task reporting via
-//! `botmux`-inspired same-thread key-node text appends (`ThreadAppend`).
+//! same-thread key-node text appends (`ThreadAppend`).
 //!
 //! When an account runs as `DelegatedUser` (or a plugin does not advertise `CapabilityKey::LiveTurn`),
 //! platforms forbid interactive cards and in-place card patching. Instead, Steve appends concise
@@ -12,12 +12,15 @@
 //! 3. **Terminal** (`Completed` / `Failed` / `Cancelled`): mandatory single-delivery final summary
 //!    beginning with optional `🤖 ` + real `@requester` (`InlineNode::Mention`) followed by
 //!    multi-paragraph plain text (result, cause, fix, evidence links), flipping the trigger
-//!    message reaction to `Done` or `Failed`.
+//!    message reaction from `Ack` to `Done` or `Failed`.
 //!
-//! Safety guarantees (ported from `botmux` + Steve engineering standards):
+//! Safety guarantees:
 //! - **Withdrawn-root fail-closed**: if the upstream returns `MessageNotFound` or `ThreadNotFound`
-//!   (e.g. Feishu `230011`), immediately deactivate the binding and stop — NEVER fall back to
-//!   `ThreadTarget::MainTimeline`.
+//!   (or if no thread/root anchor exists), immediately deactivate the binding and stop — NEVER fall
+//!   back to `ThreadTarget::MainTimeline`.
+//! - **Unified outbound write gate**: every delegated-user proxy append enforces `AuthState::Ready`,
+//!   `WritePolicy != Forbidden`, Hub connection identity/mode match, `msg.send_as_user`,
+//!   `write_blocks`, space policy (`attention` / `reply_as_you`), and audience-aware `Disclosure`.
 //! - **Per-task serialization**: async mutex per `(workspace_id, task_id)` guarantees terminal
 //!   summaries never overtake in-flight handoff or milestone appends.
 //! - **Deterministic paragraph & code-fence chunking**: messages exceeding `max_chunk_chars`
@@ -26,7 +29,7 @@
 //!   chunk 1 only.
 //! - **Zero auto-redaction**: preserves all human content and evidence URLs untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -46,7 +49,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ChannelResult;
 use crate::drivers::{BoundDriver, DriverRegistry};
-use crate::outbound_v2::react_semantic;
+use crate::outbound_v2::{
+    WriteGateCx, WriteGatePath, WriteGateRequirement, enforce_write_gate, react_semantic,
+    replace_semantic_reaction,
+};
 
 /// Visual AI attribution prefix placed at the start of every delegated-user append when
 /// `show_ai_mark` is enabled for the space/account.
@@ -267,12 +273,23 @@ pub enum ThreadAppendOutcome {
     },
 }
 
+/// Maximum dedup hashes remembered in memory per `(workspace_id, task_id)` so intervening
+/// `Blocked` notices never reset `Milestone` dedup while bounding memory usage.
+const MAX_DEDUP_HASHES_PER_TASK: usize = 64;
+
+#[derive(Default)]
+struct TaskDedupState {
+    seen_stage_hashes: HashSet<(TaskStage, String)>,
+    last_milestone_at: Option<i64>,
+}
+
 /// Coordinator serializing per-task delegated-user thread appends and caching detected conversation
-/// languages across key nodes.
+/// languages and stage-scoped dedup history across key nodes.
 #[derive(Default)]
 pub struct ThreadAppendCoordinator {
     task_locks: Mutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>,
     languages: Mutex<HashMap<(String, String), ConversationLanguage>>,
+    dedup: Mutex<HashMap<(String, String), TaskDedupState>>,
 }
 
 impl ThreadAppendCoordinator {
@@ -299,9 +316,48 @@ impl ThreadAppendCoordinator {
         guard.get(&(ws.to_owned(), task_id.to_owned())).copied()
     }
 
+    fn has_seen_stage_hash(&self, ws: &str, task_id: &str, stage: TaskStage, hash: &str) -> bool {
+        let guard = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(ws.to_owned(), task_id.to_owned()))
+            .is_some_and(|st| st.seen_stage_hashes.contains(&(stage, hash.to_owned())))
+    }
+
+    fn last_milestone_at(&self, ws: &str, task_id: &str) -> Option<i64> {
+        let guard = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(ws.to_owned(), task_id.to_owned()))
+            .and_then(|st| st.last_milestone_at)
+    }
+
+    fn record_sent_stage_hash(
+        &self,
+        ws: &str,
+        task_id: &str,
+        stage: TaskStage,
+        hash: &str,
+        now_ms: i64,
+    ) {
+        let mut guard = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard
+            .entry((ws.to_owned(), task_id.to_owned()))
+            .or_default();
+        if st.seen_stage_hashes.len() >= MAX_DEDUP_HASHES_PER_TASK {
+            st.seen_stage_hashes.clear();
+        }
+        st.seen_stage_hashes.insert((stage, hash.to_owned()));
+        if matches!(stage, TaskStage::Milestone | TaskStage::Progress) {
+            st.last_milestone_at = Some(now_ms);
+        }
+    }
+
     fn cleanup_task(&self, ws: &str, task_id: &str) {
         let key = (ws.to_owned(), task_id.to_owned());
         self.languages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
@@ -324,8 +380,39 @@ impl ThreadAppendCoordinator {
         let task_mu = self.lock_for(&params.workspace_id, &params.task_id);
         let _serial = task_mu.lock().await;
 
+        // Fail-closed: NEVER start a delegated-user thread append without a thread or root anchor
+        // (prevents silent fallback to `ThreadTarget::MainTimeline`).
+        if params.existing_thread_id.is_none() && params.trigger_locator.is_none() {
+            record_append_metrics(TaskStage::Started, "root_withdrawn", 0);
+            self.cleanup_task(&params.workspace_id, &params.task_id);
+            return Ok(ThreadAppendOutcome::StoppedRootWithdrawn {
+                error_code: ChannelErrorCode::ThreadNotFound,
+            });
+        }
+
         let lang = detect_conversation_language(&params.trigger_text, params.locale.as_deref());
         self.remember_language(&params.workspace_id, &params.task_id, lang);
+
+        let handoff_text = format_handoff_text(lang, &params.trigger_text);
+
+        // Enforce unified DelegatedUser proxy write gate BEFORE binding or sending.
+        let hello = enforce_write_gate(
+            WriteGatePath::ThreadAppend,
+            store,
+            bound,
+            &WriteGateCx {
+                ws: &params.workspace_id,
+                connection_id: &params.connection_id,
+                hub_space_id: &params.hub_space_id,
+                now_ms,
+                requirement: WriteGateRequirement::DelegatedUserProxy,
+                text: Some(&handoff_text),
+            },
+        )
+        .map_err(|err| {
+            record_append_metrics(TaskStage::Started, "write_gate_refused", 0);
+            crate::ChannelError::forbidden(format!("thread_append refused: {err}"))
+        })?;
 
         let show_ai_mark = match params.show_ai_mark {
             Some(v) => v,
@@ -367,17 +454,21 @@ impl ThreadAppendCoordinator {
             )
         })?;
 
+        let can_start_from_msg = hello
+            .capabilities
+            .threads
+            .spec()
+            .is_some_and(|t| t.can_start_from_message);
         let target = build_locked_thread_target(
             params.remote_space_id.clone(),
             params.existing_thread_id.as_ref(),
             params.trigger_locator.as_ref(),
+            can_start_from_msg,
         );
-        let handoff_text = format_handoff_text(lang, &params.trigger_text);
         let idem_base = params
             .idempotency_key
             .unwrap_or_else(|| format!("ta-start:{}:{}", params.workspace_id, params.task_id));
 
-        let hello = bound.effective_hello();
         let max_chars = effective_chunk_chars(
             policy,
             hello.limits.clamped_to_ceiling().max_text_chars as usize,
@@ -387,6 +478,7 @@ impl ThreadAppendCoordinator {
         let send_res = send_locked_chunks(
             store,
             bound,
+            &hello,
             &SendLockedParams {
                 ws: &params.workspace_id,
                 connection_id: &params.connection_id,
@@ -531,20 +623,28 @@ impl ThreadAppendCoordinator {
                     return Ok(ThreadAppendOutcome::SkippedDuplicate);
                 }
                 let hash = sha256_hex(&normalized);
-                if matches!(
-                    binding.last_stage,
-                    Some(TaskStage::Milestone | TaskStage::Progress)
-                ) {
-                    if binding.last_summary_hash.as_deref() == Some(hash.as_str()) {
-                        record_append_metrics(TaskStage::Milestone, "duplicate", 0);
-                        return Ok(ThreadAppendOutcome::SkippedDuplicate);
-                    }
-                    if let Some(last_at) = binding.last_report_at
-                        && now_ms.saturating_sub(last_at) < policy.milestone_cooldown_ms
-                    {
-                        record_append_metrics(TaskStage::Milestone, "cooldown", 0);
-                        return Ok(ThreadAppendOutcome::SkippedCooldown);
-                    }
+                if self.has_seen_stage_hash(ws, task_id, TaskStage::Milestone, &hash)
+                    || (matches!(
+                        binding.last_stage,
+                        Some(TaskStage::Milestone | TaskStage::Progress)
+                    ) && binding.last_summary_hash.as_deref() == Some(hash.as_str()))
+                {
+                    record_append_metrics(TaskStage::Milestone, "duplicate", 0);
+                    return Ok(ThreadAppendOutcome::SkippedDuplicate);
+                }
+                let last_ms_at = self.last_milestone_at(ws, task_id).or_else(|| {
+                    matches!(
+                        binding.last_stage,
+                        Some(TaskStage::Milestone | TaskStage::Progress)
+                    )
+                    .then_some(binding.last_report_at)
+                    .flatten()
+                });
+                if let Some(last_at) = last_ms_at
+                    && now_ms.saturating_sub(last_at) < policy.milestone_cooldown_ms
+                {
+                    record_append_metrics(TaskStage::Milestone, "cooldown", 0);
+                    return Ok(ThreadAppendOutcome::SkippedCooldown);
                 }
                 let idem = idempotency_key
                     .unwrap_or_else(|| format!("ta-ms:{}:{}:{}", ws, task_id, &hash[..12]));
@@ -633,12 +733,50 @@ impl ThreadAppendCoordinator {
             });
         }
 
+        // Enforce unified DelegatedUser proxy write gate BEFORE claiming or sending.
+        let hello = enforce_write_gate(
+            WriteGatePath::ThreadAppend,
+            store,
+            bound,
+            &WriteGateCx {
+                ws,
+                connection_id: &binding.connection_id,
+                hub_space_id: &binding.space_id,
+                now_ms,
+                requirement: WriteGateRequirement::DelegatedUserProxy,
+                text: Some(&body_text),
+            },
+        )
+        .map_err(|err| {
+            record_append_metrics(stage, "write_gate_refused", 0);
+            crate::ChannelError::forbidden(format!("thread_append refused: {err}"))
+        })?;
+
+        let is_terminal = stage.is_terminal();
+        let sum_hash = sha256_hex(&body_text);
+        if is_terminal {
+            let claimed = store.write(|w| {
+                bindings_repo::claim_terminal_delivery(
+                    w, ws, task_id, stage, &sum_hash, diag_seq, now_ms,
+                )
+            })?;
+            if !claimed {
+                record_append_metrics(stage, "already_terminal", 0);
+                return Ok(ThreadAppendOutcome::SkippedAlreadyTerminal);
+            }
+        }
+
+        let can_start_from_msg = hello
+            .capabilities
+            .threads
+            .spec()
+            .is_some_and(|t| t.can_start_from_message);
         let target = build_locked_thread_target(
             remote_space,
             existing_thread.as_ref(),
             root_locator.as_ref(),
+            can_start_from_msg,
         );
-        let hello = bound.effective_hello();
         let max_chars = effective_chunk_chars(
             policy,
             hello.limits.clamped_to_ceiling().max_text_chars as usize,
@@ -648,6 +786,7 @@ impl ThreadAppendCoordinator {
         let send_res = send_locked_chunks(
             store,
             bound,
+            &hello,
             &SendLockedParams {
                 ws,
                 connection_id: &binding.connection_id,
@@ -663,12 +802,10 @@ impl ThreadAppendCoordinator {
 
         match send_res {
             Ok((locked_thread, first_cm_id, sent_count)) => {
-                let sum_hash = sha256_hex(&body_text);
                 let tk_str = locked_thread
                     .as_ref()
                     .or(existing_thread.as_ref())
                     .map(|t| t.as_str());
-                let is_terminal = stage.is_terminal();
 
                 store.write(|w| {
                     bindings_repo::record_report(
@@ -687,6 +824,7 @@ impl ThreadAppendCoordinator {
                         },
                     )
                 })?;
+                self.record_sent_stage_hash(ws, task_id, stage, &sum_hash, now_ms);
 
                 if is_terminal {
                     if let Some(root_loc) = &root_locator {
@@ -694,9 +832,10 @@ impl ThreadAppendCoordinator {
                             TaskStage::Completed => SemanticReaction::Done,
                             _ => SemanticReaction::Failed,
                         };
-                        let _ = react_semantic(
+                        let _ = replace_semantic_reaction(
                             bound,
                             root_loc,
+                            Some(SemanticReaction::Ack),
                             reaction,
                             format!("ta-done:{}:{}", task_id, stage.as_str()),
                         )
@@ -721,6 +860,10 @@ impl ThreadAppendCoordinator {
                 })
             }
             Err(err) => {
+                if is_terminal {
+                    let _ = store
+                        .write(|w| bindings_repo::release_terminal_claim(w, ws, task_id, now_ms));
+                }
                 record_append_metrics(stage, "error", 0);
                 Err(crate::ChannelError::Internal(format!(
                     "thread_append send failed: {err}"
@@ -811,6 +954,39 @@ impl ThreadAppendCoordinator {
             return Ok(Some(outcome));
         }
 
+        // Active non-terminal item with completed plan steps: emit a single concise milestone
+        // (15s cooldown + content-hash dedup inside `append_node`).
+        if !item.plan.is_empty() {
+            let done_count = item.plan.iter().filter(|s| s.done).count();
+            if done_count > 0
+                && let Some(latest_done) = item.plan.iter().rev().find(|s| s.done)
+                && !latest_done.step.trim().is_empty()
+            {
+                let milestone_text = format!(
+                    "({}/{}) {}",
+                    done_count,
+                    item.plan.len(),
+                    latest_done.step.trim()
+                );
+                let outcome = self
+                    .append_node(
+                        store,
+                        &bound,
+                        ws,
+                        item_id,
+                        ThreadAppendNode::Milestone {
+                            text: milestone_text,
+                            idempotency_key: None,
+                        },
+                        None,
+                        policy,
+                        now_ms,
+                    )
+                    .await?;
+                return Ok(Some(outcome));
+            }
+        }
+
         Ok(None)
     }
 }
@@ -884,6 +1060,7 @@ fn build_locked_thread_target(
     space_id: RemoteSpaceId,
     existing_thread: Option<&ThreadId>,
     root_locator: Option<&MessageLocator>,
+    can_start_from_message: bool,
 ) -> OutboundTarget {
     match (existing_thread, root_locator) {
         (Some(tid), loc) => OutboundTarget {
@@ -894,11 +1071,17 @@ fn build_locked_thread_target(
             reply_to: loc.cloned(),
             broadcast_to_space: false,
         },
-        (None, Some(loc)) => OutboundTarget {
+        (None, Some(loc)) if can_start_from_message => OutboundTarget {
             space_id,
             thread: ThreadTarget::StartFromMessage {
                 locator: loc.clone(),
             },
+            reply_to: Some(loc.clone()),
+            broadcast_to_space: false,
+        },
+        (None, Some(loc)) => OutboundTarget {
+            space_id,
+            thread: ThreadTarget::MainTimeline,
             reply_to: Some(loc.clone()),
             broadcast_to_space: false,
         },
@@ -1280,10 +1463,10 @@ struct SendLockedParams<'a> {
 async fn send_locked_chunks(
     store: &Store,
     bound: &BoundDriver,
+    hello: &steve_channel_api::ChannelHello,
     params: &SendLockedParams<'_>,
     chunks: &[MessageContent],
 ) -> Result<(Option<ThreadId>, Option<String>, usize), ChannelError> {
-    let hello = bound.effective_hello();
     let mut locked_thread = match &params.target.thread {
         ThreadTarget::Existing { thread_id } => Some(thread_id.clone()),
         _ => None,
@@ -1303,7 +1486,14 @@ async fn send_locked_chunks(
                 broadcast_to_space: false,
             }
         } else {
-            params.target.clone()
+            // Chunk 1 did not return a thread ID: never re-issue `StartFromMessage` on subsequent
+            // chunks (keep anchoring via `reply_to` on main timeline).
+            OutboundTarget {
+                space_id: params.target.space_id.clone(),
+                thread: ThreadTarget::MainTimeline,
+                reply_to: params.target.reply_to.clone(),
+                broadcast_to_space: false,
+            }
         };
 
         let idem = if chunks.len() == 1 {

@@ -1,6 +1,6 @@
 //! Durable repository for `channel_proactive_outbox`: bounded, TTL-guarded, per-space rate-limited
-//! completion/attention notifications with exponential retry backoff and startup `inflight` crash
-//! recovery (`BOT-REPLY-EFFECTS-FROM-DSH.md` §2.8).
+//! completion/attention notifications with exponential retry backoff and lease-guarded `inflight`
+//! crash recovery.
 
 use sea_query::{Expr, ExprTrait, Func, Order, Query};
 use steve_channel_api::{
@@ -11,6 +11,10 @@ use steve_channel_api::{
 
 use crate::contract::Q;
 use crate::{Read, Result, W};
+
+/// Lease duration (ms) for an `inflight` outbox claim before a stalled/crashed worker's row may be
+/// reclaimed back to `pending`. Exceeds the driver RPC deadline so active sends are never stolen.
+pub const PROACTIVE_INFLIGHT_LEASE_MS: i64 = 120_000;
 
 /// Durable lifecycle state of one proactive notification record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +233,7 @@ pub fn admit(
     if let Some(existing) = get_by_idempotency_key(w, req.idempotency_key)? {
         return Ok(AdmitOutcome::Duplicate(existing));
     }
+    let _ = reclaim_expired_inflight(w, req.now_ms, PROACTIVE_INFLIGHT_LEASE_MS)?;
     let _ = expire_stale(w, req.now_ms)?;
 
     // Enforce bounded active capacity (pending + inflight <= max_active_records).
@@ -296,9 +301,10 @@ pub fn admit(
     Ok(AdmitOutcome::Admitted(inserted))
 }
 
-/// Startup crash recovery: retires expired `inflight` rows to `expired` and re-queues unexpired
-/// `inflight` rows back to `pending` so delivery resumes deterministically after Hub restart.
-pub fn recover_inflight(w: &mut W<'_>, now_ms: i64) -> Result<(u64, u64)> {
+/// Lease-guarded crash recovery: retires expired `inflight` rows (`expires_at <= now_ms`) to
+/// `expired` and re-queues only `inflight` rows whose claim lease has elapsed
+/// (`updated_at <= now_ms - lease_ms`), never stealing active rows owned by a live worker.
+pub fn reclaim_expired_inflight(w: &mut W<'_>, now_ms: i64, lease_ms: i64) -> Result<(u64, u64)> {
     let expired = w.exec(
         Query::update()
             .table("channel_proactive_outbox")
@@ -307,6 +313,7 @@ pub fn recover_inflight(w: &mut W<'_>, now_ms: i64) -> Result<(u64, u64)> {
             .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str()))
             .and_where(Expr::col("expires_at").lte(now_ms)),
     )?;
+    let lease_cutoff = now_ms.saturating_sub(std::cmp::Ord::max(lease_ms, 0));
     let requeued = w.exec(
         Query::update()
             .table("channel_proactive_outbox")
@@ -314,9 +321,16 @@ pub fn recover_inflight(w: &mut W<'_>, now_ms: i64) -> Result<(u64, u64)> {
             .value("next_attempt_at", now_ms)
             .value("updated_at", now_ms)
             .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Inflight.as_str()))
-            .and_where(Expr::col("expires_at").gt(now_ms)),
+            .and_where(Expr::col("expires_at").gt(now_ms))
+            .and_where(Expr::col("updated_at").lte(lease_cutoff)),
     )?;
     Ok((requeued, expired))
+}
+
+/// Startup recovery using [`PROACTIVE_INFLIGHT_LEASE_MS`]: reclaims only expired or lease-elapsed
+/// `inflight` rows so concurrent/rolling workers can never steal an active delivery.
+pub fn recover_inflight(w: &mut W<'_>, now_ms: i64) -> Result<(u64, u64)> {
+    reclaim_expired_inflight(w, now_ms, PROACTIVE_INFLIGHT_LEASE_MS)
 }
 
 /// Expires all `pending` rows whose `expires_at <= now_ms`.
@@ -332,10 +346,13 @@ pub fn expire_stale(w: &mut W<'_>, now_ms: i64) -> Result<u64> {
 }
 
 /// Atomically claims up to `limit` due `pending` rows (`next_attempt_at <= now_ms < expires_at`)
-/// by marking them `inflight`.
+/// using conditional `UPDATE ... WHERE id = ? AND status = 'pending' ...` so concurrent readers
+/// under `READ COMMITTED` can never double-claim the same row. Stalled `inflight` rows past
+/// [`PROACTIVE_INFLIGHT_LEASE_MS`] are reclaimed before claiming.
 pub fn claim_due(w: &mut W<'_>, now_ms: i64, limit: u64) -> Result<Vec<ProactiveOutboxRecord>> {
+    let _ = reclaim_expired_inflight(w, now_ms, PROACTIVE_INFLIGHT_LEASE_MS)?;
     let _ = expire_stale(w, now_ms)?;
-    let mut rows = w.all(
+    let candidates = w.all(
         Query::select()
             .columns(COLUMNS)
             .from("channel_proactive_outbox")
@@ -347,18 +364,25 @@ pub fn claim_due(w: &mut W<'_>, now_ms: i64, limit: u64) -> Result<Vec<Proactive
             .limit(limit),
         from_row,
     )?;
-    for row in &mut rows {
-        w.exec(
+    let mut claimed = Vec::with_capacity(candidates.len());
+    for mut row in candidates {
+        let changed = w.exec(
             Query::update()
                 .table("channel_proactive_outbox")
                 .value("status", ProactiveOutboxStatus::Inflight.as_str())
                 .value("updated_at", now_ms)
-                .and_where(Expr::col("id").eq(row.id.as_str())),
+                .and_where(Expr::col("id").eq(row.id.as_str()))
+                .and_where(Expr::col("status").eq(ProactiveOutboxStatus::Pending.as_str()))
+                .and_where(Expr::col("next_attempt_at").lte(now_ms))
+                .and_where(Expr::col("expires_at").gt(now_ms)),
         )?;
-        row.status = ProactiveOutboxStatus::Inflight;
-        row.updated_at = now_ms;
+        if changed == 1 {
+            row.status = ProactiveOutboxStatus::Inflight;
+            row.updated_at = now_ms;
+            claimed.push(row);
+        }
     }
-    Ok(rows)
+    Ok(claimed)
 }
 
 /// Marks a claimed `inflight` row successfully delivered.

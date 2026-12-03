@@ -11,7 +11,7 @@ pub enum TaskReportingMode {
     /// Bot mode (`CapabilityKey::LiveTurn`): native streaming execution card + proactive cards.
     LiveTurn,
     /// Delegated-user mode (`Mode::Own`) or plugins without `LiveTurn`: append concise updates in
-    /// the bound thread (`botmux`-style key-node text appends).
+    /// the bound thread at key lifecycle nodes.
     ThreadAppend,
 }
 
@@ -32,7 +32,7 @@ impl TaskReportingMode {
 }
 
 /// Lifecycle stage of a reported task update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskStage {
     Started,
     Progress,
@@ -366,6 +366,102 @@ pub fn record_report(
         q.value("active_turn_id", Option::<String>::None);
     }
     Ok(w.exec(&q)? > 0)
+}
+
+/// Atomically claims single-delivery terminal reporting for `task_id`.
+///
+/// Uses a single conditional `UPDATE ... WHERE terminal_delivered = 0` so concurrent workers or
+/// replayed `WorkEvent::Item` deliveries can never double-send a terminal notification.
+pub fn claim_terminal_delivery(
+    w: &mut W<'_>,
+    ws: &str,
+    task_id: &str,
+    stage: TaskStage,
+    summary_hash: &str,
+    diag_seq: Option<i64>,
+    now_ms: i64,
+) -> Result<bool> {
+    let mut q = Query::update();
+    q.table("task_channel_bindings")
+        .value("active", 0i64)
+        .value("terminal_delivered", 1i64)
+        .value("active_turn_id", Option::<String>::None)
+        .value("last_stage", stage.as_str())
+        .value("last_summary_hash", summary_hash)
+        .value("last_report_at", now_ms)
+        .value("updated_at", now_ms)
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("task_id").eq(task_id))
+        .and_where(Expr::col("terminal_delivered").eq(0i64));
+    if let Some(seq) = diag_seq {
+        q.value("last_diag_seq", seq);
+    }
+    Ok(w.exec(&q)? > 0)
+}
+
+/// Releases an atomic terminal delivery claim when delivery failed transiently and must be retried.
+pub fn release_terminal_claim(w: &mut W<'_>, ws: &str, task_id: &str, now_ms: i64) -> Result<bool> {
+    let changed = w.exec(
+        Query::update()
+            .table("task_channel_bindings")
+            .value("active", 1i64)
+            .value("terminal_delivered", 0i64)
+            .value("updated_at", now_ms)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("task_id").eq(task_id))
+            .and_where(Expr::col("terminal_delivered").eq(1i64)),
+    )?;
+    Ok(changed > 0)
+}
+
+/// Clears `active_turn_id` only if it currently matches `turn_id`.
+pub fn clear_active_turn(
+    w: &mut W<'_>,
+    ws: &str,
+    task_id: &str,
+    turn_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let changed = w.exec(
+        Query::update()
+            .table("task_channel_bindings")
+            .value("active_turn_id", Option::<String>::None)
+            .value("updated_at", now_ms)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("task_id").eq(task_id))
+            .and_where(Expr::col("active_turn_id").eq(turn_id)),
+    )?;
+    Ok(changed > 0)
+}
+
+/// Lists active task bindings that have not yet delivered a terminal summary (bounded by `limit`).
+pub fn list_active_pending_terminal(
+    r: &mut impl Read,
+    limit: u64,
+) -> Result<Vec<TaskChannelBinding>> {
+    r.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("task_channel_bindings")
+            .and_where(Expr::col("active").eq(1i64))
+            .and_where(Expr::col("terminal_delivered").eq(0i64))
+            .order_by("updated_at", Order::Asc)
+            .limit(limit),
+        from_row,
+    )
+}
+
+/// Lists all `live_turn` bindings that still reference an `active_turn_id` in durable storage
+/// (used at startup to close and clear orphaned live turns left behind by an unclean crash).
+pub fn list_orphaned_live_turns(r: &mut impl Read) -> Result<Vec<TaskChannelBinding>> {
+    r.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("task_channel_bindings")
+            .and_where(Expr::col("reporting_mode").eq(TaskReportingMode::LiveTurn.as_str()))
+            .and_where(Expr::col("active_turn_id").is_not_null()),
+        from_row,
+    )
 }
 
 /// Marks a task-channel binding inactive once the task completes, is cancelled, or its upstream

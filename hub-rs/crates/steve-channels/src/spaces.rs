@@ -1667,6 +1667,8 @@ impl steve_modules::contacts::SpacePort for Spaces {
 }
 
 /// The capability for sending as you.
+/// Capability code required for a Bot connection to send messages.
+pub const SEND_CAP: &str = "msg.send";
 pub const SEND_AS_USER_CAP: &str = "msg.send_as_user";
 
 /// Whether `connection` may send as you: its enabled caps include `msg.send_as_user` (the grant

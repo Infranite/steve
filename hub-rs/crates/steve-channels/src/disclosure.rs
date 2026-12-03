@@ -1175,20 +1175,29 @@ pub fn evaluate_space_audience(
 ) -> steve_store::Result<AudienceEvaluation> {
     use steve_channel_api::ExternalBoundary;
     use steve_store::channel_spaces::{members, registration, v2 as space_v2};
-    use steve_store::connections::v2 as conn_v2;
     let people = members::people(r, &space.id)?;
     let v2_meta = space_v2::get_meta(r, &space.id)?;
-    let is_v2_conn = conn_v2::load_state(r, &space.workspace_id, &space.connection_id)?
-        .is_some_and(|s| s.account_mode.is_some());
+    let is_v2_space = space.system_id == crate::adapters::ext_ws::SYSTEM
+        || space_v2::is_v2_space(r, &space.workspace_id, &space.id, &space.connection_id)?;
     let has_external = space.has_external
         || v2_meta
             .as_ref()
             .is_some_and(|m| m.external_boundary == ExternalBoundary::HasExternal);
-    let human_count = v2_meta
-        .as_ref()
-        .and_then(|m| m.human_member_count)
-        .map(i64::from)
-        .unwrap_or(space.member_count);
+    // Cross-check `v2_meta.human_member_count` against `space.member_count` growth so a stale
+    // `human_member_count` can never understate expected human audience size.
+    let human_from_space = if space.member_count > 0 {
+        space
+            .member_count
+            .saturating_sub(space.bot_count.unwrap_or(0).max(0))
+            .max(1)
+    } else {
+        space.member_count
+    };
+    let human_count = match v2_meta.as_ref().and_then(|m| m.human_member_count) {
+        Some(h) if space.member_count > 0 => i64::from(h).max(human_from_space),
+        Some(h) => i64::from(h),
+        None => space.member_count,
+    };
     let mut a = Audience {
         external: has_external,
         scopes: vec![format!("space:{}", space.id)],
@@ -1284,8 +1293,9 @@ pub fn evaluate_space_audience(
     } else {
         false
     };
-    let v2_members_incomplete = is_v2_conn && !v2_meta.as_ref().is_some_and(|m| m.members_complete);
-    let v2_boundary_unknown = is_v2_conn
+    let v2_members_incomplete =
+        is_v2_space && !v2_meta.as_ref().is_some_and(|m| m.members_complete);
+    let v2_boundary_unknown = is_v2_space
         && v2_meta
             .as_ref()
             .is_none_or(|m| m.external_boundary == ExternalBoundary::Unknown);
@@ -1404,6 +1414,44 @@ pub fn evaluate_space_audience(
         recorded_people,
         expected_people,
     })
+}
+
+/// Deterministic audience-aware disclosure check for `channel.v2` outbound writes
+/// (`live_turn`, `proactive_outbox`, `thread_append`, `outbound_v2`).
+///
+/// - For strictly verified `AudienceScope::Private` (owner-only), returns `Ok(None)`.
+/// - For `Workspace` or `SpaceOnly` (including external or unverified spaces), loads workspace
+///   contact/organization/space names via [`Names::load`] and returns `Ok(Some(terms))` whenever
+///   `text` mentions any contact, organization, or other space outside the evaluated audience.
+/// - Fails closed (`Ok(Some(["audience_unresolvable"]))`) if the sending account or workspace
+///   owner cannot be resolved.
+pub fn check_v2_outbound_text(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    connection_id: &str,
+    space: &crate::spaces::SpaceRow,
+    text: &str,
+    now_ms: i64,
+) -> steve_store::Result<Option<Vec<String>>> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let Ok((account, _)) = crate::bindings::connection_account(r, ws, connection_id) else {
+        return Ok(Some(vec!["audience_unresolvable".into()]));
+    };
+    let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
+        return Ok(Some(vec!["audience_unresolvable".into()]));
+    };
+    let eval = evaluate_space_audience(r, space, &account, &owner, now_ms)?;
+    if eval.scope == AudienceScope::Private {
+        return Ok(None);
+    }
+    let names = Names::load(r, ws)?;
+    let sensitive = names.sensitive_in(text, &eval.audience);
+    if !sensitive.is_empty() {
+        return Ok(Some(sensitive));
+    }
+    Ok(None)
 }
 
 /// The audience of a space: all recorded human members (never subtracting a human sender), whether

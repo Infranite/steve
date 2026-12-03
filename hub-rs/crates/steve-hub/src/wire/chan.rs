@@ -137,6 +137,53 @@ impl steve_channels::conversations::Thread for CoreThread {
             .map(|outcome| outcome.stopped())
             .map_err(|e| e.to_string())
     }
+
+    fn resolve_decision(
+        &self,
+        ws: &str,
+        actor_user_id: &str,
+        decision_id: &str,
+        choice: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let caller = steve_modules::Caller {
+            ws: ws.to_owned(),
+            me: actor_user_id.to_owned(),
+        };
+        self.0
+            .decision_command(
+                &caller,
+                decision_id,
+                None,
+                steve_core::DecisionCommand::Resolve {
+                    choice: choice.to_owned(),
+                    text: text.to_owned(),
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn dismiss_decision(
+        &self,
+        ws: &str,
+        actor_user_id: &str,
+        decision_id: &str,
+    ) -> Result<(), String> {
+        let caller = steve_modules::Caller {
+            ws: ws.to_owned(),
+            me: actor_user_id.to_owned(),
+        };
+        self.0
+            .decision_command(
+                &caller,
+                decision_id,
+                None,
+                steve_core::DecisionCommand::Dismiss,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// The channel module as the owner of steve-core's guest conversations.

@@ -21,12 +21,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use steve_channel_api::{
-    ActorOrigin, AuthState, CommandEvent, ContentBlock, ExternalBoundary, IdempotencyKey,
-    IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck, InteractionEvent,
-    MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget, MessageCreatedEvent,
-    MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind, PrincipalRef,
-    ReactionChangedEvent, ReactionOp, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
-    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
+    ActorOrigin, AuthState, CardAction, CommandEvent, ContentBlock, ExternalBoundary,
+    IdempotencyKey, IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck,
+    InteractionEvent, MediaKind, MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget,
+    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind,
+    PrincipalRef, ReactionChangedEvent, ReactionOp, SpaceChangeKind, SpaceKind as V2SpaceKind,
+    SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
 };
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::{
@@ -230,7 +230,20 @@ async fn dispatch_envelope(
         InboundEvent::Typing(_ev) => Ok(InboundV2Outcome::Ignored("typing")),
         InboundEvent::StreamGap(gap) => Ok(InboundV2Outcome::StreamGapRequested(gap)),
         InboundEvent::AuthStateChanged(ev) => {
-            bound.update_auth_state(ev.auth_state);
+            bound.update_auth_and_write_policy(ev.auth_state, ev.write_policy);
+            let policy_val =
+                Value::from(crate::adapters::ext_ws::write_policy_name(ev.write_policy));
+            let at = now;
+            ch.connections()
+                .update_config(ws, conn, move |c| {
+                    if c.get(crate::adapters::ext_ws::WRITE_POLICY) == Some(&policy_val) {
+                        return false;
+                    }
+                    c[crate::adapters::ext_ws::WRITE_POLICY] = policy_val;
+                    c[crate::adapters::ext_ws::WRITE_POLICY_AT] = at.into();
+                    true
+                })
+                .await;
             Ok(InboundV2Outcome::AuthStateUpdated(ev.auth_state))
         }
         InboundEvent::CapabilitiesChanged(caps) => {
@@ -319,25 +332,55 @@ pub(crate) fn principal_to_sender(system: &str, realm: &str, principal: &Princip
     sender
 }
 
+fn is_safe_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
 fn collect_attachments(blocks: &[ContentBlock], out: &mut Vec<Value>) {
     for block in blocks {
         match block {
-            ContentBlock::Attachment { attachment } => {
-                out.push(json!({
-                    "type": attachment.kind.code(),
-                    "key": attachment.asset_id.as_str(),
-                    "name": attachment.name,
-                    "mime": attachment.mime,
-                    "size_bytes": attachment.size_bytes,
-                }));
-            }
+            ContentBlock::Attachment { attachment } => match attachment.kind {
+                MediaKind::Image => {
+                    out.push(json!({
+                        "type": "image",
+                        "key": attachment.asset_id.as_str(),
+                        "name": attachment.name,
+                        "mime": attachment.mime,
+                        "size_bytes": attachment.size_bytes,
+                    }));
+                }
+                MediaKind::File | MediaKind::Audio | MediaKind::Video | MediaKind::Sticker => {
+                    out.push(json!({
+                        "type": "file",
+                        "kind": attachment.kind.code(),
+                        "key": attachment.asset_id.as_str(),
+                        "name": attachment.name,
+                        "mime": attachment.mime,
+                        "size_bytes": attachment.size_bytes,
+                    }));
+                }
+            },
             ContentBlock::List { items, .. } => {
                 for item in items {
                     collect_attachments(item, out);
                 }
             }
             ContentBlock::BlockQuote { blocks } => collect_attachments(blocks, out),
-            ContentBlock::Card { card } => collect_attachments(&card.body, out),
+            ContentBlock::Card { card } => {
+                collect_attachments(&card.body, out);
+                for action in &card.actions {
+                    if let CardAction::Link { label, url } = action
+                        && is_safe_http_url(url)
+                    {
+                        out.push(json!({
+                            "type": "link",
+                            "label": label,
+                            "url": url.trim(),
+                        }));
+                    }
+                }
+            }
             ContentBlock::Paragraph { .. }
             | ContentBlock::Heading { .. }
             | ContentBlock::CodeBlock { .. }
@@ -446,7 +489,8 @@ pub(crate) fn message_created_to_inbound(
     via: &str,
     ev: &MessageCreatedEvent,
 ) -> InboundMessage {
-    let space_ext = ev.locator.space_id.as_str();
+    let space_ext_owned = ev.locator.space_id.as_str().to_owned();
+    let space_ext = space_ext_owned.as_str();
     let external_id = match (
         ev.locator.platform_id.as_ref(),
         ev.locator.source_id.as_ref(),
@@ -562,6 +606,34 @@ fn ensure_space_row(
     Ok(space)
 }
 
+fn update_presentation_only(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    space_id: &str,
+    meta: &SpaceMetadata,
+    now: i64,
+) -> ChannelResult<()> {
+    let existing = space_v2::get_meta(w, space_id)?;
+    let avatar_asset_id = crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref())
+        .or_else(|| existing.as_ref().and_then(|p| p.avatar_asset_id.clone()));
+    let native_url = meta
+        .native_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing.and_then(|p| p.native_url));
+    space_v2::update_presentation_meta(
+        w,
+        ws,
+        space_id,
+        avatar_asset_id.as_deref(),
+        native_url.as_deref(),
+        now,
+    )?;
+    Ok(())
+}
+
 async fn handle_space_updated(
     ch: &Channels,
     ws: &str,
@@ -592,19 +664,8 @@ async fn handle_space_updated(
             };
             if let Some(meta) = ev.metadata.as_ref() {
                 let space_id = change.space_id.clone();
-                ch.store().write(|w| {
-                    let prev_complete =
-                        space_v2::get_meta(w, &space_id)?.is_some_and(|m| m.members_complete);
-                    crate::avatars::sync_space_v2_metadata(
-                        w,
-                        ws,
-                        &space_id,
-                        meta,
-                        prev_complete,
-                        None,
-                        now,
-                    )
-                })?;
+                ch.store()
+                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now))?;
             }
             return Ok(InboundV2Outcome::SpaceSynced {
                 space_id: change.space_id,
@@ -640,6 +701,7 @@ async fn handle_space_updated(
                         )
                     })?;
                 }
+                let _ = ch.sync_space_members_v2(ws, conn, ext).await;
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
                 });
@@ -669,39 +731,62 @@ async fn handle_space_updated(
             registration::set_state(w, &space.id, registration::State::Active, now)?;
         }
         if let Some(meta) = ev.metadata.as_ref() {
-            if !meta.name.trim().is_empty() {
-                registration::describe(
-                    w,
-                    &space.id,
-                    meta.name.trim(),
-                    meta.member_count
-                        .and_then(|c| i64::try_from(c).ok())
-                        .unwrap_or(space.member_count),
-                    meta.bot_member_count.map(i64::from),
-                    meta.external_boundary == ExternalBoundary::HasExternal,
-                    None,
-                    now,
-                )?;
+            match ev.change {
+                SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged => {
+                    // Presentation-only updates MUST NEVER refresh `membership_verified_conn` or
+                    // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
+                    if !meta.name.trim().is_empty() {
+                        registration::rename_only(w, &space.id, meta.name.trim(), now)?;
+                    }
+                    update_presentation_only(w, ws, &space.id, meta, now)?;
+                    // Fail-closed escalation if the update reports external members.
+                    if meta.external_boundary == ExternalBoundary::HasExternal {
+                        crate::avatars::sync_space_v2_metadata(
+                            w, ws, &space.id, meta, false, None, now,
+                        )?;
+                    }
+                }
+                _ => {
+                    // Metadata/boundary/unarchive updates invalidate verification until full
+                    // paginated member sync re-verifies completeness (`members_complete = false`,
+                    // `verified_conn = None`).
+                    if !meta.name.trim().is_empty() {
+                        registration::describe(
+                            w,
+                            &space.id,
+                            meta.name.trim(),
+                            meta.member_count
+                                .and_then(|c| i64::try_from(c).ok())
+                                .unwrap_or(space.member_count),
+                            meta.bot_member_count.map(i64::from),
+                            meta.external_boundary == ExternalBoundary::HasExternal,
+                            None,
+                            now,
+                        )?;
+                    }
+                    let mut invalidated = meta.clone();
+                    invalidated.human_member_count = None;
+                    crate::avatars::sync_space_v2_metadata(
+                        w,
+                        ws,
+                        &space.id,
+                        &invalidated,
+                        false,
+                        None,
+                        now,
+                    )?;
+                }
             }
-            let prev_complete =
-                space_v2::get_meta(w, &space.id)?.is_some_and(|m| m.members_complete);
-            let members_complete = prev_complete
-                && !matches!(
-                    ev.change,
-                    SpaceChangeKind::Joined | SpaceChangeKind::ExternalBoundaryChanged
-                );
-            crate::avatars::sync_space_v2_metadata(
-                w,
-                ws,
-                &space.id,
-                meta,
-                members_complete,
-                members_complete.then_some(conn),
-                now,
-            )?;
         }
         Ok(space.id)
     })?;
+
+    if matches!(
+        ev.change,
+        SpaceChangeKind::Unarchived | SpaceChangeKind::ExternalBoundaryChanged
+    ) {
+        let _ = ch.sync_space_members_v2(ws, conn, ext).await;
+    }
 
     Ok(InboundV2Outcome::SpaceSynced { space_id })
 }
@@ -715,7 +800,8 @@ async fn handle_message_created(
     ev: MessageCreatedEvent,
     now: i64,
 ) -> ChannelResult<InboundV2Outcome> {
-    let space_ext = ev.locator.space_id.as_str();
+    let space_ext_owned = ev.locator.space_id.as_str().to_owned();
+    let space_ext = space_ext_owned.as_str();
     if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
         return Err(ApiError::invalid("space_id"));
     }
@@ -771,8 +857,12 @@ async fn handle_message_created(
         &ev,
     );
     let is_self_manual = ev.actor_origin.is_self_manual();
+    let is_pre_deleted = ev.deleted.is_some();
 
-    let inbound = ch.on_message(ws, conn, msg).await?;
+    // Persist Layer 1 v2 fields (`content_json`, `reply_to_message_id`, `actor_origin`) and any
+    // `deleted` tombstone BEFORE rule evaluation / responder execution so rules always see
+    // structured v2 metadata and deleted inbound messages never trigger rules.
+    let mut inbound = ch.on_inbound(ws, conn, msg).await?;
 
     if !inbound.blocked && !inbound.message_id.is_empty() && !inbound.duplicate {
         let space_id = inbound.space_id.clone();
@@ -817,6 +907,44 @@ async fn handle_message_created(
     // Owner takeover: manual owner message cancels active Bot live turns on this space.
     if is_self_manual && !inbound.space_id.is_empty() {
         cancel_and_close_space_turns(ch, Some(conn), &inbound.space_id, now).await;
+    }
+
+    if !is_pre_deleted {
+        if inbound.duplicate {
+            if !inbound.blocked
+                && !inbound.message_id.is_empty()
+                && inbound.next != crate::Next::Record(crate::inbound::LABEL_ECHO)
+            {
+                inbound.response = ch.on_command(ws, conn, &inbound).await?;
+                if let Some(r) = &inbound.response {
+                    ch.store().write(|tx| {
+                        crate::respond::mark_message_event(tx, &inbound.message_id, r)
+                    })?;
+                }
+            }
+        } else if !inbound.blocked && !inbound.message_id.is_empty() {
+            // Ensure newly discovered or unverified v2 spaces attempt a full member sync before
+            // rules/disclosure run so verified internal DMs/groups are not permanently stuck at
+            // `SpaceOnly`.
+            let needs_member_sync = ch
+                .store()
+                .read(|r| space_v2::get_meta(r, &inbound.space_id))
+                .ok()
+                .flatten()
+                .is_none_or(|m| !m.members_complete);
+            if needs_member_sync
+                && bound
+                    .effective_hello()
+                    .capabilities
+                    .audience
+                    .spec()
+                    .is_some_and(|a| a.can_list_members)
+            {
+                let _ = ch.sync_space_members_v2(ws, conn, space_ext).await;
+            }
+            let r = ch.respond(ws, conn, &inbound).await?;
+            inbound.response = Some(r);
+        }
     }
 
     Ok(InboundV2Outcome::StoredMessage {
@@ -1158,37 +1286,156 @@ async fn handle_membership_changed(
         return Ok(InboundV2Outcome::Ignored("membership_unknown_space"));
     };
 
-    if ev.external_boundary.is_some() || ev.member_count.is_some() {
-        ch.store().write(|w| -> ChannelResult<()> {
-            let prev = space_v2::get_meta(w, &space_id)?;
-            let boundary = ev
-                .external_boundary
-                .or_else(|| prev.as_ref().map(|p| p.external_boundary))
-                .unwrap_or(ExternalBoundary::Unknown);
-            let members_complete =
-                prev.as_ref().is_some_and(|p| p.members_complete) && ev.external_boundary.is_none();
-            space_v2::update_meta(
-                w,
-                ws,
-                &space_id,
-                &space_v2::SpaceV2MetaUpdate {
-                    avatar_url: None,
-                    avatar_asset_id: prev.as_ref().and_then(|p| p.avatar_asset_id.as_deref()),
-                    native_url: prev.as_ref().and_then(|p| p.native_url.as_deref()),
-                    external_boundary: boundary,
-                    members_complete,
-                    member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
-                    human_member_count: prev.as_ref().and_then(|p| p.human_member_count),
-                    bot_member_count: prev.as_ref().and_then(|p| p.bot_member_count),
-                    verified_conn: members_complete.then_some(conn),
-                },
-                now,
-            )?;
-            Ok(())
-        })?;
-    }
+    // Any membership change invalidates prior `members_complete`, `human_member_count`, and
+    // `membership_verified_*` fail-closed (never refreshing `verified_conn` from stale state).
+    ch.store().write(|w| -> ChannelResult<()> {
+        let prev = space_v2::get_meta(w, &space_id)?;
+        let boundary = if ev.external_boundary == Some(ExternalBoundary::HasExternal)
+            || prev
+                .as_ref()
+                .is_some_and(|p| p.external_boundary == ExternalBoundary::HasExternal)
+            || ev.members.iter().any(|m| {
+                m.principal.is_external || m.principal.kind == PrincipalKind::ExternalGuest
+            }) {
+            ExternalBoundary::HasExternal
+        } else {
+            ExternalBoundary::Unknown
+        };
+        space_v2::update_meta(
+            w,
+            ws,
+            &space_id,
+            &space_v2::SpaceV2MetaUpdate {
+                avatar_url: None,
+                avatar_asset_id: prev.as_ref().and_then(|p| p.avatar_asset_id.as_deref()),
+                native_url: prev.as_ref().and_then(|p| p.native_url.as_deref()),
+                external_boundary: boundary,
+                members_complete: false,
+                member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
+                human_member_count: None,
+                bot_member_count: None,
+                verified_conn: None,
+            },
+            now,
+        )?;
+        Ok(())
+    })?;
 
     Ok(InboundV2Outcome::MembershipUpdated { space_id })
+}
+
+fn resolve_interaction_actor_user(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    actor: &PrincipalRef,
+) -> Option<String> {
+    let facts = ch.facts(ws, conn).ok()?;
+    let realm = bound.hello().realm;
+    ch.store()
+        .read(|r| -> ChannelResult<Option<String>> {
+            let system_id = facts_system(r, &facts.account_id)?;
+            let handle = principal_to_handle(&system_id, realm.as_str(), actor);
+            for raw in std::iter::once(&handle.handle).chain(handle.extra.iter()) {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some(acc_id) = steve_store::accounts::by_any_handle(r, ws, raw)?
+                    && let Some(acc) = steve_store::Accounts(r).get(&acc_id)?
+                    && let Some(uid) = steve_store::parties::linked_user(r, ws, &acc.party_id)?
+                {
+                    return Ok(Some(uid));
+                }
+            }
+            // Fallback for raw principal handle stored directly on an account row.
+            if let Some(acc_id) = steve_store::accounts::by_any_handle(r, ws, actor.id.as_str())?
+                && let Some(acc) = steve_store::Accounts(r).get(&acc_id)?
+                && let Some(uid) = steve_store::parties::linked_user(r, ws, &acc.party_id)?
+            {
+                return Ok(Some(uid));
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten()
+}
+
+fn pick_approval_choice(
+    d: &steve_store::Decision,
+    decision: steve_channel_api::ApprovalDecisionKind,
+) -> String {
+    // Tool-call options follow `"<code>|<label>|<kind>"` (e.g. `"a|允许|allow_once"`),
+    // while standard approval options are plain codes (`"yes"`, `"no"`).
+    // `Core::decision_command` validates against `<code>` (part 0).
+    let parsed: Vec<(&str, Option<&str>)> = d
+        .options
+        .iter()
+        .map(|o| {
+            if d.subject_type == "tool_call" {
+                let mut parts = o.split('|');
+                let code = parts.next().unwrap_or(o.as_str());
+                let _label = parts.next();
+                let kind = parts.next();
+                (code, kind)
+            } else {
+                (o.as_str(), None)
+            }
+        })
+        .collect();
+    match decision {
+        steve_channel_api::ApprovalDecisionKind::AllowOnce => {
+            for want in ["allow_once", "yes", "approve", "allow"] {
+                if let Some((code, _)) = parsed.iter().find(|(c, k)| *c == want || *k == Some(want))
+                {
+                    return (*code).to_owned();
+                }
+            }
+            parsed.first().map(|(c, _)| *c).unwrap_or("yes").to_owned()
+        }
+        steve_channel_api::ApprovalDecisionKind::Deny => {
+            for want in ["reject_once", "no", "deny", "reject"] {
+                if let Some((code, _)) = parsed.iter().find(|(c, k)| *c == want || *k == Some(want))
+                {
+                    return (*code).to_owned();
+                }
+            }
+            parsed.last().map(|(c, _)| *c).unwrap_or("no").to_owned()
+        }
+    }
+}
+
+fn format_human_input_answers(
+    answers: &BTreeMap<String, steve_channel_api::HumanInputAnswer>,
+) -> (String, String) {
+    let mut choice = String::new();
+    let mut parts = Vec::new();
+    for (qid, ans) in answers {
+        let mut rendered = Vec::new();
+        if !ans.selected.is_empty() {
+            if choice.is_empty() {
+                choice = ans.selected[0].clone();
+            }
+            rendered.push(ans.selected.join(", "));
+        }
+        if let Some(text) = ans
+            .free_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rendered.push(text.to_owned());
+        }
+        if !rendered.is_empty() {
+            parts.push(format!("{qid}: {}", rendered.join(" / ")));
+        }
+    }
+    let text = parts.join("\n");
+    if choice.is_empty() {
+        choice = text.clone();
+    }
+    (choice, text)
 }
 
 async fn handle_interaction_triggered(
@@ -1201,7 +1448,7 @@ async fn handle_interaction_triggered(
 ) -> ChannelResult<InboundV2Outcome> {
     let handled = ch
         .live_turns()
-        .handle_interaction_event(bound, &ev, now)
+        .handle_interaction_event(bound, Some(ch.store()), &ev, now)
         .await
         .map_err(|err| ApiError::Internal(format!("interaction handling failed: {err}")))?;
 
@@ -1227,6 +1474,134 @@ async fn handle_interaction_triggered(
                 ch.stop_conversation_space(ws, &space_id);
             }
         }
+        HandledInteraction::ApprovalDecided {
+            decision_id: Some(did),
+            decision,
+            ..
+        } => {
+            if let Some(thread) = ch.thread().cloned() {
+                if let Some(actor_user) =
+                    resolve_interaction_actor_user(ch, ws, conn, bound, &ev.actor)
+                    && let Ok(Some(dec)) = ch.store().decisions().get(did)
+                {
+                    let choice = pick_approval_choice(&dec, *decision);
+                    let ws_owned = ws.to_owned();
+                    let did_owned = did.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        thread.resolve_decision(&ws_owned, &actor_user, &did_owned, &choice, "")
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => {
+                            metrics::counter!(
+                                "steve_channel_v2_decision_sync_total",
+                                "direction" => "im_to_hub",
+                                "kind" => "approval",
+                                "result" => "ok"
+                            )
+                            .increment(1);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                decision_id = %did,
+                                "IM approval callback could not resolve Hub decision: {err}"
+                            );
+                            metrics::counter!(
+                                "steve_channel_v2_decision_sync_total",
+                                "direction" => "im_to_hub",
+                                "kind" => "approval",
+                                "result" => "error"
+                            )
+                            .increment(1);
+                        }
+                        Err(err) => {
+                            tracing::warn!(decision_id = %did, "IM approval join error: {err}");
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        decision_id = %did,
+                        actor = %ev.actor.id,
+                        "IM approval actor is not linked to a Hub workspace user; decision not settled"
+                    );
+                    metrics::counter!(
+                        "steve_channel_v2_decision_sync_total",
+                        "direction" => "im_to_hub",
+                        "kind" => "approval",
+                        "result" => "unlinked_actor"
+                    )
+                    .increment(1);
+                }
+            }
+        }
+        HandledInteraction::HumanInputResolved {
+            decision_id: Some(did),
+            outcome,
+            answers,
+            ..
+        } => {
+            if let Some(thread) = ch.thread().cloned() {
+                if let Some(actor_user) =
+                    resolve_interaction_actor_user(ch, ws, conn, bound, &ev.actor)
+                {
+                    let ws_owned = ws.to_owned();
+                    let did_owned = did.clone();
+                    let outcome = *outcome;
+                    let (choice, text) = format_human_input_answers(answers);
+                    let res = tokio::task::spawn_blocking(move || match outcome {
+                        steve_channel_api::HumanInputOutcome::Submitted => thread.resolve_decision(
+                            &ws_owned,
+                            &actor_user,
+                            &did_owned,
+                            &choice,
+                            &text,
+                        ),
+                        _ => thread.dismiss_decision(&ws_owned, &actor_user, &did_owned),
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => {
+                            metrics::counter!(
+                                "steve_channel_v2_decision_sync_total",
+                                "direction" => "im_to_hub",
+                                "kind" => "human_input",
+                                "result" => "ok"
+                            )
+                            .increment(1);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                decision_id = %did,
+                                "IM human_input callback could not settle Hub decision: {err}"
+                            );
+                            metrics::counter!(
+                                "steve_channel_v2_decision_sync_total",
+                                "direction" => "im_to_hub",
+                                "kind" => "human_input",
+                                "result" => "error"
+                            )
+                            .increment(1);
+                        }
+                        Err(err) => {
+                            tracing::warn!(decision_id = %did, "IM human_input join error: {err}");
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        decision_id = %did,
+                        actor = %ev.actor.id,
+                        "IM human_input actor is not linked to a Hub workspace user; decision not settled"
+                    );
+                    metrics::counter!(
+                        "steve_channel_v2_decision_sync_total",
+                        "direction" => "im_to_hub",
+                        "kind" => "human_input",
+                        "result" => "unlinked_actor"
+                    )
+                    .increment(1);
+                }
+            }
+        }
         HandledInteraction::NotLiveTurnAction => {
             // Fail-closed: unknown card action never hangs the native IM button spinner.
             let _ = bound
@@ -1241,8 +1616,12 @@ async fn handle_interaction_triggered(
                 .await;
         }
         HandledInteraction::Rejected { .. }
-        | HandledInteraction::ApprovalDecided { .. }
-        | HandledInteraction::HumanInputResolved { .. } => {}
+        | HandledInteraction::ApprovalDecided {
+            decision_id: None, ..
+        }
+        | HandledInteraction::HumanInputResolved {
+            decision_id: None, ..
+        } => {}
     }
 
     Ok(InboundV2Outcome::InteractionHandled(handled))

@@ -447,6 +447,196 @@ pub trait Thread: Send + Sync {
     fn stop_space(&self, _ws: &str, _space: &str) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// Resolves a Hub `Decision` on behalf of `actor_user_id` (wired from fail-closed IM
+    /// interactive approval / human-input callbacks).
+    fn resolve_decision(
+        &self,
+        _ws: &str,
+        _actor_user_id: &str,
+        _decision_id: &str,
+        _choice: &str,
+        _text: &str,
+    ) -> Result<(), String> {
+        Err("decision resolution not supported".into())
+    }
+
+    /// Dismisses a Hub `Decision` on behalf of `actor_user_id` (wired from fail-closed IM
+    /// human-input cancel callbacks).
+    fn dismiss_decision(
+        &self,
+        _ws: &str,
+        _actor_user_id: &str,
+        _decision_id: &str,
+    ) -> Result<(), String> {
+        Err("decision dismissal not supported".into())
+    }
+}
+
+pub(crate) fn extract_principal_id_from_handle(handle: &str, realm: &str) -> String {
+    if !realm.is_empty() {
+        let prefix = format!("{realm}:id:");
+        if let Some(rest) = handle.strip_prefix(&prefix) {
+            return rest.to_owned();
+        }
+    }
+    handle.to_owned()
+}
+
+pub(crate) fn owner_principal_ids_for_connection(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    conn_id: &str,
+    system_id: &str,
+    realm: &str,
+) -> Vec<steve_channel_api::PrincipalId> {
+    let Ok(owner_uid) = crate::compose::owner_user(r, ws, conn_id) else {
+        return Vec::new();
+    };
+    let Ok(Some(party)) = steve_store::Contacts::new(r).me(ws, &owner_uid) else {
+        return Vec::new();
+    };
+    let Ok(accs) = steve_store::Accounts(r).of_party(ws, &party.id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for acc in accs {
+        if acc.system_id != system_id && system_id != crate::adapters::ext_ws::SYSTEM {
+            continue;
+        }
+        let pid = extract_principal_id_from_handle(&acc.handle, realm);
+        if !pid.is_empty() {
+            let pid = steve_channel_api::PrincipalId::new(pid);
+            if !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn v2_space_kind(kind: &str) -> steve_channel_api::SpaceKind {
+    match kind {
+        "dm" => steve_channel_api::SpaceKind::Direct,
+        "self_note" => steve_channel_api::SpaceKind::SelfNote,
+        "channel" | "topic" | "topic_channel" => steve_channel_api::SpaceKind::Channel,
+        "forum" => steve_channel_api::SpaceKind::Forum,
+        _ => steve_channel_api::SpaceKind::Group,
+    }
+}
+
+fn resolve_message_locator(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    conn_id: &str,
+    hub_space_id: &str,
+    remote_space: &steve_channel_api::RemoteSpaceId,
+    message_id: &str,
+) -> ChannelResult<Option<steve_channel_api::MessageLocator>> {
+    let ext = steve_store::channel_message_repo::ingress::external_id_in_space(
+        r,
+        ws,
+        hub_space_id,
+        message_id,
+    )?;
+    let src = steve_store::channel_message_repo::provider::source_id(r, message_id, conn_id)?;
+    Ok(
+        match (
+            ext.filter(|s| !s.trim().is_empty()),
+            src.filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(pid), Some(sid)) => Some(steve_channel_api::MessageLocator::both(
+                remote_space.clone(),
+                steve_channel_api::MessageSourceId::from(sid),
+                steve_channel_api::PlatformMessageId::from(pid),
+            )),
+            (Some(pid), None) => Some(steve_channel_api::MessageLocator::from_platform(
+                remote_space.clone(),
+                steve_channel_api::PlatformMessageId::from(pid),
+            )),
+            (None, Some(sid)) => Some(steve_channel_api::MessageLocator::from_source(
+                remote_space.clone(),
+                steve_channel_api::MessageSourceId::from(sid),
+            )),
+            (None, None) => None,
+        },
+    )
+}
+
+fn resolve_requester_principal(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    plan: &Plan,
+    realm: &str,
+) -> steve_channel_api::PrincipalRef {
+    let pid = plan
+        .sender_account_id
+        .as_deref()
+        .and_then(|aid| steve_store::Accounts(r).get(aid).ok().flatten())
+        .map(|acc| extract_principal_id_from_handle(&acc.handle, realm))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            plan.sender_party_id
+                .as_deref()
+                .and_then(|pid| steve_store::Accounts(r).of_party(ws, pid).ok())
+                .and_then(|accs| accs.into_iter().next())
+                .map(|acc| extract_principal_id_from_handle(&acc.handle, realm))
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            if !plan.sender_name.trim().is_empty() {
+                plan.sender_name.trim().to_owned()
+            } else {
+                "requester".to_owned()
+            }
+        });
+    steve_channel_api::PrincipalRef::human(pid, plan.sender_name.clone())
+}
+
+fn extract_turn_usage(meta: &Value) -> Option<steve_channel_api::TurnUsage> {
+    let elapsed_ms = meta
+        .get("steps")
+        .and_then(|s| s.get("ms"))
+        .and_then(Value::as_u64);
+    let usage = meta.get("usage");
+    let input_tokens = usage
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output_tokens = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let cache_read_tokens = usage
+        .and_then(|u| u.get("cache_read_tokens"))
+        .and_then(Value::as_u64);
+    let cache_write_tokens = usage
+        .and_then(|u| u.get("cache_write_tokens"))
+        .and_then(Value::as_u64);
+    let reasoning_tokens = usage
+        .and_then(|u| u.get("reasoning_tokens"))
+        .and_then(Value::as_u64);
+    let context_used = usage
+        .and_then(|u| u.get("context_used"))
+        .and_then(Value::as_u64);
+    let context_window = usage
+        .and_then(|u| u.get("context_window"))
+        .and_then(Value::as_u64);
+    if elapsed_ms.is_none()
+        && input_tokens.is_none()
+        && output_tokens.is_none()
+        && context_used.is_none()
+    {
+        return None;
+    }
+    Some(steve_channel_api::TurnUsage {
+        elapsed_ms,
+        context_used,
+        context_window,
+        input_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        output_tokens,
+        reasoning_tokens,
+    })
 }
 
 /// Outcome of stopping an active IM conversation turn (Web Stop button or Bot live-card Stop).
@@ -501,6 +691,303 @@ impl Channels {
             stopped: stopped || turns_cancelled > 0,
             turns_cancelled,
         })
+    }
+
+    /// Returns `true` when `connection_id` has a registered, writable `channel.v2` Bot driver
+    /// advertising streaming live-turn updates.
+    pub(crate) fn has_bot_live_turn_driver(&self, connection_id: &str) -> bool {
+        let Some(bound) = self.drivers().get(connection_id) else {
+            return false;
+        };
+        let hello = bound.effective_hello();
+        hello.account_mode == steve_channel_api::AccountMode::Bot
+            && hello
+                .capabilities
+                .live_turn
+                .spec()
+                .is_some_and(|lt| lt.supports_streaming_updates)
+            && crate::outbound_v2::check_driver_writable(
+                crate::outbound_v2::WriteGatePath::LiveTurnOpen,
+                &hello,
+            )
+            .is_ok()
+    }
+
+    /// Best-effort opens a Bot live turn (`turns.open`) for a `channel.v2` Bot conversation turn
+    /// and binds it to `origin_msg_id` so `turn_router_v2` streams live events directly to it.
+    pub(crate) async fn maybe_open_bot_live_turn(&self, plan: &Plan, origin_msg_id: &str) {
+        if plan.mode != Mode::Bot || plan.act != Act::Reply {
+            return;
+        }
+        let Some(bound) = self.drivers().get(&plan.connection_id) else {
+            return;
+        };
+        let hello = bound.effective_hello();
+        if hello.account_mode != steve_channel_api::AccountMode::Bot
+            || !hello
+                .capabilities
+                .live_turn
+                .spec()
+                .is_some_and(|lt| lt.supports_streaming_updates)
+        {
+            return;
+        }
+        let realm = hello.realm.clone();
+        let params = match self.store().read(|r| -> ChannelResult<Option<_>> {
+            let Some(space) =
+                steve_store::channel_spaces::rows::get_in_workspace(r, &plan.ws, &plan.space_id)?
+            else {
+                return Ok(None);
+            };
+            let remote_space = steve_channel_api::RemoteSpaceId::new(space.external_id.clone());
+            let trigger_locator = resolve_message_locator(
+                r,
+                &plan.ws,
+                &plan.connection_id,
+                &plan.space_id,
+                &remote_space,
+                &plan.message_id,
+            )?;
+            let sender_account_id = bindings::connection_account(r, &plan.ws, &plan.connection_id)
+                .ok()
+                .map(|(a, _)| a);
+            let requester = resolve_requester_principal(r, &plan.ws, plan, realm.as_str());
+            let owner_principal_ids = owner_principal_ids_for_connection(
+                r,
+                &plan.ws,
+                &plan.connection_id,
+                &space.system_id,
+                realm.as_str(),
+            );
+            let turn_id = steve_channel_api::TurnId::new(format!("turn_{origin_msg_id}"));
+            Ok(Some(crate::live_turn::OpenBotTurnParams {
+                turn_id,
+                idempotency_key: steve_channel_api::IdempotencyKey::new(format!(
+                    "open-turn:{origin_msg_id}"
+                )),
+                workspace_id: plan.ws.clone(),
+                connection_id: plan.connection_id.clone(),
+                hub_space_id: plan.space_id.clone(),
+                remote_space_id: remote_space,
+                space_kind: v2_space_kind(&space.kind),
+                existing_thread_id: plan
+                    .thread_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| steve_channel_api::ThreadId::new(s.to_owned())),
+                trigger_locator,
+                trigger_message_id: Some(plan.message_id.clone()),
+                sender_account_id,
+                requester,
+                owner_principal_ids,
+                task_id: None,
+                placement: crate::live_turn::BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: None,
+            }))
+        }) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::debug!(
+                    space = %plan.space_id,
+                    origin = origin_msg_id,
+                    "skipping Bot live turn open (lookup failed): {err}"
+                );
+                return;
+            }
+        };
+
+        let turn_id = params.turn_id.clone();
+        match self
+            .live_turns()
+            .open_bot_turn(&bound, Some(self.store()), params, self.now())
+            .await
+        {
+            Ok(_) => {
+                self.live_turns().register_origin(&turn_id, origin_msg_id);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    space = %plan.space_id,
+                    origin = origin_msg_id,
+                    "Bot live turn open refused or unavailable: {err}"
+                );
+            }
+        }
+    }
+
+    /// Binds a newly created Hub `Item` (`item_id`) into `task_channel_bindings` for `channel.v2`
+    /// connections:
+    /// - `AccountMode::Bot`: upserts a `LiveTurn` binding (attaching `open_turn_id` when present)
+    ///   so `proactive_outbox` delivers completion/attention/decisions back into the originating
+    ///   space/turn;
+    /// - `AccountMode::DelegatedUser`: calls [`crate::thread_append::ThreadAppendCoordinator::start_bound_task`]
+    ///   to bind the locked thread and send the immediate handoff confirmation.
+    pub(crate) async fn bind_channel_task_for_item(
+        &self,
+        ws: &str,
+        plan: &Plan,
+        item_id: &str,
+        open_turn_id: Option<&steve_channel_api::TurnId>,
+    ) -> Option<crate::thread_append::ThreadAppendOutcome> {
+        let bound = self.drivers().get(&plan.connection_id)?;
+        let hello = bound.effective_hello();
+        let realm = hello.realm.clone();
+        let now = self.now();
+
+        let target_info = self
+            .store()
+            .read(|r| -> ChannelResult<Option<_>> {
+                let Some(space) =
+                    steve_store::channel_spaces::rows::get_in_workspace(r, ws, &plan.space_id)?
+                else {
+                    return Ok(None);
+                };
+                let remote_space = steve_channel_api::RemoteSpaceId::new(space.external_id.clone());
+                let trigger_locator = resolve_message_locator(
+                    r,
+                    ws,
+                    &plan.connection_id,
+                    &plan.space_id,
+                    &remote_space,
+                    &plan.message_id,
+                )?;
+                let sender_account_id = bindings::connection_account(r, ws, &plan.connection_id)
+                    .ok()
+                    .map(|(a, _)| a);
+                let requester = resolve_requester_principal(r, ws, plan, realm.as_str());
+                Ok(Some((
+                    space,
+                    remote_space,
+                    trigger_locator,
+                    sender_account_id,
+                    requester,
+                )))
+            })
+            .ok()
+            .flatten()?;
+        let (space, remote_space, trigger_locator, sender_account_id, requester) = target_info;
+
+        match hello.account_mode {
+            steve_channel_api::AccountMode::Bot => {
+                let req_name = requester
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Err(err) = self.store().write(|w| {
+                    steve_store::channel_task_bindings::bind(
+                        w,
+                        &steve_store::channel_task_bindings::BindTaskChannel {
+                            task_id: item_id,
+                            workspace_id: ws,
+                            connection_id: &plan.connection_id,
+                            space_id: &plan.space_id,
+                            thread_key: plan.thread_key.as_deref(),
+                            root_message_id: Some(plan.message_id.as_str()),
+                            status_message_id: None,
+                            reporting_mode:
+                                steve_store::channel_task_bindings::TaskReportingMode::LiveTurn,
+                            requester_principal_id: Some(requester.id.as_str()),
+                            requester_name: req_name,
+                            now_ms: now,
+                        },
+                    )
+                }) {
+                    tracing::warn!(
+                        item_id,
+                        space = %plan.space_id,
+                        "failed to bind Bot task_channel_bindings row: {err}"
+                    );
+                    return None;
+                }
+                if let Some(tid) = open_turn_id {
+                    self.live_turns()
+                        .bind_task(Some(self.store()), tid, item_id, now);
+                }
+                None
+            }
+            steve_channel_api::AccountMode::DelegatedUser => {
+                let existing_thread_id = plan
+                    .thread_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| steve_channel_api::ThreadId::new(s.to_owned()));
+                let params = crate::thread_append::ThreadAppendStartParams {
+                    workspace_id: ws.to_owned(),
+                    task_id: item_id.to_owned(),
+                    connection_id: plan.connection_id.clone(),
+                    hub_space_id: plan.space_id.clone(),
+                    remote_space_id: remote_space,
+                    space_kind: v2_space_kind(&space.kind),
+                    existing_thread_id,
+                    trigger_locator,
+                    trigger_message_id: Some(plan.message_id.clone()),
+                    sender_account_id,
+                    requester,
+                    trigger_text: plan.text.clone(),
+                    locale: None,
+                    show_ai_mark: None,
+                    idempotency_key: Some(format!("ta-start:{ws}:{item_id}")),
+                };
+                match self
+                    .thread_appends()
+                    .start_bound_task(
+                        self.store(),
+                        &bound,
+                        params,
+                        crate::thread_append::ThreadAppendPolicy::default(),
+                        now,
+                    )
+                    .await
+                {
+                    Ok(outcome) => Some(outcome),
+                    Err(err) => {
+                        tracing::debug!(
+                            item_id,
+                            space = %plan.space_id,
+                            "DelegatedUser thread_append start skipped or refused: {err}"
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    async fn close_active_bot_turn_quietly(
+        &self,
+        open: Option<&(String, steve_channel_api::TurnId)>,
+        status: steve_channel_api::TurnTerminalStatus,
+        error: Option<String>,
+        idem_tag: &str,
+    ) {
+        let Some((conn_id, turn_id)) = open else {
+            return;
+        };
+        let Some(bound) = self.drivers().get(conn_id) else {
+            return;
+        };
+        let _ = self
+            .live_turns()
+            .close_bot_turn(
+                &bound,
+                Some(self.store()),
+                turn_id,
+                crate::live_turn::CloseBotTurnParams {
+                    idempotency_key: steve_channel_api::IdempotencyKey::new(format!(
+                        "{idem_tag}:{turn_id}"
+                    )),
+                    status,
+                    final_markdown: None,
+                    error,
+                    usage: None,
+                    footer: None,
+                },
+                self.now(),
+            )
+            .await;
     }
 }
 
@@ -622,8 +1109,28 @@ impl Channels {
         let (open, owner_only) = self.store().read(|r| -> ChannelResult<_> {
             let space =
                 steve_store::channel_spaces::rows::get_in_workspace(r, &plan.ws, &plan.space_id)?;
-            let open = !space.as_ref().is_some_and(|s| s.has_external)
-                && (plan.mode == Mode::Bot || command);
+            let external_or_unknown = match &space {
+                Some(s) => {
+                    if s.has_external {
+                        true
+                    } else if s.system_id == crate::adapters::ext_ws::SYSTEM
+                        || steve_store::channel_spaces::v2::is_v2_space(
+                            r,
+                            &s.workspace_id,
+                            &s.id,
+                            &s.connection_id,
+                        )?
+                    {
+                        steve_store::channel_spaces::v2::get_meta(r, &s.id)?.is_none_or(|m| {
+                            m.external_boundary != steve_channel_api::ExternalBoundary::InternalOnly
+                        })
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            let open = !external_or_unknown && (plan.mode == Mode::Bot || command);
             let owner_only = match &space {
                 Some(space) if open => owner_only(r, &plan.ws, space, &plan.connection_id, now)?,
                 _ => false,
@@ -666,6 +1173,9 @@ impl Channels {
             .await
             .map_err(|e| steve_modules::ApiError::Internal(e.to_string()))?
             .map_err(steve_modules::ApiError::Internal)?;
+        if plan.mode == Mode::Bot && plan.act == Act::Reply {
+            self.maybe_open_bot_live_turn(plan, &id).await;
+        }
         Ok(Some(id))
     }
 
@@ -994,6 +1504,14 @@ impl Channels {
         if let Some(space) = space_of_conv(&m.space)
             && self.store().read(|r| spaces::voice(r, space))?.is_none()
         {
+            let open_live = self.live_turns().find_turn_for_origin(space, origin);
+            self.close_active_bot_turn_quietly(
+                open_live.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-disconnected",
+            )
+            .await;
             return self.conv_disconnected(&m, origin).await;
         }
         let Some((chan, plan, composed)) = self.turn_source(ws, origin)? else {
@@ -1002,13 +1520,27 @@ impl Channels {
         if m.space != conv_space(&plan.space_id) {
             return Ok(None);
         }
+        let open_live_turn = self
+            .live_turns()
+            .find_turn_for_origin(&plan.space_id, origin);
         let command = chan["command"] == true;
         if m.meta["host_reply"]["status"] == "ineligible" {
+            let stopped = m.meta.get("stopped").is_some_and(|v| v == true);
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                if stopped {
+                    steve_channel_api::TurnTerminalStatus::Cancelled
+                } else {
+                    steve_channel_api::TurnTerminalStatus::Blocked
+                },
+                None,
+                "conv-ineligible",
+            )
+            .await;
             self.react_finish(&plan.message_id, Finish::Clear).await;
             let why = m.meta["host_reply"]["reason"]
                 .as_str()
                 .unwrap_or("研究结果未获得发送资格");
-            let stopped = m.meta.get("stopped").is_some_and(|v| v == true);
             let stopped_label = steve_i18n::t!("channels.reply.stopped_label");
             let detail = SkipDetail::eligibility(
                 SkipReason::ResearchIneligible,
@@ -1038,6 +1570,13 @@ impl Channels {
         let composed = composed.filter(|c| c.says(&m.text));
         let system = system_text(&m.meta);
         if !system && composed.is_none() && !self.fixed_or_routed_answer(&m, origin)? {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Blocked,
+                None,
+                "conv-unverified",
+            )
+            .await;
             // Never turn an unclassified question, skip or pending promise into a Bot reply.
             // The handoff only contains the inbound message, not this unclassified private text.
             let detail = SkipDetail::eligibility(
@@ -1064,6 +1603,13 @@ impl Channels {
                 .as_ref()
                 .filter(|c| c.generation.outcome != Outcome::Reply)
         {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-not-reply",
+            )
+            .await;
             self.react_finish(&plan.message_id, Finish::Clear).await;
             // the message's event says what became of it (the rules' mark ran before the answer)
             let (q, why, generation) = (
@@ -1109,6 +1655,13 @@ impl Channels {
             return Ok(None);
         }
         if m.meta.get("stopped").is_some_and(|v| v == true) {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-stopped",
+            )
+            .await;
             self.react_finish(&plan.message_id, Finish::Clear).await;
             let stopped_label = steve_i18n::t!("channels.reply.stopped_label");
             let stopped_reason = steve_i18n::t!("channels.reply.stopped_reason");
@@ -1136,6 +1689,13 @@ impl Channels {
             return Ok(None);
         }
         let Some(out) = self.responder().outbound() else {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-no-outbound",
+            )
+            .await;
             return Ok(None);
         };
         if m.meta.get("error").is_some_and(|v| v == true) {
@@ -1159,12 +1719,45 @@ impl Channels {
                     .store()
                     .read(|r| personas::owner_name_for_space(r, ws, &plan.space_id))
                     .unwrap_or_default();
+                let note = failure_note(&owner);
+                if let Some((conn_id, turn_id)) = &open_live_turn
+                    && let Some(bound) = self.drivers().get(conn_id)
+                {
+                    let op_msg_id = crate::deliver::operation_message_id(&plan.ws, &op);
+                    if let Ok((_, cm_id)) = self
+                        .live_turns()
+                        .close_bot_turn_with_record(
+                            &bound,
+                            Some(self.store()),
+                            turn_id,
+                            crate::live_turn::CloseBotTurnParams {
+                                idempotency_key: steve_channel_api::IdempotencyKey::new(format!(
+                                    "conv-err:{op}"
+                                )),
+                                status: steve_channel_api::TurnTerminalStatus::Failed,
+                                final_markdown: Some(note.clone()),
+                                error: Some(note.clone()),
+                                usage: extract_turn_usage(&m.meta),
+                                footer: None,
+                            },
+                            Some(&op_msg_id),
+                            self.now(),
+                        )
+                        .await
+                    {
+                        let d = Delivered::Sent {
+                            message_id: cm_id.unwrap_or(op_msg_id),
+                        };
+                        self.mark_out_for(&m, origin, OP_FAILURE_NOTE, &d)?;
+                        return Ok(Some(d));
+                    }
+                }
                 let d = out
                     .deliver(
                         self,
                         &OutRequest {
                             target: OutTarget::reply(&plan),
-                            text: failure_note(&owner),
+                            text: note,
                             purpose: Purpose::HandoffAck,
                             approve: false,
                             generation: None,
@@ -1182,6 +1775,13 @@ impl Channels {
             return Ok(None);
         }
         if system {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-system",
+            )
+            .await;
             // the thread's own state (its queue is full): never said; a message from somebody else
             // reaches you as a handoff instead of going unanswered
             self.react_finish(&plan.message_id, Finish::Clear).await;
@@ -1206,8 +1806,50 @@ impl Channels {
         // an item made from the turn: linked to the message (back to the source when it ends)
         if let Some(item) = &m.item_id {
             self.link_item(ws, &plan, item)?;
+            let _ = self
+                .bind_channel_task_for_item(
+                    ws,
+                    &plan,
+                    item,
+                    open_live_turn.as_ref().map(|(_, tid)| tid),
+                )
+                .await;
             if as_you {
                 // “收到，已记为 …” is Steve's receipt, never said as you; the item is yours in Steve
+                return Ok(None);
+            }
+            if let Some((conn_id, turn_id)) = &open_live_turn
+                && let Some(bound) = self.drivers().get(conn_id)
+            {
+                // Keep the Bot live turn open for the escalated task so approvals/human-input
+                // cards and `proactive_outbox` terminal closure operate on the same live card.
+                let _ = self
+                    .live_turns()
+                    .push_turn_event(
+                        &bound,
+                        turn_id,
+                        steve_channel_api::TurnEvent::ActivityStarted {
+                            activity_id: format!("item_{item}"),
+                            category: steve_channel_api::ToolCategory::Workflow,
+                            name: crate::replies::item_ack(item),
+                            detail: None,
+                        },
+                    )
+                    .await;
+                use steve_store::channel_message_repo::records::{self, Content};
+                let _ = self.store().write(|w| {
+                    records::set_channel_content(
+                        w,
+                        &m.workspace_id,
+                        &m.id,
+                        Content::Outcome(&json!({
+                            "message": Value::Null,
+                            "status": "sent",
+                            "decision": Value::Null,
+                            "reason": Value::Null,
+                        })),
+                    )
+                });
                 return Ok(None);
             }
         }
@@ -1247,6 +1889,13 @@ impl Channels {
             ),
         };
         if text.trim().is_empty() {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-empty",
+            )
+            .await;
             return Ok(None);
         }
         // as you, a reply waits for you; your trigger words' answer goes out as their settings say
@@ -1274,23 +1923,147 @@ impl Channels {
         };
         let op = match self.claim_outbound_ref(&m, origin, OP_SAID)? {
             OutboundClaim::Proceed(op) => op,
-            OutboundClaim::Already(d) => return Ok(d),
+            OutboundClaim::Already(d) => {
+                self.close_active_bot_turn_quietly(
+                    open_live_turn.as_ref(),
+                    steve_channel_api::TurnTerminalStatus::Cancelled,
+                    None,
+                    "conv-dup",
+                )
+                .await;
+                return Ok(d);
+            }
+        };
+        let req = OutRequest {
+            target,
+            text,
+            purpose,
+            approve,
+            generation,
+            auth,
+            operation_id: Some(op.clone()),
         };
         let check_t0 = std::time::Instant::now();
-        let d = out
-            .deliver(
-                self,
-                &OutRequest {
-                    target,
-                    text,
-                    purpose,
-                    approve,
-                    generation,
-                    auth,
-                    operation_id: Some(op),
-                },
+        if !as_you
+            && m.item_id.is_none()
+            && let Some((conn_id, turn_id)) = &open_live_turn
+            && let Some(bound) = self.drivers().get(conn_id)
+        {
+            match crate::outbound::check_bot_live_turn_disclosure(self, &req).await? {
+                crate::outbound::LiveTurnDisclosure::Pass {
+                    text: checked_text,
+                    mut basis,
+                    show_ai_mark,
+                    signature,
+                } => {
+                    let usage = extract_turn_usage(&m.meta);
+                    if let Some(ref u) = usage
+                        && (u.input_tokens.is_some()
+                            || u.output_tokens.is_some()
+                            || u.context_used.is_some())
+                    {
+                        let _ = self
+                            .live_turns()
+                            .push_usage(&bound, turn_id, u.clone())
+                            .await;
+                    }
+                    let op_msg_id = crate::deliver::operation_message_id(&plan.ws, &op);
+                    let now_close = self.now();
+                    match self
+                        .live_turns()
+                        .close_bot_turn_with_record(
+                            &bound,
+                            Some(self.store()),
+                            turn_id,
+                            crate::live_turn::CloseBotTurnParams {
+                                idempotency_key: steve_channel_api::IdempotencyKey::new(format!(
+                                    "conv-close:{op}"
+                                )),
+                                status: steve_channel_api::TurnTerminalStatus::Completed,
+                                final_markdown: Some(checked_text),
+                                error: None,
+                                usage,
+                                footer: Some(steve_channel_api::TurnFooter {
+                                    signature,
+                                    show_ai_mark,
+                                }),
+                            },
+                            Some(&op_msg_id),
+                            now_close,
+                        )
+                        .await
+                    {
+                        Ok((_, cm_id_opt)) => {
+                            let cm_id = cm_id_opt.clone().unwrap_or(op_msg_id);
+                            if cm_id_opt.is_some() {
+                                basis.message_id = cm_id.clone();
+                                let _ = self
+                                    .store()
+                                    .write(|w| crate::basis::insert(w, &basis, now_close));
+                            }
+                            let d = Delivered::Sent { message_id: cm_id };
+                            let check_ms = check_t0.elapsed().as_millis() as i64;
+                            self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+                            return Ok(Some(d));
+                        }
+                        Err(err)
+                            if matches!(
+                                err.code,
+                                steve_channel_api::ChannelErrorCode::WriteForbidden
+                                    | steve_channel_api::ChannelErrorCode::AccountChanged
+                            ) =>
+                        {
+                            let detail = SkipDetail::write_blocked(
+                                &err.to_string(),
+                                Some(plan.message_id.clone()),
+                            );
+                            let d = Delivered::skipped(detail);
+                            let check_ms = check_t0.elapsed().as_millis() as i64;
+                            self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+                            return Ok(Some(d));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                turn_id = %turn_id,
+                                space = %plan.space_id,
+                                "Bot live turn close failed transiently; falling back to Outbox: {err}"
+                            );
+                        }
+                    }
+                }
+                crate::outbound::LiveTurnDisclosure::HoldAsDraft => {
+                    self.close_active_bot_turn_quietly(
+                        Some(&(conn_id.clone(), turn_id.clone())),
+                        steve_channel_api::TurnTerminalStatus::Blocked,
+                        Some("等待确认后发送".to_owned()),
+                        "conv-hold",
+                    )
+                    .await;
+                }
+                crate::outbound::LiveTurnDisclosure::Skipped(detail) => {
+                    self.close_active_bot_turn_quietly(
+                        Some(&(conn_id.clone(), turn_id.clone())),
+                        steve_channel_api::TurnTerminalStatus::Blocked,
+                        None,
+                        "conv-skip",
+                    )
+                    .await;
+                    let d = Delivered::skipped(detail);
+                    let check_ms = check_t0.elapsed().as_millis() as i64;
+                    self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+                    return Ok(Some(d));
+                }
+            }
+        } else if open_live_turn.is_some() {
+            self.close_active_bot_turn_quietly(
+                open_live_turn.as_ref(),
+                steve_channel_api::TurnTerminalStatus::Cancelled,
+                None,
+                "conv-fallback",
             )
-            .await?;
+            .await;
+        }
+        let d = out.deliver(self, &req).await?;
         let check_ms = check_t0.elapsed().as_millis() as i64;
         self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
         if command && as_you {

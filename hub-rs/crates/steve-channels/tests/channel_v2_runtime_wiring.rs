@@ -788,6 +788,10 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
             .await
             .expect("open turn");
     let stop_card_loc = turn_handle.locator.expect("card locator");
+    let stop_cancel =
+        h.ch.live_turns()
+            .cancel_token(&turn_id)
+            .expect("active cancel token before TurnStop");
     let mut stop_vals = BTreeMap::new();
     stop_vals.insert("turn_id".to_owned(), turn_id.as_str().to_owned());
     let stop_out = inbound_v2::handle_envelope(
@@ -816,11 +820,13 @@ async fn inbound_v2_handles_all_16_event_variants_echo_immunity_and_owner_takeov
         InboundV2Outcome::InteractionHandled(HandledInteraction::TurnStopped { .. })
     ));
     assert!(
-        h.ch.live_turns()
-            .cancel_token(&turn_id)
-            .unwrap()
-            .is_cancelled(),
+        stop_cancel.is_cancelled(),
         "live turn cancel_token must be cancelled"
+    );
+    assert_eq!(
+        driver.live_turn(&turn_id).and_then(|t| t.terminal_status),
+        Some(TurnTerminalStatus::Cancelled),
+        "TurnStop must close the active live turn card as Cancelled"
     );
     assert_eq!(
         h.thread.stopped(),

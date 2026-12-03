@@ -223,6 +223,23 @@ pub struct MemberInfo {
     pub external: bool,
 }
 
+/// Paginated member sync snapshot preserving completeness (fail-closed on truncation or partial pages).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberSnapshot {
+    pub members: Vec<MemberInfo>,
+    /// `true` ONLY when every page reported `complete == true` and pagination ended without
+    /// hitting the page cap or encountering a repeating cursor.
+    pub complete: bool,
+}
+
+/// Rich `channel.v2` space metadata preserving tri-state `ExternalBoundary` and separated
+/// human/bot counts without flattening `Unknown` to `has_external: false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceV2Snapshot {
+    pub info: SpaceInfo,
+    pub metadata: steve_channel_api::SpaceMetadata,
+}
+
 /// Where an outbound message goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendTarget {
@@ -739,10 +756,37 @@ pub trait ChannelAdapter: ConnectionProvider {
         true
     }
 
+    /// Optional hook allowing an adapter to share the Hub's live `channel.v2` [`DriverRegistry`].
+    fn bind_drivers(&self, _drivers: &crate::drivers::DriverRegistry) {}
+
     /// Name, kind, member count, external members.
     async fn space_info(&self, cx: &ConnCx, ext_id: &str) -> Result<SpaceInfo, AdapterError>;
 
+    /// Optional rich `channel.v2` space metadata preserving tri-state `ExternalBoundary` and
+    /// `human_member_count`.
+    async fn space_info_v2(
+        &self,
+        _cx: &ConnCx,
+        _ext_id: &str,
+    ) -> Result<Option<SpaceV2Snapshot>, AdapterError> {
+        Ok(None)
+    }
+
     async fn members(&self, cx: &ConnCx, ext_id: &str) -> Result<Vec<MemberInfo>, AdapterError>;
+
+    /// Full member list sync returning both members and whether the snapshot is complete
+    /// (never silently discarding `MemberListPage.complete` or pagination truncation).
+    async fn members_snapshot(
+        &self,
+        cx: &ConnCx,
+        ext_id: &str,
+    ) -> Result<MemberSnapshot, AdapterError> {
+        let members = self.members(cx, ext_id).await?;
+        Ok(MemberSnapshot {
+            members,
+            complete: true,
+        })
+    }
 
     /// How long the provider drops a repeat of a send with the same dedupe key
     /// ([`OutContent::uuid`]): within it, a send whose answer was lost may be sent again as is.

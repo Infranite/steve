@@ -401,6 +401,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_decision_sync_total",
+        Count,
+        "Bidirectional channel.v2 Hub <-> IM approval and human-input decision synchronizations. Labels: direction, kind, result.",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_directory_sync_total",
         Count,
         "Bounded enterprise directory.self_context sync attempts on channel.v2 sessions. Labels: result.",
@@ -416,6 +421,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_member_sync_total",
+        Count,
+        "channel.v2 space membership and external-boundary completeness sync attempts. Labels: result.",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_outbound_chunks_total",
         Count,
         "Total deterministic chunks sent by the channel v2 outbound pipeline. Labels: mode.",
@@ -426,6 +436,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Channel v2 outbound message and edit operations. Labels: mode, tier, result.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_reaction_total",
+        Count,
+        "Channel v2 outbound reaction add and remove operations. Labels: op, result.",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_session_reconnects_total",
         Count,
         "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
@@ -434,6 +449,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_turn_router_events_total",
         Count,
         "Space-scoped WorkLiveEvents routed to active channel.v2 Bot live turns. Labels: kind, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_write_gate_total",
+        Count,
+        "Unified fail-closed channel.v2 outbound write gate evaluations. Labels: path, result.",
     ),
     MetricSpec::counter(
         "steve_connection_upstream_revoke_total",

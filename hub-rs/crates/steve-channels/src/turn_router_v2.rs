@@ -20,7 +20,27 @@ const fn live_event_kind(event: &WorkLiveEvent) -> &'static str {
     }
 }
 
-/// Routes one [`WorkLiveEvent`] to every active Bot live turn bound to its `chan:<space_id>` space.
+fn live_event_origin_key(ch: &Channels, live: &WorkLiveEvent) -> Option<String> {
+    let mid = match live {
+        WorkLiveEvent::SteveDraft { mid, .. }
+        | WorkLiveEvent::SteveTool { mid, .. }
+        | WorkLiveEvent::SteveProgress { mid, .. } => mid.as_str(),
+        WorkLiveEvent::SteveThinking { .. } | WorkLiveEvent::Event { .. } => return None,
+    };
+    if mid.is_empty() {
+        return None;
+    }
+    if let Ok(Some(msg)) = ch.store().messages().get(mid)
+        && let Some(origin) = msg.meta.get("origin").and_then(|v| v.as_str())
+        && !origin.is_empty()
+    {
+        return Some(origin.to_owned());
+    }
+    Some(mid.to_owned())
+}
+
+/// Routes one [`WorkLiveEvent`] to the matching active Bot live turn(s) bound to its
+/// `chan:<space_id>` space and turn origin.
 ///
 /// Returns the number of active turns that accepted the forwarded event.
 pub async fn route_work_live_event(ch: &Channels, live: &WorkLiveEvent) -> usize {
@@ -30,7 +50,10 @@ pub async fn route_work_live_event(ch: &Channels, live: &WorkLiveEvent) -> usize
     let Some(hub_space_id) = conversations::space_of_conv(conv_space) else {
         return 0;
     };
-    let turns = ch.live_turns().active_turns_for_space(hub_space_id);
+    let origin_key = live_event_origin_key(ch, live);
+    let turns = ch
+        .live_turns()
+        .match_turns_for_live_event(hub_space_id, origin_key.as_deref());
     if turns.is_empty() {
         return 0;
     }
@@ -88,14 +111,4 @@ pub async fn run_v2_turn_router(ch: Channels, mut events: mpsc::Receiver<Notific
             let _ = route_work_live_event(&ch, live).await;
         }
     }
-}
-
-/// Spawns [`run_v2_turn_router`] as a named managed Hub background task.
-pub fn spawn_v2_turn_router(
-    ch: Channels,
-    events: mpsc::Receiver<Notification>,
-) -> steve_runtime::Task {
-    steve_runtime::spawn("channels.v2_turn_router", async move {
-        run_v2_turn_router(ch, events).await;
-    })
 }

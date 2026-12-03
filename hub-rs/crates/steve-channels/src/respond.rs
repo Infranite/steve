@@ -523,8 +523,16 @@ impl Channels {
         // `react_ack -> converse/responder` aborts the handoff (or synchronizes with `thread.say`)
         // instead of clearing the reaction while the reply still proceeds.
         let handoff = self.begin_handoff(&plan.ws, &plan.space_id, &plan.message_id);
-        // Steve responds: “收到” first, before anything is generated (best-effort, bounded)
-        self.react_ack(&plan.message_id).await;
+        // Normal Bot live-turn cards open directly without an extra trigger-message reaction
+        // (fallback Ack is added automatically by `LiveTurnBridge::open_bot_turn` if card open
+        // degrades). All other modes place the “收到” ack reaction first.
+        let uses_bot_live_card = plan.mode == Mode::Bot
+            && plan.act == Act::Reply
+            && self.thread().is_some()
+            && self.has_bot_live_turn_driver(&plan.connection_id);
+        if !uses_bot_live_card {
+            self.react_ack(&plan.message_id).await;
+        }
         let command = plan.trigger.is_some();
         // why a trigger word got no answer, in the words of what failed
         let mut failed: Vec<String> = vec![];

@@ -298,6 +298,10 @@ impl ChannelsBuilder {
             }
         }
         let names = Names::with_clock(self.modules.clock.clone());
+        let drivers = crate::drivers::DriverRegistry::new();
+        for adapter in self.adapters.values() {
+            adapter.bind_drivers(&drivers);
+        }
         Channels(Arc::new(Inner {
             closed: tokio_util::sync::CancellationToken::new(),
             modules: self.modules,
@@ -320,7 +324,7 @@ impl ChannelsBuilder {
             names,
             intent_cache: crate::rules::IntentCache::new(),
             burst_gate: crate::burst::BurstGate::new(self.burst_settle),
-            drivers: crate::drivers::DriverRegistry::new(),
+            drivers,
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
