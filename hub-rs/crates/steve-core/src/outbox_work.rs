@@ -4,10 +4,10 @@
 //! the item's sessions, runs owner-finish follow-up once when applicable, and gives back the item's
 //! worktree and merged branch (while preserving and marking unmerged branches).
 //!
-//! Limit kept on purpose: the tidy still runs under the core's state lock (`core.tx()`), because it
-//! checks that no session of the item is busy, releases them and removes the worktree as one step
-//! against a new message bringing the item back (`ensure_cwd`). It no longer runs inside a store
-//! transaction or inside `finish`/`drop`/`fail`.
+//! [`Core::tidy_branch_outcome`] runs in three phases so Node housekeeping RPCs never execute while
+//! holding `Core::lock`: it verifies and releases sessions under a short lock, runs any Node
+//! inspection/reclamation RPC off the lock with a bounded timeout, and re-acquires `Core::lock` to
+//! re-validate item state and record the cleanup outcome.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -140,8 +140,8 @@ impl Consumer for WorkTidy {
             }
         }
 
-        // Step 2: perform deterministic worktree and branch cleanup on the Node.
-        match self.core.tx().tidy_branch_outcome(&d.item_id) {
+        // Step 2: perform deterministic worktree and branch cleanup on the Node off `Core::lock`.
+        match self.core.tidy_branch_outcome(&d.item_id) {
             Ok(
                 crate::worktrees::TidyOutcome::Cleaned
                 | crate::worktrees::TidyOutcome::Dispatched

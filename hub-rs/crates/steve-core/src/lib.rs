@@ -67,6 +67,7 @@ pub use context_handoff::{
 };
 pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
+pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
     CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
     compose_fenced_goal, design_pending, split_goal_trust, supports_inline_untrusted_fences,
@@ -123,6 +124,10 @@ pub(crate) struct Inner {
     node_git: OnceLock<Arc<dyn node_git::NodeGit>>,
     /// Workspace disk inspection and reclamation on the colocated Node (`workspace`).
     housekeeping: OnceLock<Arc<dyn workspace::NodeHousekeeping>>,
+    /// Runtime-adjustable Node RPC deadlines (ms), initialized from `CoreConfig` defaults.
+    housekeeping_inspect_timeout_ms: std::sync::atomic::AtomicU64,
+    housekeeping_reclaim_timeout_ms: std::sync::atomic::AtomicU64,
+    git_gather_timeout_ms: std::sync::atomic::AtomicU64,
     /// Out-of-process JS workflow step executor (`StepRunner` wired by `steve-hub`).
     workflow_executor: OnceLock<Arc<dyn workflow_run::WorkflowStepExecutor>>,
     /// Node-backed executor for project release steps (`NodeReleaseExecutor` wired by `steve-hub`).
@@ -229,6 +234,15 @@ impl Core {
         config: CoreConfig,
     ) -> Core {
         let models = models::Models::new(store.store().clone(), models::Defaults::of(&config));
+        let inspect_ms = u64::try_from(config.housekeeping_inspect_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let reclaim_ms = u64::try_from(config.housekeeping_reclaim_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let git_gather_ms = u64::try_from(config.git_gather_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         Core(Arc::new(Inner {
             store,
             runtime,
@@ -244,6 +258,9 @@ impl Core {
             last_free_bytes: std::sync::atomic::AtomicU64::new(u64::MAX),
             node_git: OnceLock::new(),
             housekeeping: OnceLock::new(),
+            housekeeping_inspect_timeout_ms: std::sync::atomic::AtomicU64::new(inspect_ms),
+            housekeeping_reclaim_timeout_ms: std::sync::atomic::AtomicU64::new(reclaim_ms),
+            git_gather_timeout_ms: std::sync::atomic::AtomicU64::new(git_gather_ms),
             workflow_executor: OnceLock::new(),
             release_executor: OnceLock::new(),
             workflow_run_locks: Default::default(),
@@ -294,6 +311,53 @@ impl Core {
     /// The database (the domain layer's adapter; `.store()` on it gives the raw `steve_store::Store`).
     pub fn store(&self) -> &Db {
         &self.0.store
+    }
+
+    /// Timeout applied to Node `disk_inspect` / `inspect_branch` RPCs.
+    pub fn housekeeping_inspect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.0
+                .housekeeping_inspect_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Timeout applied to Node `disk_reclaim` RPCs.
+    pub fn housekeeping_reclaim_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.0
+                .housekeeping_reclaim_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Timeout applied to read-only Node git fact gatherings (`git_before` / `git_gather`).
+    pub fn git_gather_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.0
+                .git_gather_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Overrides the Node housekeeping and git-gather RPC deadlines (for tests and tuning).
+    pub fn set_rpc_timeouts(
+        &self,
+        inspect: std::time::Duration,
+        reclaim: std::time::Duration,
+        git_gather: std::time::Duration,
+    ) {
+        let clamp =
+            |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.0
+            .housekeeping_inspect_timeout_ms
+            .store(clamp(inspect), std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .housekeeping_reclaim_timeout_ms
+            .store(clamp(reclaim), std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .git_gather_timeout_ms
+            .store(clamp(git_gather), std::sync::atomic::Ordering::Relaxed);
     }
     /// Interrupt the session's running turn on whichever backend runs it (the user's stop);
     /// false if nothing was running; an error when the backend cannot tell. The user's Stop: a

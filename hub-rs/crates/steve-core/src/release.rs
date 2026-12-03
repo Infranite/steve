@@ -798,11 +798,9 @@ impl Tx<'_> {
             }
             Err(_) => {
                 crate::detach(move || {
-                    let outcome =
-                        crate::node_git::block_on(executor.run(req)).unwrap_or_else(|| {
-                            ReleaseExecOutcome::NotStarted {
-                                reason: "no async runtime".into(),
-                            }
+                    let outcome = crate::node_git::block_on(async move { executor.run(req).await })
+                        .unwrap_or_else(|| ReleaseExecOutcome::NotStarted {
+                            reason: "no async runtime".into(),
                         });
                     write_release_log(&log, &outcome);
                     core.finish_release_exec(generation, started_at, timeout, outcome);
