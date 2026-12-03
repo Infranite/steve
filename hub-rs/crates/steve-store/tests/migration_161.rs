@@ -182,7 +182,22 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
     .unwrap();
     drop(c);
 
-    // 1. Space metadata: fail-closed when members_complete=false, then complete sync with human/bot split.
+    // 1. Space metadata: fail-closed when members_complete=false, complete sync with human/bot split,
+    //    and clearing membership_verified_conn when verified_conn=None (S2). Also verify dead spaces.avatar_url is absent (B5).
+    {
+        let c = Connection::open(&path).unwrap();
+        let has_avatar_url: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('spaces') WHERE name = 'avatar_url')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !has_avatar_url,
+            "migration 161 must not add dead legacy spaces.avatar_url column"
+        );
+    }
     store
         .write(|w| {
             let ok = update_meta(
@@ -190,7 +205,6 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                 "default",
                 "spc_1",
                 &SpaceV2MetaUpdate {
-                    avatar_url: Some("https://cdn.example.invalid/a.png"),
                     avatar_asset_id: Some("a.c.chat_1.YWJj"),
                     native_url: Some("https://chat.example.invalid/c/chat_1"),
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -215,7 +229,6 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                 "default",
                 "spc_1",
                 &SpaceV2MetaUpdate {
-                    avatar_url: Some("https://cdn.example.invalid/a.png"),
                     avatar_asset_id: Some("a.c.chat_1.YWJj"),
                     native_url: Some("https://chat.example.invalid/c/chat_1"),
                     external_boundary: ExternalBoundary::InternalOnly,
@@ -236,15 +249,32 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
             assert!(m.members_complete);
             assert_eq!(m.human_member_count, Some(2));
             assert_eq!(m.bot_member_count, Some(1));
-            assert_eq!(
-                m.avatar_url.as_deref(),
-                Some("https://cdn.example.invalid/a.png")
-            );
             assert_eq!(m.avatar_asset_id.as_deref(), Some("a.c.chat_1.YWJj"));
             assert_eq!(
                 m.native_url.as_deref(),
                 Some("https://chat.example.invalid/c/chat_1")
             );
+
+            // S2: verified_conn=None must explicitly clear prior membership_verified_conn/at.
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                220,
+            )?;
+            let row = steve_store::channel_spaces::rows::get(w, "spc_1")?.unwrap();
+            assert_eq!(row.membership_verified_conn, None);
+            assert_eq!(row.membership_verified_at, None);
             Ok::<_, StoreError>(())
         })
         .unwrap();

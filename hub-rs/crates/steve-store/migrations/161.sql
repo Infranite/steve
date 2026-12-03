@@ -17,10 +17,9 @@ CREATE INDEX IF NOT EXISTS chan_messages_reply_to
     ON chan_messages(reply_to_message_id)
     WHERE reply_to_message_id IS NOT NULL;
 
--- 2. spaces: avatar (proxied asset id + legacy nullable url), native deep link, fail-closed external boundary,
+-- 2. spaces: proxied avatar asset id, native deep link, fail-closed external boundary,
 --    member completeness, and human split count (reusing `spaces.bot_count`, `membership_verified_conn`,
 --    and `membership_verified_at` from migration 160 so all adapters share one fail-closed audience schema).
-ALTER TABLE spaces ADD COLUMN avatar_url TEXT;
 ALTER TABLE spaces ADD COLUMN avatar_asset_id TEXT;
 ALTER TABLE spaces ADD COLUMN native_url TEXT;
 ALTER TABLE spaces ADD COLUMN external_boundary TEXT NOT NULL DEFAULT 'unknown'

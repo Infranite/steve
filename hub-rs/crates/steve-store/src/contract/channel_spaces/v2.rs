@@ -1,5 +1,6 @@
-//! Strongly-typed `channel.v2` metadata persistence on `spaces`: avatar URL, native deep link,
-//! fail-closed [`ExternalBoundary`], `members_complete`, and human/bot member split counts.
+//! Strongly-typed `channel.v2` metadata persistence on `spaces`: proxied avatar asset id, native
+//! deep link, fail-closed [`ExternalBoundary`], `members_complete`, and human/bot member split
+//! counts.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +30,6 @@ pub fn parse_external_boundary(raw: &str) -> ExternalBoundary {
 /// Hydrated `channel.v2` metadata fields of a `spaces` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceV2Meta {
-    pub avatar_url: Option<String>,
     pub avatar_asset_id: Option<String>,
     pub native_url: Option<String>,
     pub external_boundary: ExternalBoundary,
@@ -41,7 +41,6 @@ pub struct SpaceV2Meta {
 /// Upsert payload for `channel.v2` space metadata.
 #[derive(Debug, Clone)]
 pub struct SpaceV2MetaUpdate<'a> {
-    pub avatar_url: Option<&'a str>,
     pub avatar_asset_id: Option<&'a str>,
     pub native_url: Option<&'a str>,
     pub external_boundary: ExternalBoundary,
@@ -51,8 +50,8 @@ pub struct SpaceV2MetaUpdate<'a> {
     pub bot_member_count: Option<u32>,
     /// Connection whose live `channel.v2` sync verified this space's complete internal membership.
     /// Written to `membership_verified_conn` / `membership_verified_at` ONLY when
-    /// `members_complete == true && external_boundary == InternalOnly`; cleared fail-closed
-    /// whenever membership is incomplete or not proven internal-only.
+    /// `members_complete == true && external_boundary == InternalOnly && verified_conn.is_some()`;
+    /// cleared fail-closed otherwise.
     pub verified_conn: Option<&'a str>,
 }
 
@@ -65,7 +64,7 @@ pub struct SpaceV2MetaUpdate<'a> {
 ///   audience safety.
 /// - `membership_verified_conn` / `membership_verified_at` are populated ONLY when
 ///   `members_complete && effective_boundary == InternalOnly && verified_conn.is_some()`, and
-///   explicitly cleared (`NULL`) whenever `!members_complete || effective_boundary != InternalOnly`.
+///   explicitly cleared (`NULL`) otherwise.
 pub fn update_meta(
     w: &mut W<'_>,
     ws: &str,
@@ -82,7 +81,6 @@ pub fn update_meta(
 
     let mut q = Query::update();
     q.table("spaces")
-        .value("avatar_url", u.avatar_url)
         .value("avatar_asset_id", u.avatar_asset_id)
         .value("native_url", u.native_url)
         .value(
@@ -100,11 +98,12 @@ pub fn update_meta(
         .and_where(Expr::col("workspace_id").eq(ws))
         .and_where(Expr::col("id").eq(space_id));
 
-    if u.members_complete && effective_boundary == ExternalBoundary::InternalOnly {
-        if let Some(conn) = u.verified_conn {
-            q.value("membership_verified_conn", Some(conn))
-                .value("membership_verified_at", Some(updated_at));
-        }
+    if u.members_complete
+        && effective_boundary == ExternalBoundary::InternalOnly
+        && let Some(conn) = u.verified_conn
+    {
+        q.value("membership_verified_conn", Some(conn))
+            .value("membership_verified_at", Some(updated_at));
     } else {
         q.value("membership_verified_conn", Option::<&str>::None)
             .value("membership_verified_at", Option::<i64>::None);
@@ -130,7 +129,6 @@ pub fn get_meta(r: &mut impl Read, space_id: &str) -> Result<Option<SpaceV2Meta>
     r.one(
         Query::select()
             .columns([
-                "avatar_url",
                 "avatar_asset_id",
                 "native_url",
                 "external_boundary",
@@ -141,15 +139,14 @@ pub fn get_meta(r: &mut impl Read, space_id: &str) -> Result<Option<SpaceV2Meta>
             .from("spaces")
             .and_where(Expr::col("id").eq(space_id)),
         |row| {
-            let boundary_raw: String = row.get(3)?;
-            let human: Option<i64> = row.get(5)?;
-            let bot: Option<i64> = row.get(6)?;
+            let boundary_raw: String = row.get(2)?;
+            let human: Option<i64> = row.get(4)?;
+            let bot: Option<i64> = row.get(5)?;
             Ok(SpaceV2Meta {
-                avatar_url: row.get(0)?,
-                avatar_asset_id: row.get(1)?,
-                native_url: row.get(2)?,
+                avatar_asset_id: row.get(0)?,
+                native_url: row.get(1)?,
                 external_boundary: parse_external_boundary(&boundary_raw),
-                members_complete: row.get::<i64>(4)? != 0,
+                members_complete: row.get::<i64>(3)? != 0,
                 human_member_count: human.and_then(|v| u32::try_from(v).ok()),
                 bot_member_count: bot.and_then(|v| u32::try_from(v).ok()),
             })
@@ -167,7 +164,6 @@ pub fn list_meta(r: &mut impl Read, space_ids: &[String]) -> Result<BTreeMap<Str
         Query::select()
             .columns([
                 "id",
-                "avatar_url",
                 "avatar_asset_id",
                 "native_url",
                 "external_boundary",
@@ -179,17 +175,16 @@ pub fn list_meta(r: &mut impl Read, space_ids: &[String]) -> Result<BTreeMap<Str
             .and_where(Expr::col("id").in_subquery(sub)),
         |row| {
             let id: String = row.get(0)?;
-            let boundary_raw: String = row.get(4)?;
-            let human: Option<i64> = row.get(6)?;
-            let bot: Option<i64> = row.get(7)?;
+            let boundary_raw: String = row.get(3)?;
+            let human: Option<i64> = row.get(5)?;
+            let bot: Option<i64> = row.get(6)?;
             Ok((
                 id,
                 SpaceV2Meta {
-                    avatar_url: row.get(1)?,
-                    avatar_asset_id: row.get(2)?,
-                    native_url: row.get(3)?,
+                    avatar_asset_id: row.get(1)?,
+                    native_url: row.get(2)?,
                     external_boundary: parse_external_boundary(&boundary_raw),
-                    members_complete: row.get::<i64>(5)? != 0,
+                    members_complete: row.get::<i64>(4)? != 0,
                     human_member_count: human.and_then(|v| u32::try_from(v).ok()),
                     bot_member_count: bot.and_then(|v| u32::try_from(v).ok()),
                 },
