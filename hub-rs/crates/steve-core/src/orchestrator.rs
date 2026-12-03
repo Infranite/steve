@@ -290,7 +290,7 @@ pub enum DecisionCommand {
     Undo,
 }
 
-fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()> {
+pub(crate) fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()> {
     if (d.kind != "ask"
         || d.subject_type == steve_types::NO_EXECUTOR
         || d.subject_type == steve_types::HEALTH_ALERT
@@ -501,6 +501,30 @@ impl Core {
         if let Some(item) = &s.item_id {
             self.git_before(item);
         }
+        self.tool_deliver_with_result_after_git(
+            s,
+            summary,
+            outputs,
+            checks,
+            unfinished,
+            result,
+            result_already_validated,
+        )
+    }
+
+    /// Runs [`Self::tool_deliver_with_result`] after the async caller has already awaited
+    /// [`Self::git_before_async`] off lock and off the blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_deliver_with_result_after_git(
+        &self,
+        s: &Session,
+        summary: &str,
+        outputs: &[Output],
+        checks: &[Check],
+        unfinished: &[String],
+        result: Option<&Value>,
+        result_already_validated: bool,
+    ) -> Result<()> {
         let delivered = self.tx().tool_deliver_with_result(
             s,
             summary,
@@ -523,6 +547,12 @@ impl Core {
         if let Some(item) = &s.item_id {
             self.git_before(item);
         }
+        self.tool_publish_after_git(s, branch, summary)
+    }
+
+    /// Runs [`Self::tool_publish`] after the async caller has already awaited
+    /// [`Self::git_before_async`] off lock and off the blocking pool.
+    pub fn tool_publish_after_git(&self, s: &Session, branch: &str, summary: &str) -> Result<()> {
         self.tx().tool_publish(s, branch, summary)
     }
 
@@ -570,11 +600,29 @@ impl Core {
         revision: Option<i64>,
         command: DecisionCommand,
     ) -> Result<Decision> {
-        let d = self
-            .store()
-            .decision(id)?
-            .filter(|d| d.workspace_id == caller.ws)
-            .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        self.decision_command_inner(caller, id, revision, command, true)
+    }
+
+    /// Runs [`Self::decision_command`] after the async caller has already awaited
+    /// [`Self::git_before_decision_async`] off lock and off the blocking pool.
+    pub fn decision_command_after_git(
+        &self,
+        caller: &steve_modules::Caller,
+        id: &str,
+        revision: Option<i64>,
+        command: DecisionCommand,
+    ) -> Result<Decision> {
+        self.decision_command_inner(caller, id, revision, command, false)
+    }
+
+    /// Enforces interactive caller authorization for decision commands (fail-closed 403):
+    /// `release` cards require both instance owner and workspace owner (`release_owner`);
+    /// other owner-only cards require workspace owner (`owner`).
+    pub(crate) fn check_decision_caller_permission(
+        &self,
+        caller: &steve_modules::Caller,
+        d: &Decision,
+    ) -> Result<()> {
         if d.subject_type == "release"
             && !self
                 .store()
@@ -604,6 +652,23 @@ impl Core {
                 "only the workspace owner can answer this card".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn decision_command_inner(
+        &self,
+        caller: &steve_modules::Caller,
+        id: &str,
+        revision: Option<i64>,
+        command: DecisionCommand,
+        gather_git: bool,
+    ) -> Result<Decision> {
+        let d = self
+            .store()
+            .decision(id)?
+            .filter(|d| d.workspace_id == caller.ws)
+            .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        self.check_decision_caller_permission(caller, &d)?;
         let revision = revision.unwrap_or(d.revision);
         if d.revision != revision {
             return Err(CoreError::Status(
@@ -652,7 +717,9 @@ impl Core {
         match command {
             DecisionCommand::Resolve { choice, text } => {
                 validate_decision_choice(&d, &choice)?;
-                self.resolve_at(id, revision, &choice, &text, &caller.me)
+                self.resolve_at_with_delegated_inner(
+                    id, revision, &choice, &text, &caller.me, None, gather_git,
+                )
             }
             DecisionCommand::Dismiss => self.tx().dismiss_decision_at(id, revision, &caller.me),
             DecisionCommand::Undo => self.tx().undo_decision_at(id, revision, &caller.me),
@@ -671,6 +738,39 @@ impl Core {
         choice: &str,
         text: Option<&str>,
         record: &steve_types::DelegatedApprovalRecord,
+    ) -> Result<Decision> {
+        self.settle_delegated_decision_inner(ws, id, revision, category, choice, text, record, true)
+    }
+
+    /// Runs [`Self::settle_delegated_decision`] after the async caller has already awaited
+    /// [`Self::git_before_decision_async`] off lock and off the blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_delegated_decision_after_git(
+        &self,
+        ws: &str,
+        id: &str,
+        revision: i64,
+        category: steve_types::DelegatedApprovalCategory,
+        choice: &str,
+        text: Option<&str>,
+        record: &steve_types::DelegatedApprovalRecord,
+    ) -> Result<Decision> {
+        self.settle_delegated_decision_inner(
+            ws, id, revision, category, choice, text, record, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_delegated_decision_inner(
+        &self,
+        ws: &str,
+        id: &str,
+        revision: i64,
+        category: steve_types::DelegatedApprovalCategory,
+        choice: &str,
+        text: Option<&str>,
+        record: &steve_types::DelegatedApprovalRecord,
+        gather_git: bool,
     ) -> Result<Decision> {
         let store = self.store();
         let d = store
@@ -747,13 +847,14 @@ impl Core {
         validate_decision_choice(&d, choice)?;
         let text = text.unwrap_or("");
         let delegated = crate::DelegatedPermissionSettlement { category, record };
-        self.resolve_at_with_delegated(
+        self.resolve_at_with_delegated_inner(
             id,
             revision,
             choice,
             text,
             steve_types::DELEGATED_APPROVAL_ACTOR,
             Some(delegated),
+            gather_git,
         )
         .map_err(|err| match err {
             CoreError::Msg(m) if m == steve_i18n::t!("core.decision.handled") => {
@@ -780,10 +881,11 @@ impl Core {
         text: &str,
         actor: &str,
     ) -> Result<Decision> {
-        self.resolve_at_with_delegated(id, revision, choice, text, actor, None)
+        self.resolve_at_with_delegated_inner(id, revision, choice, text, actor, None, true)
     }
 
-    fn resolve_at_with_delegated(
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_at_with_delegated_inner(
         &self,
         id: &str,
         revision: i64,
@@ -791,12 +893,14 @@ impl Core {
         text: &str,
         actor: &str,
         delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
+        gather_git: bool,
     ) -> Result<Decision> {
         /* an acceptance (or a release, or a failure's choice about the result) decides on an
          * item's result: on a Node, on what its Node says now. The gathering is one or two git
          * reads on the Node and the answer waits for it, so only those wait: a permission card
          * or an approval the agent asked for decides nothing about the result */
-        if self.node_git().is_some()
+        if gather_git
+            && self.node_git().is_some()
             && let Ok(Some(d)) = self.store().decision(id)
             && decides_on_result(&d.kind, &d.subject_type, choice)
             && let Some(item) = &d.item_id
@@ -974,6 +1078,32 @@ impl Core {
         if command == "finish" {
             self.git_before(item);
         }
+        self.lifecycle_command_after_git(
+            item,
+            command,
+            expected_cycle,
+            expected_revision,
+            reason,
+            goal,
+            result,
+            actor,
+        )
+    }
+
+    /// Runs [`Self::lifecycle_command`] after the async caller has already awaited
+    /// [`Self::git_before_async`] for `"finish"` off lock and off the blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lifecycle_command_after_git(
+        &self,
+        item: &str,
+        command: &str,
+        expected_cycle: i64,
+        expected_revision: i64,
+        reason: Option<&str>,
+        goal: Option<&str>,
+        result: Option<&Value>,
+        actor: &str,
+    ) -> Result<Item> {
         let mut t = self.tx();
         if command == "finish" {
             let i = t.item(item)?;
@@ -1220,8 +1350,119 @@ impl Core {
     }
 
     /// Give back a finished item's worktree and merged branch (housekeeping, finish, drop).
+    /// Collects item state under a short `Core::lock`, executes Node housekeeping RPCs off the
+    /// lock with bounded timeouts, and re-acquires `Core::lock` to re-validate and record outcomes.
     pub fn tidy_branch(&self, item: &str) -> Result<()> {
-        self.tx().tidy_branch(item)
+        self.tidy_branch_now(item).map(|_| ())
+    }
+
+    /// [`Self::tidy_branch`], telling whether it could decide: `false` while a session of the item
+    /// is still busy or releasing (ask again later). `true` once tidied, dispatched to its Node,
+    /// nothing to tidy, or a terminal failure (dirty worktree, git error) has been recorded on the
+    /// item.
+    pub(crate) fn tidy_branch_now(&self, item_id: &str) -> Result<bool> {
+        Ok(self.tidy_branch_outcome(item_id)? != crate::worktrees::TidyOutcome::Busy)
+    }
+
+    pub(crate) fn tidy_branch_outcome(
+        &self,
+        item_id: &str,
+    ) -> Result<crate::worktrees::TidyOutcome> {
+        use crate::worktrees::TidyPrep;
+
+        let started = std::time::Instant::now();
+        let plan = match self.tx().prepare_tidy_branch(item_id)? {
+            TidyPrep::Immediate(outcome) => return Ok(outcome),
+            TidyPrep::Proceed(plan) => plan,
+        };
+
+        if plan.backend_owned {
+            let keep_branch = plan.identity.branch.as_deref().is_none_or(|b| {
+                !self
+                    .inspect_branch(&plan.identity.repo, b)
+                    .is_some_and(|(merged, _)| merged)
+            });
+            if let Some(outcome) =
+                self.tx()
+                    .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?
+            {
+                return Ok(outcome);
+            }
+        }
+
+        let target = steve_node_api::ReclaimClosedTarget {
+            item: plan.identity.item_id.clone(),
+            path: plan.identity.cwd.clone(),
+            repo: plan.identity.repo.clone(),
+            branch: plan.identity.branch.clone().unwrap_or_default(),
+            keep_unmerged: false,
+        };
+        let resp = self.reclaim_single_closed(target)?;
+        self.tx()
+            .apply_tidy_reclaim_response(item_id, &plan, resp, started)
+    }
+
+    pub(crate) async fn tidy_branch_outcome_async(
+        &self,
+        item_id: &str,
+    ) -> Result<crate::worktrees::TidyOutcome> {
+        use crate::worktrees::TidyPrep;
+
+        let started = std::time::Instant::now();
+        let this = self.clone();
+        let item_owned = item_id.to_string();
+        let plan = match tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            this.tx().prepare_tidy_branch(&item_owned)
+        }))
+        .await
+        .map_err(|e| CoreError::Msg(format!("tidy_branch prepare task: {e}")))??
+        {
+            TidyPrep::Immediate(outcome) => return Ok(outcome),
+            TidyPrep::Proceed(plan) => plan,
+        };
+
+        let plan = if plan.backend_owned {
+            let keep_branch = match plan.identity.branch.as_deref() {
+                Some(b) => !self
+                    .inspect_branch_async(&plan.identity.repo, b)
+                    .await
+                    .is_some_and(|(merged, _)| merged),
+                None => true,
+            };
+            let this = self.clone();
+            let item_owned = item_id.to_string();
+            let (plan, outcome) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                let outcome =
+                    this.tx()
+                        .dispatch_tidy_by_backend(&item_owned, &plan, keep_branch, started)?;
+                Ok::<_, CoreError>((plan, outcome))
+            }))
+            .await
+            .map_err(|e| CoreError::Msg(format!("tidy_branch dispatch task: {e}")))??;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+            plan
+        } else {
+            plan
+        };
+
+        let target = steve_node_api::ReclaimClosedTarget {
+            item: plan.identity.item_id.clone(),
+            path: plan.identity.cwd.clone(),
+            repo: plan.identity.repo.clone(),
+            branch: plan.identity.branch.clone().unwrap_or_default(),
+            keep_unmerged: false,
+        };
+        let resp = self.reclaim_single_closed_async(target).await?;
+        let this = self.clone();
+        let item_owned = item_id.to_string();
+        tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            this.tx()
+                .apply_tidy_reclaim_response(&item_owned, &plan, resp, started)
+        }))
+        .await
+        .map_err(|e| CoreError::Msg(format!("tidy_branch apply task: {e}")))?
     }
 }
 /// Item sources whose whole goal is somebody else's text (a mail thread), not the user's own words.
@@ -4616,72 +4857,143 @@ impl Tx<'_> {
     }
 
     /* ── finishing and prerequisites ── */
-    /// A closed item (completed, cancelled, or failed) gives back its clean worktree and deletes
-    /// its branch when merged; unmerged branches are preserved and noted on the item.
-    pub(crate) fn tidy_branch(&mut self, item_id: &str) -> Result<()> {
-        self.tidy_branch_now(item_id).map(|_| ())
-    }
-
-    /// [`Self::tidy_branch`], telling whether it could decide: `false` while a session of the item
-    /// is still busy or releasing (ask again later). `true` once tidied, dispatched to its Node,
-    /// nothing to tidy, or a terminal failure (dirty worktree, git error) has been recorded on the
-    /// item.
-    pub(crate) fn tidy_branch_now(&mut self, item_id: &str) -> Result<bool> {
-        Ok(self.tidy_branch_outcome(item_id)? != crate::worktrees::TidyOutcome::Busy)
-    }
-
-    pub(crate) fn tidy_branch_outcome(
+    /// Phase 1 of [`Core::tidy_branch_outcome`]: collects the item's closed worktree state and
+    /// releases idle sessions under a short `Core::lock`, never performing Node RPCs while locked.
+    pub(crate) fn prepare_tidy_branch(
         &mut self,
         item_id: &str,
-    ) -> Result<crate::worktrees::TidyOutcome> {
-        use crate::worktrees::TidyOutcome;
+    ) -> Result<crate::worktrees::TidyPrep> {
+        use crate::worktrees::{TidyOutcome, TidyPlan, TidyPrep};
 
-        let started = std::time::Instant::now();
         let Some(i) = self.db().item(item_id)? else {
-            return Ok(TidyOutcome::Noop);
+            return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         };
         if !i.is_closed() {
-            return Ok(TidyOutcome::Noop);
+            return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         }
-        let Some(cwd) = self.item_worktree_dir(&i)? else {
-            return Ok(TidyOutcome::Noop);
+        let Some(identity) = self.item_worktree_identity(&i)? else {
+            return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         };
         /* only once no harness can be in the worktree any more: a release on its way (a Node's) is
          * asked about again later */
         let ss = self.db().sessions_of_item(item_id)?;
         if ss.iter().any(|s| self.busy(&s.id)) {
-            return Ok(TidyOutcome::Busy);
+            return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
         }
         let mut gone = true;
         for s in &ss {
             gone &= self.rt().release(&s.id)? == Released::Gone;
         }
         if !gone {
-            return Ok(TidyOutcome::Busy);
+            return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
         }
 
-        let project = self.db().project(i.project_id.as_deref())?;
-        let branch = i.branch.as_deref().filter(|b| !b.is_empty());
+        let backend_owned = !identity.repo.is_empty() && self.has_backend_workspace(&i.id)?;
+        Ok(TidyPrep::Proceed(TidyPlan {
+            identity,
+            backend_owned,
+        }))
+    }
 
-        /* a worktree its backend made is given back by it (off the lock); what it did is told later */
-        if let Some(ref p) = project
-            && self.tidy_by_backend(&i, p, branch, &cwd)?
-        {
+    /// Phase 3a of [`Core::tidy_branch_outcome`]: re-validates that the item is still closed with
+    /// the exact `(item_id, cycle, cwd, repo, branch)` identity captured in Phase 1 and no
+    /// busy/unreleased sessions, then dispatches cleanup to the Node backend using the off-lock
+    /// `keep_branch` decision. Returns `Ok(None)` only if the verified item is no longer owned by
+    /// the backend and should fall through to `reclaim_single_closed`.
+    pub(crate) fn dispatch_tidy_by_backend(
+        &mut self,
+        item_id: &str,
+        plan: &crate::worktrees::TidyPlan,
+        keep_branch: bool,
+        started: std::time::Instant,
+    ) -> Result<Option<crate::worktrees::TidyOutcome>> {
+        use crate::worktrees::TidyOutcome;
+
+        let Some(i) = self.db().item(item_id)? else {
+            return Ok(Some(TidyOutcome::Noop));
+        };
+        let current = self.item_worktree_identity(&i)?;
+        if !i.is_closed() || current.as_ref() != Some(&plan.identity) {
+            tracing::info!(
+                item = item_id,
+                expected_cycle = plan.identity.cycle,
+                current_cycle = i.cycle,
+                current_phase = %i.phase.as_str(),
+                expected_branch = ?plan.identity.branch,
+                current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
+                expected_cwd = %plan.identity.cwd,
+                current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
+                expected_repo = %plan.identity.repo,
+                current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
+                "aborting stale tidy_branch backend dispatch after item identity changed"
+            );
+            return Ok(Some(TidyOutcome::Noop));
+        }
+        let ss = self.db().sessions_of_item(item_id)?;
+        if ss.iter().any(|s| self.busy(&s.id)) {
+            return Ok(Some(TidyOutcome::Busy));
+        }
+        let mut gone = true;
+        for s in &ss {
+            gone &= self.rt().release(&s.id)? == Released::Gone;
+        }
+        if !gone {
+            return Ok(Some(TidyOutcome::Busy));
+        }
+        if self.tidy_by_backend_with_branch(
+            &i,
+            plan.identity.branch.as_deref(),
+            &plan.identity.cwd,
+            keep_branch,
+        )? {
             metrics::histogram!("steve_worktree_cleanup_duration_seconds", "backend" => "node")
                 .record(started.elapsed().as_secs_f64());
-            return Ok(TidyOutcome::Dispatched);
+            return Ok(Some(TidyOutcome::Dispatched));
         }
+        Ok(None)
+    }
 
-        let target = steve_node_api::ReclaimClosedTarget {
-            item: item_id.to_string(),
-            path: cwd.clone(),
-            repo: project.as_ref().map(|p| p.path.clone()).unwrap_or_default(),
-            branch: branch.unwrap_or_default().to_string(),
-            keep_unmerged: false,
-        };
-        let resp = self.c.reclaim_single_closed(target)?;
+    /// Phase 3b of [`Core::tidy_branch_outcome`]: records the off-lock `reclaim_single_closed`
+    /// Node response under `Core::lock`, skipping timeline writes if the item was deleted,
+    /// reopened, or changed `(cycle, cwd, repo, branch)` while the RPC was in flight.
+    pub(crate) fn apply_tidy_reclaim_response(
+        &mut self,
+        item_id: &str,
+        plan: &crate::worktrees::TidyPlan,
+        resp: steve_node_api::DiskReclaimResponse,
+        started: std::time::Instant,
+    ) -> Result<crate::worktrees::TidyOutcome> {
+        use crate::worktrees::TidyOutcome;
+
         let elapsed = started.elapsed().as_secs_f64();
-        self.note_freed(&resp.freed)?;
+        let cwd = &plan.identity.cwd;
+        let branch = plan.identity.branch.as_deref();
+        let identity_matches = match self.db().item(item_id)? {
+            Some(ref i) => {
+                let current = self.item_worktree_identity(i)?;
+                let matches = i.is_closed() && current.as_ref() == Some(&plan.identity);
+                if !matches {
+                    tracing::info!(
+                        item = item_id,
+                        expected_cycle = plan.identity.cycle,
+                        current_cycle = i.cycle,
+                        current_phase = %i.phase.as_str(),
+                        expected_branch = ?plan.identity.branch,
+                        current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
+                        expected_cwd = %plan.identity.cwd,
+                        current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
+                        expected_repo = %plan.identity.repo,
+                        current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
+                        "skipping stale tidy_branch timeline notes after item identity changed"
+                    );
+                }
+                matches
+            }
+            None => false,
+        };
+        if identity_matches {
+            self.note_freed(&resp.freed)?;
+        }
 
         if let Some(kept) = resp.kept.into_iter().find(|k| k.item == item_id) {
             if kept.reason == "in_use" {
@@ -4697,8 +5009,10 @@ impl Tx<'_> {
                     "branch" => "kept"
                 )
                 .increment(1);
-                let note = crate::worktrees::WorktreeNote::CleanupInUse { cwd: cwd.clone() };
-                self.note_cleanup_once(item_id, &note)?;
+                if identity_matches {
+                    let note = crate::worktrees::WorktreeNote::CleanupInUse { cwd: cwd.clone() };
+                    self.note_cleanup_once(item_id, &note)?;
+                }
                 return Ok(TidyOutcome::DeferredInUse);
             }
             let err = kept.detail.unwrap_or_else(|| kept.reason.clone());
@@ -4723,11 +5037,13 @@ impl Tx<'_> {
                 "branch" => "kept"
             )
             .increment(1);
-            let note = crate::worktrees::WorktreeNote::CleanupFailed {
-                cwd: cwd.clone(),
-                error: err,
-            };
-            self.note_cleanup_once(item_id, &note)?;
+            if identity_matches {
+                let note = crate::worktrees::WorktreeNote::CleanupFailed {
+                    cwd: cwd.clone(),
+                    error: err,
+                };
+                self.note_cleanup_once(item_id, &note)?;
+            }
             return Ok(TidyOutcome::Failed);
         }
 
@@ -4842,7 +5158,7 @@ impl Tx<'_> {
             "branch" => branch_label
         )
         .increment(1);
-        if let Some(note) = note {
+        if identity_matches && let Some(note) = note {
             self.note_cleanup_once(item_id, &note)?;
         }
         Ok(tidy_outcome)

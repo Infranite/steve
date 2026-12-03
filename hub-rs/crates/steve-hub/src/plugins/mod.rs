@@ -61,7 +61,7 @@ pub mod index;
 mod install;
 pub mod run;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -101,6 +101,11 @@ const RECONCILE_COMPANION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const STORE_SYNC_STARTUP_DELAY: Duration = Duration::from_secs(15);
 /// Periodic background ETag refresh cadence for registered libraries.
 const STORE_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// Initial backoff before retrying failed lockfile package rehydration after a transient startup
+/// outage (e.g. network or private library temporarily unreachable).
+const LOCK_RESTORE_INITIAL_BACKOFF: Duration = Duration::from_secs(30);
+/// Upper bound on exponential backoff between lockfile restore retries.
+const LOCK_RESTORE_MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// An instance left without a connection for this long was a connect that never finished.
 const ORPHAN_AFTER_MS: u64 = 10 * 60 * 1000;
 const MAX_STORES: usize = 20;
@@ -204,6 +209,35 @@ pub struct InstalledLock {
     pub plugins: Vec<LockedPlugin>,
 }
 
+/// Outcome of rehydrating missing plugin binaries from `installed.lock.json` after a restore.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LockRestoreReport {
+    pub restored: Vec<(String, String, String)>,
+    pub failed: Vec<(String, String, String)>,
+    /// Subset of `failed` entries that failed due to transient conditions (network or library
+    /// temporarily unavailable) and should be retried with bounded backoff.
+    pub retryable: Vec<(String, String)>,
+}
+
+/// Typed lockfile restore failure distinguishing retryable transient outages from permanent
+/// lockfile or manifest incompatibilities (such as `sha256` mismatch or unsupported Hub version).
+enum RestoreFailure {
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+impl RestoreFailure {
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Transient(e) | Self::Permanent(e) => e,
+        }
+    }
+
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+}
+
 /// One connected `channel.v2` provider plugin: whose it is, its Hub-allocated Unix socket path,
 /// its non-secret settings, and the system Vault item holding its secret settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +288,16 @@ struct RealignedCompanion {
     state: CompanionState,
 }
 
+/// Target metadata for probing companion readiness outside `self.0.change`.
+struct CompanionProbeTarget {
+    runner_id: String,
+    store: String,
+    plugin: String,
+    companion: String,
+    scope: CompanionScope,
+    dir: PathBuf,
+}
+
 /// Why a request was refused, as the API answers it.
 #[derive(Debug)]
 pub enum Refused {
@@ -271,6 +315,12 @@ impl Refused {
     }
     fn conflict(msg: impl Into<String>) -> Self {
         Refused::Rule(409, msg.into())
+    }
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Refused::NotFound(m) | Refused::Rule(_, m) => anyhow!("{m}"),
+            Refused::Connection(e) => anyhow!("{e}"),
+        }
     }
 }
 
@@ -759,24 +809,58 @@ impl Plugins {
         out
     }
 
-    /// Rewrites `installed.lock.json` atomically from the currently installed plugins.
+    /// Reads `installed.lock.json` when present (returns `Ok(None)` if not created yet).
+    pub fn lockfile(&self) -> Result<Option<InstalledLock>> {
+        match read_json::<InstalledLock>(&self.lock_file()) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rewrites `installed.lock.json` atomically from the currently installed plugins while
+    /// retaining any unhydrated lockfile entries (e.g. during staged recovery after a restore),
+    /// unless explicitly removed by `uninstall`.
     fn write_lockfile(&self) -> std::io::Result<()> {
-        let mut locked = Vec::new();
+        self.write_lockfile_without(None)
+    }
+
+    fn write_lockfile_without(&self, removed: Option<(&str, &str)>) -> std::io::Result<()> {
+        let mut by_key: BTreeMap<(String, String), LockedPlugin> = BTreeMap::new();
         for store in subdirs(&self.0.dir.join("installed")) {
             for inst in self.installed_in(&store) {
-                locked.push(LockedPlugin {
-                    store: store.clone(),
-                    id: inst.current.plugin.id,
-                    kind: inst.current.plugin.kind,
-                    current_version: inst.current.version.version,
-                    current_sha256: inst.current.sha256,
-                    previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
-                    previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
-                    installed: inst.current.installed,
-                });
+                let id = inst.current.plugin.id.clone();
+                by_key.insert(
+                    (store.clone(), id.clone()),
+                    LockedPlugin {
+                        store: store.clone(),
+                        id,
+                        kind: inst.current.plugin.kind,
+                        current_version: inst.current.version.version,
+                        current_sha256: inst.current.sha256,
+                        previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
+                        previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
+                        installed: inst.current.installed,
+                    },
+                );
             }
         }
-        locked.sort_by(|a, b| a.store.cmp(&b.store).then_with(|| a.id.cmp(&b.id)));
+        if let Ok(Some(existing)) = self.lockfile() {
+            for lp in existing.plugins {
+                if removed == Some((lp.store.as_str(), lp.id.as_str())) {
+                    continue;
+                }
+                by_key
+                    .entry((lp.store.clone(), lp.id.clone()))
+                    .or_insert(lp);
+            }
+        }
+        let locked: Vec<LockedPlugin> = by_key.into_values().collect();
         write_json(
             &self.lock_file(),
             &InstalledLock {
@@ -784,6 +868,16 @@ impl Plugins {
                 plugins: locked,
             },
         )
+    }
+
+    fn missing_locked_plugins(&self) -> Vec<LockedPlugin> {
+        let Ok(Some(lock)) = self.lockfile() else {
+            return Vec::new();
+        };
+        lock.plugins
+            .into_iter()
+            .filter(|lp| self.installed(&lp.store, &lp.id).is_none())
+            .collect()
     }
 
     /// The libraries: the stored v2 list, or the first library of an installation that never
@@ -1970,7 +2064,7 @@ impl Plugins {
             remove_dir_if_exists(&ddir)?;
         }
         remove_dir_tree(&self.plugin_dir(store, plugin))?;
-        self.write_lockfile()?;
+        self.write_lockfile_without(Some((store, plugin)))?;
         tracing::info!(store, plugin, purge_data, "plugin uninstalled");
         if had_active_companion && let Some(st) = stopped_companion {
             companion::record_lifecycle_metric(plugin, &st.companion, "stop", "ok");
@@ -2244,6 +2338,7 @@ impl Plugins {
         st.scope = comp.scope;
         st.listen = listen;
         st.socket = socket;
+        st.backup_data = comp.backup_data;
         Ok(Some(st))
     }
 
@@ -2729,6 +2824,7 @@ impl Plugins {
             socket,
             config: checked.plain,
             secret_item: Some(secret_item),
+            backup_data: comp.backup_data,
             created: existing.map_or_else(now, |e| e.created),
         })
     }
@@ -3983,6 +4079,88 @@ impl Plugins {
         self.0.vault.clone()
     }
 
+    fn sync_companion_backup_policy(
+        &self,
+        root_subdir: &str,
+        dir: &Path,
+        st: &mut CompanionState,
+        comp: &CompanionSpec,
+    ) {
+        if st.backup_data != comp.backup_data {
+            st.backup_data = comp.backup_data;
+            if let Err(e) = self.write_private_in_tree(
+                root_subdir,
+                &dir.join(companion::COMPANION_STATE_FILE),
+                st,
+            ) {
+                tracing::warn!(
+                    store = %st.store,
+                    plugin = %st.plugin,
+                    companion = %comp.id,
+                    "failed to sync companion backup_data policy to daemon.json: {e}"
+                );
+            }
+        }
+    }
+
+    async fn probe_companions(
+        &self,
+        targets: Vec<CompanionProbeTarget>,
+        timeout: Duration,
+        record_health: bool,
+        log_context: &str,
+    ) -> HashMap<String, u32> {
+        let mut ready_pids = HashMap::new();
+        if targets.is_empty() {
+            return ready_pids;
+        }
+        let results = futures::future::join_all(targets.into_iter().map(|t| async {
+            let this = self.clone();
+            let rid = t.runner_id.clone();
+            let started = Instant::now();
+            let res = self
+                .0
+                .runner
+                .wait_ready_pid_with(
+                    &t.runner_id,
+                    move || {
+                        this.get_companion_endpoint(&rid)
+                            .map(|ep| ep.readiness_probe())
+                    },
+                    timeout,
+                )
+                .await;
+            (t, started.elapsed(), res)
+        }))
+        .await;
+        for (t, elapsed, res) in results {
+            match res {
+                Ok(pid) => {
+                    if record_health {
+                        companion::record_health_seconds(&t.plugin, &t.companion, elapsed);
+                    }
+                    ready_pids.insert(t.runner_id, pid);
+                }
+                Err(why) => {
+                    let tail = run::log_tail_role(&t.dir, Role::Companion, 5);
+                    let detail = if tail.is_empty() {
+                        why
+                    } else {
+                        format!("{why}\n{tail}")
+                    };
+                    tracing::warn!(
+                        store = %t.store,
+                        plugin = %t.plugin,
+                        companion = %t.companion,
+                        scope = companion::scope_code(t.scope),
+                        "{log_context}: {detail}"
+                    );
+                }
+            }
+        }
+        ready_pids
+    }
+
     /// Brings the processes in line with the instances and companion daemons on disk:
     /// 1. Under `change` lock, cleans up all disconnected/orphan instances FIRST (so a hung
     ///    companion can never delay disconnect cleanup), stops unneeded shared daemons, and
@@ -3994,18 +4172,9 @@ impl Plugins {
     ///    plugin instances (restarting any running plugin whose HTTP companion crash-restarted
     ///    onto a new ephemeral port).
     pub async fn reconcile(&self, modules: &Modules) {
-        struct ProbeTarget {
-            runner_id: String,
-            store: String,
-            plugin: String,
-            companion: String,
-            scope: CompanionScope,
-            dir: PathBuf,
-        }
-
         // Phase 1: disconnect/orphan cleanup first + stop unneeded shared daemons + non-blocking
         // spawn of configured companions.
-        let probe_targets: Vec<ProbeTarget> = {
+        let probe_targets: Vec<CompanionProbeTarget> = {
             let _g = self.0.change.lock().await;
             let mut active_instances = Vec::new();
             for i in self.instances() {
@@ -4080,7 +4249,7 @@ impl Plugins {
             }
 
             let mut targets = Vec::new();
-            for st in self.shared_daemons() {
+            for mut st in self.shared_daemons() {
                 if st.secret_item.is_none() {
                     self.0.runner.stop(&st.id).await;
                     continue;
@@ -4095,9 +4264,10 @@ impl Plugins {
                     && comp.scope == CompanionScope::Shared
                 {
                     let ddir = self.daemon_dir(&st.store, &st.plugin);
+                    self.sync_companion_backup_policy("daemons", &ddir, &mut st, &comp);
                     let spec = self.companion_spec(&st, ddir.clone(), &comp, None, None);
                     self.0.runner.ensure(spec);
-                    targets.push(ProbeTarget {
+                    targets.push(CompanionProbeTarget {
                         runner_id: st.id,
                         store: st.store,
                         plugin: st.plugin,
@@ -4121,7 +4291,7 @@ impl Plugins {
                     && comp.scope == CompanionScope::PerInstance
                 {
                     let cdir = self.instance_companion_dir(&i.id);
-                    let Some(cst) = self
+                    let Some(mut cst) = self
                         .companion_state(&cdir)
                         .filter(|s| s.secret_item.is_some())
                     else {
@@ -4132,9 +4302,10 @@ impl Plugins {
                         );
                         continue;
                     };
+                    self.sync_companion_backup_policy("instances", &cdir, &mut cst, &comp);
                     let spec = self.companion_spec(&cst, cdir.clone(), &comp, None, None);
                     self.0.runner.ensure(spec);
-                    targets.push(ProbeTarget {
+                    targets.push(CompanionProbeTarget {
                         runner_id: cst.id,
                         store: i.store.clone(),
                         plugin: i.plugin.clone(),
@@ -4149,49 +4320,14 @@ impl Plugins {
 
         // Phase 2: probe companion readiness OUTSIDE `self.0.change` lock so a hung companion can
         // never starve owner lifecycle actions or block other plugins.
-        let mut ready_pids: HashMap<String, u32> = HashMap::new();
-        if !probe_targets.is_empty() {
-            let results = futures::future::join_all(probe_targets.into_iter().map(|t| async {
-                let this = self.clone();
-                let rid = t.runner_id.clone();
-                let res = self
-                    .0
-                    .runner
-                    .wait_ready_pid_with(
-                        &t.runner_id,
-                        move || {
-                            this.get_companion_endpoint(&rid)
-                                .map(|ep| ep.readiness_probe())
-                        },
-                        RECONCILE_COMPANION_PROBE_TIMEOUT,
-                    )
-                    .await;
-                (t, res)
-            }))
+        let ready_pids = self
+            .probe_companions(
+                probe_targets,
+                RECONCILE_COMPANION_PROBE_TIMEOUT,
+                false,
+                "companion not ready during reconcile; deferring dependent instances",
+            )
             .await;
-            for (t, res) in results {
-                match res {
-                    Ok(pid) => {
-                        ready_pids.insert(t.runner_id, pid);
-                    }
-                    Err(why) => {
-                        let tail = run::log_tail_role(&t.dir, Role::Companion, 5);
-                        let detail = if tail.is_empty() {
-                            why
-                        } else {
-                            format!("{why}\n{tail}")
-                        };
-                        tracing::warn!(
-                            store = %t.store,
-                            plugin = %t.plugin,
-                            companion = %t.companion,
-                            scope = companion::scope_code(t.scope),
-                            "companion not ready during reconcile; deferring dependent instances: {detail}"
-                        );
-                    }
-                }
-            }
-        }
 
         // Phase 3: re-acquire `change` lock, verify each active instance & its companion PID still
         // match, start missing plugins, and restart any running plugin whose HTTP companion
@@ -4202,61 +4338,66 @@ impl Plugins {
                 continue;
             }
             self.record_instance_secret(&i);
-            if let Some(done) = self.installed(&i.store, &i.plugin) {
-                if let Some(reason) = done
-                    .current
-                    .version
-                    .unsupported(&done.current.plugin.kind, self.hub_version())
-                {
-                    tracing::warn!(
+            let Some(done) = self.installed(&i.store, &i.plugin) else {
+                tracing::debug!(
+                    instance = %i.id,
+                    store = %i.store,
+                    plugin = %i.plugin,
+                    "skipping plugin instance start until package is installed or restored"
+                );
+                continue;
+            };
+            if let Some(reason) = done
+                .current
+                .version
+                .unsupported(&done.current.plugin.kind, self.hub_version())
+            {
+                tracing::warn!(
+                    instance = %i.id,
+                    store = %i.store,
+                    plugin = %i.plugin,
+                    version = %done.current.version.version,
+                    reason = ?reason,
+                    "skipping plugin instance during reconcile: installed version protocol is unsupported"
+                );
+                continue;
+            }
+            if let Some(comp) = done.current.version.companion {
+                let Some(cstate) = self
+                    .companion_state_for_scope(&i, comp.scope)
+                    .filter(|s| s.secret_item.is_some())
+                else {
+                    continue;
+                };
+                let Some(&probed_pid) = ready_pids.get(&cstate.id) else {
+                    tracing::debug!(
                         instance = %i.id,
-                        store = %i.store,
                         plugin = %i.plugin,
-                        version = %done.current.version.version,
-                        reason = ?reason,
-                        "skipping plugin instance during reconcile: installed version protocol is unsupported"
+                        "skipping plugin start until companion is ready"
                     );
                     continue;
+                };
+                if !matches!(self.status(&cstate.id), Status::Running { pid } if pid == probed_pid)
+                {
+                    continue;
                 }
-                if let Some(comp) = done.current.version.companion {
-                    let Some(cstate) = self
-                        .companion_state_for_scope(&i, comp.scope)
-                        .filter(|s| s.secret_item.is_some())
-                    else {
-                        continue;
-                    };
-                    let Some(&probed_pid) = ready_pids.get(&cstate.id) else {
-                        tracing::debug!(
-                            instance = %i.id,
-                            plugin = %i.plugin,
-                            "skipping plugin start until companion is ready"
-                        );
-                        continue;
-                    };
-                    if !matches!(self.status(&cstate.id), Status::Running { pid } if pid == probed_pid)
-                    {
-                        continue;
-                    }
-                    let Some(live_endpoint) = self.companion_endpoint_url_for(&cstate) else {
-                        continue;
-                    };
-                    let inst_running = matches!(self.status(&i.id), Status::Running { .. });
-                    let endpoint_changed = inst_running
-                        && self
-                            .get_instance_companion_endpoint(&i.id)
-                            .as_deref()
-                            .is_some_and(|prev_ep| prev_ep != live_endpoint);
-                    if endpoint_changed {
-                        tracing::info!(
-                            instance = %i.id,
-                            plugin = %i.plugin,
-                            companion = %comp.id,
-                            "companion endpoint changed after restart; refreshing dependent plugin"
-                        );
-                        self.0.runner.restart(self.spec(&i)).await;
-                    } else {
-                        self.0.runner.ensure(self.spec(&i));
-                    }
+                let Some(live_endpoint) = self.companion_endpoint_url_for(&cstate) else {
+                    continue;
+                };
+                let inst_running = matches!(self.status(&i.id), Status::Running { .. });
+                let endpoint_changed = inst_running
+                    && self
+                        .get_instance_companion_endpoint(&i.id)
+                        .as_deref()
+                        .is_some_and(|prev_ep| prev_ep != live_endpoint);
+                if endpoint_changed {
+                    tracing::info!(
+                        instance = %i.id,
+                        plugin = %i.plugin,
+                        companion = %comp.id,
+                        "companion endpoint changed after restart; refreshing dependent plugin"
+                    );
+                    self.0.runner.restart(self.spec(&i)).await;
                 } else {
                     self.0.runner.ensure(self.spec(&i));
                 }
@@ -4290,6 +4431,450 @@ impl Plugins {
         }
     }
 
+    /// Rehydrates plugin binaries listed in `installed.lock.json` that are absent under
+    /// `plugins/installed/` (e.g. after restoring a backup that intentionally excludes binaries),
+    /// verifying each archive against the locked `current_sha256`, preserving restored instance
+    /// (and opted-in companion) `data/` directories, and restarting restored companions and
+    /// active instances.
+    pub async fn restore_from_lockfile(&self) -> LockRestoreReport {
+        self.restore_from_lockfile_excluding(&BTreeSet::new())
+            .await
+            .0
+    }
+
+    async fn restore_from_lockfile_excluding(
+        &self,
+        skip_permanent: &BTreeSet<(String, String, String, String)>,
+    ) -> (LockRestoreReport, Vec<(String, String, String, String)>) {
+        let mut report = LockRestoreReport::default();
+        let mut new_permanent = Vec::new();
+        for lp in self.missing_locked_plugins() {
+            let key = (
+                lp.store.clone(),
+                lp.id.clone(),
+                lp.current_version.clone(),
+                lp.current_sha256.clone(),
+            );
+            if skip_permanent.contains(&key) {
+                continue;
+            }
+            match self.restore_locked_entry(&lp).await {
+                Ok(true) => {
+                    record_lifecycle_metric(&lp.id, "restore", "ok");
+                    tracing::info!(
+                        store = %lp.store,
+                        plugin = %lp.id,
+                        version = %lp.current_version,
+                        "plugin rehydrated from installed.lock.json"
+                    );
+                    report.restored.push((lp.store, lp.id, lp.current_version));
+                }
+                Ok(false) => {}
+                Err(failure) => {
+                    let err_msg = format!("{:#}", failure.error());
+                    record_lifecycle_metric(&lp.id, "restore", "error");
+                    tracing::warn!(
+                        store = %lp.store,
+                        plugin = %lp.id,
+                        version = %lp.current_version,
+                        transient = failure.is_transient(),
+                        "plugin restore from installed.lock.json failed: {err_msg}"
+                    );
+                    if failure.is_transient() {
+                        report.retryable.push((lp.store.clone(), lp.id.clone()));
+                    } else {
+                        new_permanent.push(key);
+                    }
+                    report.failed.push((lp.store, lp.id, err_msg));
+                }
+            }
+        }
+        (report, new_permanent)
+    }
+
+    async fn prepare_restored_companion(
+        &self,
+        root_subdir: &str,
+        dir: PathBuf,
+        lp: &LockedPlugin,
+        comp: &CompanionSpec,
+        instance_id: Option<&str>,
+        probe_targets: &mut Vec<CompanionProbeTarget>,
+    ) {
+        let st = match self.build_realigned_companion_state(&dir, comp) {
+            Ok(Some(st)) => st,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(
+                    store = %lp.store,
+                    plugin = %lp.id,
+                    companion = %comp.id,
+                    instance = instance_id.unwrap_or(""),
+                    "failed to realign restored companion state: {e:?}"
+                );
+                return;
+            }
+        };
+        if let Err(e) =
+            self.write_private_in_tree(root_subdir, &dir.join(companion::COMPANION_STATE_FILE), &st)
+        {
+            tracing::warn!(
+                store = %lp.store,
+                plugin = %lp.id,
+                companion = %comp.id,
+                instance = instance_id.unwrap_or(""),
+                "failed to persist realigned companion state: {e}"
+            );
+            return;
+        }
+        let spec = self.companion_spec(&st, dir.clone(), comp, None, None);
+        self.0.runner.restart(spec).await;
+        probe_targets.push(CompanionProbeTarget {
+            runner_id: st.id,
+            store: lp.store.clone(),
+            plugin: lp.id.clone(),
+            companion: comp.id.clone(),
+            scope: comp.scope,
+            dir,
+        });
+    }
+
+    async fn restore_locked_entry(
+        &self,
+        lp: &LockedPlugin,
+    ) -> std::result::Result<bool, RestoreFailure> {
+        if !index::id_ok(&lp.store) || !index::id_ok(&lp.id) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "invalid locked plugin identifier {}/{}",
+                lp.store,
+                lp.id
+            )));
+        }
+        if self.installed(&lp.store, &lp.id).is_some() {
+            return Ok(false);
+        }
+
+        // Phase 1 (outside `self.0.change` lock): sync store index if needed, verify metadata/sha256,
+        // fetch bearer, and stage/unpack the verified archive under `&self.0.dir` (same filesystem
+        // as `plugins/installed/`, excluded by backup allowlist).
+        let needs_sync = match self.store(&lp.store) {
+            Ok(rec) => rec
+                .index
+                .as_ref()
+                .and_then(|idx| idx.plugins.iter().find(|p| p.id == lp.id))
+                .and_then(|p| p.version(&lp.current_version))
+                .is_none(),
+            Err(Refused::NotFound(m)) => {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "store {} unavailable: {m}",
+                    lp.store
+                )));
+            }
+            Err(e) => {
+                return Err(RestoreFailure::Transient(
+                    e.into_anyhow()
+                        .context(format!("store {} unavailable", lp.store)),
+                ));
+            }
+        };
+        let sync_err = if needs_sync {
+            match self.sync_one(&lp.store, true).await {
+                Ok(_) => None,
+                Err(e) => Some(e.into_anyhow()),
+            }
+        } else {
+            None
+        };
+        if let Some(other_store) = self.find_plugin_in_other_store(&lp.store, &lp.id) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "plugin {} is already installed from store {}",
+                lp.id,
+                other_store
+            )));
+        }
+
+        let rec = match self.store(&lp.store) {
+            Ok(rec) => rec,
+            Err(Refused::NotFound(m)) => {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "store {} unavailable: {m}",
+                    lp.store
+                )));
+            }
+            Err(e) => {
+                return Err(RestoreFailure::Transient(
+                    e.into_anyhow()
+                        .context(format!("store {} unavailable", lp.store)),
+                ));
+            }
+        };
+        let Some(index) = rec.index.as_ref() else {
+            let reason = sync_err
+                .map(|e| format!("store {} index unavailable: {e:#}", lp.store))
+                .unwrap_or_else(|| format!("store {} index not synced yet", lp.store));
+            return Err(RestoreFailure::Transient(anyhow!(reason)));
+        };
+        let Some(p) = index.plugins.iter().find(|p| p.id == lp.id) else {
+            let err = anyhow!("plugin {} not found in store {}", lp.id, lp.store);
+            return Err(if sync_err.is_some() {
+                RestoreFailure::Transient(err)
+            } else {
+                RestoreFailure::Permanent(err)
+            });
+        };
+        let Some(target_ver) = p.version(&lp.current_version) else {
+            let err = anyhow!(
+                "version {} of {}/{} not found in store index",
+                lp.current_version,
+                lp.store,
+                lp.id
+            );
+            return Err(if sync_err.is_some() {
+                RestoreFailure::Transient(err)
+            } else {
+                RestoreFailure::Permanent(err)
+            });
+        };
+        if let Some(reason) = target_ver.unsupported(&p.kind, self.hub_version()) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "locked {}/{}@{} is unsupported on this Hub ({reason})",
+                lp.store,
+                lp.id,
+                lp.current_version
+            )));
+        }
+        let Some(artifact) = target_ver.artifact(self.target()) else {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "no build for {} of {}/{}@{}",
+                self.target(),
+                lp.store,
+                lp.id,
+                lp.current_version
+            )));
+        };
+        if !artifact.sha256.eq_ignore_ascii_case(&lp.current_sha256) {
+            return Err(RestoreFailure::Permanent(anyhow!(
+                "locked sha256 mismatch for {}/{}@{}: lockfile has {}, store index has {}",
+                lp.store,
+                lp.id,
+                lp.current_version,
+                lp.current_sha256,
+                artifact.sha256
+            )));
+        }
+        let address =
+            Address::parse(&rec.address).map_err(|e| RestoreFailure::Permanent(anyhow!("{e}")))?;
+        let at = address
+            .artifact_location(&artifact.url)
+            .map_err(|e| RestoreFailure::Permanent(anyhow!("{e}")))?;
+        let bearer = self
+            .store_bearer(&rec)
+            .await
+            .map_err(|e| RestoreFailure::Transient(e.into_anyhow()))?;
+        let dir = self.plugin_dir(&lp.store, &lp.id);
+        let extras = target_ver.extra_executables();
+        let install_args = InstallArgs {
+            address: &address,
+            at: &at,
+            sha256: &lp.current_sha256,
+            expected_size: artifact.size_bytes,
+            bearer: bearer.as_deref().map(String::as_str),
+            plugin_dir: &dir,
+            version: &target_ver.version,
+            entry: &target_ver.entry,
+            extra_executables: &extras,
+            executable: p.is_executable(),
+            check: if p.is_executable() {
+                no_check
+            } else {
+                check_theme
+            },
+        };
+        let staged = install::stage_archive(&self.0.http, &install_args, &self.0.dir)
+            .await
+            .map_err(RestoreFailure::Transient)?;
+
+        // Phase 2 (under `self.0.change` lock): strict TOCTOU identity re-verification, atomic
+        // package commit, `installed.json` + lockfile persistence, and non-blocking companion
+        // realignment/restart. Once committed, errors only warn and never revert `Ok(true)`.
+        let (done, probe_targets) = {
+            let _g = self.0.change.lock().await;
+            if self.installed(&lp.store, &lp.id).is_some() {
+                return Ok(false);
+            }
+            let still_locked = self.lockfile().ok().flatten().is_some_and(|lock| {
+                lock.plugins.iter().any(|cur| {
+                    cur.store == lp.store
+                        && cur.id == lp.id
+                        && cur.current_version == lp.current_version
+                        && cur.current_sha256.eq_ignore_ascii_case(&lp.current_sha256)
+                })
+            });
+            if !still_locked {
+                return Ok(false);
+            }
+            if let Err(Refused::NotFound(m)) = self.store(&lp.store) {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "store {} unavailable: {m}",
+                    lp.store
+                )));
+            }
+            if let Some(other_store) = self.find_plugin_in_other_store(&lp.store, &lp.id) {
+                return Err(RestoreFailure::Permanent(anyhow!(
+                    "plugin {} is already installed from store {}",
+                    lp.id,
+                    other_store
+                )));
+            }
+
+            install::commit_staged(staged, &dir, &target_ver.version)
+                .map_err(RestoreFailure::Transient)?;
+            let done = Installed {
+                store: lp.store.clone(),
+                current: InstalledVersion {
+                    plugin: p.meta(),
+                    version: target_ver.clone(),
+                    sha256: lp.current_sha256.to_ascii_lowercase(),
+                    installed: lp.installed,
+                },
+                previous: None,
+            };
+            write_json(&dir.join("installed.json"), &done)
+                .map_err(|e| RestoreFailure::Transient(e.into()))?;
+            self.write_lockfile_without(None)
+                .map_err(|e| RestoreFailure::Transient(e.into()))?;
+
+            let active: Vec<Instance> = self
+                .instances()
+                .into_iter()
+                .filter(|i| i.store == lp.store && i.plugin == lp.id && i.connection.is_some())
+                .collect();
+            let Some(comp) = &done.current.version.companion else {
+                for i in &active {
+                    self.record_instance_secret(i);
+                    self.0.runner.restart(self.spec(i)).await;
+                }
+                return Ok(true);
+            };
+
+            let mut probe_targets = Vec::new();
+            match comp.scope {
+                CompanionScope::Shared => {
+                    self.prepare_restored_companion(
+                        "daemons",
+                        self.daemon_dir(&lp.store, &lp.id),
+                        lp,
+                        comp,
+                        None,
+                        &mut probe_targets,
+                    )
+                    .await;
+                }
+                CompanionScope::PerInstance => {
+                    for i in &active {
+                        self.prepare_restored_companion(
+                            "instances",
+                            self.instance_companion_dir(&i.id),
+                            lp,
+                            comp,
+                            Some(&i.id),
+                            &mut probe_targets,
+                        )
+                        .await;
+                    }
+                }
+            }
+            (done, probe_targets)
+        };
+
+        // Phase 3 (outside `self.0.change` lock): probe restored companion readiness concurrently.
+        let ready_pids = self
+            .probe_companions(
+                probe_targets,
+                self.0.upgrade_ready_within,
+                true,
+                "restored companion failed readiness; deferring dependent instances",
+            )
+            .await;
+
+        // Phase 4 (under `self.0.change` lock): re-verify installed identity and start only
+        // dependent instances whose companion proved ready and matches the probed PID.
+        if !ready_pids.is_empty() {
+            let _g = self.0.change.lock().await;
+            if let Some(current) = self.installed(&lp.store, &lp.id)
+                && current.current.version.version == done.current.version.version
+                && let Some(comp) = current.current.version.companion
+            {
+                for i in self.instances() {
+                    if i.store != lp.store || i.plugin != lp.id || i.connection.is_none() {
+                        continue;
+                    }
+                    let Some(cstate) = self
+                        .companion_state_for_scope(&i, comp.scope)
+                        .filter(|s| s.secret_item.is_some())
+                    else {
+                        continue;
+                    };
+                    let Some(&probed_pid) = ready_pids.get(&cstate.id) else {
+                        continue;
+                    };
+                    if !matches!(self.status(&cstate.id), Status::Running { pid } if pid == probed_pid)
+                    {
+                        continue;
+                    }
+                    if self.companion_endpoint_url_for(&cstate).is_none() {
+                        continue;
+                    }
+                    self.record_instance_secret(&i);
+                    self.0.runner.restart(self.spec(&i)).await;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Background lockfile rehydration loop with bounded exponential backoff for transient
+    /// startup outages (runs outside `reconcile` so network retries never delay supervision).
+    async fn run_lock_restore_loop(self, cancel: CancellationToken) {
+        self.run_lock_restore_loop_with(
+            cancel,
+            LOCK_RESTORE_INITIAL_BACKOFF,
+            LOCK_RESTORE_MAX_BACKOFF,
+        )
+        .await;
+    }
+
+    async fn run_lock_restore_loop_with(
+        self,
+        cancel: CancellationToken,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) {
+        let mut backoff = initial_backoff;
+        let mut permanent_failed: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+        loop {
+            if cancel.is_cancelled() || self.missing_locked_plugins().is_empty() {
+                break;
+            }
+            let (report, new_permanent) = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = steve_runtime::round(
+                    "plugins.restore_lock",
+                    self.restore_from_lockfile_excluding(&permanent_failed),
+                ) => res,
+            };
+            permanent_failed.extend(new_permanent);
+            if report.retryable.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = backoff.saturating_mul(2).min(max_backoff);
+        }
+    }
+
     /// The job the Hub runs: reconciles now, whenever a connection changes (`events`, the bus's
     /// `connection` events), and every 20 seconds. Library ETag auto-sync runs in an independent
     /// cancellable background task so slow or unresponsive registries never block disconnect
@@ -4318,6 +4903,11 @@ impl Plugins {
         let sync_token = sync_cancel.clone();
         tokio::spawn(async move {
             sync_plugins.run_store_sync_loop(sync_token).await;
+        });
+        let restore_plugins = self.clone();
+        let restore_token = sync_cancel.clone();
+        tokio::spawn(async move {
+            restore_plugins.run_lock_restore_loop(restore_token).await;
         });
         let mut open = true;
         loop {

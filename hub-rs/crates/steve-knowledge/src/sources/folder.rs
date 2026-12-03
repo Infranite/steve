@@ -165,8 +165,12 @@ fn check_canonical_policy(
     Ok(c)
 }
 
+/// Hard bound for a Node folder-path validation probe (`FolderPlaces::check_path`).
+/// Prevents a wedged Node link from stalling folder source creation or draft planning indefinitely.
+pub const NODE_PATH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Probes `raw` asynchronously via the wired [`folder_node::FolderPlaces`] Node boundary without
-/// touching Hub local disk or blocking a SQLite transaction.
+/// touching Hub local disk or blocking a SQLite transaction, bounded by `kb.folder_probe_timeout()`.
 pub(crate) async fn probe_path(
     kb: &Knowledge,
     raw: &str,
@@ -176,11 +180,27 @@ pub(crate) async fn probe_path(
         .places()
         .ok_or_else(|| ApiError::rule(folder_node::OFFLINE))?
         .clone();
-    places
-        .check_path(raw)
-        .await
-        .map_err(|u| ApiError::rule(folder_node::unplaced(&u)))?
-        .ok_or_else(|| ApiError::rule(folder_node::OFFLINE))
+    let timeout = kb.folder_probe_timeout();
+    let started = std::time::Instant::now();
+    let res = match tokio::time::timeout(timeout, places.check_path(raw)).await {
+        Ok(Ok(Some(resp))) => Ok(resp),
+        Ok(Ok(None)) => Err(ApiError::rule(folder_node::OFFLINE)),
+        Ok(Err(u)) => Err(ApiError::rule(folder_node::unplaced(&u))),
+        Err(_) => {
+            tracing::warn!(
+                path = raw,
+                timeout_ms = timeout.as_millis() as u64,
+                "node folder path probe timed out"
+            );
+            Err(ApiError::rule(folder_node::OFFLINE))
+        }
+    };
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        ok = res.is_ok(),
+        "node folder path probe finished"
+    );
+    res
 }
 
 /// Probes `raw` via the wired [`folder_node::FolderPlaces`] Node boundary without touching Hub

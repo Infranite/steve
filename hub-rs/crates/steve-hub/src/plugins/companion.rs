@@ -30,6 +30,10 @@ pub(crate) const COMPANION_READY_WITHIN: Duration = Duration::from_secs(20);
 /// State file persisted inside each companion daemon directory (`daemon.json`).
 pub(crate) const COMPANION_STATE_FILE: &str = "daemon.json";
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Persisted non-secret metadata for one Hub-managed companion daemon (`daemon.json`).
 /// Secret settings (`Field.secret == true`) and [`VAULT_COMPANION_TOKEN_KEY`] live only in the
 /// system Vault referenced by `secret_item`. Ephemeral HTTP ports are NEVER persisted here — they
@@ -55,6 +59,10 @@ pub struct CompanionState {
     /// System Vault item holding `VAULT_COMPANION_TOKEN_KEY` and secret settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_item: Option<String>,
+    /// Whether this companion's private `data/` directory is included in unified backups
+    /// (propagated from [`super::index::CompanionSpec::backup_data`]; defaults to `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub backup_data: bool,
     pub created: u64,
 }
 
@@ -461,6 +469,7 @@ mod tests {
             socket,
             config: BTreeMap::new(),
             secret_item: Some("sec_1".into()),
+            backup_data: false,
             created: 1,
         };
         let serialized = serde_json::to_string(&state).unwrap();
@@ -532,6 +541,7 @@ mod tests {
             socket: Some("gw.sock".into()),
             config: BTreeMap::new(),
             secret_item: Some("sec_1".into()),
+            backup_data: false,
             created: 1,
         };
         let health = CompanionHealth::UnixSocket {

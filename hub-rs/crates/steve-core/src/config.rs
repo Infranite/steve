@@ -10,6 +10,17 @@ use std::time::Duration;
 pub const TAKEOVER_SAME_REFUSALS: u32 = 2;
 /// Default consecutive provider/execution failures on the same surface before switching fallback.
 pub const PROVIDER_ERROR_HANDOFF_THRESHOLD: u32 = 2;
+/// Hard bound for read-only worktree/branch/disk inspect RPCs to the colocated Node.
+/// Metadata walks finish in milliseconds–seconds; 15 s tolerates large trees without stalling
+/// callers when the Node link wedges.
+pub const HOUSEKEEPING_INSPECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard bound for destructive worktree/cache reclaim RPCs to the colocated Node.
+/// Deleting large build caches can take several seconds; 30 s bounds worst-case dead-link stalls.
+pub const HOUSEKEEPING_RECLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard bound for read-only Node git fact gatherings (`git_before`, `git_gather`).
+/// These issue local git reads (no fetch), so 15 s fails closed quickly on a wedged Node link
+/// instead of holding delivery/publish/decision handlers for 3 minutes.
+pub const GIT_GATHER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -62,6 +73,12 @@ pub struct CoreConfig {
     pub commit: Option<String>,
     /// Disk thresholds for the worktrees' volume (`workspace`).
     pub disk: crate::workspace::DiskPolicy,
+    /// Timeout for Node `disk_inspect` / `inspect_branch` RPCs.
+    pub housekeeping_inspect_timeout: Duration,
+    /// Timeout for Node `disk_reclaim` RPCs.
+    pub housekeeping_reclaim_timeout: Duration,
+    /// Timeout for read-only Node git fact gatherings (`git_before` / `git_gather`).
+    pub git_gather_timeout: Duration,
     /// Hard wall-clock deadline enforced by the Node when executing a project release step.
     pub release_timeout: Duration,
 }
@@ -117,6 +134,9 @@ impl CoreConfig {
             version: "dev".into(),
             commit: None,
             disk: Default::default(),
+            housekeeping_inspect_timeout: HOUSEKEEPING_INSPECT_TIMEOUT,
+            housekeeping_reclaim_timeout: HOUSEKEEPING_RECLAIM_TIMEOUT,
+            git_gather_timeout: GIT_GATHER_TIMEOUT,
             release_timeout: crate::release::RELEASE_EXEC_TIMEOUT,
         }
     }

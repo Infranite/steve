@@ -4,7 +4,9 @@
 //! queue reads bodies with (notes and folders always; files need the data directory, see
 //! [`crate::sources::files::FilesLoader`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -37,6 +39,8 @@ pub struct Inner {
     folder_policy: OnceLock<FolderPolicy>,
     /// The folder sources' Node side ([`Knowledge::set_folder_places`]).
     folder_nodes: Arc<NodeFolders>,
+    /// Hard timeout (ms) for Node folder-path validation probes (`FolderPlaces::check_path`).
+    folder_probe_timeout_ms: AtomicU64,
     /// Folder sources to scan soon (see [`Knowledge::request_scan`]).
     scan_requests: Mutex<Vec<String>>,
     pub(crate) scan_wake: tokio::sync::Notify,
@@ -76,6 +80,9 @@ impl Knowledge {
             queue: OnceLock::new(),
             folder_policy: OnceLock::new(),
             folder_nodes,
+            folder_probe_timeout_ms: AtomicU64::new(
+                crate::sources::folder::NODE_PATH_PROBE_TIMEOUT.as_millis() as u64,
+            ),
             scan_requests: Mutex::new(Vec::new()),
             scan_wake: tokio::sync::Notify::new(),
         }))
@@ -138,6 +145,19 @@ impl Knowledge {
     /// (wired only when the Hub's local Node is on). `false` if already set.
     pub fn set_folder_places(&self, p: Arc<dyn FolderPlaces>) -> bool {
         self.folder_nodes.set(p)
+    }
+
+    /// Hard timeout applied to Node folder-path validation probes (`FolderPlaces::check_path`).
+    pub fn folder_probe_timeout(&self) -> Duration {
+        Duration::from_millis(self.folder_probe_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Overrides the Node folder-path validation probe timeout (for tests and tuning).
+    pub fn set_folder_probe_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.folder_probe_timeout_ms.store(ms, Ordering::Relaxed);
     }
 
     pub(crate) fn folder_nodes(&self) -> &NodeFolders {

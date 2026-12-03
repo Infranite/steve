@@ -26,8 +26,50 @@ use crate::repo::Item;
 use crate::util::now;
 use crate::{Core, Tx, detach};
 
-/// How long one gathering (or a rebase) may take before it counts as unknown.
-const GATHER_DEADLINE: Duration = Duration::from_secs(180);
+/// Caller identity for [`Core::git_before_decision_async`], explicitly separating interactive
+/// callers from the system delegated-approval worker (`DELEGATED_APPROVAL_ACTOR`) so permission
+/// and policy gates fail closed before any Node git RPC runs.
+#[derive(Debug, Clone, Copy)]
+pub enum DecisionGitCaller<'a> {
+    /// Interactive caller settling a decision through `Core::decision_command`.
+    User(&'a steve_modules::Caller),
+    /// System delegated-approval worker (`DELEGATED_APPROVAL_ACTOR`) settling an eligible
+    /// decision category through `Core::settle_delegated_decision`.
+    Delegated {
+        ws: &'a str,
+        category: steve_types::DelegatedApprovalCategory,
+        confidence_pct: Option<u8>,
+    },
+}
+
+enum OwnedDecisionGitCaller {
+    User(steve_modules::Caller),
+    Delegated {
+        ws: String,
+        category: steve_types::DelegatedApprovalCategory,
+        confidence_pct: Option<u8>,
+    },
+}
+
+impl From<DecisionGitCaller<'_>> for OwnedDecisionGitCaller {
+    fn from(caller: DecisionGitCaller<'_>) -> Self {
+        match caller {
+            DecisionGitCaller::User(c) => Self::User(c.clone()),
+            DecisionGitCaller::Delegated {
+                ws,
+                category,
+                confidence_pct,
+            } => Self::Delegated {
+                ws: ws.to_owned(),
+                category,
+                confidence_pct,
+            },
+        }
+    }
+}
+
+/// How long a remote fetch + rebase on a Node may take before its outcome counts as unknown.
+const REBASE_DEADLINE: Duration = Duration::from_secs(180);
 /// A gathering that has not come back after this is taken for lost.
 const GATHER_STUCK_MS: i64 = 5 * 60_000;
 
@@ -130,16 +172,33 @@ pub(crate) struct Slot {
     running: Option<(u64, i64, Want)>,
 }
 
-/// Runs `f` to completion from synchronous code that holds no lock: on the caller's runtime when
-/// there is one (a blocking thread of it), else on a small one of its own.
-pub(crate) fn block_on<F: std::future::Future>(f: F) -> Option<F::Output> {
+/// Runs `f` to completion from synchronous code that holds NO `Core::lock` or SQLite write lock.
+///
+/// Async request and event paths must use native `.await` counterparts (`*_async`) instead of
+/// calling this bridge. On a multi-thread runtime (e.g. inside `spawn_blocking`), `block_in_place`
+/// runs directly on the blocking thread without stalling Tokio async workers; on a `current_thread`
+/// runtime (unit tests), a short helper thread avoids panicking inside `Handle::block_on`.
+pub(crate) fn block_on<F>(f: F) -> Option<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
     match tokio::runtime::Handle::try_current() {
-        Ok(h) => Some(match h.runtime_flavor() {
+        Ok(h) => match h.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| h.block_on(f))
+                Some(tokio::task::block_in_place(|| h.block_on(f)))
             }
-            _ => h.block_on(f),
-        }),
+            _ => std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .map(|rt| rt.block_on(f))
+            })
+            .join()
+            .ok()
+            .flatten(),
+        },
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -366,6 +425,49 @@ async fn rebase(port: &dyn NodeGit, item: &str, operation: &str) -> crate::git::
     }
 }
 
+/// Cancellation-safe drop guard that clears `Slot::running` if `git_before` / `git_before_async`
+/// is cancelled, dropped, or panics before `finish_git_before` completes.
+struct GitBeforeGuard {
+    core: Core,
+    item: String,
+    ask: u64,
+    armed: bool,
+}
+
+impl GitBeforeGuard {
+    fn new(core: Core, item: String, ask: u64) -> Self {
+        Self {
+            core,
+            item,
+            ask,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GitBeforeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let core = self.core.clone();
+        let item = std::mem::take(&mut self.item);
+        let ask = self.ask;
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(move || core.clear_git_running(&item, ask));
+            }
+            Err(_) => {
+                core.clear_git_running(&item, ask);
+            }
+        }
+    }
+}
+
 impl Core {
     /// Wires the Hub's way to items' Nodes in (once).
     pub fn set_node_git(&self, g: Arc<dyn NodeGit>) {
@@ -380,16 +482,189 @@ impl Core {
     /// freezing its result, a publish, an answered card). Never under the lock: the caller holds
     /// none. Nothing for an item that is not on a Node.
     pub(crate) fn git_before(&self, item: &str) {
-        let Some(port) = self.node_git() else {
+        let Some((port, ask, want, deadline)) = self.prepare_git_before(item) else {
             return;
         };
-        if !port.on_node(item) {
+        let mut guard = GitBeforeGuard::new(self.clone(), item.to_string(), ask);
+        let item_owned = item.to_string();
+        let want_for_rpc = want.clone();
+        let Some(got) = block_on(async move {
+            match tokio::time::timeout(deadline, gather(&*port, &item_owned, want_for_rpc)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(
+                        item = %item_owned,
+                        timeout_ms = deadline.as_millis() as u64,
+                        "node git_before timed out"
+                    );
+                    Err("timed out".into())
+                }
+            }
+        }) else {
             return;
+        };
+        self.finish_git_before(item, ask, want, got);
+        guard.disarm();
+    }
+
+    /// Native async counterpart to [`Self::git_before`] so async callers never invoke `block_on`
+    /// or `block_in_place` on a Tokio worker thread. Safe against Future cancellation: a Drop
+    /// guard clears `Slot::running` if the await is aborted mid-flight.
+    pub async fn git_before_async(&self, item: &str) {
+        let core = self.clone();
+        let item_owned = item.to_string();
+        let Some((port, ask, want, deadline, mut guard)) = tokio::task::spawn_blocking(move || {
+            let (port, ask, want, deadline) = core.prepare_git_before(&item_owned)?;
+            let guard = GitBeforeGuard::new(core, item_owned, ask);
+            Some((port, ask, want, deadline, guard))
+        })
+        .await
+        .ok()
+        .flatten() else {
+            return;
+        };
+        let got = match tokio::time::timeout(deadline, gather(&*port, item, want.clone())).await {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    item,
+                    timeout_ms = deadline.as_millis() as u64,
+                    "node git_before_async timed out"
+                );
+                Err("timed out".into())
+            }
+        };
+        let core = self.clone();
+        let item_owned = item.to_string();
+        let finished = tokio::task::spawn_blocking(move || {
+            core.finish_git_before(&item_owned, ask, want, got);
+        })
+        .await
+        .is_ok();
+        if finished {
+            guard.disarm();
         }
+    }
+
+    /// Asynchronously gathers fresh git facts for the item attached to open decision `id` when
+    /// resolving at `revision` with `choice` decides on the item's result (acceptance, release,
+    /// failure choice). Pre-validates caller authorization (including `release_owner` for `release`
+    /// cards and explicit `CandidateClassification`/policy checks for delegated approval), workspace
+    /// ownership, open status, revision, non-module ownership, and choice validity so unauthorized,
+    /// cross-workspace, or stale requests fail closed and never trigger a Node RPC.
+    pub async fn git_before_decision_async(
+        &self,
+        caller: DecisionGitCaller<'_>,
+        id: &str,
+        revision: Option<i64>,
+        choice: &str,
+    ) -> crate::error::Result<()> {
+        let core = self.clone();
+        let owned_caller = OwnedDecisionGitCaller::from(caller);
+        let id_owned = id.to_string();
+        let choice_owned = choice.to_string();
+        let item_id = tokio::task::spawn_blocking(steve_i18n::carry(
+            move || -> crate::error::Result<Option<String>> {
+                let Some(d) = core.store().decision(&id_owned)? else {
+                    return Ok(None);
+                };
+                match owned_caller {
+                    OwnedDecisionGitCaller::User(caller) => {
+                        if d.workspace_id != caller.ws {
+                            return Ok(None);
+                        }
+                        core.check_decision_caller_permission(&caller, &d)?;
+                        if d.status != steve_types::DecisionStatus::Open
+                            || revision.is_some_and(|r| d.revision != r)
+                            || core
+                                .modules()
+                                .is_some_and(|m| m.registry.handles_decision(&d.subject_type))
+                            || crate::orchestrator::validate_decision_choice(&d, &choice_owned)
+                                .is_err()
+                            || !crate::orchestrator::decides_on_result(
+                                &d.kind,
+                                &d.subject_type,
+                                &choice_owned,
+                            )
+                        {
+                            return Ok(None);
+                        }
+                        Ok(d.item_id)
+                    }
+                    OwnedDecisionGitCaller::Delegated {
+                        ws,
+                        category,
+                        confidence_pct,
+                    } => {
+                        if d.workspace_id != ws
+                            || d.status != steve_types::DecisionStatus::Open
+                            || revision.is_some_and(|r| d.revision != r)
+                        {
+                            return Ok(None);
+                        }
+                        if d.subject_type == "release" {
+                            return Err(crate::error::CoreError::Status(
+                                403,
+                                "only the owner can answer a release approval card".into(),
+                            ));
+                        }
+                        if crate::delegated_approval::classify_decision(&d)
+                            != crate::delegated_approval::CandidateClassification::Eligible(
+                                category,
+                            )
+                        {
+                            return Err(crate::error::CoreError::Status(
+                                400,
+                                format!(
+                                    "unsupported delegated decision: {}/{}",
+                                    d.kind, d.subject_type
+                                ),
+                            ));
+                        }
+                        let active = core.store().store().read(|r| {
+                            steve_store::delegated_approval::is_active_for(
+                                r,
+                                &ws,
+                                category,
+                                confidence_pct,
+                            )
+                        })?;
+                        if !active
+                            || crate::orchestrator::validate_decision_choice(&d, &choice_owned)
+                                .is_err()
+                            || !crate::orchestrator::decides_on_result(
+                                &d.kind,
+                                &d.subject_type,
+                                &choice_owned,
+                            )
+                        {
+                            return Ok(None);
+                        }
+                        Ok(d.item_id)
+                    }
+                }
+            },
+        ))
+        .await
+        .map_err(|e| crate::error::CoreError::Msg(format!("git_before_decision task: {e}")))??;
+        if let Some(item) = item_id
+            && self.node_git().is_some()
+        {
+            self.git_before_async(&item).await;
+        }
+        Ok(())
+    }
+
+    fn prepare_git_before(&self, item: &str) -> Option<(Arc<dyn NodeGit>, u64, Want, Duration)> {
+        let port = self.node_git()?;
+        if !port.on_node(item) {
+            return None;
+        }
+        let deadline = self.git_gather_timeout();
         let (ask, want) = {
             let mut t = self.tx();
             let Ok(Some(i)) = t.db().item(item) else {
-                return;
+                return None;
             };
             let want = t.git_want(&i);
             let s = t.st.git.entry(item.into()).or_default();
@@ -397,19 +672,19 @@ impl Core {
             s.running = Some((s.asked, now(), want.clone()));
             (s.asked, want)
         };
-        let Some(got) = block_on(async {
-            tokio::time::timeout(GATHER_DEADLINE, gather(&*port, item, want.clone()))
-                .await
-                .unwrap_or_else(|_| Err("timed out".into()))
-        }) else {
-            let mut t = self.tx();
-            if let Some(s) = t.st.git.get_mut(item)
-                && s.running.as_ref().is_some_and(|(a, _, _)| *a == ask)
-            {
-                s.running = None;
-            }
-            return;
-        };
+        Some((port, ask, want, deadline))
+    }
+
+    fn clear_git_running(&self, item: &str, ask: u64) {
+        let mut t = self.tx();
+        if let Some(s) = t.st.git.get_mut(item)
+            && s.running.as_ref().is_some_and(|(a, _, _)| *a == ask)
+        {
+            s.running = None;
+        }
+    }
+
+    fn finish_git_before(&self, item: &str, ask: u64, want: Want, got: Gathered) {
         let mut t = self.tx();
         let s = t.st.git.entry(item.into()).or_default();
         if s.running.as_ref().is_some_and(|(a, _, _)| *a == ask) {
@@ -510,14 +785,24 @@ impl Tx<'_> {
         s.asked += 1;
         let ask = s.asked;
         s.running = Some((ask, t, want.clone()));
-        let (core, item) = (self.c.clone(), i.id.clone());
+        let (core, item, deadline) = (self.c.clone(), i.id.clone(), self.c.git_gather_timeout());
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
                     let got =
-                        tokio::time::timeout(GATHER_DEADLINE, gather(&*port, &item, want.clone()))
+                        match tokio::time::timeout(deadline, gather(&*port, &item, want.clone()))
                             .await
-                            .unwrap_or_else(|_| Err("timed out".into()));
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                tracing::warn!(
+                                    item = %item,
+                                    timeout_ms = deadline.as_millis() as u64,
+                                    "node git_gather timed out"
+                                );
+                                Err("timed out".into())
+                            }
+                        };
                     let _ = tokio::task::spawn_blocking(move || {
                         core.git_arrived(&item, ask, want, got)
                     })
@@ -526,10 +811,25 @@ impl Tx<'_> {
             }
             Err(_) => {
                 detach(move || {
-                    let got = block_on(async {
-                        tokio::time::timeout(GATHER_DEADLINE, gather(&*port, &item, want.clone()))
-                            .await
-                            .unwrap_or_else(|_| Err("timed out".into()))
+                    let item_for_rpc = item.clone();
+                    let want_for_rpc = want.clone();
+                    let got = block_on(async move {
+                        match tokio::time::timeout(
+                            deadline,
+                            gather(&*port, &item_for_rpc, want_for_rpc),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                tracing::warn!(
+                                    item = %item_for_rpc,
+                                    timeout_ms = deadline.as_millis() as u64,
+                                    "node git_gather timed out"
+                                );
+                                Err("timed out".into())
+                            }
+                        }
                     })
                     .unwrap_or_else(|| Err("no runtime".into()));
                     core.git_arrived(&item, ask, want, got);
@@ -567,6 +867,16 @@ impl Tx<'_> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn git_running(&self, item: &str) -> bool {
+        self.st.git.get(item).is_some_and(|s| s.running.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn git_fresh(&self, item: &str) -> bool {
+        self.st.git.get(item).is_some_and(|s| s.fresh)
+    }
+
     /// The rebase before a release of an item on a Node: done there off the lock, its outcome
     /// handled as the Hub's own rebase is (`rebase_for_release`); the release starts only if the
     /// rebase went through and the item still waits for that release.
@@ -598,28 +908,46 @@ impl Tx<'_> {
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
-                    let outcome = tokio::time::timeout(
-                        GATHER_DEADLINE,
+                    let outcome = match tokio::time::timeout(
+                        REBASE_DEADLINE,
                         rebase(&*port, &item_for_run, &operation),
                     )
                     .await
-                    .unwrap_or_else(|_| {
-                        crate::git::Rebase::Error("结果未知（超时），不会自动重试".into())
-                    });
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            tracing::warn!(
+                                item = %item_for_run,
+                                operation = %operation,
+                                timeout_ms = REBASE_DEADLINE.as_millis() as u64,
+                                "node rebase timed out"
+                            );
+                            crate::git::Rebase::Error("结果未知（超时），不会自动重试".into())
+                        }
+                    };
                     let _ = tokio::task::spawn_blocking(move || finish_rebase(outcome)).await;
                 });
             }
             Err(_) => {
                 detach(move || {
-                    let outcome = block_on(async {
-                        tokio::time::timeout(
-                            GATHER_DEADLINE,
+                    let outcome = block_on(async move {
+                        match tokio::time::timeout(
+                            REBASE_DEADLINE,
                             rebase(&*port, &item_for_run, &operation),
                         )
                         .await
-                        .unwrap_or_else(|_| {
-                            crate::git::Rebase::Error("结果未知（超时），不会自动重试".into())
-                        })
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                tracing::warn!(
+                                    item = %item_for_run,
+                                    operation = %operation,
+                                    timeout_ms = REBASE_DEADLINE.as_millis() as u64,
+                                    "node rebase timed out"
+                                );
+                                crate::git::Rebase::Error("结果未知（超时），不会自动重试".into())
+                            }
+                        }
                     })
                     .unwrap_or_else(|| crate::git::Rebase::Error("no runtime".into()));
                     finish_rebase(outcome);

@@ -660,12 +660,22 @@ impl Kit {
         Kit::with(|_| {})
     }
     pub fn with(f: impl FnOnce(&mut CoreConfig)) -> Kit {
-        Kit::build(true, f)
+        Kit::build(true, Arc::new(TestNodeHousekeeping), f)
+    }
+    pub fn with_housekeeping(
+        housekeeping: Arc<dyn crate::workspace::NodeHousekeeping>,
+        f: impl FnOnce(&mut CoreConfig),
+    ) -> Kit {
+        Kit::build(true, housekeeping, f)
     }
     pub fn without_release_executor() -> Kit {
-        Kit::build(false, |_| {})
+        Kit::build(false, Arc::new(TestNodeHousekeeping), |_| {})
     }
-    fn build(wire_release_executor: bool, f: impl FnOnce(&mut CoreConfig)) -> Kit {
+    fn build(
+        wire_release_executor: bool,
+        housekeeping: Arc<dyn crate::workspace::NodeHousekeeping>,
+        f: impl FnOnce(&mut CoreConfig),
+    ) -> Kit {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = CoreConfig::for_home(dir.path());
         /* the boot resume runs when a test says so (`core.fire_resume()`), not on a clock */
@@ -708,7 +718,7 @@ impl Kit {
             reported: Mutex::new(Some("fake-model".into())),
         });
         let core = Core::new(store, rt.clone(), gw.clone(), cfg);
-        core.set_housekeeping(Arc::new(TestNodeHousekeeping));
+        core.set_housekeeping(housekeeping);
         let release_exec = wire_release_executor.then(|| {
             let exec = TestReleaseExecutor::new(dir.path());
             core.set_release_executor(exec.clone());
