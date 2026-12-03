@@ -142,33 +142,59 @@ pub(crate) enum Failed {
     Pipe(String),
 }
 
-impl From<Failed> for String {
-    fn from(f: Failed) -> String {
-        match f {
-            Failed::Git(s) | Failed::Forbidden(s) | Failed::Pipe(s) => s,
+impl Failed {
+    pub(crate) fn into_api_error(self) -> Error {
+        match self {
+            Failed::Forbidden(m) => Error::new(Code::Forbidden, m),
+            Failed::Git(m) | Failed::Pipe(m) => Error::new(Code::Internal, m),
         }
     }
+}
+
+impl From<Failed> for String {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Git(m) | Failed::Forbidden(m) | Failed::Pipe(m) => m,
+        }
+    }
+}
+
+pub(crate) fn record_host_git_security_refusal(err: &steve_confine::HostGitConfineError) -> Error {
+    let reason = match err {
+        steve_confine::HostGitConfineError::Unavailable { .. } => "sandbox_unavailable",
+        steve_confine::HostGitConfineError::InvalidShadowDir => "invalid_shadow_dir",
+    };
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "node_host_git",
+        "reason" => reason,
+    )
+    .increment(1);
+    Error::new(Code::Forbidden, err.to_string())
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ShadowBuildOptions {
+    pub require_standalone: bool,
+    pub allow_host_ssh: bool,
+    pub ensure_worktrees_dir: bool,
+    pub include_user_identity: bool,
 }
 
 enum GitLaunch<'a> {
     /// Read-only audited host-side Git: runs against an AuditedShadowGitDir under
     /// `<node_home>/staging/` inside `Confine::wrap_readonly_host_git` (no network, no writes).
     ReadOnlyAudited(&'a AuditedShadowGitDir),
-    /// Confined audited write (`fingerprint_tree`): runs against an AuditedShadowGitDir with
-    /// writes restricted strictly to the shadow dir + `writable` and no network.
+    /// Confined audited write (`fingerprint_tree`, `worktree`, `rebase`, `config`): runs against
+    /// an AuditedShadowGitDir with writes restricted strictly to the shadow dir + `writable` and
+    /// no network.
     WriteAudited {
         shadow: &'a AuditedShadowGitDir,
         writable: Vec<PathBuf>,
     },
-    /// Confined local mutating Git (`worktree remove`, `branch -d`, `worktree prune`): no
-    /// network, hidden control planes and sensitive home dirs, writes restricted to `writable`.
-    ConfinedMutating { writable: Vec<PathBuf> },
-    /// Remote tag lookup (`ls-remote --tags -- <url>`) with an empty isolated `GIT_DIR` under
-    /// `<node_home>/staging/` so untrusted repository `.git/config` is never parsed.
-    IsolatedRemote { empty_git_dir: &'a Path },
-    /// Mutating repository Git (`worktree add`, `rebase`, `fetch`, `config --local`) with
-    /// hardened `-c` overrides and stripped `GIT_*` environment.
-    Mutating,
+    /// Networked remote Git lookup/fetch (`ls-remote`, `fetch`) using either an empty isolated
+    /// staging `GIT_DIR` or an audited shadow `GIT_DIR`, never parsing untrusted repository config.
+    IsolatedRemote { git_dir: &'a Path, allow_http: bool },
 }
 
 pub(crate) struct Commands {
@@ -177,17 +203,19 @@ pub(crate) struct Commands {
 }
 pub(crate) fn common_git_dir(dir: &Path) -> Option<PathBuf> {
     let resolve_common = |gitdir: &Path| -> PathBuf {
-        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-            Ok(rel) => {
-                let rel = Path::new(rel.trim());
-                if rel.is_absolute() {
-                    rel.to_path_buf()
-                } else {
-                    gitdir.join(rel)
+        let common =
+            match read_regular_file_capped(&gitdir.join("commondir"), MAX_AUDIT_GIT_CONFIG_BYTES) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let rel = Path::new(text.trim());
+                    if rel.is_absolute() {
+                        rel.to_path_buf()
+                    } else {
+                        gitdir.join(rel)
+                    }
                 }
-            }
-            Err(_) => gitdir.to_path_buf(),
-        };
+                Err(_) => gitdir.to_path_buf(),
+            };
         std::fs::canonicalize(&common).unwrap_or(common)
     };
     for cur in dir.ancestors() {
@@ -200,7 +228,8 @@ pub(crate) fn common_git_dir(dir: &Path) -> Option<PathBuf> {
                 return Some(resolve_common(&dot));
             }
             if meta.is_file() {
-                let text = std::fs::read_to_string(&dot).ok()?;
+                let bytes = read_regular_file_capped(&dot, MAX_AUDIT_GIT_CONFIG_BYTES).ok()?;
+                let text = String::from_utf8_lossy(&bytes);
                 let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
                 let gitdir = if Path::new(raw).is_absolute() {
                     PathBuf::from(raw)
@@ -263,41 +292,12 @@ fn git_touches_worktrees(args: &[&str]) -> bool {
 }
 
 impl Commands {
-    fn host_git_homes(&self) -> (&Path, &Path) {
+    pub(crate) fn host_git_homes(&self) -> (&Path, &Path) {
         (&self.inner.cfg.acp.steve_home, &self.inner.cfg.home)
     }
 
-    pub(crate) fn git(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
-        match self.run(dir, args, &[], 1 << 20, git_touches_worktrees(args))? {
-            (_, true) => Err("git output limit".into()),
-            (out, false) => Ok(String::from_utf8_lossy(&out).trim().to_string()),
-        }
-    }
-
-    /// Confined mutating local Git command (no network, hidden control planes and user secrets,
-    /// writes restricted to `writable`), used for worktree cleanup and branch deletion.
-    pub(crate) fn git_confined_write(
-        &self,
-        dir: &Path,
-        args: &[&str],
-        writable: Vec<PathBuf>,
-    ) -> Result<String, String> {
-        let r = self.run_full_with_launch(
-            dir,
-            args,
-            &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true")],
-            &[],
-            1 << 20,
-            DEADLINE,
-            git_touches_worktrees(args),
-            GitLaunch::ConfinedMutating { writable },
-        )?;
-        match r.code {
-            Some(0) if !r.truncated => Ok(String::from_utf8_lossy(&r.stdout).trim().to_string()),
-            Some(0) => Err("git output limit".into()),
-            Some(_) => Err(r.stderr),
-            None => Err("git cancelled or timed out".into()),
-        }
+    pub(crate) fn user_home(&self) -> Option<&Path> {
+        Some(self.inner.cfg.acp.user_home.as_path())
     }
 
     /// A git that only reads: routes strictly through [`AuditedShadowGitDir`] (stored under
@@ -314,6 +314,14 @@ impl Commands {
             Some(0) => Ok((r.stdout, r.truncated)),
             Some(_) => Err(Failed::Git(r.stderr)),
             None => Err(Failed::Pipe("git cancelled or timed out".into())),
+        }
+    }
+
+    /// Trimmed UTF-8 output from [`Commands::read`] bounded by [`HOST_GIT_SMALL_OUTPUT_CAP`].
+    pub(crate) fn read_text(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        match self.read(dir, args, HOST_GIT_SMALL_OUTPUT_CAP)? {
+            (_, true) => Err("git output limit".into()),
+            (out, false) => Ok(String::from_utf8_lossy(&out).trim().to_string()),
         }
     }
 
@@ -340,7 +348,7 @@ impl Commands {
                 }));
             }
         };
-        match AuditedShadowGitDir::build_for_repo(&repo_root, Some(homes), false) {
+        match AuditedShadowGitDir::build_for_repo(&repo_root, homes, self.user_home()) {
             Ok(s) => Ok(Ok(s)),
             Err(e) if e.code == Code::Forbidden => Err(Failed::Forbidden(e.to_string())),
             Err(e) if e.code == Code::Invalid => Ok(Err(Ran {
@@ -425,10 +433,11 @@ impl Commands {
         )
     }
 
-    /// Compute the working-tree fingerprint SHA (`git add --all` + `git write-tree` on a throwaway
-    /// index inside `<node_home>/staging/`) using [`AuditedShadowGitDir`] + confined write sandbox
-    /// (no network, no untrusted `.git/config` filters, writes restricted strictly to the shadow
-    /// dir and `<common_dir>/objects`).
+    /// Compute the working-tree fingerprint SHA (`git read-tree` / `diff-files` / `ls-files` /
+    /// `update-index` / `write-tree` on a throwaway index inside `<node_home>/staging/`) using
+    /// [`AuditedShadowGitDir`] + confined write sandbox (no network, no untrusted `.git/config`
+    /// filters, no submodule/nested-repo traversal, writes restricted strictly to the shadow dir
+    /// and `<common_dir>/objects`).
     pub(crate) fn fingerprint_tree(
         &self,
         dir: &Path,
@@ -438,7 +447,7 @@ impl Commands {
         let roots = self.inner.roots();
         let repo_root = discover_git_root_within(dir, Some(&roots), Some(homes))?
             .ok_or_else(|| Error::new(Code::Invalid, "not a git repository"))?;
-        let shadow = AuditedShadowGitDir::build_for_repo(&repo_root, Some(homes), false)?;
+        let shadow = AuditedShadowGitDir::build_for_repo(&repo_root, homes, self.user_home())?;
         let tmp_index = shadow.shadow_dir.join("tmp-index");
         let real_index = shadow.real_gitdir.join("index");
         if let Ok(meta) = std::fs::symlink_metadata(&real_index)
@@ -450,14 +459,14 @@ impl Commands {
         }
         let ix = tmp_index.to_string_lossy().to_string();
         let objects_dir = shadow.common_dir.join("objects");
-        let run_step = |args: &[&str]| -> ApiResult<String> {
+        let run_step = |args: &[&str], input: &[u8], cap: usize| -> ApiResult<Vec<u8>> {
             let r = self
                 .run_full_with_launch(
                     &shadow.work_tree,
                     args,
                     &[("GIT_INDEX_FILE", ix.as_str())],
-                    &[],
-                    64 * 1024,
+                    input,
+                    cap,
                     deadline,
                     false,
                     GitLaunch::WriteAudited {
@@ -465,34 +474,118 @@ impl Commands {
                         writable: vec![objects_dir.clone()],
                     },
                 )
-                .map_err(|f| match f {
-                    Failed::Forbidden(m) => Error::new(Code::Forbidden, m),
-                    other => Error::new(Code::Internal, String::from(other)),
-                })?;
+                .map_err(Failed::into_api_error)?;
+            if r.truncated {
+                return Err(Error::new(
+                    Code::Invalid,
+                    "working tree path list exceeds fingerprint limit",
+                ));
+            }
             match r.code {
-                Some(0) => Ok(String::from_utf8_lossy(&r.stdout).trim().to_string()),
+                Some(0) => Ok(r.stdout),
                 Some(_) => Err(Error::new(Code::Invalid, r.stderr)),
                 None => Err(Error::new(Code::Internal, "git cancelled or timed out")),
             }
         };
         if !tmp_index.exists() {
-            run_step(&["read-tree", "HEAD"])?;
+            run_step(&["read-tree", "HEAD"], &[], HOST_GIT_SMALL_OUTPUT_CAP)?;
         }
-        run_step(&["add", "--all"])?;
-        run_step(&["write-tree"])
+        // Enumerate changed tracked files (excluding submodule gitlinks) and untracked non-ignored
+        // files explicitly instead of running `git add --all`, which spawns child `git status`
+        // inside dirty submodules and evaluates their un-audited `.git/config` filters.
+        let diff_raw = run_step(
+            &[
+                "diff-files",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
+            &[],
+            FINGERPRINT_LIST_CAP,
+        )?;
+        let others_raw = run_step(
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            &[],
+            FINGERPRINT_LIST_CAP,
+        )?;
+        let payload = collect_fingerprint_index_payload(&diff_raw, &others_raw);
+        if !payload.is_empty() {
+            run_step(
+                &[
+                    "update-index",
+                    "--add",
+                    "--remove",
+                    "--replace",
+                    "-z",
+                    "--stdin",
+                ],
+                &payload,
+                HOST_GIT_SMALL_OUTPUT_CAP,
+            )?;
+        }
+        let tree_bytes = run_step(&["write-tree"], &[], HOST_GIT_SMALL_OUTPUT_CAP)?;
+        Ok(String::from_utf8_lossy(&tree_bytes).trim().to_string())
     }
 
-    /// Run `git ls-remote --tags -- <url>` for a named remote without ever parsing the untrusted
-    /// repository's `.git/config`: first reads `remote.<remote>.url` via the audited read-only
-    /// sandbox, then executes `ls-remote` against an empty isolated `GIT_DIR` under
-    /// `<node_home>/staging/`.
-    pub(crate) fn ls_remote_tags(
+    /// Execute a confined write command on an already-constructed [`AuditedShadowGitDir`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_audited_on_shadow(
         &self,
         dir: &Path,
-        remote: &str,
+        shadow: &AuditedShadowGitDir,
+        writable: Vec<PathBuf>,
+        args: &[&str],
+        env: &[(&str, &str)],
         cap: usize,
         deadline: std::time::Duration,
     ) -> ApiResult<Ran> {
+        let mut all: Vec<(&str, &str)> = vec![("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true")];
+        all.extend_from_slice(env);
+        self.run_full_with_launch(
+            dir,
+            args,
+            &all,
+            &[],
+            cap,
+            deadline,
+            git_touches_worktrees(args),
+            GitLaunch::WriteAudited { shadow, writable },
+        )
+        .map_err(Failed::into_api_error)
+    }
+
+    fn create_staging_tempdir(&self, prefix: &str) -> ApiResult<tempfile::TempDir> {
+        let staging_root = ensure_protected_node_subdir(&self.inner.cfg.home, NODE_STAGING_DIR)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(&staging_root)
+            .map_err(|e| Error::new(Code::Internal, format!("create staging dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(tmp)
+    }
+
+    /// Read `remote.<remote>.url` through the read-only audited sandbox and validate it with
+    /// [`steve_node_api::validate_git_remote`].
+    pub(crate) fn audited_remote_url(
+        &self,
+        dir: &Path,
+        remote: &str,
+        deadline: std::time::Duration,
+    ) -> ApiResult<(String, bool)> {
+        if remote.is_empty()
+            || remote.starts_with('-')
+            || remote.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(Error::new(
+                Code::Invalid,
+                format!("invalid remote name: {remote}"),
+            ));
+        }
         let key = format!("remote.{remote}.url");
         let url_ran = self
             .read_with(
@@ -500,13 +593,10 @@ impl Commands {
                 &["config", "--get", &key],
                 &[],
                 &[],
-                64 * 1024,
+                HOST_GIT_SMALL_OUTPUT_CAP,
                 deadline,
             )
-            .map_err(|f| match f {
-                Failed::Forbidden(m) => Error::new(Code::Forbidden, m),
-                other => Error::new(Code::Internal, String::from(other)),
-            })?;
+            .map_err(Failed::into_api_error)?;
         let target = if url_ran.code == Some(0) {
             let raw = String::from_utf8_lossy(&url_ran.stdout).trim().to_string();
             if raw.is_empty() {
@@ -526,17 +616,23 @@ impl Commands {
                 },
             ));
         };
-        let staging_root = ensure_protected_node_subdir(&self.inner.cfg.home, NODE_STAGING_DIR)?;
-        let empty_tmp = tempfile::Builder::new()
-            .prefix(".steve-ls-remote-")
-            .tempdir_in(&staging_root)
-            .map_err(|e| Error::new(Code::Internal, format!("create ls-remote staging: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(empty_tmp.path(), std::fs::Permissions::from_mode(0o700));
-        }
+        let allow_http = self.inner.allow_loopback_http_remotes();
+        let target = validate_git_remote(&target, allow_http)
+            .map_err(|e| Error::new(Code::Invalid, format!("disallowed git remote URL: {e:?}")))?;
+        Ok((target, allow_http))
+    }
+
+    /// Run `git ls-remote --tags -- <url>` for a named remote without ever parsing the untrusted
+    /// repository's `.git/config` and rejecting disallowed protocols (`file://`, local paths, `ext::`).
+    pub(crate) fn ls_remote_tags(
+        &self,
+        dir: &Path,
+        remote: &str,
+        cap: usize,
+        deadline: std::time::Duration,
+    ) -> ApiResult<Ran> {
+        let (target, allow_http) = self.audited_remote_url(dir, remote, deadline)?;
+        let empty_tmp = self.create_staging_tempdir(".steve-ls-remote-")?;
         let unused_git_dir = empty_tmp.path().join("unused-git-dir");
         let r = self
             .run_full_with_launch(
@@ -548,63 +644,217 @@ impl Commands {
                 deadline,
                 false,
                 GitLaunch::IsolatedRemote {
-                    empty_git_dir: &unused_git_dir,
+                    git_dir: &unused_git_dir,
+                    allow_http,
                 },
             )
-            .map_err(|f| Error::new(Code::Internal, String::from(f)))?;
+            .map_err(Failed::into_api_error)?;
         if r.code.is_none() {
             return Err(Error::new(Code::Internal, "git cancelled or timed out"));
         }
         Ok(r)
     }
 
-    /// A git that changes the repository (a rebase, its abort, a fetch), under the pipe with the
-    /// deadline given: as [`Commands::read_with`] without the read-only environment.
-    pub(crate) fn write_with(
+    /// Fetch remote branches (and optionally tags) using a validated remote URL and an audited
+    /// shadow `GIT_DIR` (isolating untrusted `.git/config`, hooks, fsmonitor, attributes, and
+    /// `file://` / `ext::` transports).
+    pub(crate) fn fetch_remote(
         &self,
         dir: &Path,
-        args: &[&str],
-        env: &[(&str, &str)],
+        remote: &str,
+        tags: bool,
         deadline: std::time::Duration,
-    ) -> Result<Ran, Failed> {
-        let mut all: Vec<(&str, &str)> = vec![("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true")];
-        all.extend_from_slice(env);
-        self.run_full_with_launch(
-            dir,
-            args,
-            &all,
-            &[],
-            1 << 20,
-            deadline,
-            git_touches_worktrees(args),
-            GitLaunch::Mutating,
-        )
+    ) -> ApiResult<Ran> {
+        let (target, allow_http) = self.audited_remote_url(dir, remote, deadline)?;
+        let homes = self.host_git_homes();
+        let roots = self.inner.roots();
+        let repo_root = discover_git_root_within(dir, Some(&roots), Some(homes))?
+            .ok_or_else(|| Error::new(Code::Invalid, "not a git repository"))?;
+        let shadow = AuditedShadowGitDir::build_for_repo_with_options(
+            &repo_root,
+            homes,
+            self.user_home(),
+            ShadowBuildOptions {
+                allow_host_ssh: true,
+                ..Default::default()
+            },
+        )?;
+        let empty_cwd = self.create_staging_tempdir(".steve-fetch-cwd-")?;
+        let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
+        let mut args = vec!["fetch", "--quiet"];
+        if tags {
+            args.push("--tags");
+        }
+        args.extend([
+            "--no-recurse-submodules",
+            "--",
+            target.as_str(),
+            refspec.as_str(),
+        ]);
+        let r = self
+            .run_full_with_launch(
+                empty_cwd.path(),
+                &args,
+                &[("GIT_TERMINAL_PROMPT", "0")],
+                &[],
+                HOST_GIT_SMALL_OUTPUT_CAP,
+                deadline,
+                false,
+                GitLaunch::IsolatedRemote {
+                    git_dir: &shadow.shadow_dir,
+                    allow_http,
+                },
+            )
+            .map_err(Failed::into_api_error)?;
+        if r.code == Some(0) {
+            sync_shadow_packed_refs(&shadow).map_err(|e| Error::new(Code::Internal, e))?;
+        }
+        Ok(r)
     }
 
-    /// `git args` in `dir` under the pipe: stdout (the first `cap` bytes, the rest drained and
-    /// dropped) and whether it was cut; a failure is its stderr.
-    fn run(
+    /// Resolve a remote's `HEAD` symbolic ref via `ls-remote --symref -- <url> HEAD` without
+    /// mutating `.git/config` or exposing untrusted repo config to networked git.
+    pub(crate) fn resolve_remote_default_branch(
         &self,
         dir: &Path,
-        args: &[&str],
-        env: &[(&str, &str)],
-        cap: usize,
-        lock_worktrees: bool,
-    ) -> Result<(Vec<u8>, bool), Failed> {
-        let r = self.run_full_with_launch(
-            dir,
-            args,
-            env,
-            &[],
-            cap,
-            DEADLINE,
-            lock_worktrees,
-            GitLaunch::Mutating,
-        )?;
+        remote: &str,
+        deadline: std::time::Duration,
+    ) -> ApiResult<Option<String>> {
+        let (target, allow_http) = self.audited_remote_url(dir, remote, deadline)?;
+        let empty_tmp = self.create_staging_tempdir(".steve-symref-")?;
+        let unused_git_dir = empty_tmp.path().join("unused-git-dir");
+        let r = self
+            .run_full_with_launch(
+                empty_tmp.path(),
+                &["ls-remote", "--symref", "--", &target, "HEAD"],
+                &[("GIT_TERMINAL_PROMPT", "0")],
+                &[],
+                HOST_GIT_SMALL_OUTPUT_CAP,
+                deadline,
+                false,
+                GitLaunch::IsolatedRemote {
+                    git_dir: &unused_git_dir,
+                    allow_http,
+                },
+            )
+            .map_err(Failed::into_api_error)?;
+        if r.code != Some(0) {
+            if let Some(err) = crate::git::authentication_error(&r.stderr) {
+                return Err(err);
+            }
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&r.stdout);
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("ref: refs/heads/")
+                && let Some(branch) = rest.strip_suffix("\tHEAD")
+                && is_safe_single_line_config_value(branch, MAX_AUDITED_REF_VALUE_LEN)
+            {
+                return Ok(Some(branch.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Write `branch.<branch>.steveBase = <sha>` strictly via an isolated shadow staging dir under
+    /// `WriteAudited` confinement targeting `<common_dir>/config`.
+    pub(crate) fn set_branch_base_config(
+        &self,
+        repo: &Path,
+        branch: &str,
+        sha: &str,
+    ) -> Result<(), String> {
+        if !is_safe_single_line_config_value(branch, MAX_AUDITED_REF_VALUE_LEN)
+            || branch.chars().any(char::is_whitespace)
+        {
+            return Err("invalid branch name for config".into());
+        }
+        let is_valid_sha = matches!(sha.len(), GIT_SHA1_HEX_LEN | GIT_SHA256_HEX_LEN)
+            && sha.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_valid_sha {
+            return Err("invalid commit SHA for branch base config".into());
+        }
+        let homes = self.host_git_homes();
+        let (_, _, common_dir) =
+            resolve_audited_repo_dirs(repo, homes, self.user_home()).map_err(|e| e.to_string())?;
+        let shadow = AuditedShadowGitDir::build_for_repo(repo, homes, self.user_home())
+            .map_err(|e| e.to_string())?;
+        let cfg_file = common_dir.join("config");
+        let cfg_str = cfg_file.to_string_lossy().to_string();
+        let key = format!("branch.{branch}.{BRANCH_BASE_CONFIG_SUFFIX}");
+        let r = self
+            .write_audited_on_shadow(
+                &shadow.work_tree,
+                &shadow,
+                vec![common_dir],
+                &["config", "--file", &cfg_str, "--", &key, sha],
+                &[],
+                HOST_GIT_SMALL_OUTPUT_CAP,
+                DEADLINE,
+            )
+            .map_err(|e| e.to_string())?;
         match r.code {
-            Some(0) => Ok((r.stdout, r.truncated)),
-            Some(_) => Err(Failed::Git(r.stderr)),
-            None => Err(Failed::Pipe("git cancelled or timed out".into())),
+            Some(0) => Ok(()),
+            Some(_) => Err(r.stderr),
+            None => Err("git cancelled or timed out".into()),
+        }
+    }
+
+    /// Run `git worktree prune` inside [`AuditedShadowGitDir`] + `WriteAudited` confinement.
+    pub(crate) fn worktree_prune(&self, repo: &Path) -> Result<(), String> {
+        let homes = self.host_git_homes();
+        let shadow = AuditedShadowGitDir::build_for_repo_with_options(
+            repo,
+            homes,
+            self.user_home(),
+            ShadowBuildOptions {
+                ensure_worktrees_dir: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let r = self
+            .write_audited_on_shadow(
+                &shadow.work_tree,
+                &shadow,
+                vec![shadow.common_dir.clone()],
+                &["worktree", "prune"],
+                &[],
+                HOST_GIT_SMALL_OUTPUT_CAP,
+                DEADLINE,
+            )
+            .map_err(|e| e.to_string())?;
+        match r.code {
+            Some(0) => Ok(()),
+            Some(_) => Err(r.stderr),
+            None => Err("git cancelled or timed out".into()),
+        }
+    }
+
+    /// Run `git branch -d <branch>` inside [`AuditedShadowGitDir`] + `WriteAudited` confinement
+    /// and sync `packed-refs` atomically on success.
+    pub(crate) fn branch_delete(&self, repo: &Path, branch: &str) -> Result<(), String> {
+        let homes = self.host_git_homes();
+        let shadow = AuditedShadowGitDir::build_for_repo(repo, homes, self.user_home())
+            .map_err(|e| e.to_string())?;
+        let r = self
+            .write_audited_on_shadow(
+                &shadow.work_tree,
+                &shadow,
+                vec![shadow.common_dir.clone()],
+                &["branch", "-d", branch],
+                &[],
+                HOST_GIT_SMALL_OUTPUT_CAP,
+                DEADLINE,
+            )
+            .map_err(|e| e.to_string())?;
+        match r.code {
+            Some(0) => {
+                sync_shadow_packed_refs(&shadow)?;
+                Ok(())
+            }
+            Some(_) => Err(r.stderr),
+            None => Err("git cancelled or timed out".into()),
         }
     }
 
@@ -677,7 +927,7 @@ impl Commands {
         let mut truncated = false;
         let mut out_eof = false;
         let mut err_eof = false;
-        const ERR_CAP: usize = 64 * 1024;
+        const ERR_CAP: usize = HOST_GIT_SMALL_OUTPUT_CAP;
         let status = loop {
             if !out_eof {
                 let (t, eof) = drain_git_pipe(&mut out, &mut stdout, cap);
@@ -777,14 +1027,20 @@ impl Commands {
                 if work_dir != shadow.work_tree {
                     readable.push(work_dir.clone());
                 }
-                let (prog, wrapped) = self.inner.confine.wrap_readonly_host_git(
-                    PathBuf::from("/bin/sh"),
-                    sh_args,
-                    &readable,
-                    Some(&shadow.shadow_dir),
-                    Some(&work_dir),
-                    user_home,
-                );
+                let (prog, wrapped) = self
+                    .inner
+                    .confine
+                    .wrap_readonly_host_git(
+                        PathBuf::from("/bin/sh"),
+                        sh_args,
+                        &readable,
+                        Some(&shadow.shadow_dir),
+                        Some(&work_dir),
+                        user_home,
+                    )
+                    .map_err(|e| {
+                        Failed::Forbidden(record_host_git_security_refusal(&e).safe_detail)
+                    })?;
                 let prog = steve_runtime::process::resolve_program(
                     prog.as_os_str(),
                     path_env.as_deref(),
@@ -814,16 +1070,22 @@ impl Commands {
                 if work_dir != shadow.work_tree {
                     readable.push(work_dir.clone());
                 }
-                let (prog, wrapped) = self.inner.confine.wrap_confined_host_git_write(
-                    PathBuf::from("/bin/sh"),
-                    sh_args,
-                    &readable,
-                    &writable,
-                    Some(&shadow.shadow_dir),
-                    steve_confine::HostGitShadowAccess::ReadWrite,
-                    Some(&work_dir),
-                    user_home,
-                );
+                let (prog, wrapped) = self
+                    .inner
+                    .confine
+                    .wrap_confined_host_git_write(
+                        PathBuf::from("/bin/sh"),
+                        sh_args,
+                        &readable,
+                        &writable,
+                        Some(&shadow.shadow_dir),
+                        steve_confine::HostGitShadowAccess::ReadWrite,
+                        Some(&work_dir),
+                        user_home,
+                    )
+                    .map_err(|e| {
+                        Failed::Forbidden(record_host_git_security_refusal(&e).safe_detail)
+                    })?;
                 let prog = steve_runtime::process::resolve_program(
                     prog.as_os_str(),
                     path_env.as_deref(),
@@ -847,95 +1109,29 @@ impl Commands {
                     .env("LC_ALL", "C");
                 c
             }
-            GitLaunch::ConfinedMutating { writable } => {
-                let sh_args = build_sh_args(LOCAL_ISOLATED_SAFE_CONFIG);
-                let readable = vec![work_dir.clone()];
-                let (prog, wrapped) = self.inner.confine.wrap_confined_host_git_write(
-                    PathBuf::from("/bin/sh"),
-                    sh_args,
-                    &readable,
-                    &writable,
-                    None,
-                    steve_confine::HostGitShadowAccess::ReadOnly,
-                    Some(&work_dir),
-                    user_home,
-                );
-                let prog = steve_runtime::process::resolve_program(
-                    prog.as_os_str(),
-                    path_env.as_deref(),
-                    None,
-                )
-                .map_err(|e| Failed::Pipe(e.to_string()))?;
-                let mut c = Command::new(&prog);
-                c.args(&wrapped).current_dir(&work_dir);
-                for key in HOST_GIT_STRIP_ENV {
-                    c.env_remove(key);
-                }
-                c.env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_ATTR_NOSYSTEM", "1")
-                    .env("GIT_LFS_SKIP_SMUDGE", "1")
-                    .env("LC_ALL", "C");
-                c
-            }
-            GitLaunch::IsolatedRemote { empty_git_dir } => {
-                const ISOLATED_REMOTE_CONFIG: &[&str] = &[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.attributesFile=/dev/null",
-                    "-c",
-                    "protocol.ext.allow=never",
-                    "-c",
-                    "http.followRedirects=false",
-                    "-c",
-                    "submodule.recurse=false",
-                ];
-                let sh_args = build_sh_args(ISOLATED_REMOTE_CONFIG);
+            GitLaunch::IsolatedRemote {
+                git_dir,
+                allow_http,
+            } => {
+                let sh_args = build_sh_args(HOST_GIT_SAFE_CONFIG);
                 let mut c = Command::new("/bin/sh");
                 c.args(&sh_args).current_dir(&work_dir);
                 for key in HOST_GIT_STRIP_ENV {
                     c.env_remove(key);
                 }
-                c.env("GIT_DIR", empty_git_dir)
+                let allow_proto = if allow_http {
+                    "https:ssh:http"
+                } else {
+                    "https:ssh"
+                };
+                c.env("GIT_DIR", git_dir)
+                    .env("GIT_ALLOW_PROTOCOL", allow_proto)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_ASKPASS", "")
+                    .env("SSH_ASKPASS_REQUIRE", "never")
                     .env("GIT_ATTR_NOSYSTEM", "1")
                     .env("GIT_LFS_SKIP_SMUDGE", "1")
                     .env("LC_ALL", "C");
-                c
-            }
-            GitLaunch::Mutating => {
-                const MUTATING_SAFE_CONFIG: &[&str] = &[
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.attributesFile=/dev/null",
-                    "-c",
-                    "protocol.ext.allow=never",
-                    "-c",
-                    "submodule.recurse=false",
-                    "-c",
-                    "status.submoduleSummary=false",
-                    "-c",
-                    "diff.ignoreSubmodules=all",
-                ];
-                let sh_args = build_sh_args(MUTATING_SAFE_CONFIG);
-                let mut c = Command::new("/bin/sh");
-                c.args(&sh_args).current_dir(dir);
-                for key in [
-                    "GIT_DIR",
-                    "GIT_WORK_TREE",
-                    "GIT_COMMON_DIR",
-                    "GIT_CONFIG_PARAMETERS",
-                    "GIT_CONFIG_COUNT",
-                ] {
-                    c.env_remove(key);
-                }
-                c.env("GIT_ATTR_NOSYSTEM", "1")
-                    .env("GIT_LFS_SKIP_SMUDGE", "1");
                 c
             }
         };
@@ -1111,10 +1307,14 @@ const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 /// now, fetched right before (a local checkout may be far behind it, and work branched from there
 /// collides with what the remote already has). The remote is `origin`, else the only one there is.
 /// `HEAD` when the repository has no remote, it cannot be reached, or its default branch is not
-/// known: the work starts where it always did. An explicit authentication failure is surfaced
-/// instead of silently creating a branch at a potentially stale local HEAD.
+/// known: the work starts where it always did. An explicit authentication failure or confinement
+/// refusal is surfaced instead of silently creating a branch at a stale local HEAD.
 pub(crate) fn fresh_base(commands: &Commands, repo: &Path) -> ApiResult<String> {
-    let remotes = commands.git(repo, &["remote"]).unwrap_or_default();
+    let remotes = match commands.read(repo, &["remote"], HOST_GIT_SMALL_OUTPUT_CAP) {
+        Ok((out, false)) => String::from_utf8_lossy(&out).trim().to_string(),
+        Err(Failed::Forbidden(m)) => return Err(Error::new(Code::Forbidden, m)),
+        Ok((_, true)) | Err(Failed::Git(_) | Failed::Pipe(_)) => String::new(),
+    };
     let names: Vec<&str> = remotes
         .lines()
         .map(str::trim)
@@ -1126,24 +1326,26 @@ pub(crate) fn fresh_base(commands: &Commands, repo: &Path) -> ApiResult<String> 
         many if many.contains(&"origin") => "origin",
         _ => return Ok("HEAD".into()),
     };
-    let fetch = |args: &[&str]| {
-        let Ok(r) = commands.write_with(repo, args, &[], FETCH_DEADLINE) else {
-            return Ok(false);
-        };
-        if r.code == Some(0) {
-            return Ok(true);
+    let fetch_ok = match commands.fetch_remote(repo, remote, false, FETCH_DEADLINE) {
+        Ok(r) if r.code == Some(0) => true,
+        Ok(r) => {
+            if let Some(error) = crate::git::authentication_error(&r.stderr) {
+                return Err(error);
+            }
+            false
         }
-        if let Some(error) = crate::git::authentication_error(&r.stderr) {
-            return Err(error);
+        Err(e) if e.code == Code::Forbidden => return Err(e),
+        Err(e) => {
+            tracing::debug!(remote = %remote, error = %e.safe_detail, "fresh_base skipped fetch; falling back to HEAD");
+            return Ok("HEAD".into());
         }
-        Ok(false)
     };
-    if !fetch(&["fetch", "--quiet", remote])? {
+    if !fetch_ok {
         return Ok("HEAD".into());
     }
     let has = |r: &str| {
         commands
-            .git(
+            .read_text(
                 repo,
                 &[
                     "rev-parse",
@@ -1155,18 +1357,19 @@ pub(crate) fn fresh_base(commands: &Commands, repo: &Path) -> ApiResult<String> 
             .is_ok()
     };
     let head = format!("refs/remotes/{remote}/HEAD");
-    /* a clone knows its remote's default branch; a remote added by hand learns it once */
-    if !has(&head) {
-        fetch(&["remote", "set-head", remote, "--auto"])?;
+    let mut candidates = vec![head.clone()];
+    if !has(&head)
+        && let Some(default_branch) =
+            commands.resolve_remote_default_branch(repo, remote, FETCH_DEADLINE)?
+    {
+        candidates.push(format!("refs/remotes/{remote}/{default_branch}"));
     }
-    Ok([
-        head,
-        format!("refs/remotes/{remote}/main"),
-        format!("refs/remotes/{remote}/master"),
-    ]
-    .into_iter()
-    .find(|r| has(r))
-    .unwrap_or_else(|| "HEAD".into()))
+    candidates.push(format!("refs/remotes/{remote}/main"));
+    candidates.push(format!("refs/remotes/{remote}/master"));
+    Ok(candidates
+        .into_iter()
+        .find(|r| has(r))
+        .unwrap_or_else(|| "HEAD".into()))
 }
 
 /// Two spellings of the same directory (a symlinked temp dir, say).
@@ -1190,18 +1393,18 @@ pub(crate) fn choose_worktree_branch(
     // Branch names cannot contain newlines. Avoid parsing porcelain paths: older Git lacks -z,
     // and its C quoting of Unicode/control characters does not name the literal directory.
     let listing = commands
-        .git(repo, &["worktree", "list", "--porcelain"])
+        .read_text(repo, &["worktree", "list", "--porcelain"])
         .unwrap_or_default();
     let occupied = listing
         .lines()
         .any(|l| l.strip_prefix("branch refs/heads/") == Some(requested));
+    let homes = commands.host_git_homes();
     let same_worktree = occupied
         && target.exists()
+        && resolve_audited_repo_dirs(target, homes, commands.user_home())
+            .is_ok_and(|(wt, _, _)| same_dir(&wt, target))
         && commands
-            .git(target, &["rev-parse", "--show-toplevel"])
-            .is_ok_and(|root| same_dir(Path::new(&root), target))
-        && commands
-            .git(target, &["symbolic-ref", "--short", "HEAD"])
+            .read_text(target, &["symbolic-ref", "--short", "HEAD"])
             .is_ok_and(|head| head == requested);
     if !occupied || same_worktree {
         return requested.to_string();
@@ -1215,10 +1418,56 @@ pub(crate) fn choose_worktree_branch(
 /// Local git config key suffix recording the exact commit SHA an item branch was cut from.
 pub(crate) const BRANCH_BASE_CONFIG_SUFFIX: &str = "steveBase";
 
+fn rewrite_worktree_gitdir(path_canon: &Path, shadow: &AuditedShadowGitDir) -> Result<(), String> {
+    let dot_git = path_canon.join(".git");
+    let bytes = read_regular_file_capped(&dot_git, MAX_AUDIT_GIT_CONFIG_BYTES)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let raw = text
+        .lines()
+        .next()
+        .and_then(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "worktree add wrote invalid .git pointer".to_string())?;
+    let shadow_wt_root = shadow.shadow_dir.join("worktrees");
+    let common_wt_root = shadow.common_dir.join("worktrees");
+    let raw_path = Path::new(raw);
+    let rel = raw_path
+        .strip_prefix(&shadow_wt_root)
+        .or_else(|_| raw_path.strip_prefix(&common_wt_root))
+        .map_err(|_| "unexpected worktree gitdir path".to_string())?;
+    let mut comps = rel.components();
+    let id = match (comps.next(), comps.next()) {
+        (Some(Component::Normal(id)), None) => id,
+        _ => return Err("invalid worktree id path".into()),
+    };
+    let real_wt_gitdir = common_wt_root.join(id);
+    let meta = std::fs::symlink_metadata(&real_wt_gitdir)
+        .map_err(|e| format!("stat {}: {e}", real_wt_gitdir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("worktree metadata path must be a real directory".into());
+    }
+    let content = format!("gitdir: {}\n", real_wt_gitdir.display());
+    let parent = dot_git
+        .parent()
+        .ok_or_else(|| "missing worktree parent dir".to_string())?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".steve-gitfile-")
+        .tempfile_in(parent)
+        .map_err(|e| format!("create .git temp file: {e}"))?;
+    use std::io::Write;
+    tmp.write_all(content.as_bytes())
+        .map_err(|e| format!("write .git temp file: {e}"))?;
+    tmp.persist(&dot_git)
+        .map_err(|e| format!("persist {}: {}", dot_git.display(), e.error))?;
+    Ok(())
+}
+
 /// A worktree of `repo` at `path` on `branch` (created from `base`, else from [`fresh_base`], when
 /// new). One that is there already is adopted only if it is a worktree of that very repository on
 /// that branch. If `branch` is already checked out in a different worktree, a namespaced branch is
-/// chosen automatically and returned.
+/// chosen automatically and returned. Executed strictly under [`AuditedShadowGitDir`] +
+/// `WriteAudited` confinement so untrusted `.git/config` or hooks/filters can never execute.
 pub(crate) fn add_worktree(
     commands: &Commands,
     repo: &Path,
@@ -1226,52 +1475,159 @@ pub(crate) fn add_worktree(
     branch: &str,
     base: Option<&str>,
 ) -> ApiResult<String> {
-    let invalid = |e| Error::new(Code::Invalid, format!("git worktree: {e}"));
+    let invalid = |e: String| Error::new(Code::Invalid, format!("git worktree: {e}"));
     let actual_branch = choose_worktree_branch(commands, repo, path, branch);
     if path.exists() {
         check_worktree(commands, repo, path, &actual_branch).map_err(invalid)?;
         return Ok(actual_branch);
     }
+    let existing_branch = commands
+        .read_text(repo, &["rev-parse", "--verify", &actual_branch])
+        .is_ok();
+    let base_ref = if existing_branch {
+        None
+    } else {
+        Some(match base {
+            Some(b) => b.to_string(),
+            None => fresh_base(commands, repo)?,
+        })
+    };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| invalid(e.to_string()))?;
     }
-    let p = path.to_string_lossy();
-    if commands
-        .git(repo, &["rev-parse", "--verify", &actual_branch])
-        .is_ok()
-    {
-        commands
-            .git(repo, &["worktree", "add", &p, &actual_branch])
-            .map(|_| actual_branch)
-            .map_err(invalid)
-    } else {
-        let base = match base {
-            Some(b) => b.to_string(),
-            None => fresh_base(commands, repo)?,
+    std::fs::create_dir_all(path).map_err(|e| invalid(e.to_string()))?;
+    let cleanup = || {
+        let _ = std::fs::remove_dir_all(path);
+        let _ = commands.worktree_prune(repo);
+    };
+    let path_canon = match path.canonicalize() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(path);
+            return Err(invalid(e.to_string()));
+        }
+    };
+    let homes = commands.host_git_homes();
+    let shadow = match AuditedShadowGitDir::build_for_repo_with_options(
+        repo,
+        homes,
+        commands.user_home(),
+        ShadowBuildOptions {
+            ensure_worktrees_dir: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(path);
+            return Err(e);
+        }
+    };
+    let p = path_canon.to_string_lossy().into_owned();
+    let add_ran = {
+        let add_args: Vec<&str> = match base_ref.as_deref() {
+            None => vec!["worktree", "add", "--no-checkout", &p, &actual_branch],
+            Some(b) => vec![
+                "worktree",
+                "add",
+                "--no-checkout",
+                "--no-track",
+                "-b",
+                &actual_branch,
+                &p,
+                b,
+            ],
         };
-        /* `--no-track`: the item's branch is its own, not a copy of the remote's default one */
-        commands
-            .git(
-                repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--no-track",
-                    "-b",
-                    &actual_branch,
-                    &p,
-                    &base,
-                ],
-            )
-            .map_err(invalid)?;
-        if let Ok(base_sha) = commands.git(path, &["rev-parse", "--verify", "HEAD^{commit}"]) {
-            let key = format!("branch.{actual_branch}.{BRANCH_BASE_CONFIG_SUFFIX}");
-            if let Err(err) = commands.git(repo, &["config", "--local", &key, &base_sha]) {
-                tracing::warn!(branch = %actual_branch, error = %err, "failed to record branch cut-off base");
+        match commands.write_audited_on_shadow(
+            &shadow.work_tree,
+            &shadow,
+            vec![shadow.common_dir.clone(), path_canon.clone()],
+            &add_args,
+            &[],
+            HOST_GIT_SMALL_OUTPUT_CAP,
+            DEADLINE,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup();
+                return Err(e);
             }
         }
-        Ok(actual_branch)
+    };
+    match add_ran.code {
+        Some(0) => {}
+        Some(_) => {
+            cleanup();
+            return Err(invalid(add_ran.stderr));
+        }
+        None => {
+            cleanup();
+            return Err(Error::new(Code::Internal, "git cancelled or timed out"));
+        }
     }
+    if let Err(e) = rewrite_worktree_gitdir(&path_canon, &shadow) {
+        cleanup();
+        return Err(invalid(e));
+    }
+    let wt_shadow =
+        match AuditedShadowGitDir::build_for_repo(&path_canon, homes, commands.user_home()) {
+            Ok(s) => s,
+            Err(e) => {
+                cleanup();
+                return Err(e);
+            }
+        };
+    let reset_ran = match commands.write_audited_on_shadow(
+        &path_canon,
+        &wt_shadow,
+        vec![path_canon.clone(), wt_shadow.common_dir.clone()],
+        &["reset", "--hard", "HEAD"],
+        &[],
+        HOST_GIT_SMALL_OUTPUT_CAP,
+        DEADLINE,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            cleanup();
+            return Err(e);
+        }
+    };
+    match reset_ran.code {
+        Some(0) => {}
+        Some(_) => {
+            cleanup();
+            return Err(invalid(reset_ran.stderr));
+        }
+        None => {
+            cleanup();
+            return Err(Error::new(Code::Internal, "git cancelled or timed out"));
+        }
+    }
+    if let Err(e) = sync_regular_file_atomic(
+        &wt_shadow.shadow_dir.join("HEAD"),
+        &wt_shadow.real_gitdir.join("HEAD"),
+    ) {
+        cleanup();
+        return Err(invalid(e));
+    }
+    let wt_shadow_index = wt_shadow.shadow_dir.join("index");
+    if let Ok(m) = std::fs::symlink_metadata(&wt_shadow_index)
+        && !m.file_type().is_symlink()
+        && m.is_file()
+        && let Err(e) =
+            sync_regular_file_atomic(&wt_shadow_index, &wt_shadow.real_gitdir.join("index"))
+    {
+        cleanup();
+        return Err(invalid(e));
+    }
+    if base_ref.is_some()
+        && let Ok(base_sha) =
+            commands.read_text(&path_canon, &["rev-parse", "--verify", "HEAD^{commit}"])
+        && let Err(err) = commands.set_branch_base_config(repo, &actual_branch, &base_sha)
+    {
+        tracing::warn!(branch = %actual_branch, error = %err, "failed to record branch cut-off base");
+    }
+    Ok(actual_branch)
 }
 
 /// How many bytes are free where a worktree goes (`None`: it cannot be told).
@@ -1292,7 +1648,7 @@ pub(crate) fn add_worktree_above(
     if let Some((floor, free)) = floor
         && !path.exists()
         && commands
-            .git(
+            .read_text(
                 repo,
                 &[
                     "rev-parse",
@@ -1320,27 +1676,23 @@ pub(crate) fn check_worktree(
     path: &Path,
     branch: &str,
 ) -> Result<(), String> {
-    let common = |d: &Path| -> Result<PathBuf, String> {
-        let c = commands.git(
-            d,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        PathBuf::from(c).canonicalize().map_err(|e| e.to_string())
-    };
-    if common(path)? != common(repo)? {
+    let homes = commands.host_git_homes();
+    let user_home = commands.user_home();
+    let (wt_root, _, wt_common) =
+        resolve_audited_repo_dirs(path, homes, user_home).map_err(|e| e.to_string())?;
+    let (_, _, repo_common) =
+        resolve_audited_repo_dirs(repo, homes, user_home).map_err(|e| e.to_string())?;
+    if wt_common != repo_common {
         return Err(format!(
             "{} is not a worktree of {}",
             path.display(),
             repo.display()
         ));
     }
-    let top = PathBuf::from(commands.git(path, &["rev-parse", "--show-toplevel"])?)
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    if top != path.canonicalize().map_err(|e| e.to_string())? {
+    if wt_root != path.canonicalize().map_err(|e| e.to_string())? {
         return Err(format!("{} is inside another worktree", path.display()));
     }
-    let head = commands.git(path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let head = commands.read_text(path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     if head != branch {
         return Err(format!(
             "{} has {head} checked out, not {branch}",
@@ -1372,30 +1724,24 @@ pub(crate) fn remove(
         PrepareKind::Worktree { .. } => {
             let repo = repo.ok_or("no repository")?;
             let homes = commands.host_git_homes();
-            let user_home = Some(commands.inner.cfg.acp.user_home.as_path());
+            let user_home = commands.user_home();
             let ctx = HostGitContext {
-                confine: Some(&commands.inner.confine),
-                homes: Some(homes),
+                confine: &commands.inner.confine,
+                homes,
                 user_home,
                 roots: None,
             };
-            match verify_and_remove_linked_worktree(repo, path, ctx, |common| {
-                commands
-                    .git_confined_write(repo, &["worktree", "prune"], vec![common])
-                    .map(|_| ())
+            match verify_and_remove_linked_worktree(repo, path, ctx, |_common| {
+                commands.worktree_prune(repo)
             }) {
                 LinkedWorktreeRemoval::Absent | LinkedWorktreeRemoval::Removed => {}
                 LinkedWorktreeRemoval::Dirty(msg) | LinkedWorktreeRemoval::Failed(msg) => {
                     return Err(msg);
                 }
             }
-            let mut writable = Vec::new();
-            if let Some(common) = common_git_dir(repo) {
-                writable.push(common);
-            }
             match (keep_branch, branch) {
                 (false, Some(b)) => Ok(commands
-                    .git_confined_write(repo, &["branch", "-d", b], writable)
+                    .branch_delete(repo, b)
                     .err()
                     .map(|e| format!("branch {b} kept: {e}"))),
                 _ => Ok(None),
@@ -1499,11 +1845,69 @@ pub const NODE_MIRRORS_DIR: &str = "mirrors";
 /// Protected subdirectory under `node_home` holding transient worktree staging trees (gate8-B2).
 pub const NODE_STAGING_DIR: &str = "staging";
 
+/// Output cap for small structured host-side Git commands (`read-tree`, `update-index`, `write-tree`,
+/// `config --get`, `ls-remote`, stderr capture).
+pub(crate) const HOST_GIT_SMALL_OUTPUT_CAP: usize = 64 * 1024;
+/// Minimum allowed value for Git `core.abbrev` in audited repository configuration.
+const GIT_ABBREV_MIN_LEN: u8 = 4;
+/// Maximum allowed value for Git `core.abbrev` in audited repository configuration.
+const GIT_ABBREV_MAX_LEN: u8 = 64;
+/// Hex digest length for SHA-1 Git object/sharedindex hashes.
+const GIT_SHA1_HEX_LEN: usize = 40;
+/// Hex digest length for SHA-256 Git object/sharedindex hashes.
+const GIT_SHA256_HEX_LEN: usize = 64;
+
 /// Maximum bytes read from an untrusted repository's `.git/config` or `info/exclude` during
 /// audited shadow `GIT_DIR` construction.
 const MAX_AUDIT_GIT_CONFIG_BYTES: usize = 1024 * 1024;
 /// Output cap for host-side dirty-tree checks (`git status --porcelain`).
-const UNTRUSTED_DIRTY_OUTPUT_CAP: usize = 64 * 1024;
+const UNTRUSTED_DIRTY_OUTPUT_CAP: usize = HOST_GIT_SMALL_OUTPUT_CAP;
+/// Maximum metadata file size copied during atomic host-side shadow Git sync (`HEAD`, `index`, `packed-refs`).
+const MAX_SYNC_GIT_METADATA_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum stdout bytes accepted from `git diff-files` / `git ls-files` when building a
+/// throwaway working-tree fingerprint index (matches `git::OUT_CAP`).
+const FINGERPRINT_LIST_CAP: usize = 8 << 20;
+
+/// Build the NUL-terminated path list fed to `git update-index --add --remove --replace -z --stdin`
+/// for [`Commands::fingerprint_tree`], skipping `160000` gitlinks and untracked nested git
+/// directories (`trailing '/'`).
+fn collect_fingerprint_index_payload(diff_raw: &[u8], others_raw: &[u8]) -> Vec<u8> {
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    let mut payload: Vec<u8> = Vec::new();
+    let parts: Vec<&[u8]> = diff_raw.split(|b| *b == 0).collect();
+    let mut i = 0;
+    while i + 1 < parts.len() {
+        let meta = parts[i];
+        let path = parts[i + 1];
+        i += 2;
+        if meta.is_empty() || path.is_empty() {
+            continue;
+        }
+        let mut fields = meta
+            .strip_prefix(b":")
+            .unwrap_or(meta)
+            .split(|b| *b == b' ');
+        let old_mode = fields.next().unwrap_or_default();
+        let new_mode = fields.next().unwrap_or_default();
+        if old_mode == b"160000" || new_mode == b"160000" {
+            continue;
+        }
+        if seen.insert(path) {
+            payload.extend_from_slice(path);
+            payload.push(0);
+        }
+    }
+    for raw in others_raw.split(|b| *b == 0) {
+        if raw.is_empty() || raw.ends_with(b"/") {
+            continue;
+        }
+        if seen.insert(raw) {
+            payload.extend_from_slice(raw);
+            payload.push(0);
+        }
+    }
+    payload
+}
 /// Timeout for host-side dirty-tree checks (`git status --porcelain`).
 const UNTRUSTED_DIRTY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -1717,77 +2121,34 @@ pub fn sanitize_mirror_config(mirror: &Path) -> ApiResult<()> {
     Ok(())
 }
 
-/// Classify raw Git remote stderr into a safe, typed Node error without ever leaking credentials,
-/// host paths, or raw command output to the Hub or timeline (#744 should-fix #4).
-pub fn classify_remote_git_error(stderr: &str) -> Error {
-    let text = stderr.to_ascii_lowercase();
-    if [
-        "authentication failed",
-        "could not read username",
-        "could not read password",
-        "permission denied",
-        "error: 401",
-        "error: 403",
-        "host key verification failed",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        Error::new(Code::Forbidden, "git remote authentication failed")
-    } else if [
-        "repository not found",
-        "error: 404",
-        "does not appear to be a git repository",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        Error::new(Code::Invalid, "git remote repository not found")
-    } else if [
-        "couldn't find remote ref",
-        "fatal: remote branch",
-        "remote branch ",
-        "not found in upstream",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        Error::new(Code::Invalid, "git remote branch not found")
-    } else if [
-        "could not resolve",
-        "failed to connect",
-        "connection refused",
-        "connection timed out",
-        "connection reset",
-        "connection closed",
-        "network is unreachable",
-        "unable to access",
-        "ssl",
-        "tls",
-        "early eof",
-        "remote end hung up",
-        "timed out",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        Error::new(Code::Unavailable, "git remote unreachable")
-    } else {
-        Error::new(Code::Invalid, "git remote operation failed")
-    }
-}
-
 fn read_regular_file_capped(path: &Path, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
+    use std::ffi::CString;
     use std::io::Read;
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid path NUL in {}", path.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("open {}: {err}", path.display()));
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!("{} must be a regular file", path.display()));
     }
     if meta.len() as usize > max_bytes {
         return Err(format!("{} exceeds {max_bytes} byte limit", path.display()));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
@@ -1829,12 +2190,13 @@ fn strip_unquoted_comment(raw: &str) -> &str {
 /// strictly passive repository metadata (`core.{filemode,ignorecase,precomposeunicode,symlinks,quotepath}`,
 /// `extensions.objectformat`, `init.defaultBranch`, `branch.<name>.steve-base`, and
 /// `remote.<name>.url`) so host-side read-only Git inspections never invoke untrusted commands.
-fn build_audited_git_config(raw: &str) -> String {
+fn build_audited_git_config_with(raw: &str, opts: ShadowBuildOptions) -> String {
     enum AuditedSection {
         None,
         Core,
         Extensions,
         Init,
+        User,
         Branch(String),
         Remote(String),
     }
@@ -1847,6 +2209,8 @@ fn build_audited_git_config(raw: &str) -> String {
     let mut abbrev: Option<String> = None;
     let mut objectformat: Option<&'static str> = None;
     let mut default_branch: Option<String> = None;
+    let mut user_name: Option<String> = None;
+    let mut user_email: Option<String> = None;
     let mut branch_bases: Vec<(String, String)> = Vec::new();
     let mut remote_urls: Vec<(String, String)> = Vec::new();
     let mut section = AuditedSection::None;
@@ -1879,6 +2243,7 @@ fn build_audited_git_config(raw: &str) -> String {
                         "core" => section = AuditedSection::Core,
                         "extensions" => section = AuditedSection::Extensions,
                         "init" => section = AuditedSection::Init,
+                        "user" => section = AuditedSection::User,
                         _ => {}
                     }
                 }
@@ -1907,7 +2272,7 @@ fn build_audited_git_config(raw: &str) -> String {
                     if val_lower == "auto" || val_lower == "no" {
                         abbrev = Some(val_lower);
                     } else if let Ok(n) = val_lower.parse::<u8>()
-                        && (4..=64).contains(&n)
+                        && (GIT_ABBREV_MIN_LEN..=GIT_ABBREV_MAX_LEN).contains(&n)
                     {
                         abbrev = Some(n.to_string());
                     }
@@ -1924,6 +2289,19 @@ fn build_audited_git_config(raw: &str) -> String {
                     default_branch = Some(val_exact.to_string());
                 }
             }
+            AuditedSection::User if opts.include_user_identity => match key.as_str() {
+                "name"
+                    if is_safe_single_line_config_value(val_exact, MAX_AUDITED_REF_VALUE_LEN) =>
+                {
+                    user_name = Some(val_exact.to_string());
+                }
+                "email"
+                    if is_safe_single_line_config_value(val_exact, MAX_AUDITED_REF_VALUE_LEN) =>
+                {
+                    user_email = Some(val_exact.to_string());
+                }
+                _ => {}
+            },
             AuditedSection::Branch(name) if key.eq_ignore_ascii_case(BRANCH_BASE_CONFIG_SUFFIX) => {
                 if is_safe_single_line_config_value(val_exact, MAX_AUDITED_REF_VALUE_LEN) {
                     if let Some(slot) = branch_bases.iter_mut().find(|(n, _)| n == name) {
@@ -1948,8 +2326,13 @@ fn build_audited_git_config(raw: &str) -> String {
     }
 
     let fmt_ver = if objectformat == Some("sha256") { 1 } else { 0 };
+    let ssh_line = if opts.allow_host_ssh {
+        ""
+    } else {
+        "\tsshCommand = false\n"
+    };
     let mut out = format!(
-        "[core]\n\trepositoryformatversion = {fmt_ver}\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tsshCommand = false\n\tattributesFile = /dev/null\n\tpager = cat\n\teditor = true\n\taskPass =\n\talternateRefsCommand =\n\tuntrackedCache = false\n"
+        "[core]\n\trepositoryformatversion = {fmt_ver}\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n{ssh_line}\tattributesFile = /dev/null\n\tpager = cat\n\teditor = true\n\taskPass =\n\talternateRefsCommand =\n\tuntrackedCache = false\n"
     );
     for (name, val) in [
         ("filemode", filemode),
@@ -1969,8 +2352,13 @@ fn build_audited_git_config(raw: &str) -> String {
         out.push_str(&format!("\tabbrev = {a}\n"));
     }
     out.push_str(
-        "[status]\n\tsubmoduleSummary = false\n[diff]\n\tignoreSubmodules = all\n[submodule]\n\trecurse = false\n",
+        "[gc]\n\tauto = 0\n[status]\n\tsubmoduleSummary = false\n[diff]\n\tignoreSubmodules = all\n[submodule]\n\trecurse = false\n",
     );
+    if opts.include_user_identity {
+        let name = user_name.as_deref().unwrap_or("Steve");
+        let email = user_email.as_deref().unwrap_or("steve@localhost");
+        out.push_str(&format!("[user]\n\tname = {name}\n\temail = {email}\n"));
+    }
     if let Some(fmt) = objectformat
         && fmt == "sha256"
     {
@@ -1995,7 +2383,8 @@ fn is_valid_shared_index_name(name: &str) -> bool {
     let Some(hex) = name.strip_prefix("sharedindex.") else {
         return false;
     };
-    matches!(hex.len(), 40 | 64) && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    matches!(hex.len(), GIT_SHA1_HEX_LEN | GIT_SHA256_HEX_LEN)
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Discover the containing Git repository root for `dir`, walking upward within the deepest
@@ -2143,6 +2532,14 @@ fn parse_linked_gitdir(work_tree: &Path) -> Result<(PathBuf, PathBuf), Error> {
             } else {
                 real_gitdir.join(rel)
             };
+            let common_meta = std::fs::symlink_metadata(&raw_common)
+                .map_err(|_| Error::new(Code::Invalid, "commondir unavailable"))?;
+            if common_meta.file_type().is_symlink() || !common_meta.is_dir() {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "symlinked or non-directory commondir target is forbidden",
+                ));
+            }
             raw_common
                 .canonicalize()
                 .map_err(|e| Error::new(Code::Invalid, format!("commondir unavailable: {e}")))?
@@ -2202,15 +2599,11 @@ pub(crate) fn verify_and_remove_linked_worktree(
     let Some(repo_common) = common_git_dir(repo) else {
         return LinkedWorktreeRemoval::Failed("repository git directory unavailable".into());
     };
-    let (steve, node) = match ctx.homes {
-        Some((s, n)) => (Some(s), Some(n)),
-        None => (None, None),
-    };
-    if steve_confine::is_protected_path(&repo_common, steve, node)
-        || steve_confine::is_protected_path(&wt_canon, steve, node)
+    if !steve_confine::is_safe_host_git_metadata_dir(&repo_common, ctx.homes, ctx.user_home)
+        || !steve_confine::is_safe_host_git_metadata_dir(&wt_canon, ctx.homes, ctx.user_home)
     {
         return LinkedWorktreeRemoval::Failed(
-            "worktree or repository points into a protected node directory".into(),
+            "worktree or repository points into a protected or sensitive directory".into(),
         );
     }
     let dot_git = wt_canon.join(".git");
@@ -2226,11 +2619,11 @@ pub(crate) fn verify_and_remove_linked_worktree(
         Ok(pair) => pair,
         Err(err) => return LinkedWorktreeRemoval::Failed(err.to_string()),
     };
-    if steve_confine::is_protected_path(&real_gitdir, steve, node)
-        || steve_confine::is_protected_path(&wt_common, steve, node)
+    if !steve_confine::is_safe_host_git_metadata_dir(&real_gitdir, ctx.homes, ctx.user_home)
+        || !steve_confine::is_safe_host_git_metadata_dir(&wt_common, ctx.homes, ctx.user_home)
     {
         return LinkedWorktreeRemoval::Failed(
-            "git metadata points into a protected node directory".into(),
+            "git metadata points into a protected or sensitive directory".into(),
         );
     }
     if wt_common != repo_common
@@ -2247,9 +2640,137 @@ pub(crate) fn verify_and_remove_linked_worktree(
     }
 }
 
-/// Temporary self-contained `GIT_DIR` stored under protected `<node_home>/staging/` (when a Node
-/// home is attached) and populated solely with an audited config and read-only links to verified
-/// non-symlink Git metadata (`objects`, `refs`, `packed-refs`, `HEAD`, `index`, companion
+/// Safely resolve `(work_tree, real_gitdir, common_dir)` for `dir` without invoking Git and
+/// without following symlinked `.git`, `gitdir`, or `commondir`, refusing any path overlapping
+/// protected/sealed Steve directories or sensitive `user_home` targets.
+pub(crate) fn resolve_audited_repo_dirs_mode(
+    dir: &Path,
+    homes: (&Path, &Path),
+    user_home: Option<&Path>,
+    require_standalone: bool,
+) -> std::result::Result<(PathBuf, PathBuf, PathBuf), Error> {
+    let work_tree = dir
+        .canonicalize()
+        .map_err(|e| Error::new(Code::Invalid, format!("workspace unavailable: {e}")))?;
+    let dot_git = work_tree.join(".git");
+    let dot_meta = std::fs::symlink_metadata(&dot_git)
+        .map_err(|_| Error::new(Code::Invalid, "not a git repository"))?;
+    if dot_meta.file_type().is_symlink() {
+        return Err(Error::new(
+            Code::Forbidden,
+            "symlinked .git directory is forbidden",
+        ));
+    }
+    let (real_gitdir, common_dir) = if dot_meta.is_dir() {
+        (dot_git.clone(), dot_git)
+    } else if dot_meta.is_file() {
+        if require_standalone {
+            return Err(Error::new(
+                Code::Invalid,
+                "expected a standalone git repository",
+            ));
+        }
+        parse_linked_gitdir(&work_tree)?
+    } else {
+        return Err(Error::new(Code::Invalid, "invalid .git entry"));
+    };
+    if !steve_confine::is_safe_host_git_metadata_dir(&real_gitdir, homes, user_home)
+        || !steve_confine::is_safe_host_git_metadata_dir(&common_dir, homes, user_home)
+    {
+        return Err(Error::new(
+            Code::Forbidden,
+            "git metadata points into a protected or sensitive directory",
+        ));
+    }
+    Ok((work_tree, real_gitdir, common_dir))
+}
+
+pub(crate) fn resolve_audited_repo_dirs(
+    dir: &Path,
+    homes: (&Path, &Path),
+    user_home: Option<&Path>,
+) -> std::result::Result<(PathBuf, PathBuf, PathBuf), Error> {
+    resolve_audited_repo_dirs_mode(dir, homes, user_home, false)
+}
+
+/// Atomically copy a non-symlink regular file `src` to `dst` via a temporary file + `rename` so
+/// host-side post-sandbox metadata syncs (`HEAD`, `index`, `packed-refs`) never follow symlinks.
+pub(crate) fn sync_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let src_meta =
+        std::fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(format!("{} must be a regular file", src.display()));
+    }
+    let mode = match std::fs::symlink_metadata(dst) {
+        Ok(dst_meta) => {
+            if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file {}",
+                    dst.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                dst_meta.permissions().mode()
+            }
+            #[cfg(not(unix))]
+            0o644
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o644,
+        Err(e) => return Err(format!("stat {}: {e}", dst.display())),
+    };
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", dst.display()))?;
+    let bytes = read_regular_file_capped(src, MAX_SYNC_GIT_METADATA_BYTES)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".steve-git-sync-")
+        .tempfile_in(parent)
+        .map_err(|e| format!("create sync temp file in {}: {e}", parent.display()))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| format!("write sync temp file: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("sync temp file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode));
+    }
+    tmp.persist(dst)
+        .map_err(|e| format!("atomically persist {}: {}", dst.display(), e.error))?;
+    Ok(())
+}
+
+/// Sync `<shadow>/packed-refs` back to `<common_dir>/packed-refs` when Git wrote or unlinked
+/// `packed-refs` inside the shadow directory (no-op when the symlink remained untouched).
+pub(crate) fn sync_shadow_packed_refs(shadow: &AuditedShadowGitDir) -> Result<(), String> {
+    let shadow_pr = shadow.shadow_dir.join("packed-refs");
+    let common_pr = shadow.common_dir.join("packed-refs");
+    match std::fs::symlink_metadata(&shadow_pr) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+            sync_regular_file_atomic(&shadow_pr, &common_pr)
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(m) = std::fs::symlink_metadata(&common_pr)
+                && !m.file_type().is_symlink()
+                && m.is_file()
+            {
+                std::fs::remove_file(&common_pr)
+                    .map_err(|err| format!("remove {}: {err}", common_pr.display()))?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("stat {}: {e}", shadow_pr.display())),
+    }
+}
+
+/// Temporary self-contained `GIT_DIR` stored exclusively under protected `<node_home>/staging/`
+/// and populated solely with an audited config and links to verified non-symlink Git metadata
+/// (`objects`, `refs`, `logs`, `worktrees`, `packed-refs`, `HEAD`, `index`, companion
 /// `sharedindex.<hash>`), omitting `commondir`, `hooks/`, `info/attributes`, and the untrusted
 /// repository `config`.
 pub(crate) struct AuditedShadowGitDir {
@@ -2261,49 +2782,27 @@ pub(crate) struct AuditedShadowGitDir {
 }
 
 impl AuditedShadowGitDir {
+    pub(crate) fn dir(&self) -> &Path {
+        &self.shadow_dir
+    }
+
     pub(crate) fn build_for_repo(
         dir: &Path,
-        homes: Option<(&Path, &Path)>,
-        require_standalone: bool,
+        homes: (&Path, &Path),
+        user_home: Option<&Path>,
     ) -> std::result::Result<Self, Error> {
-        let work_tree = dir
-            .canonicalize()
-            .map_err(|e| Error::new(Code::Invalid, format!("workspace unavailable: {e}")))?;
-        let dot_git = work_tree.join(".git");
-        let dot_meta = std::fs::symlink_metadata(&dot_git)
-            .map_err(|_| Error::new(Code::Invalid, "not a git repository"))?;
-        if dot_meta.file_type().is_symlink() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "symlinked .git directory is forbidden",
-            ));
-        }
-        let (real_gitdir, common_dir) = if dot_meta.is_dir() {
-            (dot_git.clone(), dot_git)
-        } else if dot_meta.is_file() {
-            if require_standalone {
-                return Err(Error::new(
-                    Code::Invalid,
-                    "expected a standalone git repository",
-                ));
-            }
-            parse_linked_gitdir(&work_tree)?
-        } else {
-            return Err(Error::new(Code::Invalid, "invalid .git entry"));
-        };
+        Self::build_for_repo_with_options(dir, homes, user_home, ShadowBuildOptions::default())
+    }
 
-        let (steve, node) = match homes {
-            Some((s, n)) => (Some(s), Some(n)),
-            None => (None, None),
-        };
-        if steve_confine::is_protected_path(&real_gitdir, steve, node)
-            || steve_confine::is_protected_path(&common_dir, steve, node)
-        {
-            return Err(Error::new(
-                Code::Forbidden,
-                "git metadata points into a protected node directory",
-            ));
-        }
+    pub(crate) fn build_for_repo_with_options(
+        dir: &Path,
+        homes: (&Path, &Path),
+        user_home: Option<&Path>,
+        opts: ShadowBuildOptions,
+    ) -> std::result::Result<Self, Error> {
+        let (work_tree, real_gitdir, common_dir) =
+            resolve_audited_repo_dirs_mode(dir, homes, user_home, opts.require_standalone)?;
+        let node_home = homes.1;
 
         let config_bytes = match std::fs::symlink_metadata(common_dir.join("config")) {
             Ok(_) => {
@@ -2318,26 +2817,19 @@ impl AuditedShadowGitDir {
                 ));
             }
         };
-        let safe_config = build_audited_git_config(&String::from_utf8_lossy(&config_bytes));
+        let safe_config =
+            build_audited_git_config_with(&String::from_utf8_lossy(&config_bytes), opts);
         let head_bytes =
             read_regular_file_capped(&real_gitdir.join("HEAD"), MAX_AUDIT_GIT_CONFIG_BYTES)
                 .map_err(|e| Error::new(Code::Forbidden, e))?;
 
-        // Store the audited shadow dir inside `NODE_PROTECTED` `<node_home>/staging/` whenever a
-        // Node home is attached so same-UID sandboxed sessions (which can write `/tmp`) can never
-        // race or replace `shadow_dir/config`.
-        let tmp = if let Some(node_home) = node {
-            let staging_root = ensure_protected_node_subdir(node_home, NODE_STAGING_DIR)?;
-            tempfile::Builder::new()
-                .prefix(".steve-git-audit-")
-                .tempdir_in(&staging_root)
-                .map_err(|e| Error::new(Code::Internal, format!("create shadow git dir: {e}")))?
-        } else {
-            tempfile::Builder::new()
-                .prefix(".steve-git-audit-")
-                .tempdir()
-                .map_err(|e| Error::new(Code::Internal, format!("create shadow git dir: {e}")))?
-        };
+        // Store the audited shadow dir strictly inside `NODE_PROTECTED` `<node_home>/staging/` so
+        // same-UID sandboxed sessions can never race or replace `shadow_dir/config`.
+        let staging_root = ensure_protected_node_subdir(node_home, NODE_STAGING_DIR)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".steve-git-audit-")
+            .tempdir_in(&staging_root)
+            .map_err(|e| Error::new(Code::Internal, format!("create shadow git dir: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2413,9 +2905,25 @@ impl AuditedShadowGitDir {
             }
         };
 
+        if opts.ensure_worktrees_dir {
+            let wt_meta_dir = common_dir.join("worktrees");
+            if let Ok(m) = std::fs::symlink_metadata(&wt_meta_dir) {
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return Err(Error::new(
+                        Code::Forbidden,
+                        "worktrees metadata path must be a real directory",
+                    ));
+                }
+            } else {
+                std::fs::create_dir_all(&wt_meta_dir).map_err(|e| {
+                    Error::new(Code::Internal, format!("create worktrees dir: {e}"))
+                })?;
+            }
+        }
         link_dir(&common_dir.join("objects"), &shadow_dir.join("objects"))?;
         link_dir(&common_dir.join("refs"), &shadow_dir.join("refs"))?;
         link_optional_dir(&common_dir.join("logs"), &shadow_dir.join("logs"))?;
+        link_optional_dir(&common_dir.join("worktrees"), &shadow_dir.join("worktrees"))?;
         link_optional_file(&real_gitdir.join("index"), &shadow_dir.join("index"))?;
         // Support Git split-index checkouts: link validated `sharedindex.<hash>` regular files
         // alongside `index` (refusing symlinks or unexpected filenames).
@@ -2469,10 +2977,10 @@ impl AuditedShadowGitDir {
 }
 
 /// Shared host-side Git confinement context passed from `LocalNode` to `housekeeping` and probes.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct HostGitContext<'a> {
-    pub confine: Option<&'a steve_confine::Confine>,
-    pub homes: Option<(&'a Path, &'a Path)>,
+#[derive(Clone, Copy)]
+pub struct HostGitContext<'a> {
+    pub confine: &'a steve_confine::Confine,
+    pub homes: (&'a Path, &'a Path),
     pub user_home: Option<&'a Path>,
     pub roots: Option<&'a [Root]>,
 }
@@ -2486,9 +2994,9 @@ fn record_host_git_metrics(op: &'static str, outcome: &'static str, started: std
 /// Run a fixed read-only Git probe against an Agent-writable working tree using both:
 /// 1. [`AuditedShadowGitDir`] (inside `<node_home>/staging/`, strict allowlisted config, no
 ///    untrusted `.git/config`, no `info/attributes`, no `hooks/`, symlinked `.git` refused), and
-/// 2. [`steve_confine::Confine::wrap_readonly_host_git`] (read-only, no-network OS sandbox hiding
-///    Steve/Node control planes and sensitive user-home directories, exposing only this probe's
-///    shadow directory read-only).
+/// 2. [`steve_confine::Confine::wrap_readonly_host_git`] (fail-closed read-only, no-network OS
+///    sandbox hiding Steve/Node control planes and sensitive user-home directories, exposing only
+///    this probe's shadow directory read-only).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_untrusted_readonly_git_raw(
     op: &'static str,
@@ -2504,7 +3012,7 @@ pub(crate) fn run_untrusted_readonly_git_raw(
     let repo_root = if require_standalone {
         dir.to_path_buf()
     } else {
-        match discover_git_root_within(dir, ctx.roots, ctx.homes) {
+        match discover_git_root_within(dir, ctx.roots, Some(ctx.homes)) {
             Ok(Some(r)) => r,
             Ok(None) => {
                 record_host_git_metrics(op, "rejected", started);
@@ -2516,14 +3024,21 @@ pub(crate) fn run_untrusted_readonly_git_raw(
             }
         }
     };
-    let shadow =
-        match AuditedShadowGitDir::build_for_repo(&repo_root, ctx.homes, require_standalone) {
-            Ok(s) => s,
-            Err(e) => {
-                record_host_git_metrics(op, "rejected", started);
-                return Err(e);
-            }
-        };
+    let shadow = match AuditedShadowGitDir::build_for_repo_with_options(
+        &repo_root,
+        ctx.homes,
+        ctx.user_home,
+        ShadowBuildOptions {
+            require_standalone,
+            ..Default::default()
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            record_host_git_metrics(op, "rejected", started);
+            return Err(e);
+        }
+    };
     let mut full_args: Vec<std::ffi::OsString> = LOCAL_ISOLATED_SAFE_CONFIG
         .iter()
         .chain(git_args.iter())
@@ -2540,23 +3055,19 @@ pub(crate) fn run_untrusted_readonly_git_raw(
         record_host_git_metrics(op, "error", started);
         Error::new(Code::Internal, format!("{op}: {e}"))
     })?;
-    let (program, wrapped_args) = match ctx.confine {
-        Some(c) => c.wrap_readonly_host_git(
-            git_bin,
-            std::mem::take(&mut full_args),
-            &readable,
-            Some(&shadow.shadow_dir),
-            Some(&shadow.work_tree),
-            ctx.user_home,
-        ),
-        None => steve_confine::wrap_readonly_host_git_standalone(
-            git_bin,
-            std::mem::take(&mut full_args),
-            &readable,
-            Some(&shadow.shadow_dir),
-            Some(&shadow.work_tree),
-            ctx.user_home,
-        ),
+    let (program, wrapped_args) = match ctx.confine.wrap_readonly_host_git(
+        git_bin,
+        std::mem::take(&mut full_args),
+        &readable,
+        Some(&shadow.shadow_dir),
+        Some(&shadow.work_tree),
+        ctx.user_home,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            record_host_git_metrics(op, "refused", started);
+            return Err(record_host_git_security_refusal(&e));
+        }
     };
     let program =
         steve_runtime::process::resolve_program(program.as_os_str(), path_env.as_deref(), None)
@@ -2616,8 +3127,8 @@ fn run_untrusted_readonly_git(
     dir: &Path,
     git_args: &[&str],
     require_standalone: bool,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     roots: Option<&[Root]>,
     timeout: std::time::Duration,
@@ -2647,12 +3158,12 @@ fn run_untrusted_readonly_git(
 /// Safely check whether an untrusted Git checkout (standalone or linked worktree when
 /// `require_standalone == false`) has uncommitted or untracked changes (`git status --porcelain
 /// --ignore-submodules=all`), isolating repository config inside an audited shadow `GIT_DIR` +
-/// read-only no-network OS sandbox.
+/// fail-closed read-only no-network OS sandbox.
 pub(crate) fn untrusted_dirty_check_mode(
     dir: &Path,
     require_standalone: bool,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
 ) -> ApiResult<bool> {
     let stdout = run_untrusted_readonly_git(
@@ -2672,32 +3183,32 @@ pub(crate) fn untrusted_dirty_check_mode(
 
 /// Safely check whether an untrusted standalone Git checkout at `dir` has uncommitted or untracked
 /// changes (`git status --porcelain --ignore-submodules=all`), refusing symlinked `.git` and
-/// isolating repository config inside an audited shadow `GIT_DIR` + read-only no-network OS
-/// sandbox (gate8-B1).
+/// isolating repository config inside an audited shadow `GIT_DIR` + fail-closed read-only
+/// no-network OS sandbox (gate8-B1).
 pub fn untrusted_dirty_check(
     dir: &Path,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
 ) -> ApiResult<bool> {
     untrusted_dirty_check_mode(dir, true, confine, homes, user_home)
 }
 
 /// Safely read `HEAD` (`git rev-parse HEAD`) for an untrusted workspace directory (including
-/// repository subdirectories within allowed `roots`) using [`AuditedShadowGitDir`] + read-only
-/// no-network OS sandbox. Returns `Ok(None)` when no repository exists within bounds; refuses
-/// symlinked `.git` with `Forbidden`.
+/// repository subdirectories within allowed `roots`) using [`AuditedShadowGitDir`] + fail-closed
+/// read-only no-network OS sandbox. Returns `Ok(None)` when no repository exists within bounds;
+/// refuses symlinked `.git` with `Forbidden`.
 #[allow(clippy::too_many_arguments)]
 pub fn untrusted_head_of_within(
     dir: &Path,
     roots: Option<&[Root]>,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> ApiResult<Option<String>> {
-    let Some(repo_root) = discover_git_root_within(dir, roots, homes)? else {
+    let Some(repo_root) = discover_git_root_within(dir, roots, Some(homes))? else {
         return Ok(None);
     };
     let stdout = run_untrusted_readonly_git(
@@ -2722,8 +3233,8 @@ pub fn untrusted_head_of_within(
 /// Convenience wrapper for [`untrusted_head_of_within`] without explicit root bounds.
 pub fn untrusted_head_of(
     dir: &Path,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     timeout: std::time::Duration,
     max_output_bytes: usize,
@@ -2744,17 +3255,28 @@ pub fn untrusted_head_of(
 /// Returns `None` if the workspace cannot be probed within its timeout or output cap.
 #[cfg(test)]
 pub(crate) fn fingerprint(dir: &Path) -> Option<Revision> {
+    let td = tempfile::tempdir().ok()?;
+    let steve_home = td.path().join("steve");
+    let node_home = steve_home.join("data/node");
+    let _ = std::fs::create_dir_all(&steve_home);
+    let _ = ensure_protected_node_subdir(&node_home, NODE_STAGING_DIR);
+    let confine = steve_confine::Confine::open(&steve_home, &node_home);
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    fingerprint_in(dir, None, None, user_home.as_deref())
+    fingerprint_in(
+        dir,
+        &confine,
+        (&steve_home, &node_home),
+        user_home.as_deref(),
+    )
 }
 
 /// [`fingerprint`] using the Node's active [`steve_confine::Confine`] handle and homes so host-side
 /// `git status` on Agent-writable directories never parses untrusted `.git/config` or escapes the
-/// read-only no-network sandbox (gate8 follow-up #1).
+/// fail-closed read-only no-network sandbox (gate8 follow-up #1).
 pub fn fingerprint_in(
     dir: &Path,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
 ) -> Option<Revision> {
     match std::fs::symlink_metadata(dir.join(".git")) {
@@ -2767,8 +3289,8 @@ pub fn fingerprint_in(
 
 fn git_fingerprint(
     dir: &Path,
-    confine: Option<&steve_confine::Confine>,
-    homes: Option<(&Path, &Path)>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
 ) -> Option<Revision> {
     let output = run_untrusted_readonly_git(

@@ -1415,8 +1415,8 @@ impl Actor {
                         move || {
                             crate::workspace::fingerprint_in(
                                 &cwd,
-                                Some(&inner.confine),
-                                Some((&inner.cfg.acp.steve_home, &inner.cfg.home)),
+                                &inner.confine,
+                                (&inner.cfg.acp.steve_home, &inner.cfg.home),
                                 Some(&inner.cfg.acp.user_home),
                             )
                         }
@@ -1446,8 +1446,8 @@ impl Actor {
                             move || {
                                 crate::workspace::fingerprint_in(
                                     &cwd,
-                                    Some(&inner.confine),
-                                    Some((&inner.cfg.acp.steve_home, &inner.cfg.home)),
+                                    &inner.confine,
+                                    (&inner.cfg.acp.steve_home, &inner.cfg.home),
                                     Some(&inner.cfg.acp.user_home),
                                 )
                             }

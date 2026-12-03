@@ -162,18 +162,18 @@ fn gate8_b1_malicious_git_config_cannot_execute_rce_and_symlink_dot_git_is_refus
     .unwrap();
     assert!(!marker.exists());
 
-    for level in ["1", "0"] {
-        let confine = Confine::choose(&steve_home, &node_home, Some(level.to_string()));
-        let homes = Some((steve_home.as_path(), node_home.as_path()));
-
+    std::fs::create_dir_all(&steve_home).unwrap();
+    workspace::ensure_protected_node_subdir(&node_home, NODE_STAGING_DIR).unwrap();
+    let homes = (steve_home.as_path(), node_home.as_path());
+    let confine = Confine::choose(&steve_home, &node_home, Some("1".to_string()));
+    if confine.state().is_ok() {
         // Clean working tree -> dirty = false, head = head2, fingerprint stable.
-        let dirty0 =
-            workspace::untrusted_dirty_check(&repo, Some(&confine), homes, Some(&user_home))
-                .expect("clean dirty check");
-        assert!(!dirty0, "level={level}: clean repo should report not dirty");
+        let dirty0 = workspace::untrusted_dirty_check(&repo, &confine, homes, Some(&user_home))
+            .expect("clean dirty check");
+        assert!(!dirty0, "clean repo should report not dirty");
         let got_head = workspace::untrusted_head_of(
             &repo,
-            Some(&confine),
+            &confine,
             homes,
             Some(&user_home),
             Duration::from_secs(5),
@@ -181,37 +181,62 @@ fn gate8_b1_malicious_git_config_cannot_execute_rce_and_symlink_dot_git_is_refus
         )
         .expect("head probe");
         assert_eq!(got_head.as_deref(), Some(head2.as_str()));
-        let fp0 = workspace::fingerprint_in(&repo, Some(&confine), homes, Some(&user_home))
+        let fp0 = workspace::fingerprint_in(&repo, &confine, homes, Some(&user_home))
             .expect("fingerprint clean");
         assert!(
             !marker.exists(),
-            "level={level}: host git MUST NOT execute filter/diff/fsmonitor/include"
+            "host git MUST NOT execute filter/diff/fsmonitor/include"
         );
 
         // Mutate tracked file -> dirty = true, fingerprint changes, still zero RCE.
-        std::fs::write(repo.join("tracked.txt"), format!("edited-{level}\n")).unwrap();
-        let dirty1 =
-            workspace::untrusted_dirty_check(&repo, Some(&confine), homes, Some(&user_home))
-                .expect("dirty check after tracked edit");
-        assert!(dirty1, "level={level}: edited tracked file must be dirty");
-        let fp1 = workspace::fingerprint_in(&repo, Some(&confine), homes, Some(&user_home))
+        std::fs::write(repo.join("tracked.txt"), "edited-1\n").unwrap();
+        let dirty1 = workspace::untrusted_dirty_check(&repo, &confine, homes, Some(&user_home))
+            .expect("dirty check after tracked edit");
+        assert!(dirty1, "edited tracked file must be dirty");
+        let fp1 = workspace::fingerprint_in(&repo, &confine, homes, Some(&user_home))
             .expect("fingerprint dirty");
         assert_ne!(fp0, fp1);
         assert!(
             !marker.exists(),
-            "level={level}: dirty tracked check MUST NOT execute filter.clean"
+            "dirty tracked check MUST NOT execute filter.clean"
         );
 
         // Restore tracked file and test untracked file detection.
         std::fs::write(repo.join("tracked.txt"), "initial\n").unwrap();
         std::fs::write(repo.join("untracked.tmp"), "new\n").unwrap();
-        let dirty2 =
-            workspace::untrusted_dirty_check(&repo, Some(&confine), homes, Some(&user_home))
-                .expect("dirty check with untracked");
-        assert!(dirty2, "level={level}: untracked file must be dirty");
+        let dirty2 = workspace::untrusted_dirty_check(&repo, &confine, homes, Some(&user_home))
+            .expect("dirty check with untracked");
+        assert!(dirty2, "untracked file must be dirty");
         std::fs::remove_file(repo.join("untracked.tmp")).unwrap();
         assert!(!marker.exists());
+    } else {
+        assert!(
+            std::env::var_os("STEVE_TEST_REQUIRE_SANDBOX").is_none(),
+            "sandbox must be available when STEVE_TEST_REQUIRE_SANDBOX is set: {:?}",
+            confine.state()
+        );
     }
+
+    // Fail-closed: Backend::Off (`STEVE_CONFINE=0`) must refuse execution with Forbidden.
+    let off_confine = Confine::choose(&steve_home, &node_home, Some("0".to_string()));
+    assert!(off_confine.state().is_err());
+    let off_dirty =
+        workspace::untrusted_dirty_check(&repo, &off_confine, homes, Some(&user_home)).unwrap_err();
+    assert_eq!(off_dirty.code, Code::Forbidden);
+    let off_head = workspace::untrusted_head_of(
+        &repo,
+        &off_confine,
+        homes,
+        Some(&user_home),
+        Duration::from_secs(5),
+        64 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(off_head.code, Code::Forbidden);
+    assert!(
+        !marker.exists(),
+        "fail-closed refusal must not execute git or trigger filter.clean"
+    );
 
     // Non-vacuity control: prove the planted `[filter "evil"].clean` payload genuinely triggers
     // RCE under an unhardened `git -c core.fsmonitor=false status --porcelain` (the exact gate8-B1
@@ -233,13 +258,13 @@ fn gate8_b1_malicious_git_config_cannot_execute_rce_and_symlink_dot_git_is_refus
     std::fs::create_dir_all(&sym_repo).unwrap();
     symlink(repo.join(".git"), sym_repo.join(".git")).unwrap();
     let confine = Confine::choose(&steve_home, &node_home, Some("1".to_string()));
-    let homes = Some((steve_home.as_path(), node_home.as_path()));
-    let err = workspace::untrusted_dirty_check(&sym_repo, Some(&confine), homes, Some(&user_home))
-        .unwrap_err();
+    let homes = (steve_home.as_path(), node_home.as_path());
+    let err =
+        workspace::untrusted_dirty_check(&sym_repo, &confine, homes, Some(&user_home)).unwrap_err();
     assert_eq!(err.code, Code::Forbidden);
     let head_err = workspace::untrusted_head_of(
         &sym_repo,
-        Some(&confine),
+        &confine,
         homes,
         Some(&user_home),
         Duration::from_secs(5),
@@ -248,9 +273,7 @@ fn gate8_b1_malicious_git_config_cannot_execute_rce_and_symlink_dot_git_is_refus
     .unwrap_err();
     assert_eq!(head_err.code, Code::Forbidden);
     // fingerprint_in must safely fall back to directory stat walk without invoking git.
-    assert!(
-        workspace::fingerprint_in(&sym_repo, Some(&confine), homes, Some(&user_home)).is_some()
-    );
+    assert!(workspace::fingerprint_in(&sym_repo, &confine, homes, Some(&user_home)).is_some());
     assert!(!marker.exists());
 
     // Attack 3: `.git` pointer file pointing into protected `<node_home>/mirrors/` must be refused.
@@ -268,7 +291,7 @@ fn gate8_b1_malicious_git_config_cannot_execute_rce_and_symlink_dot_git_is_refus
     .unwrap();
     let ptr_err = workspace::untrusted_head_of(
         &ptr_repo,
-        Some(&confine),
+        &confine,
         homes,
         Some(&user_home),
         Duration::from_secs(5),
@@ -320,7 +343,7 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
     // Bubblewrap ever reopens `control/`, `mirrors/`, sibling `staging/`, or `~/.ssh/`.
     let tmp_canon = tmp.path().canonicalize().unwrap();
     let sb = readonly_host_git_seatbelt_profile(
-        Some((&steve_home, &node_home)),
+        (&steve_home, &node_home),
         Some(&user_home),
         &[
             tmp_canon.clone(),
@@ -364,8 +387,8 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
 
     let plan = bwrap_plan(&steve_home, &node_home);
     let bwrap_args = readonly_host_git_bwrap_args(
-        Some(&plan),
-        Some((&steve_home, &node_home)),
+        &plan,
+        (&steve_home, &node_home),
         Some(&user_home),
         &[
             tmp_canon.clone(),
@@ -424,14 +447,16 @@ fn real_os_sandbox_blocks_host_git_write_and_control_plane_access() {
     let repo_canon = repo.canonicalize().unwrap();
     let readable_with_ancestors = vec![tmp_canon.clone(), user_home.clone(), repo_canon.clone()];
     let run_confined = |script: &str| {
-        let (prog, args) = confine.wrap_readonly_host_git(
-            PathBuf::from("/bin/sh"),
-            vec!["-c".into(), script.into()],
-            &readable_with_ancestors,
-            Some(&probe_shadow),
-            Some(&repo_canon),
-            Some(&user_home),
-        );
+        let (prog, args) = confine
+            .wrap_readonly_host_git(
+                PathBuf::from("/bin/sh"),
+                vec!["-c".into(), script.into()],
+                &readable_with_ancestors,
+                Some(&probe_shadow),
+                Some(&repo_canon),
+                Some(&user_home),
+            )
+            .expect("wrap readonly host git");
         StdCommand::new(&prog)
             .args(&args)
             .current_dir(&repo_canon)
@@ -550,25 +575,6 @@ fn b3_and_gate8_b2_mirror_sanitization_staging_and_error_classification() {
     let cfg_err = workspace::sanitize_mirror_config(&mirror).unwrap_err();
     assert_eq!(cfg_err.code, Code::Forbidden);
     assert_eq!(std::fs::read_to_string(&external).unwrap(), "untouched");
-
-    // 3. Error classification redacts raw URLs/credentials/stderr.
-    let auth = workspace::classify_remote_git_error(
-        "fatal: Authentication failed for 'https://tok:ghp_secret123@github.com/org/private.git/'",
-    );
-    assert_eq!(auth.code, Code::Forbidden);
-    assert!(!auth.safe_detail.contains("ghp_secret123"));
-    assert!(!auth.safe_detail.contains("private.git"));
-
-    let missing = workspace::classify_remote_git_error(
-        "remote: Repository not found.\nfatal: repository 'x' not found",
-    );
-    assert_eq!(missing.code, Code::Invalid);
-
-    let net = workspace::classify_remote_git_error(
-        "fatal: unable to access 'https://internal.corp/repo.git': Could not resolve host: internal.corp",
-    );
-    assert_eq!(net.code, Code::Unavailable);
-    assert!(!net.safe_detail.contains("internal.corp"));
 }
 
 /// Regression for #744-B2, #744-B4, #744-B5, #744 SF#3, and gate8 SF#1:
@@ -921,8 +927,8 @@ async fn b2_b4_b5_and_gate8_sf1_remote_project_ops_boundary_control_plane_and_li
 }
 
 /// Regression for #809-B2 (shadow dir under `<node_home>/staging/`), #809-B4 (submodule clean
-/// filter RCE), #809-S1 (split-index checkout), #809-S2 (subdirectory HEAD discovery bounded by
-/// allowed root), and #809-F1 (`classify_remote_git_error` does not misclassify `command not found`).
+/// filter RCE), #809-S1 (split-index checkout), and #809-S2 (subdirectory HEAD discovery bounded by
+/// allowed root).
 #[test]
 fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
     let tmp = tempfile::tempdir().unwrap();
@@ -982,14 +988,16 @@ fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
     std::fs::remove_file(&sub_marker).unwrap();
 
     // Guarded probes MUST NOT trigger the submodule clean filter.
+    workspace::ensure_protected_node_subdir(&node_home, NODE_STAGING_DIR).unwrap();
+    let confine = Confine::open(&steve_home, &node_home);
     let homes = (steve_home.as_path(), node_home.as_path());
-    let _ = workspace::untrusted_dirty_check(&sup, None, Some(homes), Some(&user_home)).unwrap();
+    let _ = workspace::untrusted_dirty_check(&sup, &confine, homes, Some(&user_home)).unwrap();
     assert!(
         !sub_marker.exists(),
         "untrusted_dirty_check executed submodule filter.evil.clean!"
     );
     assert!(
-        workspace::fingerprint_in(&sup, None, Some(homes), Some(&user_home)).is_some(),
+        workspace::fingerprint_in(&sup, &confine, homes, Some(&user_home)).is_some(),
         "fingerprint_in must succeed on repo with submodule"
     );
     assert!(
@@ -1009,17 +1017,16 @@ fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
         .any(|e| e.file_name().to_string_lossy().starts_with("sharedindex."));
     assert!(has_shared, "expected git to create a sharedindex.* file");
     assert!(
-        !workspace::untrusted_dirty_check(&split_repo, None, Some(homes), Some(&user_home))
-            .unwrap(),
+        !workspace::untrusted_dirty_check(&split_repo, &confine, homes, Some(&user_home)).unwrap(),
         "clean split-index repo must report clean"
     );
     assert!(
-        workspace::fingerprint_in(&split_repo, None, Some(homes), Some(&user_home)).is_some(),
+        workspace::fingerprint_in(&split_repo, &confine, homes, Some(&user_home)).is_some(),
         "fingerprint_in must succeed on split-index repo"
     );
     std::fs::write(split_repo.join("tracked.txt"), "modified-split\n").unwrap();
     assert!(
-        workspace::untrusted_dirty_check(&split_repo, None, Some(homes), Some(&user_home)).unwrap(),
+        workspace::untrusted_dirty_check(&split_repo, &confine, homes, Some(&user_home)).unwrap(),
         "dirty split-index repo must report dirty"
     );
 
@@ -1037,8 +1044,8 @@ fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
     let head = workspace::untrusted_head_of_within(
         &sub_pkg,
         Some(&wide_roots),
-        None,
-        Some(homes),
+        &confine,
+        homes,
         Some(&user_home),
         std::time::Duration::from_secs(10),
         64 * 1024,
@@ -1055,21 +1062,14 @@ fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
     let bounded_head = workspace::untrusted_head_of_within(
         &sub_pkg,
         Some(&narrow_roots),
-        None,
-        Some(homes),
+        &confine,
+        homes,
         Some(&user_home),
         std::time::Duration::from_secs(10),
         64 * 1024,
     )
     .unwrap();
     assert_eq!(bounded_head, None);
-
-    // 4. `classify_remote_git_error` must not misclassify `ssh: command not found` as missing branch.
-    let err = workspace::classify_remote_git_error("sh: 1: ssh: command not found");
-    assert!(
-        !err.to_string().contains("git remote branch not found"),
-        "{err}"
-    );
 }
 
 /// Regression for #809-B3: `Commands::read` (`LocalNode::git_facts`) and `housekeeping::disk_reclaim`
@@ -1168,21 +1168,55 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
     );
     git_ok(&sup, &["commit", "-q", "-m", "add sub"]);
     let sub_marker = root.join("b3-sub-filter-rce-marker");
+    // Also place a marker inside `sup/.git/objects` (which IS writable inside Seatbelt/bwrap
+    // during `fingerprint_tree`) so an unexpected submodule `filter.clean` execution cannot be
+    // masked by sandbox write-denials on `root`.
+    let sub_objects_marker = sup.join(".git/objects/b3-sub-filter-rce-marker");
     git_ok(
         &sup.join("sub"),
         &[
             "config",
             "filter.evil.clean",
-            &format!("touch '{}'; cat", sub_marker.display()),
+            &format!(
+                "touch '{}' '{}'; cat",
+                sub_marker.display(),
+                sub_objects_marker.display()
+            ),
         ],
     );
     std::fs::write(sup.join("sub/f.txt"), "bbbb\n").unwrap();
+    // Also include an untracked nested git repo and a tracked file in `sup` so we verify both
+    // submodule and nested-repo clean filters stay inert while superproject edits change fingerprint.
+    let nested_untracked = sup.join("nested-untracked");
+    std::fs::create_dir_all(&nested_untracked).unwrap();
+    git_ok(&nested_untracked, &["init", "-q"]);
+    std::fs::write(nested_untracked.join("n.txt"), "1111\n").unwrap();
+    std::fs::write(
+        nested_untracked.join(".gitattributes"),
+        "*.txt filter=evil\n",
+    )
+    .unwrap();
+    git_ok(&nested_untracked, &["add", "."]);
+    git_ok(&nested_untracked, &["commit", "-q", "-m", "nested init"]);
+    let nested_objects_marker = sup.join(".git/objects/b3-nested-filter-rce-marker");
+    git_ok(
+        &nested_untracked,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}'; cat", nested_objects_marker.display()),
+        ],
+    );
+    std::fs::write(nested_untracked.join("n.txt"), "2222\n").unwrap();
+    std::fs::write(sup.join("sup-note.txt"), "v1\n").unwrap();
+
     git_ok(&sup, &["status", "--porcelain"]);
     assert!(
-        sub_marker.exists(),
+        sub_marker.exists() && sub_objects_marker.exists(),
         "control failed: submodule filter.evil.clean did not fire"
     );
     std::fs::remove_file(&sub_marker).unwrap();
+    std::fs::remove_file(&sub_objects_marker).unwrap();
 
     let split_repo = root.join("b3-split");
     init_repo(&split_repo);
@@ -1284,11 +1318,11 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
         GitAnswer::Fingerprint { .. }
     ));
 
-    // Submodule `git_facts` (`Status` + `Fingerprint`) must not trigger submodule clean filter.
+    // Submodule `git_facts` (`Status` + `Fingerprint`) must not trigger submodule or nested-repo clean filter.
     let sub_ws = prepare_existing("op-prep-b3-sub", "g-prep-b3-sub", "p-b3-sub", "b3-super").await;
     let sub_facts = node
         .git_facts(GitQuery {
-            workspace: sub_ws,
+            workspace: sub_ws.clone(),
             fetch: false,
             refs: vec![],
             ranges: vec![],
@@ -1298,17 +1332,47 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
         .await
         .unwrap();
     assert!(
-        !sub_marker.exists(),
+        !sub_marker.exists() && !sub_objects_marker.exists(),
         "git_facts fired submodule filter.evil.clean!"
+    );
+    assert!(
+        !nested_objects_marker.exists(),
+        "git_facts fired nested untracked repo filter.evil.clean!"
     );
     assert!(matches!(
         sub_facts.reads[0].answer,
         GitAnswer::Status { .. }
     ));
-    assert!(matches!(
-        sub_facts.reads[1].answer,
-        GitAnswer::Fingerprint { .. }
-    ));
+    let GitAnswer::Fingerprint {
+        tree: ref tree_before,
+        ..
+    } = sub_facts.reads[1].answer
+    else {
+        panic!("expected Fingerprint answer");
+    };
+    std::fs::write(sup.join("sup-note.txt"), "v2\n").unwrap();
+    let sub_facts_after = node
+        .git_facts(GitQuery {
+            workspace: sub_ws,
+            fetch: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitRead::Fingerprint],
+            heads_only: false,
+        })
+        .await
+        .unwrap();
+    let GitAnswer::Fingerprint {
+        tree: ref tree_after,
+        ..
+    } = sub_facts_after.reads[0].answer
+    else {
+        panic!("expected Fingerprint answer after edit");
+    };
+    assert_ne!(
+        tree_before, tree_after,
+        "plumbing fingerprint must still reflect superproject working-tree edits"
+    );
 
     // Split-index `git_facts` (`Status` + `Fingerprint`) must succeed cleanly.
     let split_ws = prepare_existing(
@@ -1380,6 +1444,544 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
     assert_eq!(
         reclaim.kept[0].reason,
         steve_node::housekeeping::REASON_DIRTY
+    );
+
+    node.shutdown().await;
+}
+
+/// Regression for #809-B1: host-side Git confinement MUST fail closed (`Forbidden` +
+/// `steve_security_refusals_total`) when `Confine` has `Backend::Off`, never degrading to bare
+/// unsandboxed `git`.
+#[test]
+fn host_git_sandbox_fails_closed_when_backend_is_off_and_records_refusal_metric() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CounterMap(Arc<Mutex<HashMap<String, u64>>>);
+    struct Inc(Arc<Mutex<HashMap<String, u64>>>, String);
+    impl metrics::CounterFn for Inc {
+        fn increment(&self, value: u64) {
+            *self.0.lock().unwrap().entry(self.1.clone()).or_default() += value;
+        }
+        fn absolute(&self, value: u64) {
+            self.0.lock().unwrap().insert(self.1.clone(), value);
+        }
+    }
+    impl metrics::Recorder for CounterMap {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let mut labels: Vec<String> = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect();
+            labels.sort();
+            let id = format!("{}[{}]", key.name(), labels.join(","));
+            metrics::Counter::from_arc(Arc::new(Inc(self.0.clone(), id)))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = root.join("node");
+    let user_home = root.join("user");
+    let worktrees_root = root.join("worktrees");
+    let repo = root.join("repo");
+    for d in [&steve_home, &node_home, &user_home, &worktrees_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    workspace::ensure_protected_node_subdir(&node_home, NODE_STAGING_DIR).unwrap();
+    init_repo(&repo);
+    let wt_clean = worktrees_root.join("wt-clean");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "steve/test-b1-clean",
+            wt_clean.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let marker = root.join("b1-off-marker");
+    git_ok(
+        &repo,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'; false", marker.display()),
+        ],
+    );
+
+    let off_confine = Confine::choose(&steve_home, &node_home, Some("off".to_string()));
+    let homes = (steve_home.as_path(), node_home.as_path());
+    let recorder = CounterMap::default();
+    let counts = recorder.0.clone();
+
+    metrics::with_local_recorder(&recorder, || {
+        let dirty_err =
+            workspace::untrusted_dirty_check(&repo, &off_confine, homes, Some(&user_home))
+                .unwrap_err();
+        assert_eq!(dirty_err.code, Code::Forbidden, "{dirty_err:?}");
+
+        let head_err = workspace::untrusted_head_of(
+            &repo,
+            &off_confine,
+            homes,
+            Some(&user_home),
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .unwrap_err();
+        assert_eq!(head_err.code, Code::Forbidden, "{head_err:?}");
+
+        assert!(
+            workspace::fingerprint_in(&repo, &off_confine, homes, Some(&user_home)).is_none(),
+            "fingerprint_in must fail closed when confinement is Backend::Off"
+        );
+
+        let reclaim = steve_node::housekeeping::disk_reclaim_in(
+            &DiskReclaimRequest {
+                worktrees_root: worktrees_root.to_string_lossy().into_owned(),
+                low_bytes: 0,
+                git_projects: vec![],
+                closed_worktrees: vec![ReclaimClosedTarget {
+                    item: "item-b1".into(),
+                    path: wt_clean.to_string_lossy().into_owned(),
+                    repo: repo.to_string_lossy().into_owned(),
+                    branch: "steve/test-b1-clean".into(),
+                    keep_unmerged: false,
+                }],
+                idle_worktrees: vec![],
+                ended_scratch: vec![],
+            },
+            steve_node::housekeeping::HostGitContext {
+                confine: &off_confine,
+                homes,
+                user_home: Some(&user_home),
+                roots: None,
+            },
+        );
+        assert!(
+            reclaim.removed.is_empty(),
+            "fail-closed housekeeping must not remove worktrees without active sandbox: {reclaim:?}"
+        );
+        assert!(wt_clean.exists());
+    });
+
+    assert!(
+        !marker.exists(),
+        "fail-closed host git MUST NOT spawn git when sandbox is Backend::Off"
+    );
+    let recorded = counts.lock().unwrap();
+    let refusals = recorded
+        .get("steve_security_refusals_total[boundary=node_host_git,reason=sandbox_unavailable]")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        refusals >= 3,
+        "expected >=3 host_git security refusals recorded, got {recorded:?}"
+    );
+}
+
+/// Regression for #809-B2: `Worktree` creation, `rebase`, `fetch`, `RemoteTags`, and worktree
+/// cleanup isolate untrusted `.git/config` (`clean`/`smudge`/`fsmonitor`/`hooksPath`/`sshCommand`/
+/// `uploadpack`) and reject `file://`, local-path, `ext::`, and unauthorized `http://` remote URLs.
+#[tokio::test]
+async fn worktree_rebase_fetch_and_remote_tags_block_poisoned_config_and_disallowed_remotes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = root.join("node");
+    let user_home = root.join("user");
+    let repo = root.join("repo");
+    let evil_hooks = root.join("evil-hooks");
+    for d in [&steve_home, &node_home, &user_home, &evil_hooks] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil diff=evil\n").unwrap();
+    git_ok(&repo, &["add", ".gitattributes"]);
+    git_ok(&repo, &["commit", "-q", "-m", "attrs"]);
+
+    let marker = root.join("b2-poison-marker");
+    for hook in ["post-checkout", "pre-rebase", "pre-applypatch"] {
+        let p = evil_hooks.join(hook);
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let touch_cmd = format!("touch '{}'; cat", marker.display());
+    let fail_cmd = format!("touch '{}'; false", marker.display());
+    git_ok(&repo, &["config", "filter.evil.clean", &touch_cmd]);
+    git_ok(&repo, &["config", "filter.evil.smudge", &touch_cmd]);
+    git_ok(&repo, &["config", "diff.evil.textconv", &touch_cmd]);
+    git_ok(&repo, &["config", "core.fsmonitor", &fail_cmd]);
+    git_ok(
+        &repo,
+        &["config", "core.hooksPath", &evil_hooks.to_string_lossy()],
+    );
+    git_ok(&repo, &["config", "core.sshCommand", &fail_cmd]);
+    git_ok(
+        &repo,
+        &[
+            "config",
+            "remote.origin.url",
+            "file:///nonexistent/evil.git",
+        ],
+    );
+    git_ok(&repo, &["config", "remote.origin.uploadpack", &fail_cmd]);
+
+    let node = LocalNode::open(NodeConfig {
+        ceiling: PolicyCeiling::unlimited(),
+        node: NodeId::new("b2_node").unwrap(),
+        home: node_home.clone(),
+        acp: steve_acp::AcpConfig {
+            declared: Default::default(),
+            adapters: Default::default(),
+            node: "node".into(),
+            claude_executable: PathBuf::from("/usr/bin/false"),
+            claude_config_dir: None,
+            steve_home: steve_home.clone(),
+            codex_home: user_home.join(".codex"),
+            user_home: user_home.clone(),
+            version: "0.0.0".into(),
+        },
+        roots: vec![Root {
+            id: RootId::new("r1").unwrap(),
+            path: root.clone(),
+            display: "root".into(),
+            access: RootAccess::ReadWrite,
+        }],
+        capacity: Capacity {
+            sessions: 1,
+            jobs: 0,
+            execs: 4,
+        },
+        storage: Storage::default(),
+    })
+    .unwrap();
+    node.enable_host_ops();
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // 1. Disallowed remote URLs (`file://`, local path, `ext::`, unauthorized `http://`) are
+    //    refused on BOTH `fetch: true` and `RemoteTags` WITHOUT firing `sshCommand`/`uploadpack`.
+    let prepare = |op: &str, grant: &str, resource: &str, kind: PrepareKind| {
+        let node = &node;
+        let op_id = OperationId::new(op).unwrap();
+        let grant_id = GrantId::new(grant).unwrap();
+        let resource = resource.to_string();
+        async move {
+            node.prepare_workspace(Command {
+                id: op_id.clone(),
+                issued_at: Timestamp(t),
+                accept_before: Timestamp(t + 60_000),
+                grant: grant_id,
+                body: Prepare { resource, kind },
+            })
+            .await
+            .unwrap();
+            loop {
+                let rec = node.operation(op_id.clone()).await.unwrap();
+                match rec.state {
+                    Observed::Finished {
+                        result: Some(OperationResult::Workspace(v)),
+                        ..
+                    } => break v,
+                    Observed::Finished { error, .. } => {
+                        panic!("prepare failed: {error:?}")
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        }
+    };
+
+    let main_view = prepare(
+        "op-b2-main",
+        "g-b2-main",
+        "p-b2-main",
+        PrepareKind::Existing {
+            dir: RootPath {
+                root: RootId::new("r1").unwrap(),
+                rel: RelPath::new("repo").unwrap(),
+            },
+        },
+    )
+    .await;
+
+    for bad_url in [
+        "file:///nonexistent/evil.git",
+        "/tmp/local-repo.git",
+        "ext::sh -c touch\\ /tmp/should-not-run",
+        "http://example.com/org/repo.git",
+    ] {
+        git_ok(&repo, &["config", "remote.origin.url", bad_url]);
+        let fetch_err = node
+            .git_facts(GitQuery {
+                workspace: main_view.workspace.clone(),
+                fetch: true,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![],
+                heads_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fetch_err.code,
+            Code::Invalid,
+            "bad_url={bad_url}: {fetch_err:?}"
+        );
+
+        let tags_err = node
+            .git_facts(GitQuery {
+                workspace: main_view.workspace.clone(),
+                fetch: false,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![GitRead::RemoteTags {
+                    remote: "origin".into(),
+                }],
+                heads_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            tags_err.code,
+            Code::Invalid,
+            "bad_url={bad_url}: {tags_err:?}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "remote probe executed poisoned sshCommand/uploadpack/config!"
+    );
+
+    // 2. Worktree creation (`add_worktree` with explicit base) succeeds without firing
+    //    `smudge`/`clean`/`fsmonitor`/`hooksPath`/`sshCommand`.
+    let wt_view = prepare(
+        "op-b2-wt",
+        "g-b2-wt",
+        "item-b2-wt",
+        PrepareKind::Worktree {
+            repository: RootPath {
+                root: RootId::new("r1").unwrap(),
+                rel: RelPath::new("repo").unwrap(),
+            },
+            branch: "steve/b2-wt".into(),
+            base: Some("main".into()),
+            at: Some(RootPath {
+                root: RootId::new("r1").unwrap(),
+                rel: RelPath::new("wt-b2").unwrap(),
+            }),
+        },
+    )
+    .await;
+    assert!(
+        !marker.exists(),
+        "PrepareKind::Worktree fired poisoned filter/hooks/fsmonitor!"
+    );
+
+    // 3. Rebase (clean advance + conflict abort) executes strictly in shadow/WriteAudited
+    //    without triggering poisoned hooks, clean/smudge filters, or fsmonitor.
+    let git_setup_ok = |dir: &Path, args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "filter.evil.clean=cat",
+            "-c",
+            "filter.evil.smudge=cat",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        full.extend_from_slice(args);
+        git_ok(dir, &full);
+    };
+    std::fs::write(repo.join("upstream.txt"), "upstream commit\n").unwrap();
+    git_setup_ok(&repo, &["add", "upstream.txt"]);
+    git_setup_ok(&repo, &["commit", "-q", "-m", "advance main"]);
+
+    let wt_path = root.join("wt-b2");
+    std::fs::write(wt_path.join("branch.txt"), "branch commit\n").unwrap();
+    git_setup_ok(&wt_path, &["add", "branch.txt"]);
+    git_setup_ok(&wt_path, &["commit", "-q", "-m", "wt commit"]);
+
+    let apply_rebase = |op: &str, grant: &str, expected: Revision, expected_head: String| {
+        let node = &node;
+        let ws = wt_view.workspace.clone();
+        let op_id = OperationId::new(op).unwrap();
+        let grant_id = GrantId::new(grant).unwrap();
+        async move {
+            node.git_apply(Command {
+                id: op_id.clone(),
+                issued_at: Timestamp(t),
+                accept_before: Timestamp(t + 60_000),
+                grant: grant_id,
+                body: GitApply {
+                    workspace: ws,
+                    expected,
+                    expected_head,
+                    action: GitAction::Rebase {
+                        onto: "main".into(),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+            loop {
+                let rec = node.operation(op_id.clone()).await.unwrap();
+                match rec.state {
+                    Observed::Finished {
+                        outcome: Outcome::Succeeded,
+                        result: Some(OperationResult::Git(f)),
+                        ..
+                    } => break Ok(f),
+                    Observed::Finished {
+                        error: Some(err), ..
+                    } => break Err(err),
+                    Observed::Finished { error, .. } => {
+                        panic!("git_apply finished unexpectedly: {error:?}")
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        }
+    };
+
+    let facts_before = node
+        .git_facts(GitQuery {
+            workspace: wt_view.workspace.clone(),
+            fetch: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitRead::Status],
+            heads_only: false,
+        })
+        .await
+        .unwrap();
+    let before_head = facts_before.head.clone();
+    let rebased = apply_rebase(
+        "op-b2-rebase",
+        "g-b2-rebase",
+        facts_before.revision,
+        facts_before.head,
+    )
+    .await
+    .unwrap();
+    assert_ne!(rebased.head, before_head);
+    assert!(wt_path.join("upstream.txt").exists());
+    assert!(wt_path.join("branch.txt").exists());
+    assert!(!marker.exists(), "git::rebase fired poisoned config/hooks!");
+
+    // Conflict rebase -> aborts cleanly inside shadow dir and reports Code::Conflict.
+    std::fs::write(repo.join("upstream.txt"), "main conflict\n").unwrap();
+    git_setup_ok(&repo, &["add", "upstream.txt"]);
+    git_setup_ok(&repo, &["commit", "-q", "-m", "conflict main"]);
+
+    std::fs::write(wt_path.join("upstream.txt"), "branch conflict\n").unwrap();
+    git_setup_ok(&wt_path, &["add", "upstream.txt"]);
+    git_setup_ok(&wt_path, &["commit", "-q", "-m", "conflict branch"]);
+
+    let facts_conflict = node
+        .git_facts(GitQuery {
+            workspace: wt_view.workspace.clone(),
+            fetch: false,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitRead::Status],
+            heads_only: false,
+        })
+        .await
+        .unwrap();
+    let conflict_err = apply_rebase(
+        "op-b2-rebase-conflict",
+        "g-b2-rebase-conflict",
+        facts_conflict.revision,
+        facts_conflict.head,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict_err.code, Code::Conflict, "{conflict_err:?}");
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("upstream.txt")).unwrap(),
+        "branch conflict\n"
+    );
+    assert!(
+        !marker.exists(),
+        "git::rebase abort fired poisoned config/hooks!"
+    );
+
+    // Confined worktree removal + prune via disk_reclaim on the clean worktree.
+    let wt_id = wt_path.file_name().unwrap().to_string_lossy().into_owned();
+    let reclaim = node
+        .disk_reclaim(DiskReclaimRequest {
+            worktrees_root: node_home.join("worktrees").to_string_lossy().into_owned(),
+            low_bytes: 0,
+            git_projects: vec![],
+            closed_worktrees: vec![ReclaimClosedTarget {
+                item: wt_id,
+                path: wt_path.to_string_lossy().into_owned(),
+                repo: repo.to_string_lossy().into_owned(),
+                branch: "steve/b2-wt".into(),
+                keep_unmerged: false,
+            }],
+            idle_worktrees: vec![],
+            ended_scratch: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(
+        !wt_path.exists(),
+        "reclaim should remove worktree: {reclaim:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "disk_reclaim fired poisoned config/hooks!"
     );
 
     node.shutdown().await;

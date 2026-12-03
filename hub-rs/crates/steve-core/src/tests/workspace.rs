@@ -11,8 +11,17 @@ use crate::repo::WS;
 use crate::testkit::Kit;
 use crate::workspace::{self, DiskPolicy};
 use steve_node::housekeeping::{
-    cache_dirs, in_use, process_dirs, purge, scratch_cache_dirs, space, to_trash, trash_dir,
+    HousekeepingContext, cache_dirs_in, in_use, process_dirs, purge, scratch_cache_dirs, space,
+    to_trash, trash_dir,
 };
+
+fn test_cache_dirs(k: &Kit, wt: &Path) -> Vec<PathBuf> {
+    let steve_home = k.home().join(".steve-hk-test");
+    let node_home = steve_home.join("data/node");
+    let ctx = HousekeepingContext::open(steve_home, node_home, Some(k.home().to_path_buf()))
+        .expect("HousekeepingContext");
+    cache_dirs_in(wt, ctx.host_git_context())
+}
 
 /// Steve's repo in miniature: `target/` and `node_modules/` ignored, on main.
 fn project(k: &Kit) -> (PathBuf, String) {
@@ -97,7 +106,7 @@ fn cache_dirs_are_ignored_untracked_and_marked_or_known() {
     fs::create_dir_all(wt.join("vendor/node_modules")).unwrap();
     fs::write(wt.join("vendor/node_modules/a.js"), "a").unwrap();
     g(&wt, &["add", "-f", "vendor/node_modules/a.js"]);
-    let found: Vec<String> = cache_dirs(&wt)
+    let found: Vec<String> = test_cache_dirs(&k, &wt)
         .iter()
         .map(|p| p.strip_prefix(&wt).unwrap().to_string_lossy().to_string())
         .collect();
@@ -357,7 +366,7 @@ fn an_interrupted_pass_is_finished_by_the_next() {
     let (id, _, wt) = item_with_caches(&k, &r, &p, "done");
     let trash = trash_dir(&k.core.config().worktrees);
     /* the pass got as far as moving the caches, then the Hub stopped */
-    let moved = to_trash(&trash, &id, &wt, &cache_dirs(&wt));
+    let moved = to_trash(&trash, &id, &wt, &test_cache_dirs(&k, &wt));
     assert_eq!(moved, vec!["node_modules", "target"]);
     assert!(!wt.join("target").exists() && trash.read_dir().unwrap().count() == 1);
     /* and a worktree folder deleted halfway through a removal */

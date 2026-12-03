@@ -554,6 +554,15 @@ pub(crate) struct Inner {
     host_ops: AtomicBool,
     /// Hot-reloadable `policy.json` watcher and local-confirmation request controller.
     policy: policy::PolicyController,
+    /// Test-only escape hatch allowing `http://127.0.0.1` / `http://[::1]` remotes in
+    /// integration tests without touching production `validate_git_remote` rules.
+    allow_loopback_http_remotes: AtomicBool,
+}
+
+impl Inner {
+    pub(crate) fn allow_loopback_http_remotes(&self) -> bool {
+        self.allow_loopback_http_remotes.load(Ordering::Acquire)
+    }
 }
 
 /// Filename of the Node-managed dynamic project-root registry inside `<node_home>/control/`.
@@ -1321,8 +1330,8 @@ impl PermissionContext {
         workspace::untrusted_head_of_within(
             dir,
             Some(&self.roots),
-            Some(&self.confine),
-            Some((&self.steve_home, &self.node_home)),
+            &self.confine,
+            (&self.steve_home, &self.node_home),
             Some(&self.user_home),
             HEAD_PROBE_TIMEOUT,
             HEAD_PROBE_MAX_OUTPUT_BYTES,
@@ -1843,6 +1852,7 @@ impl LocalNode {
             setup_mgr: Arc::new(project_setup::SetupManager::new()),
             stdio_mcp: Default::default(),
             capability_sandbox: Mutex::new(None),
+            allow_loopback_http_remotes: AtomicBool::new(false),
             host_ops: AtomicBool::new(false),
             policy: Default::default(),
         }));
@@ -2200,6 +2210,14 @@ impl LocalNode {
         self.0
             .push_timeout
             .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Tests: allow loopback HTTP (`127.0.0.1` / `[::1]`) Git remote URLs on this Node.
+    #[doc(hidden)]
+    pub fn allow_loopback_http_remotes_for_test(&self) {
+        self.0
+            .allow_loopback_http_remotes
+            .store(true, Ordering::Release);
     }
 
     fn mine(&self, w: &WorkspaceRef) -> ApiResult<()> {
@@ -4866,8 +4884,8 @@ impl WorkspaceExecutor for LocalNode {
             Ok(housekeeping::disk_inspect_in(
                 &q,
                 workspace::HostGitContext {
-                    confine: Some(&confine),
-                    homes: Some((&steve_home, &node_home)),
+                    confine: &confine,
+                    homes: (&steve_home, &node_home),
                     user_home: Some(&user_home),
                     roots: None,
                 },
@@ -4887,8 +4905,8 @@ impl WorkspaceExecutor for LocalNode {
             Ok(housekeeping::disk_reclaim_in(
                 &q,
                 workspace::HostGitContext {
-                    confine: Some(&confine),
-                    homes: Some((&steve_home, &node_home)),
+                    confine: &confine,
+                    homes: (&steve_home, &node_home),
                     user_home: Some(&user_home),
                     roots: None,
                 },

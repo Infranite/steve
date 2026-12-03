@@ -535,22 +535,18 @@ pub enum HostGitShadowAccess {
 /// `steve_home` / `node_home` when a control-plane policy already protects them surgically
 /// (so worktrees inside `<steve_home>/worktrees/` remain reachable while `PROTECTED` and
 /// `NODE_PROTECTED` stay masked).
-fn host_git_hidden_home_paths(
-    homes: Option<(&Path, &Path)>,
-    user_home: Option<&Path>,
-) -> Vec<PathBuf> {
+fn host_git_hidden_home_paths(homes: (&Path, &Path), user_home: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = pure_compute_hidden_home_paths(user_home);
     if let Some(home) = user_home {
         paths.extend(super::cli_credential_paths(home));
     }
-    if let Some((steve, node)) = homes {
-        let sh = super::canonical_path(steve);
-        let nh = super::canonical_path(node);
-        paths.retain(|p| {
-            let c = super::canonical_path(p);
-            c != sh && c != nh
-        });
-    }
+    let (steve, node) = homes;
+    let sh = super::canonical_path(steve);
+    let nh = super::canonical_path(node);
+    paths.retain(|p| {
+        let c = super::canonical_path(p);
+        c != sh && c != nh
+    });
     paths
 }
 
@@ -560,21 +556,20 @@ fn host_git_hidden_home_paths(
 /// `SEALED` Steve binary/build path.
 fn filter_host_git_paths(
     paths: &[PathBuf],
-    homes: Option<(&Path, &Path)>,
+    homes: (&Path, &Path),
     hidden: &[PathBuf],
     reject_sealed: bool,
 ) -> Vec<PathBuf> {
-    let steve = homes.map(|(s, _)| s);
-    let node = homes.map(|(_, n)| n);
+    let (steve, node) = homes;
     let hidden_canon: Vec<PathBuf> = hidden.iter().map(|h| super::canonical_path(h)).collect();
     paths
         .iter()
         .filter(|p| {
             let target = super::canonical_path(p);
-            if super::overlaps_protected_path(&target, steve, node) {
+            if super::overlaps_protected_path(&target, Some(steve), Some(node)) {
                 return false;
             }
-            if reject_sealed && super::overlaps_sealed_path(&target, steve) {
+            if reject_sealed && super::overlaps_sealed_path(&target, Some(steve)) {
                 return false;
             }
             !hidden_canon
@@ -591,18 +586,15 @@ fn filter_host_git_paths(
 /// ONLY the single validated probe `shadow_git_dir` inside `<node_home>/staging/` read-only, and
 /// denies all filesystem writes (except `/dev/null`) and all network access last.
 pub fn readonly_host_git_seatbelt_profile(
-    homes: Option<(&Path, &Path)>,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     readable: &[PathBuf],
     shadow_git_dir: Option<&Path>,
 ) -> Option<String> {
-    let control = match homes {
-        Some((steve, node)) => Some(super::control::control_rules(steve, node)?),
-        None => None,
-    };
+    let control = super::control::control_rules(homes.0, homes.1)?;
     Some(readonly_host_git_seatbelt_with_rules(
         homes,
-        control.as_deref(),
+        &control,
         user_home,
         readable,
         shadow_git_dir,
@@ -610,8 +602,8 @@ pub fn readonly_host_git_seatbelt_profile(
 }
 
 pub(super) fn readonly_host_git_seatbelt_with_rules(
-    homes: Option<(&Path, &Path)>,
-    control_rules: Option<&str>,
+    homes: (&Path, &Path),
+    control_rules: &str,
     user_home: Option<&Path>,
     readable: &[PathBuf],
     shadow_git_dir: Option<&Path>,
@@ -628,8 +620,8 @@ pub(super) fn readonly_host_git_seatbelt_with_rules(
 }
 
 pub(super) fn confined_host_git_write_seatbelt_with_rules(
-    homes: Option<(&Path, &Path)>,
-    control_rules: Option<&str>,
+    homes: (&Path, &Path),
+    control_rules: &str,
     user_home: Option<&Path>,
     readable: &[PathBuf],
     writable: &[PathBuf],
@@ -648,8 +640,8 @@ pub(super) fn confined_host_git_write_seatbelt_with_rules(
 }
 
 fn host_git_seatbelt_with_rules(
-    homes: Option<(&Path, &Path)>,
-    control_rules: Option<&str>,
+    homes: (&Path, &Path),
+    control_rules: &str,
     user_home: Option<&Path>,
     readable: &[PathBuf],
     writable: &[PathBuf],
@@ -659,7 +651,7 @@ fn host_git_seatbelt_with_rules(
     let hidden = host_git_hidden_home_paths(homes, user_home);
     let safe_readable = filter_host_git_paths(readable, homes, &hidden, false);
     let safe_writable = filter_host_git_paths(writable, homes, &hidden, true);
-    let validated_shadow = super::validate_host_git_shadow_dir(shadow_git_dir, homes, &hidden);
+    let validated_shadow = super::validate_host_git_shadow_dir(shadow_git_dir, homes);
     let read_only = writable.is_empty() && shadow_access == HostGitShadowAccess::ReadOnly;
 
     let mut s = String::from("(version 1)\n(allow default)\n");
@@ -671,9 +663,7 @@ fn host_git_seatbelt_with_rules(
         open_paths(&mut s, &[], &safe_writable);
     }
     s.push_str(&seatbelt_hide_cli(&hidden));
-    if let Some(rules) = control_rules {
-        s.push_str(rules);
-    }
+    s.push_str(control_rules);
     if let Some(shadow) = validated_shadow {
         let shadow_slice = [shadow];
         match shadow_access {
@@ -696,8 +686,8 @@ fn host_git_seatbelt_with_rules(
 /// `<node_home>/staging/` strictly read-only.
 #[allow(clippy::too_many_arguments)]
 pub fn readonly_host_git_bwrap_args(
-    plan: Option<&BwrapPlan>,
-    homes: Option<(&Path, &Path)>,
+    plan: &BwrapPlan,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     readable: &[PathBuf],
     shadow_git_dir: Option<&Path>,
@@ -721,8 +711,8 @@ pub fn readonly_host_git_bwrap_args(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn confined_host_git_write_bwrap_args(
-    plan: Option<&BwrapPlan>,
-    homes: Option<(&Path, &Path)>,
+    plan: &BwrapPlan,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     readable: &[PathBuf],
     writable: &[PathBuf],
@@ -748,8 +738,8 @@ pub(super) fn confined_host_git_write_bwrap_args(
 
 #[allow(clippy::too_many_arguments)]
 fn host_git_bwrap_args(
-    plan: Option<&BwrapPlan>,
-    homes: Option<(&Path, &Path)>,
+    plan: &BwrapPlan,
+    homes: (&Path, &Path),
     user_home: Option<&Path>,
     readable: &[PathBuf],
     writable: &[PathBuf],
@@ -762,7 +752,7 @@ fn host_git_bwrap_args(
     let hidden = host_git_hidden_home_paths(homes, user_home);
     let safe_readable = filter_host_git_paths(readable, homes, &hidden, false);
     let safe_writable = filter_host_git_paths(writable, homes, &hidden, true);
-    let validated_shadow = super::validate_host_git_shadow_dir(shadow_git_dir, homes, &hidden);
+    let validated_shadow = super::validate_host_git_shadow_dir(shadow_git_dir, homes);
 
     let mut a: Vec<OsString> = vec![
         "--unshare-net".into(),
@@ -778,35 +768,59 @@ fn host_git_bwrap_args(
         "--proc".into(),
         "/proc".into(),
     ];
-    // Bind safe readable paths BEFORE all control/secret masks so later `--tmpfs` / `/dev/null`
-    // mounts always take precedence over any ancestor directory.
+    // Bind external safe readable/writable paths BEFORE all control/secret masks so later `--tmpfs`
+    // and `/dev/null` mounts always take precedence (matching Seatbelt last-rule-wins order).
+    let mut run_dir_readable = Vec::new();
     for path in safe_readable {
         let real = super::canonical_path(&path);
-        if real.is_dir() || real.is_file() {
+        if !(real.is_dir() || real.is_file()) {
+            continue;
+        }
+        if plan.masked.iter().any(|m| real.starts_with(m)) {
+            if plan.writable.iter().any(|w| real.starts_with(w)) {
+                run_dir_readable.push(real);
+            }
+        } else {
             a.extend(["--ro-bind".into(), real.clone().into(), real.into()]);
         }
     }
-    if let Some(p) = plan {
-        for path in &p.masked {
-            a.extend(["--tmpfs".into(), path.into()]);
-        }
-        for path in &p.writable {
-            a.extend(["--ro-bind".into(), path.into(), path.into()]);
-        }
-        for path in p.hidden_dirs.iter().filter(|d| d.is_dir()) {
-            a.extend(["--tmpfs".into(), path.into()]);
-        }
-        for path in &p.hidden_files {
-            a.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
-        }
-    }
-    let _ = bwrap_protect_cli(&mut a, &hidden, CliHomePolicy::Mask, plan);
+    let mut run_dir_writable = Vec::new();
     for path in safe_writable {
         let real = super::canonical_path(&path);
-        if real.is_dir() || real.is_file() {
+        if !(real.is_dir() || real.is_file()) {
+            continue;
+        }
+        if plan.masked.iter().any(|m| real.starts_with(m)) {
+            if plan.writable.iter().any(|w| real.starts_with(w)) {
+                run_dir_writable.push(real);
+            }
+        } else {
             a.extend(["--bind".into(), real.clone().into(), real.into()]);
         }
     }
+    for path in &plan.masked {
+        a.extend(["--tmpfs".into(), path.into()]);
+    }
+    for path in &plan.writable {
+        a.extend(["--ro-bind".into(), path.into(), path.into()]);
+    }
+    // Safe readable/writable paths under run directories (e.g. `<steve_home>/worktrees/<item>`)
+    // must be mounted after `plan.writable` (`--ro-bind`) and strictly BEFORE `hidden_dirs` /
+    // `hidden_files` / `bwrap_protect_cli`, keeping arbitrary non-run subtrees under `steve_home`
+    // tmpfs-masked.
+    for real in run_dir_readable {
+        a.extend(["--ro-bind".into(), real.clone().into(), real.into()]);
+    }
+    for real in run_dir_writable {
+        a.extend(["--bind".into(), real.clone().into(), real.into()]);
+    }
+    for path in plan.hidden_dirs.iter().filter(|d| d.is_dir()) {
+        a.extend(["--tmpfs".into(), path.into()]);
+    }
+    for path in &plan.hidden_files {
+        a.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+    }
+    let _ = bwrap_protect_cli(&mut a, &hidden, CliHomePolicy::Mask, Some(plan));
     if let Some(shadow) = validated_shadow {
         let flag = match shadow_access {
             HostGitShadowAccess::ReadOnly => "--ro-bind",
@@ -915,7 +929,7 @@ pub(super) fn bwrap_login(
                 }
             }
             LoginExposure::ReadOnlyOthers => {
-                if !masked.iter().any(|m| dir == *m) {
+                if !masked.contains(&dir) {
                     a.extend(["--ro-bind".into(), dir.clone().into(), dir.clone().into()]);
                 }
             }
@@ -942,7 +956,7 @@ pub(super) fn bwrap_login(
     }
 
     if exposure == LoginExposure::ReadOnlyOthers {
-        if !masked.iter().any(|m| dir == *m) {
+        if !masked.contains(&dir) {
             a.extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
         }
         return;

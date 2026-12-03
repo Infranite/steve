@@ -1067,14 +1067,7 @@ pub(crate) fn authentication_error(stderr: &str) -> Option<Error> {
 pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFacts> {
     let g = Git { c, dir };
     if q.fetch {
-        let r = c
-            .write_with(
-                dir,
-                &["fetch", "--quiet", "--tags", "origin"],
-                &[],
-                NET_DEADLINE,
-            )
-            .map_err(|f| Error::new(Code::Internal, String::from(f)))?;
+        let r = c.fetch_remote(dir, "origin", true, NET_DEADLINE)?;
         match r.code {
             Some(0) => {}
             Some(_) => {
@@ -1510,7 +1503,10 @@ fn observe(
     // a preview reads no working tree: no untracked-file scan for it
     let (status, status_more) = match heads_only {
         true => (vec![], false),
-        false => g.out(&["status", "--porcelain", "-z"], OUT_CAP)?,
+        false => g.out(
+            &["status", "--porcelain", "-z", "--ignore-submodules=all"],
+            OUT_CAP,
+        )?,
     };
     let mut h = sha2::Sha256::new();
     h.update(head.as_bytes());
@@ -1558,8 +1554,15 @@ pub(crate) fn rebase(
         return Err(Error::new(Code::Stale, "changed since"));
     }
     let onto = g.must(onto)?;
-    let (tracked_bytes, tracked_more) =
-        g.out(&["status", "--porcelain", "--untracked-files=no"], OUT_CAP)?;
+    let (tracked_bytes, tracked_more) = g.out(
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+        ],
+        OUT_CAP,
+    )?;
     let tracked = text(&tracked_bytes);
     if !tracked.is_empty() || tracked_more {
         let lines: Vec<&str> = tracked.lines().take(10).collect();
@@ -1578,43 +1581,85 @@ pub(crate) fn rebase(
             .ok()
             .flatten()
             .and_then(|v| g.commit(&v).ok().flatten())
-            .map(|orig_sha| (key, orig_sha))
+            .map(|orig_sha| (br, orig_sha))
     });
-    let pipe = |f| Error::new(Code::Internal, String::from(f));
-    let r = c
-        .write_with(dir, &["rebase", &onto], &[], REBASE_DEADLINE)
-        .map_err(pipe)?;
+    let shadow = crate::workspace::AuditedShadowGitDir::build_for_repo_with_options(
+        dir,
+        c.host_git_homes(),
+        c.user_home(),
+        crate::workspace::ShadowBuildOptions {
+            include_user_identity: true,
+            ..Default::default()
+        },
+    )?;
+    let writable = vec![
+        shadow.work_tree.clone(),
+        shadow.real_gitdir.clone(),
+        shadow.common_dir.clone(),
+    ];
+    let r = c.write_audited_on_shadow(
+        dir,
+        &shadow,
+        writable.clone(),
+        &["rebase", &onto],
+        &[],
+        OUT_CAP,
+        REBASE_DEADLINE,
+    )?;
     if r.code == Some(0) {
+        crate::workspace::sync_regular_file_atomic(
+            &shadow.shadow_dir.join("HEAD"),
+            &shadow.real_gitdir.join("HEAD"),
+        )
+        .map_err(|e| Error::new(Code::Internal, e))?;
+        let shadow_index = shadow.shadow_dir.join("index");
+        if let Ok(m) = std::fs::symlink_metadata(&shadow_index)
+            && !m.file_type().is_symlink()
+            && m.is_file()
+        {
+            crate::workspace::sync_regular_file_atomic(
+                &shadow_index,
+                &shadow.real_gitdir.join("index"),
+            )
+            .map_err(|e| Error::new(Code::Internal, e))?;
+        }
+        crate::workspace::sync_shadow_packed_refs(&shadow)
+            .map_err(|e| Error::new(Code::Internal, e))?;
         let after = now(c, dir)?;
-        if let Some((key, orig_sha)) = base_before
+        if let Some((branch_name, orig_sha)) = base_before
             && orig_sha == before.head
             && after.head != before.head
-            && let Err(err) = c.git(dir, &["config", "--local", &key, &after.head])
+            && let Err(err) = c.set_branch_base_config(dir, branch_name, &after.head)
         {
             tracing::warn!(error = %err, "failed to advance branch cut-off base on fast-forward rebase");
         }
         return Ok(after);
     }
     let files = c
-        .write_with(
+        .write_audited_on_shadow(
             dir,
+            &shadow,
+            writable.clone(),
             &["diff", "--name-only", "--diff-filter=U"],
             &[],
+            OUT_CAP,
             READ_DEADLINE,
         )
         .map(|r| text(&r.stdout))
         .unwrap_or_default();
-    let abort = c
-        .write_with(dir, &["rebase", "--abort"], &[], READ_DEADLINE)
-        .map_err(pipe)?;
+    let abort = c.write_audited_on_shadow(
+        dir,
+        &shadow,
+        writable,
+        &["rebase", "--abort"],
+        &[],
+        OUT_CAP,
+        READ_DEADLINE,
+    )?;
+    let _ = crate::workspace::sync_shadow_packed_refs(&shadow);
     if abort.code != Some(0)
-        && g.may(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "rebase-merge",
-        ])?
-        .is_some_and(|p| Path::new(&p).exists())
+        && (shadow.dir().join("rebase-merge").exists()
+            || shadow.dir().join("rebase-apply").exists())
     {
         return Err(Error::new(
             Code::Internal,
@@ -1969,11 +2014,23 @@ pub(crate) fn bare(home: &Path, op: &OperationId, plan: &PushPlan) -> Result<Bar
     let run = |args: &[&str]| -> Result<(), String> {
         let o = read(&b.0, args).map_err(|e| e.safe_detail)?;
         if o.code != Some(0) {
-            return Err(format!("git {}: {}", args[0], o.complaint()));
+            let cmd = if args.first().copied() == Some("-c") {
+                args.get(2).copied().unwrap_or("init")
+            } else {
+                args.first().copied().unwrap_or("git")
+            };
+            return Err(format!("git {cmd}: {}", o.complaint()));
         }
         Ok(())
     };
-    run(&["init", "--bare", "--quiet"])?;
+    run(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "init",
+        "--bare",
+        "--quiet",
+        "--template=",
+    ])?;
     std::fs::write(
         b.0.join("objects/info/alternates"),
         format!("{}\n", plan.objects.display()),

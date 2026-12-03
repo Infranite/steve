@@ -17,10 +17,50 @@ use steve_runtime::process::{BoundedOptions, BoundedStdin, CommandError, run_bou
 use steve_toolchains::ITEM_BUILD_DIR;
 
 use crate::space;
+pub use crate::workspace::HostGitContext;
 use crate::workspace::{
-    HOST_GIT_STRIP_ENV, HostGitContext, LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval,
-    common_git_dir, run_untrusted_readonly_git_raw, verify_and_remove_linked_worktree,
+    AuditedShadowGitDir, HOST_GIT_STRIP_ENV, LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval,
+    ShadowBuildOptions, common_git_dir, ensure_protected_node_subdir,
+    record_host_git_security_refusal, run_untrusted_readonly_git_raw, sync_shadow_packed_refs,
+    verify_and_remove_linked_worktree,
 };
+
+/// Confined host context for standalone/test callers of [`cache_dirs_in`],
+/// [`disk_inspect_in`], and [`disk_reclaim_in`].
+pub struct HousekeepingContext {
+    confine: steve_confine::Confine,
+    steve_home: PathBuf,
+    node_home: PathBuf,
+    user_home: Option<PathBuf>,
+}
+
+impl HousekeepingContext {
+    pub fn open(
+        steve_home: PathBuf,
+        node_home: PathBuf,
+        user_home: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(&steve_home).map_err(|e| format!("steve home: {e}"))?;
+        ensure_protected_node_subdir(&node_home, crate::workspace::NODE_STAGING_DIR)
+            .map_err(|e| e.to_string())?;
+        let confine = steve_confine::Confine::open(&steve_home, &node_home);
+        Ok(Self {
+            confine,
+            steve_home,
+            node_home,
+            user_home,
+        })
+    }
+
+    pub fn host_git_context(&self) -> HostGitContext<'_> {
+        HostGitContext {
+            confine: &self.confine,
+            homes: (&self.steve_home, &self.node_home),
+            user_home: self.user_home.as_deref(),
+            roots: None,
+        }
+    }
+}
 
 /// Maximum output bytes captured from a single read-only housekeeping Git command.
 const HOUSEKEEPING_GIT_OUTPUT_CAP: usize = 4 * 1024 * 1024;
@@ -102,11 +142,7 @@ fn rebuildable(wt: &Path, dir: &Path, ctx: HostGitContext<'_>) -> bool {
         && git_read(wt, &["ls-files", "--", &rel], ctx).is_ok_and(|o| o.is_empty())
 }
 
-pub fn cache_dirs(wt: &Path) -> Vec<PathBuf> {
-    cache_dirs_in(wt, HostGitContext::default())
-}
-
-fn cache_dirs_in(wt: &Path, ctx: HostGitContext<'_>) -> Vec<PathBuf> {
+pub fn cache_dirs_in(wt: &Path, ctx: HostGitContext<'_>) -> Vec<PathBuf> {
     let mut found = marked_caches(wt);
     found.retain(|p| rebuildable(wt, p, ctx));
     found
@@ -370,16 +406,15 @@ fn run_git_readonly(
     .map_err(|e| e.to_string())
 }
 
-/// Run a local mutating housekeeping Git command (`worktree prune`, `worktree remove`, `branch -d`)
-/// inside a network-disabled OS sandbox that hides Steve/Node control planes and sensitive
-/// user-home directories and allows writes strictly to `writable`.
+/// Run a local mutating housekeeping Git command (`worktree prune`, `branch -d`) strictly inside
+/// an [`AuditedShadowGitDir`] + fail-closed [`Confine::wrap_confined_host_git_write`] sandbox
+/// (no network, no untrusted `.git/config`, hidden control planes & sensitive home dirs, writes
+/// restricted strictly to `<shadow_dir>` and verified `<common_dir>`).
 fn run_confined_git_write(
-    dir: &Path,
+    shadow: &AuditedShadowGitDir,
     args: &[&str],
-    writable: &[PathBuf],
     ctx: HostGitContext<'_>,
 ) -> Result<Output, String> {
-    let work_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let path_env = std::env::var_os("PATH");
     let git_bin = steve_runtime::process::resolve_program(
         std::ffi::OsStr::new("git"),
@@ -392,34 +427,26 @@ fn run_confined_git_write(
         .chain(args.iter())
         .map(std::ffi::OsString::from)
         .collect();
-    let readable = vec![work_dir.clone()];
-    let (program, wrapped_args) = match ctx.confine {
-        Some(c) => c.wrap_confined_host_git_write(
+    let readable = shadow.readable_paths();
+    let writable = vec![shadow.common_dir.clone()];
+    let (program, wrapped_args) = ctx
+        .confine
+        .wrap_confined_host_git_write(
             git_bin,
             std::mem::take(&mut full_args),
             &readable,
-            writable,
-            None,
-            steve_confine::HostGitShadowAccess::ReadOnly,
-            Some(&work_dir),
+            &writable,
+            Some(&shadow.shadow_dir),
+            steve_confine::HostGitShadowAccess::ReadWrite,
+            Some(&shadow.work_tree),
             ctx.user_home,
-        ),
-        None => steve_confine::wrap_confined_host_git_write_standalone(
-            git_bin,
-            std::mem::take(&mut full_args),
-            &readable,
-            writable,
-            None,
-            steve_confine::HostGitShadowAccess::ReadOnly,
-            Some(&work_dir),
-            ctx.user_home,
-        ),
-    };
+        )
+        .map_err(|e| record_host_git_security_refusal(&e).to_string())?;
     let program =
         steve_runtime::process::resolve_program(program.as_os_str(), path_env.as_deref(), None)
             .map_err(|e| format!("resolve sandbox program: {e}"))?;
     let mut cmd = Command::new(&program);
-    cmd.args(&wrapped_args).current_dir(&work_dir);
+    cmd.args(&wrapped_args).current_dir(&shadow.work_tree);
     for key in HOST_GIT_STRIP_ENV {
         cmd.env_remove(key);
     }
@@ -429,9 +456,13 @@ fn run_confined_git_write(
             cmd.env_remove(name);
         }
     }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+    cmd.env("GIT_DIR", &shadow.shadow_dir)
+        .env("GIT_WORK_TREE", &shadow.work_tree)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("LC_ALL", "C");
@@ -447,13 +478,20 @@ fn run_confined_git_write(
 }
 
 fn git_write(dir: &Path, args: &[&str], ctx: HostGitContext<'_>) -> Result<String, String> {
-    let mut writable = Vec::new();
-    if let Some(common) = common_git_dir(dir) {
-        writable.push(common);
-    }
+    let shadow = AuditedShadowGitDir::build_for_repo_with_options(
+        dir,
+        ctx.homes,
+        ctx.user_home,
+        ShadowBuildOptions {
+            ensure_worktrees_dir: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let run = || {
-        let out = run_confined_git_write(dir, args, &writable, ctx)?;
+        let out = run_confined_git_write(&shadow, args, ctx)?;
         if out.status.success() {
+            sync_shadow_packed_refs(&shadow)?;
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -717,14 +755,7 @@ fn tidy_worktree(
 
 // ── RPC entry points ──
 
-pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
-    disk_inspect_in(req, HostGitContext::default())
-}
-
-pub(crate) fn disk_inspect_in(
-    req: &DiskInspectRequest,
-    ctx: HostGitContext<'_>,
-) -> DiskInspectResponse {
+pub fn disk_inspect_in(req: &DiskInspectRequest, ctx: HostGitContext<'_>) -> DiskInspectResponse {
     let root = PathBuf::from(&req.worktrees_root);
     let procs = process_dirs();
     let measure_entry = |target: &DiskInspectTarget, in_scratch: bool| -> DiskEntryMeasure {
@@ -802,14 +833,7 @@ pub(crate) fn disk_inspect_in(
     }
 }
 
-pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
-    disk_reclaim_in(req, HostGitContext::default())
-}
-
-pub(crate) fn disk_reclaim_in(
-    req: &DiskReclaimRequest,
-    ctx: HostGitContext<'_>,
-) -> DiskReclaimResponse {
+pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> DiskReclaimResponse {
     let root = PathBuf::from(&req.worktrees_root);
     let trash = trash_dir(&root);
     let free = || space::free_bytes(&root);

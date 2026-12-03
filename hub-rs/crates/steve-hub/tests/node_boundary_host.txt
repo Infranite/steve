@@ -36,7 +36,7 @@ Fs	steve-acp/src/state_dir.rs	1
 Fs	steve-acp/src/transcript.rs	9
 Fs	steve-auth/src/config.rs	2
 Fs	steve-confine/src/control.rs	5
-Fs	steve-confine/src/lib.rs	8
+Fs	steve-confine/src/lib.rs	12
 Fs	steve-confine/src/probe.rs	2
 Fs	steve-confine/src/profile.rs	26
 Fs	steve-core/src/attachments.rs	6

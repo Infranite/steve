@@ -493,8 +493,20 @@ pub fn browse_dir_in(raw: &str, boundary: &DirBoundary) -> ApiResult<BrowseDirRe
         return Ok(out);
     }
     out.exists = true;
-    out.git = is_real_git_entry(&canon);
-    let Ok(read) = std::fs::read_dir(&canon) else {
+    let dir_fd = match open_dir_confined(&canon, boundary, false, false) {
+        Ok(fd) => fd,
+        Err(e) if e.code == Code::Invalid => {
+            out.exists = false;
+            return Ok(out);
+        }
+        Err(e) if e.code == Code::Internal => {
+            out.denied = true;
+            return Ok(out);
+        }
+        Err(e) => return Err(e),
+    };
+    out.git = is_real_git_entry_at(&dir_fd);
+    let Ok(names) = read_dir_names_at(&dir_fd) else {
         out.denied = true;
         return Ok(out);
     };
@@ -503,40 +515,56 @@ pub fn browse_dir_in(raw: &str, boundary: &DirBoundary) -> ApiResult<BrowseDirRe
     } else {
         canon.to_string_lossy().into_owned()
     };
-    let mut entries: Vec<(String, PathBuf)> = read
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                return None;
-            }
-            let entry_path = e.path();
-            if !entry_path.is_dir() {
-                return None;
-            }
-            if !boundary.host_ops {
-                let child_canon = entry_path.canonicalize().ok()?;
-                if boundary.check_read(&child_canon).is_err() {
-                    return None;
+    let mut entries: Vec<(String, String, bool)> = Vec::new();
+    for name in names {
+        if name.starts_with('.') {
+            continue;
+        }
+        let child_fd = match open_dir_step_nofollow(dir_fd.as_raw_fd(), OsStr::new(&name)) {
+            Ok(fd) => fd,
+            Err(_) if boundary.host_ops => {
+                // Colocated owner browse may traverse intentional directory symlinks.
+                let Ok(child_canon) = std::fs::canonicalize(canon.join(&name)) else {
+                    continue;
+                };
+                if !child_canon.is_dir() {
+                    continue;
                 }
-                Some((name, child_canon))
-            } else {
-                Some((name, entry_path))
+                let Ok(fd) = open_dir_confined(&child_canon, boundary, false, false) else {
+                    continue;
+                };
+                entries.push((
+                    name.clone(),
+                    join_path(&base_for_display, &name),
+                    is_real_git_entry_at(&fd),
+                ));
+                continue;
             }
-        })
-        .collect();
+            Err(_) => continue,
+        };
+        if !boundary.host_ops {
+            let Ok(child_canon) = canon.join(&name).canonicalize() else {
+                continue;
+            };
+            if boundary.check_read(&child_canon).is_err() {
+                continue;
+            }
+        }
+        entries.push((
+            name.clone(),
+            join_path(&base_for_display, &name),
+            is_real_git_entry_at(&child_fd),
+        ));
+    }
     entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     out.more = entries.len() > BROWSE_MAX;
     out.dirs = entries
         .into_iter()
         .take(BROWSE_MAX)
-        .map(|(n, entry_path)| {
-            let display_p = join_path(&base_for_display, &n);
-            BrowseDirEntry {
-                name: n,
-                path: shown(&display_p, &home),
-                git: is_real_git_entry(&entry_path),
-            }
+        .map(|(n, display_p, git)| BrowseDirEntry {
+            name: n,
+            path: shown(&display_p, &home),
+            git,
         })
         .collect();
     Ok(out)
@@ -1011,7 +1039,18 @@ impl SetupManager {
                         // Open and retain a directory descriptor to `parent` via O_NOFOLLOW
                         // traversal so directory creation and post-clone publication operate
                         // strictly relative to this verified inode (no symlink TOCTOU).
-                        let parent_fd = open_dir_confined(parent, &boundary_for_dest, true, true)?;
+                        // On the colocated local Node (`host_ops == true`), `parent` may be
+                        // `$HOME` or an ancestor of `steve_home` (e.g. creating `~/fresh` beside
+                        // `~/.steve`); `target` itself has already passed `check_write(&target)`
+                        // above, which blocks targets inside `steve_home`, `node_home`, OS system
+                        // subtrees, or sensitive home directories.
+                        let enforce_parent_write = !boundary_for_dest.host_ops;
+                        let parent_fd = open_dir_confined(
+                            parent,
+                            &boundary_for_dest,
+                            enforce_parent_write,
+                            enforce_parent_write,
+                        )?;
                         match entry_exists_at(&parent_fd, &dir_for_dest) {
                             Ok(true) => return Ok(Err(SetupError::Conflict)),
                             Ok(false) => {}
@@ -1373,7 +1412,17 @@ fn copy_dir_tree_into(src_dir: &Path, dst_dir_fd: &OwnedFd) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
             let mut dst_file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let mut src_file = std::fs::File::open(&src_path)?;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut src_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&src_path)?;
+            if !src_file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "source entry must be a regular file",
+                ));
+            }
             io::copy(&mut src_file, &mut dst_file)?;
             dst_file.flush()?;
             // Ensure executable/permission bits survive process umask cleanly.
@@ -1957,5 +2006,84 @@ mod tests {
             .unwrap();
         assert_eq!(progress, [("receiving", 32), ("resolving", 100)]);
         assert_eq!(result.failure, SetupError::Authentication);
+    }
+
+    #[tokio::test]
+    async fn local_host_ops_setup_allows_sibling_under_user_home_while_blocking_sensitive_targets()
+    {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let steve_home = home.join("steve");
+        let node_home = steve_home.join("data/node");
+        std::fs::create_dir_all(&node_home).unwrap();
+        let boundary = DirBoundary {
+            host_ops: true,
+            configured_roots: Vec::new(),
+            steve_home: steve_home.clone(),
+            node_home,
+            user_home: home.clone(),
+        };
+        let mgr = Arc::new(SetupManager::new());
+
+        let preview = mgr
+            .preview(
+                &ProjectSetupPreviewRequest {
+                    parent: home.to_string_lossy().into_owned(),
+                    directory: "fresh".into(),
+                },
+                &boundary,
+            )
+            .unwrap();
+        let ProjectSetupPreview::Ready { path: preview_path } = preview else {
+            panic!("expected Ready preview, got {preview:?}");
+        };
+        let target = home.join("fresh");
+        assert_eq!(preview_path, target.to_string_lossy());
+
+        let status = mgr
+            .start(
+                OperationId::new("op-local-home-sibling").unwrap(),
+                ProjectSetupRequest {
+                    parent: home.to_string_lossy().into_owned(),
+                    directory: "fresh".into(),
+                    preview: preview_path,
+                    mode: ProjectSetupMode::Empty,
+                },
+                boundary.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.phase, "done");
+        assert!(target.is_dir());
+
+        let err_ssh = mgr
+            .start(
+                OperationId::new("op-local-ssh").unwrap(),
+                ProjectSetupRequest {
+                    parent: home.to_string_lossy().into_owned(),
+                    directory: ".ssh".into(),
+                    preview: home.join(".ssh").to_string_lossy().into_owned(),
+                    mode: ProjectSetupMode::Empty,
+                },
+                boundary.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_ssh.code, Code::Forbidden);
+
+        let err_steve = mgr
+            .start(
+                OperationId::new("op-local-steve").unwrap(),
+                ProjectSetupRequest {
+                    parent: steve_home.to_string_lossy().into_owned(),
+                    directory: "escape".into(),
+                    preview: steve_home.join("escape").to_string_lossy().into_owned(),
+                    mode: ProjectSetupMode::Empty,
+                },
+                boundary,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_steve.code, Code::Forbidden);
     }
 }
