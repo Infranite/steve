@@ -652,6 +652,7 @@ pub struct Kit {
     pub rt: Arc<FakeRuntime>,
     pub gw: Arc<FakeGateway>,
     pub events: Arc<Mutex<Vec<BusEvent>>>,
+    pub release_exec: Option<Arc<TestReleaseExecutor>>,
 }
 
 impl Kit {
@@ -659,9 +660,19 @@ impl Kit {
         Kit::with(|_| {})
     }
     pub fn with(f: impl FnOnce(&mut CoreConfig)) -> Kit {
-        Kit::with_housekeeping(Arc::new(TestNodeHousekeeping), f)
+        Kit::build(true, Arc::new(TestNodeHousekeeping), f)
     }
     pub fn with_housekeeping(
+        housekeeping: Arc<dyn crate::workspace::NodeHousekeeping>,
+        f: impl FnOnce(&mut CoreConfig),
+    ) -> Kit {
+        Kit::build(true, housekeeping, f)
+    }
+    pub fn without_release_executor() -> Kit {
+        Kit::build(false, Arc::new(TestNodeHousekeeping), |_| {})
+    }
+    fn build(
+        wire_release_executor: bool,
         housekeeping: Arc<dyn crate::workspace::NodeHousekeeping>,
         f: impl FnOnce(&mut CoreConfig),
     ) -> Kit {
@@ -708,6 +719,11 @@ impl Kit {
         });
         let core = Core::new(store, rt.clone(), gw.clone(), cfg);
         core.set_housekeeping(housekeeping);
+        let release_exec = wire_release_executor.then(|| {
+            let exec = TestReleaseExecutor::new(dir.path());
+            core.set_release_executor(exec.clone());
+            exec
+        });
         core.seed().unwrap();
         /* the second Bot the tests give work to: an installation has it only beside Steve's own source */
         core.store()
@@ -724,7 +740,14 @@ impl Kit {
             rt,
             gw,
             events,
+            release_exec,
         }
+    }
+    pub fn release_requests(&self) -> Vec<crate::ReleaseExecRequest> {
+        self.release_exec
+            .as_ref()
+            .map(|e| e.requests())
+            .unwrap_or_default()
     }
     pub fn db(&self) -> &Store {
         self.core.store()
@@ -947,11 +970,335 @@ impl crate::thread::Researcher for FakeResearch {
     }
 }
 
-/* release scripts run in their own process group (they must outlive the Hub they restart); a test's must not
- * outlive the test, or it polls the deleted temp dir forever */
+/* release steps run through the Node executor; shut the test LocalNode down before the temp dir
+ * is removed so no script process group outlives the test */
 impl Drop for Kit {
     fn drop(&mut self) {
-        crate::release::test_spawned::kill(&self.core.config().home);
+        if let Some(exec) = &self.release_exec {
+            exec.shutdown();
+        }
+    }
+}
+
+struct TestReleaseNode {
+    rt: tokio::runtime::Runtime,
+    node: steve_node::LocalNode,
+    secrets: Arc<TestDrainSecrets>,
+    _home: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct TestDrainSecrets(Mutex<HashMap<(String, String), Vec<u8>>>);
+
+#[async_trait]
+impl steve_node_api::HubSecrets for TestDrainSecrets {
+    async fn take(
+        &self,
+        operation: steve_node_api::OperationId,
+        id: String,
+    ) -> steve_node_api::ApiResult<steve_node_api::SecretBytes> {
+        let val = self
+            .0
+            .lock()
+            .unwrap()
+            .remove(&(operation.to_string(), id))
+            .ok_or_else(|| {
+                steve_node_api::Error::new(steve_node_api::Code::NotFound, "missing test secret")
+            })?;
+        Ok(steve_node_api::SecretBytes::new(val))
+    }
+}
+
+/// Test [`crate::ReleaseExecutor`] backed by a lazily initialized `steve_node::LocalNode`
+/// rooted at the test kit's home directory.
+pub struct TestReleaseExecutor {
+    root: std::path::PathBuf,
+    inner: Mutex<Option<TestReleaseNode>>,
+    requests: Mutex<Vec<crate::ReleaseExecRequest>>,
+}
+
+impl TestReleaseExecutor {
+    pub fn new(root: &std::path::Path) -> Arc<Self> {
+        Arc::new(Self {
+            root: root.to_path_buf(),
+            inner: Mutex::new(None),
+            requests: Mutex::new(vec![]),
+        })
+    }
+
+    pub fn requests(&self) -> Vec<crate::ReleaseExecRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn node_and_rt(
+        &self,
+    ) -> (
+        steve_node::LocalNode,
+        Arc<TestDrainSecrets>,
+        tokio::runtime::Handle,
+    ) {
+        use steve_node_api::*;
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(inner) = guard.as_ref() {
+            return (
+                inner.node.clone(),
+                inner.secrets.clone(),
+                inner.rt.handle().clone(),
+            );
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = steve_node::NodeConfig {
+            ceiling: steve_node::PolicyCeiling::unlimited(),
+            node: NodeId::new("local").unwrap(),
+            home: home.path().join("node"),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: HashMap::new(),
+                node: "node".into(),
+                claude_executable: "/usr/bin/false".into(),
+                claude_config_dir: None,
+                steve_home: home.path().join("steve"),
+                codex_home: home.path().join("codex"),
+                user_home: home.path().into(),
+                version: "test".into(),
+            },
+            roots: vec![steve_node::Root {
+                id: RootId::new("home").unwrap(),
+                path: self.root.clone(),
+                display: "~".into(),
+                access: RootAccess::ReadWrite,
+            }],
+            capacity: Capacity {
+                sessions: 0,
+                jobs: 0,
+                execs: 4,
+            },
+            storage: steve_node::Storage::default(),
+        };
+        let secrets = Arc::new(TestDrainSecrets::default());
+        let node = {
+            let _in = rt.enter();
+            let node = steve_node::LocalNode::open(cfg).unwrap();
+            node.connect_secrets(secrets.clone());
+            node
+        };
+        let out = (node.clone(), secrets.clone(), rt.handle().clone());
+        *guard = Some(TestReleaseNode {
+            rt,
+            node,
+            secrets,
+            _home: home,
+        });
+        out
+    }
+
+    pub fn shutdown(&self) {
+        let Some(inner) = self.inner.lock().unwrap().take() else {
+            return;
+        };
+        let stop = move || {
+            inner.rt.block_on(inner.node.shutdown());
+            drop(inner);
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::spawn(stop).join();
+        } else {
+            stop();
+        }
+    }
+}
+
+#[async_trait]
+impl crate::ReleaseExecutor for TestReleaseExecutor {
+    async fn run(&self, req: crate::ReleaseExecRequest) -> crate::ReleaseExecOutcome {
+        use steve_node_api::*;
+        self.requests.lock().unwrap().push(req.clone());
+        let rel = match std::path::Path::new(&req.project_path).strip_prefix(&self.root) {
+            Ok(p) => p.to_string_lossy().to_string(),
+            Err(_) => {
+                return crate::ReleaseExecOutcome::NotStarted {
+                    reason: format!("project path outside test root: {}", req.project_path),
+                };
+            }
+        };
+        let (node, secrets, rt) = self.node_and_rt();
+        rt.spawn(async move {
+            let now = crate::util::now();
+            let uid = crate::util::uid("relw");
+            let prep = Command {
+                id: OperationId::new(format!("prep-{uid}")).unwrap(),
+                issued_at: Timestamp(now),
+                accept_before: Timestamp(now + 60_000),
+                grant: GrantId::new("hub").unwrap(),
+                body: Prepare {
+                    resource: format!("release:{}:{}", req.project_id, uid),
+                    kind: PrepareKind::Existing {
+                        dir: RootPath {
+                            root: RootId::new("home").unwrap(),
+                            rel: RelPath::new(rel).unwrap(),
+                        },
+                    },
+                },
+            };
+            let prep_res = match node.prepare_workspace(prep).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return crate::ReleaseExecOutcome::NotStarted {
+                        reason: e.safe_detail,
+                    };
+                }
+            };
+            let workspace = loop {
+                let rec = match node.operation(prep_res.operation.clone()).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return crate::ReleaseExecOutcome::NotStarted {
+                            reason: e.safe_detail,
+                        };
+                    }
+                };
+                match rec.state {
+                    Observed::Finished {
+                        result: Some(OperationResult::Workspace(v)),
+                        ..
+                    } => break v.workspace,
+                    Observed::Finished { error: Some(e), .. } => {
+                        return crate::ReleaseExecOutcome::NotStarted {
+                            reason: e.safe_detail,
+                        };
+                    }
+                    Observed::Finished { .. } | Observed::Unknown { .. } => {
+                        return crate::ReleaseExecOutcome::NotStarted {
+                            reason: format!("prepare failed: {:?}", rec.state),
+                        };
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+            let now = crate::util::now();
+            let deadline = now + req.timeout.as_millis() as i64;
+            let op_id = OperationId::new(format!("rel-{}", req.operation_id)).unwrap();
+            let secret_refs = if !req.drain_token.is_empty() {
+                secrets.0.lock().unwrap().insert(
+                    (op_id.to_string(), "steve_drain_token".into()),
+                    req.drain_token.into_bytes(),
+                );
+                vec![SecretRef {
+                    id: "steve_drain_token".into(),
+                    how: SecretDelivery::Env {
+                        name: "STEVE_DRAIN_TOKEN".into(),
+                    },
+                }]
+            } else {
+                vec![]
+            };
+            let exec_cmd = Command {
+                id: op_id,
+                issued_at: Timestamp(now),
+                accept_before: Timestamp(deadline.max(now + 60_000)),
+                grant: GrantId::new("hub").unwrap(),
+                body: ExecSpec {
+                    workspace,
+                    command: req.command,
+                    cwd: None,
+                    policy: req.policy,
+                    limits: Limits {
+                        deadline: Timestamp(deadline),
+                        offline_until: Timestamp(deadline),
+                        max_output_bytes: req.max_output_bytes,
+                        max_tokens: None,
+                        max_cost: None,
+                    },
+                    env: req.env,
+                    secrets: secret_refs,
+                    unsandboxed: true,
+                    env_mode: ExecEnvMode::Minimal,
+                },
+            };
+            let exec_res = match node.exec(exec_cmd).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return crate::ReleaseExecOutcome::NotStarted {
+                        reason: e.safe_detail,
+                    };
+                }
+            };
+            loop {
+                let rec = match node.operation(exec_res.operation.clone()).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return crate::ReleaseExecOutcome::Unknown {
+                            reason: e.safe_detail,
+                        };
+                    }
+                };
+                match rec.state {
+                    Observed::Finished {
+                        outcome: Outcome::TimedOut,
+                        result: Some(OperationResult::Exec(r)),
+                        ..
+                    } => {
+                        return crate::ReleaseExecOutcome::TimedOut {
+                            stdout: r.stdout,
+                            stderr: r.stderr,
+                            truncated: r.truncated,
+                        };
+                    }
+                    Observed::Finished {
+                        outcome: Outcome::TimedOut,
+                        ..
+                    } => {
+                        return crate::ReleaseExecOutcome::TimedOut {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            truncated: false,
+                        };
+                    }
+                    Observed::Finished {
+                        outcome: Outcome::Interrupted,
+                        ..
+                    } => {
+                        return crate::ReleaseExecOutcome::Unknown {
+                            reason: "node shutting down".into(),
+                        };
+                    }
+                    Observed::Finished {
+                        result: Some(OperationResult::Exec(r)),
+                        ..
+                    } => {
+                        return crate::ReleaseExecOutcome::Exited {
+                            code: r.exit_code,
+                            stdout: r.stdout,
+                            stderr: r.stderr,
+                            truncated: r.truncated,
+                        };
+                    }
+                    Observed::Finished { error: Some(e), .. } => {
+                        return crate::ReleaseExecOutcome::NotStarted {
+                            reason: e.safe_detail,
+                        };
+                    }
+                    Observed::Finished { .. } => {
+                        return crate::ReleaseExecOutcome::Unknown {
+                            reason: "unexpected empty exec result".into(),
+                        };
+                    }
+                    Observed::Unknown { reason, .. } => {
+                        return crate::ReleaseExecOutcome::Unknown { reason };
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|e| crate::ReleaseExecOutcome::Unknown {
+            reason: e.to_string(),
+        })
     }
 }
 

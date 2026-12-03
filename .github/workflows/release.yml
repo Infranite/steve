@@ -122,6 +122,8 @@ jobs:
         run: sh scripts/install-ci-zsh.sh
       - name: Boundary, migration lock and release script checks
         if: runner.os == 'Linux'
+        env:
+          STEVE_PUBLIC_BOUNDARY_PATTERNS: ${{ secrets.STEVE_PUBLIC_BOUNDARY_PATTERNS }}
         run: sh scripts/ci-script-checks.sh "$GITHUB_REF_NAME"
       - name: Build native CLI, Hub, Node and keyhelper
         shell: bash

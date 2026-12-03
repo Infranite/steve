@@ -1,6 +1,6 @@
 //! Conversation list projections and per-user read state.
 
-use sea_query::{Expr, ExprTrait, Func, OnConflict, Order, Query, Values};
+use sea_query::{Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query, Values};
 
 use crate::{Read, Result, W};
 
@@ -14,7 +14,11 @@ const LIST: &str =
               ORDER BY m.created DESC, m.id DESC LIMIT 1) AS chan_id,
             (SELECT m.id FROM chan_messages m
               WHERE m.space_id = s.id AND (m.direction = 'in' OR m.status = 'sent') AND m.purged IS NULL
-              ORDER BY m.created DESC, m.id DESC LIMIT 1) AS preview_id
+              ORDER BY m.created DESC, m.id DESC LIMIT 1) AS preview_id,
+            (SELECT m.id FROM messages m
+              WHERE g.space IS NOT NULL AND m.workspace_id = ?1 AND m.space = g.space
+                AND (m.author = 'me' OR (json_valid(m.meta) AND json_extract(m.meta, '$.chan_out.status') = 'sent'))
+              ORDER BY m.created DESC, m.id DESC LIMIT 1) AS msg_preview_id
           FROM spaces s LEFT JOIN grouped g ON g.space = 'chan:' || s.id
           WHERE s.workspace_id = ?1
             AND (?7 = '' OR EXISTS (SELECT 1 FROM space_identities li
@@ -27,10 +31,22 @@ const LIST: &str =
                     AND d.subject_type = 'chan_message' AND d.subject_id = m.id)))))
         ), joined AS (
           SELECT b.*, cm.created AS chan_last,
-            coalesce(pm.text, '') AS preview_text, pm.direction AS preview_dir
+            coalesce(pm.text, '') AS preview_text,
+            pm.direction AS preview_dir,
+            pm.sender_party_id AS preview_party_id,
+            pm.sender_account_id AS preview_account_id,
+            coalesce(pm.on_behalf, 'none') AS preview_on_behalf,
+            pm.persona_id AS preview_persona_id,
+            coalesce(mm.text, '') AS msg_text,
+            mm.author AS msg_author,
+            CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan') = 'object'
+              THEN 1 ELSE 0 END AS msg_has_chan,
+            CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan.party') = 'text'
+              THEN nullif(json_extract(mm.meta, '$.chan.party'), '') END AS msg_chan_party
           FROM base b
           LEFT JOIN chan_messages cm ON cm.id = b.chan_id
           LEFT JOIN chan_messages pm ON pm.id = b.preview_id
+          LEFT JOIN messages mm ON mm.id = b.msg_preview_id
           WHERE b.conv IS NOT NULL OR b.chan_id IS NOT NULL
         ), resolved AS (
           SELECT j.*,
@@ -51,15 +67,20 @@ const LIST: &str =
             ) THEN j.known_platform ELSE j.system_id END AS eff_system,
             CASE WHEN j.preview_id IS NOT NULL THEN j.preview_text
               WHEN j.chan_id IS NOT NULL THEN ''
-              ELSE coalesce((SELECT text FROM messages WHERE workspace_id = ?1 AND space = j.conv
-                AND (author = 'me' OR (json_valid(meta) AND json_extract(meta, '$.chan_out.status') = 'sent'))
-                ORDER BY created DESC, id DESC LIMIT 1), '') END AS last_text,
-            CASE WHEN j.preview_id IS NOT NULL
-              THEN CASE j.preview_dir WHEN 'out' THEN 'steve' ELSE 'me' END
-              WHEN j.chan_id IS NOT NULL THEN 'me'
-              ELSE coalesce((SELECT author FROM messages WHERE workspace_id = ?1 AND space = j.conv
-                AND (author = 'me' OR (json_valid(meta) AND json_extract(meta, '$.chan_out.status') = 'sent'))
-                ORDER BY created DESC, id DESC LIMIT 1), 'me') END AS last_author
+              WHEN j.msg_preview_id IS NOT NULL THEN j.msg_text
+              ELSE '' END AS last_text,
+            CASE WHEN j.preview_id IS NOT NULL THEN 'chan'
+              WHEN j.chan_id IS NOT NULL THEN 'none'
+              WHEN j.msg_preview_id IS NOT NULL THEN 'msg'
+              ELSE 'none' END AS preview_kind,
+            j.preview_dir,
+            j.preview_party_id,
+            j.preview_account_id,
+            j.preview_on_behalf,
+            j.preview_persona_id,
+            j.msg_author,
+            j.msg_has_chan,
+            j.msg_chan_party
           FROM resolved j
           LEFT JOIN conversation_preferences p ON p.workspace_id = ?1 AND p.user_id = ?2 AND p.space_id = j.id
         ), filtered AS (
@@ -99,13 +120,36 @@ pub struct Filter<'a> {
     pub offset: i64,
 }
 
+/// Source of the conversation row's latest visible preview message, carrying the stored sender
+/// identifiers so the channel service can resolve platform-agnostic authorship (`me` / `steve` /
+/// `other`) and display name without assuming inbound messages belong to the viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewSource {
+    /// No visible non-purged preview exists (e.g. purged history or unsent drafts only).
+    None,
+    /// Latest visible `chan_messages` row (`direction = 'in'` or `status = 'sent'`).
+    Channel {
+        direction: String,
+        sender_party_id: Option<String>,
+        sender_account_id: Option<String>,
+        on_behalf: String,
+        persona_id: Option<String>,
+    },
+    /// Fallback when a conversation has rows only in `messages` and none in `chan_messages`.
+    ThreadMessage {
+        author: String,
+        has_chan_meta: bool,
+        chan_party_id: Option<String>,
+    },
+}
+
 pub struct Conversation {
     pub id: String,
     pub count: i64,
     pub last: i64,
     pub closed: bool,
     pub text: String,
-    pub author: String,
+    pub preview: PreviewSource,
     pub read_up_to: Option<i64>,
 }
 
@@ -140,23 +184,74 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
     )?;
     let mut rows = Vec::new();
     r.db().query(
-        &format!("{LIST} SELECT id,n,last,closed,coalesce(last_text,''),coalesce(last_author,'me'),read_up_to
-                    FROM filtered ORDER BY last DESC,space ASC LIMIT ?5 OFFSET ?6"),
+        &format!(
+            "{LIST} SELECT id,n,last,closed,coalesce(last_text,''),read_up_to,
+                    preview_kind,preview_dir,preview_party_id,preview_account_id,
+                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_has_chan
+                    FROM filtered ORDER BY last DESC,space ASC LIMIT ?5 OFFSET ?6"
+        ),
         &Values(args.to_vec()),
         &mut |row| {
+            let preview_kind: String = row.get(6)?;
+            let preview = match preview_kind.as_str() {
+                "chan" => PreviewSource::Channel {
+                    direction: row.get::<Option<String>>(7)?.unwrap_or_default(),
+                    sender_party_id: row.get(8)?,
+                    sender_account_id: row.get(9)?,
+                    on_behalf: row
+                        .get::<Option<String>>(10)?
+                        .unwrap_or_else(|| "none".into()),
+                    persona_id: row.get(11)?,
+                },
+                "msg" => PreviewSource::ThreadMessage {
+                    author: row.get::<Option<String>>(12)?.unwrap_or_default(),
+                    has_chan_meta: row.get::<Option<i64>>(14)?.unwrap_or(0) != 0,
+                    chan_party_id: row.get(13)?,
+                },
+                _ => PreviewSource::None,
+            };
             rows.push(Conversation {
                 id: row.get(0)?,
                 count: row.get(1)?,
                 last: row.get(2)?,
                 closed: row.get::<i64>(3)? != 0,
                 text: row.get(4)?,
-                author: row.get(5)?,
-                read_up_to: row.get(6)?,
+                preview,
+                read_up_to: row.get(5)?,
             });
             Ok(())
         },
     )?;
     Ok(Page { total, rows })
+}
+
+/// Whether `account_id` belongs to a personal connection owned by `user` observing `space_id`.
+pub fn is_viewer_space_account(
+    r: &mut impl Read,
+    ws: &str,
+    space_id: &str,
+    user: &str,
+    account_id: &str,
+) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("space_identities", "si")
+            .join_as(
+                JoinType::InnerJoin,
+                "connections",
+                "cn",
+                Expr::col(("cn", "id")).equals(("si", "connection_id")),
+            )
+            .and_where(Expr::col(("si", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("si", "space_id")).eq(space_id))
+            .and_where(Expr::col(("si", "owner_user")).eq(user))
+            .and_where(Expr::col(("cn", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("cn", "account_id")).eq(account_id))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
 }
 
 pub struct OpenSpace {

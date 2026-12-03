@@ -72,6 +72,10 @@ pub use orchestrator::{
     compose_fenced_goal, design_pending, split_goal_trust, supports_inline_untrusted_fences,
 };
 pub use quota::has_quota_reset;
+pub use release::{
+    RELEASE_EXEC_TIMEOUT, RELEASE_OUTPUT_CAP_BYTES, ReleaseExecOutcome, ReleaseExecRequest,
+    ReleaseExecutor, release_execution_policy,
+};
 pub use runtime::{
     AgentRuntime, Answered, Check, DelegatedPermissionSettlement, Flushed, McpEndpoint, ModeState,
     Output, PermissionAction, PermissionAnswer, Prompted, Released, Running, Stop, TurnEnd,
@@ -125,6 +129,8 @@ pub(crate) struct Inner {
     git_gather_timeout_ms: std::sync::atomic::AtomicU64,
     /// Out-of-process JS workflow step executor (`StepRunner` wired by `steve-hub`).
     workflow_executor: OnceLock<Arc<dyn workflow_run::WorkflowStepExecutor>>,
+    /// Node-backed executor for project release steps (`NodeReleaseExecutor` wired by `steve-hub`).
+    release_executor: OnceLock<Arc<dyn release::ReleaseExecutor>>,
     /// Per-run async locks serializing `step_workflow_run` executions for the same `run_id`.
     workflow_run_locks: Mutex<HashMap<String, workflow_run::WorkflowRunLockEntry>>,
     /// Global concurrency cap across simultaneous `step_workflow_run` executions.
@@ -255,6 +261,7 @@ impl Core {
             housekeeping_reclaim_timeout_ms: std::sync::atomic::AtomicU64::new(reclaim_ms),
             git_gather_timeout_ms: std::sync::atomic::AtomicU64::new(git_gather_ms),
             workflow_executor: OnceLock::new(),
+            release_executor: OnceLock::new(),
             workflow_run_locks: Default::default(),
             workflow_step_permits: Arc::new(tokio::sync::Semaphore::new(
                 workflow_run::MAX_CONCURRENT_WORKFLOW_STEPS,

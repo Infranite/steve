@@ -5025,6 +5025,8 @@ async fn reconcile_halves_snapshot_page_limit_for_legacy_200_entry_node() {
                 limits: build::limits(),
                 env: vec![],
                 secrets: vec![],
+                unsandboxed: false,
+                env_mode: ExecEnvMode::Inherit,
             },
         ))
         .await

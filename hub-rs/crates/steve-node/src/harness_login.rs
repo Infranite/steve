@@ -53,8 +53,61 @@ pub(crate) fn place(node: &Path, target: &Path, login: &Login) -> Result<Vec<Str
     Ok(notes)
 }
 
-/// The credential files, linked where the harness reads them; with a store variable the harness
-/// uses them where they are, and links made before go.
+/// Ensures `node` and each relative segment of `rel` exist as real directories (or symlinks to
+/// existing directories) before symlinking a login directory into a session's state dir. Existing
+/// directories and valid symlinks are preserved untouched; regular files or dangling symlinks fail
+/// explicitly instead of being overwritten.
+fn ensure_login_dir(node: &Path, rel: &str) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match fs::symlink_metadata(node) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(node)
+                .map_err(|e| format!("{}: {e}", node.display()))?;
+        }
+        Err(e) => return Err(format!("{}: {e}", node.display())),
+        Ok(m) if m.is_dir() => {}
+        Ok(m) if m.file_type().is_symlink() => {
+            let target = fs::metadata(node)
+                .map_err(|e| format!("{}: symlink target unreadable: {e}", node.display()))?;
+            if !target.is_dir() {
+                return Err(format!("{} is not a directory", node.display()));
+            }
+        }
+        Ok(_) => return Err(format!("{} is not a directory", node.display())),
+    }
+
+    let mut cur = node.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                private_dir(&cur)?;
+                tracing::info!(
+                    path = %cur.display(),
+                    "harness state: created missing login directory"
+                );
+            }
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                let target = fs::metadata(&cur)
+                    .map_err(|e| format!("{}: symlink target unreadable: {e}", cur.display()))?;
+                if !target.is_dir() {
+                    return Err(format!("{} is not a directory", cur.display()));
+                }
+            }
+            Ok(_) => return Err(format!("{} is not a directory", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+/// The credential files and directories, linked where the harness reads them; with a store variable
+/// the harness uses them where they are, and links made before go.
 fn link_files(
     node: &Path,
     target: &Path,
@@ -63,20 +116,47 @@ fn link_files(
 ) -> Result<(), String> {
     let before = made(target);
     let mut now = Made::default();
-    let links: Vec<&String> = if login.store_env.is_empty() {
-        login.files.iter().collect()
+    let links: Vec<(&str, bool)> = if login.store_env.is_empty() {
+        let mut out: Vec<(&str, bool)> = Vec::new();
+        for rel in &login.files {
+            if !Login::plain(rel) {
+                return Err(format!("{rel}: not a plain relative path"));
+            }
+            if !out.iter().any(|(existing, _)| *existing == rel.as_str()) {
+                out.push((rel.as_str(), false));
+            }
+        }
+        for rel in &login.dirs {
+            if !Login::plain(rel) {
+                return Err(format!("{rel}: not a plain relative path"));
+            }
+            if let Some((_, existing_is_dir)) =
+                out.iter().find(|(existing, _)| *existing == rel.as_str())
+            {
+                if !existing_is_dir {
+                    return Err(format!(
+                        "{rel}: declared in both login.files and login.dirs"
+                    ));
+                }
+                continue;
+            }
+            out.push((rel.as_str(), true));
+        }
+        out
     } else {
         vec![]
     };
-    for rel in &links {
-        if !Login::plain(rel) {
-            return Err(format!("{rel}: not a plain relative path"));
-        }
-    }
-    for rel in before.links.iter().filter(|r| !links.contains(r)) {
+    for rel in before
+        .links
+        .iter()
+        .filter(|r| !links.iter().any(|(rel, _)| *rel == r.as_str()))
+    {
         remove_link(target, rel)?;
     }
-    for rel in links {
+    for (rel, is_dir) in links {
+        if is_dir {
+            ensure_login_dir(node, rel)?;
+        }
         let src = node.join(rel);
         let dst = step_dirs(target, rel)?;
         match fs::symlink_metadata(&dst) {
@@ -84,7 +164,7 @@ fn link_files(
             Err(e) => return Err(format!("{}: {e}", dst.display())),
             Ok(m) if m.file_type().is_symlink() => {
                 if fs::read_link(&dst).is_ok_and(|to| to == src) {
-                    now.links.push(rel.clone());
+                    now.links.push(rel.to_string());
                     continue;
                 }
                 // a link elsewhere is replaced, never followed
@@ -98,7 +178,7 @@ fn link_files(
             }
         }
         std::os::unix::fs::symlink(&src, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        now.links.push(rel.clone());
+        now.links.push(rel.to_string());
     }
     if now != before {
         if now == Made::default() {
@@ -720,5 +800,106 @@ mod tests {
             owner_after["env"]["ANTHROPIC_BASE_URL"],
             "https://gw.example.test"
         );
+    }
+
+    #[test]
+    fn login_dirs_are_created_on_node_before_symlinking_so_refresh_succeeds() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let (node, svc) = (d.path().join("node"), d.path().join("svc"));
+        fs::create_dir_all(node.join("credentials")).unwrap();
+        fs::create_dir_all(&svc).unwrap();
+        // 1. Fresh machine after `kimi login`: credentials/kimi-code.json exists, oauth/ does not.
+        fs::write(
+            node.join("credentials/kimi-code.json"),
+            r#"{"access_token":"old","refresh_token":"r1"}"#,
+        )
+        .unwrap();
+        let kimi_login = login("kimi-code");
+        place(&node, &svc, &kimi_login).unwrap();
+
+        let oauth_node = node.join("oauth");
+        let oauth_meta = fs::symlink_metadata(&oauth_node).unwrap();
+        assert!(oauth_meta.is_dir());
+        assert!(!oauth_meta.file_type().is_symlink());
+        assert_eq!(oauth_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_link(svc.join("oauth")).unwrap(), oauth_node);
+        assert_eq!(
+            fs::read_link(svc.join("credentials")).unwrap(),
+            node.join("credentials")
+        );
+
+        // Kimi's `mkdir(oauth, { recursive: true })` and proper-lockfile lock + atomic rename land on node.
+        fs::create_dir_all(svc.join("oauth")).unwrap();
+        let lock_target = svc.join("oauth/kimi-code");
+        fs::write(&lock_target, "").unwrap();
+        fs::create_dir(svc.join("oauth/kimi-code.lock")).unwrap();
+        let tmp_creds = svc.join("credentials/kimi-code.json.tmp.1.abcd");
+        fs::write(&tmp_creds, r#"{"access_token":"new","refresh_token":"r2"}"#).unwrap();
+        fs::rename(&tmp_creds, svc.join("credentials/kimi-code.json")).unwrap();
+        fs::remove_dir(svc.join("oauth/kimi-code.lock")).unwrap();
+        assert!(node.join("oauth/kimi-code").is_file());
+        assert_eq!(
+            fs::read_to_string(node.join("credentials/kimi-code.json")).unwrap(),
+            r#"{"access_token":"new","refresh_token":"r2"}"#
+        );
+
+        // 2. Completely clean machine where even `node` does not exist yet.
+        let (clean_node, clean_svc) = (d.path().join("clean-node"), d.path().join("clean-svc"));
+        fs::create_dir_all(&clean_svc).unwrap();
+        place(&clean_node, &clean_svc, &kimi_login).unwrap();
+        assert!(clean_node.is_dir());
+        assert!(clean_node.join("credentials").is_dir());
+        assert!(clean_node.join("oauth").is_dir());
+        assert!(clean_svc.join("credentials").is_dir());
+        assert!(clean_svc.join("oauth").is_dir());
+
+        // 3. Idempotent on repeated calls and preserves existing directory contents.
+        place(&node, &svc, &kimi_login).unwrap();
+        assert!(node.join("oauth/kimi-code").is_file());
+
+        // 4. Operator symlink for `node/oauth` pointing to an existing directory is accepted.
+        let (op_node, op_svc) = (d.path().join("op-node"), d.path().join("op-svc"));
+        let ext_oauth = d.path().join("ext-oauth");
+        fs::create_dir_all(op_node.join("credentials")).unwrap();
+        fs::create_dir_all(&ext_oauth).unwrap();
+        fs::create_dir_all(&op_svc).unwrap();
+        std::os::unix::fs::symlink(&ext_oauth, op_node.join("oauth")).unwrap();
+        place(&op_node, &op_svc, &kimi_login).unwrap();
+        assert_eq!(
+            fs::read_link(op_svc.join("oauth")).unwrap(),
+            op_node.join("oauth")
+        );
+
+        // 5. Regular file at `node/oauth` or files/dirs overlap fails explicitly without clobbering.
+        let (bad_node, bad_svc) = (d.path().join("bad-node"), d.path().join("bad-svc"));
+        fs::create_dir_all(bad_node.join("credentials")).unwrap();
+        fs::create_dir_all(&bad_svc).unwrap();
+        fs::write(bad_node.join("oauth"), "not-a-dir").unwrap();
+        let err = place(&bad_node, &bad_svc, &kimi_login).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+        assert_eq!(
+            fs::read_to_string(bad_node.join("oauth")).unwrap(),
+            "not-a-dir"
+        );
+
+        let overlap = Login {
+            files: vec!["credentials".into()],
+            dirs: vec!["credentials".into()],
+            ..Default::default()
+        };
+        let err = place(&node, &svc, &overlap).unwrap_err();
+        assert!(err.contains("both login.files and login.dirs"), "{err}");
+
+        // 6. Removing an entry from `login.dirs` removes only the session symlink, keeping `node/oauth`.
+        let reduced = Login {
+            dirs: vec!["credentials".into()],
+            ..Default::default()
+        };
+        place(&node, &svc, &reduced).unwrap();
+        assert!(fs::symlink_metadata(svc.join("oauth")).is_err());
+        assert!(node.join("oauth").is_dir());
+        assert!(node.join("oauth/kimi-code").is_file());
     }
 }

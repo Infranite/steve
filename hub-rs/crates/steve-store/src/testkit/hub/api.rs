@@ -287,6 +287,34 @@ pub fn seed_member_session(
     Ok(user_id)
 }
 
+/// Seeds a user row with an explicit `id`, `users.role`, `workspace_members.role`, and session
+/// cookie token (used to test service principals `svc:*` and workspace-only owners).
+#[allow(clippy::too_many_arguments)]
+pub fn seed_principal_session(
+    store: &crate::Store,
+    user_id: &str,
+    sub: &str,
+    name: &str,
+    user_role: &str,
+    ws: &str,
+    ws_role: &str,
+    token: &str,
+) -> Result<()> {
+    store.write(|tx| -> Result<()> {
+        tx.conn.execute(
+            "INSERT INTO users (id, workspace_id, subject, name, role, created) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            rusqlite::params![user_id, ws, sub, name, user_role],
+        )?;
+        tx.conn.execute(
+            "INSERT INTO workspace_members (workspace_id, user_id, role, created) VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![ws, user_id, ws_role],
+        )?;
+        Ok(())
+    })?;
+    store.auth_sessions().create(user_id, token, 3_600_000)?;
+    Ok(())
+}
+
 /// Seeds a paused (non-closed) item assigned to `bot_id` in `ws` for bot-deletion boundary tests.
 pub fn seed_bot_item(store: &crate::Store, ws: &str, id: &str, bot_id: &str) -> Result<()> {
     store.write(|tx| -> Result<()> {

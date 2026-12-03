@@ -79,6 +79,8 @@ pub struct CoreConfig {
     pub housekeeping_reclaim_timeout: Duration,
     /// Timeout for read-only Node git fact gatherings (`git_before` / `git_gather`).
     pub git_gather_timeout: Duration,
+    /// Hard wall-clock deadline enforced by the Node when executing a project release step.
+    pub release_timeout: Duration,
 }
 
 /// The GitHub CLI: `STEVE_GH`, else the first of the usual places that exists, else `gh` on `PATH`.
@@ -135,6 +137,7 @@ impl CoreConfig {
             housekeeping_inspect_timeout: HOUSEKEEPING_INSPECT_TIMEOUT,
             housekeeping_reclaim_timeout: HOUSEKEEPING_RECLAIM_TIMEOUT,
             git_gather_timeout: GIT_GATHER_TIMEOUT,
+            release_timeout: crate::release::RELEASE_EXEC_TIMEOUT,
         }
     }
 

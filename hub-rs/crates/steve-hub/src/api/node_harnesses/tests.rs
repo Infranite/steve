@@ -485,7 +485,7 @@ async fn timeout_and_cancellation_release_the_refresh_slot() {
         tokio::spawn(async move { inv.refresh(&t, true).await })
     };
     node.entered.notified().await;
-    tokio::time::advance(PROBE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::advance(LOCAL_PROBE_TIMEOUT + Duration::from_secs(1)).await;
     a.await.unwrap();
     let r = inv.view(&t).await;
     assert_eq!(r.state, NodeHarnessReportState::Failed);
@@ -853,4 +853,155 @@ async fn http_install_routes_to_remote_node_and_enforces_owner_and_builtin_contr
 
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_fresh_read_joining_timed_out_remote_probe_does_not_double_wait() {
+    let inv = Arc::new(Inventory::new(Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    ))));
+    let fake = FakeNode::new("n_remote");
+    fake.set_harnesses(vec![cap("1", "remote/model")]);
+    let node = setup_node::Delayed::new(fake.clone());
+    let t = Arc::new(Target {
+        id: "n_remote".into(),
+        node: Some(node.clone()),
+        remote: None,
+        generation: Some(1),
+        upgrade_only: false,
+    });
+    // Populate an initial valid cached observation.
+    let ok = inv.refresh(&t, true).await;
+    assert_eq!(ok.state, NodeHarnessReportState::Reported);
+    assert!(!ok.stale);
+
+    // Simulate a reconnect to generation 2 whose link now hangs: `refresh` preserves `old`
+    // (gen 1's `checked_at` and harnesses) while invalidating the stale gen-1 entry and starting
+    // a gen-2 probe. Both the background fresh=false and manual fresh=true callers join it.
+    let t2 = Arc::new(Target {
+        id: "n_remote".into(),
+        node: Some(node.clone()),
+        remote: None,
+        generation: Some(2),
+        upgrade_only: false,
+    });
+    let probes_before = node.probe_calls.load(std::sync::atomic::Ordering::SeqCst);
+    node.arm();
+    let bg = {
+        let (inv, t) = (inv.clone(), t2.clone());
+        tokio::spawn(async move { inv.refresh(&t, false).await })
+    };
+    node.entered.notified().await;
+    // Re-arm so any accidental second probe would also block for a full REMOTE_PROBE_TIMEOUT.
+    node.arm();
+    let manual = {
+        let (inv, t) = (inv.clone(), t2.clone());
+        tokio::spawn(async move { inv.refresh(&t, true).await })
+    };
+    tokio::task::yield_now().await;
+
+    // Advancing past ONE REMOTE_PROBE_TIMEOUT (10 s) must settle BOTH requests without a 2nd wait.
+    let wait_started = tokio::time::Instant::now();
+    tokio::time::advance(REMOTE_PROBE_TIMEOUT + Duration::from_secs(1)).await;
+    let (bg_report, manual_report) = tokio::join!(bg, manual);
+    assert!(
+        wait_started.elapsed() < REMOTE_PROBE_TIMEOUT * 2,
+        "manual fresh=1 must not wait a second probe timeout (elapsed {:?})",
+        wait_started.elapsed()
+    );
+    assert_eq!(
+        node.probe_calls.load(std::sync::atomic::Ordering::SeqCst) - probes_before,
+        1,
+        "joining a timed-out probe must issue exactly one probe"
+    );
+    let bg_report = bg_report.unwrap();
+    let manual_report = manual_report.unwrap();
+    assert_eq!(bg_report.state, NodeHarnessReportState::Failed);
+    assert_eq!(manual_report.state, NodeHarnessReportState::Failed);
+    assert!(manual_report.stale);
+    assert_eq!(manual_report.checked_at, ok.checked_at);
+    assert!(
+        manual_report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("timed out")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_generation_expired_ttl_manual_fresh_joining_timed_out_probe_does_not_double_wait() {
+    let inv = Arc::new(Inventory::new(Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    ))));
+    let fake = FakeNode::new("n_remote_ttl");
+    fake.set_harnesses(vec![cap("1", "remote/model")]);
+    let node = setup_node::Delayed::new(fake.clone());
+    let t = Arc::new(Target {
+        id: "n_remote_ttl".into(),
+        node: Some(node.clone()),
+        remote: None,
+        generation: Some(1),
+        upgrade_only: false,
+    });
+    // Populate an initial valid cached observation on generation 1.
+    let ok = inv.refresh(&t, true).await;
+    assert_eq!(ok.state, NodeHarnessReportState::Reported);
+    assert!(!ok.stale);
+
+    // Expire the 60 s TTL while remaining inside the 300 s stale grace window on the SAME
+    // connection generation.
+    tokio::time::advance(MAX_AGE + Duration::from_secs(1)).await;
+    assert!(
+        inv.cache
+            .peek(&t.id)
+            .await
+            .is_some_and(|(_, current)| !current),
+        "entry must be retained as expired (current == false) in stale grace window"
+    );
+
+    // Background automatic refresh (fresh=false) starts probing the now-hanging link.
+    let probes_before = node.probe_calls.load(std::sync::atomic::Ordering::SeqCst);
+    node.arm();
+    let bg = {
+        let (inv, t) = (inv.clone(), t.clone());
+        tokio::spawn(async move { inv.refresh(&t, false).await })
+    };
+    node.entered.notified().await;
+    // Re-arm so if manual fresh=1 mistakenly invalidated the tag version and kicked off a second
+    // probe after bg timed out, the second probe would also hang for another REMOTE_PROBE_TIMEOUT.
+    node.arm();
+    let manual = {
+        let (inv, t) = (inv.clone(), t.clone());
+        tokio::spawn(async move { inv.refresh(&t, true).await })
+    };
+    tokio::task::yield_now().await;
+
+    let wait_started = tokio::time::Instant::now();
+    tokio::time::advance(REMOTE_PROBE_TIMEOUT + Duration::from_secs(1)).await;
+    let (bg_report, manual_report) = tokio::join!(bg, manual);
+    assert!(
+        wait_started.elapsed() < REMOTE_PROBE_TIMEOUT * 2,
+        "manual fresh=1 after same-gen TTL expiry waited a second timeout ({:?})",
+        wait_started.elapsed()
+    );
+    assert_eq!(
+        node.probe_calls.load(std::sync::atomic::Ordering::SeqCst) - probes_before,
+        1,
+        "same-gen expired-TTL manual fresh=1 must join the single timed-out probe"
+    );
+    let bg_report = bg_report.unwrap();
+    let manual_report = manual_report.unwrap();
+    assert_eq!(bg_report.state, NodeHarnessReportState::Failed);
+    assert_eq!(manual_report.state, NodeHarnessReportState::Failed);
+    assert!(manual_report.stale);
+    assert_eq!(manual_report.checked_at, ok.checked_at);
+    assert_eq!(manual_report.harnesses, ok.harnesses);
+    assert!(
+        manual_report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("timed out")
+    );
 }

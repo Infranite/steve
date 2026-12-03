@@ -31,7 +31,7 @@ impl steve_core::workspace::NodeHousekeeping for HubHousekeeping {
     }
 }
 
-install! { install(reg, cx) [core_cfg, db, fleet, gateway, harnesses, host, node_host, routed, workspaces] => [core, db, fleet, harnesses, host, node_host, routed, workspaces] {
+install! { install(reg, cx) [core_cfg, db, fleet, gateway, harnesses, host, node_host, routed, secrets, workspaces] => [core, db, fleet, harnesses, host, node_host, routed, secrets, workspaces] {
     let core = steve_core::Core::new(
         steve_core::repo::Db::new(db.clone()),
         routed.clone(),
@@ -66,5 +66,9 @@ install! { install(reg, cx) [core_cfg, db, fleet, gateway, harnesses, host, node
     }
     if node_host.is_some() {
         core.set_housekeeping(Arc::new(HubHousekeeping(workspaces.clone())));
+        core.set_release_executor(release_exec::NodeReleaseExecutor::new(
+            workspaces.clone(),
+            secrets.clone(),
+        ));
     }
 }}

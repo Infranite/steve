@@ -972,26 +972,53 @@ async fn an_item_keeps_exactly_one_category(e: &Env) {
 /// is refused, never swapped for another; a browser write without it (a page loaded before) is refused
 /// with "refresh"; a script without the header keeps the cookie's workspace.
 async fn workspace_is_named_never_guessed(e: &Env) {
-    let send = |method: &'static str, headers: Vec<(&'static str, String)>| {
+    let send_get = |headers: Vec<(&'static str, String)>| {
         let http = e.http.clone();
-        let path = if method == "GET" {
-            "/api/me"
-        } else {
-            "/api/tags"
-        };
-        let (url, cookie) = (format!("{}{path}", e.base), e.cookie.clone());
+        let (url, cookie) = (format!("{}/api/me", e.base), e.cookie.clone());
         async move {
-            let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-            let mut r = http.request(m, url).header("cookie", cookie);
-            if method == "POST" {
-                r = r.json(&json!({"name": format!("t{}", rand_suffix()), "cat": "topic", "description": "测试"}));
-            }
+            let mut r = http.get(url).header("cookie", cookie);
             for (k, v) in headers {
                 r = r.header(k, v);
             }
             let res = r.send().await.expect("request");
             let s = res.status().as_u16();
             (s, res.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let send_post = |headers: Vec<(&'static str, String)>, name: &str| {
+        let http = e.http.clone();
+        let (url, cookie) = (format!("{}/api/tags", e.base), e.cookie.clone());
+        let body = json!({"name": name, "cat": "topic", "description": "测试"});
+        async move {
+            let mut r = http.post(url).header("cookie", cookie).json(&body);
+            for (k, v) in headers {
+                r = r.header(k, v);
+            }
+            let res = r.send().await.expect("request");
+            let s = res.status().as_u16();
+            (s, res.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let tag_names = |ws: String| {
+        let http = e.http.clone();
+        let (url, cookie) = (format!("{}/api/tags", e.base), e.cookie.clone());
+        async move {
+            let res = http
+                .get(url)
+                .header("cookie", cookie)
+                .header("x-steve-ws", ws)
+                .send()
+                .await
+                .expect("request");
+            let s = res.status().as_u16();
+            let v = res.json::<Value>().await.unwrap_or(Value::Null);
+            assert_eq!(s, 200, "{v}");
+            v["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
         }
     };
     let (_, me) = e.call("GET", "/api/me", None).await;
@@ -1001,33 +1028,36 @@ async fn workspace_is_named_never_guessed(e: &Env) {
         .unwrap_or("default")
         .to_string();
     // named and a member: fine, read or write
-    let (s, v) = send("GET", vec![("x-steve-ws", ws.clone())]).await;
+    let (s, v) = send_get(vec![("x-steve-ws", ws.clone())]).await;
     assert_eq!(s, 200, "{v}");
-    let (s, v) = send(
-        "POST",
+    let (s, v) = send_post(
         vec![
             ("x-steve-ws", ws.clone()),
             ("sec-fetch-site", "same-origin".into()),
         ],
+        "ws-named",
     )
     .await;
-    assert_eq!(s, 200, "{v}");
+    assert_eq!((s, v["name"].as_str()), (200, Some("ws-named")), "{v}");
     // a workspace that is not theirs: refused, not another one
-    let (s, v) = send("GET", vec![("x-steve-ws", "ws_ffffffffffffffff".into())]).await;
+    let (s, v) = send_get(vec![("x-steve-ws", "ws_ffffffffffffffff".into())]).await;
     assert_eq!(
         (s, v["error"].as_str()),
         (409, Some("这个页面所在的空间已经不可用了，请刷新页面")),
         "{v}"
     );
-    // a browser page that doesn't say: may read, may not write
-    let (s, _) = send("GET", vec![("sec-fetch-site", "same-origin".into())]).await;
+    // a browser page that doesn't say: may read, may not write, and never persists on 409
+    let (s, _) = send_get(vec![("sec-fetch-site", "same-origin".into())]).await;
     assert_eq!(s, 200);
-    let (s, v) = send("POST", vec![("sec-fetch-site", "same-origin".into())]).await;
+    let (s, v) = send_post(vec![("sec-fetch-site", "same-origin".into())], "ws-refused").await;
     assert_eq!(
         (s, v["error"].as_str()),
         (409, Some("页面需要刷新后才能继续操作")),
         "{v}"
     );
+    let names = tag_names(ws.clone()).await;
+    assert!(names.iter().any(|n| n == "ws-named"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "ws-refused"), "{names:?}");
     // what can't send a header (an EventSource, an <img>) names it as ?ws=, under the same rule
     let (s, _) = e.call("GET", &format!("/api/me?ws={ws}"), None).await;
     assert_eq!(s, 200);
@@ -1038,19 +1068,202 @@ async fn workspace_is_named_never_guessed(e: &Env) {
         "{v}"
     );
     // a script (no Fetch Metadata) keeps the cookie's workspace
-    let (s, v) = send("POST", vec![]).await;
-    assert_eq!(s, 200, "{v}");
+    let (s, v) = send_post(vec![], "ws-script").await;
+    assert_eq!((s, v["name"].as_str()), (200, Some("ws-script")), "{v}");
+    // reusing the 409-refused tag name from a script succeeds (proving 409 did not write)
+    let (s, v) = send_post(vec![], "ws-refused").await;
+    assert_eq!((s, v["name"].as_str()), (200, Some("ws-refused")), "{v}");
+    // duplicate names within the workspace still return 400
+    let (s, v) = send_post(vec![], "ws-script").await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("已有同名标签")), "{v}");
+    let names = tag_names(ws).await;
+    for expected in ["ws-named", "ws-script", "ws-refused"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing `{expected}` in {names:?}"
+        );
+    }
 }
 
-fn rand_suffix() -> String {
-    format!(
-        "{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            % 1_000_000
-    )
+#[tokio::test]
+async fn browser_write_without_workspace_never_persists_tag() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let _one = ONE.lock().await;
+    steve_modules::net::forbid_in_this_process();
+    let home = tempfile::tempdir().expect("tmp");
+    let h = home.path().to_path_buf();
+    let mut vars: HashMap<String, String> = HashMap::new();
+    for (k, v) in [
+        ("HOME", h.display().to_string()),
+        ("STEVE_HOME", h.join("steve").display().to_string()),
+        ("STEVE_PORT", "18702".into()),
+        ("STEVE_HOST", "127.0.0.1".into()),
+        ("STEVE_PUBLIC_URL", "http://127.0.0.1:18702".into()),
+        ("STEVE_DEV_LOGIN", "1".into()),
+        ("STEVE_REPO", "/nonexistent".into()),
+        ("STEVE_VAULT_KEYSTORE", "file".into()),
+        ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+        ("STEVE_NO_RESUME", "1".into()),
+        ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+        ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+        ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+        ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+    ] {
+        vars.insert(k.into(), v);
+    }
+    let vars = Arc::new(vars);
+    let get = {
+        let vars = vars.clone();
+        move |k: &str| vars.get(k).cloned()
+    };
+    let cfg = Arc::new(Config::from_vars(&get).expect("config"));
+    for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+        std::fs::create_dir_all(d).expect("dirs");
+    }
+    let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    )));
+    let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
+    let st = AppState::new(cfg.clone(), w.backend, w.domain, bus).with_modules(w.modules);
+    steve_hub::app::boot(&st).await.expect("boot");
+    let app = steve_hub::app::app(st.clone(), w.auth, w.mcp, w.module_routes, w.root_routes);
+
+    let peer = SocketAddr::from(([127, 0, 0, 1], 18702));
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/auth/dev")
+                .header("host", "127.0.0.1:18702")
+                .extension(axum::extract::ConnectInfo(peer))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("steve_session="))
+        .map(|c| c.split(';').next().unwrap_or_default().to_string())
+        .expect("session cookie");
+
+    let send = |method: &'static str,
+                path: &'static str,
+                headers: Vec<(&'static str, String)>,
+                body: Option<Value>| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1:18702")
+                .header("cookie", &cookie)
+                .extension(axum::extract::ConnectInfo(peer));
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let body = match body {
+                Some(v) => {
+                    req = req.header("content-type", "application/json");
+                    Body::from(v.to_string())
+                }
+                None => Body::empty(),
+            };
+            let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+            let status = res.status().as_u16();
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())),
+            )
+        }
+    };
+
+    let (s, me) = send("GET", "/api/me", vec![], None).await;
+    assert_eq!(s, 200, "{me}");
+    let ws = me["workspace"]["id"]
+        .as_str()
+        .or_else(|| me["ws"].as_str())
+        .unwrap_or("default")
+        .to_string();
+
+    for i in 0..20 {
+        let refused_name = format!("ws-refused-{i}");
+        let (s, v) = send(
+            "POST",
+            "/api/tags",
+            vec![("sec-fetch-site", "same-origin".into())],
+            Some(json!({"name": &refused_name, "cat": "topic", "description": "测试"})),
+        )
+        .await;
+        assert_eq!(
+            (s, v["error"].as_str()),
+            (409, Some("页面需要刷新后才能继续操作")),
+            "iter {i}: {v}"
+        );
+
+        let (s, v) = send(
+            "POST",
+            "/api/tags",
+            vec![],
+            Some(json!({"name": &refused_name, "cat": "topic", "description": "测试"})),
+        )
+        .await;
+        assert_eq!(
+            (s, v["name"].as_str()),
+            (200, Some(refused_name.as_str())),
+            "iter {i}: {v}"
+        );
+
+        let named_name = format!("ws-named-{i}");
+        let (s, v) = send(
+            "POST",
+            "/api/tags",
+            vec![
+                ("x-steve-ws", ws.clone()),
+                ("sec-fetch-site", "same-origin".into()),
+            ],
+            Some(json!({"name": &named_name, "cat": "topic", "description": "测试"})),
+        )
+        .await;
+        assert_eq!(
+            (s, v["name"].as_str()),
+            (200, Some(named_name.as_str())),
+            "iter {i}: {v}"
+        );
+    }
+
+    let (s, v) = send("GET", "/api/tags", vec![("x-steve-ws", ws)], None).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<String> = v["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    for i in 0..20 {
+        for expected in [format!("ws-refused-{i}"), format!("ws-named-{i}")] {
+            assert!(
+                names.iter().any(|n| n == &expected),
+                "missing `{expected}` in {names:?}"
+            );
+        }
+    }
+
+    drop(app);
+    st.shutdown().await;
+    drop(st);
+    drop(home);
+    drop(_one);
 }
 
 #[tokio::test(flavor = "multi_thread")]

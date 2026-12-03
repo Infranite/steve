@@ -5028,6 +5028,790 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
         .expect("messages-only space listed");
     assert_eq!(only_row["last_text"], "安全可见的用户消息");
     assert_eq!(only_row["last_author"], "me");
+    assert_eq!(only_row["last_sender_name"], Value::Null);
+}
+
+#[tokio::test]
+async fn conversation_list_attributes_real_last_sender_across_owner_others_bots_and_steve() {
+    let h = setup(false).await;
+    // Seed a group observed on the owner's personal account (`h.me`), with another member and an
+    // alert bot.
+    h.fake.space(
+        "C_LAST_SENDER",
+        "告警与运维群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "我本人"), ("ulilei", "李雷")],
+    );
+    let fetch_row = |viewer: &Viewer, space_id: &str| {
+        conversations::list_page(
+            h.env.store(),
+            WS,
+            viewer,
+            &conversations::ListQuery::default(),
+            h.ch.now(),
+        )
+        .unwrap()
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .expect("conversation row")
+    };
+
+    // 1. Another group member sends a message -> `last_author = "other"` with readable name.
+    let mut from_lilei = FakeChannel::message("C_LAST_SENDER", "ls_1", "ulilei", "部署完成了");
+    from_lilei.sender.display_name = Some("李雷".into());
+    from_lilei.created = 1_000;
+    let in1 = h.ch.on_message(WS, &h.me, from_lilei).await.unwrap();
+    let sid = in1.space_id.clone();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "部署完成了");
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "李雷");
+
+    // 2. An alert bot sends a message -> `last_author = "other"` with bot display name (never `me`).
+    let mut from_alert =
+        FakeChannel::message("C_LAST_SENDER", "ls_2", "cli_alertbot01", "[P1] CPU > 95%");
+    from_alert.sender.display_name = Some("告警机器人".into());
+    from_alert.sender.is_bot = true;
+    from_alert.created = 2_000;
+    h.ch.on_message(WS, &h.me, from_alert).await.unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "[P1] CPU > 95%");
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "告警机器人");
+
+    // 3. A sender without an explicit display_name -> `last_author = "other"`, `last_sender_name = null`.
+    let mut from_unnamed = FakeChannel::message(
+        "C_LAST_SENDER",
+        "ls_3",
+        "ou_0123456789abcdef",
+        "匿名机器人推送",
+    );
+    from_unnamed.sender.display_name = None;
+    from_unnamed.sender.is_bot = true;
+    from_unnamed.created = 3_000;
+    h.ch.on_message(WS, &h.me, from_unnamed).await.unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "匿名机器人推送");
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // 4. The owner sends a message -> `last_author = "me"`, `last_sender_name = null` for owner,
+    //    and `last_author = "other"` for another workspace member viewing the same space.
+    let mut from_me = FakeChannel::message("C_LAST_SENDER", "ls_4", "upx", "我来看下");
+    from_me.sender.display_name = Some("主人".into());
+    from_me.created = 4_000;
+    h.ch.on_message(WS, &h.me, from_me).await.unwrap();
+    let owner_row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(owner_row["last_text"], "我来看下");
+    assert_eq!(owner_row["last_author"], "me");
+    assert_eq!(owner_row["last_sender_name"], Value::Null);
+
+    let other_user = "usr_teammate";
+    seed::people::seed_member_user(h.env.store(), WS, other_user, "同事").unwrap();
+    let other_row = fetch_row(&Viewer::bare(WS, other_user), &sid);
+    assert_eq!(other_row["last_text"], "我来看下");
+    assert_eq!(other_row["last_author"], "other");
+    assert_eq!(other_row["last_sender_name"], "Dev");
+
+    // 5. Steve sends a proxy reply (`on_behalf = 'proxy'`) -> `last_author = "steve"`,
+    //    `last_sender_name = null` (never attributed to `me` or leaking owner's name as persona).
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::outbound::insert(
+                w,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: "cm_proxy_sent",
+                    ws: WS,
+                    space: &sid,
+                    thread: None,
+                    reply_to: None,
+                    account: None,
+                    persona: None,
+                    on_behalf: "proxy",
+                    text: Some("已代发确认"),
+                    status: "sent",
+                    created: 5_000,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "已代发确认");
+    assert_eq!(row["last_author"], "steve");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // 6. Steve sends via a named bot persona (`on_behalf = 'persona'`) -> `last_author = "steve"`
+    //    with the persona's readable name.
+    h.env
+        .store()
+        .write(|w| {
+            let p = steve_store::channel_personas::create(
+                w,
+                &steve_store::channel_personas::NewPersona {
+                    workspace: WS,
+                    name: "值班小运",
+                    bot: "steve",
+                    intro: "值班运维助手",
+                    soul: "",
+                    reveal: steve_store::channel_personas::Reveal::default(),
+                    signature: "",
+                    is_default: false,
+                    now: 5_500,
+                },
+            )?;
+            steve_store::channel_message_repo::outbound::insert(
+                w,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: "cm_persona_sent",
+                    ws: WS,
+                    space: &sid,
+                    thread: None,
+                    reply_to: None,
+                    account: None,
+                    persona: Some(&p.id),
+                    on_behalf: "persona",
+                    text: Some("已完成自动巡检"),
+                    status: "sent",
+                    created: 6_000,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_text"], "已完成自动巡检");
+    assert_eq!(row["last_author"], "steve");
+    assert_eq!(row["last_sender_name"], "值班小运");
+}
+
+#[tokio::test]
+async fn conversation_list_last_sender_uses_only_explicit_display_names_and_enforces_visibility() {
+    use steve_store::account_rows::NewAccount;
+    use steve_store::base::Visibility;
+    use steve_store::channel_message_repo::ingress::{self, NewInbound};
+    use steve_store::channel_message_repo::outbound;
+    use steve_store::{NewParty, PartyPatch};
+
+    let h = setup(false).await;
+    h.fake.space(
+        "C_GUARD_SENDER",
+        "发送人边界校验群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "我本人")],
+    );
+    let mut seed_in = FakeChannel::message("C_GUARD_SENDER", "gd_0", "upx", "初始化");
+    seed_in.created = 1_000;
+    let sid = h.ch.on_message(WS, &h.me, seed_in).await.unwrap().space_id;
+
+    let fetch_row = |viewer: &Viewer, space_id: &str| {
+        conversations::list_page(
+            h.env.store(),
+            WS,
+            viewer,
+            &conversations::ListQuery::default(),
+            h.ch.now(),
+        )
+        .unwrap()
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .expect("conversation row")
+    };
+    let push_inbound =
+        |ext_id: &str, acc_id: Option<&str>, party_id: Option<&str>, text: &str, created: i64| {
+            h.env
+                .store()
+                .write(|w| {
+                    ingress::insert(
+                        w,
+                        &NewInbound {
+                            ws: WS,
+                            space_id: &sid,
+                            external_id: ext_id,
+                            thread_key: None,
+                            reply_to: None,
+                            sender_account_id: acc_id,
+                            sender_party_id: party_id,
+                            text,
+                            attachments: &json!([]),
+                            mentions: &json!([]),
+                            created,
+                            content_key: None,
+                            fallback_from: None,
+                            history: None,
+                            seen_by: 0,
+                        },
+                    )?;
+                    Ok::<_, steve_store::StoreError>(())
+                })
+                .unwrap();
+        };
+
+    // ── Provenance: missing explicit display_name -> other + null regardless of handle shape;
+    //    explicit party.name or plugin-reported accounts.display_name is returned without shape guessing ──
+    let (
+        acc_plain_unnamed,
+        pty_plain_unnamed,
+        acc_num_unnamed,
+        pty_num_unnamed,
+        acc_qual_unnamed,
+        pty_qual_unnamed,
+        acc_plugin_named,
+        pty_plugin_named,
+        acc_explicit_id_name,
+        pty_explicit_id_name,
+    ) = h
+        .env
+        .store()
+        .write(|w| {
+            // Plain non-ID-looking raw handle with no display_name -> still null.
+            let pp = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "plain_raw_handle", ME))?;
+            let ap = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: pp.id.clone(),
+                    kind: "person".into(),
+                    handle: "plain_raw_handle".into(),
+                    handle_display: "plain_raw_handle".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            // Numeric raw handle with no display_name -> null.
+            let pn = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "7123456789012345678", ME))?;
+            let an = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: pn.id.clone(),
+                    kind: "person".into(),
+                    handle: "7123456789012345678".into(),
+                    handle_display: "7123456789012345678".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            // Qualified handle tail copied into party.name with no display_name -> null.
+            let pq = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "opaque77", ME))?;
+            let aq = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: pq.id.clone(),
+                    kind: "person".into(),
+                    handle: "lark-1:id:opaque77".into(),
+                    handle_display: "lark-1:id:opaque77".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            // Placeholder party.name equals handle, but plugin explicitly reported accounts.display_name -> returned.
+            let pe = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "raw_handle_enriched", ME))?;
+            let ae = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: pe.id.clone(),
+                    kind: "person".into(),
+                    handle: "raw_handle_enriched".into(),
+                    handle_display: "raw_handle_enriched".into(),
+                    display_name: "王五".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            // Explicit party display name that happens to look like an uppercase alphanumeric code
+            // (different from stored handle) -> returned as-is (proves zero shape-guessing).
+            let pid_name = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "U0123ABCD", ME))?;
+            let aid_name = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "slack".into(),
+                    family: "slack_user".into(),
+                    party_id: pid_name.id.clone(),
+                    kind: "person".into(),
+                    handle: "alice_real_handle".into(),
+                    handle_display: "alice_real_handle".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>((
+                ap.id,
+                pp.id,
+                an.id,
+                pn.id,
+                aq.id,
+                pq.id,
+                ae.id,
+                pe.id,
+                aid_name.id,
+                pid_name.id,
+            ))
+        })
+        .unwrap();
+
+    push_inbound(
+        "gd_no_name_plain",
+        Some(&acc_plain_unnamed),
+        Some(&pty_plain_unnamed),
+        "无显示名的普通原始句柄",
+        2_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    push_inbound(
+        "gd_no_name_num",
+        Some(&acc_num_unnamed),
+        Some(&pty_num_unnamed),
+        "无显示名的纯数字句柄",
+        3_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    push_inbound(
+        "gd_no_name_qual",
+        Some(&acc_qual_unnamed),
+        Some(&pty_qual_unnamed),
+        "无显示名的带前缀句柄",
+        4_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    push_inbound(
+        "gd_plugin_display_name",
+        Some(&acc_plugin_named),
+        Some(&pty_plugin_named),
+        "插件明确上报的账号显示名",
+        4_200,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "王五");
+
+    push_inbound(
+        "gd_explicit_party_name_no_shape_guess",
+        Some(&acc_explicit_id_name),
+        Some(&pty_explicit_id_name),
+        "明确设置的联系人名不做形状猜测",
+        4_500,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "U0123ABCD");
+
+    // ── B2: deleted party, merged->deleted chain, account.move, deleted owner, and private party ──
+    const DELETED_MEMBER: &str = "usr_deleted_member";
+    seed::people::seed_member_user(h.env.store(), WS, DELETED_MEMBER, "已删成员").unwrap();
+    let (acc_del, pty_del, pty_merged_to_del, acc_moved, pty_del_owner, acc_priv, pty_priv) = h
+        .env
+        .store()
+        .write(|w| {
+            let p_del = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "已删除敏感客户", ME))?;
+            w.contacts().update(
+                &p_del.id,
+                &PartyPatch {
+                    status: Some("deleted".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let a_del = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: p_del.id.clone(),
+                    kind: "person".into(),
+                    handle: "ou_deleted0001".into(),
+                    handle_display: "ou_deleted0001".into(),
+                    display_name: "已删账号显示名".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+
+            let p_old = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "合并前旧名", ME))?;
+            w.contacts().update(
+                &p_old.id,
+                &PartyPatch {
+                    status: Some("merged".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            w.contacts().set_merged_into(&p_old.id, Some(&p_del.id))?;
+
+            let p_moved_target = w
+                .contacts()
+                .insert(WS, &NewParty::new("contact", "现用联系人", ME))?;
+            let a_moved = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: p_moved_target.id.clone(),
+                    kind: "person".into(),
+                    handle: "ou_moved0001".into(),
+                    handle_display: "ou_moved0001".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+
+            let mut del_owner_row = NewParty::new("contact", "已删本人档案", ME);
+            del_owner_row.user_id = Some(DELETED_MEMBER.into());
+            let p_del_owner = w.contacts().insert(WS, &del_owner_row)?;
+            w.contacts().update(
+                &p_del_owner.id,
+                &PartyPatch {
+                    status: Some("deleted".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+
+            let mut priv_row = NewParty::new("contact", "私密联系人", ME);
+            priv_row.visibility = Visibility::Private;
+            let p_priv = w.contacts().insert(WS, &priv_row)?;
+            let a_priv = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: p_priv.id.clone(),
+                    kind: "person".into(),
+                    handle: "ou_private0001".into(),
+                    handle_display: "ou_private0001".into(),
+                    display_name: "私密账号显示名".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>((
+                a_del.id,
+                p_del.id,
+                p_old.id,
+                a_moved.id,
+                p_del_owner.id,
+                a_priv.id,
+                p_priv.id,
+            ))
+        })
+        .unwrap();
+
+    // Direct deleted party -> other + null (neither party.name nor account.display_name leaks)
+    push_inbound(
+        "gd_b2_del",
+        Some(&acc_del),
+        Some(&pty_del),
+        "已删发送人",
+        5_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // Merged party pointing to deleted target -> must NOT leak earlier merged node's name
+    push_inbound(
+        "gd_b2_merged_del",
+        None,
+        Some(&pty_merged_to_del),
+        "合并到已删目标",
+        6_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // Stale deleted sender_party_id after account.move -> falls back to active visible account party
+    push_inbound(
+        "gd_b2_moved",
+        Some(&acc_moved),
+        Some(&pty_del),
+        "账号已迁移到现用联系人",
+        7_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], "现用联系人");
+
+    // Deleted party carrying viewer's user_id must not attribute as `me`
+    push_inbound(
+        "gd_b2_del_owner",
+        None,
+        Some(&pty_del_owner),
+        "已删本人不归属我",
+        8_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, DELETED_MEMBER), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // Private party: visible to human viewer, hidden from service viewer (`!viewer.sees`),
+    // even when accounts.display_name is populated.
+    seed::people::seed_member_user(h.env.store(), WS, "svc:reader", "Service Reader").unwrap();
+    push_inbound(
+        "gd_b2_priv",
+        Some(&acc_priv),
+        Some(&pty_priv),
+        "私密联系人消息",
+        9_000,
+    );
+    let human_row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(human_row["last_author"], "other");
+    assert_eq!(human_row["last_sender_name"], "私密联系人");
+    let svc_row = fetch_row(&Viewer::bare(WS, "svc:reader"), &sid);
+    assert_eq!(svc_row["last_author"], "other");
+    assert_eq!(svc_row["last_sender_name"], Value::Null);
+
+    // ── B3 & raw sender rule: messages-only space with meta.chan never treats raw meta.chan.sender
+    //    as a display name; resolves strictly from canonical visible chan.party ──
+    let make_msg_only_space = |ext: &str, name: &str, system: &str| {
+        h.env
+            .store()
+            .write(|w| {
+                steve_store::channel_spaces::registration::create(
+                    w,
+                    &steve_store::channel_spaces::registration::Space {
+                        ws: WS,
+                        system,
+                        connection: &h.bot,
+                        kind: "group",
+                        external: ext,
+                        name,
+                        member_count: 2,
+                        bot_count: None,
+                        membership_verified_conn: None,
+                        has_external: false,
+                        disclosure: "internal",
+                        muted: false,
+                        platform: Some(system),
+                        now: h.ch.now(),
+                    },
+                )?;
+                Ok::<_, steve_store::StoreError>(
+                    steve_store::channel_spaces::rows::by_chat(w, WS, ext)?
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                        .id,
+                )
+            })
+            .unwrap()
+    };
+
+    let msg_only_unid = make_msg_only_space("C_MSG_UNID", "未识别渠道消息群", "feishu");
+    let conv_unid = conversations::conv_space(&msg_only_unid);
+    h.env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "me",
+            "无发送人标识的入站消息",
+            None,
+            &json!({"chan": {"message": "cm_unid", "space": msg_only_unid, "party": null, "sender": ""}}),
+            &conv_unid,
+        )
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &msg_only_unid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // messages-only with deleted party must not leak name from party or meta.chan.sender
+    let msg_only_del = make_msg_only_space("C_MSG_DEL", "已删发送人消息群", "feishu");
+    let conv_del = conversations::conv_space(&msg_only_del);
+    h.env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "me",
+            "已删联系人的历史消息",
+            None,
+            &json!({"chan": {"message": "cm_del", "space": msg_only_del, "party": pty_del, "sender": "已删除敏感客户"}}),
+            &conv_del,
+        )
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &msg_only_del);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // messages-only with party=null and raw meta.chan.sender (even human-looking text) fails closed -> other + null
+    let msg_only_raw_sender =
+        make_msg_only_space("C_MSG_RAW_SENDER", "无归属原始发送人群", "slack");
+    let conv_raw_sender = conversations::conv_space(&msg_only_raw_sender);
+    h.env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "me",
+            "仅带原始 sender 字符串的入站消息",
+            None,
+            &json!({"chan": {"message": "cm_raw_1", "space": msg_only_raw_sender, "party": null, "sender": "李雷"}}),
+            &conv_raw_sender,
+        )
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &msg_only_raw_sender);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    // messages-only with a live visible party uses the party's explicit display name (and still enforces visibility)
+    let msg_only_party_named =
+        make_msg_only_space("C_MSG_PARTY_NAMED", "归属可见联系人消息群", "slack");
+    let conv_party_named = conversations::conv_space(&msg_only_party_named);
+    h.env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "me",
+            "归属私密联系人的渠道消息",
+            None,
+            &json!({"chan": {"message": "cm_pty_1", "space": msg_only_party_named, "party": pty_priv, "sender": "raw_ignored"}}),
+            &conv_party_named,
+        )
+        .unwrap();
+    let human_row = fetch_row(&Viewer::bare(WS, ME), &msg_only_party_named);
+    assert_eq!(human_row["last_author"], "other");
+    assert_eq!(human_row["last_sender_name"], "私密联系人");
+    let svc_row = fetch_row(&Viewer::bare(WS, "svc:reader"), &msg_only_party_named);
+    assert_eq!(svc_row["last_author"], "other");
+    assert_eq!(svc_row["last_sender_name"], Value::Null);
+
+    // ── S1.4: cross-workspace party/account/persona must never attribute `me` or leak names ──
+    const OTHER_WS: &str = "ws_foreign_sender";
+    let (foreign_party, foreign_acc, foreign_persona) = h
+        .env
+        .store()
+        .write(|w| {
+            steve_store::Workspaces(w).insert(OTHER_WS, "Foreign Workspace", 100)?;
+            let mut fp_row = NewParty::new("contact", "跨区本人", ME);
+            fp_row.user_id = Some(ME.into());
+            let fp = w.contacts().insert(OTHER_WS, &fp_row)?;
+            let fa = steve_store::Accounts(w).insert(
+                OTHER_WS,
+                &NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: fp.id.clone(),
+                    kind: "person".into(),
+                    handle: "ou_foreign0001".into(),
+                    handle_display: "ou_foreign0001".into(),
+                    display_name: "跨区账号名".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "sync".into(),
+                },
+            )?;
+            let fpers = steve_store::channel_personas::create(
+                w,
+                &steve_store::channel_personas::NewPersona {
+                    workspace: OTHER_WS,
+                    name: "跨区人设名",
+                    bot: "steve",
+                    intro: "跨区",
+                    soul: "",
+                    reveal: steve_store::channel_personas::Reveal::default(),
+                    signature: "",
+                    is_default: false,
+                    now: 100,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>((fp.id, fa.id, fpers.id))
+        })
+        .unwrap();
+
+    push_inbound(
+        "gd_xws_in",
+        Some(&foreign_acc),
+        Some(&foreign_party),
+        "跨工作区入站隔离",
+        10_000,
+    );
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "other");
+    assert_eq!(row["last_sender_name"], Value::Null);
+
+    h.env
+        .store()
+        .write(|w| {
+            outbound::insert(
+                w,
+                &outbound::NewMessage {
+                    id: "cm_xws_persona",
+                    ws: WS,
+                    space: &sid,
+                    thread: None,
+                    reply_to: None,
+                    account: None,
+                    persona: Some(&foreign_persona),
+                    on_behalf: "persona",
+                    text: Some("跨工作区人设隔离"),
+                    status: "sent",
+                    created: 11_000,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let row = fetch_row(&Viewer::bare(WS, ME), &sid);
+    assert_eq!(row["last_author"], "steve");
+    assert_eq!(row["last_sender_name"], Value::Null);
 }
 
 /// PR #841 rework regressions (Blockers 2 & 3 + Should-fix 2):
@@ -5276,6 +6060,7 @@ async fn direct_draft_and_disclosure_lifecycle_steps_stay_in_sync() {
                 steve_channels::presence::Answering::All,
                 steve_channels::presence::BY_YOU,
                 "m_owner_reply",
+                steve_channels::presence::SupersedeCaller::OwnerMessage,
             )
         })
         .unwrap();

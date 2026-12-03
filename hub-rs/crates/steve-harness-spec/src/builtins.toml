@@ -406,7 +406,7 @@ managed_by_default = false
 [adapters.properties]
 self_read_only = false
 nested_sandbox = true
-state = {"env" = "KIMI_CODE_HOME", "default" = ".kimi-code", "import" = ["config.toml", "tui.toml"], "extra_dirs" = [".kimi"]}
+state = {"env" = "KIMI_CODE_HOME", "default" = ".kimi-code", "import" = ["config.toml", "tui.toml", "device_id", "region"], "extra_dirs" = [".kimi"], "login" = {"dirs" = ["credentials", "oauth"]}}
 brand_mark = "moonshot"
 # Verified against Kimi Code CLI v2.8.1 (`kimi acp` `session/new` + `agent-core-v2` policy chain):
 # `yolo` ("Ask When Needed") runs YoloModeApprove after dangerous-command/sensitive-file/.git-control

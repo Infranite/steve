@@ -1,6 +1,6 @@
 //! One policy renderer for seatbelt, and one for bubblewrap. Differences between a regular
 //! run, a read-only run and a control-plane fragment are inputs, not separate implementations.
-use super::{BwrapPlan, LoginStore, Places};
+use super::{BwrapPlan, LoginStore, LoginStoreScope, Places};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -143,13 +143,27 @@ enum RootAccess<'a> {
     Writable,
     Places(&'a Places),
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginExposure {
+    #[default]
+    HideOthers,
+    ReadOnlyOthers,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CliHomePolicy {
+    #[default]
+    Mask,
+    ReadOnly,
+}
 #[derive(Default)]
 struct BwrapPolicy<'a> {
     root: RootAccess<'a>,
     control: Option<&'a BwrapPlan>,
     readonly_runs: bool,
     hidden: &'a [PathBuf],
+    cli_home_policy: CliHomePolicy,
     login: Option<&'a LoginStore>,
+    login_exposure: LoginExposure,
     readable: &'a [PathBuf],
     writable: &'a [PathBuf],
     cwd: Option<&'a Path>,
@@ -197,9 +211,23 @@ fn render_bwrap(policy: BwrapPolicy<'_>, program: PathBuf, args: Vec<OsString>) 
             a.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
         }
     }
-    let _ = bwrap_hide_cli(&mut a, policy.hidden);
-    if let Some(login) = policy.login {
-        bwrap_login(&mut a, login);
+    let protected = bwrap_protect_cli(
+        &mut a,
+        policy.hidden,
+        policy.cli_home_policy,
+        policy.control,
+    );
+    if let Some(login) = policy.login
+        && (policy.login_exposure == LoginExposure::HideOthers
+            || !matches!(policy.root, RootAccess::Writable))
+    {
+        bwrap_login(
+            &mut a,
+            login,
+            policy.login_exposure,
+            &protected,
+            policy.control,
+        );
     }
     for path in policy.readable {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -222,14 +250,17 @@ fn render_bwrap(policy: BwrapPolicy<'_>, program: PathBuf, args: Vec<OsString>) 
     a.extend(args);
     a
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bwrap_run(
     plan: &BwrapPlan,
     writes: Option<&Places>,
-    hidden: &[PathBuf],
+    cli_homes: &[PathBuf],
+    cli_home_policy: CliHomePolicy,
     readable: &[PathBuf],
     writable: &[PathBuf],
     cwd: Option<&Path>,
     login: Option<&LoginStore>,
+    hide_cli_creds: bool,
     program: PathBuf,
     args: Vec<OsString>,
 ) -> Vec<OsString> {
@@ -239,11 +270,17 @@ pub(super) fn bwrap_run(
                 .map(RootAccess::Places)
                 .unwrap_or(RootAccess::Writable),
             control: Some(plan),
-            hidden,
+            hidden: cli_homes,
+            cli_home_policy,
             readable,
             writable,
             cwd,
             login,
+            login_exposure: if hide_cli_creds {
+                LoginExposure::HideOthers
+            } else {
+                LoginExposure::ReadOnlyOthers
+            },
             ..Default::default()
         },
         program,
@@ -444,7 +481,12 @@ pub fn pure_compute_bwrap_args(
         }
     }
     let hidden = pure_compute_hidden_home_paths(user_home);
-    masked_roots.extend(bwrap_hide_cli(&mut a, &hidden));
+    masked_roots.extend(bwrap_protect_cli(
+        &mut a,
+        &hidden,
+        CliHomePolicy::Mask,
+        None,
+    ));
     let real_program = super::canonical_path(&program);
     let is_masked = |p: &Path| {
         let canon = super::canonical_path(p);
@@ -515,20 +557,99 @@ pub(super) fn seatbelt_login(l: &LoginStore) -> String {
     s
 }
 
-/// Bubblewrap: the store's own directory (it renames into it), with everything in it but those
-/// names hidden again.
-pub(super) fn bwrap_login(a: &mut Vec<OsString>, l: &LoginStore) {
+/// Returns true if `path` equals, lies inside, or is an ancestor of any control-plane path in
+/// `control` (`steve_home`, `node_home`, and their protected/hidden entries). Both sides are
+/// canonicalized paths (see [`crate::control::bwrap_plan`]).
+fn overlaps_control(path: &Path, control: Option<&BwrapPlan>) -> bool {
+    let Some(p) = control else {
+        return false;
+    };
+    p.masked
+        .iter()
+        .chain(p.writable.iter())
+        .chain(p.hidden_dirs.iter())
+        .chain(p.hidden_files.iter())
+        .any(|c| path == c || path.starts_with(c) || c.starts_with(path))
+}
+
+/// Bubblewrap: opens the Node's sign-in store to a confined session.
+///
+/// For `SubdirsOnly` (such as Kimi Code's `credentials` and `oauth`), only the declared
+/// subdirectories are bound read-write; under `HideOthers`, the store root is masked with an
+/// empty `tmpfs` (if not already masked by `bwrap_hide_cli`) so siblings cannot be read, whereas
+/// under `ReadOnlyOthers`, the store root is bound read-only before opening those subdirectories.
+///
+/// For `DirectoryEntries` (such as Codex, Pi, and Claude Code):
+/// - Under `HideOthers` (non-owner sessions), the store directory is bound read-write so locks and
+///   temporary rename siblings can be created, while every other entry inside it is masked.
+/// - Under `ReadOnlyOthers` (owner sessions), the store directory is never bound read-write
+///   (binding the parent directory writable would let the session create missing sibling configs
+///   or unlink/replace symlinked siblings); it stays bound read-only (`--ro-bind`).
+///
+/// Any store directory or resolved subdirectory overlapping the control plane (`steve_home` /
+/// `node_home` in `control`) is skipped so login mounts can never undo control-plane masking.
+pub(super) fn bwrap_login(
+    a: &mut Vec<OsString>,
+    l: &LoginStore,
+    exposure: LoginExposure,
+    masked: &[PathBuf],
+    control: Option<&BwrapPlan>,
+) {
     let Ok(dir) = std::fs::canonicalize(&l.dir) else {
         return;
     };
-    if !dir.is_dir() || l.names.is_empty() {
+    if !dir.is_dir() || l.names.is_empty() || overlaps_control(&dir, control) {
         return;
     }
+    if l.scope == LoginStoreScope::SubdirsOnly {
+        match exposure {
+            LoginExposure::HideOthers => {
+                if !masked.iter().any(|m| dir == *m || dir.starts_with(m)) {
+                    a.extend(["--tmpfs".into(), dir.clone().into()]);
+                }
+            }
+            LoginExposure::ReadOnlyOthers => {
+                if !masked.iter().any(|m| dir == *m) {
+                    a.extend(["--ro-bind".into(), dir.clone().into(), dir.clone().into()]);
+                }
+            }
+        }
+        for name in &l.names {
+            if name.contains(['*', '/']) {
+                continue;
+            }
+            let sub = dir.join(name);
+            let Ok(real) = std::fs::canonicalize(&sub) else {
+                continue;
+            };
+            if !real.is_dir() || overlaps_control(&sub, control) || overlaps_control(&real, control)
+            {
+                continue;
+            }
+            let mount_dst = match exposure {
+                LoginExposure::HideOthers => sub,
+                LoginExposure::ReadOnlyOthers => real.clone(),
+            };
+            a.extend(["--bind".into(), real.into(), mount_dst.into()]);
+        }
+        return;
+    }
+
+    if exposure == LoginExposure::ReadOnlyOthers {
+        if !masked.iter().any(|m| dir == *m) {
+            a.extend(["--ro-bind".into(), dir.clone().into(), dir.into()]);
+        }
+        return;
+    }
+
     a.extend(["--bind".into(), dir.clone().into(), dir.clone().into()]);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
-    for e in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut seen_real = std::collections::HashSet::new();
+    for e in entries {
         if l.admits(&e.file_name().to_string_lossy()) {
             continue;
         }
@@ -539,9 +660,22 @@ pub(super) fn bwrap_login(a: &mut Vec<OsString>, l: &LoginStore) {
         if !real.starts_with(&dir) {
             continue;
         }
-        if real.is_dir() {
+        if let Ok(rel) = real.strip_prefix(&dir)
+            && let Some(first) = rel.components().next()
+            && l.admits(&first.as_os_str().to_string_lossy())
+        {
+            continue;
+        }
+        if !seen_real.insert(real.clone()) {
+            continue;
+        }
+        let is_dir = real.is_dir();
+        if !is_dir && !real.is_file() {
+            continue;
+        }
+        if is_dir {
             a.extend(["--tmpfs".into(), real.into()]);
-        } else if real.is_file() {
+        } else {
             a.extend(["--ro-bind".into(), "/dev/null".into(), real.into()]);
         }
     }
@@ -567,19 +701,41 @@ pub(super) fn seatbelt_hide_cli(paths: &[PathBuf]) -> String {
     s
 }
 
-pub(super) fn bwrap_hide_cli(a: &mut Vec<OsString>, paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut masked = Vec::new();
+pub(super) fn bwrap_protect_cli(
+    a: &mut Vec<OsString>,
+    paths: &[PathBuf],
+    mode: CliHomePolicy,
+    control: Option<&BwrapPlan>,
+) -> Vec<PathBuf> {
+    let mut protected = Vec::new();
     for p in paths {
         let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if mode == CliHomePolicy::ReadOnly
+            && (overlaps_control(&real, control) || protected.contains(&real))
+        {
+            continue;
+        }
         if real.is_dir() {
-            a.extend(["--tmpfs".into(), real.clone().into()]);
-            masked.push(real);
+            match mode {
+                CliHomePolicy::Mask => a.extend(["--tmpfs".into(), real.clone().into()]),
+                CliHomePolicy::ReadOnly => {
+                    a.extend(["--ro-bind".into(), real.clone().into(), real.clone().into()])
+                }
+            }
+            protected.push(real);
         } else if real.is_file() {
-            a.extend(["--ro-bind".into(), "/dev/null".into(), real.clone().into()]);
-            masked.push(real);
+            match mode {
+                CliHomePolicy::Mask => {
+                    a.extend(["--ro-bind".into(), "/dev/null".into(), real.clone().into()])
+                }
+                CliHomePolicy::ReadOnly => {
+                    a.extend(["--ro-bind".into(), real.clone().into(), real.clone().into()])
+                }
+            }
+            protected.push(real);
         }
     }
-    masked
+    protected
 }
 
 /// Seatbelt rules for [`Places`]: no write anywhere, then each place again (both as named and

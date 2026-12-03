@@ -1703,6 +1703,13 @@ impl LocalNode {
         self.0.j.cap_pages(pages)
     }
 
+    /// Tests: notification fired whenever a durable journal write transaction commits
+    /// (operation state transitions, event flushes, delivery acknowledgements, and compaction).
+    #[doc(hidden)]
+    pub fn journal_committed(&self) -> Arc<tokio::sync::Notify> {
+        self.0.j.committed()
+    }
+
     /// Where events go and where attachments come from (the Hub). Starts delivering what is waiting.
     pub fn connect(&self, sink: Arc<dyn EventSink>, files: Option<Arc<dyn HubFiles>>) {
         *self.0.sink.lock().unwrap() = Some(sink);
@@ -4004,6 +4011,17 @@ impl WorkspaceExecutor for LocalNode {
         secrets::check(&c.body.secrets, &c.body.env)
             .map_err(|e| e.with_param("operation", c.id.to_string()))?;
         self.check_policy(&c.body.policy)?;
+        if c.body.unsandboxed
+            && (c.body.policy.sandbox != SandboxRequirement::None
+                || c.body.policy.permissions != PermissionMode::FullAccess
+                || c.body.env_mode != ExecEnvMode::Minimal)
+        {
+            return Err(Error::new(
+                Code::Invalid,
+                "unsandboxed exec requires sandbox=none, permissions=full_access, and env_mode=minimal",
+            )
+            .with_param("operation", c.id.to_string()));
+        }
         Self::check_limits(&c.body.limits)?;
         if c.body.command.trim().is_empty() || c.body.command.contains('\0') {
             return Err(
@@ -4060,7 +4078,8 @@ impl WorkspaceExecutor for LocalNode {
             cap: (c.body.limits.max_output_bytes as usize).min(1 << 20),
             secret_env: vec![],
             stdin: None,
-            confined: true,
+            confined: !c.body.unsandboxed,
+            env_mode: c.body.env_mode,
             readable: vec![],
         };
         let refs = c.body.secrets.clone();
@@ -4893,6 +4912,7 @@ impl Discovery for LocalNode {
                     FEATURE_SECRET_FILE.into(),
                     FEATURE_RESUME_PROBE.into(),
                     FEATURE_GIT_BOUNDED_DIFF.into(),
+                    FEATURE_EXEC_POLICY_CONTRACT.into(),
                 ];
                 if self.0.policy.is_configurable() {
                     f.push(FEATURE_POLICY_CONTROL.into());

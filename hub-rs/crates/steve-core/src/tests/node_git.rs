@@ -460,13 +460,7 @@ fn release_project(k: &Kit, r: &Path) -> String {
 }
 
 fn release_card(k: &Kit, i: &str, s: &str, branch: &str) -> String {
-    let d = k.decision(i, Some(s), "approve", "release", &["yes", "no"]);
-    steve_store::core_fixture::decision(
-        k.db().store(),
-        &d,
-        steve_store::core_fixture::DecisionState::Subject(&branch),
-    );
-    d
+    k.release_decision(i, Some(s), branch)
 }
 
 fn outcome(k: &Kit, d: &str) -> Value {

@@ -11,6 +11,7 @@ use steve_store::{
     Accounts, ConnRow, Connections, Contacts, MatchRules, Read, Revisions, Systems, W,
 };
 
+use super::connections::Connections as ConnectionService;
 use super::repo::{
     ACCOUNT, Account, AccountPatch, AccountQuery, ItemRef, MatchRule, NewAccount, System,
 };
@@ -334,8 +335,14 @@ impl PlatformResolver {
         })
     }
 
-    pub fn connection_out(&self, account_id: &str) -> Option<AccountConnectionOut> {
-        self.conns_by_account.get(account_id).map(connection_out)
+    pub fn connection_out(
+        &self,
+        account_id: &str,
+        conns: &ConnectionService,
+    ) -> Option<AccountConnectionOut> {
+        self.conns_by_account
+            .get(account_id)
+            .map(|conn| connection_out(conn, conns))
     }
 
     /// Resolves the platform system for `a`: for generic `ext_ws` accounts, checks (1) the
@@ -393,7 +400,7 @@ fn connection_identity(conn: &ConnRow) -> String {
     }
 }
 
-fn connection_out(conn: &ConnRow) -> AccountConnectionOut {
+fn connection_out(conn: &ConnRow, conns: &ConnectionService) -> AccountConnectionOut {
     let plugin_id = conn
         .config
         .get("plugin_id")
@@ -411,7 +418,7 @@ fn connection_out(conn: &ConnRow) -> AccountConnectionOut {
     AccountConnectionOut {
         id: conn.id.clone(),
         status: conn.status.clone(),
-        caps: conn.caps.clone(),
+        caps: conns.effective_caps(conn),
         last_sync: conn.last_sync,
         adapter: conn.adapter.clone(),
         identity: connection_identity(conn),
@@ -528,16 +535,18 @@ fn out(
     r: &mut impl Read,
     viewer: &Viewer,
     platforms: &PlatformResolver,
+    conns: &ConnectionService,
     a: &Account,
 ) -> ApiResult<AccountOut> {
     let system = platforms.resolve_system(r, a)?;
-    out_with_system(r, viewer, platforms, a, system)
+    out_with_system(r, viewer, platforms, conns, a, system)
 }
 
 fn out_with_system(
     r: &mut impl Read,
     viewer: &Viewer,
     platforms: &PlatformResolver,
+    conns: &ConnectionService,
     a: &Account,
     system: SystemRef,
 ) -> ApiResult<AccountOut> {
@@ -582,7 +591,7 @@ fn out_with_system(
         confidence: a.confidence,
         source: a.source.clone(),
         source_label: crate::shown::source_label(&a.source_label),
-        connection: platforms.connection_out(&a.id),
+        connection: platforms.connection_out(&a.id, conns),
         vault_items: steve_store::vault_items::VaultItems(r).account_items(&a.id, &viewer.user)?,
         revision: a.revision,
     })
@@ -598,7 +607,12 @@ pub struct AccountsParams {
 }
 
 /// `GET /accounts?party=&scope=mine|company|others&system=`.
-pub fn list(m: &Modules, who: &Caller, p: AccountsParams) -> ApiResult<Vec<AccountOut>> {
+pub fn list(
+    m: &Modules,
+    conns: &ConnectionService,
+    who: &Caller,
+    p: AccountsParams,
+) -> ApiResult<Vec<AccountOut>> {
     let (viewer, me) = start(m, who)?;
     let some = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let scope = some(p.scope);
@@ -610,6 +624,7 @@ pub fn list(m: &Modules, who: &Caller, p: AccountsParams) -> ApiResult<Vec<Accou
     m.store.read::<_, steve_store::StoreError>(|r| {
         Ok(list_in(
             r,
+            conns,
             who,
             some(p.party),
             some(p.system),
@@ -620,8 +635,10 @@ pub fn list(m: &Modules, who: &Caller, p: AccountsParams) -> ApiResult<Vec<Accou
     })?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_in(
     r: &mut impl Read,
+    conns: &ConnectionService,
     who: &Caller,
     party: Option<String>,
     system: Option<String>,
@@ -666,22 +683,32 @@ fn list_in(
         if system.as_deref().is_some_and(|want| resolved.id != want) {
             continue;
         }
-        outs.push(out_with_system(r, &viewer, &platforms, a, resolved)?);
+        outs.push(out_with_system(r, &viewer, &platforms, conns, a, resolved)?);
     }
     Ok(outs)
 }
 
 /// `GET /accounts/:id`.
-pub fn get(m: &Modules, who: &Caller, id: &str) -> ApiResult<AccountOut> {
+pub fn get(
+    m: &Modules,
+    conns: &ConnectionService,
+    who: &Caller,
+    id: &str,
+) -> ApiResult<AccountOut> {
     let (viewer, _) = start(m, who)?;
     m.store
-        .read::<_, steve_store::StoreError>(|r| Ok(get_in(r, &viewer, id)))?
+        .read::<_, steve_store::StoreError>(|r| Ok(get_in(r, conns, &viewer, id)))?
 }
 
-fn get_in(r: &mut impl Read, viewer: &Viewer, id: &str) -> ApiResult<AccountOut> {
+fn get_in(
+    r: &mut impl Read,
+    conns: &ConnectionService,
+    viewer: &Viewer,
+    id: &str,
+) -> ApiResult<AccountOut> {
     let a = own_account(r, viewer, id)?;
     let platforms = PlatformResolver::load(r, &viewer.ws)?;
-    out(r, viewer, &platforms, &a)
+    out(r, viewer, &platforms, conns, &a)
 }
 
 pub fn own_account(r: &mut impl Read, viewer: &Viewer, id: &str) -> ApiResult<Account> {
@@ -789,7 +816,12 @@ pub struct NewAccountBody {
 }
 
 /// `POST /accounts`: only recorded, not connected (`source=me`).
-pub fn create(m: &Modules, who: &Caller, b: NewAccountBody) -> ApiResult<AccountOut> {
+pub fn create(
+    m: &Modules,
+    conns: &ConnectionService,
+    who: &Caller,
+    b: NewAccountBody,
+) -> ApiResult<AccountOut> {
     let (viewer, me) = start(m, who)?;
     Check::new()
         .one_of("kind", &b.kind, &KINDS)
@@ -824,7 +856,7 @@ pub fn create(m: &Modules, who: &Caller, b: NewAccountBody) -> ApiResult<Account
         )?;
         Ok::<_, ApiError>(a.id)
     })?;
-    get(m, who, &id)
+    get(m, conns, who, &id)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -932,10 +964,16 @@ pub(crate) fn patch_in(
 }
 
 /// `PATCH /accounts/:id`.
-pub fn patch(m: &Modules, who: &Caller, id: &str, b: AccountPatchBody) -> ApiResult<AccountOut> {
+pub fn patch(
+    m: &Modules,
+    conns: &ConnectionService,
+    who: &Caller,
+    id: &str,
+    b: AccountPatchBody,
+) -> ApiResult<AccountOut> {
     let (viewer, _) = start(m, who)?;
     m.store.write(|w| patch_in(w, &viewer, &who.me, id, &b))?;
-    get(m, who, id)
+    get(m, conns, who, id)
 }
 
 /// Removes an account inside a transaction: refused while connected, its vault items stay unlinked.

@@ -256,6 +256,8 @@ impl CmdNode for FlowCmd {
             },
             env: vec![],
             secrets: vec![],
+            unsandboxed: false,
+            env_mode: ExecEnvMode::Inherit,
         };
         let op = op_of("op_fcmd", &req, req.rerun);
         let subject = format!("flow_run:{}", req.run_id);

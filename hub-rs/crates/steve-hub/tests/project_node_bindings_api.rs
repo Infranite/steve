@@ -296,7 +296,7 @@ async fn project_node_bindings_crud_and_local_root_sync() {
 
     // 3) Remote Node binding & RemoteGit fail closed in PR 1 (preventing LLM dispatch deadlock),
     //    while still enforcing path traversal, degenerate root, remote_url, and paused-node checks.
-    hub.seed_node("nod_mbp", "HOME-MBP", &hub.owner_id, false);
+    hub.seed_node("nod_mbp", "Studio-Mac", &hub.owner_id, false);
     for bad_remote_path in ["/srv/../etc", "work/../etc", "//", "/.", "/.."] {
         let (s, err) = hub
             .call(

@@ -93,7 +93,7 @@ fn fixture_at(snapshot: Snapshot, now: Option<i64>) -> Fx {
     let mut ports: Ports = accounts::ports();
     ports.sync = Some(sync.clone());
     let r = contacts::routes(ports)
-        .merge(accounts::routes())
+        .merge(accounts::routes(t.connections()))
         .with_state(t.modules.clone());
     Fx { t, r, sync, dir }
 }

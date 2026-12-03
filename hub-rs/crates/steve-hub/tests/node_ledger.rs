@@ -68,6 +68,8 @@ fn spec(command: &str) -> ExecSpec {
         limits: build::limits(),
         env: vec![],
         secrets: vec![],
+        unsandboxed: false,
+        env_mode: ExecEnvMode::Inherit,
     }
 }
 
