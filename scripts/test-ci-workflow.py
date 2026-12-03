@@ -834,6 +834,68 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}", extended)
         self.assertNotIn("actions/cache/save@", extended)
 
+    def test_hosted_macos_disk_headroom_and_archive_cleanup(self):
+        script_checks = (CI_WORKFLOW.parents[2] / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/test-free-hosted-macos-disk.py", script_checks)
+
+        # Hosted macOS disk cleanup runs ONLY in `rust-build-macos` and `rust-test-macos`,
+        # strictly gated off self-hosted runners, and never in `apple` (which needs Xcode/simulators)
+        # or Linux Rust jobs.
+        for mac_job in ("rust-build-macos", "rust-test-macos"):
+            body = extract_job_block(self.text, mac_job)
+            self.assertRegex(
+                body,
+                r"(?m)^      - name: Free unused disk space on hosted macOS runner\n"
+                r"        if: \$\{\{ needs\.rust-plan\.outputs\.macos_self_hosted != 'true' \}\}\n"
+                r"        run: python3 scripts/free-hosted-macos-disk\.py$",
+                f"{mac_job} must reclaim hosted macOS disk space and skip on self-hosted runners",
+            )
+        for non_cleanup_job in ("apple", "rust-build-linux", "rust-test-linux"):
+            self.assertNotIn(
+                "scripts/free-hosted-macos-disk.py",
+                extract_job_block(self.text, non_cleanup_job),
+                f"{non_cleanup_job} must not run hosted macOS disk cleanup",
+            )
+
+        # macOS matches Linux `debug = 0` + `strip = symbols` to shrink target/ and test binaries.
+        build_macos = extract_job_block(self.text, "rust-build-macos")
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", build_macos)
+        self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", build_macos)
+        self.assertIn("CARGO_PROFILE_DEV_STRIP: 'symbols'", build_macos)
+        self.assertIn("CARGO_PROFILE_TEST_STRIP: 'symbols'", build_macos)
+
+        # Archive and repack temp live in runner.temp, workspace binaries are cleaned BEFORE repack on
+        # hosted macOS, df -h is logged around archive/repack, and the archive is deleted before cache save.
+        self.assertIn("ARCHIVE_FILE: ${{ runner.temp }}/rust-test-archive.tar.zst", build_macos)
+        self.assertIn("path: ${{ runner.temp }}/rust-test-archive.tar.zst", build_macos)
+        self.assertGreaterEqual(build_macos.count('df -h . "${RUNNER_TEMP:-/tmp}"'), 4)
+
+        archive_pos = build_macos.index("cargo nextest archive")
+        doctest_pos = build_macos.index("cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc")
+        clean_before_repack_pos = build_macos.index("- name: Keep only dependency artifacts before repacking and caching")
+        repack_pos = build_macos.index('python3 scripts/slim-nextest-archive.py repack "$ARCHIVE_FILE"')
+        upload_pos = build_macos.index("- name: Upload compiled Rust test archive")
+        rm_archive_pos = build_macos.index("- name: Remove uploaded test archive before saving cache")
+        cache_save_pos = build_macos.index("uses: actions/cache/save@", upload_pos)
+
+        self.assertLess(archive_pos, doctest_pos)
+        self.assertLess(doctest_pos, clean_before_repack_pos)
+        self.assertLess(clean_before_repack_pos, repack_pos)
+        self.assertLess(repack_pos, upload_pos)
+        self.assertLess(upload_pos, rm_archive_pos)
+        self.assertLess(rm_archive_pos, cache_save_pos)
+
+        # Even if doctests fail after rust-build succeeds, workspace artifacts must still be cleaned
+        # before actions/cache/save runs.
+        clean_step = build_macos[clean_before_repack_pos:repack_pos]
+        self.assertIn("!cancelled()", clean_step)
+        self.assertIn("needs.rust-plan.outputs.macos_self_hosted != 'true'", clean_step)
+        self.assertIn("steps.rust-build.outcome == 'success'", clean_step)
+
+        rm_step = build_macos[rm_archive_pos:cache_save_pos]
+        self.assertIn("if: ${{ always() }}", rm_step)
+        self.assertIn('rm -f "$ARCHIVE_FILE"', rm_step)
+
 
 if __name__ == "__main__":
     unittest.main()
