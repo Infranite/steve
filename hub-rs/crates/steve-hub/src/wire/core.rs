@@ -1103,6 +1103,9 @@ pub struct CoreDomain {
     pub nodes: Option<Arc<crate::nodes::NodeService>>,
     /// The connections' runs (long connections, pollers): stopped with the Hub.
     pub lifecycle: Option<steve_channels::lifecycle::ConnectionRuntime>,
+    /// Channel service handle used on graceful shutdown to terminalize active `channel.v2` Bot
+    /// live turns before closing connection lifecycles, background jobs, or plugin processes.
+    pub channels: Option<steve_channels::Channels>,
     /// Set when `thread_recover` failed at boot so `ready` retries and reports failure on `/healthz`
     /// instead of aborting startup before the Hub serves or the Node reconciles.
     pub thread_recover_failed: Arc<std::sync::atomic::AtomicBool>,
@@ -1255,6 +1258,7 @@ impl CoreDomain {
             routed,
             nodes: None,
             lifecycle: None,
+            channels: None,
             thread_recover_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
@@ -1352,6 +1356,21 @@ impl CoreDomain {
         Ok(())
     }
     pub async fn shutdown(&self) {
+        // Terminalize active channel.v2 Bot live turns BEFORE closing connection lifecycles,
+        // background jobs, or plugin processes so live IM cards receive `turns.close(Cancelled)`
+        // cleanly while drivers are still connected.
+        if let Some(ch) = &self.channels {
+            let closed = ch
+                .live_turns()
+                .shutdown_terminalize_all(ch.drivers(), Some(ch.store()), ch.now())
+                .await;
+            if closed > 0 {
+                tracing::info!(
+                    closed,
+                    "terminalized active channel.v2 live turns before Hub shutdown"
+                );
+            }
+        }
         let lifecycle = async {
             if let Some(rt) = &self.lifecycle {
                 rt.shutdown().await;

@@ -165,6 +165,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
         WorkLiveEvent::SteveThinking {
             on: true,
             ws: "workspace-a".into(),
+            space: None,
             phase: None,
             started_at: None,
             at: None,
@@ -178,6 +179,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
         WorkLiveEvent::SteveThinking {
             on: true,
             ws: "workspace-a".into(),
+            space: None,
             phase: Some("answer".into()),
             started_at: Some(Millis(10)),
             at: Some(Millis(20)),
@@ -190,6 +192,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     check_live(
         WorkLiveEvent::SteveDraft {
             ws: "workspace-a".into(),
+            space: None,
             mid: "message-1".into(),
             thought: "thinking".into(),
             text: "answer".into(),
@@ -202,6 +205,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     check_live(
         WorkLiveEvent::SteveTool {
             ws: "workspace-a".into(),
+            space: None,
             mid: "message-1".into(),
             run: "run-1".into(),
             name: "search".into(),
@@ -226,6 +230,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     check_live(
         WorkLiveEvent::SteveTool {
             ws: "workspace-a".into(),
+            space: None,
             mid: "message-1".into(),
             run: "run-1".into(),
             name: "search".into(),
@@ -250,6 +255,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     check_live(
         WorkLiveEvent::SteveProgress {
             ws: "workspace-a".into(),
+            space: None,
             mid: "message-1".into(),
             run: "run-1".into(),
             started_at: None,
@@ -266,6 +272,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     check_live(
         WorkLiveEvent::SteveProgress {
             ws: "workspace-a".into(),
+            space: None,
             mid: "message-1".into(),
             run: "run-1".into(),
             started_at: Some(Millis(10)),

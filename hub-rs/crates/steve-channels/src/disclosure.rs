@@ -1173,10 +1173,33 @@ pub fn evaluate_space_audience(
     owner: &str,
     now: i64,
 ) -> steve_store::Result<AudienceEvaluation> {
-    use steve_store::channel_spaces::{members, registration};
+    use steve_channel_api::ExternalBoundary;
+    use steve_store::channel_spaces::{members, registration, v2 as space_v2};
     let people = members::people(r, &space.id)?;
+    let v2_meta = space_v2::get_meta(r, &space.id)?;
+    let is_v2_space = space.system_id == crate::adapters::ext_ws::SYSTEM
+        || space_v2::is_v2_space(r, &space.workspace_id, &space.id, &space.connection_id)?;
+    let has_external = space.has_external
+        || v2_meta
+            .as_ref()
+            .is_some_and(|m| m.external_boundary == ExternalBoundary::HasExternal);
+    // Cross-check `v2_meta.human_member_count` against `space.member_count` growth so a stale
+    // `human_member_count` can never understate expected human audience size.
+    let human_from_space = if space.member_count > 0 {
+        space
+            .member_count
+            .saturating_sub(space.bot_count.unwrap_or(0).max(0))
+            .max(1)
+    } else {
+        space.member_count
+    };
+    let human_count = match v2_meta.as_ref().and_then(|m| m.human_member_count) {
+        Some(h) if space.member_count > 0 => i64::from(h).max(human_from_space),
+        Some(h) => i64::from(h),
+        None => space.member_count,
+    };
     let mut a = Audience {
-        external: space.has_external,
+        external: has_external,
         scopes: vec![format!("space:{}", space.id)],
         ..Audience::default()
     };
@@ -1209,20 +1232,16 @@ pub fn evaluate_space_audience(
     let foreign_bot = recorded_foreign_bot || reported_foreign_bot;
 
     // Completeness check (fail-closed):
-    // - Bot DM: 1 human counterpart when provider omits count or reports 1; if `member_count >= 2`
+    // - Bot DM: 1 human counterpart when provider omits count or reports 1; if `human_count >= 2`
     //   all expected humans must be recorded (never hardcoding 1).
-    // - Human/Own DM: `member_count == 1` verifies a self-DM; `member_count >= 2` requires all
-    //   expected humans recorded; `member_count <= 0` is complete only if both humans (>= 2) are
+    // - Human/Own DM: `human_count == 1` verifies a self-DM; `human_count >= 2` requires all
+    //   expected humans recorded; `human_count <= 0` is complete only if both humans (>= 2) are
     //   recorded, never assuming a single recorded human is a self-DM without provider confirmation.
-    // - Group / channel: requires provider-reported `member_count > 0` and deduplicated
-    //   `recorded_people >= member_count`.
+    // - Group / channel: requires provider-reported `human_count > 0` and deduplicated
+    //   `recorded_people >= human_count`.
     let (expected_people, complete, incomplete_reason) = if space.kind == "dm" {
         if sender_is_bot {
-            let expected = if space.member_count >= 2 {
-                space.member_count
-            } else {
-                1
-            };
+            let expected = if human_count >= 2 { human_count } else { 1 };
             if recorded_people == 0 {
                 (expected, false, Some(AudienceReason::NoRecordedMembers))
             } else if recorded_people < expected {
@@ -1230,49 +1249,33 @@ pub fn evaluate_space_audience(
             } else {
                 (expected, true, None)
             }
-        } else if space.member_count == 1 {
+        } else if human_count == 1 {
             if recorded_people == 0 {
                 (1, false, Some(AudienceReason::NoRecordedMembers))
             } else {
                 (1, true, None)
             }
-        } else if space.member_count >= 2 {
+        } else if human_count >= 2 {
             if recorded_people == 0 {
-                (
-                    space.member_count,
-                    false,
-                    Some(AudienceReason::NoRecordedMembers),
-                )
-            } else if recorded_people < space.member_count {
-                (
-                    space.member_count,
-                    false,
-                    Some(AudienceReason::MembersIncomplete),
-                )
+                (human_count, false, Some(AudienceReason::NoRecordedMembers))
+            } else if recorded_people < human_count {
+                (human_count, false, Some(AudienceReason::MembersIncomplete))
             } else {
-                (space.member_count, true, None)
+                (human_count, true, None)
             }
         } else if recorded_people >= 2 {
             (recorded_people, true, None)
         } else {
             (0, false, Some(AudienceReason::MemberCountUnknown))
         }
-    } else if space.member_count <= 0 {
+    } else if human_count <= 0 {
         (0, false, Some(AudienceReason::MemberCountUnknown))
     } else if recorded_people == 0 {
-        (
-            space.member_count,
-            false,
-            Some(AudienceReason::NoRecordedMembers),
-        )
-    } else if recorded_people < space.member_count {
-        (
-            space.member_count,
-            false,
-            Some(AudienceReason::MembersIncomplete),
-        )
+        (human_count, false, Some(AudienceReason::NoRecordedMembers))
+    } else if recorded_people < human_count {
+        (human_count, false, Some(AudienceReason::MembersIncomplete))
     } else {
-        (space.member_count, true, None)
+        (human_count, true, None)
     };
 
     // Bot-count verification is mandatory for every non-DM space (silent third-party bots are
@@ -1290,11 +1293,19 @@ pub fn evaluate_space_audience(
     } else {
         false
     };
+    let v2_members_incomplete =
+        is_v2_space && !v2_meta.as_ref().is_some_and(|m| m.members_complete);
+    let v2_boundary_unknown = is_v2_space
+        && v2_meta
+            .as_ref()
+            .is_none_or(|m| m.external_boundary == ExternalBoundary::Unknown);
 
-    let (scope, reason) = if space.has_external {
+    let (scope, reason) = if has_external {
         (AudienceScope::SpaceOnly, AudienceReason::HasExternal)
     } else if foreign_bot {
         (AudienceScope::SpaceOnly, AudienceReason::ForeignBotPresent)
+    } else if v2_members_incomplete {
+        (AudienceScope::SpaceOnly, AudienceReason::MembersIncomplete)
     } else if !complete {
         (
             AudienceScope::SpaceOnly,
@@ -1302,7 +1313,7 @@ pub fn evaluate_space_audience(
         )
     } else if bot_count_required && space.bot_count.is_none() {
         (AudienceScope::SpaceOnly, AudienceReason::BotCountUnknown)
-    } else if !membership_live {
+    } else if v2_boundary_unknown || !membership_live {
         (
             AudienceScope::SpaceOnly,
             AudienceReason::MembershipUnverified,
@@ -1333,7 +1344,7 @@ pub fn evaluate_space_audience(
         "reason" => reason.code(),
     )
     .increment(1);
-    if scope == AudienceScope::SpaceOnly && !space.has_external {
+    if scope == AudienceScope::SpaceOnly && !has_external {
         tracing::info!(
             space_id = %space.id,
             space_kind = %space.kind,
@@ -1403,6 +1414,44 @@ pub fn evaluate_space_audience(
         recorded_people,
         expected_people,
     })
+}
+
+/// Deterministic audience-aware disclosure check for `channel.v2` outbound writes
+/// (`live_turn`, `proactive_outbox`, `thread_append`, `outbound_v2`).
+///
+/// - For strictly verified `AudienceScope::Private` (owner-only), returns `Ok(None)`.
+/// - For `Workspace` or `SpaceOnly` (including external or unverified spaces), loads workspace
+///   contact/organization/space names via [`Names::load`] and returns `Ok(Some(terms))` whenever
+///   `text` mentions any contact, organization, or other space outside the evaluated audience.
+/// - Fails closed (`Ok(Some(["audience_unresolvable"]))`) if the sending account or workspace
+///   owner cannot be resolved.
+pub fn check_v2_outbound_text(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    connection_id: &str,
+    space: &crate::spaces::SpaceRow,
+    text: &str,
+    now_ms: i64,
+) -> steve_store::Result<Option<Vec<String>>> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let Ok((account, _)) = crate::bindings::connection_account(r, ws, connection_id) else {
+        return Ok(Some(vec!["audience_unresolvable".into()]));
+    };
+    let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
+        return Ok(Some(vec!["audience_unresolvable".into()]));
+    };
+    let eval = evaluate_space_audience(r, space, &account, &owner, now_ms)?;
+    if eval.scope == AudienceScope::Private {
+        return Ok(None);
+    }
+    let names = Names::load(r, ws)?;
+    let sensitive = names.sensitive_in(text, &eval.audience);
+    if !sensitive.is_empty() {
+        return Ok(Some(sensitive));
+    }
+    Ok(None)
 }
 
 /// The audience of a space: all recorded human members (never subtracting a human sender), whether

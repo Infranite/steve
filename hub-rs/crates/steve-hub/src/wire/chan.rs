@@ -130,6 +130,60 @@ impl steve_channels::conversations::Thread for CoreThread {
             .say_in_as(ws, conv, &turn.text, &turn.meta, turn.user.as_deref())
             .map_err(|e| e.to_string())
     }
+
+    fn stop_space(&self, ws: &str, space: &str) -> Result<bool, String> {
+        self.0
+            .stop_space(ws, space, None)
+            .map(|outcome| outcome.stopped())
+            .map_err(|e| e.to_string())
+    }
+
+    fn resolve_decision(
+        &self,
+        ws: &str,
+        actor_user_id: &str,
+        decision_id: &str,
+        choice: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let caller = steve_modules::Caller {
+            ws: ws.to_owned(),
+            me: actor_user_id.to_owned(),
+        };
+        self.0
+            .decision_command(
+                &caller,
+                decision_id,
+                None,
+                steve_core::DecisionCommand::Resolve {
+                    choice: choice.to_owned(),
+                    text: text.to_owned(),
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn dismiss_decision(
+        &self,
+        ws: &str,
+        actor_user_id: &str,
+        decision_id: &str,
+    ) -> Result<(), String> {
+        let caller = steve_modules::Caller {
+            ws: ws.to_owned(),
+            me: actor_user_id.to_owned(),
+        };
+        self.0
+            .decision_command(
+                &caller,
+                decision_id,
+                None,
+                steve_core::DecisionCommand::Dismiss,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// The channel module as the owner of steve-core's guest conversations.
@@ -357,7 +411,8 @@ struct ConversationStop {
 }
 
 /// `POST /conversations/:space/stop`: cancels an active or queued reply in a channel conversation
-/// (`chan:<space>`) and clears any orphaned processing reaction when no thread task remains.
+/// (`chan:<space>`), cancels any open `channel.v2` Bot live turns in that space, and clears any
+/// orphaned processing reaction when no thread task remains.
 async fn conversation_stop(
     Extension(ch): Extension<Channels>,
     Extension(core): Extension<steve_core::Core>,
@@ -496,16 +551,24 @@ async fn conversation_stop(
             }
         }
     };
+    let turns_cancelled = ch.cancel_v2_space_turns(&auth.space_id).await;
+    let effective_stopped = stopped || turns_cancelled > 0;
+    let effective_outcome = if !stopped && turns_cancelled > 0 {
+        "cancelling_active"
+    } else {
+        outcome_label
+    };
     metrics::counter!(
         "steve_thread_stop_requests_total",
         "space_kind" => "guest",
-        "outcome" => outcome_label,
+        "outcome" => effective_outcome,
     )
     .increment(1);
     Ok(Json(json!({
         "ok": true,
-        "stopped": stopped,
-        "outcome": outcome_label,
+        "stopped": effective_stopped,
+        "outcome": effective_outcome,
+        "turns_cancelled": turns_cancelled,
     })))
 }
 

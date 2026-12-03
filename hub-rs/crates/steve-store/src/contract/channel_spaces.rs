@@ -16,6 +16,7 @@ pub mod notification_routes;
 pub mod preferences;
 pub mod registration;
 pub mod rows;
+pub mod v2;
 
 pub struct PlatformChat {
     pub ws: String,
@@ -356,6 +357,10 @@ pub fn disconnect(w: &mut W<'_>, ws: &str, conn: &str, now: i64) -> Result<()> {
                 "account_id",
                 Func::coalesce([Expr::col("account_id"), Expr::val(account)]),
             )
+            .value("avatar_asset_id", Option::<&str>::None)
+            .value("members_complete", 0i64)
+            .value("external_boundary", "unknown")
+            .value("human_member_count", Option::<i64>::None)
             .value("updated", now)
             .and_where(Expr::col("id").in_subquery(abandoned)),
     )?;

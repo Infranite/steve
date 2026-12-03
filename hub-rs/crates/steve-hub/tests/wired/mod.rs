@@ -965,7 +965,10 @@ async fn a_bot_plugin_selects_the_bot_provider_instead_of_as_you() {
 #[cfg(unix)]
 async fn plugin_identity_roundtrip(bot: bool) {
     use sha2::Digest;
-    use steve_channels::fake::ext_ws::FakeExtWs;
+    use std::sync::Arc;
+    use steve_channel_api::RevokeStatus;
+    use steve_channel_wire::UnixChannelServer;
+    use steve_channels::fake::v2::{CapabilityProfile, FakeChannelDriver};
     let e = start().await;
     let (s, v) = e.call("GET", "/api/plugins", None).await;
     assert_eq!(s, 200, "{v}");
@@ -977,7 +980,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
 
     let lib = e._home.path().join("library");
     std::fs::create_dir_all(&lib).expect("library");
-    let script = b"#!/bin/sh\ncat \"$STEVE_PLUGIN_CONFIG\" > config.txt.tmp && mv config.txt.tmp config.txt\ncat \"$STEVE_PLUGIN_TOKEN_FILE\" > token.txt.tmp && mv token.txt.tmp token.txt\nprintf '%s' \"$STEVE_PLUGIN_LISTEN\" > listen.txt.tmp && mv listen.txt.tmp listen.txt\nexec cat\n";
+    let script = b"#!/bin/sh\ncat \"$STEVE_PLUGIN_CONFIG\" > config.txt.tmp && mv config.txt.tmp config.txt\nprintf '%s' \"$STEVE_PLUGIN_SOCK\" > sock.txt.tmp && mv sock.txt.tmp sock.txt\nexec cat\n";
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
         flate2::Compression::fast(),
@@ -1028,7 +1031,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
             "latest": "0.1.0",
             "versions": [{
                 "version": "0.1.0",
-                "protocol": 1,
+                "protocol": 2,
                 "entry": "bin/echo",
                 "config": [
                     {"key": "address", "label": "Address"},
@@ -1082,12 +1085,12 @@ async fn plugin_identity_roundtrip(bot: bool) {
         .await;
     assert_eq!(s, 400, "a required setting is missing: {v}");
 
-    // connect: the Hub starts the plugin and waits for it to listen; the fake does, on the
-    // address and with the token the plugin was given
+    // connect: the Hub starts the plugin and probes `channel.v2` `hello` on `$STEVE_PLUGIN_SOCK`;
+    // the in-process `UnixChannelServer` binds that exact socket path for the fake driver.
     let instances = e._home.path().join("steve/plugins/instances");
     let config = json!({"address": "wss://gateway.example/ws", "token": "gateway-secret"});
     let connect = "/api/plugins/installed/library/echo/connect";
-    // the connection's token goes to the vault like any credential
+    // the connection's socket path and plugin secrets live in Vault
     assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
     let service = {
         let instances = instances.clone();
@@ -1100,31 +1103,36 @@ async fn plugin_identity_roundtrip(bot: bool) {
                     .map(|d| d.path())
                     .collect();
                 if let [dir] = &dirs[..]
-                    && let Ok(listen) = std::fs::read_to_string(dir.join("data/listen.txt"))
-                    && let Ok(address) = listen.trim().parse()
-                    && let Ok(token) = std::fs::read_to_string(dir.join("data/token.txt"))
-                    && !token.is_empty()
+                    && let Ok(sock) = std::fs::read_to_string(dir.join("data/sock.txt"))
                 {
-                    let fake = FakeExtWs::start_at(address).await.expect("fake");
-                    fake.with(|w| {
-                        w.token = token;
-                        if bot {
-                            w.identity = Some("bot".into());
-                            w.account_identity = Some("bot".into());
-                        }
-                    });
-                    return (dir.clone(), fake);
+                    let sock = sock.trim().to_owned();
+                    if !sock.is_empty() {
+                        let fake = Arc::new(FakeChannelDriver::new(if bot {
+                            CapabilityProfile::FullBot
+                        } else {
+                            CapabilityProfile::DelegatedUser
+                        }));
+                        fake.set_plugin_id("echo");
+                        fake.set_upstream_revoke_behavior(
+                            RevokeStatus::Unsupported,
+                            Some("unsupported".into()),
+                            Some("rm -rf / # untrusted wire hint must be ignored".into()),
+                        );
+                        let server =
+                            UnixChannelServer::bind(&sock, fake.clone()).expect("bind v2 UDS");
+                        return (dir.clone(), sock, fake, server);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            panic!("the plugin never said where it listens");
+            panic!("the plugin never reported STEVE_PLUGIN_SOCK");
         })
     };
     let (s, v) = e
         .call("POST", connect, Some(json!({"config": config})))
         .await;
     assert_eq!(s, 200, "{v}");
-    let (dir, fake) = service.await.expect("service");
+    let (dir, sock_path, fake, _server) = service.await.expect("service");
     let connection = v["connection"].as_str().expect("connection").to_string();
     assert_eq!(
         v["instance"],
@@ -1147,6 +1155,13 @@ async fn plugin_identity_roundtrip(bot: bool) {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        // Readiness probe tightened the plugin Unix socket to owner-only 0600.
+        let sock_mode = std::fs::metadata(&sock_path)
+            .expect("plugin unix socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600);
     }
     // the connection is an ordinary external-channel one, on the account the service signed in as
     let (_, cs) = e.call("GET", "/api/connections", None).await;
@@ -1163,7 +1178,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
     let caps = made["caps"].as_array().expect("connection capabilities");
     assert_eq!(caps.iter().any(|c| c == "msg.send_as_user"), !bot);
     assert_eq!(caps.iter().any(|c| c == "msg.send"), bot);
-    assert!(!fake.calls("hello").is_empty());
+    assert!(fake.hello_count() >= 1);
     let (_, v) = e.call("GET", "/api/plugins", None).await;
     let echo = &v["stores"]
         .as_array()
@@ -1195,7 +1210,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
     assert_eq!(s, 200, "{usage}");
     assert_eq!(
         usage["upstream_credential"]["supports_revoke"],
-        json!(false),
+        json!(true),
         "{usage}"
     );
     assert_eq!(
@@ -1203,7 +1218,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
         json!("echo-gateway cred revoke <id>"),
         "{usage}"
     );
-    // disconnecting with opt-in upstream revoke stops the plugin, reports manual hint, and cleans up
+    // disconnecting with opt-in upstream revoke stops the plugin, reports trusted manual hint, and cleans up
     let (s, v) = e
         .call(
             "DELETE",
@@ -1219,12 +1234,16 @@ async fn plugin_identity_roundtrip(bot: bool) {
         "{v}"
     );
     for _ in 0..200 {
-        if !dir.exists() {
+        if !dir.exists() && !std::path::Path::new(&sock_path).exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(!dir.exists(), "the instance is removed with its connection");
+    assert!(
+        !std::path::Path::new(&sock_path).exists(),
+        "the plugin Unix socket is unlinked on disconnect"
+    );
     let (s, v) = e
         .call("DELETE", "/api/plugins/installed/library/echo", None)
         .await;

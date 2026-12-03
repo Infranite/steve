@@ -21,6 +21,7 @@ import { Conflicts, SpaceAvatar, kindLine } from "@/channels/space-bits"
 import { Rules, ruleText, ruleOk } from "@/channels/rules"
 import { BasisView } from "@/channels/basis"
 import { partyActor } from "@/actor"
+import { sameOriginPartyAvatar } from "@/channels/space-avatar"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { useT } from "@/i18n"
 
@@ -160,10 +161,18 @@ export function SpaceView({ id }: { id: string }) {
 
 function Msg({ m, spaceId, provider, bot, me }: { m: ChanMessage; spaceId: string; provider?: string | null; bot?: string; me: boolean }) {
   const t = useT()
+  if (m.kind === "system_notice") {
+    return (
+      <div className="my-1.5 flex items-center justify-center gap-1.5 rounded-full bg-muted/45 px-3 py-1 text-center type-footnote text-muted-foreground" data-msg={m.id} data-space-system-notice>
+        <ChannelMessageBody message={m} provider={provider} />
+        <span className="shrink-0 tabular-nums text-tertiary">{tm(m.created)}</span>
+      </div>
+    )
+  }
   const out = m.direction === "out"
   return (
     <div className={cn("-mx-3 flex gap-2.5 rounded-xl px-3 py-2.5", out && "bg-muted/60")} data-msg={m.id}>
-      {out ? <ActorAvatar actorId={me ? "me" : (bot ?? "me")} size={24} /> : <ActorAvatar actor={partyActor({ id: m.sender.party_id, name: m.sender.name || "?", avatar: m.sender.avatar })} size={24} />}
+      {out ? <ActorAvatar actorId={me ? "me" : (bot ?? "me")} size={24} /> : <ActorAvatar actor={partyActor({ id: m.sender.party_id, name: m.sender.name || "?", avatar: sameOriginPartyAvatar(m.sender.avatar) })} size={24} />}
       <div className="min-w-0 flex-1">
         <div className="type-footnote text-muted-foreground"><span className="font-medium text-foreground/80">{m.sender.name || t("channels:space.unknownSender")}</span> · <span className="tabular-nums">{tm(m.created)}</span>{MSG_STATUS[m.status] && <span className={m.status === "failed" ? "text-destructive" : undefined}> · {MSG_STATUS[m.status]}</span>}{m.on_behalf === "proxy" && ` · ${t("channels:space.proxy")}`}{m.history && <span title={t(m.history === "late" ? "channels:space.historyLateHint" : m.history === "backfill" ? "channels:space.historyBackfillHint" : "channels:space.historyBeforeHint")}> · {t("channels:space.history")}</span>}</div>
         <ChannelMessageBody message={m} provider={provider} />

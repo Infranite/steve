@@ -163,6 +163,7 @@ async fn a1_a_question_is_researched_in_the_conversation() {
             steve_types::WorkLiveEvent::SteveThinking {
                 on: true,
                 ws,
+                space: None,
                 phase: Some(phase),
                 started_at: Some(_),
                 at: Some(_),

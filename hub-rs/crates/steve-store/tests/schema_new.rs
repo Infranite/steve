@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use steve_store::{NoPublisher, Store, db};
 
 /// One table of each module migration, in migration order.
-const NEW_TABLES: [(&str, i64); 38] = [
+const NEW_TABLES: [(&str, i64); 40] = [
     ("connections", 5),
     ("ext_events", 6),
     ("spaces", 7),
@@ -48,6 +48,8 @@ const NEW_TABLES: [(&str, i64); 38] = [
     ("chan_reply_sources", 146),
     ("item_dispatch_jobs", 148),
     ("wf_deferred_wakeups", 154),
+    ("task_channel_bindings", 164),
+    ("channel_proactive_outbox", 164),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -288,10 +290,17 @@ fn rerunning_the_module_migrations_changes_nothing() {
     drop(t.store);
     let before = schema_of(&path);
     let c = Connection::open(&path).unwrap();
-    // Historical module migrations are directly repeatable. 034 contains one-shot ALTERs;
-    // their replay protection is the runner's schema_version transaction, exercised below. 035 is
-    // indexes only and repeatable again (036's indexes went with their table).
-    for m in db::MIGRATIONS[3..33].iter().chain(&db::MIGRATIONS[34..35]) {
+    // Historical module migrations are directly repeatable, except:
+    // - 012 (index 11) rebuilds `spaces` to its v12 column list, which would drop columns added by
+    //   later migrations (e.g. 160, 161, 162);
+    // - 034 (index 33) contains one-shot ALTERs.
+    // Their replay protection is the runner's schema_version transaction, exercised below.
+    // 035 is indexes only and repeatable again (036's indexes went with their table).
+    for m in db::MIGRATIONS[3..11]
+        .iter()
+        .chain(&db::MIGRATIONS[12..33])
+        .chain(&db::MIGRATIONS[34..35])
+    {
         c.execute_batch(m).unwrap();
     }
     // 031 made the merge lane's tables, which a later migration dropped: replayed, they go again
@@ -300,9 +309,8 @@ fn rerunning_the_module_migrations_changes_nothing() {
         .find(|m| m.contains("DROP TABLE IF EXISTS lanes;"))
         .unwrap();
     c.execute_batch(dropped).unwrap();
-    // Replaying the early module SQL also recreates the tables retired by 121 and 127, and 012
-    // rebuilds `spaces` to v12's column list (dropping columns added by 160). Replay those post-v34
-    // adjustments here; production never reapplies earlier migrations to an up-to-date store.
+    // Replaying the early module SQL also recreates the tables retired by 121 and 127. Replay
+    // those drops here; production never reapplies earlier migrations to an up-to-date store.
     c.execute_batch(
         "DROP TABLE IF EXISTS yolo_actions;
          DROP TABLE IF EXISTS yolo_windows;
@@ -313,11 +321,6 @@ fn rerunning_the_module_migrations_changes_nothing() {
          DROP TABLE IF EXISTS thread_items;",
     )
     .unwrap();
-    let spaces_audience = db::MIGRATIONS
-        .iter()
-        .find(|m| m.contains("ADD COLUMN membership_verified_conn"))
-        .unwrap();
-    c.execute_batch(spaces_audience).unwrap();
     drop(c);
     assert_eq!(schema_of(&path), before);
     db::migrate(&Connection::open(&path).unwrap()).unwrap();

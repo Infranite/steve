@@ -1,4 +1,5 @@
-//! Isolated manual HTTP fixture for outbound recovery. No production connections or real model.
+//! Isolated manual HTTP fixture for outbound recovery on `channel.v2`. No production
+//! connections or real model.
 use axum::{
     Extension, Json, Router,
     extract::Path,
@@ -9,10 +10,12 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+use steve_channel_api::WritePolicy;
+use steve_channel_wire::{DEFAULT_TEST_WS_TOKEN, WsChannelServer};
 use steve_channels::adapters::ext_ws::{self, ExtWs};
 use steve_channels::deliver::{Auth, OutRequest, OutTarget, Purpose};
 use steve_channels::disclosure::Disclosure;
-use steve_channels::fake::ext_ws::{FakeExtWs, TOKEN};
+use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_GROUP_SPACE, FakeChannelDriver};
 use steve_channels::outbound::{OutLink, Outbox};
 use steve_channels::{Channels, HandleRef, InboundMessage, Mention, Outbound, api, spaces};
 use steve_flow::{FlowSetup, LinearExecutor, testkit::FakeCore};
@@ -29,7 +32,8 @@ use zeroize::Zeroizing;
 struct Fixture {
     env: TestEnv,
     _keys: tempfile::TempDir,
-    fake: FakeExtWs,
+    _server: WsChannelServer,
+    fake: Arc<FakeChannelDriver>,
     ch: Channels,
     out: Mutex<Arc<Outbox>>,
     conn: String,
@@ -48,16 +52,17 @@ impl steve_channels::respond::Responder for Record {
 }
 async fn state(Extension(f): F) -> ApiResult<Json<Value>> {
     let messages = steve_store::testkit::channels::outbound(f.env.store())?;
+    let sent_count = f.fake.sent_messages().len();
     Ok(Json(
-        json!({"messages":messages,"writes":f.fake.with(|w|w.writes.clone()),"calls":f.fake.calls("messages.reply")}),
+        json!({"messages": messages, "sent_count": sent_count}),
     ))
 }
 async fn request(Extension(f): F, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
     let source = steve_store::uid("src");
     let mut inbound = InboundMessage::text(
-        "fixture-chat",
+        DEFAULT_GROUP_SPACE,
         source.clone(),
-        HandleRef::new(ext_ws::SYSTEM, "u_requester"),
+        HandleRef::new(ext_ws::SYSTEM, "fake-realm-1:id:u_requester"),
         "manual fixture request",
         f.ch.now(),
     );
@@ -89,20 +94,20 @@ async fn request(Extension(f): F, Json(body): Json<Value>) -> ApiResult<Json<Val
             },
         )
         .await?;
-    Ok(Json(
-        json!({"message_id":delivered.message_id(),"decision_id":delivered.decision_id(),"outcome":format!("{delivered:?}")}),
-    ))
+    Ok(Json(json!({
+        "message_id": delivered.message_id(),
+        "decision_id": delivered.decision_id(),
+        "outcome": format!("{delivered:?}")
+    })))
 }
 async fn policy(Extension(f): F, Json(body): Json<Value>) -> Json<Value> {
     let refused = body["refused"] == true;
-    f.fake.with(|w| {
-        if refused {
-            w.forbidden_targets.insert("fixture-chat".into());
-        } else {
-            w.forbidden_targets.remove("fixture-chat");
-        }
-    });
-    Json(json!({"refused":refused,"authorization_changed_by":"isolated fixture operator"}))
+    if refused {
+        f.fake.forbid_space(DEFAULT_GROUP_SPACE);
+    } else {
+        f.fake.unforbid_space(DEFAULT_GROUP_SPACE);
+    }
+    Json(json!({"refused": refused, "authorization_changed_by": "isolated fixture operator"}))
 }
 async fn decide(
     Extension(f): F,
@@ -124,24 +129,21 @@ async fn tick(Extension(f): F, Json(body): Json<Value>) -> Json<Value> {
         .clock
         .advance(body["advance_ms"].as_i64().unwrap_or(11_000));
     let out = f.out.lock().unwrap().clone();
-    Json(json!({"sent":out.send_due(&f.ch).await}))
+    Json(json!({"sent": out.send_due(&f.ch).await}))
 }
 async fn restart(Extension(f): F) -> Json<Value> {
     let link = OutLink::new();
     link.bind_clock(f.env.clock.clone());
     *f.out.lock().unwrap() = Arc::new(Outbox::new(link));
-    Json(json!({"reopened":"Outbox; fixture adapter retained"}))
+    Json(json!({"reopened": "Outbox; fixture adapter retained"}))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let fake = FakeExtWs::start().await?;
-    fake.with(|w| {
-        w.identity = Some("bot".into());
-        w.account_identity = Some("bot".into());
-        w.write_policy = "restricted".into();
-        w.forbidden_targets.insert("fixture-chat".into());
-    });
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    fake.set_write_policy(WritePolicy::Restricted);
+    fake.forbid_space(DEFAULT_GROUP_SPACE);
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone()).await?;
     let flow_setup = FlowSetup::new(Arc::new(FakeCore::default()));
     let disclosure = Disclosure::new();
     let link = OutLink::new();
@@ -196,8 +198,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build();
     late.set(&ch);
     let mut fields = BTreeMap::new();
-    fields.insert(ext_ws::URL.into(), Zeroizing::new(fake.url()));
-    fields.insert(ext_ws::TOKEN.into(), Zeroizing::new(TOKEN.into()));
+    fields.insert(ext_ws::URL.into(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.into(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.into()),
+    );
     let conn = conns
         .create(&caller(WS, ME), ext_ws::BOT_ADAPTER, &fields, json!({}))
         .await?
@@ -215,6 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Arc::new(Fixture {
         env,
         _keys: keys,
+        _server: server,
         fake,
         ch: ch.clone(),
         out: Mutex::new(Arc::new(Outbox::new(link))),

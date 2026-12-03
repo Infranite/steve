@@ -28,6 +28,8 @@ python3 scripts/test-select-macos-runner.py
 python3 scripts/test-macos-runner-watchdog.py
 python3 scripts/test-free-hosted-macos-disk.py
 python3 scripts/test-setup-self-hosted-python.py
+python3 scripts/test-setup-self-hosted-rust.py
+python3 scripts/test-self-hosted-local-archive.py
 python3 scripts/test-prune-self-hosted-cache.py
 python3 scripts/test-rerun-unacquired.py
 python3 scripts/test-ci-workflow.py

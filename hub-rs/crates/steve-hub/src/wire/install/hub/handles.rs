@@ -46,6 +46,7 @@ install! { install(reg, cx) [auth, backend, built, core, harnesses, jobs, local_
             harnesses: harnesses.clone(),
             nodes: nodes.clone(),
             lifecycle: built.lifecycle.clone(),
+            channels: Some(built.seams.channels.clone()),
             thread_recover_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }),
         auth: auth.router(),

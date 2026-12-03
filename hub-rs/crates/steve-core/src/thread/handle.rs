@@ -98,6 +98,7 @@ fn format_thread_error(e: &CoreError) -> String {
 struct ThinkingGuard<'a> {
     core: &'a Core,
     ws: &'a str,
+    space: Option<&'a str>,
     task_id: &'a str,
     active: bool,
     is_main: bool,
@@ -116,6 +117,7 @@ impl Drop for ThinkingGuard<'_> {
                     steve_types::WorkLiveEvent::SteveThinking {
                         on: false,
                         ws: self.ws.to_owned().into(),
+                        space: self.space.map(str::to_owned),
                         phase: None,
                         started_at: None,
                         at: Some(steve_types::Millis(now())),
@@ -210,27 +212,27 @@ impl Core {
             }
         };
         let t0 = now();
-        let quiet = conv.guest();
-        let is_main = !quiet && space == super::MAIN;
+        let is_main = !conv.guest() && space == super::MAIN;
+        let live_space = (!is_main).then_some(space);
         if is_main {
             self.begin_live_main(ws, &task.id, Some(&task.origin_message_id), t0);
         }
-        if !quiet {
-            self.store().store().publish(steve_types::LiveEvent::from(
-                steve_types::WorkLiveEvent::SteveThinking {
-                    on: true,
-                    ws: ws.to_owned().into(),
-                    phase: None,
-                    started_at: Some(steve_types::Millis(t0)),
-                    at: Some(steve_types::Millis(t0)),
-                },
-            ));
-        }
+        self.store().store().publish(steve_types::LiveEvent::from(
+            steve_types::WorkLiveEvent::SteveThinking {
+                on: true,
+                ws: ws.to_owned().into(),
+                space: live_space.map(str::to_owned),
+                phase: None,
+                started_at: Some(steve_types::Millis(t0)),
+                at: Some(steve_types::Millis(t0)),
+            },
+        ));
         let _thinking = ThinkingGuard {
             core: self,
             ws,
+            space: live_space,
             task_id: &task.id,
-            active: !quiet,
+            active: true,
             is_main,
         };
         let steps = Mutex::new(Steps::default());

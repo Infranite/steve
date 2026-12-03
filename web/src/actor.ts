@@ -35,14 +35,75 @@ export type ActorResolveContext = {
   delegatedApprovalName?: string
 }
 
-const SAFE_URL = /^(https?:\/\/|\/|data:image\/)/i
+export const MAX_AVATAR_URL_CHARS = 2048
+const PARTY_AVATAR_PREFIX = "/api/parties/"
+const PARTY_AVATAR_SUFFIX = "/avatar"
+const ASCII_SPACE_CODE = 0x20
+const ASCII_DEL_CODE = 0x7f
+const ASCII_ZERO_CODE = 0x30
+const ASCII_NINE_CODE = 0x39
+const ASCII_UPPER_A_CODE = 0x41
+const ASCII_UPPER_Z_CODE = 0x5a
+const ASCII_LOWER_A_CODE = 0x61
+const ASCII_LOWER_Z_CODE = 0x7a
+const ASCII_DOT_CODE = 0x2e
+const ASCII_UNDERSCORE_CODE = 0x5f
+const ASCII_HYPHEN_CODE = 0x2d
+
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= ASCII_SPACE_CODE || code === ASCII_DEL_CODE) return true
+  }
+  return false
+}
+
+function isSafeAvatarUrlScheme(value: string): boolean {
+  const low = value.toLowerCase()
+  if (low.startsWith("https://") || low.startsWith("http://") || low.startsWith("data:image/")) {
+    return true
+  }
+  return value.startsWith("/") && !value.startsWith("//")
+}
+
+/** Exact mirror of Rust's `steve_channel_api::is_valid_path_segment_id` without regexes. */
+export function isValidPathSegmentId(segment: string): boolean {
+  if (!segment || segment === "." || segment === "..") return false
+  for (let i = 0; i < segment.length; i++) {
+    const code = segment.charCodeAt(i)
+    const isDigit = code >= ASCII_ZERO_CODE && code <= ASCII_NINE_CODE
+    const isUpper = code >= ASCII_UPPER_A_CODE && code <= ASCII_UPPER_Z_CODE
+    const isLower = code >= ASCII_LOWER_A_CODE && code <= ASCII_LOWER_Z_CODE
+    const isPunct =
+      code === ASCII_DOT_CODE || code === ASCII_UNDERSCORE_CODE || code === ASCII_HYPHEN_CODE
+    if (!isDigit && !isUpper && !isLower && !isPunct) return false
+  }
+  return true
+}
+
+function isValidPartyAvatarPath(value: string): boolean {
+  if (
+    value.length > MAX_AVATAR_URL_CHARS ||
+    !value.startsWith(PARTY_AVATAR_PREFIX) ||
+    !value.endsWith(PARTY_AVATAR_SUFFIX)
+  ) {
+    return false
+  }
+  const id = value.slice(PARTY_AVATAR_PREFIX.length, value.length - PARTY_AVATAR_SUFFIX.length)
+  return isValidPathSegmentId(id)
+}
 
 /** Picture URL for an avatar ref: Hub-uploaded file takes precedence over a provider URL. */
 export function avatarSrc(a: unknown): string | undefined {
   if (!a || typeof a !== "object") return undefined
   const ref = a as { file?: unknown; url?: unknown }
   if (typeof ref.file === "string" && ref.file.trim()) return fileUrl(ref.file.trim())
-  if (typeof ref.url === "string" && SAFE_URL.test(ref.url.trim())) return ref.url.trim()
+  if (typeof ref.url === "string") {
+    const trimmed = ref.url.trim()
+    if (!trimmed || hasControlOrSpace(trimmed) || !isSafeAvatarUrlScheme(trimmed)) return undefined
+    if (trimmed.startsWith(PARTY_AVATAR_PREFIX) && !isValidPartyAvatarPath(trimmed)) return undefined
+    return trimmed
+  }
   return undefined
 }
 

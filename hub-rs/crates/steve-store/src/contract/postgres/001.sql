@@ -158,7 +158,13 @@ CREATE TABLE revisions (
 
 CREATE TABLE connections (
     id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id)
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    account_mode TEXT CHECK (account_mode IS NULL OR account_mode IN ('bot', 'delegated_user')),
+    tenant_kind TEXT CHECK (tenant_kind IS NULL OR tenant_kind IN ('enterprise', 'personal', 'community', 'unknown')),
+    tenant_name TEXT,
+    org_party_id TEXT,
+    capabilities_json TEXT,
+    capabilities_updated_at BIGINT
 );
 CREATE TABLE gh_repos (
     id TEXT PRIMARY KEY,

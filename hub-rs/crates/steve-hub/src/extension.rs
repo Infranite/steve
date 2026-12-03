@@ -1476,6 +1476,7 @@ mod tests {
             steve_types::WorkLiveEvent::SteveThinking {
                 on: true,
                 ws: "a".into(),
+                space: None,
                 phase: None,
                 started_at: None,
                 at: None,

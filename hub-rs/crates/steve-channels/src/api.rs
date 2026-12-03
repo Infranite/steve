@@ -8,6 +8,8 @@
 //! | `POST /spaces/:id/rules/to-flow` | the effective rules become a `kind=response` flow → `Space` (`flow_id`) |
 //! | `DELETE /spaces/:id/flow` | back to the rules (the flow is disabled, kept) → `Space` |
 //! | `GET /spaces/:id/messages?before=&limit=` | `ChanMessage[]` (limit ≤100; purged text is `null`) |
+//! | `GET /spaces/:id/avatar` | raster image bytes of a space's proxied avatar ([`crate::avatars`]); errors `{error, reason}` |
+//! | `GET /parties/:id/avatar` | raster image bytes of a contact's proxied avatar ([`crate::avatars`]); errors `{error, reason}` |
 //! | `GET /chan-messages/:id/resources/:n?download=1` | the bytes of attachment `n` (an image or file of an inbound message in a space you see; [`crate::media`]); errors `{error, reason}` |
 //! | `GET /chan-messages/:id/context` | context for a channel decision card (inbound handoff or outbound draft): `{direction, space, as_you, text, reply_to?, before[]}` |
 //! | `GET /chan-messages/:id/open-url` | `{url}`: the link that opens it (or its chat) in its platform's own client, `null` when there is none or its space is not yours |
@@ -32,6 +34,8 @@ pub fn routes(ch: Channels) -> Router<Modules> {
     Router::new()
         .route("/spaces", get(list))
         .route("/spaces/{id}", get(detail).patch(patch))
+        .route("/spaces/{id}/avatar", get(space_avatar))
+        .route("/parties/{id}/avatar", get(party_avatar))
         .route("/spaces/{id}/messages", get(page))
         .route("/spaces/{id}/rules/to-flow", post(to_flow))
         .route("/spaces/{id}/flow", delete(back_to_rules))
@@ -529,6 +533,71 @@ fn resource_response(f: crate::media::Fetched, download: bool) -> Response {
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    r
+}
+
+/// `GET /spaces/:id/avatar`: proxied raster avatar of a space (`png|jpeg|gif|webp`, magic-byte
+/// sniffed, fail-closed on non-image payloads).
+async fn space_avatar(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> Response {
+    let v = match viewer(&ch, &who) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match crate::avatars::fetch_space_avatar(&ch, &v, &id).await {
+        Ok(f) => avatar_response(f),
+        Err(e) => avatar_error_response(e),
+    }
+}
+
+/// `GET /parties/:id/avatar`: proxied raster avatar of a `channel.v2` contact party
+/// (`png|jpeg|gif|webp`, magic-byte sniffed, fail-closed on non-image payloads).
+async fn party_avatar(Extension(ch): Cx, who: Caller, Path(id): Path<String>) -> Response {
+    let v = match viewer(&ch, &who) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match crate::avatars::fetch_party_avatar(&ch, &v, &id).await {
+        Ok(f) => avatar_response(f),
+        Err(e) => avatar_error_response(e),
+    }
+}
+
+fn avatar_error_response(e: crate::avatars::AvatarError) -> Response {
+    let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut r = (
+        status,
+        Json(json!({"error": e.to_string(), "reason": e.outcome_label()})),
+    )
+        .into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn avatar_response(f: crate::avatars::FetchedAvatar) -> Response {
+    let len = f.bytes.len();
+    let mut r = (StatusCode::OK, f.bytes).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(f.mime));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if let Ok(cc) = HeaderValue::from_str(&format!(
+        "private, max-age={}",
+        crate::avatars::AVATAR_HTTP_MAX_AGE_SECS
+    )) {
+        h.insert(header::CACHE_CONTROL, cc);
+    }
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
