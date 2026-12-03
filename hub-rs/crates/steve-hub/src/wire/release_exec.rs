@@ -6,6 +6,7 @@
 //! time-bounded, and at-most-once.
 
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,18 +17,56 @@ use steve_store::StoreError;
 
 use super::flow_cmd::{prepare_dir, resource_of};
 use super::node_runtime::{LedgerEntry, is_transient_ledger_error};
+use super::node_secrets::NodeSecrets;
 use super::workspaces::{At, PlacementError, Subject, Workspaces};
 
 /// Past the release command's own deadline, how long its final ledger receipt may take to arrive.
 const ANSWER_GRACE: Duration = Duration::from_secs(60);
 
+/// One-time secret reference ID for the release drain token delivered via `ExecSpec::secrets`.
+const DRAIN_TOKEN_SECRET_ID: &str = "steve_drain_token";
+/// Environment variable name under which the Node injects the one-time drain token.
+const DRAIN_TOKEN_ENV_NAME: &str = "STEVE_DRAIN_TOKEN";
+
+struct DrainTokenSecret(String);
+
+impl steve_modules::vault::UseValues for DrainTokenSecret {
+    fn value(
+        &self,
+        label: &str,
+    ) -> steve_modules::vault::VaultResult<steve_modules::vault::secret::SecretBytes> {
+        if label != DRAIN_TOKEN_SECRET_ID {
+            return Err(steve_modules::ApiError::not_found("secret").into());
+        }
+        Ok(steve_modules::vault::secret::SecretBytes::new(
+            self.0.as_bytes().to_vec(),
+        ))
+    }
+}
+
+/// Retires a release step's one-time secret grant when `run` returns or is cancelled.
+struct SecretGrantGuard {
+    secrets: Arc<NodeSecrets>,
+    op: String,
+}
+
+impl Drop for SecretGrantGuard {
+    fn drop(&mut self) {
+        self.secrets.end(&self.op);
+    }
+}
+
 pub struct NodeReleaseExecutor {
     workspaces: Arc<Workspaces>,
+    secrets: Arc<NodeSecrets>,
 }
 
 impl NodeReleaseExecutor {
-    pub fn new(workspaces: Arc<Workspaces>) -> Arc<Self> {
-        Arc::new(Self { workspaces })
+    pub fn new(workspaces: Arc<Workspaces>, secrets: Arc<NodeSecrets>) -> Arc<Self> {
+        Arc::new(Self {
+            workspaces,
+            secrets,
+        })
     }
 }
 
@@ -60,6 +99,41 @@ impl ReleaseExecutor for NodeReleaseExecutor {
                 };
             }
         };
+        // Release steps run unsandboxed with the Hub's loopback drain token and STEVE_HOME;
+        // they may NEVER execute on a remote Node even if a `hub` project has a remote binding.
+        if !self.workspaces.is_local_placement(&placed) {
+            return ReleaseExecOutcome::NotStarted {
+                reason: format!(
+                    "release steps can only execute on the Hub's local Node (project resolved to remote node `{}`)",
+                    placed.node_id
+                ),
+            };
+        }
+        let expected_local = match self.workspaces.hub_path(Path::new(&req.project_path)) {
+            Ok(p) => p,
+            Err(PlacementError::LocalOff) => {
+                return ReleaseExecOutcome::NotStarted {
+                    reason: "local Node is not running".into(),
+                };
+            }
+            Err(PlacementError::Outside) => {
+                return ReleaseExecOutcome::NotStarted {
+                    reason: "approved release directory is outside the local Node roots".into(),
+                };
+            }
+            Err(e) => {
+                return ReleaseExecOutcome::NotStarted {
+                    reason: e.to_string(),
+                };
+            }
+        };
+        if !self.workspaces.is_local_placement(&expected_local) || placed.at != expected_local.at {
+            return ReleaseExecOutcome::NotStarted {
+                reason:
+                    "project placement directory does not match the approved release working directory"
+                        .into(),
+            };
+        }
         let caps = match placed.node.probe(false).await {
             Ok(c) => c,
             Err(e) => {
@@ -86,6 +160,17 @@ impl ReleaseExecutor for NodeReleaseExecutor {
                 Err(e) => return ReleaseExecOutcome::NotStarted { reason: e },
             };
         let deadline = steve_store::now() + req.timeout.as_millis() as i64;
+        let has_drain_token = !req.drain_token.is_empty();
+        let secrets = if has_drain_token {
+            vec![SecretRef {
+                id: DRAIN_TOKEN_SECRET_ID.into(),
+                how: SecretDelivery::Env {
+                    name: DRAIN_TOKEN_ENV_NAME.into(),
+                },
+            }]
+        } else {
+            vec![]
+        };
         let spec = ExecSpec {
             workspace,
             command: req.command,
@@ -99,14 +184,32 @@ impl ReleaseExecutor for NodeReleaseExecutor {
                 max_cost: None,
             },
             env: req.env,
-            secrets: vec![],
+            secrets,
             unsandboxed: true,
             env_mode: ExecEnvMode::Minimal,
         };
         let op = derived_id("op_rel", &req.operation_id);
         let subject = format!("release:{}", req.item_id);
         let runtime = &placed.runtime;
-        if let Err(e) = runtime.submit(&op, &subject, "exec", spec) {
+        let _secret_guard = has_drain_token.then(|| SecretGrantGuard {
+            secrets: self.secrets.clone(),
+            op: op.clone(),
+        });
+        let submit_res = if has_drain_token {
+            let values: Arc<dyn steve_modules::vault::UseValues> =
+                Arc::new(DrainTokenSecret(req.drain_token));
+            self.secrets.submit_push(
+                &op,
+                placed.node_id.clone(),
+                vec![DRAIN_TOKEN_SECRET_ID.into()],
+                values,
+                || Ok(runtime.ledger(&op)?.is_none()),
+                || runtime.submit(&op, &subject, "exec", spec),
+            )
+        } else {
+            runtime.submit(&op, &subject, "exec", spec)
+        };
+        if let Err(e) = submit_res {
             match runtime.ledger(&op) {
                 Ok(Some(l)) if l.subject == subject => {}
                 Ok(_) => {
@@ -229,6 +332,7 @@ mod tests {
 
     use super::NodeReleaseExecutor;
     use crate::wire::node_runtime::{NodeRuntime, Sink};
+    use crate::wire::node_secrets::NodeSecrets;
     use crate::wire::node_tools::tests::Ends;
     use crate::wire::workspaces::{LocalFace, Workspaces};
 
@@ -238,6 +342,7 @@ mod tests {
         node: Arc<steve_node::LocalNode>,
         runtime: Arc<NodeRuntime>,
         store: Store,
+        secrets: Arc<NodeSecrets>,
         exec: Arc<NodeReleaseExecutor>,
     }
 
@@ -272,6 +377,8 @@ mod tests {
             })
             .unwrap(),
         );
+        let secrets = NodeSecrets::new();
+        node.connect_secrets(secrets.for_node(NodeId::new("local").unwrap()));
         let runtime = NodeRuntime::new(store.clone(), node.clone(), Arc::new(Ends));
         node.connect(Arc::new(Sink(Arc::downgrade(&runtime))), None);
         runtime.start();
@@ -290,7 +397,8 @@ mod tests {
             node,
             runtime,
             store,
-            exec: NodeReleaseExecutor::new(ws),
+            secrets: secrets.clone(),
+            exec: NodeReleaseExecutor::new(ws, secrets),
         }
     }
 
@@ -317,9 +425,9 @@ mod tests {
                     project_path.to_string_lossy().into_owned(),
                 ),
                 ("STEVE_PORT".into(), "8440".into()),
-                ("STEVE_DRAIN_TOKEN".into(), "tok-123".into()),
                 ("STEVE_RELEASE_OPERATION".into(), op_id.into()),
             ],
+            drain_token: "tok-123".into(),
             policy: release_execution_policy(),
             timeout,
             max_output_bytes: RELEASE_OUTPUT_CAP_BYTES,
@@ -339,14 +447,14 @@ mod tests {
         )
         .unwrap();
 
+        let tok_file = proj.join("drain_token.out");
+        let cmd = format!(
+            "printf '%s' \"$STEVE_DRAIN_TOKEN\" > '{}' && env",
+            tok_file.display()
+        );
         let outcome = h
             .exec
-            .run(make_req(
-                &proj,
-                "op_min_env",
-                "env",
-                Duration::from_secs(10),
-            ))
+            .run(make_req(&proj, "op_min_env", &cmd, Duration::from_secs(10)))
             .await;
         let ReleaseExecOutcome::Exited {
             code,
@@ -359,6 +467,11 @@ mod tests {
         };
         assert_eq!(code, Some(0));
         assert!(!truncated);
+        assert_eq!(
+            std::fs::read_to_string(&tok_file).unwrap(),
+            "tok-123",
+            "drain token must reach child via one-time secrets channel"
+        );
         let keys: HashSet<&str> = stdout
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, _)| k))
@@ -381,6 +494,16 @@ mod tests {
         let entry = h.runtime.ledger(&op).unwrap().expect("ledger entry");
         assert_eq!(entry.subject, "release:ST-682");
         assert_eq!(entry.state, "finished");
+        let persisted = h
+            .store
+            .read(|r| steve_store::node_commands::record(r, &op, None))
+            .unwrap()
+            .expect("persisted command record");
+        assert!(
+            !persisted.request.to_string().contains("tok-123"),
+            "drain token must never persist in plaintext in node_commands.request: {}",
+            persisted.request
+        );
         h.node.shutdown().await;
     }
 
@@ -464,7 +587,7 @@ mod tests {
             None,
             vec![],
         );
-        let exec = NodeReleaseExecutor::new(ws);
+        let exec = NodeReleaseExecutor::new(ws, NodeSecrets::new());
         let marker = proj.join("should-not-exist");
         let cmd = format!(": > '{}'", marker.display());
         let outcome = exec
@@ -510,6 +633,160 @@ mod tests {
             "expected NotStarted when ceiling forbids FullAccess, got {outcome:?}"
         );
         assert!(!marker.exists());
+        h.node.shutdown().await;
+    }
+
+    struct QuietPeer;
+    #[async_trait::async_trait]
+    impl steve_node_wire::Handler for QuietPeer {
+        async fn handle(&self, method: &str, _: serde_json::Value) -> ApiResult<serde_json::Value> {
+            Err(steve_node_wire::conn::unsupported(method))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_exec_refuses_remote_bound_hub_project_without_submitting_ledger() {
+        let h = setup(steve_node::PolicyCeiling::unlimited());
+        let proj = h.root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        steve_store::testkit::hub::mutations::seed_users_for_a_remote_node_gets_only_work_of_a_workspace_its_pairer_owns(&h.store)
+            .unwrap();
+        steve_store::testkit::hub::workspace_cases::seed_project(
+            &h.store,
+            "p1",
+            "hub",
+            proj.to_str().unwrap(),
+        )
+        .unwrap();
+        // Keep projects.device_id = "hub" while replacing the project_node_bindings row with an
+        // active remote binding (`n_u`, `work/repo`), reproducing 943-B2.
+        steve_store::testkit::hub::workspace_cases::set_project_binding_node(
+            &h.store,
+            "p1",
+            "n_u",
+            "work/repo",
+        )
+        .unwrap();
+
+        let fleet = crate::nodes::NodeFleet::new(
+            h.store.clone(),
+            h.root.clone(),
+            Some(Arc::new(Ends)),
+            None,
+        );
+        let (hub_end, node_end) = steve_node_wire::testkit::pair();
+        let hub_conn = steve_node_wire::Conn::spawn(
+            hub_end.sink,
+            hub_end.stream,
+            1,
+            Arc::new(QuietPeer),
+            steve_node_wire::ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let _peer_conn = steve_node_wire::Conn::spawn(
+            node_end.sink,
+            node_end.stream,
+            1,
+            Arc::new(QuietPeer),
+            steve_node_wire::ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        assert!(
+            fleet
+                .remote(&NodeId::new("n_u").unwrap())
+                .attach(hub_conn, false)
+        );
+
+        let ws = Workspaces::new(
+            h.store.clone(),
+            Some(LocalFace {
+                node: h.node.clone(),
+                runtime: h.runtime.clone(),
+            }),
+            Some(fleet),
+            vec![],
+        );
+        // Confirm placement_of indeed routes p1 to the remote Node before calling NodeReleaseExecutor.
+        let placed = ws
+            .placement_of(crate::wire::workspaces::Subject::Project("p1"))
+            .unwrap();
+        assert_eq!(placed.node_id.as_str(), "n_u");
+
+        let exec = NodeReleaseExecutor::new(ws, h.secrets.clone());
+        let outcome = exec
+            .run(make_req(
+                &proj,
+                "op_remote_b2",
+                "echo should-not-run",
+                Duration::from_secs(10),
+            ))
+            .await;
+        match outcome {
+            ReleaseExecOutcome::NotStarted { reason } => {
+                assert!(
+                    reason.contains("local Node") && reason.contains("n_u"),
+                    "expected local-Node refusal mentioning n_u, got: {reason}"
+                );
+            }
+            other => panic!("expected NotStarted for remote-bound hub project, got {other:?}"),
+        }
+        let op = derived_id("op_rel", "op_remote_b2");
+        let ledger = h
+            .store
+            .read(|r| steve_store::node_commands::record(r, &op, None))
+            .unwrap();
+        assert!(
+            ledger.is_none(),
+            "must not submit any node_commands ledger row to a remote Node: {ledger:?}"
+        );
+        h.node.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_exec_refuses_mismatched_approved_working_directory() {
+        let h = setup(steve_node::PolicyCeiling::unlimited());
+        let proj_a = h.root.join("proj_a");
+        let proj_b = h.root.join("proj_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        steve_store::testkit::hub::workspace_cases::seed_project(
+            &h.store,
+            "p1",
+            "hub",
+            proj_a.to_str().unwrap(),
+        )
+        .unwrap();
+        steve_store::testkit::hub::workspace_cases::seed_project(
+            &h.store,
+            "p2",
+            "hub",
+            proj_b.to_str().unwrap(),
+        )
+        .unwrap();
+        // Request claims approved working directory `proj_b` while `p1` is placed at `proj_a`.
+        let outcome = h
+            .exec
+            .run(make_req(
+                &proj_b,
+                "op_dir_mismatch",
+                "echo should-not-run",
+                Duration::from_secs(10),
+            ))
+            .await;
+        assert!(
+            matches!(outcome, ReleaseExecOutcome::NotStarted { .. }),
+            "expected NotStarted for mismatched directory, got {outcome:?}"
+        );
+        let op = derived_id("op_rel", "op_dir_mismatch");
+        let ledger = h
+            .store
+            .read(|r| steve_store::node_commands::record(r, &op, None))
+            .unwrap();
+        assert!(ledger.is_none());
         h.node.shutdown().await;
     }
 }

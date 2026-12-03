@@ -4006,11 +4006,12 @@ impl WorkspaceExecutor for LocalNode {
         self.check_policy(&c.body.policy)?;
         if c.body.unsandboxed
             && (c.body.policy.sandbox != SandboxRequirement::None
-                || c.body.policy.permissions != PermissionMode::FullAccess)
+                || c.body.policy.permissions != PermissionMode::FullAccess
+                || c.body.env_mode != ExecEnvMode::Minimal)
         {
             return Err(Error::new(
                 Code::Invalid,
-                "unsandboxed exec requires sandbox=none and permissions=full_access",
+                "unsandboxed exec requires sandbox=none, permissions=full_access, and env_mode=minimal",
             )
             .with_param("operation", c.id.to_string()));
         }

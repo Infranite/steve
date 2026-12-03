@@ -275,7 +275,7 @@ pub async fn create(
 /// displays and shell invocations cannot be spoofed or split across lines.
 fn valid_release_cmd(cmd: &str) -> bool {
     let trimmed = cmd.trim();
-    check_len(trimmed, 1, 2000) && !trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+    check_len(trimmed, 1, 2000) && !trimmed.chars().any(char::is_control)
 }
 
 fn record_release_config_metric(action: &'static str, outcome: &'static str) {
@@ -303,7 +303,8 @@ pub async fn patch_one(
         Patch::Value(Some(_)) => Some("update"),
     };
     if let Some(action) = release_action
-        && c.user.get("role").and_then(Value::as_str) != Some("owner")
+        && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service()
+            || c.user.get("role").and_then(Value::as_str) != Some("owner"))
     {
         record_release_config_metric(action, "forbidden");
         return Err(ApiError::Json(
@@ -370,12 +371,11 @@ pub async fn patch_one(
     }
     st.write(move |r| {
         if let Some(action) = release_action {
-            let is_ws_owner =
-                r.0.read::<_, StoreError>(|tx| {
-                    Ok(Members::new(tx).role(&c.ws, &c.me)?.as_deref() == Some("owner"))
-                })
+            let is_release_owner = r
+                .0
+                .read::<_, StoreError>(|tx| steve_store::approval::release_owner(tx, &c.ws, &c.me))
                 .map_err(|e| ApiError::internal(e.to_string()))?;
-            if !is_ws_owner {
+            if !is_release_owner {
                 record_release_config_metric(action, "forbidden");
                 return Err(ApiError::Json(
                     403,

@@ -1225,6 +1225,90 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
         "non-owner must not resolve a release approval card: {body}"
     );
 
+    // 6b) Service principal (`svc:*`) cannot edit project.release or approve a release card,
+    //     even if granted workspace owner role (943-S1).
+    let svc_token = "tok_svc_issue_682";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "svc:release_bot",
+        "sub_svc_682",
+        "ReleaseSvc",
+        "owner",
+        "default",
+        "owner",
+        svc_token,
+    )
+    .unwrap();
+    let svc_cookie = format!("steve_session={svc_token}");
+    let (s, body) = hub
+        .call_as(
+            &svc_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": { "kind": "script", "cmd": "/tmp/svc-evil.sh" } })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "service principal must not edit project release script: {body}"
+    );
+    let (s, body) = hub
+        .call_as(
+            &svc_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/decisions/{}", dec.id),
+            Some(json!({ "choice": "yes" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "service principal must not resolve a release approval card: {body}"
+    );
+
+    // 6c) Workspace-only owner (users.role = member, workspace_members.role = owner) is rejected
+    //     identically on BOTH project.release edit and release decision approval (943-S1).
+    let ws_owner_token = "tok_ws_owner_issue_682";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_682",
+        "sub_ws_owner_682",
+        "WsOnlyOwner",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+    let (s, body) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "release": { "kind": "script", "cmd": "/tmp/ws-owner-evil.sh" } })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "workspace-only owner (non-instance owner) must not edit project release script: {body}"
+    );
+    let (s, body) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/decisions/{}", dec.id),
+            Some(json!({ "choice": "yes" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "workspace-only owner (non-instance owner) must not resolve release card: {body}"
+    );
+
     // 7) Owner can clear project release script, and both update + clear are audited.
     let (s, body) = hub
         .call(

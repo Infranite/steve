@@ -767,8 +767,10 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
     let w = workspace(&n).await;
 
     // 1. unsandboxed=true without FullAccess is refused with Code::Invalid.
+    // 1. unsandboxed=true with permissions != FullAccess is refused.
     let mut bad_perm = spec(&w, "true", Duration::from_secs(5));
     bad_perm.unsandboxed = true;
+    bad_perm.env_mode = ExecEnvMode::Minimal;
     bad_perm.policy.permissions = PermissionMode::Ask;
     let err = n
         .exec(now_cmd("op_unsbx_bad_perm", bad_perm))
@@ -776,9 +778,41 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
         .unwrap_err();
     assert_eq!(err.code, Code::Invalid, "{err:?}");
 
+    // 1b. unsandboxed=true with env_mode=Inherit is refused with Code::Invalid (943-B1),
+    //     so unsandboxed execution can never skip env_clear() and inherit Hub/Node secrets.
+    unsafe {
+        std::env::set_var("STEVE_TEST_HUB_ENV_SECRET_943_B1", "must-not-leak-943-b1");
+    }
+    let mut bad_env_mode = spec(
+        &w,
+        "printf 'LEAK=%s' \"${STEVE_TEST_HUB_ENV_SECRET_943_B1:-}\"",
+        Duration::from_secs(5),
+    );
+    bad_env_mode.unsandboxed = true;
+    bad_env_mode.policy.permissions = PermissionMode::FullAccess;
+    bad_env_mode.policy.sandbox = SandboxRequirement::None;
+    bad_env_mode.env_mode = ExecEnvMode::Inherit;
+    let err = n
+        .exec(now_cmd("op_unsbx_bad_env_mode", bad_env_mode))
+        .await
+        .unwrap_err();
+    unsafe {
+        std::env::remove_var("STEVE_TEST_HUB_ENV_SECRET_943_B1");
+    }
+    assert_eq!(err.code, Code::Invalid, "{err:?}");
+
+    // 1c. Wire JSON omitting `env_mode` is rejected by serde (no silent Inherit compatibility default).
+    let mut raw_val = serde_json::to_value(spec(&w, "true", Duration::from_secs(5))).unwrap();
+    raw_val.as_object_mut().unwrap().remove("env_mode");
+    assert!(
+        serde_json::from_value::<ExecSpec>(raw_val).is_err(),
+        "ExecSpec JSON omitting env_mode must fail deserialization"
+    );
+
     // 2. unsandboxed=true with SandboxRequirement::Required is refused.
     let mut bad_sbx = spec(&w, "true", Duration::from_secs(5));
     bad_sbx.unsandboxed = true;
+    bad_sbx.env_mode = ExecEnvMode::Minimal;
     bad_sbx.policy.permissions = PermissionMode::FullAccess;
     bad_sbx.policy.sandbox = SandboxRequirement::Required {
         guarantees: vec!["fs-readonly".into()],
@@ -803,6 +837,7 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
     let w_cap = workspace(&n_cap).await;
     let mut capped = spec(&w_cap, "true", Duration::from_secs(5));
     capped.unsandboxed = true;
+    capped.env_mode = ExecEnvMode::Minimal;
     capped.policy.permissions = PermissionMode::FullAccess;
     let err = n_cap
         .exec(now_cmd("op_unsbx_capped", capped))

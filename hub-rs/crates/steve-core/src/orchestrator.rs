@@ -550,11 +550,21 @@ impl Core {
             .decision(id)?
             .filter(|d| d.workspace_id == caller.ws)
             .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        if d.subject_type == "release"
+            && !self
+                .store()
+                .store()
+                .read(|r| steve_store::approval::release_owner(r, &caller.ws, &caller.me))?
+        {
+            return Err(CoreError::Status(
+                403,
+                "only the owner can answer a release approval card".into(),
+            ));
+        }
         if matches!(
             d.subject_type.as_str(),
             "question"
                 | "tool_call"
-                | "release"
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | crate::workflow_run::WF_RUN_SUBJECT
@@ -4021,20 +4031,22 @@ impl Tx<'_> {
         if self.nothing_to_release(&item)? {
             return Err(msg(format!("{NOTHING_TO_RELEASE}，不用发布。")));
         }
-        let source = match self.rt().running(&s.id) {
-            Some(turn) => steve_store::DecisionSource::TurnInput {
-                attempt: turn.attempt,
-                prompt: crate::util::sha(&format!("{branch}\0{summary}")),
-            },
-            None => steve_store::DecisionSource::Revision {
-                revision: format!(
+        let (attempt, origin) = match self.rt().running(&s.id) {
+            Some(turn) => (
+                Some(turn.attempt),
+                crate::util::sha(&format!("{branch}\0{summary}")),
+            ),
+            None => (
+                None,
+                format!(
                     "release:{}:{}:{}",
                     item.cycle,
                     s.id,
                     crate::util::sha(summary)
                 ),
-            },
+            ),
         };
+        let source = plan.into_decision_source(attempt, origin);
         self.db().decision_create(NewDecision {
             workspace_id: s.workspace_id.clone(),
             kind: "approve".into(),
@@ -4950,7 +4962,17 @@ impl Tx<'_> {
         let To::Decision { live, item } = to;
         let store = self.db().store().clone();
         let (wake, expired, effective_prompt) = store.write::<_, CoreError>(|w| {
-            if let Some(steve_store::DecisionSource::TurnInput { attempt, .. }) = &d.source_revision
+            let turn_attempt = match &d.source_revision {
+                Some(steve_store::DecisionSource::TurnInput { attempt, .. }) => {
+                    Some(attempt.as_str())
+                }
+                Some(steve_store::DecisionSource::ReleaseStep {
+                    attempt: Some(attempt),
+                    ..
+                }) => Some(attempt.as_str()),
+                _ => None,
+            };
+            if let Some(attempt) = turn_attempt
                 && let Some(session) = &d.session_id
                 && let Some(turn) = store.sessions().turn_of_attempt(attempt)?
                 && (live.as_ref() != Some(session)

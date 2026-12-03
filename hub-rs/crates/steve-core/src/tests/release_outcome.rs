@@ -60,13 +60,7 @@ fn operation(k: &Kit, decision: &str) -> String {
 }
 
 fn release_decision(k: &Kit, i: &str, s: &str, branch: &str) -> String {
-    let d = k.decision(i, Some(s), "approve", "release", &["yes", "no"]);
-    steve_store::core_fixture::decision(
-        k.db().store(),
-        &d,
-        steve_store::core_fixture::DecisionState::Subject(&branch),
-    );
-    d
+    k.release_decision(i, Some(s), branch)
 }
 
 fn result(k: &Kit, d: &str) -> Value {
@@ -947,4 +941,170 @@ fn changeset_core_project_patch_rejects_release_key() {
         matches!(err, steve_modules::ApiError::Rule(_)),
         "expected Rule error when applying project release patch via changeset, got {err:?}"
     );
+}
+
+#[test]
+fn release_refuses_to_run_when_project_release_cmd_changes_after_approval_card_created() {
+    let k = Kit::new();
+    let script_a = k.home().join("release_a.sh");
+    let script_b = k.home().join("release_b.sh");
+    let marker_a = k.home().join("ran_a");
+    let marker_b = k.home().join("ran_b");
+    std::fs::write(
+        &script_a,
+        format!("#!/bin/zsh\n: > '{}'\n", marker_a.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        &script_b,
+        format!("#!/bin/zsh\n: > '{}'\n", marker_b.display()),
+    )
+    .unwrap();
+    let rel_a = Release {
+        kind: "script".into(),
+        cmd: script_a.to_string_lossy().into(),
+    };
+    let p = k
+        .db()
+        .project_create(
+            WS,
+            "ToctouCmd",
+            "",
+            &k.home().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            Some(&rel_a),
+        )
+        .unwrap()
+        .id;
+    let (i, _, d) = asking(&k, &p, "steve/toctou", None);
+
+    // Mutate project.release.cmd after the approval card was created (before approval).
+    k.db()
+        .project_patch(
+            &p,
+            &patch![release: Release { kind: "script".into(), cmd: script_b.to_string_lossy().into() }],
+            "me",
+        )
+        .unwrap();
+
+    k.core.resolve(&d, "yes", "", "me").unwrap();
+    assert_eq!(result(&k, &d)["outcome"], "not_released");
+    assert!(
+        k.release_requests().is_empty(),
+        "mutated release command must never be submitted to Node"
+    );
+    assert!(!marker_a.exists() && !marker_b.exists());
+    assert_eq!(k.open_kinds(&i), vec!["fail"]);
+}
+
+#[test]
+fn release_refuses_to_run_when_script_existence_toggles_between_approval_and_execution() {
+    let k = crate::testkit::Kit::with(move |c| {
+        c.maintainer_workflow = true;
+        c.steve_repo = c.home.join("steve-repo");
+    });
+    let repo_dir = k.home().join("steve-repo");
+    std::fs::create_dir_all(repo_dir.join("ops")).unwrap();
+    std::fs::write(
+        repo_dir.join("ops/cut-release.py"),
+        "import sys; sys.exit(0)\n",
+    )
+    .unwrap();
+    let toggle_script = k.home().join("custom-release.sh");
+    let rel = Release {
+        kind: "script".into(),
+        cmd: toggle_script.to_string_lossy().into(),
+    };
+    let p = k
+        .db()
+        .project_create(
+            WS,
+            "ToctouToggle",
+            "",
+            &repo_dir.to_string_lossy(),
+            "dir",
+            false,
+            None,
+            Some(&rel),
+        )
+        .unwrap()
+        .id;
+    // Card created while `toggle_script` does NOT exist -> freezes `python3 .../ops/cut-release.py cut`.
+    let (_, _, d) = asking(&k, &p, "steve/toggle", None);
+
+    // Create `toggle_script` before approval so re-resolution would switch to `/bin/zsh custom-release.sh`.
+    std::fs::write(&toggle_script, "#!/bin/zsh\nexit 0\n").unwrap();
+
+    k.core.resolve(&d, "yes", "", "me").unwrap();
+    assert_eq!(result(&k, &d)["outcome"], "not_released");
+    assert!(
+        k.release_requests().is_empty(),
+        "toggled script existence must fail closed instead of executing a different command"
+    );
+}
+
+#[test]
+fn release_refuses_card_without_frozen_execution_plan() {
+    let k = Kit::new();
+    let p = project(&k, k.home());
+    let i = k.item("wait", "收尾", Some(&p));
+    k.db()
+        .item_patch(&i, patch![branch: "steve/unfrozen"])
+        .unwrap();
+    let s = k.session(&i, "idle");
+    // Raw legacy/tampered card lacking `DecisionSource::ReleaseStep`.
+    let d = k.decision(&i, Some(&s), "approve", "release", &["yes", "no"]);
+    steve_store::core_fixture::decision(
+        k.db().store(),
+        &d,
+        steve_store::core_fixture::DecisionState::Subject("steve/unfrozen"),
+    );
+    k.core.resolve(&d, "yes", "", "me").unwrap();
+    assert_eq!(result(&k, &d)["outcome"], "not_released");
+    assert!(k.release_requests().is_empty());
+}
+
+#[test]
+fn resolve_release_command_rejects_control_chars_in_script_branch_and_item_id() {
+    let k = Kit::new();
+    let cfg = k.core.config();
+    let make_proj = |cmd: &str| crate::repo::Project {
+        id: "p1".into(),
+        workspace_id: WS.into(),
+        name: "P".into(),
+        description: String::new(),
+        device_id: "hub".into(),
+        path: k.home().to_string_lossy().into(),
+        kind: "dir".into(),
+        worktree: false,
+        default_bot: None,
+        default_branch: None,
+        remote_url: None,
+        release: Some(Release {
+            kind: "script".into(),
+            cmd: cmd.into(),
+        }),
+        archived: false,
+        created: 1,
+        updated: 1,
+    };
+    for bad in ["a\nb", "a\rb", "a\0b", "a\x1bb"] {
+        assert!(
+            crate::release::resolve_release_command(cfg, &make_proj(bad), "steve/ok", "ST-1")
+                .is_err(),
+            "script containing {bad:?} must be rejected"
+        );
+        assert!(
+            crate::release::resolve_release_command(cfg, &make_proj("/bin/true"), bad, "ST-1")
+                .is_err(),
+            "branch containing {bad:?} must be rejected"
+        );
+        assert!(
+            crate::release::resolve_release_command(cfg, &make_proj("/bin/true"), "steve/ok", bad)
+                .is_err(),
+            "item_id containing {bad:?} must be rejected"
+        );
+    }
 }

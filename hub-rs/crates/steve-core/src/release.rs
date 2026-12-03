@@ -36,6 +36,9 @@ pub const RELEASE_EXEC_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Maximum stdout / stderr bytes kept per stream from a release step execution.
 pub const RELEASE_OUTPUT_CAP_BYTES: u64 = 64 * 1024;
 
+/// Hex characters of the contract-environment SHA-256 digest shown on release approval cards.
+const ENV_DIGEST_DISPLAY_CHARS: usize = 12;
+
 /// The outcome of an approved release whose step is running.
 const RELEASING: &str = "releasing";
 
@@ -65,8 +68,12 @@ pub struct ReleaseExecRequest {
     pub command: String,
     /// Exact human-readable command shown on the approval card and recorded in operation evidence.
     pub display_command: String,
-    /// Explicit minimal contract environment variables (never carries Hub secrets).
+    /// Explicit non-secret minimal contract environment variables (never carries Hub secrets or
+    /// the drain token).
     pub env: Vec<(String, String)>,
+    /// One-off loopback drain token delivered through the Node's one-time secrets channel
+    /// (`ExecSpec::secrets` -> `STEVE_DRAIN_TOKEN`), never persisted in `node_commands.request`.
+    pub drain_token: String,
     /// Execution policy decided by Hub and enforced by Node.
     pub policy: ExecutionPolicy,
     /// Wall-clock time limit enforced by Node (process group killed on expiry).
@@ -119,15 +126,60 @@ pub fn release_execution_policy() -> ExecutionPolicy {
 }
 
 /// Deterministic execution plan shared by `tool_publish` (approval card) and `start_release`
-/// (execution) so what the owner approves is byte-for-byte what runs.
+/// (execution) so what the owner approves is frozen in the decision record and verified
+/// byte-for-byte before Node execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReleaseCommandPlan {
+    pub project_id: String,
     pub script_path: PathBuf,
     pub maintainer_cut: bool,
     pub cwd: String,
     pub shell_command: String,
     pub display_command: String,
     pub timeout: Duration,
+    /// SHA-256 digest of the non-secret contract environment and isolation policy.
+    pub env_digest: String,
+}
+
+impl ReleaseCommandPlan {
+    pub(crate) fn into_decision_source(
+        &self,
+        attempt: Option<String>,
+        origin: String,
+    ) -> steve_store::DecisionSource {
+        steve_store::DecisionSource::ReleaseStep {
+            attempt,
+            origin,
+            project_id: self.project_id.clone(),
+            shell_command: self.shell_command.clone(),
+            display_command: self.display_command.clone(),
+            cwd: self.cwd.clone(),
+            maintainer_cut: self.maintainer_cut,
+            script_path: self.script_path.to_string_lossy().into_owned(),
+            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            env_digest: self.env_digest.clone(),
+        }
+    }
+}
+
+/// Builds the non-secret release contract environment (`STEVE_REPO`, `STEVE_HOME`, `STEVE_PORT`)
+/// and a deterministic SHA-256 digest anchoring the contract environment and isolation mode
+/// (`unsandboxed=true`, `env_mode=minimal`, `STEVE_DRAIN_TOKEN` via one-time secrets channel).
+pub(crate) fn contract_env_and_digest(
+    cfg: &crate::CoreConfig,
+    project_path: &str,
+) -> (Vec<(String, String)>, String) {
+    let home = cfg.home.to_string_lossy().into_owned();
+    let port = cfg.port.to_string();
+    let env = vec![
+        ("STEVE_REPO".into(), project_path.to_owned()),
+        ("STEVE_HOME".into(), home.clone()),
+        ("STEVE_PORT".into(), port.clone()),
+    ];
+    let digest = crate::util::sha(&format!(
+        "v1\0unsandboxed=true\0env_mode=minimal\0STEVE_REPO={project_path}\0STEVE_HOME={home}\0STEVE_PORT={port}\0secret=STEVE_DRAIN_TOKEN"
+    ));
+    (env, digest)
 }
 
 /// Unconditional POSIX single-quote escaping for shell execution.
@@ -174,11 +226,9 @@ pub(crate) fn resolve_release_command(
     else {
         return Ok(None);
     };
-    if script.contains('\0')
-        || script.contains('\r')
-        || script.contains('\n')
-        || branch.contains('\0')
-        || item_id.contains('\0')
+    if script.chars().any(char::is_control)
+        || branch.chars().any(char::is_control)
+        || item_id.chars().any(char::is_control)
     {
         return Err(crate::error::msg(
             "release command contains control characters",
@@ -220,13 +270,16 @@ pub(crate) fn resolve_release_command(
     for arg in &args {
         display_parts.push(sh_quote_display(arg));
     }
+    let (_, env_digest) = contract_env_and_digest(cfg, &project.path);
     Ok(Some(ReleaseCommandPlan {
+        project_id: project.id.clone(),
         script_path,
         maintainer_cut,
         cwd: project.path.clone(),
         shell_command: shell_parts.join(" "),
         display_command: display_parts.join(" "),
         timeout: cfg.release_timeout,
+        env_digest,
     }))
 }
 
@@ -234,8 +287,13 @@ pub(crate) fn resolve_release_command(
 /// minimal-environment guarantee, timeout, and the fact that it runs outside the OS sandbox.
 pub(crate) fn approval_draft(summary: &str, plan: &ReleaseCommandPlan) -> String {
     let timeout = format_timeout_zh(plan.timeout);
+    let digest_short: String = plan
+        .env_digest
+        .chars()
+        .take(ENV_DIGEST_DISPLAY_CHARS)
+        .collect();
     format!(
-        "{summary}\n\n**执行命令（沙箱外执行，无 OS 沙箱隔离）**\n```sh\n{}\n```\n- 工作目录：`{}`\n- 环境与上限：显式最小环境变量（不继承 Hub 凭据），最长运行 {timeout}，超时或退出时终止整个进程组\n- Hub 自身重启由 Hub 托管升级流程单独处理；若仅改前端则无需重启，检查不通过会保留或回滚当前版本",
+        "{summary}\n\n**执行命令（沙箱外执行，无 OS 沙箱隔离）**\n```sh\n{}\n```\n- 工作目录：`{}`\n- 环境与上限：显式最小环境变量（不继承 Hub 凭据，环境摘要 `{digest_short}`），最长运行 {timeout}，超时或退出时终止整个进程组\n- Hub 自身重启由 Hub 托管升级流程单独处理；若仅改前端则无需重启，检查不通过会保留或回滚当前版本",
         plan.display_command, plan.cwd
     )
 }
@@ -587,7 +645,7 @@ impl Tx<'_> {
                 &format!("这个项目的发布脚本不存在（{shown}），无法发布"),
             );
         };
-        let Some(plan) = resolve_release_command(self.cfg(), &p, branch, item_id)? else {
+        let Some(current) = resolve_release_command(self.cfg(), &p, branch, item_id)? else {
             let shown = item_project_script(self, &item.project_id)?;
             return self.refuse_release(
                 item_id,
@@ -595,18 +653,57 @@ impl Tx<'_> {
                 &format!("这个项目的发布脚本不存在（{shown}），无法发布"),
             );
         };
-        if plan.maintainer_cut {
-            if !plan.script_path.is_file() {
+        let Some(steve_store::DecisionSource::ReleaseStep {
+            project_id: approved_project_id,
+            shell_command: approved_shell_command,
+            display_command: approved_display_command,
+            cwd: approved_cwd,
+            maintainer_cut: approved_maintainer_cut,
+            script_path: approved_script_path,
+            timeout_ms: approved_timeout_ms,
+            env_digest: approved_env_digest,
+            ..
+        }) = approval.source_revision.clone()
+        else {
+            metrics::counter!("steve_release_executions_total", "outcome" => "not_started")
+                .increment(1);
+            return self.refuse_release(
+                item_id,
+                "发布审批卡缺少冻结的执行计划，请重新发起发布审批",
+                "这张发布审批卡没有绑定审批时的命令与环境摘要，拒绝执行；请重新发起发布审批",
+            );
+        };
+        let current_timeout_ms = u64::try_from(current.timeout.as_millis()).unwrap_or(u64::MAX);
+        let plan_matches = approved_project_id == current.project_id
+            && approved_shell_command == current.shell_command
+            && approved_display_command == current.display_command
+            && approved_cwd == current.cwd
+            && approved_maintainer_cut == current.maintainer_cut
+            && approved_script_path == current.script_path.to_string_lossy()
+            && approved_timeout_ms == current_timeout_ms
+            && approved_env_digest == current.env_digest;
+        if !plan_matches {
+            metrics::counter!("steve_release_executions_total", "outcome" => "not_started")
+                .increment(1);
+            return self.refuse_release(
+                item_id,
+                "审批后发布配置或执行环境已变化，拒绝按旧审批卡执行",
+                "发布审批卡生成后，项目的发布命令、目录或执行环境发生了变化；为防止与审批内容不一致，已拒绝执行，请重新发起发布审批",
+            );
+        }
+        let approved_script = PathBuf::from(&approved_script_path);
+        if approved_maintainer_cut {
+            if !approved_script.is_file() {
                 return self.refuse_release(
                     item_id,
-                    &format!("发布脚本不存在（{}）", plan.script_path.display()),
+                    &format!("发布脚本不存在（{}）", approved_script.display()),
                     &format!(
                         "这个项目的维护者发布工具不存在（{}），无法发布",
-                        plan.script_path.display()
+                        approved_script.display()
                     ),
                 );
             }
-        } else if !plan.script_path.exists() {
+        } else if !approved_script.exists() {
             let shown = item_project_script(self, &item.project_id)?;
             return self.refuse_release(
                 item_id,
@@ -645,7 +742,9 @@ impl Tx<'_> {
                 "log": log.to_string_lossy(),
                 "branch": branch,
                 "scope": self.scope_revision(item_id)?,
-                "command": plan.display_command,
+                "command": approved_display_command,
+                "cwd": approved_cwd,
+                "env_digest": approved_env_digest,
                 "unsandboxed": true,
             }),
         )?;
@@ -668,24 +767,18 @@ impl Tx<'_> {
             None,
         )?;
         metrics::counter!("steve_release_executions_total", "outcome" => "started").increment(1);
-        let timeout = plan.timeout;
+        let timeout = Duration::from_millis(approved_timeout_ms);
+        let (mut env, _) = contract_env_and_digest(self.cfg(), &approved_cwd);
+        env.push(("STEVE_RELEASE_OPERATION".into(), operation.id.clone()));
         let req = ReleaseExecRequest {
             operation_id: operation.id.clone(),
             item_id: item_id.to_owned(),
-            project_id: p.id.clone(),
-            project_path: p.path.clone(),
-            command: plan.shell_command,
-            display_command: plan.display_command,
-            env: vec![
-                ("STEVE_REPO".into(), p.path.clone()),
-                (
-                    "STEVE_HOME".into(),
-                    self.cfg().home.to_string_lossy().into_owned(),
-                ),
-                ("STEVE_PORT".into(), self.cfg().port.to_string()),
-                ("STEVE_DRAIN_TOKEN".into(), tok),
-                ("STEVE_RELEASE_OPERATION".into(), operation.id.clone()),
-            ],
+            project_id: approved_project_id,
+            project_path: approved_cwd,
+            command: approved_shell_command,
+            display_command: approved_display_command,
+            env,
+            drain_token: tok,
             policy: release_execution_policy(),
             timeout,
             max_output_bytes: RELEASE_OUTPUT_CAP_BYTES,

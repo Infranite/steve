@@ -973,7 +973,30 @@ impl Drop for Kit {
 struct TestReleaseNode {
     rt: tokio::runtime::Runtime,
     node: steve_node::LocalNode,
+    secrets: Arc<TestDrainSecrets>,
     _home: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct TestDrainSecrets(Mutex<HashMap<(String, String), Vec<u8>>>);
+
+#[async_trait]
+impl steve_node_api::HubSecrets for TestDrainSecrets {
+    async fn take(
+        &self,
+        operation: steve_node_api::OperationId,
+        id: String,
+    ) -> steve_node_api::ApiResult<steve_node_api::SecretBytes> {
+        let val = self
+            .0
+            .lock()
+            .unwrap()
+            .remove(&(operation.to_string(), id))
+            .ok_or_else(|| {
+                steve_node_api::Error::new(steve_node_api::Code::NotFound, "missing test secret")
+            })?;
+        Ok(steve_node_api::SecretBytes::new(val))
+    }
 }
 
 /// Test [`crate::ReleaseExecutor`] backed by a lazily initialized `steve_node::LocalNode`
@@ -997,11 +1020,21 @@ impl TestReleaseExecutor {
         self.requests.lock().unwrap().clone()
     }
 
-    fn node_and_rt(&self) -> (steve_node::LocalNode, tokio::runtime::Handle) {
+    fn node_and_rt(
+        &self,
+    ) -> (
+        steve_node::LocalNode,
+        Arc<TestDrainSecrets>,
+        tokio::runtime::Handle,
+    ) {
         use steve_node_api::*;
         let mut guard = self.inner.lock().unwrap();
         if let Some(inner) = guard.as_ref() {
-            return (inner.node.clone(), inner.rt.handle().clone());
+            return (
+                inner.node.clone(),
+                inner.secrets.clone(),
+                inner.rt.handle().clone(),
+            );
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1037,14 +1070,18 @@ impl TestReleaseExecutor {
             },
             storage: steve_node::Storage::default(),
         };
+        let secrets = Arc::new(TestDrainSecrets::default());
         let node = {
             let _in = rt.enter();
-            steve_node::LocalNode::open(cfg).unwrap()
+            let node = steve_node::LocalNode::open(cfg).unwrap();
+            node.connect_secrets(secrets.clone());
+            node
         };
-        let out = (node.clone(), rt.handle().clone());
+        let out = (node.clone(), secrets.clone(), rt.handle().clone());
         *guard = Some(TestReleaseNode {
             rt,
             node,
+            secrets,
             _home: home,
         });
         out
@@ -1079,7 +1116,7 @@ impl crate::ReleaseExecutor for TestReleaseExecutor {
                 };
             }
         };
-        let (node, rt) = self.node_and_rt();
+        let (node, secrets, rt) = self.node_and_rt();
         rt.spawn(async move {
             let now = crate::util::now();
             let uid = crate::util::uid("relw");
@@ -1135,8 +1172,23 @@ impl crate::ReleaseExecutor for TestReleaseExecutor {
             };
             let now = crate::util::now();
             let deadline = now + req.timeout.as_millis() as i64;
+            let op_id = OperationId::new(format!("rel-{}", req.operation_id)).unwrap();
+            let secret_refs = if !req.drain_token.is_empty() {
+                secrets.0.lock().unwrap().insert(
+                    (op_id.to_string(), "steve_drain_token".into()),
+                    req.drain_token.into_bytes(),
+                );
+                vec![SecretRef {
+                    id: "steve_drain_token".into(),
+                    how: SecretDelivery::Env {
+                        name: "STEVE_DRAIN_TOKEN".into(),
+                    },
+                }]
+            } else {
+                vec![]
+            };
             let exec_cmd = Command {
-                id: OperationId::new(format!("rel-{}", req.operation_id)).unwrap(),
+                id: op_id,
                 issued_at: Timestamp(now),
                 accept_before: Timestamp(deadline.max(now + 60_000)),
                 grant: GrantId::new("hub").unwrap(),
@@ -1153,7 +1205,7 @@ impl crate::ReleaseExecutor for TestReleaseExecutor {
                         max_cost: None,
                     },
                     env: req.env,
-                    secrets: vec![],
+                    secrets: secret_refs,
                     unsandboxed: true,
                     env_mode: ExecEnvMode::Minimal,
                 },
