@@ -5,7 +5,7 @@ import type { DispatchNodeSummary, PlacementBlocked, PlacementRejection } from "
 export type TeamMember = { bot: string; nodes: string[] | null }
 export type BotTeam = { id: string; name: string; members: TeamMember[] }
 export type TeamList = { default: string | null; teams: BotTeam[]; editable: boolean }
-export type CandidateNode = { id: string; name: string | null; state: "candidate" | "pending" | "unavailable"; reason: PlacementRejection | null; checked_at: number | null }
+export type CandidateNode = { id: string; name: string | null; state: "candidate" | "pending" | "unavailable"; reason: PlacementRejection | null; checked_at: number | null; stale?: boolean }
 export type NodeList = { editable: boolean; bindings: string[]; candidates: CandidateNode[]; unavailable_bindings: number }
 export type DispatchNodeList = { nodes: DispatchNodeSummary[]; tags: string[] }
 export type ItemDispatch = {

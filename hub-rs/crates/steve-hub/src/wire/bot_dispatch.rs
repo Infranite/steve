@@ -394,6 +394,17 @@ impl RoutedRuntime {
             .into_iter()
             .map(|(id, name)| {
                 let (reason, checked_at) = self.report(&id, &choice, Some(&bot.perm_mode));
+                let (checked_at, stale) = match checked_at {
+                    Some(at) => (Some(at), false),
+                    None => match self
+                        .dispatch_harnesses
+                        .as_ref()
+                        .and_then(|h| h.last_known_at(&id))
+                    {
+                        Some(at) => (Some(at), true),
+                        None => (None, false),
+                    },
+                };
                 let state = match reason {
                     None => BotNodeState::Candidate,
                     Some(Reason::Pending) => BotNodeState::Pending,
@@ -405,6 +416,7 @@ impl RoutedRuntime {
                     state,
                     reason,
                     checked_at,
+                    stale,
                     provider_verified: false,
                 }
             })

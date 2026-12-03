@@ -585,3 +585,68 @@ async fn deleted_bot_hands_its_personas_to_the_heir() {
         (Some("steve"), Some(2))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_state_get_personas_uses_zero_writes_and_matches_batched_usage() {
+    let h = setup();
+    let (con2, acc2) =
+        FakeChannel::seed_bot_connection(h.env.store(), &caller(WS, ME), "bot2", "二号机器人")
+            .expect("second connection");
+    let g1 = space_of(&h, &h.con, "G1", "m1").await;
+    // Register `con2` as a bot channel account via an inbound message so `used_by.accounts` covers it.
+    let _ = space_of(&h, &con2, "G1", "m0").await;
+    let d1 = space_of(&h, &h.con, "D1", "m2").await;
+    let oncall = new_persona(&h, "值班小运", "ops").await;
+    let pm = new_persona(&h, "需求官", "steve").await;
+
+    set_default(&h, &h.con, &oncall).expect("bind con1");
+    let (s, v) = call(
+        &h.api,
+        Some(&me()),
+        "PATCH",
+        &format!("/spaces/{g1}"),
+        Some(&json!({"persona_id": pm})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    // Warm up once; steady-state GET /personas must perform zero SQLite write transactions.
+    let first = get(&h, "/personas").await;
+    let tx_before = h.env.store().write_tx_count();
+    for _ in 0..3 {
+        let again = get(&h, "/personas").await;
+        assert_eq!(again, first);
+    }
+    assert_eq!(
+        h.env.store().write_tx_count(),
+        tx_before,
+        "steady-state GET /personas must execute 0 SQLite write transactions"
+    );
+
+    // Every persona's batched `used_by` in GET /personas must match single-persona GET /personas/{id}.
+    let list = first.as_array().expect("personas array");
+    assert_eq!(list.len(), 3);
+    for item in list {
+        let pid = item["id"].as_str().expect("persona id");
+        let detail = get(&h, &format!("/personas/{pid}")).await;
+        assert_eq!(item["used_by"], detail["used_by"], "persona {pid} mismatch");
+    }
+    let default_item = list
+        .iter()
+        .find(|p| p["is_default"] == true)
+        .expect("default persona");
+    assert_eq!(
+        default_item["used_by"]["accounts"],
+        json!([{"account_id": acc2, "name": "二号机器人"}])
+    );
+    let oncall_item = list.iter().find(|p| p["id"] == oncall).expect("oncall");
+    assert_eq!(
+        oncall_item["used_by"]["spaces"],
+        json!([{"id": d1, "name": "王小丽", "own": false}])
+    );
+    let pm_item = list.iter().find(|p| p["id"] == pm).expect("pm");
+    assert_eq!(
+        pm_item["used_by"]["spaces"],
+        json!([{"id": g1, "name": "运维群", "own": true}])
+    );
+}
