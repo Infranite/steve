@@ -1236,6 +1236,24 @@ impl Runner {
             .collect()
     }
 
+    /// Every supervised child PID currently running or draining in a stop/restart transition
+    /// (protects draining plugins/companions from premature orphan-reclaim sweeps).
+    pub fn supervised_pids(&self) -> Vec<u32> {
+        lock(&self.procs)
+            .values()
+            .filter_map(|slot| {
+                let status = match slot {
+                    Slot::Running(p) => &p.status,
+                    Slot::Transitioning { status, .. } => status,
+                };
+                match *lock(status) {
+                    Status::Running { pid } if pid > 0 => Some(pid),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     pub fn status(&self, id: &str) -> Status {
         lock(&self.procs)
             .get(id)
@@ -2252,5 +2270,46 @@ while :; do sleep 0.05; done
         let other = tempfile::tempdir().unwrap();
         let err = ensure_private_tree(root.path(), other.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn supervised_pids_includes_transitioning_draining_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = script(
+            dir.path(),
+            r#"
+trap 'sleep 0.35; exit 0' TERM
+: > "$STEVE_PLUGIN_DATA/started"
+while :; do sleep 0.05; done
+"#,
+        );
+        let runner = Runner::default();
+        runner.ensure(spec(dir.path(), exe));
+        let started = dir.path().join("data/started");
+        until("child running", || {
+            started.exists() && matches!(runner.status("i1"), Status::Running { .. })
+        })
+        .await;
+        let pid = match runner.status("i1") {
+            Status::Running { pid } => pid,
+            other => panic!("expected Running status, got {other:?}"),
+        };
+        assert!(runner.supervised_pids().contains(&pid));
+
+        let stop_fut = runner.stop("i1");
+        tokio::pin!(stop_fut);
+        tokio::select! {
+            _ = &mut stop_fut => panic!("stop completed before child finished draining"),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        assert!(
+            runner.supervised_pids().contains(&pid),
+            "draining Transitioning child PID must remain protected in supervised_pids()"
+        );
+        stop_fut.await;
+        assert!(
+            !runner.supervised_pids().contains(&pid),
+            "exited child PID must be cleared after stop completes"
+        );
     }
 }

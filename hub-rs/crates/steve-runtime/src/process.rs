@@ -23,10 +23,11 @@ pub use bounded::{
 };
 #[cfg(unix)]
 pub use registry::{
-    ENV_OWNED_PROCS_DIR, GroupState, GroupStopResult, KILL_CONFIRM_WAIT, OWNED_PROCS_SUBDIR,
-    OwnedProcessKind, OwnedProcessRecord, OwnedProcessRegistry, OwnedProcessState,
-    OwnedServiceUnit, REHEARSAL_LEASES_SUBDIR, current_pgid, group_state, now_unix_ms,
-    process_alive_with_start_time, sanitize_record_id, start_time, stop_verified_group,
+    ENV_OWNED_PROCS_DIR, GroupObservation, GroupState, GroupStopResult, KILL_CONFIRM_WAIT,
+    OWNED_PROCS_SUBDIR, OwnedProcessKind, OwnedProcessRecord, OwnedProcessRegistry,
+    OwnedProcessState, OwnedServiceUnit, REHEARSAL_LEASES_SUBDIR, current_pgid, group_state,
+    now_unix_ms, observe_group, pgid_of, process_alive_with_start_time, sanitize_record_id,
+    start_time, stop_verified_group, stop_verified_group_async, stop_verified_group_checked_async,
 };
 
 /// One process's use, or the sum over a process group's members.

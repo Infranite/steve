@@ -179,7 +179,7 @@ async function hub(page, scene, state) {
     if (path.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: path.split("/")[3], checking: false, harnesses: [] }, runs: {}, at: NOW, error: null })
     if (path === "/api/vitals") return json(route, { nodes: vitals(nodes) })
     if (path === "/api/system/health") return json(route, healthReport(url.searchParams.get("window") || "15m"))
-    if (path === "/api/system/health-watch") return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { channel_inbound_silence_hours: 24, outbound_consecutive_fails: 3, disk_low_gb: 40, disk_floor_gb: 10, node_version_behind_mins: 30, node_offline_mins: 15, orphan_min_age_secs: 120 } })
+    if (path === "/api/system/health-watch") return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 60, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 24, outbound_consecutive_fails: 3, outbound_failure_window_hours: 24, disk_low_bytes: 42949672960, disk_floor_bytes: 10737418240, disk_hysteresis_bytes: 2147483648, node_offline_mins: 15, node_version_grace_mins: 30, orphan_min_age_secs: 120, orphan_scan_every_sweeps: 5 } })
     if (path === "/api/nodes/upgrade-default") return json(route, { policy: "notify", hub: { version: HUB, commit: "abc", target: "x" }, drain_secs: 1800, health_secs: 180 })
     if (path === "/api/nodes/pairings" && !get) return json(route, { code: "stv1-fixture-code", expires: NOW + 10 * MIN, pin: null, hub_id: "hub_example" })
     if (path === "/api/nodes/tailcat") return json(route, { available: true, enabled: false })

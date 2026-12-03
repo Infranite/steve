@@ -612,6 +612,26 @@ async fn class1_channel_inbound_silent_and_disconnected_trigger_dedupe_and_recov
         .unwrap()
         .unwrap();
     assert_eq!(settled.status, DecisionStatus::Superseded);
+    // 956-R2-S3: resolving an already-settled (non-Open) health alert MUST return 409 both
+    // with no revision and when passing the settled card's own revision.
+    let (c_settled_no_rev, _, _) = req(
+        &hub.app,
+        Some(&hub.owner_cookie),
+        "POST",
+        &format!("/api/decisions/{card_id}"),
+        Some(json!({ "choice": "recheck", "text": "" })),
+    )
+    .await;
+    assert_eq!(c_settled_no_rev, 409);
+    let (c_settled_with_rev, _, _) = req(
+        &hub.app,
+        Some(&hub.owner_cookie),
+        "POST",
+        &format!("/api/decisions/{card_id}"),
+        Some(json!({ "choice": "recheck", "text": "", "revision": settled.revision })),
+    )
+    .await;
+    assert_eq!(c_settled_with_rev, 409);
     assert_eq!(
         open_notices_count(
             &hub.store,

@@ -240,11 +240,28 @@ fn is_safe_record_id(id: &str) -> bool {
 pub enum GroupState {
     /// Kernel confirmed `ESRCH` — no live process remains in the group.
     Gone,
-    /// Group is live AND verified via kernel `start_time` to belong to the recorded incarnation.
+    /// Group is live AND verified via kernel `start_time` to belong to the recorded leader.
     AliveOwned,
-    /// Cannot prove ownership (`EPERM`, PID/PGID reused, or unreadable kernel identity).
-    /// Callers MUST NOT signal an `Uncertain` group.
+    /// Cannot prove ownership (`EPERM`, PID/PGID reused, leaderless cold group, or unreadable
+    /// kernel identity). Callers MUST NOT signal an `Uncertain` group.
     Uncertain,
+}
+
+/// Detailed kernel observation of a registered process group during stop verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupObservation {
+    /// Kernel confirmed `ESRCH` — no process remains in `-pgid`.
+    Gone,
+    /// Group is live and `leader_pid`'s kernel `start_time` equals `expected_started`.
+    Ours,
+    /// Group is live (`leader_pid == pgid`), while `leader_pid` has exited (`ESRCH`).
+    /// NEVER signalled cold; only valid for `SIGKILL` escalation after `Ours` was verified
+    /// immediately before sending `SIGTERM`.
+    Leaderless,
+    /// Group cannot be signalled right now (`EPERM`, or transient macOS dying-member state).
+    Unsignalable,
+    /// Leader belongs to a different process (PID reused) or recorded identity is incomplete.
+    Other,
 }
 
 /// Result of attempting to stop a verified owned process group.
@@ -325,6 +342,16 @@ pub fn current_pgid() -> u32 {
     u32::try_from(pgid).unwrap_or(0)
 }
 
+/// Returns the OS process group ID of `pid`, or `None` when invalid or unavailable.
+pub fn pgid_of(pid: u32) -> Option<u32> {
+    if pid <= 1 {
+        return None;
+    }
+    // SAFETY: `getpgid` only queries kernel metadata for `pid`.
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    u32::try_from(pgid).ok().filter(|g| *g > 1)
+}
+
 fn probe_pgid(pgid: u32) -> Option<bool> {
     if pgid <= 1 {
         return None;
@@ -340,122 +367,228 @@ fn probe_pgid(pgid: u32) -> Option<bool> {
     }
 }
 
-/// Verifies whether registered process group `(pgid, leader_pid, expected_started)` is gone,
-/// still alive as our recorded incarnation, or uncertain (PID/PGID reused or unreadable).
-pub fn group_state(pgid: u32, leader_pid: u32, expected_started: u64) -> GroupState {
-    if pgid <= 1 || leader_pid <= 1 || expected_started == 0 {
-        return GroupState::Uncertain;
+/// Inspects kernel liveness and leader identity for process group `(pgid, leader_pid, expected_started)`.
+pub fn observe_group(pgid: u32, leader_pid: u32, expected_started: u64) -> GroupObservation {
+    if pgid <= 1 {
+        return GroupObservation::Unsignalable;
     }
     match probe_pgid(pgid) {
-        Some(false) => return GroupState::Gone,
-        None => return GroupState::Uncertain,
-        Some(true) => {}
-    }
-
-    match start_time(leader_pid) {
-        Some(now_started) if now_started == expected_started => GroupState::AliveOwned,
-        Some(_) => GroupState::Uncertain,
-        None => {
-            // If the leader exited (`ESRCH`) while child processes remain in `pgid == leader_pid`,
-            // POSIX forbids kernel reuse of `pgid` while any member lives. Require direct proof
-            // that `leader_pid` is dead (`ESRCH`, not `EPERM`) AND every live member in `pgid`
-            // started at or after `expected_started`.
-            if leader_pid != pgid {
-                return GroupState::Uncertain;
+        Some(false) => GroupObservation::Gone,
+        None => GroupObservation::Unsignalable,
+        Some(true) => {
+            if leader_pid <= 1 || expected_started == 0 {
+                return GroupObservation::Other;
             }
-            let leader_dead = unsafe { libc::kill(leader_pid as libc::pid_t, 0) } != 0
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if !leader_dead {
-                return GroupState::Uncertain;
-            }
-            let pids = super::members(pgid as i32);
-            if pids.is_empty() {
-                return GroupState::Uncertain;
-            }
-            let all_after_leader = pids.into_iter().all(|m| {
-                u32::try_from(m)
-                    .ok()
-                    .and_then(start_time)
-                    .is_some_and(|st| st >= expected_started)
-            });
-            if all_after_leader {
-                GroupState::AliveOwned
-            } else {
-                GroupState::Uncertain
+            match start_time(leader_pid) {
+                Some(now_started) if now_started == expected_started => GroupObservation::Ours,
+                Some(_) => GroupObservation::Other,
+                None => {
+                    if leader_pid != pgid {
+                        return GroupObservation::Other;
+                    }
+                    // Distinguish confirmed dead leader (`ESRCH`) from unreadable (`EPERM`).
+                    // SAFETY: signal 0 probes process existence without delivering a signal.
+                    let leader_dead = unsafe { libc::kill(leader_pid as libc::pid_t, 0) } != 0
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                    if leader_dead {
+                        GroupObservation::Leaderless
+                    } else {
+                        GroupObservation::Unsignalable
+                    }
+                }
             }
         }
     }
 }
 
-/// Stops a registered Steve process group after verifying its kernel `start_time` identity,
-/// escalating `SIGTERM -> SIGKILL` only after re-verifying identity, and confirming kernel `ESRCH`.
+/// Verifies whether registered process group `(pgid, leader_pid, expected_started)` is gone,
+/// still alive with its exact recorded leader, or uncertain (PID/PGID reused, leaderless, or
+/// unreadable). A cold leaderless group is ALWAYS `Uncertain` — never `AliveOwned`.
+pub fn group_state(pgid: u32, leader_pid: u32, expected_started: u64) -> GroupState {
+    match observe_group(pgid, leader_pid, expected_started) {
+        GroupObservation::Gone => GroupState::Gone,
+        GroupObservation::Ours => GroupState::AliveOwned,
+        GroupObservation::Leaderless | GroupObservation::Unsignalable | GroupObservation::Other => {
+            GroupState::Uncertain
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreSignal {
+    Done(GroupStopResult),
+    Send,
+    WaitOnly,
+}
+
+fn invalid_target(pgid: u32, leader_pid: u32, expected_started: u64) -> bool {
+    let my_pgid = current_pgid();
+    let my_pid = std::process::id();
+    pgid <= 1 || leader_pid <= 1 || expected_started == 0 || pgid == my_pgid || leader_pid == my_pid
+}
+
+fn initial_gate(obs: GroupObservation) -> Option<GroupStopResult> {
+    match obs {
+        GroupObservation::Ours => None,
+        GroupObservation::Gone => Some(GroupStopResult::Gone),
+        GroupObservation::Leaderless | GroupObservation::Unsignalable | GroupObservation::Other => {
+            Some(GroupStopResult::RefusedIdentityMismatch)
+        }
+    }
+}
+
+fn pre_signal_decision(obs: GroupObservation) -> PreSignal {
+    match obs {
+        GroupObservation::Gone => PreSignal::Done(GroupStopResult::Gone),
+        GroupObservation::Other => PreSignal::Done(GroupStopResult::RefusedIdentityMismatch),
+        GroupObservation::Ours | GroupObservation::Leaderless => PreSignal::Send,
+        GroupObservation::Unsignalable => PreSignal::WaitOnly,
+    }
+}
+
+fn poll_decision(obs: GroupObservation) -> Option<GroupStopResult> {
+    match obs {
+        GroupObservation::Gone => Some(GroupStopResult::Gone),
+        GroupObservation::Other => Some(GroupStopResult::RefusedIdentityMismatch),
+        GroupObservation::Ours | GroupObservation::Leaderless | GroupObservation::Unsignalable => {
+            None
+        }
+    }
+}
+
+fn final_result(obs: GroupObservation) -> GroupStopResult {
+    match obs {
+        GroupObservation::Gone => GroupStopResult::Gone,
+        GroupObservation::Ours | GroupObservation::Leaderless => GroupStopResult::StillAlive,
+        GroupObservation::Unsignalable | GroupObservation::Other => {
+            GroupStopResult::RefusedIdentityMismatch
+        }
+    }
+}
+
+fn signal_err_result(err: io::Error, obs: GroupObservation) -> GroupStopResult {
+    if err.raw_os_error() == Some(libc::ESRCH) || obs == GroupObservation::Gone {
+        GroupStopResult::Gone
+    } else {
+        GroupStopResult::Error(err.to_string())
+    }
+}
+
+fn send_pgid_signal(pgid: u32, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: callers verify group ownership (`Ours` before `SIGTERM`, non-`Other` before `SIGKILL`)
+    // and protect `pgid <= 1` / `current_pgid()` beforehand.
+    if unsafe { libc::kill(-(pgid as libc::pid_t), sig) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn wait_polls(duration: Duration) -> usize {
+    if duration.is_zero() {
+        return 0;
+    }
+    let step_ms = POLL_STEP.as_millis();
+    duration.as_millis().div_ceil(step_ms).max(1) as usize
+}
+
+/// Stops a registered Steve process group after proving its leader's kernel `start_time` equals
+/// `expected_started`, escalating `SIGTERM -> SIGKILL` only while leader identity is not lost to
+/// PID reuse (a verified leader exiting on `SIGTERM` permits `SIGKILL` escalation against
+/// remaining group members), and confirming kernel `ESRCH`.
 pub fn stop_verified_group(
     pgid: u32,
     leader_pid: u32,
     expected_started: u64,
     grace: Duration,
 ) -> GroupStopResult {
-    let my_pgid = current_pgid();
-    let my_pid = std::process::id();
-    if pgid <= 1 || pgid == my_pgid || leader_pid == my_pid {
+    if invalid_target(pgid, leader_pid, expected_started) {
         return GroupStopResult::RefusedIdentityMismatch;
     }
-
-    match group_state(pgid, leader_pid, expected_started) {
-        GroupState::Gone => return GroupStopResult::Gone,
-        GroupState::Uncertain => return GroupStopResult::RefusedIdentityMismatch,
-        GroupState::AliveOwned => {}
+    if let Some(done) = initial_gate(observe_group(pgid, leader_pid, expected_started)) {
+        return done;
     }
 
-    let neg_pgid = -(pgid as libc::pid_t);
-    // SAFETY: `pgid > 1`, distinct from our own PGID, and verified `AliveOwned` right above.
-    let rc = unsafe { libc::kill(neg_pgid, libc::SIGTERM) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return GroupStopResult::Gone;
+    for (sig, wait) in [(libc::SIGTERM, grace), (libc::SIGKILL, KILL_CONFIRM_WAIT)] {
+        match pre_signal_decision(observe_group(pgid, leader_pid, expected_started)) {
+            PreSignal::Done(done) => return done,
+            PreSignal::Send => {
+                if let Err(err) = send_pgid_signal(pgid, sig) {
+                    return signal_err_result(
+                        err,
+                        observe_group(pgid, leader_pid, expected_started),
+                    );
+                }
+            }
+            PreSignal::WaitOnly => {}
         }
-        return GroupStopResult::Error(err.to_string());
-    }
-
-    let term_deadline = Instant::now() + grace;
-    while Instant::now() < term_deadline {
-        if probe_pgid(pgid) == Some(false) {
-            return GroupStopResult::Gone;
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if let Some(done) = poll_decision(observe_group(pgid, leader_pid, expected_started)) {
+                return done;
+            }
+            std::thread::sleep(POLL_STEP);
         }
-        std::thread::sleep(POLL_STEP);
     }
 
-    // Re-verify kernel identity before escalating to SIGKILL.
-    match group_state(pgid, leader_pid, expected_started) {
-        GroupState::Gone => return GroupStopResult::Gone,
-        GroupState::Uncertain => return GroupStopResult::RefusedIdentityMismatch,
-        GroupState::AliveOwned => {}
+    final_result(observe_group(pgid, leader_pid, expected_started))
+}
+
+/// Async variant of [`stop_verified_group`] backed by the identical state machine.
+pub async fn stop_verified_group_async(
+    pgid: u32,
+    leader_pid: u32,
+    expected_started: u64,
+    grace: Duration,
+    confirm_wait: Duration,
+) -> GroupStopResult {
+    if invalid_target(pgid, leader_pid, expected_started) {
+        return GroupStopResult::RefusedIdentityMismatch;
+    }
+    stop_verified_group_checked_async(
+        || observe_group(pgid, leader_pid, expected_started),
+        |sig| send_pgid_signal(pgid, sig),
+        || tokio::time::sleep(POLL_STEP),
+        wait_polls(grace),
+        wait_polls(confirm_wait),
+    )
+    .await
+}
+
+/// Deterministic injectable async stop driver shared by `steve-runtime` and `steve-node` tests.
+pub async fn stop_verified_group_checked_async<WF>(
+    mut observe: impl FnMut() -> GroupObservation,
+    mut signal: impl FnMut(libc::c_int) -> io::Result<()>,
+    mut wait_step: impl FnMut() -> WF,
+    term_polls: usize,
+    kill_polls: usize,
+) -> GroupStopResult
+where
+    WF: std::future::Future<Output = ()>,
+{
+    if let Some(done) = initial_gate(observe()) {
+        return done;
     }
 
-    // SAFETY: verified `AliveOwned` immediately before escalating to `SIGKILL`.
-    let rc = unsafe { libc::kill(neg_pgid, libc::SIGKILL) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return GroupStopResult::Gone;
+    for (sig, polls) in [(libc::SIGTERM, term_polls), (libc::SIGKILL, kill_polls)] {
+        match pre_signal_decision(observe()) {
+            PreSignal::Done(done) => return done,
+            PreSignal::Send => {
+                if let Err(err) = signal(sig) {
+                    return signal_err_result(err, observe());
+                }
+            }
+            PreSignal::WaitOnly => {}
         }
-        return GroupStopResult::Error(err.to_string());
+        for _ in 0..polls {
+            if let Some(done) = poll_decision(observe()) {
+                return done;
+            }
+            wait_step().await;
+        }
     }
 
-    // Confirm kernel `ESRCH` before claiming the group is gone.
-    let kill_deadline = Instant::now() + KILL_CONFIRM_WAIT;
-    while Instant::now() < kill_deadline {
-        if probe_pgid(pgid) == Some(false) {
-            return GroupStopResult::Gone;
-        }
-        std::thread::sleep(POLL_STEP);
-    }
-    if probe_pgid(pgid) == Some(false) {
-        GroupStopResult::Gone
-    } else {
-        GroupStopResult::StillAlive
-    }
+    final_result(observe())
 }
 
 /// Atomic filesystem-backed directory of structured [`OwnedProcessRecord`] JSON files.
@@ -628,6 +761,120 @@ mod tests {
             let _ = child.wait();
         });
         let res = stop_verified_group(pid, pid, started, Duration::from_secs(2));
+        let _ = reaper.join();
+        assert_eq!(res, GroupStopResult::Gone);
+        assert_eq!(group_state(pid, pid, started), GroupState::Gone);
+    }
+
+    struct GroupCleanupGuard {
+        pgid: u32,
+        temp_file: Option<PathBuf>,
+    }
+
+    impl Drop for GroupCleanupGuard {
+        fn drop(&mut self) {
+            if self.pgid > 1 {
+                // SAFETY: test cleanup sends `SIGKILL` to the isolated test group it spawned.
+                unsafe {
+                    libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            if let Some(ref p) = self.temp_file {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    #[test]
+    fn leaderless_group_with_newer_members_is_uncertain_and_never_signaled() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 &"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh launching background sleeper in isolated group");
+        let pgid = child.id();
+        let _guard = GroupCleanupGuard {
+            pgid,
+            temp_file: None,
+        };
+        let _ = child.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if start_time(pgid).is_none() && probe_pgid(pgid) == Some(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(start_time(pgid).is_none(), "leader must be gone and reaped");
+        assert_eq!(probe_pgid(pgid), Some(true), "background member must live");
+
+        let min_member_start = super::super::members(pgid as i32)
+            .into_iter()
+            .filter_map(|m| u32::try_from(m).ok().and_then(start_time))
+            .min()
+            .expect("live member start_time");
+        let stale_earlier_started = min_member_start.saturating_sub(1_000_000).max(1);
+
+        // Even though every live member started AFTER `stale_earlier_started`, a cold leaderless
+        // group CANNOT prove ownership (could be a reused PID/PGID) and MUST stay Uncertain.
+        assert_eq!(
+            group_state(pgid, pgid, stale_earlier_started),
+            GroupState::Uncertain
+        );
+        assert_eq!(
+            stop_verified_group(
+                pgid,
+                pgid,
+                stale_earlier_started,
+                Duration::from_millis(200)
+            ),
+            GroupStopResult::RefusedIdentityMismatch
+        );
+        assert_eq!(
+            probe_pgid(pgid),
+            Some(true),
+            "unrelated member in cold leaderless group must never be signaled"
+        );
+    }
+
+    #[test]
+    fn stop_verified_group_escalates_to_sigkill_when_verified_leader_exits_on_sigterm() {
+        let ready = std::env::temp_dir().join(format!(
+            "steve-stop-leaderless-ready-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ready);
+        let ready_str = ready.to_string_lossy().into_owned();
+        let script = format!("(trap '' TERM; printf ok > '{ready_str}'; exec sleep 30) & wait");
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh with SIGTERM-ignoring child");
+        let pid = child.id();
+        let _guard = GroupCleanupGuard {
+            pgid: pid,
+            temp_file: Some(ready.clone()),
+        };
+        let started = start_time(pid).expect("leader start_time");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !ready.is_file() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.is_file(), "child must install SIGTERM trap first");
+
+        let reaper = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let res = stop_verified_group(pid, pid, started, Duration::from_millis(400));
         let _ = reaper.join();
         assert_eq!(res, GroupStopResult::Gone);
         assert_eq!(group_state(pid, pid, started), GroupState::Gone);

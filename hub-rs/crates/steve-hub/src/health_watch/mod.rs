@@ -923,9 +923,7 @@ impl HealthWatch {
             pids.insert(local.pid);
         }
         if let Some(plugins) = &self.plugins {
-            for (_, pid) in plugins.running_pids() {
-                pids.insert(pid);
-            }
+            pids.extend(plugins.supervised_pids());
         }
         pids
     }
@@ -1102,6 +1100,12 @@ pub async fn handle_decision_resolve(
 
     if !d.options.iter().any(|o| o == choice) {
         return Err(ApiError::Invalid(vec!["choice".into()]));
+    }
+    if d.status != steve_types::DecisionStatus::Open {
+        return Err(ApiError::Json(
+            409,
+            steve_i18n::t!("hub.thread.already_handled"),
+        ));
     }
     let expected_rev = revision.unwrap_or(d.revision);
     if d.revision != expected_rev {

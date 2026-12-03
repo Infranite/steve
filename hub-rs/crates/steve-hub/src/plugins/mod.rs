@@ -3694,6 +3694,12 @@ impl Plugins {
         self.0.runner.running_pids()
     }
 
+    /// Every supervised child PID currently running or draining in a stop/restart transition
+    /// (for HealthWatch orphan protection).
+    pub fn supervised_pids(&self) -> Vec<u32> {
+        self.0.runner.supervised_pids()
+    }
+
     /// System vault handle shared by this plugin manager (used by health watch credential audits).
     pub fn vault(&self) -> steve_modules::vault::Vault {
         self.0.vault.clone()

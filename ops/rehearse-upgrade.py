@@ -820,6 +820,14 @@ def kernel_start_time(pid: int) -> int | None:
         return None
     if sys.platform == "darwin":
         libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        libc.proc_pidinfo.restype = ctypes.c_int
         info = _MacProcBsdInfo()
         size = ctypes.sizeof(info)
         if libc.proc_pidinfo(pid, MACOS_PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
