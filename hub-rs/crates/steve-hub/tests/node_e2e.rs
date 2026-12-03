@@ -999,13 +999,16 @@ async fn a_node_session_shows_its_status_and_harness_id() {
 }
 
 /// Polls the upgrade drain (`POST`, as `ops/local-release.py` does) until it reports `ready`.
-async fn drained(h: &Home, token: &str, secs: u64) -> Option<Value> {
+/// Returns the sealed payload or the last observed payload if the deadline expires first.
+async fn drained(h: &Home, token: &str, secs: u64) -> Result<Value, Option<Value>> {
     let observed = std::sync::Mutex::new(None);
-    tokio::time::timeout(
+    let last = std::sync::Mutex::new(None);
+    let timed_out = tokio::time::timeout(
         Duration::from_secs(secs),
         steve_runtime::testkit::eventually("the upgrade drain is ready", || async {
             let d = drain(h, "POST", token).await;
             let ready = d["ready"] == true;
+            *last.lock().unwrap() = Some(d.clone());
             if ready {
                 *observed.lock().unwrap() = Some(d);
             }
@@ -1013,8 +1016,14 @@ async fn drained(h: &Home, token: &str, secs: u64) -> Option<Value> {
         }),
     )
     .await
-    .ok()?;
-    observed.into_inner().unwrap()
+    .is_err();
+    if timed_out {
+        return Err(last.into_inner().unwrap());
+    }
+    Ok(observed
+        .into_inner()
+        .unwrap()
+        .expect("ready drain response"))
 }
 
 /// D1: the local service Node runs in its own process and survives Hub restarts/upgrades, so its
@@ -1049,9 +1058,16 @@ async fn the_upgrade_drain_does_not_wait_for_service_node_turns() {
         || h.got("排空验收-运行") == 1,
     )
     .await;
-    let d = drained(&h, &token, 30).await.unwrap_or_else(|| {
+    let diagnostic = steve_runtime::testkit::on_timeout(|| async {
+        format!(
+            "The Hub records the service Node attempt as running before drain; Hub log:\n{}",
+            hub_log(&h)
+        )
+    });
+    eventually_sync(diagnostic, || attempts(&h, &sid, "running") >= 1).await;
+    let d = drained(&h, &token, 30).await.unwrap_or_else(|last| {
         panic!(
-            "drain must seal immediately while service Node turn runs; log:\n{}",
+            "drain must seal immediately while service Node turn runs; last={last:?}; log:\n{}",
             hub_log(&h)
         )
     });
@@ -1060,6 +1076,10 @@ async fn the_upgrade_drain_does_not_wait_for_service_node_turns() {
     assert_eq!(
         d["node"], 0,
         "independent service Node must not block Hub drain: {d}"
+    );
+    assert!(
+        attempts(&h, &sid, "running") >= 1,
+        "service Node turn must remain running after Hub drain seals"
     );
 
     // New Hub business writes and non-permission decisions are rejected with 503 while sealed.
@@ -1117,9 +1137,9 @@ async fn the_upgrade_drain_does_not_wait_for_service_node_turns() {
     })
     .await;
     let card = card.expect("card");
-    let d = drained(&h, &token, 30).await.unwrap_or_else(|| {
+    let d = drained(&h, &token, 30).await.unwrap_or_else(|last| {
         panic!(
-            "permission wait on service Node must not block drain; log:\n{}",
+            "permission wait on service Node must not block drain; last={last:?}; log:\n{}",
             hub_log(&h)
         )
     });

@@ -108,19 +108,30 @@ impl Store {
         })
     }
     pub fn maintenance_set(&self, on: bool) -> Result<()> {
-        let mut g = self
-            .inner
-            .maintenance
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.write_locked(|c| { c.execute("INSERT INTO settings(workspace_id,key,value,updated) VALUES('__system__','upgrade.maintenance',?,?) ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated", rusqlite::params![if on {"true"} else {"false"},crate::now()])?; Ok(()) })?;
-        // Retrying POST is idempotent: only DELETE may reopen a sealed drain.
-        if !on || !g.active {
-            g.sealed = false;
-        }
-        g.active = on;
-        drop(g);
+        // Lock order: `store.writer` (`write_locked`) always precedes `maintenance.state` so
+        // callers reading `maintenance()` or dropping a `Permit` inside a write transaction (for
+        // example `NodeRuntime::write` during `observe_attempt_start` / `plan_state_in`) cannot
+        // form an AB-BA deadlock with `maintenance_set`. `maintenance.state` is a strict leaf lock
+        // across this module; holding `write_locked` across the in-memory update keeps the SQLite
+        // row and in-memory flag serialized across concurrent callers.
+        self.write_locked(|c| {
+            c.execute(
+                "INSERT INTO settings(workspace_id,key,value,updated) VALUES('__system__','upgrade.maintenance',?,?) ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+                rusqlite::params![if on { "true" } else { "false" }, crate::now()],
+            )?;
+            let mut g = self
+                .inner
+                .maintenance
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Retrying POST is idempotent: only DELETE may reopen a sealed drain.
+            if !on || !g.active {
+                g.sealed = false;
+            }
+            g.active = on;
+            Ok(())
+        })?;
         self.inner.maintenance.wake.notify_waiters();
         if !on {
             self.inner.outbox_wake.notify_one();
@@ -288,5 +299,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn maintenance_set_does_not_deadlock_with_maintenance_read_inside_write_tx() {
+        const ROUNDS: usize = 200;
+        const DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db, NoPublisher).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let store_reader = store.clone();
+        let barrier_reader = barrier.clone();
+        let done_reader = done_tx.clone();
+        let reader_thread = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                barrier_reader.wait();
+                store_reader
+                    .write(|_| {
+                        let _ = store_reader.maintenance();
+                        let _ = store_reader.activities();
+                        Ok::<_, crate::StoreError>(())
+                    })
+                    .unwrap();
+            }
+            let _ = done_reader.send("writer_reader");
+        });
+
+        let store_setter = store.clone();
+        let barrier_setter = barrier.clone();
+        let done_setter = done_tx;
+        let setter_thread = std::thread::spawn(move || {
+            for i in 0..ROUNDS {
+                barrier_setter.wait();
+                store_setter.maintenance_set(i % 2 == 0).unwrap();
+            }
+            let _ = done_setter.send("maintenance_set");
+        });
+
+        for _ in 0..2 {
+            done_rx.recv_timeout(DEADLOCK_GUARD).expect(
+                "maintenance_set must not deadlock with write transaction reading maintenance()",
+            );
+        }
+        reader_thread.join().unwrap();
+        setter_thread.join().unwrap();
+        assert!(!store.maintenance());
+
+        // Retrying `maintenance_set(true)` preserves a sealed drain; `maintenance_set(false)` reopens it.
+        store.maintenance_set(true).unwrap();
+        assert!(store.maintenance_seal());
+        store.maintenance_set(true).unwrap();
+        assert!(store.try_activity("after_idempotent_post").is_none());
+        store.maintenance_set(false).unwrap();
+        assert!(store.try_activity("after_cancel").is_some());
     }
 }
