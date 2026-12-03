@@ -133,7 +133,10 @@ async fn create_mem(
         .await
 }
 
-async fn memory_diagnostics(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>> {
+async fn memory_diagnostics(
+    State(m): State<Modules>,
+    who: Caller,
+) -> ApiResult<Json<svc::MemoryDiagnostics>> {
     m.blocking(move |m| svc::memory_diagnostics(m, &who).map(Json))
         .await
 }

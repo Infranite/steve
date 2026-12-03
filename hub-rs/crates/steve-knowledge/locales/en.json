@@ -80,6 +80,7 @@
   "knowledge.mem_kind.fact": "Fact",
   "knowledge.mem_kind.preference": "Preference",
   "knowledge.mem_kind.rule": "Rule",
+  "knowledge.memory.not_directly_writable": "This memory file can't be edited directly here; change it in the source folder or review its proposal",
   "knowledge.memory.source_not_memory": "This source is not a memory folder and cannot be written to",
   "knowledge.memory.write_mode_refused": "Read-only sources cannot be modified",
   "knowledge.proposal.already_handled": "This proposal has already been handled",

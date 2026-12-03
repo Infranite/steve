@@ -15,8 +15,8 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
-use steve_modules::{ApiError, ApiResult, Modules};
-use steve_store::base::{Level, Visibility};
+use steve_modules::{ApiError, ApiResult, FileMemoryOps, Modules};
+use steve_store::base::{Level, Viewer, Visibility};
 use steve_store::knowledge::{
     Chunks, ConfidenceTier, DocRow, Documents, EntryStatus, MemoryEntries, MemoryEntryRow,
     MemoryEvidences, MemoryKind, MemoryRevisionRow, MemoryRevisions, NewDoc, NewMemoryEntry,
@@ -24,7 +24,7 @@ use steve_store::knowledge::{
     RejectedPatterns, RejectionReason, RevisionOp, RevisionStatus, SourceRole, SourceRow,
     SourceTrustTier, WriteMode,
 };
-use steve_store::{Read, Result, StoreError, W, sha, uid};
+use steve_store::{R, Read, Result, StoreError, W, sha, uid};
 
 use crate::chunk::Chunk;
 use crate::extract_text::{self, Extracted, FrontMatter};
@@ -48,6 +48,21 @@ pub const HEADING_EVENTS: &str = "Events & Commitments";
 pub const UNRESOLVED_PREFIX: &str = "unresolved:";
 /// One-time `kb_marks` key tracking completion of the `## Rules & Preferences` split migration.
 pub const SPLIT_RULES_PREFS_MARK: &str = "memory:split_rules_prefs_v1";
+/// Sentinel mark value written once a source or workspace finishes the section-split migration.
+pub const SPLIT_MIGRATION_DONE: &str = "done";
+/// Legacy combined heading split by the one-time migration (never recognized by the parser).
+const LEGACY_HEADING_RULES_AND_PREFS: &str = "rules & preferences";
+/// Typed revision reason code for `Propose`-mode `## Rules & Preferences` split migrations.
+pub const REASON_MIGRATE_SPLIT_RULES_PREFS: &str = "migrate_split_rules_prefs";
+/// Typed revision reason code for owner edits made through `PATCH /mems/me_*`.
+const REASON_OWNER_EDITED_VIA_API: &str = "owner_edited_via_api";
+/// Typed revision reason code for owner deletions made through `DELETE /mems/me_*`.
+const REASON_OWNER_DELETED_VIA_API: &str = "owner_deleted_via_api";
+
+/// Per-source `kb_marks` key tracking completion of the `## Rules & Preferences` split migration.
+pub fn split_rules_prefs_source_mark(source_id: &str) -> String {
+    format!("{SPLIT_RULES_PREFS_MARK}:{source_id}")
+}
 
 pub fn is_unresolved_subject(subject_id: &str) -> bool {
     subject_id.starts_with(UNRESOLVED_PREFIX)
@@ -397,7 +412,7 @@ pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
         "party" => format!("people/{}.md", safe_slug(clean_id)),
         "project" => format!("projects/{}.md", safe_slug(clean_id)),
         "repo" => format!("repos/{}.md", safe_slug(clean_id)),
-        "topic" => format!("topics/{}.md", safe_slug(clean_id)),
+        "topic" | "org" => format!("topics/{}.md", safe_slug(clean_id)),
         other => format!("{}/{}.md", safe_slug(other), safe_slug(clean_id)),
     }
 }
@@ -988,7 +1003,7 @@ fn reconcile_parsed(
                     correction_count: old.correction_count,
                     level: old.level,
                     visibility: &old.visibility,
-                    status: EntryStatus::Active,
+                    status: old.status,
                     verified_at: old.verified_at,
                     now,
                 },
@@ -1030,6 +1045,13 @@ fn reconcile_parsed(
                         old.verified_at,
                     )
                 };
+            // Preserve owner-chosen `Stale` status when the block's prose on disk did not change;
+            // only reactivate when the owner explicitly edits the block on disk.
+            let next_status = if edited {
+                EntryStatus::Active
+            } else {
+                old.status
+            };
             // Preserve per-entry sidecar level/visibility/pinned unless doc front matter explicitly
             // narrows or the entry had none; sidecar overrides survive edits and moves.
             MemoryEntries(tx).update_reconciled(
@@ -1052,7 +1074,7 @@ fn reconcile_parsed(
                     correction_count,
                     level: old.level,
                     visibility: &old.visibility,
-                    status: EntryStatus::Active,
+                    status: next_status,
                     verified_at,
                     now,
                 },
@@ -1098,7 +1120,9 @@ fn reconcile_parsed(
             })?
         };
         index_memory_entry_chunk(tx, &entry, src, &doc.title, &doc_label, &blk.text, now)?;
-        active_count += 1;
+        if entry.status == EntryStatus::Active {
+            active_count += 1;
+        }
     }
 
     report.active_entries = active_count;
@@ -1118,10 +1142,15 @@ pub fn mark_file_deleted(
     if src.role != SourceRole::Memory {
         return Ok(0);
     }
-    let active = MemoryEntries(tx).active_by_source_path(&src.id, rel_path)?;
+    let live: Vec<MemoryEntryRow> = MemoryEntries(tx)
+        .by_source_path(&src.id, rel_path)?
+        .into_iter()
+        .filter(|e| e.status != EntryStatus::Deleted)
+        .collect();
     let mut n = 0usize;
-    for entry in active {
-        MemoryEntries(tx).set_status(&entry.id, EntryStatus::Deleted, now)?;
+    for entry in live {
+        let archived_anchor = format!("deleted_{}_{}", entry.id, now);
+        MemoryEntries(tx).mark_deleted_and_archive_anchor(&entry.id, &archived_anchor, now)?;
         index::remove(tx, "memory_entry", &entry.id)?;
         tx.memory_index().remove_all(&src.workspace_id, &entry.id)?;
         if entry.kind != MemoryKind::Overview {
@@ -1212,6 +1241,34 @@ pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<
     }
 }
 
+/// Finds the parsed Markdown block corresponding to a `memory_entries` row, matching by
+/// `obsidian_id` -> `block_anchor` -> nearest `content_sha256`.
+pub fn find_parsed_block<'a>(
+    parsed: &'a ParsedMemoryFile,
+    entry: &MemoryEntryRow,
+) -> Option<&'a ParsedBlock> {
+    if let Some(ref oid) = entry.obsidian_id
+        && let Some(blk) = parsed
+            .blocks
+            .iter()
+            .find(|b| b.obsidian_id.as_deref() == Some(oid.as_str()))
+    {
+        return Some(blk);
+    }
+    if let Some(blk) = parsed
+        .blocks
+        .iter()
+        .find(|b| b.block_anchor == entry.block_anchor)
+    {
+        return Some(blk);
+    }
+    parsed
+        .blocks
+        .iter()
+        .filter(|b| b.content_sha256 == entry.content_sha256)
+        .min_by_key(|b| (b.line_start - entry.line_start).abs())
+}
+
 /// Reads the live prose of one `memory_entries` row directly from its Markdown file on disk.
 pub fn read_entry_text_from_disk(
     c: &mut impl Read,
@@ -1224,14 +1281,7 @@ pub fn read_entry_text_from_disk(
         return Ok(None);
     };
     let parsed = parse_memory_file(&entry.rel_path, &raw);
-    if let Some(blk) = parsed
-        .blocks
-        .iter()
-        .find(|b| b.block_anchor == entry.block_anchor || b.content_sha256 == entry.content_sha256)
-    {
-        return Ok(Some(blk.text.clone()));
-    }
-    Ok(None)
+    Ok(find_parsed_block(&parsed, entry).map(|b| b.text.clone()))
 }
 
 fn atomic_write_file(root: &Path, rel_path: &str, content: &str) -> ApiResult<(i64, i64)> {
@@ -1277,7 +1327,6 @@ pub fn ensure_default_memory_source(
         .iter()
         .find(|s| !s.paused && s.write_mode == WriteMode::DirectWrite)
     {
-        let _ = migrate_rules_and_preferences_sections(tx, ws, now)?;
         return Ok(writable.clone());
     }
     if let Some(propose) = existing
@@ -1489,6 +1538,85 @@ pub fn render_replace_overview(existing_raw: &str, overview_body: &str) -> Strin
     }
 }
 
+/// Removes the exact parsed line span of `entry` from `raw_md`, falling back to `render_remove_block`.
+pub fn render_remove_entry_block(
+    rel_path: &str,
+    raw_md: &str,
+    entry: &MemoryEntryRow,
+) -> (String, bool) {
+    let parsed = parse_memory_file(rel_path, raw_md);
+    if let Some(blk) = find_parsed_block(&parsed, entry) {
+        let lines: Vec<&str> = raw_md.lines().collect();
+        if blk.line_start >= 1 {
+            let start = (blk.line_start - 1) as usize;
+            let end = (blk.line_end - 1) as usize;
+            if start <= end && end < lines.len() {
+                let mut out = Vec::with_capacity(lines.len().saturating_sub(end - start + 1));
+                out.extend_from_slice(&lines[..start]);
+                out.extend_from_slice(&lines[end + 1..]);
+                let mut joined = out.join("\n");
+                if !joined.is_empty() && !joined.ends_with('\n') {
+                    joined.push('\n');
+                }
+                return (joined, true);
+            }
+        }
+    }
+    render_remove_block(raw_md, &entry.content_sha256, "")
+}
+
+/// Replaces the exact parsed line span of `entry` in `raw_md` with `new_text`, preserving list
+/// bullet markers and optional Obsidian `^block-id` suffixes.
+pub fn render_replace_entry_block(
+    rel_path: &str,
+    raw_md: &str,
+    entry: &MemoryEntryRow,
+    new_text: &str,
+) -> Option<String> {
+    let parsed = parse_memory_file(rel_path, raw_md);
+    let blk = find_parsed_block(&parsed, entry)?;
+    let lines: Vec<&str> = raw_md.lines().collect();
+    if blk.line_start < 1 {
+        return None;
+    }
+    let start = (blk.line_start - 1) as usize;
+    let end = (blk.line_end - 1) as usize;
+    if start > end || end >= lines.len() {
+        return None;
+    }
+
+    let replacement = if blk.kind == MemoryKind::Overview {
+        new_text.trim().to_string()
+    } else {
+        let clean = new_text.trim().replace('\n', " ");
+        let first_line = lines[start];
+        let trimmed_start = first_line.trim_start();
+        let prefix = if is_bullet_line(trimmed_start) {
+            let indent_len = first_line.len() - trimmed_start.len();
+            &first_line[..indent_len + 2]
+        } else {
+            ""
+        };
+        if let Some(ref oid) = blk.obsidian_id
+            && !clean.ends_with(oid.as_str())
+        {
+            format!("{prefix}{clean} {oid}")
+        } else {
+            format!("{prefix}{clean}")
+        }
+    };
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    out.extend(lines[..start].iter().map(|s| (*s).to_string()));
+    out.push(replacement);
+    out.extend(lines[end + 1..].iter().map(|s| (*s).to_string()));
+    let mut joined = out.join("\n");
+    if !joined.is_empty() && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    Some(joined)
+}
+
 /// Removes the block matching `target_sha` (or exact `target_block` line) from a Markdown file.
 pub fn render_remove_block(
     existing_raw: &str,
@@ -1647,7 +1775,17 @@ pub fn apply_memory_add(
         WriteMode::DirectWrite => {
             let root = folder_root(source)
                 .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-            let existing_raw = read_memory_file_from_disk(source, req.rel_path)?;
+            let existing_raw = match read_memory_file_from_disk(source, req.rel_path)? {
+                Some(raw) => {
+                    let existing_entries =
+                        MemoryEntries(tx).active_by_source_path(&source.id, req.rel_path)?;
+                    Some(
+                        split_rules_and_preferences_markdown(&raw, &existing_entries)
+                            .unwrap_or(raw),
+                    )
+                }
+                None => None,
+            };
             let updated_md = render_append_block(
                 existing_raw.as_deref(),
                 req.doc_title,
@@ -1944,27 +2082,30 @@ pub fn revert_revision(
         .map(|e| e.content_sha256.clone())
         .unwrap_or_else(|| block_sha256(&rev.after_block));
 
+    let mut updated_on_disk: Option<String> = None;
     if let Some(raw) = read_memory_file_from_disk(&src, &rev.rel_path)? {
-        let (updated_md, changed) = render_remove_block(&raw, &target_sha, &rev.after_block);
+        let (updated_md, changed) = if let Some(ref e) = entry {
+            let (u, c) = render_remove_entry_block(&rev.rel_path, &raw, e);
+            if c {
+                (u, true)
+            } else {
+                render_remove_block(&raw, &target_sha, &rev.after_block)
+            }
+        } else {
+            render_remove_block(&raw, &target_sha, &rev.after_block)
+        };
         if changed {
             let (size, mtime) = atomic_write_file(&root, &rev.rel_path, &updated_md)?;
             if let Some(doc) = Documents(tx).doc_by_ref(&src.id, &rev.rel_path)? {
                 Documents(tx).set_doc_seen(&doc.id, size, mtime, now)?;
-                let doc_sha = sha(&updated_md);
-                Documents(tx).set_doc_indexed(
-                    &doc.id,
-                    &doc_sha,
-                    (doc.chunks - 1).max(0),
-                    "active",
-                    None,
-                    now,
-                )?;
             }
+            updated_on_disk = Some(updated_md);
         }
     }
 
     let (subject_type, subject_id, simhash, fp) = if let Some(ref e) = entry {
-        MemoryEntries(tx).set_status(&e.id, EntryStatus::Deleted, now)?;
+        let archived_anchor = format!("deleted_{}_{}", e.id, now);
+        MemoryEntries(tx).mark_deleted_and_archive_anchor(&e.id, &archived_anchor, now)?;
         index::remove(tx, "memory_entry", &e.id)?;
         tx.memory_index().remove_all(ws, &e.id)?;
         (
@@ -1982,6 +2123,12 @@ pub fn revert_revision(
             encode_bigram_fingerprint(&bg),
         )
     };
+
+    if let Some(updated_md) = updated_on_disk
+        && let Some(doc) = Documents(tx).doc_by_ref(&src.id, &rev.rel_path)?
+    {
+        reconcile_memory_file(tx, &doc, &src, &updated_md, now)?;
+    }
 
     RejectedPatterns(tx).record(&NewRejectedPattern {
         workspace_id: ws,
@@ -2034,7 +2181,9 @@ pub fn apply_proposed_revision(
         folder_root(&src).ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
     let existing_raw = read_memory_file_from_disk(&src, &rev.rel_path)?;
     let (subject_type, subject_id) = infer_subject(&rev.rel_path, &FrontMatter::default());
-    let updated_md = if rev.op == RevisionOp::OverviewRefresh {
+    let updated_md = if rev.reason == REASON_MIGRATE_SPLIT_RULES_PREFS {
+        rev.after_block.clone()
+    } else if rev.op == RevisionOp::OverviewRefresh {
         render_replace_overview(existing_raw.as_deref().unwrap_or(""), &rev.after_block)
     } else {
         let title = folder::default_title(&rev.rel_path);
@@ -2094,6 +2243,330 @@ pub fn apply_proposed_revision(
     MemoryRevisions(tx)
         .get(&rev.id)?
         .ok_or_else(|| ApiError::not_found("revision"))
+}
+
+/// Edits a file-backed `me_*` entry via `PATCH /mems/:id`:
+/// - Reads live prose BEFORE mutating `kb_chunks` so `stale` / `never` responses keep full prose.
+/// - When `text` actually changes, enforces `WriteMode::DirectWrite`, rewrites the exact Markdown
+///   block atomically on disk, updates sidecar hashes/fingerprints/anchors via reconcile, and
+///   records an applied `MemoryRevision`.
+/// - Applies metadata (`level`, `visibility`, `pinned`) and `status` (`stale` / `confirmed`), then
+///   rebuilds or removes `kb_chunks` / `kb_fts` unconditionally so restoring from `stale`/`never`
+///   immediately becomes searchable again.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_memory_entry(
+    tx: &mut W<'_>,
+    _viewer: &Viewer,
+    actor: &str,
+    entry: &MemoryEntryRow,
+    text: Option<&str>,
+    level: Option<Level>,
+    status: Option<EntryStatus>,
+    visibility: Option<&Visibility>,
+    pinned: Option<bool>,
+    now: i64,
+) -> ApiResult<(MemoryEntryRow, String)> {
+    let src = Documents(tx)
+        .source(&entry.source_id)?
+        .ok_or_else(|| ApiError::not_found(folder::NOUN_SOURCE))?;
+
+    let old_text = match Chunks(tx).disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)? {
+        Some((t, _, _)) if !t.trim().is_empty() => t,
+        _ => read_entry_text_from_disk(tx, entry)?.unwrap_or_default(),
+    };
+
+    let mut effective_text = old_text.clone();
+    if let Some(new_text) = text
+        && new_text != old_text
+    {
+        match src.write_mode {
+            WriteMode::ReadOnly => {
+                return Err(ApiError::rule(steve_i18n::t!(
+                    "knowledge.memory.write_mode_refused"
+                )));
+            }
+            WriteMode::Propose => {
+                return Err(ApiError::rule(steve_i18n::t!(
+                    "knowledge.memory.not_directly_writable"
+                )));
+            }
+            WriteMode::DirectWrite => {}
+        }
+        let root = folder_root(&src).ok_or_else(|| {
+            ApiError::rule(steve_i18n::t!("knowledge.memory.not_directly_writable"))
+        })?;
+        let raw_md = read_memory_file_from_disk(&src, &entry.rel_path)?
+            .ok_or_else(|| ApiError::not_found("记忆"))?;
+        let updated_md = render_replace_entry_block(&entry.rel_path, &raw_md, entry, new_text)
+            .ok_or_else(|| {
+                ApiError::conflict(steve_i18n::t!("knowledge.memory.not_directly_writable"))
+            })?;
+        let (size, mtime) = atomic_write_file(&root, &entry.rel_path, &updated_md)?;
+
+        let updated_parsed = parse_memory_file(&entry.rel_path, &updated_md);
+        let new_sha = block_sha256(new_text);
+        let new_blk = entry
+            .obsidian_id
+            .as_deref()
+            .and_then(|oid| {
+                updated_parsed
+                    .blocks
+                    .iter()
+                    .find(|b| b.obsidian_id.as_deref() == Some(oid))
+            })
+            .or_else(|| {
+                updated_parsed
+                    .blocks
+                    .iter()
+                    .filter(|b| b.content_sha256 == new_sha)
+                    .min_by_key(|b| (b.line_start - entry.line_start).abs())
+            })
+            .ok_or_else(|| {
+                ApiError::Internal("edited memory block missing after atomic write".into())
+            })?;
+
+        let next_corr = entry.correction_count + 1;
+        let doc = Documents(tx).doc_by_ref(&src.id, &entry.rel_path)?;
+        let temp_anchor = if doc.is_some() {
+            format!("edit_{}_{}", entry.id, now)
+        } else {
+            new_blk.block_anchor.clone()
+        };
+        MemoryEntries(tx).update_reconciled(
+            &entry.id,
+            &ReconcileUpdate {
+                doc_id: doc
+                    .as_ref()
+                    .map(|d| d.id.as_str())
+                    .or(entry.doc_id.as_deref()),
+                block_anchor: &temp_anchor,
+                obsidian_id: new_blk.obsidian_id.as_deref(),
+                heading_path: &new_blk.heading_path,
+                line_start: new_blk.line_start,
+                line_end: new_blk.line_end,
+                content_sha256: &new_blk.content_sha256,
+                simhash: new_blk.simhash,
+                bigram_fingerprint: &new_blk.bigram_fingerprint,
+                kind: new_blk.kind,
+                subject_type: &updated_parsed.subject_type,
+                subject_id: &updated_parsed.subject_id,
+                confidence_tier: ConfidenceTier::Verified,
+                origin_class: OriginClass::OwnerEdited,
+                correction_count: next_corr,
+                level: entry.level,
+                visibility: &entry.visibility,
+                status: EntryStatus::Active,
+                verified_at: Some(now),
+                now,
+            },
+        )?;
+
+        if let Some(d) = doc {
+            Documents(tx).set_doc_seen(&d.id, size, mtime, now)?;
+            let d = Documents(tx).doc(&d.id)?.unwrap_or(d);
+            reconcile_memory_file(tx, &d, &src, &updated_md, now)?;
+        }
+
+        let diff = make_diff_preview(&old_text, new_text);
+        MemoryRevisions(tx).insert(&NewMemoryRevision {
+            workspace_id: &entry.workspace_id,
+            source_id: &src.id,
+            rel_path: &entry.rel_path,
+            entry_id: Some(&entry.id),
+            op: RevisionOp::Update,
+            write_mode: src.write_mode,
+            status: RevisionStatus::Applied,
+            heading_path: &new_blk.heading_path,
+            before_block: &old_text,
+            after_block: new_text,
+            diff_preview: &diff,
+            reason: REASON_OWNER_EDITED_VIA_API,
+            origin_class: OriginClass::OwnerEdited.code(),
+            actor,
+            now,
+            applied_at: Some(now),
+        })?;
+        effective_text = new_blk.text.clone();
+    }
+
+    let current = MemoryEntries(tx)
+        .get(&entry.id)?
+        .ok_or_else(|| ApiError::not_found("记忆"))?;
+    if level.is_some() || visibility.is_some() || pinned.is_some() {
+        MemoryEntries(tx).set_metadata(
+            &current.id,
+            level.unwrap_or(current.level),
+            visibility.unwrap_or(&current.visibility),
+            pinned.unwrap_or(current.pinned),
+            now,
+        )?;
+    }
+    if let Some(next_status) = status {
+        MemoryEntries(tx).set_status(&current.id, next_status, now)?;
+    }
+
+    let updated = MemoryEntries(tx)
+        .get(&entry.id)?
+        .ok_or_else(|| ApiError::not_found("记忆"))?;
+    let doc_title = Documents(tx)
+        .doc_by_ref(&src.id, &updated.rel_path)?
+        .map(|d| d.title)
+        .unwrap_or_else(|| folder::default_title(&updated.rel_path));
+    let doc_label = index::doc_label(&src, &doc_title);
+    index_memory_entry_chunk(
+        tx,
+        &updated,
+        &src,
+        &doc_title,
+        &doc_label,
+        &effective_text,
+        now,
+    )?;
+
+    Ok((updated, effective_text))
+}
+
+/// Deletes a file-backed `me_*` entry via `DELETE /mems/:id`:
+/// - Enforces `WriteMode::DirectWrite` and local disk access.
+/// - Removes the exact block from disk atomically and updates `kb_docs`.
+/// - Marks the entry `Deleted` while archiving its `block_anchor` (so future reconciles / re-adds
+///   never collide on `UNIQUE(source_id, rel_path, block_anchor)`).
+/// - Removes FTS + `memory_index` rows, records an applied `Delete` revision and permanent
+///   `OwnerDeleted` tombstone, and reconciles the remaining blocks in the file.
+pub fn delete_memory_entry(
+    tx: &mut W<'_>,
+    _viewer: &Viewer,
+    actor: &str,
+    entry: &MemoryEntryRow,
+    now: i64,
+) -> ApiResult<()> {
+    let src = Documents(tx)
+        .source(&entry.source_id)?
+        .ok_or_else(|| ApiError::not_found(folder::NOUN_SOURCE))?;
+    match src.write_mode {
+        WriteMode::ReadOnly => {
+            return Err(ApiError::rule(steve_i18n::t!(
+                "knowledge.memory.write_mode_refused"
+            )));
+        }
+        WriteMode::Propose => {
+            return Err(ApiError::rule(steve_i18n::t!(
+                "knowledge.memory.not_directly_writable"
+            )));
+        }
+        WriteMode::DirectWrite => {}
+    }
+    let root = folder_root(&src)
+        .ok_or_else(|| ApiError::rule(steve_i18n::t!("knowledge.memory.not_directly_writable")))?;
+
+    let before_text =
+        match Chunks(tx).disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)? {
+            Some((t, _, _)) if !t.trim().is_empty() => t,
+            _ => read_entry_text_from_disk(tx, entry)?.unwrap_or_default(),
+        };
+
+    let mut updated_on_disk: Option<String> = None;
+    if let Some(raw_md) = read_memory_file_from_disk(&src, &entry.rel_path)? {
+        let (updated_md, changed) = render_remove_entry_block(&entry.rel_path, &raw_md, entry);
+        if changed {
+            let (size, mtime) = atomic_write_file(&root, &entry.rel_path, &updated_md)?;
+            if let Some(doc) = Documents(tx).doc_by_ref(&src.id, &entry.rel_path)? {
+                Documents(tx).set_doc_seen(&doc.id, size, mtime, now)?;
+            }
+            updated_on_disk = Some(updated_md);
+        }
+    }
+
+    let archived_anchor = format!("deleted_{}_{}", entry.id, now);
+    MemoryEntries(tx).mark_deleted_and_archive_anchor(&entry.id, &archived_anchor, now)?;
+    index::remove(tx, "memory_entry", &entry.id)?;
+    tx.memory_index()
+        .remove_all(&entry.workspace_id, &entry.id)?;
+
+    let diff = make_diff_preview(&before_text, "");
+    MemoryRevisions(tx).insert(&NewMemoryRevision {
+        workspace_id: &entry.workspace_id,
+        source_id: &src.id,
+        rel_path: &entry.rel_path,
+        entry_id: Some(&entry.id),
+        op: RevisionOp::Delete,
+        write_mode: src.write_mode,
+        status: RevisionStatus::Applied,
+        heading_path: &entry.heading_path,
+        before_block: &before_text,
+        after_block: "",
+        diff_preview: &diff,
+        reason: REASON_OWNER_DELETED_VIA_API,
+        origin_class: entry.origin_class.code(),
+        actor,
+        now,
+        applied_at: Some(now),
+    })?;
+
+    if entry.kind != MemoryKind::Overview {
+        RejectedPatterns(tx).record(&NewRejectedPattern {
+            workspace_id: &entry.workspace_id,
+            subject_type: &entry.subject_type,
+            subject_id: &entry.subject_id,
+            content_sha256: &entry.content_sha256,
+            simhash: entry.simhash,
+            bigram_fingerprint: &entry.bigram_fingerprint,
+            reason: RejectionReason::OwnerDeleted,
+            entry_id: Some(&entry.id),
+            created_by: actor,
+            now,
+        })?;
+        if entry.origin_class != OriginClass::OwnerFile {
+            metrics::counter!("steve_memory_reverted_total", "reason" => "owner_deleted")
+                .increment(1);
+        }
+    }
+
+    if let Some(updated_md) = updated_on_disk
+        && let Some(doc) = Documents(tx).doc_by_ref(&src.id, &entry.rel_path)?
+    {
+        reconcile_memory_file(tx, &doc, &src, &updated_md, now)?;
+    }
+
+    Ok(())
+}
+
+/// Adapter registering file-backed `me_*` operations into `steve-modules`'s `Registry`.
+pub struct KnowledgeFileMemoryOps;
+
+impl FileMemoryOps for KnowledgeFileMemoryOps {
+    fn read_entry_text(&self, r: &mut R<'_>, entry: &MemoryEntryRow) -> ApiResult<Option<String>> {
+        read_entry_text_from_disk(r, entry)
+    }
+
+    fn patch_entry(
+        &self,
+        tx: &mut W<'_>,
+        viewer: &Viewer,
+        actor: &str,
+        entry: &MemoryEntryRow,
+        text: Option<&str>,
+        level: Option<Level>,
+        status: Option<EntryStatus>,
+        visibility: Option<&Visibility>,
+        pinned: Option<bool>,
+        now: i64,
+    ) -> ApiResult<(MemoryEntryRow, String)> {
+        patch_memory_entry(
+            tx, viewer, actor, entry, text, level, status, visibility, pinned, now,
+        )
+    }
+
+    fn delete_entry(
+        &self,
+        tx: &mut W<'_>,
+        viewer: &Viewer,
+        actor: &str,
+        entry: &MemoryEntryRow,
+        now: i64,
+    ) -> ApiResult<()> {
+        delete_memory_entry(tx, viewer, actor, entry, now)
+    }
 }
 
 // ---------------------------------------------------------------- Rebuildable FTS Cache
@@ -2229,7 +2702,7 @@ pub fn split_rules_and_preferences_markdown(
             if !in_fence
                 && let Some((lvl, title)) = heading_level_and_text(t)
                 && lvl == 2
-                && title.eq_ignore_ascii_case("rules & preferences")
+                && title.eq_ignore_ascii_case(LEGACY_HEADING_RULES_AND_PREFS)
             {
                 sec_start = Some(idx);
                 break;
@@ -2257,11 +2730,19 @@ pub fn split_rules_and_preferences_markdown(
         }
 
         let section_lines = &body_lines[start + 1..sec_end];
-        let mut raw_blocks: Vec<(Vec<String>, String)> = Vec::new();
+        let mut raw_blocks: Vec<(Option<String>, Vec<String>, String)> = Vec::new();
+        let mut current_h3: Option<String> = None;
         let mut i = 0usize;
         while i < section_lines.len() {
             let t = section_lines[i].trim();
             if t.is_empty() {
+                i += 1;
+                continue;
+            }
+            if let Some((lvl, _)) = heading_level_and_text(t)
+                && lvl >= 3
+            {
+                current_h3 = Some(section_lines[i].clone());
                 i += 1;
                 continue;
             }
@@ -2283,10 +2764,10 @@ pub fn split_rules_and_preferences_markdown(
                         break;
                     }
                 }
-                raw_blocks.push((blk_lines, joined.join(" ")));
+                raw_blocks.push((current_h3.clone(), blk_lines, joined.join(" ")));
                 continue;
             }
-            // Non-bullet paragraph or H3 line inside the legacy section.
+            // Non-bullet paragraph inside the legacy section.
             let mut blk_lines = vec![section_lines[i].clone()];
             let mut joined = vec![t.to_string()];
             i += 1;
@@ -2300,12 +2781,14 @@ pub fn split_rules_and_preferences_markdown(
                 joined.push(nt.to_string());
                 i += 1;
             }
-            raw_blocks.push((blk_lines, joined.join(" ")));
+            raw_blocks.push((current_h3.clone(), blk_lines, joined.join(" ")));
         }
 
         let mut rule_blocks: Vec<Vec<String>> = Vec::new();
         let mut pref_blocks: Vec<Vec<String>> = Vec::new();
-        for (blk_lines, raw_text) in raw_blocks {
+        let mut last_rule_h3: Option<String> = None;
+        let mut last_pref_h3: Option<String> = None;
+        for (blk_h3, blk_lines, raw_text) in raw_blocks {
             let (cleaned_ref, oid) = strip_obsidian_id(raw_text.trim());
             let clean = strip_bullet_prefix(cleaned_ref.trim()).trim().to_string();
             let content_sha = block_sha256(&clean);
@@ -2348,8 +2831,32 @@ pub fn split_rules_and_preferences_markdown(
                 None => MemoryKind::Rule,
             };
             if kind == MemoryKind::Preference {
+                if let Some(ref h3) = blk_h3
+                    && last_pref_h3.as_deref() != Some(h3.as_str())
+                {
+                    let mut hdr = Vec::new();
+                    if !pref_blocks.is_empty() {
+                        hdr.push(String::new());
+                    }
+                    hdr.push(h3.clone());
+                    hdr.push(String::new());
+                    pref_blocks.push(hdr);
+                    last_pref_h3 = Some(h3.clone());
+                }
                 pref_blocks.push(blk_lines);
             } else {
+                if let Some(ref h3) = blk_h3
+                    && last_rule_h3.as_deref() != Some(h3.as_str())
+                {
+                    let mut hdr = Vec::new();
+                    if !rule_blocks.is_empty() {
+                        hdr.push(String::new());
+                    }
+                    hdr.push(h3.clone());
+                    hdr.push(String::new());
+                    rule_blocks.push(hdr);
+                    last_rule_h3 = Some(h3.clone());
+                }
                 rule_blocks.push(blk_lines);
             }
         }
@@ -2416,18 +2923,292 @@ pub fn split_rules_and_preferences_markdown(
     Some(out)
 }
 
+fn commit_migrated_file(
+    tx: &mut W<'_>,
+    ws: &str,
+    src: &SourceRow,
+    rel: &str,
+    updated_md: &str,
+    size: i64,
+    mtime: i64,
+    now: i64,
+) -> ApiResult<()> {
+    let doc = match Documents(tx).doc_by_ref(&src.id, rel)? {
+        Some(d) => {
+            Documents(tx).set_doc_seen(&d.id, size, mtime, now)?;
+            Documents(tx).doc(&d.id)?.unwrap_or(d)
+        }
+        None => {
+            let doc_id = uid("kd");
+            Documents(tx).insert_doc(
+                ws,
+                &NewDoc {
+                    id: doc_id.clone(),
+                    source_id: src.id.clone(),
+                    r#ref: rel.to_string(),
+                    title: folder::default_title(rel),
+                    mime: "text/markdown".to_string(),
+                    size,
+                    mtime: Some(mtime),
+                    created_by: src.created_by.clone(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Documents(tx)
+                .doc(&doc_id)?
+                .ok_or_else(|| ApiError::Internal("migrated memory doc missing".into()))?
+        }
+    };
+    reconcile_memory_file(tx, &doc, src, updated_md, now)?;
+    tx.audit(
+        ws,
+        "steve",
+        "memory.migrate_split_rules_prefs",
+        &doc.id,
+        &json!({ "source_id": src.id, "rel_path": rel }),
+    )?;
+    Ok(())
+}
+
+fn ensure_propose_split_revision(
+    tx: &mut W<'_>,
+    ws: &str,
+    src: &SourceRow,
+    rel: &str,
+    raw_md: &str,
+    updated_md: &str,
+    now: i64,
+) -> ApiResult<()> {
+    let already_proposed = MemoryRevisions(tx)
+        .list(ws, Some(RevisionStatus::Proposed), 200)?
+        .into_iter()
+        .any(|r| {
+            r.source_id == src.id
+                && r.rel_path == rel
+                && r.reason == REASON_MIGRATE_SPLIT_RULES_PREFS
+        });
+    if already_proposed {
+        return Ok(());
+    }
+    let diff = make_diff_preview(raw_md, updated_md);
+    let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
+        workspace_id: ws,
+        source_id: &src.id,
+        rel_path: rel,
+        entry_id: None,
+        op: RevisionOp::Update,
+        write_mode: WriteMode::Propose,
+        status: RevisionStatus::Proposed,
+        heading_path: HEADING_RULES,
+        before_block: raw_md,
+        after_block: updated_md,
+        diff_preview: &diff,
+        reason: REASON_MIGRATE_SPLIT_RULES_PREFS,
+        origin_class: OriginClass::OwnerFile.code(),
+        actor: "steve",
+        now,
+        applied_at: None,
+    })?;
+    crate::state::emit_change(tx, ws, &rev.id);
+    Ok(())
+}
+
+/// Off-write-lock one-time migration for a workspace:
+/// - Phase 1 (`store.read`): inspects per-source completion marks and gathers file candidates.
+/// - Phase 2 (no SQLite lock): reads files from disk, splits `## Rules & Preferences` into
+///   `## Rules` / `## Preferences`, and writes `DirectWrite` files atomically.
+/// - Phase 3 (short `store.write`): reconciles updated files, emits deduplicated `Proposed`
+///   revisions for `Propose` sources, and marks a source (and workspace) `"done"` ONLY when every
+///   memory source is unpaused, reachable locally, and has zero remaining legacy sections.
+pub fn migrate_rules_and_preferences_for_ws(m: &Modules, ws: &str, now: i64) -> ApiResult<usize> {
+    struct PendingSourcePlan {
+        src: SourceRow,
+        files: Vec<(String, Vec<MemoryEntryRow>)>,
+    }
+    struct SourceOutcome {
+        src: SourceRow,
+        direct_writes: Vec<(String, String, i64, i64)>,
+        propose_writes: Vec<(String, String, String)>,
+        src_complete: bool,
+    }
+
+    let (plans, total_sources, had_unready_source, ws_was_done) = m.store.read(|r| {
+        let sources = Documents(r).memory_folder_sources(ws)?;
+        let ws_done =
+            Documents(r).mark(ws, SPLIT_RULES_PREFS_MARK)?.as_deref() == Some(SPLIT_MIGRATION_DONE);
+        if sources.is_empty() {
+            return Ok::<_, StoreError>((Vec::new(), 0usize, false, ws_done));
+        }
+        let mut entry_rels_by_source: HashMap<String, HashSet<String>> = HashMap::new();
+        for entry in MemoryEntries(r).list_non_deleted_ws(ws)? {
+            entry_rels_by_source
+                .entry(entry.source_id)
+                .or_default()
+                .insert(entry.rel_path);
+        }
+        let mut plans = Vec::new();
+        let mut unready = false;
+        for src in sources.iter() {
+            let src_mark = split_rules_prefs_source_mark(&src.id);
+            if ws_done && Documents(r).mark(ws, &src_mark)?.as_deref() == Some(SPLIT_MIGRATION_DONE)
+            {
+                continue;
+            }
+            if !ws_done
+                && Documents(r).mark(ws, &src_mark)?.as_deref() == Some(SPLIT_MIGRATION_DONE)
+            {
+                // Keep per-source O(1) skip when another source is still pending, unless the
+                // workspace mark was absent AND no other source was pending.
+                if sources.len() > 1 {
+                    continue;
+                }
+            }
+            if src.paused || folder_root(src).is_none() {
+                unready = true;
+                continue;
+            }
+            let mut rels: HashSet<String> = Documents(r)
+                .docs_of_source(&src.id)?
+                .into_iter()
+                .filter(|d| d.status != "deleted")
+                .map(|d| d.r#ref)
+                .collect();
+            if let Some(entry_rels) = entry_rels_by_source.get(&src.id) {
+                rels.extend(entry_rels.iter().cloned());
+            }
+            rels.insert("me.md".to_string());
+            let mut rels: Vec<String> = rels.into_iter().collect();
+            rels.sort();
+            let mut files = Vec::with_capacity(rels.len());
+            for rel in rels {
+                let existing = MemoryEntries(r).active_by_source_path(&src.id, &rel)?;
+                files.push((rel, existing));
+            }
+            plans.push(PendingSourcePlan {
+                src: src.clone(),
+                files,
+            });
+        }
+        Ok((plans, sources.len(), unready, ws_done))
+    })?;
+
+    if total_sources == 0 {
+        return Ok(0);
+    }
+    if plans.is_empty() && !had_unready_source && ws_was_done {
+        return Ok(0);
+    }
+
+    // Phase 2: Disk I/O + split computation completely outside SQLite write lock.
+    let mut outcomes = Vec::with_capacity(plans.len());
+    let mut all_sources_done = !had_unready_source;
+    for plan in plans {
+        let Some(root) = folder_root(&plan.src) else {
+            all_sources_done = false;
+            continue;
+        };
+        let mut src_complete = true;
+        let mut direct_writes = Vec::new();
+        let mut propose_writes = Vec::new();
+        for (rel, existing) in plan.files {
+            let raw_md = match read_memory_file_from_disk(&plan.src, &rel) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    if !existing.is_empty() {
+                        src_complete = false;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    src_complete = false;
+                    continue;
+                }
+            };
+            let Some(updated_md) = split_rules_and_preferences_markdown(&raw_md, &existing) else {
+                continue;
+            };
+            match plan.src.write_mode {
+                WriteMode::DirectWrite => {
+                    let (size, mtime) = atomic_write_file(&root, &rel, &updated_md)?;
+                    direct_writes.push((rel, updated_md, size, mtime));
+                }
+                WriteMode::Propose => {
+                    propose_writes.push((rel, raw_md, updated_md));
+                    src_complete = false;
+                }
+                WriteMode::ReadOnly => {
+                    src_complete = false;
+                }
+            }
+        }
+        if !src_complete {
+            all_sources_done = false;
+        }
+        outcomes.push(SourceOutcome {
+            src: plan.src,
+            direct_writes,
+            propose_writes,
+            src_complete,
+        });
+    }
+
+    // Phase 3: Short SQLite write tx (zero disk I/O).
+    let needs_write = outcomes
+        .iter()
+        .any(|o| !o.direct_writes.is_empty() || !o.propose_writes.is_empty() || o.src_complete)
+        || (all_sources_done != ws_was_done);
+    if !needs_write {
+        return Ok(0);
+    }
+
+    m.store.write(|tx| {
+        let mut migrated_files = 0usize;
+        for outcome in outcomes {
+            for (rel, updated_md, size, mtime) in outcome.direct_writes {
+                commit_migrated_file(tx, ws, &outcome.src, &rel, &updated_md, size, mtime, now)?;
+                migrated_files += 1;
+            }
+            for (rel, raw_md, updated_md) in outcome.propose_writes {
+                ensure_propose_split_revision(
+                    tx,
+                    ws,
+                    &outcome.src,
+                    &rel,
+                    &raw_md,
+                    &updated_md,
+                    now,
+                )?;
+            }
+            if outcome.src_complete {
+                let key = split_rules_prefs_source_mark(&outcome.src.id);
+                Documents(tx).set_mark(ws, &key, SPLIT_MIGRATION_DONE, now)?;
+            }
+        }
+        if all_sources_done {
+            Documents(tx).set_mark(ws, SPLIT_RULES_PREFS_MARK, SPLIT_MIGRATION_DONE, now)?;
+        } else if ws_was_done {
+            Documents(tx).delete_mark(ws, SPLIT_RULES_PREFS_MARK)?;
+        }
+        Ok(migrated_files)
+    })
+}
+
 /// One-time idempotent migration that splits any legacy `## Rules & Preferences` sections in
-/// writable memory sources into clean `## Rules` and `## Preferences` sections using each
-/// entry's original `kind` in `memory_entries`.
+/// memory sources into clean `## Rules` and `## Preferences` sections using each entry's original
+/// `kind` in `memory_entries`. Marks completion per source and never marks `paused`, remote,
+/// `ReadOnly`, or unapplied `Propose` sources as done.
 pub fn migrate_rules_and_preferences_sections(
     tx: &mut W<'_>,
     ws: &str,
     now: i64,
 ) -> ApiResult<usize> {
-    if Documents(tx).mark(ws, SPLIT_RULES_PREFS_MARK)?.as_deref() == Some("done") {
+    let sources = Documents(tx).memory_folder_sources(ws)?;
+    if sources.is_empty() {
         return Ok(0);
     }
-    let sources = Documents(tx).memory_folder_sources(ws)?;
+    let ws_done =
+        Documents(tx).mark(ws, SPLIT_RULES_PREFS_MARK)?.as_deref() == Some(SPLIT_MIGRATION_DONE);
     let mut entry_rels_by_source: HashMap<String, HashSet<String>> = HashMap::new();
     for entry in MemoryEntries(tx).list_non_deleted_ws(ws)? {
         entry_rels_by_source
@@ -2436,13 +3217,19 @@ pub fn migrate_rules_and_preferences_sections(
             .insert(entry.rel_path);
     }
     let mut migrated_files = 0usize;
-    let mut all_local_ready = true;
+    let mut all_sources_done = true;
 
     for src in sources {
-        if src.paused || src.write_mode != WriteMode::DirectWrite {
+        let src_mark = split_rules_prefs_source_mark(&src.id);
+        if ws_done && Documents(tx).mark(ws, &src_mark)?.as_deref() == Some(SPLIT_MIGRATION_DONE) {
+            continue;
+        }
+        if src.paused {
+            all_sources_done = false;
             continue;
         }
         let Some(root) = folder_root(&src) else {
+            all_sources_done = false;
             continue;
         };
         let mut rels: HashSet<String> = Documents(tx)
@@ -2458,66 +3245,51 @@ pub fn migrate_rules_and_preferences_sections(
         let mut rels: Vec<String> = rels.into_iter().collect();
         rels.sort();
 
+        let mut src_complete = true;
         for rel in rels {
             let existing = MemoryEntries(tx).active_by_source_path(&src.id, &rel)?;
             let raw_md = match read_memory_file_from_disk(&src, &rel) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     if !existing.is_empty() {
-                        all_local_ready = false;
+                        src_complete = false;
                     }
                     continue;
                 }
                 Err(_) => {
-                    all_local_ready = false;
+                    src_complete = false;
                     continue;
                 }
             };
             let Some(updated_md) = split_rules_and_preferences_markdown(&raw_md, &existing) else {
                 continue;
             };
-            let (size, mtime) = atomic_write_file(&root, &rel, &updated_md)?;
-            let doc = match Documents(tx).doc_by_ref(&src.id, &rel)? {
-                Some(d) => {
-                    Documents(tx).set_doc_seen(&d.id, size, mtime, now)?;
-                    Documents(tx).doc(&d.id)?.unwrap_or(d)
+            match src.write_mode {
+                WriteMode::DirectWrite => {
+                    let (size, mtime) = atomic_write_file(&root, &rel, &updated_md)?;
+                    commit_migrated_file(tx, ws, &src, &rel, &updated_md, size, mtime, now)?;
+                    migrated_files += 1;
                 }
-                None => {
-                    let doc_id = uid("kd");
-                    Documents(tx).insert_doc(
-                        ws,
-                        &NewDoc {
-                            id: doc_id.clone(),
-                            source_id: src.id.clone(),
-                            r#ref: rel.clone(),
-                            title: folder::default_title(&rel),
-                            mime: "text/markdown".to_string(),
-                            size,
-                            mtime: Some(mtime),
-                            created_by: src.created_by.clone(),
-                            ..Default::default()
-                        },
-                        now,
-                    )?;
-                    Documents(tx)
-                        .doc(&doc_id)?
-                        .ok_or_else(|| ApiError::Internal("migrated memory doc missing".into()))?
+                WriteMode::Propose => {
+                    ensure_propose_split_revision(tx, ws, &src, &rel, &raw_md, &updated_md, now)?;
+                    src_complete = false;
                 }
-            };
-            reconcile_memory_file(tx, &doc, &src, &updated_md, now)?;
-            tx.audit(
-                ws,
-                "steve",
-                "memory.migrate_split_rules_prefs",
-                &doc.id,
-                &json!({ "source_id": src.id, "rel_path": rel }),
-            )?;
-            migrated_files += 1;
+                WriteMode::ReadOnly => {
+                    src_complete = false;
+                }
+            }
+        }
+        if src_complete {
+            Documents(tx).set_mark(ws, &src_mark, SPLIT_MIGRATION_DONE, now)?;
+        } else {
+            all_sources_done = false;
         }
     }
 
-    if all_local_ready {
-        Documents(tx).set_mark(ws, SPLIT_RULES_PREFS_MARK, "done", now)?;
+    if all_sources_done {
+        Documents(tx).set_mark(ws, SPLIT_RULES_PREFS_MARK, SPLIT_MIGRATION_DONE, now)?;
+    } else if ws_done {
+        Documents(tx).delete_mark(ws, SPLIT_RULES_PREFS_MARK)?;
     }
     Ok(migrated_files)
 }

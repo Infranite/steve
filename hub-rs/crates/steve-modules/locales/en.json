@@ -156,6 +156,7 @@
   "modules.keystore.file": "Test key file (unprotected)",
   "modules.keystore.keychain": "macOS Keychain",
   "modules.keystore.secret_service": "Linux keyring (Secret Service)",
+  "modules.memory.file_ops_unavailable": "File-backed memory operations are unavailable",
   "modules.mentions.org": "Organization",
   "modules.mentions.team": "Team · %{n} people",
   "modules.merge.already_merged": "This contact has already been merged",

@@ -788,6 +788,27 @@ impl MemoryEntries<'_, W<'_>> {
         Ok(())
     }
 
+    /// Marks an entry `Deleted` and archives its `block_anchor` (clearing `obsidian_id`) so
+    /// subsequent file reconciles or re-additions of the same text never collide on
+    /// `UNIQUE(source_id, rel_path, block_anchor)`.
+    pub fn mark_deleted_and_archive_anchor(
+        &mut self,
+        id: &str,
+        archived_anchor: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("memory_entries")
+                .value("status", EntryStatus::Deleted.code())
+                .value("block_anchor", archived_anchor)
+                .value("obsidian_id", Option::<String>::None)
+                .value("updated_at", now)
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(())
+    }
+
     pub fn set_metadata(
         &mut self,
         id: &str,

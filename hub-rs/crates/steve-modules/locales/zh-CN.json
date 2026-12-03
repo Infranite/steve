@@ -156,6 +156,7 @@
   "modules.keystore.file": "测试用密钥文件（不受保护）",
   "modules.keystore.keychain": "macOS 钥匙串",
   "modules.keystore.secret_service": "Linux 密钥环（Secret Service）",
+  "modules.memory.file_ops_unavailable": "文件记忆操作暂不可用",
   "modules.mentions.org": "组织",
   "modules.mentions.team": "团队 · %{n} 人",
   "modules.merge.already_merged": "这个联系人已经合并过了",

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult, Caller, Check, Modules};
 use steve_store::base::mems::{Mem, MemFilter, NewMem};
@@ -774,60 +774,152 @@ pub fn list_mems(m: &Modules, who: &Caller, p: MemsParams) -> ApiResult<Value> {
     Ok(Value::Array(rows))
 }
 
-/// `GET /kb/memory/diagnostics`: read-only observability snapshot of active file-backed memories,
-/// pending observation buffer backlog, pending propose revisions, and rejected tombstones.
-pub fn memory_diagnostics(m: &Modules, who: &Caller) -> ApiResult<Value> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntriesByKind {
+    pub rule: usize,
+    pub preference: usize,
+    pub decision: usize,
+    pub fact: usize,
+    pub event: usize,
+    pub overview: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservationsByKind {
+    pub rule: usize,
+    pub preference: usize,
+    pub decision: usize,
+    pub fact: usize,
+    pub event: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservationsByTier {
+    pub tier_1: usize,
+    pub tier_2: usize,
+    pub tier_3: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryDiagnostics {
+    pub entries_total: usize,
+    pub entries_by_kind: EntriesByKind,
+    pub observations_pending: usize,
+    pub observations_by_kind: ObservationsByKind,
+    pub observations_by_tier: ObservationsByTier,
+    pub revisions_proposed: usize,
+    pub tombstones: usize,
+}
+
+fn viewer_sees_private_owned(
+    c: &mut impl Read,
+    viewer: &Viewer,
+    visibility: &Visibility,
+    owner: &str,
+) -> steve_store::Result<bool> {
+    if !viewer.sees(visibility, owner) {
+        return Ok(false);
+    }
+    if *visibility == Visibility::Private
+        && !owner.is_empty()
+        && owner != viewer.user
+        && steve_store::Members::new(c)
+            .role(&viewer.ws, owner)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// `GET /kb/memory/diagnostics`: strongly-typed read-only observability snapshot of active
+/// file-backed memories, pending observation buffer backlog, pending propose revisions, and
+/// rejected tombstones visible to `who`.
+pub fn memory_diagnostics(m: &Modules, who: &Caller) -> ApiResult<MemoryDiagnostics> {
     let viewer = m.viewer(who)?;
     m.store
         .read(|c| {
-            let entries: Vec<MemoryEntryRow> = MemoryEntries(c)
-                .list_active_ws(&viewer.ws)?
-                .into_iter()
-                .filter(|e| viewer.sees(&e.visibility, &e.created_by))
-                .collect();
-            let mut entries_by_kind = serde_json::Map::new();
-            for k in [
-                "rule",
-                "preference",
-                "decision",
-                "fact",
-                "event",
-                "overview",
-            ] {
-                let n = entries.iter().filter(|e| e.kind.code() == k).count();
-                entries_by_kind.insert(k.into(), json!(n));
+            let mut entries = Vec::new();
+            for e in MemoryEntries(c).list_active_ws(&viewer.ws)? {
+                if viewer_sees_private_owned(c, &viewer, &e.visibility, &e.created_by)? {
+                    entries.push(e);
+                }
             }
-            let pending_obs = Observations(c)
-                .list_pending(&viewer.ws)?
-                .into_iter()
-                .filter(|o| viewer.sees(&o.visibility, &o.created_by))
-                .collect::<Vec<_>>();
-            let mut obs_by_kind = serde_json::Map::new();
-            for k in ["rule", "preference", "decision", "fact", "event"] {
-                let n = pending_obs.iter().filter(|o| o.kind.code() == k).count();
-                obs_by_kind.insert(k.into(), json!(n));
+            let count_entry = |k: MemoryKind| entries.iter().filter(|e| e.kind == k).count();
+            let entries_by_kind = EntriesByKind {
+                rule: count_entry(MemoryKind::Rule),
+                preference: count_entry(MemoryKind::Preference),
+                decision: count_entry(MemoryKind::Decision),
+                fact: count_entry(MemoryKind::Fact),
+                event: count_entry(MemoryKind::Event),
+                overview: count_entry(MemoryKind::Overview),
+            };
+
+            let mut pending_obs = Vec::new();
+            for o in Observations(c).list_pending(&viewer.ws)? {
+                if viewer_sees_private_owned(c, &viewer, &o.visibility, &o.created_by)? {
+                    pending_obs.push(o);
+                }
             }
-            let mut obs_by_tier = serde_json::Map::new();
-            for tier in [1_i64, 2, 3] {
-                let n = pending_obs
+            let count_obs = |k: MemoryKind| pending_obs.iter().filter(|o| o.kind == k).count();
+            let observations_by_kind = ObservationsByKind {
+                rule: count_obs(MemoryKind::Rule),
+                preference: count_obs(MemoryKind::Preference),
+                decision: count_obs(MemoryKind::Decision),
+                fact: count_obs(MemoryKind::Fact),
+                event: count_obs(MemoryKind::Event),
+            };
+            let count_tier = |t: i64| {
+                pending_obs
                     .iter()
-                    .filter(|o| o.source_tier.as_i64() == tier)
-                    .count();
-                obs_by_tier.insert(format!("tier_{tier}"), json!(n));
+                    .filter(|o| o.source_tier.as_i64() == t)
+                    .count()
+            };
+            let observations_by_tier = ObservationsByTier {
+                tier_1: count_tier(1),
+                tier_2: count_tier(2),
+                tier_3: count_tier(3),
+            };
+
+            let mut revisions_proposed = 0usize;
+            for rev in MemoryRevisions(c).list(&viewer.ws, Some(RevisionStatus::Proposed), 200)? {
+                let (vis, owner) = if let Some(eid) = rev.entry_id.as_deref()
+                    && let Some(e) = MemoryEntries(c).get(eid)?
+                {
+                    (e.visibility, e.created_by)
+                } else if let Some(src) = Documents(c).source(&rev.source_id)? {
+                    (src.visibility, src.created_by)
+                } else {
+                    (Visibility::Private, rev.actor.clone())
+                };
+                if viewer_sees_private_owned(c, &viewer, &vis, &owner)? {
+                    revisions_proposed += 1;
+                }
             }
-            let proposed = MemoryRevisions(c)
-                .list(&viewer.ws, Some(RevisionStatus::Proposed), 200)?
-                .len();
-            let tombstones = RejectedPatterns(c).list_ws(&viewer.ws)?.len();
-            Ok::<_, StoreError>(json!({
-                "entries_total": entries.len(),
-                "entries_by_kind": entries_by_kind,
-                "observations_pending": pending_obs.len(),
-                "observations_by_kind": obs_by_kind,
-                "observations_by_tier": obs_by_tier,
-                "revisions_proposed": proposed,
-                "tombstones": tombstones,
-            }))
+
+            let mut tombstones = 0usize;
+            for t in RejectedPatterns(c).list_ws(&viewer.ws)? {
+                let (vis, owner) = if let Some(eid) = t.entry_id.as_deref()
+                    && let Some(e) = MemoryEntries(c).get(eid)?
+                {
+                    (e.visibility, e.created_by)
+                } else {
+                    (Visibility::Private, t.created_by.clone())
+                };
+                if viewer_sees_private_owned(c, &viewer, &vis, &owner)? {
+                    tombstones += 1;
+                }
+            }
+
+            Ok::<_, StoreError>(MemoryDiagnostics {
+                entries_total: entries.len(),
+                entries_by_kind,
+                observations_pending: pending_obs.len(),
+                observations_by_kind,
+                observations_by_tier,
+                revisions_proposed,
+                tombstones,
+            })
         })
         .map_err(ApiError::from)
 }

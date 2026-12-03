@@ -71,6 +71,7 @@ fn subject_category(
 ) -> Result<(&'static str, Option<String>), StoreError> {
     match r.kind.as_str() {
         "project" => Ok(("project", None)),
+        "org" => Ok(("org", Some("org".into()))),
         "party" => {
             if memory_file::is_unresolved_subject(&r.id) {
                 return Ok(("person", Some("contact".into())));

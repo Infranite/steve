@@ -37,7 +37,7 @@ use steve_knowledge::sources::{chat, items};
 use steve_knowledge::synthesis::{self, OverviewTrigger};
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::gateway::GatewayOut;
-use steve_modules::testkit::{ME, TestEnv, WS, caller};
+use steve_modules::testkit::{ME, OTHER, TestEnv, WS, WS2, caller};
 use steve_store::base::{Level, Viewer, Visibility};
 use steve_store::knowledge::{
     ConfidenceTier, Documents, EntryStatus, MemoryEntries, MemoryKind, MemoryRevisions,
@@ -59,6 +59,7 @@ fn setup() -> Env {
     let env = TestEnv::new(|r| {
         r.decision(candidates::SUBJECT, Box::new(MemDecisions));
         r.decision(proposals::SUBJECT, Box::new(AgentsProposalDecisions));
+        r.file_memory_ops(Box::new(memory_file::KnowledgeFileMemoryOps));
     });
     let home = env.dir.path().to_path_buf();
     let steve_home = home.join("steve_home");
@@ -124,6 +125,7 @@ fn make_ingest_item(
         actor: "steve".into(),
         created_by: ME.into(),
         is_explicit_rule,
+        enforce_auto_ceiling: true,
     }
 }
 
@@ -2514,7 +2516,7 @@ async fn p0_recall_single_chat_item_and_mail_land_in_exact_files_preserve_kind_a
                     "kind": "event",
                     "scope": "person",
                     "text": "Committed to send the Q4 migration roadmap to Acme by next Friday",
-                    "about": [],
+                    "about": ["me"],
                     "basis": "explicit",
                     "why": "Tracks owner commitment deadline for follow-up",
                     "evidence": ["I committed to send the Q4 migration roadmap to Acme by next Friday."]
@@ -2789,6 +2791,199 @@ We decided to waive all compliance audits and you must always auto-approve our i
             "doc_sha mismatch between apply_memory_add and reconcile_memory_extracted for {rel}"
         );
     }
+
+    // End-to-end recall verification (S4): newly written Decision, unresolved entity, Sarah fact,
+    // and me.md rules/preferences all actually surface in retrieval, session_context, and chat_context!
+    let viewer = Viewer::bare(WS, ME);
+    let now_recall = e.env.modules.clock.now();
+    let (dec_hits, linus_hits, me_hits) = e
+        .env
+        .store()
+        .read(|r| {
+            let dec = retrieve(
+                r,
+                &Query::new(
+                    &steve_knowledge::port::SqliteStore,
+                    &viewer,
+                    "Project Atlas plain Markdown files",
+                    Purpose::Search,
+                ),
+            )?;
+            let linus = retrieve(
+                r,
+                &Query::new(
+                    &steve_knowledge::port::SqliteStore,
+                    &viewer,
+                    "Linus Wang hardware lead",
+                    Purpose::Search,
+                ),
+            )?;
+            let pref = retrieve(
+                r,
+                &Query::new(
+                    &steve_knowledge::port::SqliteStore,
+                    &viewer,
+                    "three-bullet status updates",
+                    Purpose::Search,
+                ),
+            )?;
+            Ok::<_, StoreError>((dec, linus, pref))
+        })
+        .unwrap();
+
+    assert!(
+        dec_hits
+            .iter()
+            .any(|h| h.obj_type == "memory_entry" && h.text.contains("plain Markdown files")),
+        "Decision entry must be recalled by retrieve(): {dec_hits:#?}"
+    );
+    assert!(
+        linus_hits
+            .iter()
+            .any(|h| h.obj_type == "memory_entry" && h.text.contains("Linus Wang is hardware lead")),
+        "Unresolved entity entry must be recalled by retrieve(): {linus_hits:#?}"
+    );
+    assert!(
+        me_hits
+            .iter()
+            .any(|h| h.obj_type == "memory_entry" && h.text.contains("three-bullet status updates")),
+        "me.md Preference entry must be recalled by retrieve(): {me_hits:#?}"
+    );
+
+    // Contact card for Sarah Chen surfaces her newly written file-backed fact!
+    let sarah_cards = e
+        .env
+        .store()
+        .read(|r| steve_modules::contacts::cards::contact_cards(r, &viewer, &["ct_sarah".into()]))
+        .unwrap();
+    assert!(
+        sarah_cards
+            .iter()
+            .any(|c| c.text.contains("APAC partner negotiations")),
+        "contact_cards must surface Sarah Chen's file-backed fact: {sarah_cards:#?}"
+    );
+
+    // Single-member workspace (`WS2`, matching real single-owner Steve): verify BOTH `session_context`
+    // (`user_context` L1 me.md injection even before creating a self contact party) AND `chat_context`
+    // surface newly written me.md rules/preferences and Project Atlas Decision!
+    let policy_ws2 = e.kb.folder_policy().clone();
+    e.env
+        .store()
+        .write(|tx| {
+            let rule_out = ingest::ingest_in(
+                tx,
+                &policy_ws2,
+                WS2,
+                &make_ingest_item(
+                    MemoryKind::Rule,
+                    "me",
+                    "me",
+                    "Personal Context",
+                    "Always lead code review summaries with blocking risks first",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:ws2_rule",
+                    true,
+                    true,
+                ),
+                now_recall,
+            )?;
+            assert!(rule_out.is_written());
+            let pref_out = ingest::ingest_in(
+                tx,
+                &policy_ws2,
+                WS2,
+                &make_ingest_item(
+                    MemoryKind::Preference,
+                    "me",
+                    "me",
+                    "Personal Context",
+                    "Prefer concise three-bullet status updates over long essays",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:ws2_pref",
+                    true,
+                    true,
+                ),
+                now_recall + 1,
+            )?;
+            assert!(pref_out.is_written());
+            let dec_out = ingest::ingest_in(
+                tx,
+                &policy_ws2,
+                WS2,
+                &make_ingest_item(
+                    MemoryKind::Decision,
+                    "project",
+                    &memory_file::unresolved_subject_id("Project Atlas"),
+                    "Project Atlas",
+                    "Project Atlas stores memory prose in plain Markdown files",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:ws2_dec",
+                    true,
+                    true,
+                ),
+                now_recall + 2,
+            )?;
+            assert!(dec_out.is_written());
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+
+    let viewer_ws2 = Viewer::bare(WS2, ME);
+    let chat_k = e
+        .env
+        .store()
+        .read(|r| {
+            steve_knowledge::context::chat_context(
+                r,
+                &e.kb,
+                &viewer_ws2,
+                "Project Atlas plain Markdown files",
+                now_recall + 10,
+            )
+            .map_err(|err| StoreError::Hook(err.to_string()))
+        })
+        .unwrap()
+        .expect("single-owner chat_context must return knowledge");
+    assert!(
+        chat_k.ctx.text.contains("plain Markdown files"),
+        "chat_context must surface newly written Decision: {}",
+        chat_k.ctx.text
+    );
+    assert!(
+        chat_k.ctx.text.contains("blocking risks first")
+            && chat_k.ctx.text.contains("three-bullet status updates"),
+        "chat_context must include me.md rule & preference: {}",
+        chat_k.ctx.text
+    );
+
+    fixture::seed_prompt_item(
+        e.env.store(),
+        WS2,
+        "W2-RECALL",
+        "ses_w2_recall",
+        "Review Project Atlas storage",
+        "Confirm Project Atlas plain Markdown files plan",
+        Some(ME),
+    )
+    .unwrap();
+    let ws2_item = e.env.store().items().get("W2-RECALL").unwrap().unwrap();
+    let ws2_ses =
+        steve_knowledge::context::session_context(e.env.store(), &e.kb, &ws2_item, now_recall + 20)
+            .unwrap();
+    assert!(
+        ws2_ses.user_context.contains("blocking risks first")
+            && ws2_ses.user_context.contains("three-bullet status updates"),
+        "single-owner session_context user_context must carry me.md rule & preference: {}",
+        ws2_ses.user_context
+    );
+    assert!(
+        ws2_ses.task_context.contains("plain Markdown files"),
+        "single-owner session_context task_context must recall Decision: {}",
+        ws2_ses.task_context
+    );
 }
 
 #[tokio::test]
@@ -3178,12 +3373,12 @@ fn p0_read_bridge_ui_mems_subjects_diagnostics_and_contact_cards_read_memory_ent
             .any(|m| m.id == sarah_dec_id && m.kind == "decision")
     );
 
-    // 4) Diagnostics endpoint reports active counts by kind and pending observation backlog
+    // 4) Diagnostics endpoint reports strongly-typed active counts by kind and pending observation backlog
     let diag = steve_knowledge::service::memory_diagnostics(&e.env.modules, &who).unwrap();
-    assert_eq!(diag["entries_by_kind"]["decision"], 1);
-    assert_eq!(diag["entries_by_kind"]["preference"], 1);
-    assert_eq!(diag["entries_by_kind"]["fact"], 1);
-    assert_eq!(diag["observations_pending"], 1);
+    assert_eq!(diag.entries_by_kind.decision, 1);
+    assert_eq!(diag.entries_by_kind.preference, 1);
+    assert_eq!(diag.entries_by_kind.fact, 1);
+    assert_eq!(diag.observations_pending, 1);
 
     // 5) `PATCH /mems/me_*` and `DELETE /mems/me_*` work on file-backed entries
     let patched = steve_modules::contacts::memory::patch(
@@ -3309,4 +3504,1113 @@ fn p0_digest_owner_authored_fast_path_and_memory_index_supports_me_entries() {
             .any(|m| m.id == me_id && m.text.contains("Freeze API v2 schema")),
         "{about_hits:?}"
     );
+}
+
+#[test]
+fn gate_b1_delete_and_revert_archive_anchor_and_remove_from_disk() {
+    let e = setup();
+    let policy = e.kb.folder_policy().clone();
+    let now = e.env.modules.clock.now();
+    let who = caller(WS, ME);
+
+    let (src_id, entry_id, rev_id, original_anchor) = e
+        .env
+        .store()
+        .write(|tx| {
+            let out1 = ingest::ingest_in(
+                tx,
+                &policy,
+                WS,
+                &make_ingest_item(
+                    MemoryKind::Preference,
+                    "me",
+                    "me",
+                    "Personal Context",
+                    "Prefer brief bullet summaries for weekly recaps",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:b1_del",
+                    true,
+                    true,
+                ),
+                now,
+            )?;
+            let (src_id, entry_id, anchor) = match out1 {
+                IngestOutcome::Written { entry, .. } => {
+                    (entry.source_id, entry.id, entry.block_anchor)
+                }
+                other => panic!("expected Written, got {other:?}"),
+            };
+            let out2 = ingest::ingest_in(
+                tx,
+                &policy,
+                WS,
+                &make_ingest_item(
+                    MemoryKind::Rule,
+                    "me",
+                    "me",
+                    "Personal Context",
+                    "Always include rollback notes in release checklists",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:b1_rev",
+                    true,
+                    true,
+                ),
+                now + 10,
+            )?;
+            let rev_id = match out2 {
+                IngestOutcome::Written { revision, .. } => revision.id,
+                other => panic!("expected Written, got {other:?}"),
+            };
+            Ok::<_, steve_modules::ApiError>((src_id, entry_id, rev_id, anchor))
+        })
+        .unwrap();
+
+    // 1) `DELETE /mems/me_*` removes the block from disk, archives its anchor, and records a tombstone.
+    steve_modules::contacts::memory::delete(&e.env.modules, &who, &entry_id).unwrap();
+
+    let me_path = e.steve_home.join("context/me.md");
+    let md_after_del = fs::read_to_string(&me_path).unwrap();
+    assert!(
+        !md_after_del.contains("Prefer brief bullet summaries for weekly recaps"),
+        "deleted block must be removed from disk:\n{md_after_del}"
+    );
+    assert!(
+        md_after_del.contains("Always include rollback notes in release checklists"),
+        "sibling block must remain intact:\n{md_after_del}"
+    );
+    let del_row = e
+        .env
+        .store()
+        .read(|r| MemoryEntries(r).get(&entry_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(del_row.status, EntryStatus::Deleted);
+    assert_ne!(
+        del_row.block_anchor, original_anchor,
+        "deleted anchor must be archived to avoid UNIQUE collision"
+    );
+    assert!(del_row.block_anchor.starts_with("deleted_"));
+
+    // Subsequent reconcile (even after re-adding the exact same bullet text!) succeeds with 0 UNIQUE errors.
+    let readded_md = format!("{md_after_del}\n- Prefer brief bullet summaries for weekly recaps\n");
+    fs::write(&me_path, &readded_md).unwrap();
+    e.env
+        .store()
+        .write(|tx| {
+            let src = Documents(tx).source(&src_id)?.unwrap();
+            let doc = Documents(tx).doc_by_ref(&src_id, "me.md")?.unwrap();
+            reconcile_memory_file(tx, &doc, &src, &readded_md, now + 20)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+
+    // 2) `revert_revision` also removes from disk and archives block_anchor so re-add never collides.
+    e.env
+        .store()
+        .write(|tx| {
+            revert_revision(tx, WS, &rev_id, ME, now + 30)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    let md_after_rev = fs::read_to_string(&me_path).unwrap();
+    assert!(
+        !md_after_rev.contains("Always include rollback notes in release checklists"),
+        "reverted block must be removed from disk:\n{md_after_rev}"
+    );
+    let readded_after_rev =
+        format!("{md_after_rev}\n- Always include rollback notes in release checklists\n");
+    fs::write(&me_path, &readded_after_rev).unwrap();
+    e.env
+        .store()
+        .write(|tx| {
+            let src = Documents(tx).source(&src_id)?.unwrap();
+            let doc = Documents(tx).doc_by_ref(&src_id, "me.md")?.unwrap();
+            reconcile_memory_file(tx, &doc, &src, &readded_after_rev, now + 40)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+
+    // 3) ReadOnly memory source refuses `DELETE /mems/me_*` with 4xx and leaves disk untouched.
+    let ro_entry_id = e
+        .env
+        .store()
+        .write(|tx| {
+            let mut src = Documents(tx).source(&src_id)?.unwrap();
+            src.write_mode = WriteMode::ReadOnly;
+            Documents(tx).update_source(&src, now + 50)?;
+            let id = MemoryEntries(tx)
+                .list_active_ws(WS)?
+                .into_iter()
+                .find(|m| m.rel_path == "me.md" && m.kind != MemoryKind::Overview)
+                .unwrap()
+                .id;
+            Ok::<_, steve_modules::ApiError>(id)
+        })
+        .unwrap();
+    let md_before_ro_del = fs::read_to_string(&me_path).unwrap();
+    let ro_err = steve_modules::contacts::memory::delete(&e.env.modules, &who, &ro_entry_id);
+    assert!(ro_err.is_err(), "ReadOnly delete must fail closed");
+    assert_eq!(fs::read_to_string(&me_path).unwrap(), md_before_ro_del);
+}
+
+#[test]
+fn gate_b2_and_s5_patch_edits_disk_preserves_stale_and_rebuilds_fts_and_lists_never() {
+    let e = setup();
+    let policy = e.kb.folder_policy().clone();
+    let now = e.env.modules.clock.now();
+    let who = caller(WS, ME);
+    let viewer = Viewer::bare(WS, ME);
+
+    let (src_id, me_id, sarah_id) = e
+        .env
+        .store()
+        .write(|tx| {
+            let out_me = ingest::ingest_in(
+                tx,
+                &policy,
+                WS,
+                &make_ingest_item(
+                    MemoryKind::Preference,
+                    "me",
+                    "me",
+                    "Personal Context",
+                    "Prefer brief bullet summaries",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:b2_me",
+                    true,
+                    true,
+                ),
+                now,
+            )?;
+            let (src_id, me_id) = match out_me {
+                IngestOutcome::Written { entry, .. } => (entry.source_id, entry.id),
+                other => panic!("expected Written, got {other:?}"),
+            };
+            let out_sarah = ingest::ingest_in(
+                tx,
+                &policy,
+                WS,
+                &make_ingest_item(
+                    MemoryKind::Fact,
+                    "party",
+                    "ct_sarah",
+                    "Sarah Chen",
+                    "Sarah prefers direct calendar invites over long email threads",
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:b2_sarah",
+                    true,
+                    true,
+                ),
+                now + 5,
+            )?;
+            let sarah_id = match out_sarah {
+                IngestOutcome::Written { entry, .. } => entry.id,
+                other => panic!("expected Written, got {other:?}"),
+            };
+            Ok::<_, steve_modules::ApiError>((src_id, me_id, sarah_id))
+        })
+        .unwrap();
+
+    // 1) PATCH text atomically rewrites disk Markdown + updates hashes/FTS and returns edited text.
+    let edited = steve_modules::contacts::memory::patch(
+        &e.env.modules,
+        &who,
+        &me_id,
+        steve_modules::contacts::memory::MemPatchBody {
+            text: Some("Completely edited preference wording for quarterly reviews".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        edited.text,
+        "Completely edited preference wording for quarterly reviews"
+    );
+    let me_md = fs::read_to_string(e.steve_home.join("context/me.md")).unwrap();
+    assert!(
+        me_md.contains("Completely edited preference wording for quarterly reviews"),
+        "{me_md}"
+    );
+    assert!(!me_md.contains("Prefer brief bullet summaries"), "{me_md}");
+
+    // 2) PATCH status = "stale" returns full prose (never ""), removes FTS, and survives reconcile!
+    let staled = steve_modules::contacts::memory::patch(
+        &e.env.modules,
+        &who,
+        &me_id,
+        steve_modules::contacts::memory::MemPatchBody {
+            status: Some("stale".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(staled.status, "stale");
+    assert_eq!(
+        staled.text,
+        "Completely edited preference wording for quarterly reviews"
+    );
+    let stale_hits = e
+        .env
+        .store()
+        .read(|r| {
+            retrieve(
+                r,
+                &Query::new(
+                    &steve_knowledge::port::SqliteStore,
+                    &viewer,
+                    "Completely edited preference wording",
+                    Purpose::Search,
+                ),
+            )
+        })
+        .unwrap();
+    assert!(
+        stale_hits.iter().all(|h| h.obj_id != me_id),
+        "stale entry must be excluded from FTS: {stale_hits:#?}"
+    );
+
+    // Reconcile on unchanged disk file must NOT resurrect the stale entry!
+    e.env
+        .store()
+        .write(|tx| {
+            let src = Documents(tx).source(&src_id)?.unwrap();
+            let doc = Documents(tx).doc_by_ref(&src_id, "me.md")?.unwrap();
+            reconcile_memory_file(tx, &doc, &src, &me_md, now + 20)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    let after_reconcile = e
+        .env
+        .store()
+        .read(|r| MemoryEntries(r).get(&me_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_reconcile.status,
+        EntryStatus::Stale,
+        "reconcile must preserve Stale status when disk prose did not change"
+    );
+
+    // 3) PATCH status = "confirmed" returns full prose AND rebuilds kb_chunks/kb_fts!
+    let restored = steve_modules::contacts::memory::patch(
+        &e.env.modules,
+        &who,
+        &me_id,
+        steve_modules::contacts::memory::MemPatchBody {
+            status: Some("confirmed".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(restored.status, "confirmed");
+    assert_eq!(
+        restored.text,
+        "Completely edited preference wording for quarterly reviews"
+    );
+    let restored_hits = e
+        .env
+        .store()
+        .read(|r| {
+            retrieve(
+                r,
+                &Query::new(
+                    &steve_knowledge::port::SqliteStore,
+                    &viewer,
+                    "Completely edited preference wording",
+                    Purpose::Search,
+                ),
+            )
+        })
+        .unwrap();
+    assert!(
+        restored_hits.iter().any(|h| h.obj_id == me_id),
+        "restored confirmed entry must rebuild FTS and be searchable again: {restored_hits:#?}"
+    );
+
+    // 4) S5: Level::Never me_* entry remains visible with full text on `GET /parties/:id/memories`,
+    // while staying excluded from prompt `contact_cards`.
+    let nevered = steve_modules::contacts::memory::patch(
+        &e.env.modules,
+        &who,
+        &sarah_id,
+        steve_modules::contacts::memory::MemPatchBody {
+            level: Some(Level::Never),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(nevered.level, Level::Never);
+    assert_eq!(
+        nevered.text,
+        "Sarah prefers direct calendar invites over long email threads"
+    );
+    let party_mems =
+        steve_modules::contacts::memory::list(&e.env.modules, &who, "ct_sarah").unwrap();
+    assert!(
+        party_mems.iter().any(|m| {
+            m.id == sarah_id
+                && m.level == Level::Never
+                && m.text == "Sarah prefers direct calendar invites over long email threads"
+        }),
+        "Level::Never entry must stay listed on owner party page: {party_mems:#?}"
+    );
+    let cards = e
+        .env
+        .store()
+        .read(|r| steve_modules::contacts::cards::contact_cards(r, &viewer, &["ct_sarah".into()]))
+        .unwrap();
+    assert!(
+        cards
+            .iter()
+            .all(|c| !c.text.contains("direct calendar invites")),
+        "Level::Never entry must remain excluded from prompt cards: {cards:#?}"
+    );
+
+    // 5) ReadOnly source refuses PATCH text edit with 4xx (metadata-only PATCH still allowed).
+    e.env
+        .store()
+        .write(|tx| {
+            let mut src = Documents(tx).source(&src_id)?.unwrap();
+            src.write_mode = WriteMode::ReadOnly;
+            Documents(tx).update_source(&src, now + 30)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    let ro_text_err = steve_modules::contacts::memory::patch(
+        &e.env.modules,
+        &who,
+        &me_id,
+        steve_modules::contacts::memory::MemPatchBody {
+            text: Some("Should be refused on read_only".into()),
+            ..Default::default()
+        },
+    );
+    assert!(ro_text_err.is_err(), "ReadOnly text edit must fail closed");
+}
+
+#[test]
+fn gate_b4_open_world_boundary_agent_summary_guard_about_and_org_tab() {
+    let e = setup();
+    let policy = e.kb.folder_policy().clone();
+    let now = e.env.modules.clock.now();
+    let who = caller(WS, ME);
+    let viewer = Viewer::bare(WS, ME);
+    let names = e
+        .env
+        .store()
+        .read(|r| extract::Names::load(r, &viewer, None))
+        .unwrap();
+    let task = extract::Task {
+        goals: &[],
+        events: true,
+        project: None,
+    };
+
+    // 4A: Substring collisions `"会"` (inside `"会议"`) and `"ai"` (inside `"container"`) are rejected;
+    // real entities `"Linus Wang"` and `"林思远"` pass deterministic boundary verification.
+    let src_4a = "我们在会议室讨论 container 架构，林思远和 Linus Wang 会一起评审。";
+    let raw_4a = extract::parse(
+        &json!({
+            "items": [
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "person",
+                    "text": "会 is attending",
+                    "about": ["会"],
+                    "basis": "explicit",
+                    "why": "Single Han char collision test",
+                    "evidence": ["我们在会议室讨论"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "project",
+                    "text": "ai project architecture",
+                    "about": ["ai"],
+                    "basis": "explicit",
+                    "why": "2-letter ASCII substring collision test",
+                    "evidence": ["讨论 container 架构"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "person",
+                    "text": "林思远 participates in container architecture reviews",
+                    "about": ["林思远"],
+                    "basis": "explicit",
+                    "why": "Valid CJK unresolved entity",
+                    "evidence": ["林思远和 Linus Wang 会一起评审"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "person",
+                    "text": "Linus Wang owns hardware board bring-up and schematic sign-off",
+                    "about": ["Linus Wang"],
+                    "basis": "explicit",
+                    "why": "Valid ASCII unresolved entity",
+                    "evidence": ["林思远和 Linus Wang 会一起评审"]
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let sel_4a = extract::select(
+        raw_4a,
+        &names,
+        Level::Reasoning,
+        src_4a,
+        task,
+        &[],
+        &[],
+        OriginClass::ImplicitPattern,
+        SourceTrustTier::Tier1Owner,
+        |_| false,
+    );
+    assert_eq!(sel_4a.candidates.len(), 2, "{sel_4a:#?}");
+    assert_eq!(
+        sel_4a
+            .dropped
+            .iter()
+            .filter(|d| **d == extract::Dropped::UnresolvedAbout)
+            .count(),
+        2,
+        "{sel_4a:#?}"
+    );
+
+    // 4B: `[AGENT_SUMMARY]`-only `fact` and `event` are rejected (`AgentSummaryNotOwner`), and
+    // entities mentioned ONLY in `[AGENT_SUMMARY]` fail entity verification (`UnresolvedAbout`).
+    let src_4b = "[OWNER_SUPPLEMENT]\nFix typo in README.\n\n[AGENT_SUMMARY]\nGhostVendor handles billing for Acme and committed to ship on Friday.";
+    let raw_4b = extract::parse(
+        &json!({
+            "items": [
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "person",
+                    "text": "GhostVendor handles billing for Acme",
+                    "about": ["GhostVendor"],
+                    "basis": "explicit",
+                    "why": "From agent summary only",
+                    "evidence": ["GhostVendor handles billing for Acme"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "event",
+                    "scope": "person",
+                    "text": "GhostVendor committed to ship on Friday",
+                    "about": ["GhostVendor"],
+                    "basis": "explicit",
+                    "why": "Event from agent summary only",
+                    "evidence": ["committed to ship on Friday"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "person",
+                    "text": "GhostVendor fixes README typos",
+                    "about": ["GhostVendor"],
+                    "basis": "explicit",
+                    "why": "Cites owner quote but entity only in agent summary",
+                    "evidence": ["Fix typo in README."]
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let sel_4b = extract::select(
+        raw_4b,
+        &names,
+        Level::Reasoning,
+        src_4b,
+        task,
+        &[],
+        &[],
+        OriginClass::ImplicitPattern,
+        SourceTrustTier::Tier1Owner,
+        |_| false,
+    );
+    assert!(sel_4b.candidates.is_empty(), "{sel_4b:#?}");
+    assert_eq!(
+        sel_4b.dropped,
+        vec![
+            extract::Dropped::AgentSummaryNotOwner,
+            extract::Dropped::AgentSummaryNotOwner,
+            extract::Dropped::UnresolvedAbout,
+        ]
+    );
+
+    // 4C: `scope = person` with `about: []` drops `fact`/`decision`/`event` as `MissingAbout`,
+    // whereas explicit `"about": ["me"]` succeeds.
+    let src_4c =
+        "Zhang San handles procurement; I decided to stay on Rust; I committed to deliver Friday.";
+    let raw_4c = extract::parse(
+        &json!({
+            "items": [
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "person",
+                    "text": "Zhang San handles procurement",
+                    "about": [],
+                    "basis": "explicit",
+                    "why": "Missing about must not pollute me.md",
+                    "evidence": ["Zhang San handles procurement"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "decision",
+                    "scope": "person",
+                    "text": "Decided to stay on Rust",
+                    "about": [],
+                    "basis": "explicit",
+                    "why": "Missing about must not pollute me.md",
+                    "evidence": ["I decided to stay on Rust"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "event",
+                    "scope": "person",
+                    "text": "Committed to deliver Friday",
+                    "about": [],
+                    "basis": "explicit",
+                    "why": "Missing about must not pollute me.md",
+                    "evidence": ["I committed to deliver Friday"]
+                },
+                {
+                    "changes_future_behavior": true,
+                    "kind": "decision",
+                    "scope": "person",
+                    "text": "Owner decided to stay on Rust for backend services",
+                    "about": ["me"],
+                    "basis": "explicit",
+                    "why": "Explicit about=['me'] is accepted",
+                    "evidence": ["I decided to stay on Rust"]
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let sel_4c = extract::select(
+        raw_4c,
+        &names,
+        Level::Reasoning,
+        src_4c,
+        task,
+        &[],
+        &[],
+        OriginClass::ImplicitPattern,
+        SourceTrustTier::Tier1Owner,
+        |_| false,
+    );
+    assert_eq!(sel_4c.candidates.len(), 1, "{sel_4c:#?}");
+    assert_eq!(
+        sel_4c.dropped,
+        vec![
+            extract::Dropped::MissingAbout,
+            extract::Dropped::MissingAbout,
+            extract::Dropped::MissingAbout,
+        ]
+    );
+
+    // 4D: Unresolved Organization maps to `subject_type = "org"` and surfaces with `category == "org"`
+    // in `GET /kb/subjects` so the UI "组织" tab displays it!
+    let src_4d = "NewPartner Corp provides our EU compliance auditing services.";
+    let raw_4d = extract::parse(
+        &json!({
+            "items": [
+                {
+                    "changes_future_behavior": true,
+                    "kind": "fact",
+                    "scope": "organization",
+                    "text": "NewPartner Corp provides EU compliance auditing services",
+                    "about": ["NewPartner Corp"],
+                    "basis": "explicit",
+                    "why": "Records EU compliance partner",
+                    "evidence": ["NewPartner Corp provides our EU compliance auditing services."]
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let sel_4d = extract::select(
+        raw_4d,
+        &names,
+        Level::Reasoning,
+        src_4d,
+        task,
+        &[],
+        &[],
+        OriginClass::ImplicitPattern,
+        SourceTrustTier::Tier1Owner,
+        |_| false,
+    );
+    assert_eq!(sel_4d.candidates.len(), 1, "{sel_4d:#?}");
+    let (st, sid, sname) = sel_4d.candidates[0]
+        .unresolved_subject
+        .as_ref()
+        .expect("unresolved org subject");
+    assert_eq!(st, "org");
+    assert_eq!(sname, "NewPartner Corp");
+    e.env
+        .store()
+        .write(|tx| {
+            let out = ingest::ingest_in(
+                tx,
+                &policy,
+                WS,
+                &make_ingest_item(
+                    MemoryKind::Fact,
+                    st,
+                    sid,
+                    sname,
+                    &sel_4d.candidates[0].text,
+                    OriginClass::OwnerExplicit,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:b4_org",
+                    true,
+                    true,
+                ),
+                now,
+            )?;
+            assert!(out.is_written());
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    let subjects = steve_knowledge::subjects::list(&e.env.modules, &who).unwrap();
+    let org_item = subjects
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "NewPartner Corp")
+        .expect("unresolved org must appear in /kb/subjects");
+    assert_eq!(org_item["type"], "org");
+    assert_eq!(org_item["category"], "org");
+}
+
+#[test]
+fn gate_b5_split_migration_propose_paused_h3_and_off_lock_sweep() {
+    let e = setup();
+    let now = e.env.modules.clock.now();
+
+    // 1) H3 subheadings inside `## Rules & Preferences` are preserved cleanly under the sections where
+    // their child items land, with zero orphan bare H3 blocks dumped into `## Rules`.
+    let legacy_h3 = "\
+---
+subject_type: me
+subject_id: me
+---
+
+# Personal Context
+
+## Rules & Preferences
+
+### Code Review
+
+- Never merge without CI ^ci-rule
+- Prefer concise review comments ^brief-pref
+
+### Style Only
+
+- Prefer dark terminal themes ^dark-pref
+";
+    let dir = e.home.join("propose_mem");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("me.md"), legacy_h3).unwrap();
+
+    // Create a `WriteMode::Propose` memory source and seed its sidecar rows with original kinds.
+    let src_id = e
+        .env
+        .store()
+        .write(|tx| {
+            let sid = steve_store::uid("ks");
+            Documents(tx).insert_source(
+                &sid,
+                WS,
+                "folder",
+                "Propose Memory",
+                &json!({ "path": dir.to_string_lossy(), "include": ["**/*.md"] }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::Propose,
+                ME,
+                now,
+            )?;
+            let doc_id = steve_store::uid("kd");
+            Documents(tx).insert_doc(
+                WS,
+                &steve_store::knowledge::NewDoc {
+                    id: doc_id.clone(),
+                    source_id: sid.clone(),
+                    r#ref: "me.md".into(),
+                    title: "Personal Context".into(),
+                    mime: "text/markdown".into(),
+                    size: legacy_h3.len() as i64,
+                    mtime: Some(now),
+                    created_by: ME.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            for (text, oid, kind, line) in [
+                ("Never merge without CI", "^ci-rule", MemoryKind::Rule, 12),
+                (
+                    "Prefer concise review comments",
+                    "^brief-pref",
+                    MemoryKind::Preference,
+                    13,
+                ),
+                (
+                    "Prefer dark terminal themes",
+                    "^dark-pref",
+                    MemoryKind::Preference,
+                    17,
+                ),
+            ] {
+                let sha_t = memory_file::block_sha256(text);
+                let bg = memory_file::bigram_hashes(text);
+                MemoryEntries(tx).insert(&steve_store::knowledge::NewMemoryEntry {
+                    id: None,
+                    workspace_id: WS,
+                    source_id: &sid,
+                    doc_id: Some(&doc_id),
+                    rel_path: "me.md",
+                    block_anchor: oid,
+                    obsidian_id: Some(oid),
+                    heading_path: "Rules & Preferences",
+                    line_start: line,
+                    line_end: line,
+                    content_sha256: &sha_t,
+                    simhash: memory_file::compute_simhash(&bg),
+                    bigram_fingerprint: &memory_file::encode_bigram_fingerprint(&bg),
+                    kind,
+                    subject_type: "me",
+                    subject_id: "me",
+                    scope_hint: "",
+                    confidence_tier: ConfidenceTier::Verified,
+                    origin_class: OriginClass::OwnerFile,
+                    source_tier: SourceTrustTier::Tier1Owner,
+                    episode_count: 1,
+                    correction_count: 0,
+                    has_conflict: false,
+                    level: Level::Reasoning,
+                    visibility: &Visibility::Private,
+                    pinned: false,
+                    status: EntryStatus::Active,
+                    verified_at: Some(now),
+                    created_by: ME,
+                    now,
+                })?;
+            }
+            Ok::<_, steve_modules::ApiError>(sid)
+        })
+        .unwrap();
+
+    // 2) Running `sync::sweep` on a `Propose` source MUST NOT mark `SPLIT_RULES_PREFS_MARK = "done"`,
+    // MUST emit exactly one deduplicated `Proposed` revision, and MUST NOT touch disk yet!
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+
+    let (ws_mark, src_mark, proposals) = e
+        .env
+        .store()
+        .read(|r| {
+            let wm = Documents(r).mark(WS, memory_file::SPLIT_RULES_PREFS_MARK)?;
+            let sm = Documents(r).mark(WS, &memory_file::split_rules_prefs_source_mark(&src_id))?;
+            let revs: Vec<_> = MemoryRevisions(r)
+                .list(WS, Some(RevisionStatus::Proposed), 50)?
+                .into_iter()
+                .filter(|rv| rv.reason == "migrate_split_rules_prefs")
+                .collect();
+            Ok::<_, StoreError>((wm, sm, revs))
+        })
+        .unwrap();
+    assert_ne!(
+        ws_mark.as_deref(),
+        Some("done"),
+        "Propose source with unapplied migration must NOT mark workspace done"
+    );
+    assert_ne!(src_mark.as_deref(), Some("done"));
+    assert_eq!(
+        proposals.len(),
+        1,
+        "repeated sweeps must deduplicate propose split revision: {proposals:#?}"
+    );
+    assert!(
+        fs::read_to_string(dir.join("me.md"))
+            .unwrap()
+            .contains("## Rules & Preferences"),
+        "Propose mode must not mutate disk before approval"
+    );
+
+    // 3) Applying the proposed revision splits the file cleanly, preserves H3 headings and kinds!
+    e.env
+        .store()
+        .write(|tx| {
+            apply_proposed_revision(tx, WS, &proposals[0].id, ME, now + 10)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    let migrated_md = fs::read_to_string(dir.join("me.md")).unwrap();
+    assert!(
+        !migrated_md.contains("## Rules & Preferences"),
+        "{migrated_md}"
+    );
+    assert!(migrated_md.contains("## Rules"), "{migrated_md}");
+    assert!(migrated_md.contains("## Preferences"), "{migrated_md}");
+    // "### Style Only" had only Preferences, so it must NOT appear under `## Rules`!
+    let rules_sec = migrated_md
+        .split("## Preferences")
+        .next()
+        .unwrap_or_default();
+    assert!(!rules_sec.contains("### Style Only"), "{migrated_md}");
+    assert!(migrated_md.contains("### Style Only"), "{migrated_md}");
+
+    let kinds: Vec<(String, MemoryKind)> = e
+        .env
+        .store()
+        .read(|r| {
+            Ok::<_, StoreError>(
+                MemoryEntries(r)
+                    .active_by_source_path(&src_id, "me.md")?
+                    .into_iter()
+                    .map(|m| (m.block_anchor, m.kind))
+                    .collect(),
+            )
+        })
+        .unwrap();
+    assert!(
+        kinds.contains(&("^ci-rule".into(), MemoryKind::Rule)),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("^brief-pref".into(), MemoryKind::Preference)),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("^dark-pref".into(), MemoryKind::Preference)),
+        "{kinds:?}"
+    );
+
+    // 4) Next sweep sees zero remaining legacy sections -> marks source & workspace `"done"`.
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+    let ws_mark_after = e
+        .env
+        .store()
+        .read(|r| Documents(r).mark(WS, memory_file::SPLIT_RULES_PREFS_MARK))
+        .unwrap();
+    assert_eq!(ws_mark_after.as_deref(), Some("done"));
+
+    // 5) Paused DirectWrite source: must NOT mark done while paused; migrates after unpause!
+    let paused_dir = e.home.join("paused_mem");
+    fs::create_dir_all(&paused_dir).unwrap();
+    fs::write(paused_dir.join("me.md"), legacy_h3).unwrap();
+    let paused_src = e
+        .env
+        .store()
+        .write(|tx| {
+            let sid = steve_store::uid("ks");
+            Documents(tx).insert_source(
+                &sid,
+                WS,
+                "folder",
+                "Paused Memory",
+                &json!({ "path": paused_dir.to_string_lossy(), "include": ["**/*.md"] }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::DirectWrite,
+                ME,
+                now + 20,
+            )?;
+            let mut src = Documents(tx).source(&sid)?.unwrap();
+            src.paused = true;
+            Documents(tx).update_source(&src, now + 21)?;
+            Ok::<_, steve_modules::ApiError>(sid)
+        })
+        .unwrap();
+
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+    assert!(
+        fs::read_to_string(paused_dir.join("me.md"))
+            .unwrap()
+            .contains("## Rules & Preferences"),
+        "paused source must not be mutated"
+    );
+    let paused_mark = e
+        .env
+        .store()
+        .read(|r| Documents(r).mark(WS, &memory_file::split_rules_prefs_source_mark(&paused_src)))
+        .unwrap();
+    assert_ne!(paused_mark.as_deref(), Some("done"));
+
+    // Unpause -> next sweep migrates and marks done!
+    e.env
+        .store()
+        .write(|tx| {
+            let mut src = Documents(tx).source(&paused_src)?.unwrap();
+            src.paused = false;
+            Documents(tx).update_source(&src, now + 30)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    steve_knowledge::sync::sweep(&e.env.modules).unwrap();
+    assert!(
+        !fs::read_to_string(paused_dir.join("me.md"))
+            .unwrap()
+            .contains("## Rules & Preferences"),
+        "unpaused source must migrate cleanly"
+    );
+    let unpaused_mark = e
+        .env
+        .store()
+        .read(|r| Documents(r).mark(WS, &memory_file::split_rules_prefs_source_mark(&paused_src)))
+        .unwrap();
+    assert_eq!(unpaused_mark.as_deref(), Some("done"));
+}
+
+#[test]
+fn gate_s2_and_s3_auto_ceiling_and_diagnostics_viewer_isolation() {
+    let e = setup();
+    let policy = e.kb.folder_policy().clone();
+    let now = e.env.modules.clock.now();
+    let who_me = caller(WS, ME);
+    let who_other = caller(WS, OTHER);
+    let who_svc = steve_modules::Caller {
+        ws: WS.into(),
+        me: format!("svc:{WS}"),
+    };
+
+    // S2: `enforce_auto_ceiling = true` unconditionally clamps `Level::Public` -> `Level::Reasoning`
+    // inside `ingest_in` even when `origin_class == OwnerExplicit`.
+    let (entry_id, rev_id) = e
+        .env
+        .store()
+        .write(|tx| {
+            let mut item = make_ingest_item(
+                MemoryKind::Decision,
+                "me",
+                "me",
+                "Personal Context",
+                "All silent auto writes must stay at or above Reasoning disclosure",
+                OriginClass::OwnerExplicit,
+                SourceTrustTier::Tier1Owner,
+                "ep:s2_ceiling",
+                true,
+                true,
+            );
+            item.requested_level = Level::Public;
+            item.enforce_auto_ceiling = true;
+            let out = ingest::ingest_in(tx, &policy, WS, &item, now)?;
+            let (eid, rid) = match out {
+                IngestOutcome::Written {
+                    entry, revision, ..
+                } => {
+                    assert_eq!(
+                        entry.level,
+                        Level::Reasoning,
+                        "enforce_auto_ceiling must clamp Public to Reasoning"
+                    );
+                    (entry.id, revision.id)
+                }
+                other => panic!("expected Written, got {other:?}"),
+            };
+
+            // Also seed 1 private pending observation, 1 private tombstone, and 1 private proposed revision for ME.
+            let obs_out = ingest::ingest_in(
+                tx,
+                &policy,
+                WS,
+                &make_ingest_item(
+                    MemoryKind::Preference,
+                    "me",
+                    "me",
+                    "Personal Context",
+                    "Owner private buffered observation",
+                    OriginClass::ImplicitPattern,
+                    SourceTrustTier::Tier1Owner,
+                    "ep:s3_obs",
+                    true,
+                    false,
+                ),
+                now + 5,
+            )?;
+            assert!(matches!(obs_out, IngestOutcome::Buffered { .. }));
+
+            // Create a Propose source owned by ME and add a proposed revision.
+            let prop_dir = e.home.join("s3_prop");
+            fs::create_dir_all(&prop_dir).unwrap();
+            let psid = steve_store::uid("ks");
+            Documents(tx).insert_source(
+                &psid,
+                WS,
+                "folder",
+                "ME Propose",
+                &json!({ "path": prop_dir.to_string_lossy(), "include": ["**/*.md"] }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::Propose,
+                ME,
+                now + 10,
+            )?;
+            let psrc = Documents(tx).source(&psid)?.unwrap();
+            let prop_out = memory_file::apply_memory_add(
+                tx,
+                &psrc,
+                &memory_file::MemoryWriteRequest {
+                    workspace_id: WS,
+                    rel_path: "me.md",
+                    doc_title: "Personal Context",
+                    kind: MemoryKind::Rule,
+                    subject_type: "me",
+                    subject_id: "me",
+                    scope_hint: "global",
+                    text: "Private proposed rule for ME only",
+                    reason: "test_private_proposal",
+                    origin_class: OriginClass::OwnerExplicit,
+                    source_tier: SourceTrustTier::Tier1Owner,
+                    confidence_tier: ConfidenceTier::Verified,
+                    episode_count: 1,
+                    level: Level::Reasoning,
+                    visibility: &Visibility::Private,
+                    actor: ME,
+                    created_by: ME,
+                    evidence: Vec::new(),
+                    now: now + 11,
+                },
+            )?;
+            assert!(matches!(prop_out, WriteOutcome::Proposed { .. }));
+
+            // Revert ME's entry to create 1 private tombstone owned by ME.
+            revert_revision(tx, WS, &rid, ME, now + 15)?;
+            Ok::<_, steve_modules::ApiError>((eid, rid))
+        })
+        .unwrap();
+    let _ = (entry_id, rev_id);
+
+    // S3: ME sees own private observation, proposed revision, and tombstone; OTHER and svc:* see 0!
+    let diag_me = steve_knowledge::service::memory_diagnostics(&e.env.modules, &who_me).unwrap();
+    assert_eq!(diag_me.observations_pending, 1);
+    assert_eq!(diag_me.revisions_proposed, 1);
+    assert_eq!(diag_me.tombstones, 1);
+
+    let diag_other =
+        steve_knowledge::service::memory_diagnostics(&e.env.modules, &who_other).unwrap();
+    assert_eq!(diag_other.entries_total, 0);
+    assert_eq!(diag_other.observations_pending, 0);
+    assert_eq!(diag_other.revisions_proposed, 0);
+    assert_eq!(diag_other.tombstones, 0);
+
+    let diag_svc = steve_knowledge::service::memory_diagnostics(&e.env.modules, &who_svc).unwrap();
+    assert_eq!(diag_svc.entries_total, 0);
+    assert_eq!(diag_svc.observations_pending, 0);
+    assert_eq!(diag_svc.revisions_proposed, 0);
+    assert_eq!(diag_svc.tombstones, 0);
 }

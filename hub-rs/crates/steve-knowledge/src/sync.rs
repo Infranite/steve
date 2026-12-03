@@ -240,29 +240,32 @@ pub fn on_event(m: &Modules, e: &BusEvent) -> Result<()> {
 }
 
 /// One sweep over every workspace: built-in sources, memories, Bot memories, one-time section
-/// split migration, observation expiry, and pending backlog metrics.
+/// split migration (with disk I/O off the SQLite write lock), observation expiry, and pending
+/// backlog metrics.
 pub fn sweep(m: &Modules) -> Result<usize> {
     let now = m.clock.now();
     let wss = m.store.read(|r| workspaces(r))?;
-    m.store.write(|tx| {
-        let mut n = 0;
+    for ws in &wss {
+        if let Err(e) = crate::memory_file::migrate_rules_and_preferences_for_ws(m, ws, now) {
+            tracing::warn!(ws = %ws, "kb.sweep: rules/preferences split migration failed: {e}");
+        }
+    }
+    let (n, total_pending) = m.store.write(|tx| {
+        let mut n = 0usize;
+        let mut total_pending = 0usize;
         for ws in &wss {
             sources::ensure_builtin(tx, ws, "steve", now)?;
-            if let Err(e) = crate::memory_file::migrate_rules_and_preferences_sections(tx, ws, now)
-            {
-                tracing::warn!(ws = %ws, "kb.sweep: rules/preferences split migration failed: {e}");
-            }
             n += sweep_mems(tx, ws, now)?;
             n += sync_bot_mems(tx, ws, "steve", now)?;
             n += crate::synthesis::expire_observations_in(tx, ws, now)?;
-            let pending = steve_store::knowledge::Observations(tx)
+            total_pending += steve_store::knowledge::Observations(tx)
                 .list_pending(ws)?
                 .len();
-            metrics::gauge!("steve_memory_observations_pending", "workspace" => ws.clone())
-                .set(pending as f64);
         }
-        Ok(n)
-    })
+        Ok::<_, StoreError>((n, total_pending))
+    })?;
+    metrics::gauge!("steve_memory_observations_pending").set(total_pending as f64);
+    Ok(n)
 }
 
 /// The `kb.sweep` job as a supervised periodic [`steve_runtime::Task`]: a sweep now, then every [`SWEEP_EVERY`].
@@ -284,7 +287,14 @@ pub fn sweep_task(m: Modules) -> steve_runtime::Task {
                 }
                 // Event-driven/stale-age overview catch-up: 0 model calls when no file crosses threshold.
                 let now = m.clock.now();
-                let wss = match m.store.read(|r| workspaces(r)) {
+                let wss = match m
+                    .blocking(|m| {
+                        m.store
+                            .read(|r| workspaces(r))
+                            .map_err(steve_modules::ApiError::from)
+                    })
+                    .await
+                {
                     Ok(w) => w,
                     Err(e) => {
                         tracing::warn!("kb.sweep: workspaces read failed: {e}");

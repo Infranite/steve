@@ -12,14 +12,13 @@ use serde_json::json;
 use steve_store::base::mems::{Mem, MemFilter, MemPatch, NewMem};
 use steve_store::base::{Level, ObjRef, Viewer, Visibility};
 use steve_store::knowledge::{
-    CandidateRows, Chunks, EntryStatus, Memories, MemoryEntries, MemoryKind, NewRejectedPattern,
-    RejectedPatterns, RejectionReason,
+    CandidateRows, Chunks, EntryStatus, Memories, MemoryEntries, MemoryKind,
 };
-use steve_store::{Contacts, DecisionRows, Read, Teams, W, now};
+use steve_store::{Contacts, DecisionRows, R, Read, Teams, W, now};
 
 use super::repo::{PARTY, Party};
 use super::service::start;
-use crate::{ApiError, ApiResult, Caller, Check, Modules};
+use crate::{ApiError, ApiResult, Caller, Check, FileMemoryOps, Modules};
 
 /// Kinds a memory about a party may have.
 const KINDS: [&str; 5] = ["fact", "decision", "preference", "rule", "event"];
@@ -83,13 +82,15 @@ fn own_any(r: &mut impl Read, viewer: &Viewer, id: &str, me: &Party) -> ApiResul
 /// included (this is the owner's own page; prompts and MCP never get them), newest first.
 pub fn list(m: &Modules, who: &Caller, id: &str) -> ApiResult<Vec<MemOut>> {
     let (viewer, me) = start(m, who)?;
+    let ops = m.registry.get_file_memory_ops();
     m.store
-        .read::<_, steve_store::StoreError>(|r| Ok(list_in(r, &viewer, id, &me)))?
+        .read::<_, steve_store::StoreError>(|r| Ok(list_in(r, &viewer, id, &me, ops)))?
 }
 
 /// Reads file-backed `memory_entries` associated with `party_id` (plus `me` when `party_id` is
 /// the viewer's own contact party) from the cached `kb_chunks` prose without crossing into
-/// `steve-knowledge`. Returns `(MemOut, updated_at)` sorted newest first.
+/// `steve-knowledge`. Used by prompt cards and MCP where `Level::Never` and `Stale` entries are
+/// intentionally excluded. Returns `(MemOut, updated_at)` sorted newest first.
 pub(crate) fn file_mems_for_party(
     r: &mut impl Read,
     viewer: &Viewer,
@@ -147,7 +148,77 @@ pub(crate) fn file_mems_for_party(
     Ok(out)
 }
 
-fn list_in(r: &mut impl Read, viewer: &Viewer, id: &str, me: &Party) -> ApiResult<Vec<MemOut>> {
+/// Owner-page listing helper that also surfaces `Level::Never` and `EntryStatus::Stale` entries by
+/// falling back to [`FileMemoryOps::read_entry_text`] when `kb_chunks` was intentionally dropped.
+fn file_mems_for_party_page(
+    r: &mut R<'_>,
+    viewer: &Viewer,
+    party_id: &str,
+    ops: Option<&dyn FileMemoryOps>,
+) -> ApiResult<Vec<(MemOut, i64)>> {
+    let me_party = if !viewer.user.is_empty() {
+        Contacts::new(r).user_party(&viewer.ws, &viewer.user)?
+    } else {
+        None
+    };
+    let mut entries = MemoryEntries(r).list_by_subject(&viewer.ws, PARTY, party_id)?;
+    if me_party.as_deref() == Some(party_id) {
+        entries.extend(MemoryEntries(r).list_by_subject(&viewer.ws, "me", "me")?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in entries {
+        if e.status == EntryStatus::Deleted
+            || e.kind == MemoryKind::Overview
+            || !viewer.sees(&e.visibility, &e.created_by)
+            || !seen.insert(e.id.clone())
+        {
+            continue;
+        }
+        let text = match Chunks(r).disclosure(&viewer.ws, "memory_entry", &e.id, 0)? {
+            Some((t, _, _)) if !t.trim().is_empty() => t,
+            _ => match ops.and_then(|o| o.read_entry_text(r, &e).ok().flatten()) {
+                Some(t) if !t.trim().is_empty() => t,
+                _ => continue,
+            },
+        };
+        let status = if e.status == EntryStatus::Stale {
+            "stale".to_string()
+        } else {
+            "confirmed".to_string()
+        };
+        let about = if e.subject_type == "me" {
+            Vec::new()
+        } else {
+            vec![ObjRef::new(&e.subject_type, &e.subject_id)]
+        };
+        out.push((
+            MemOut {
+                id: e.id,
+                kind: e.kind.code().to_string(),
+                text,
+                source_label: e.rel_path,
+                level: e.level,
+                status,
+                visibility: e.visibility,
+                pinned: e.pinned,
+                about,
+                created: e.created_at,
+            },
+            e.updated_at,
+        ));
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    Ok(out)
+}
+
+fn list_in(
+    r: &mut R<'_>,
+    viewer: &Viewer,
+    id: &str,
+    me: &Party,
+    ops: Option<&dyn FileMemoryOps>,
+) -> ApiResult<Vec<MemOut>> {
     let party = own_any(r, viewer, id, me)?;
     let filter = MemFilter {
         include_never: true,
@@ -158,7 +229,7 @@ fn list_in(r: &mut impl Read, viewer: &Viewer, id: &str, me: &Party) -> ApiResul
         .iter()
         .map(|m| (MemOut::from(m), m.updated))
         .collect();
-    combined.extend(file_mems_for_party(r, viewer, &party.id, true)?);
+    combined.extend(file_mems_for_party_page(r, viewer, &party.id, ops)?);
     combined.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
     Ok(combined.into_iter().map(|(m, _)| m).collect())
 }
@@ -308,48 +379,43 @@ pub fn patch(m: &Modules, who: &Caller, id: &str, b: MemPatchBody) -> ApiResult<
             Some(Visibility::Space(_)) => return Err(ApiError::invalid("visibility")),
             _ => {}
         }
+        let ops = m
+            .registry
+            .get_file_memory_ops()
+            .ok_or_else(|| ApiError::rule(steve_i18n::t!("modules.memory.file_ops_unavailable")))?;
+        let entry_status = match b.status.as_deref() {
+            Some("stale") => Some(EntryStatus::Stale),
+            Some("confirmed") => Some(EntryStatus::Active),
+            _ => None,
+        };
         let ts = now();
-        let next_level = b.level.unwrap_or(entry.level);
-        let next_vis = b
-            .visibility
-            .clone()
-            .unwrap_or_else(|| entry.visibility.clone());
-        let next_pinned = b.pinned.unwrap_or(entry.pinned);
-        MemoryEntries(w).set_metadata(&entry.id, next_level, &next_vis, next_pinned, ts)?;
-        if let Some(ref st) = b.status {
-            let next_st = if st == "stale" {
-                EntryStatus::Stale
-            } else {
-                EntryStatus::Active
-            };
-            MemoryEntries(w).set_status(&entry.id, next_st, ts)?;
-            if next_st == EntryStatus::Stale {
-                Chunks(w).remove("memory_entry", &entry.id)?;
-            }
-        }
-        if next_level == Level::Never {
-            Chunks(w).remove("memory_entry", &entry.id)?;
-        } else {
-            Chunks(w).rescope("memory_entry", &entry.id, &next_vis, next_level)?;
-        }
-        let updated = MemoryEntries(w)
-            .get(&entry.id)?
-            .ok_or_else(|| ApiError::not_found("记忆"))?;
-        let chunk_text = Chunks(w)
-            .disclosure(&viewer.ws, "memory_entry", &updated.id, 0)?
-            .map(|(t, _, _)| t)
-            .unwrap_or_default();
+        let (updated, live_text) = ops.patch_entry(
+            w,
+            &viewer,
+            &who.me,
+            &entry,
+            text.as_deref(),
+            b.level,
+            entry_status,
+            b.visibility.as_ref(),
+            b.pinned,
+            ts,
+        )?;
         w.audit(
             &who.ws,
             &who.me,
             "me.patch",
             &updated.id,
-            &json!({ "status": updated.status.code(), "level": updated.level.code() }),
+            &json!({
+                "status": updated.status.code(),
+                "level": updated.level.code(),
+                "text_edited": text.is_some(),
+            }),
         )?;
         Ok(MemOut {
             id: updated.id,
             kind: updated.kind.code().to_string(),
-            text: chunk_text,
+            text: live_text,
             source_label: updated.rel_path,
             level: updated.level,
             status: if updated.status == EntryStatus::Stale {
@@ -415,24 +481,12 @@ pub fn delete(m: &Modules, who: &Caller, id: &str) -> ApiResult<()> {
                     && viewer.sees(&e.visibility, &e.created_by)
             })
             .ok_or_else(|| ApiError::not_found("记忆"))?;
+        let ops = m
+            .registry
+            .get_file_memory_ops()
+            .ok_or_else(|| ApiError::rule(steve_i18n::t!("modules.memory.file_ops_unavailable")))?;
         let ts = now();
-        MemoryEntries(w).set_status(&entry.id, EntryStatus::Deleted, ts)?;
-        Chunks(w).remove("memory_entry", &entry.id)?;
-        w.memory_index().remove_all(&who.ws, &entry.id)?;
-        if entry.kind != MemoryKind::Overview {
-            RejectedPatterns(w).record(&NewRejectedPattern {
-                workspace_id: &who.ws,
-                subject_type: &entry.subject_type,
-                subject_id: &entry.subject_id,
-                content_sha256: &entry.content_sha256,
-                simhash: entry.simhash,
-                bigram_fingerprint: &entry.bigram_fingerprint,
-                reason: RejectionReason::OwnerDeleted,
-                entry_id: Some(&entry.id),
-                created_by: &who.me,
-                now: ts,
-            })?;
-        }
+        ops.delete_entry(w, &viewer, &who.me, &entry, ts)?;
         w.audit(
             &who.ws,
             &who.me,

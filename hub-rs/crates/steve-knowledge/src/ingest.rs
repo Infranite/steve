@@ -67,6 +67,10 @@ pub struct IngestItem {
     pub created_by: String,
     /// True when the owner explicitly stated a future-behavior rule/correction (fast-path).
     pub is_explicit_rule: bool,
+    /// When `true`, unconditionally enforces the `Level::Reasoning` disclosure ceiling inside
+    /// [`ingest_in`] even when `origin_class == OriginClass::OwnerExplicit`. Set `true` by all
+    /// silent/automatic writers (extraction, Digest, MCP tools, draft-diff).
+    pub enforce_auto_ceiling: bool,
 }
 
 /// Deterministic drop reasons recorded for telemetry and evaluation.
@@ -349,7 +353,12 @@ pub fn ingest_in(
             promote_min_episodes: min_eps,
         });
         let level = enforce_disclosure_ceiling(obs.level, true);
-        let source = memory_file::ensure_default_memory_source(tx, policy, ws, &item.actor, now)?;
+        let source_owner = if obs.created_by.is_empty() {
+            item.actor.as_str()
+        } else {
+            obs.created_by.as_str()
+        };
+        let source = memory_file::ensure_default_memory_source(tx, policy, ws, source_owner, now)?;
         let evidence = obs
             .evidence_refs
             .iter()
@@ -408,7 +417,7 @@ pub fn ingest_in(
     }
 
     // Fast-path silent write (Tier 1 Owner explicit statement or explicit owner rework rule).
-    let is_auto = item.origin_class != OriginClass::OwnerExplicit;
+    let is_auto = item.enforce_auto_ceiling || item.origin_class != OriginClass::OwnerExplicit;
     let level = enforce_disclosure_ceiling(item.requested_level, is_auto);
     let confidence_tier = compute_confidence(&ConfidenceInput {
         origin_class: item.origin_class,
@@ -423,7 +432,12 @@ pub fn ingest_in(
         is_explicit_rule: item.is_explicit_rule,
         promote_min_episodes: settings.min_episodes_for(item.kind),
     });
-    let source = memory_file::ensure_default_memory_source(tx, policy, ws, &item.actor, now)?;
+    let source_owner = if item.created_by.is_empty() {
+        item.actor.as_str()
+    } else {
+        item.created_by.as_str()
+    };
+    let source = memory_file::ensure_default_memory_source(tx, policy, ws, source_owner, now)?;
     let outcome = memory_file::apply_memory_add(
         tx,
         &source,
@@ -487,7 +501,9 @@ pub fn resolve_subject(
     let Some(first) = about.first() else {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     };
-    if first.kind == "party" && me_party.as_deref() == Some(first.id.as_str()) {
+    if (first.kind == "me" && first.id == "me")
+        || (first.kind == "party" && me_party.as_deref() == Some(first.id.as_str()))
+    {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     }
     let name = References(c)
@@ -674,6 +690,7 @@ pub fn remember_tool(
                 actor: cx.bot_id.clone(),
                 created_by: cx.user.clone(),
                 is_explicit_rule: true,
+                enforce_auto_ceiling: true,
             };
             ingest_in(tx, &policy, &cx.ws, &item, now)
         })
@@ -767,6 +784,7 @@ pub fn remember_contact_tool(
                 actor: cx.bot_id.clone(),
                 created_by: cx.user.clone(),
                 is_explicit_rule: true,
+                enforce_auto_ceiling: true,
             };
             ingest_in(tx, &policy, &cx.ws, &item, now)
         })
@@ -796,11 +814,17 @@ pub fn ingest_digest_memory_in(
     origin_class: OriginClass,
     now: i64,
 ) -> ApiResult<IngestOutcome> {
-    let about: Vec<ObjRef> = party_ids
+    let me_party = if !user.is_empty() {
+        Contacts::new(tx).user_party(ws, user)?
+    } else {
+        None
+    };
+    let target_party = party_ids
         .iter()
-        .take(1)
-        .map(|id| ObjRef::new("party", id))
-        .collect();
+        .find(|id| me_party.as_deref() != Some(id.as_str()));
+    let about: Vec<ObjRef> = target_party
+        .map(|id| vec![ObjRef::new("party", id)])
+        .unwrap_or_default();
     let (subject_type, subject_id, subject_name) = resolve_subject(tx, ws, user, &about)?;
     let is_explicit =
         source_tier == SourceTrustTier::Tier1Owner && origin_class == OriginClass::OwnerExplicit;
@@ -825,6 +849,7 @@ pub fn ingest_digest_memory_in(
         actor: bot_id.to_string(),
         created_by: user.to_string(),
         is_explicit_rule: is_explicit,
+        enforce_auto_ceiling: true,
     };
     ingest_in(tx, policy, ws, &item, now)
 }
@@ -995,6 +1020,7 @@ pub async fn submit_draft_diff_with_policy(
                     actor: "steve".into(),
                     created_by: user.clone(),
                     is_explicit_rule: false,
+                    enforce_auto_ceiling: true,
                 };
                 outcomes.push(ingest_in(tx, &policy, &ws, &item, now)?);
             }
