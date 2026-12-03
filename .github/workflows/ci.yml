@@ -208,6 +208,9 @@ jobs:
   rust-plan:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       linux_shards: ${{ steps.plan.outputs.linux_shards }}
       macos_shards: ${{ steps.plan.outputs.macos_shards }}
@@ -221,6 +224,7 @@ jobs:
       - name: Select macOS runner and shard matrices
         id: plan
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           MACOS_RUNNER_STATUS: ${{ vars.MACOS_RUNNER_STATUS }}
           MACOS_RUNNER_DISABLED: ${{ vars.MACOS_RUNNER_DISABLED }}
           MACOS_RUNNER_LABELS: ${{ vars.MACOS_RUNNER_LABELS }}

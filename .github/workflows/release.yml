@@ -26,6 +26,9 @@ jobs:
   plan:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       macos_runs_on: ${{ steps.plan.outputs.macos_runs_on }}
       macos_self_hosted: ${{ steps.plan.outputs.macos_self_hosted }}
@@ -37,6 +40,7 @@ jobs:
       - name: Select macOS release runner and build matrix
         id: plan
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           MACOS_RUNNER_STATUS: ${{ vars.MACOS_RUNNER_STATUS }}
           MACOS_RUNNER_DISABLED: ${{ vars.MACOS_RUNNER_DISABLED }}
           MACOS_RUNNER_LABELS: ${{ vars.MACOS_RUNNER_LABELS }}

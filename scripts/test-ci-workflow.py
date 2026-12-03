@@ -593,6 +593,8 @@ class CiWorkflowTests(unittest.TestCase):
 
         plan = extract_job_block(self.text, "rust-plan")
         self.assertIn("scripts/select-macos-runner.py --mode ci --allowed-ref refs/heads/main", plan)
+        self.assertIn("actions: read", plan)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", plan)
         for key in ("macos_runs_on", "macos_self_hosted", "macos_shard_count", "macos_shards"):
             self.assertIn(f"{key}:", plan)
         for var in ("MACOS_RUNNER_STATUS", "MACOS_RUNNER_DISABLED", "MACOS_RUNNER_LABELS"):
@@ -653,6 +655,8 @@ class CiWorkflowTests(unittest.TestCase):
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         plan = extract_job_block(release_text, "plan", RELEASE_WORKFLOW)
         self.assertIn("scripts/select-macos-runner.py --mode release --allowed-ref-prefix refs/tags/v", plan)
+        self.assertIn("actions: read", plan)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", plan)
         self.assertIn("release_matrix:", plan)
 
         watchdog = extract_job_block(release_text, "macos-watchdog", RELEASE_WORKFLOW)
