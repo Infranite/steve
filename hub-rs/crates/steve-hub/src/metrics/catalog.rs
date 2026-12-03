@@ -342,6 +342,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Upstream credential revocation outcomes on connection disconnect. Labels: status (skipped, revoked, unsupported, failed).",
     ),
+    MetricSpec::counter(
+        "steve_connections_caps_converged_total",
+        Count,
+        "Connection capability adjustments applied during read/write convergence. Labels: path (read, update_config, reconnect, patch, refresh), action (pruned, default_enabled, both).",
+    ),
     MetricSpec::histogram(
         "steve_connections_integrations_duration_seconds",
         Seconds,

@@ -4760,6 +4760,7 @@ fn seed_github_repo(k: &Kit, repo_id: &str, full_name: &str, project_id: &str) {
                     auth: "oauth".into(),
                     granted_scopes: vec![],
                     caps: vec!["repo.read".into()],
+                    disabled_caps: vec![],
                     credential_item: None,
                     status: "ok".into(),
                     health: steve_store::HealthState::default(),

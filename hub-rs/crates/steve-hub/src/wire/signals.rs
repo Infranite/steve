@@ -162,6 +162,9 @@ impl ConnectionProvider for GithubSource {
     ) -> Vec<String> {
         self.0.available_caps_for(granted_scopes, config)
     }
+    fn default_caps_for(&self, available: &[String], config: &serde_json::Value) -> Vec<String> {
+        self.0.default_caps_for(available, config)
+    }
     fn reauth_question(&self, account: &str) -> String {
         self.0.reauth_question(account)
     }

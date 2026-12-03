@@ -118,6 +118,7 @@ fn setup(precision: i64) -> H {
                 auth: "none".into(),
                 granted_scopes: vec![],
                 caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                disabled_caps: vec![],
                 credential_item: None,
                 status: "ok".into(),
                 health: Default::default(),

@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use steve_flow::AdapterError;
 use steve_modules::accounts::connections::{ConnCx, Health, PAIR_KEY, Paired};
-use steve_store::connections::lifecycle::{self as connection_rows, RuntimeConnection};
+use steve_store::connections::lifecycle as connection_rows;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -470,43 +470,36 @@ impl ConnectionRuntime {
     pub fn state(&self, id: &str) -> ChannelResult<Option<ConnState>> {
         let inner = &self.inner;
         inner.channels.store().read(|r| {
-            let Some(RuntimeConnection {
-                ws,
-                adapter,
-                status,
-                caps,
-                credential,
-                config,
-            }) = connection_rows::get(r, id)?
-            else {
+            let Some(row) = steve_store::Connections(r).get(id)? else {
                 return Ok(None);
             };
+            let caps = inner.channels.connections().effective_caps(&row);
             let pairing = inner
                 .channels
                 .connections()
-                .provider(&adapter)
+                .provider(&row.adapter)
                 .and_then(|p| p.pairing());
             let paired = inner
                 .channels
                 .connections()
-                .paired(&ws, &adapter, &config)
+                .paired(&row.workspace_id, &row.adapter, &row.config)
                 .map_err(|e| ChannelError::Internal(e.to_string()))?;
             let receive_cap = inner
                 .hooks
-                .get(&adapter)
+                .get(&row.adapter)
                 .and_then(|r| r.decl.as_ref())
                 .and_then(|d| d.receive_cap.clone());
-            let live = matches!(status.as_str(), "ok" | "error")
+            let live = matches!(row.status.as_str(), "ok" | "error")
                 && receive_cap.is_none_or(|cap| caps.contains(&cap))
                 && pairing.is_none_or(|p| !p.required || paired.as_ref().is_some_and(|x| x.ok));
             Ok(Some(ConnState {
-                ws,
+                ws: row.workspace_id,
                 id: id.to_string(),
-                adapter,
-                status,
+                adapter: row.adapter,
+                status: row.status,
                 caps,
-                credential,
-                config,
+                credential: row.credential_item,
+                config: row.config,
                 paired,
                 live,
             }))

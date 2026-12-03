@@ -347,6 +347,9 @@ impl<T: ConnectionProvider> ConnectionProvider for LocalizedCalendar<T> {
     ) -> Vec<String> {
         self.inner.available_caps_for(granted_scopes, config)
     }
+    fn default_caps_for(&self, available: &[String], config: &serde_json::Value) -> Vec<String> {
+        self.inner.default_caps_for(available, config)
+    }
     fn integration(&self) -> steve_modules::accounts::connections::Integration {
         let mut i = self.inner.integration();
         i.provider_name = self.display_name();

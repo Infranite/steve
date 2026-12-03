@@ -882,6 +882,7 @@ mod due_contract_tests {
                             auth: "credential".into(),
                             granted_scopes: vec![],
                             caps: vec!["directory.read".into()],
+                            disabled_caps: vec![],
                             credential_item: None,
                             status: "ok".into(),
                             health: Default::default(),

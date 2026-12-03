@@ -1036,6 +1036,22 @@ impl ConnectionProvider for ExtWs {
         out
     }
 
+    fn default_caps_for(&self, available: &[String], config: &Value) -> Vec<String> {
+        let Some(manifest) = config
+            .get("connector")
+            .filter(|v| !v.is_null())
+            .and_then(|v| crate::connector::Manifest::parse(v).ok())
+        else {
+            return Vec::new();
+        };
+        let declares_calendar = manifest.profiles.iter().any(|p| p.id == "calendar.v1");
+        if declares_calendar && available.iter().any(|c| c == "cal.read") {
+            vec!["cal.read".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn auth(&self) -> AuthKind {
         AuthKind::Credential
     }
@@ -2098,6 +2114,7 @@ mod integration_projection_tests {
         });
         let available = ext.available_caps_for(&[], &cfg);
         assert_eq!(available, vec!["msg.receive", "cal.read"]);
+        assert_eq!(ext.default_caps_for(&available, &cfg), vec!["cal.read"]);
         let integ = ext.integration_for(&cfg);
         let areas: Vec<&str> = integ.capabilities.iter().map(|c| c.area.as_str()).collect();
         assert_eq!(areas, ["calendar"]);
@@ -2153,6 +2170,11 @@ mod integration_projection_tests {
         let self_ext = ExtWs::new();
         let self_avail = self_ext.available_caps_for(&[], &write_only_cfg);
         assert_eq!(self_avail, vec!["msg.receive", "msg.send_as_user"]);
+        assert!(
+            self_ext
+                .default_caps_for(&self_avail, &write_only_cfg)
+                .is_empty()
+        );
         let self_integ = self_ext.integration_for(&write_only_cfg);
         let off = self_ext.connection_capabilities(
             &self_integ,

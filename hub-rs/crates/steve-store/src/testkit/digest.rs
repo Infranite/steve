@@ -281,6 +281,7 @@ pub fn ts5_mail(store: &Store, at: i64) -> Result<()> {
             auth: "none".into(),
             granted_scopes: vec![],
             caps: vec![],
+            disabled_caps: vec![],
             credential_item: None,
             status: "ok".into(),
             health: Default::default(),

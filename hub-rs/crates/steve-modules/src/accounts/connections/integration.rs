@@ -883,8 +883,9 @@ impl Connections {
         a: &Account,
         facts: &ConnFacts,
     ) -> ConnectionInfo {
-        let available = self.available_of(r);
-        let mut capabilities = p.connection_capabilities(i, &r.caps, &available, &r.config);
+        let (caps, available) = self.effective_caps_and_available(r);
+        super::service::record_caps_convergence("read", &r.caps, &caps);
+        let mut capabilities = p.connection_capabilities(i, &caps, &available, &r.config);
         reconcile_ext_ws_capabilities(&r.adapter, &r.config, facts, &mut capabilities);
         let detail = p.integration_detail(&r.config, &capabilities);
         let linked = build_linked(&r.id, &capabilities, facts);
@@ -914,7 +915,7 @@ impl Connections {
                 error_at: r.health.error_at,
             },
             last_sync: r.last_sync,
-            caps: r.caps.clone(),
+            caps,
             available_caps: available,
             capabilities,
             owner: facts.owner.clone(),
@@ -966,7 +967,7 @@ fn uninstalled(
             error_at: r.health.error_at,
         },
         last_sync: r.last_sync,
-        caps: r.caps.clone(),
+        caps: Vec::new(),
         available_caps: Vec::new(),
         capabilities: Vec::new(),
         owner: facts.owner.clone(),
