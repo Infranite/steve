@@ -254,8 +254,9 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     let h = setup().await;
     let sha1 = defaults::BASE_SHA;
 
-    // 1) First failing shard on main: runner received shutdown signal -> opens 1 gh_ci_rerun card, 0 repair items.
+    // 1) First failing run on main: runner received shutdown signal -> opens 1 gh_ci_rerun card, 0 repair items.
     let job1 = h.fake.set_check(REPO, sha1, "macos-1", Some("failure"));
+    let run1 = h.fake.run_of(job1).expect("actions run_id");
     h.fake.set_check_steps(job1, &["Set up job", "Run tests"]);
     h.fake.set_check_annotations(
         job1,
@@ -276,8 +277,28 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
     assert_eq!(open[0].revision, 1);
 
-    // 2) Second failing shard on the SAME (repo, main, sha1) with artifact timeout -> merges into SAME card.
-    let job2 = h.fake.set_check(REPO, sha1, "macos-2", Some("failure"));
+    // 2) Second failing run on the SAME (repo, sha1, ["macos-1"]) (e.g. second run/attempt) merges into the SAME card.
+    let (job2, run2) = h.fake.with(|w| {
+        let suite = w.id();
+        let run_id = w.id();
+        let job_id = w.id();
+        let started = w.check_runs.last().map(|c| c.started + 1).unwrap_or(2);
+        w.check_runs.push(steve_github::fake::CheckRun {
+            id: job_id,
+            repo: REPO.into(),
+            head_sha: sha1.into(),
+            name: "macos-1".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            suite_id: suite,
+            run_id: Some(run_id),
+            started,
+            completed: Some(started),
+        });
+        (job_id, run_id)
+    });
+    assert_ne!(run1, run2);
+    h.fake.set_check_steps(job2, &["Set up job", "Run tests"]);
     h.fake.set_check_annotations(
         job2,
         vec![json!({
@@ -289,7 +310,11 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     );
     emit_suite_completed(&h, sha1, "main").await;
     let open = h.env.store().decisions().open(WS).unwrap();
-    assert_eq!(open.len(), 1, "must merge into the single open card");
+    assert_eq!(
+        open.len(),
+        1,
+        "must merge into the single open card for the same failed job set"
+    );
     assert_eq!(open[0].revision, 2);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
@@ -300,19 +325,13 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     else {
         panic!("expected CiFailureProposal");
     };
-    assert_eq!(failed.len(), 2);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].name, "macos-1");
     assert_eq!(*category, CiFailureCategory::Infrastructure);
     assert_eq!(*suggested_action, CiSuggestedAction::RerunFailedJobs);
 
-    // 3) Owner approves "yes" -> executes GitHub rerun-failed-jobs via durable gh_effects.
+    // 3) Owner approves "yes" -> executes GitHub rerun-failed-jobs for BOTH runs via durable gh_effects.
     let dec_id = open[0].id.clone();
-    let run_id = h.fake.with(|w| {
-        w.check_runs
-            .iter()
-            .find(|c| c.id == job1)
-            .and_then(|c| c.run_id)
-            .expect("actions run_id")
-    });
     let (m, who, did) = (h.env.modules.clone(), caller(WS, ME), dec_id.clone());
     let decided = tokio::task::spawn_blocking(move || {
         decisions::dispatch(&m, &who, &did, "yes", "").expect("gh_ci_rerun module decision")
@@ -324,9 +343,14 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     assert_eq!(decided.status, DecisionStatus::Resolved);
     settle_all(&h).await;
     assert_eq!(
-        h.fake.reruns(run_id),
+        h.fake.reruns(run1),
         1,
-        "must invoke GitHub rerun-failed-jobs"
+        "must invoke GitHub rerun-failed-jobs on run1"
+    );
+    assert_eq!(
+        h.fake.reruns(run2),
+        1,
+        "must invoke GitHub rerun-failed-jobs on run2"
     );
 
     // 4) Second consecutive default-branch infra failure (GitHub 618) alerts maintainer.
@@ -526,7 +550,7 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
     let h = setup().await;
     let sha = defaults::BASE_SHA;
 
-    // Seed an existing open code-fix `item` proposal for (REPO, main, sha).
+    // Seed an existing open code-fix `item` proposal for (REPO, sha, ["macos-runner", "rust-test"]).
     let item = h
         .env
         .store()
@@ -535,7 +559,7 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
             WS,
             &steve_store::NewItem {
                 title: "Fix main CI".into(),
-                goal: "Fix rust-test".into(),
+                goal: "Fix macos-runner and rust-test".into(),
                 bot_id: String::new(),
                 project_id: None,
                 kind: None,
@@ -557,7 +581,7 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         head_sha: Some(sha.into()),
         url: Some(format!("https://github.com/{REPO}/commit/{sha}")),
         failed: vec![steve_types::CiFailedCheck {
-            name: "rust-test".into(),
+            name: "macos-runner".into(),
             conclusion: Some("failure".into()),
             url: None,
         }],
@@ -581,7 +605,7 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
             draft: Some(
                 json!({
                     "repo": REPO,
-                    "failed": [{"name": "rust-test", "conclusion": "failure"}]
+                    "failed": [{"name": "macos-runner", "conclusion": "failure"}]
                 })
                 .to_string(),
             ),
@@ -595,7 +619,8 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         .unwrap()
         .expect("item proposal card");
 
-    // Now a late runtime infrastructure failure shard arrives for the exact same (REPO, main, sha).
+    // 1) A runtime infra failure matching the SAME `(repo, sha, ["macos-runner"])` merges into the
+    //    open item proposal instead of opening a conflicting gh_ci_rerun card.
     let job = h.fake.set_check(REPO, sha, "macos-runner", Some("failure"));
     h.fake.set_check_steps(job, &["Set up job"]);
     h.fake.set_check_annotations(
@@ -613,7 +638,7 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
     assert_eq!(
         open.len(),
         1,
-        "late infra shard must merge into open item proposal instead of opening a gh_ci_rerun card"
+        "matching infra update must merge into open item proposal instead of opening a gh_ci_rerun card"
     );
     assert_eq!(open[0].id, item_card.id);
     assert_eq!(open[0].subject_type, "item");
@@ -628,8 +653,7 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         panic!("expected CiFailureProposal");
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
-    assert!(names.contains(&"rust-test"), "{names:?}");
-    assert!(names.contains(&"macos-runner"), "{names:?}");
+    assert_eq!(names, vec!["macos-runner"]);
     assert_eq!(*category, CiFailureCategory::CodeFailure);
     assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
 }
@@ -1312,12 +1336,12 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     h.fake
         .set_branch_required_checks(REPO, "main", &["CI gate"]);
 
-    // Repro 2 / Issue #903 (#881 exact scenario): In GitHub Actions, a job that ran steps and
-    // exceeded `timeout-minutes` ends with `conclusion = "cancelled"`, non-empty `steps`, and a
+    // Repro / Issues #903 & #962: In GitHub Actions, a job that ran steps and exceeded
+    // `timeout-minutes` ends with `conclusion = "cancelled"`, non-empty `steps`, and a
     // `"The job has exceeded the maximum execution time of 45m0s"` platform annotation, while
     // `if: always()` `CI gate` fails and `workflow_run.conclusion` is `"failure"`.
-    // Steve must include the timed-out job and its annotation in the evidence and classify it as
-    // `Timeout` + `Investigate` (NOT `Unknown` + `FixCode`, NOT `gh_ci_rerun`, and NOT swallowed).
+    // Steve must include the timed-out job in `failed` alongside `CI gate` and classify it as
+    // `Infrastructure` + `RerunFailedJobs` (opening 1 `gh_ci_rerun` card and 0 code-fix items).
     let sha1 = defaults::BASE_SHA;
     let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
     h.fake.set_check_steps(web1, &["Checkout", "npm test"]);
@@ -1375,26 +1399,27 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     settle_all(&h).await;
 
     assert!(
-        h.env.store().decisions().open(WS).unwrap().is_empty(),
-        "timeout-minutes hang must propose investigation rather than a blind gh_ci_rerun card"
+        h.flow_core.created().is_empty(),
+        "timeout-cancelled job must never open a code_failure/fix_code repair item"
     );
-    let created = h.flow_core.created();
+    let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(
-        created.len(),
+        open.len(),
         1,
-        "step-running timeout-minutes cancelled job with workflow_run.conclusion=failure must open 1 proposal"
+        "step-running timeout-minutes cancelled job with failing CI gate must open 1 gh_ci_rerun card"
     );
+    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
         suggested_action,
         ..
-    }) = &created[0].proposal_prompt
+    }) = &open[0].question_template
     else {
-        panic!("expected CiFailureProposal: {:?}", created[0]);
+        panic!("expected CiFailureProposal: {:?}", open[0]);
     };
-    assert_eq!(*category, CiFailureCategory::Timeout);
-    assert_eq!(*suggested_action, CiSuggestedAction::Investigate);
+    assert_eq!(*category, CiFailureCategory::Infrastructure);
+    assert_eq!(*suggested_action, CiSuggestedAction::RerunFailedJobs);
     let failed_names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         failed_names,
@@ -1415,20 +1440,18 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
             .and_then(|c| c.conclusion.as_deref()),
         Some("failure")
     );
-    let draft1 = created[0]
-        .proposal_draft
-        .as_deref()
-        .expect("raw evidence draft");
     assert!(
-        draft1.contains("The job has exceeded the maximum execution time of 45m0s"),
-        "raw proposal evidence must retain the timeout annotation: {draft1}"
+        open[0]
+            .draft
+            .contains("The job has exceeded the maximum execution time of 45m0s"),
+        "raw proposal evidence must retain the timeout annotation: {}",
+        open[0].draft
     );
 
     // Mixed run: one unacquired macOS job (`steps = []`, `"not acquired by Runner"`) + one
     // step-running timed-out/cancelled Linux job (`steps` non-empty) + failing `CI gate` ->
-    // `scripts/rerun-unacquired.py` refuses to treat this as unacquired-only, so Steve MUST open
-    // a Timeout/Investigate proposal card including the timed-out Linux job (and excluding the
-    // unacquired macOS job).
+    // `scripts/rerun-unacquired.py` refuses unacquired-only, so Steve opens a 2nd `gh_ci_rerun`
+    // card (`Infrastructure` / `RerunFailedJobs`) including `rust-test (ubuntu-22.04, 1/4)`.
     let sha2 = "dddddddddddddddddddddddddddddddddddddddd";
     h.fake.with(|w| {
         if let Some(r) = w.repos.get_mut(REPO) {
@@ -1470,23 +1493,36 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     h.fake.set_run_state(run2, "completed", Some("failure"), 1);
 
     emit_suite_completed(&h, sha2, "main").await;
-    let created = h.flow_core.created();
-    assert_eq!(
-        created.len(),
-        2,
-        "mixed unacquired macOS + step-running timeout-cancelled Linux run must still open a proposal"
+    assert!(
+        h.flow_core.created().is_empty(),
+        "mixed unacquired + timeout run must still not open a code-fix item"
     );
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(
+        open.len(),
+        2,
+        "mixed unacquired macOS + step-running timeout-cancelled Linux run must open a second rerun card"
+    );
+    let card2 = open
+        .iter()
+        .find(|d| {
+            matches!(
+                &d.question_template,
+                Some(DecisionPrompt::CiFailureProposal { head_sha: Some(s), .. }) if s == sha2
+            )
+        })
+        .expect("sha2 card");
     let Some(DecisionPrompt::CiFailureProposal {
         failed: failed2,
         category: cat2,
         suggested_action: act2,
         ..
-    }) = &created[1].proposal_prompt
+    }) = &card2.question_template
     else {
-        panic!("expected CiFailureProposal for mixed run: {:?}", created[1]);
+        panic!("expected CiFailureProposal for mixed run: {card2:?}");
     };
-    assert_eq!(*cat2, CiFailureCategory::Timeout);
-    assert_eq!(*act2, CiSuggestedAction::Investigate);
+    assert_eq!(*cat2, CiFailureCategory::Infrastructure);
+    assert_eq!(*act2, CiSuggestedAction::RerunFailedJobs);
     let names2: Vec<&str> = failed2.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names2, vec!["CI gate", "rust-test (ubuntu-22.04, 1/4)"]);
 }
@@ -1550,32 +1586,32 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert_eq!(res.status, 202);
     settle_all(&h).await;
 
-    let created = h.flow_core.created();
-    assert_eq!(created.len(), 1);
+    assert!(h.flow_core.created().is_empty());
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
         suggested_action,
         ..
-    }) = &created[0].proposal_prompt
+    }) = &open[0].question_template
     else {
-        panic!("expected CiFailureProposal: {:?}", created[0]);
+        panic!("expected CiFailureProposal: {:?}", open[0]);
     };
-    assert_eq!(*category, CiFailureCategory::Timeout);
-    assert_eq!(*suggested_action, CiSuggestedAction::Investigate);
+    assert_eq!(*category, CiFailureCategory::Infrastructure);
+    assert_eq!(*suggested_action, CiSuggestedAction::RerunFailedJobs);
     assert_eq!(
         failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]
     );
     assert!(
-        created[0]
-            .proposal_draft
-            .as_deref()
-            .unwrap_or_default()
+        open[0]
+            .draft
             .contains("The job has exceeded the maximum execution time of 45m0s")
     );
 
-    // Subsequent `workflow_run.completed` produces the identical `fail_key` -> 0 duplicate cards.
+    // Subsequent `workflow_run.completed` produces the identical identity -> 0 duplicate cards.
     let wf1 = json!({
         "action": "completed",
         "workflow_run": {
@@ -1598,16 +1634,14 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert_eq!(res_wf.status, 202);
     settle_all(&h).await;
     assert_eq!(
-        h.flow_core.created().len(),
+        h.env.store().decisions().open(WS).unwrap().len(),
         1,
         "follow-up workflow_run after out-of-order CI gate check_run must stay deduplicated"
     );
 
     // 2) Workflow WITHOUT `CI gate` where `rust-test` hit `timeout-minutes` and GitHub marked
-    //    `workflow_run.conclusion = "cancelled"`: must open a Timeout/Investigate card (distinct
-    //    from manual cancel).
+    //    `workflow_run.conclusion = "cancelled"`: must open 1 Infrastructure/RerunFailedJobs card.
     h.fake.set_branch_required_checks(REPO, "main", &[]);
-    // Expire required_checks cache by advancing clock past TTL so empty required checks apply.
     h.env
         .clock
         .advance(ci_triage::REQUIRED_CHECKS_TTL_MS + 1_000);
@@ -1662,23 +1696,33 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert_eq!(res2.status, 202);
     settle_all(&h).await;
 
-    let created = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(
-        created.len(),
+        open.len(),
         2,
-        "timeout-minutes run without CI gate must not be misclassified as manual cancel"
+        "timeout-minutes run without CI gate must open a rerun card instead of manual cancel"
     );
+    let card2 = open
+        .iter()
+        .find(|d| {
+            matches!(
+                &d.question_template,
+                Some(DecisionPrompt::CiFailureProposal { head_sha: Some(s), .. }) if s == sha2
+            )
+        })
+        .expect("sha2 rerun card");
     let Some(DecisionPrompt::CiFailureProposal {
         failed: failed2,
         category: cat2,
         suggested_action: act2,
         ..
-    }) = &created[1].proposal_prompt
+    }) = &card2.question_template
     else {
-        panic!("expected CiFailureProposal: {:?}", created[1]);
+        panic!("expected CiFailureProposal: {card2:?}");
     };
-    assert_eq!(*cat2, CiFailureCategory::Timeout);
-    assert_eq!(*act2, CiSuggestedAction::Investigate);
+    assert_eq!(*cat2, CiFailureCategory::Infrastructure);
+    assert_eq!(*act2, CiSuggestedAction::RerunFailedJobs);
     assert_eq!(
         failed2.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec!["rust-test (ubuntu-22.04, 4/4)"]
@@ -1727,15 +1771,15 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     emit_suite_completed(&h, sha3, "main").await;
 
     let created = h.flow_core.created();
-    assert_eq!(created.len(), 3);
+    assert_eq!(created.len(), 1);
     let Some(DecisionPrompt::CiFailureProposal {
         failed: failed3,
         category: cat3,
         suggested_action: act3,
         ..
-    }) = &created[2].proposal_prompt
+    }) = &created[0].proposal_prompt
     else {
-        panic!("expected CiFailureProposal: {:?}", created[2]);
+        panic!("expected CiFailureProposal: {:?}", created[0]);
     };
     assert_eq!(*cat3, CiFailureCategory::CodeFailure);
     assert_eq!(*act3, CiSuggestedAction::FixCode);
@@ -1743,8 +1787,9 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert!(names3.contains(&"web"));
     assert!(names3.contains(&"rust-test (ubuntu-22.04, 4/4)"));
 
-    // 4) Owned PR (#881 exact ownership): Rule ④ opens 0 new items and 0 rerun cards, and the
-    //    owner notice explicitly names `rust-test (ubuntu-22.04, 4/4)` (not just `CI gate`).
+    // 4) Owned PR (#962 + #881): Rule ④ opens 0 new repair items, and since timeout-cancelled
+    //    classifies as Infrastructure + RerunFailedJobs, opens 1 gh_ci_rerun card whose `failed`
+    //    list explicitly names `rust-test (ubuntu-22.04, 4/4)` (not a `fix_code` item).
     let me = caller(WS, ME);
     let (s, c) = call(
         &h.api,
@@ -1817,15 +1862,422 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
 
     assert_eq!(
         h.flow_core.created().len(),
-        3,
-        "owned PR timeout must still follow Rule ④ and never open a new proposal item"
+        1,
+        "owned PR timeout must still follow Rule ④ and never open a new code-fix item"
     );
-    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
-    let posts = h.flow_core.posts();
+    let open = h.env.store().decisions().open(WS).unwrap();
+    let pr_card = open
+        .iter()
+        .find(|d| {
+            matches!(
+                &d.question_template,
+                Some(DecisionPrompt::CiFailureProposal { head_sha: Some(s), .. }) if s == pr_sha
+            )
+        })
+        .expect("owned PR rerun card");
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: pr_failed,
+        category: pr_cat,
+        suggested_action: pr_act,
+        ..
+    }) = &pr_card.question_template
+    else {
+        panic!("expected CiFailureProposal: {pr_card:?}");
+    };
+    assert_eq!(*pr_cat, CiFailureCategory::Infrastructure);
+    assert_eq!(*pr_act, CiSuggestedAction::RerunFailedJobs);
     assert!(
-        posts
+        pr_failed
             .iter()
-            .any(|(text, _)| text.contains("rust-test (ubuntu-22.04, 4/4)")),
-        "owned PR notice must name the timed-out job, got: {posts:?}"
+            .any(|c| c.name == "rust-test (ubuntu-22.04, 4/4)"),
+        "owned PR rerun card must name the timed-out upstream job: {pr_failed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // 1) Self-hosted macOS `rust-build (macos-15)` cancelled due to 60m timeout + failing `CI gate`:
+    //    must open 1 `gh_ci_rerun` card (Infrastructure + RerunFailedJobs) naming both `CI gate`
+    //    and `rust-build (macos-15)`, and ZERO code-fix items.
+    let sha_to = defaults::BASE_SHA;
+    let build_to = h
+        .fake
+        .set_check(REPO, sha_to, "rust-build (macos-15)", Some("cancelled"));
+    h.fake
+        .set_check_steps(build_to, &["Checkout", "Compile, archive Rust tests"]);
+    h.fake.set_check_annotations(
+        build_to,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 1h0m0s"
+        })],
+    );
+    let gate_to = h.fake.set_check(REPO, sha_to, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate_to, &["Require every job"]);
+    let run_to = h.fake.run_of(gate_to).expect("run_to");
+    h.fake
+        .set_run_state(run_to, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha_to, "main").await;
+
+    assert!(h.flow_core.created().is_empty());
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed,
+        category,
+        suggested_action,
+        ..
+    }) = &open[0].question_template
+    else {
+        panic!("expected CiFailureProposal");
+    };
+    assert_eq!(*category, CiFailureCategory::Infrastructure);
+    assert_eq!(*suggested_action, CiSuggestedAction::RerunFailedJobs);
+    assert_eq!(
+        failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["CI gate", "rust-build (macos-15)"]
+    );
+
+    // 1b) Exact real Actions timeout shape when `workflow_run.conclusion = "cancelled"` alongside
+    //     a failing `CI gate` (Attempt 1 of a 60m self-hosted macOS build timeout): MUST also
+    //     open a `gh_ci_rerun` card (Infrastructure + RerunFailedJobs) naming both jobs, 0 items.
+    let sha_to_wf_cancelled = "1212121212121212121212121212121212121212";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_to_wf_cancelled.into());
+        }
+    });
+    let build_to_wc = h.fake.set_check(
+        REPO,
+        sha_to_wf_cancelled,
+        "rust-build (macos-15)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(build_to_wc, &["Checkout", "Compile, archive Rust tests"]);
+    h.fake.set_check_annotations(
+        build_to_wc,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 1h0m0s"
+        })],
+    );
+    let gate_to_wc = h
+        .fake
+        .set_check(REPO, sha_to_wf_cancelled, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate_to_wc, &["Require every job"]);
+    let run_to_wc = h.fake.run_of(gate_to_wc).expect("run_to_wc");
+    h.fake
+        .set_run_state(run_to_wc, "completed", Some("cancelled"), 1);
+    let wf_to_cancelled = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run_to_wc,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha_to_wf_cancelled,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    assert_eq!(
+        h.fake
+            .emit("workflow_run", &wf_to_cancelled)
+            .await
+            .unwrap()
+            .status,
+        202
+    );
+    settle_all(&h).await;
+
+    assert!(h.flow_core.created().is_empty());
+    let open_after_wc = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open_after_wc.len(), 2);
+    let card_wc = open_after_wc
+        .iter()
+        .find(|d| {
+            matches!(
+                &d.question_template,
+                Some(DecisionPrompt::CiFailureProposal { head_sha: Some(s), .. }) if s == sha_to_wf_cancelled
+            )
+        })
+        .expect("workflow_run cancelled timeout card");
+    assert_eq!(card_wc.subject_type, ci_triage::CI_RERUN_SUBJECT);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: failed_wc,
+        category: cat_wc,
+        suggested_action: act_wc,
+        ..
+    }) = &card_wc.question_template
+    else {
+        panic!("expected CiFailureProposal");
+    };
+    assert_eq!(*cat_wc, CiFailureCategory::Infrastructure);
+    assert_eq!(*act_wc, CiSuggestedAction::RerunFailedJobs);
+    assert_eq!(
+        failed_wc
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CI gate", "rust-build (macos-15)"]
+    );
+
+    // 2) Manual cancel on upstream `rust-build (macos-15)` + `if: always()` failing `CI gate`
+    //    (even when GitHub reports `workflow_run.conclusion = "failure"`): must open 0 cards!
+    let sha_man = "2121212121212121212121212121212121212121";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_man.into());
+        }
+    });
+    let build_man = h
+        .fake
+        .set_check(REPO, sha_man, "rust-build (macos-15)", Some("cancelled"));
+    h.fake
+        .set_check_steps(build_man, &["Checkout", "Compile, archive Rust tests"]);
+    h.fake.set_check_annotations(
+        build_man,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The run was canceled by @maintainer."
+        })],
+    );
+    let gate_man = h.fake.set_check(REPO, sha_man, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate_man, &["Require every job"]);
+    let run_man = h.fake.run_of(gate_man).expect("run_man");
+    h.fake
+        .set_run_state(run_man, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha_man, "main").await;
+
+    assert!(h.flow_core.created().is_empty());
+    assert_eq!(
+        h.env.store().decisions().open(WS).unwrap().len(),
+        2,
+        "manual cancel + failing gate must open no additional card"
+    );
+
+    // 3) Real code failure evaluated twice (Attempt 1 check_suite + Attempt 2 with same job set
+    //    while Card 1 is open) stays deduplicated; different failed job set on same head_sha
+    //    distinguishes as a 2nd card.
+    let sha_code = "3131313131313131313131313131313131313131";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_code.into());
+        }
+    });
+    let test_a1 = h
+        .fake
+        .set_check(REPO, sha_code, "rust-test (macos-15, 1/1)", Some("failure"));
+    h.fake.set_check_steps(test_a1, &["Checkout", "Run tests"]);
+    h.fake.set_check_annotations(
+        test_a1,
+        vec![json!({
+            "path": "hub-rs/crates/steve-core/src/lib.rs",
+            "annotation_level": "failure",
+            "title": "test failed",
+            "message": "assertion failed"
+        })],
+    );
+    let gate_a1 = h.fake.set_check(REPO, sha_code, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate_a1, &["Require every job"]);
+    let run_a1 = h.fake.run_of(gate_a1).expect("run_a1");
+    h.fake
+        .set_run_state(run_a1, "completed", Some("failure"), 1);
+
+    // First evaluation via out-of-order `check_run` for `CI gate`, followed by `workflow_run`.
+    let cr_gate_a1 = json!({
+        "action": "completed",
+        "check_run": {
+            "id": gate_a1,
+            "name": "CI gate",
+            "head_sha": sha_code,
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"slug": "github-actions"},
+            "html_url": format!("https://github.com/{REPO}/actions/runs/{run_a1}/job/{gate_a1}"),
+            "check_suite": {"id": 9201, "head_branch": "main", "head_sha": sha_code},
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    assert_eq!(
+        h.fake.emit("check_run", &cr_gate_a1).await.unwrap().status,
+        202
+    );
+    settle_all(&h).await;
+    emit_suite_completed(&h, sha_code, "main").await;
+
+    let created = h.flow_core.created();
+    assert_eq!(
+        created.len(),
+        1,
+        "evaluating the same run twice (check_run + check_suite) must open 1 code-fix proposal"
+    );
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: code_failed,
+        category: code_cat,
+        suggested_action: code_act,
+        ..
+    }) = &created[0].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal");
+    };
+    assert_eq!(*code_cat, CiFailureCategory::CodeFailure);
+    assert_eq!(*code_act, CiSuggestedAction::FixCode);
+    assert_eq!(
+        code_failed
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CI gate", "rust-test (macos-15, 1/1)"]
+    );
+
+    // Seed the open item proposal in the decisions table to mirror production `Core::create_item`,
+    // then fire a fresh workflow run with the EXACT same `(repo, sha_code, ["CI gate", "rust-test (macos-15, 1/1)"])`
+    // vs a DIFFERENT failed job set `(repo, sha_code, ["CI gate", "web"])` on the SAME `sha_code`.
+    let code_item = h
+        .env
+        .store()
+        .items()
+        .all(WS)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("FakeCore item");
+    h.env
+        .store()
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: WS.into(),
+            kind: "propose".into(),
+            subject_type: "item".into(),
+            subject_id: code_item.id.clone(),
+            item_id: Some(code_item.id.clone()),
+            session_id: None,
+            question: String::new(),
+            question_template: created[0].proposal_prompt.clone(),
+            draft: created[0].proposal_draft.clone(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            source: Some(steve_store::DecisionSource::Revision {
+                revision: "create:1".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+        .expect("open code decision");
+
+    // Re-run with NEW job IDs failing on the EXACT SAME job names -> merged into open card, 0 new items!
+    h.fake.with(|w| {
+        let suite = w.id();
+        let run_id = w.id();
+        let started = w.check_runs.last().map(|c| c.started + 1).unwrap_or(10);
+        for (name, steps_list) in [
+            ("rust-test (macos-15, 1/1)", vec!["Checkout", "Run tests"]),
+            ("CI gate", vec!["Require every job"]),
+        ] {
+            let jid = w.id();
+            w.check_runs.push(steve_github::fake::CheckRun {
+                id: jid,
+                repo: REPO.into(),
+                head_sha: sha_code.into(),
+                name: name.into(),
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+                suite_id: suite,
+                run_id: Some(run_id),
+                started,
+                completed: Some(started),
+            });
+            w.check_steps
+                .insert(jid, steps_list.into_iter().map(String::from).collect());
+        }
+    });
+    emit_suite_completed(&h, sha_code, "main").await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "fresh run with identical failed job set on open card must merge and never open a 2nd item"
+    );
+
+    // Distinct failed job set (`["CI gate", "web"]` replacing `"rust-test (macos-15, 1/1)"`) on
+    // the SAME `sha_code` MUST NOT be conflated and opens a distinct 2nd proposal!
+    h.fake.with(|w| {
+        let suite = w.id();
+        let run_id = w.id();
+        let started = w.check_runs.last().map(|c| c.started + 2).unwrap_or(20);
+        let ok_id = w.id();
+        w.check_runs.push(steve_github::fake::CheckRun {
+            id: ok_id,
+            repo: REPO.into(),
+            head_sha: sha_code.into(),
+            name: "rust-test (macos-15, 1/1)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            suite_id: suite,
+            run_id: Some(run_id),
+            started,
+            completed: Some(started),
+        });
+        let web_id = w.id();
+        w.check_runs.push(steve_github::fake::CheckRun {
+            id: web_id,
+            repo: REPO.into(),
+            head_sha: sha_code.into(),
+            name: "web".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            suite_id: suite,
+            run_id: Some(run_id),
+            started,
+            completed: Some(started),
+        });
+        w.check_steps
+            .insert(web_id, vec!["Checkout".into(), "npm test".into()]);
+        w.check_annotations.insert(
+            web_id,
+            vec![json!({
+                "path": "web/src/app.tsx",
+                "annotation_level": "failure",
+                "title": "lint failed",
+                "message": "unused variable"
+            })],
+        );
+        let gate_id = w.id();
+        w.check_runs.push(steve_github::fake::CheckRun {
+            id: gate_id,
+            repo: REPO.into(),
+            head_sha: sha_code.into(),
+            name: "CI gate".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            suite_id: suite,
+            run_id: Some(run_id),
+            started,
+            completed: Some(started),
+        });
+        w.check_steps
+            .insert(gate_id, vec!["Require every job".into()]);
+    });
+    emit_suite_completed(&h, sha_code, "main").await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        2,
+        "changed failed job set on the same head_sha must be distinguished as a separate proposal"
     );
 }

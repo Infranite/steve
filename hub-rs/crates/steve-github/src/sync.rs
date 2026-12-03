@@ -513,9 +513,9 @@ struct Fetched {
     output_text: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Freshly fetched repository-declared required check contexts per branch.
     required_checks: BTreeMap<String, BTreeSet<String>>,
-    /// Whether an Actions job ran at least one step (`true` = steps non-empty, `false` = `steps: []`),
-    /// keyed by check-run/job `ext_id` (matches `scripts/rerun-unacquired.py`).
-    job_has_steps: BTreeMap<String, bool>,
+    /// Structured per-job step facts extracted from Actions `/jobs` (`has_steps`,
+    /// `has_failed_step`, `has_cancelled_step`), keyed by check-run `ext_id`.
+    job_steps: BTreeMap<String, crate::ci_triage::JobStepFacts>,
     /// Live latest-attempt workflow run state (`status`, `conclusion`, `run_attempt`) keyed by
     /// Actions `run_id` (from `GET /repos/{o}/{r}/actions/runs/{id}`).
     live_runs: BTreeMap<i64, crate::ci_triage::LiveRunState>,
@@ -1006,6 +1006,88 @@ fn simulate_checks(existing: &[CheckRow], incoming: &[CheckRow], sha: &str) -> V
     out
 }
 
+fn extract_job_step_facts(v: &Value) -> crate::ci_triage::JobStepFacts {
+    let steps = v["steps"].as_array();
+    let has_steps = steps.is_some_and(|a| !a.is_empty());
+    let has_failed_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("failure"))
+    });
+    let has_cancelled_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("cancelled"))
+    });
+    crate::ci_triage::JobStepFacts {
+        has_steps,
+        has_failed_step,
+        has_cancelled_step,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_prioritized_annotations(
+    conn: &crate::api::GhConn,
+    repo: &RepoRow,
+    f: &mut Fetched,
+    failing_run_ids: &[String],
+    cancelled_run_ids: &[String],
+    seen_ann: &mut BTreeSet<String>,
+    known_required_lower: &BTreeSet<String>,
+) {
+    let is_gate_id = |ext_id: &str| -> bool {
+        f.run_jobs
+            .values()
+            .flatten()
+            .chain(f.checks.iter())
+            .find(|c| c.ext_id == ext_id)
+            .is_some_and(|c| {
+                crate::ci_triage::is_gate_aggregator(&c.name)
+                    || known_required_lower.contains(&c.name.trim().to_ascii_lowercase())
+            })
+    };
+    let mut prioritized_ids: Vec<String> = Vec::new();
+    for id in failing_run_ids.iter().filter(|id| !is_gate_id(id)) {
+        prioritized_ids.push(id.clone());
+    }
+    for id in cancelled_run_ids.iter().filter(|id| {
+        f.job_steps
+            .get(id.as_str())
+            .is_some_and(|s| s.has_cancelled_step)
+    }) {
+        prioritized_ids.push(id.clone());
+    }
+    for id in cancelled_run_ids
+        .iter()
+        .filter(|id| f.job_steps.get(id.as_str()).is_some_and(|s| s.has_steps))
+    {
+        prioritized_ids.push(id.clone());
+    }
+    prioritized_ids.extend(failing_run_ids.iter().cloned());
+    prioritized_ids.extend(cancelled_run_ids.iter().cloned());
+
+    let remaining = crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC.saturating_sub(seen_ann.len());
+    for ext_id in prioritized_ids
+        .into_iter()
+        .filter(|id| seen_ann.insert(id.clone()))
+        .take(remaining)
+    {
+        if ext_id.parse::<i64>().is_err() {
+            continue;
+        }
+        let ann_path = format!(
+            "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
+            repo.full_name,
+            crate::ci_triage::ANNOTATIONS_PER_PAGE
+        );
+        if let Ok(body) = conn.get(&ann_path).await {
+            let parsed = crate::ci_triage::parse_annotations(&body);
+            if !parsed.is_empty() {
+                f.annotations.insert(ext_id, parsed);
+            }
+        }
+    }
+}
+
 async fn inspect_actions_run(
     conn: &crate::api::GhConn,
     repo: &RepoRow,
@@ -1047,11 +1129,9 @@ async fn inspect_actions_run(
         if let Ok(job_list) = conn.get_all(&jobs_path, Some("jobs")).await {
             let mut rows = Vec::with_capacity(job_list.len());
             for v in &job_list {
-                if let Some(id) = v["id"].as_i64() {
-                    let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                    f.job_has_steps.insert(id.to_string(), has_steps);
-                }
+                let step_facts = extract_job_step_facts(v);
                 if let Some(row) = check_from_job(repo, v, now) {
+                    f.job_steps.insert(row.ext_id.clone(), step_facts);
                     if crate::ci_triage::is_actionable_failure(&row)
                         && !failing_run_ids.contains(&row.ext_id)
                     {
@@ -1266,16 +1346,15 @@ impl GitHub {
                         is_transient_gh_error(&e),
                     )
                 })?;
+                let mut checks = Vec::with_capacity(list.len());
                 for v in &list {
-                    if let Some(id) = v["id"].as_i64() {
-                        let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                        f.job_has_steps.insert(id.to_string(), has_steps);
+                    let step_facts = extract_job_step_facts(v);
+                    if let Some(row) = check_from_job(repo, v, now) {
+                        f.job_steps.insert(row.ext_id.clone(), step_facts);
+                        checks.push(row);
                     }
                 }
-                f.checks = list
-                    .iter()
-                    .filter_map(|v| check_from_job(repo, v, now))
-                    .collect();
+                f.checks = checks;
                 if let Some(run) = payload["workflow_run"]["id"].as_i64() {
                     f.run_jobs.insert(run, f.checks.clone());
                 }
@@ -1422,28 +1501,40 @@ impl GitHub {
 
         // 1. Failing and cancelled check-run annotations (Rule ③ typed infrastructure classifier,
         //    timeout-minutes cancelled job evidence, and `scripts/rerun-unacquired.py` detection).
-        let mut seen_ann: BTreeSet<String> = BTreeSet::new();
-        for ext_id in failing_run_ids
-            .iter()
-            .chain(cancelled_run_ids.iter())
-            .filter(|id| seen_ann.insert((*id).clone()))
-            .take(crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC)
-        {
-            if ext_id.parse::<i64>().is_err() {
-                continue;
-            }
-            let ann_path = format!(
-                "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
-                repo.full_name,
-                crate::ci_triage::ANNOTATIONS_PER_PAGE
-            );
-            if let Ok(body) = conn.get(&ann_path).await {
-                let parsed = crate::ci_triage::parse_annotations(&body);
-                if !parsed.is_empty() {
-                    f.annotations.insert(ext_id.clone(), parsed);
+        //    Prioritize non-gate failures and step-cancelled/step-running cancelled jobs ahead of
+        //    aggregators and empty-step cancelled shards so active jobs are never starved.
+        let settings_req = Settings::of(&repo.settings).required_checks;
+        let mut known_required_lower: BTreeSet<String> =
+            crate::ci_triage::effective_required_checks(
+                &repo.poll_state,
+                &settings_req,
+                &repo.default_branch,
+            )
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        if let Some(obj) = repo.poll_state["required_checks"].as_object() {
+            for entry in obj.values() {
+                if let Some(arr) = entry["contexts"].as_array() {
+                    for v in arr {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            known_required_lower.insert(s.to_ascii_lowercase());
+                        }
+                    }
                 }
             }
         }
+        let mut seen_ann: BTreeSet<String> = BTreeSet::new();
+        fetch_prioritized_annotations(
+            &conn,
+            repo,
+            &mut f,
+            &failing_run_ids,
+            &cancelled_run_ids,
+            &mut seen_ann,
+            &known_required_lower,
+        )
+        .await;
 
         // 1b. If a workflow run had no failing gate check yet one of its cancelled jobs hit
         //     `timeout-minutes`, inspect its live run state and latest-attempt jobs too so
@@ -1466,10 +1557,12 @@ impl GitHub {
                 timeout_cancelled_runs.insert(rid);
             }
         }
+        let mut inspected_follow_up = false;
         for rid in timeout_cancelled_runs
             .into_iter()
             .take(crate::ci_triage::MAX_RUNS_INSPECT_PER_SYNC.saturating_sub(inspected_runs.len()))
         {
+            inspected_follow_up = true;
             inspect_actions_run(
                 &conn,
                 repo,
@@ -1478,6 +1571,18 @@ impl GitHub {
                 &mut f,
                 &mut failing_run_ids,
                 &mut cancelled_run_ids,
+            )
+            .await;
+        }
+        if inspected_follow_up {
+            fetch_prioritized_annotations(
+                &conn,
+                repo,
+                &mut f,
+                &failing_run_ids,
+                &cancelled_run_ids,
+                &mut seen_ann,
+                &known_required_lower,
             )
             .await;
         }
@@ -2263,9 +2368,9 @@ impl GitHub {
             ci_failure_external_id_for_pr, classify_ci_failure, effective_required_checks,
             evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
             filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
-            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
-            record_emitted_ci_failure, resolve_pr_owner, store_required_checks,
-            update_default_branch_head,
+            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
+            store_required_checks, update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
 
@@ -2314,8 +2419,12 @@ impl GitHub {
 
         fn build_evidence<'a>(
             failing: &[&'a CheckRow],
+            required: &BTreeSet<String>,
+            ctx: &crate::ci_triage::RunTriageContext<'a>,
             fetched: &'a Fetched,
         ) -> Vec<CheckEvidence<'a>> {
+            let aggregators =
+                crate::ci_triage::dependent_aggregator_ext_ids(failing, Some(required), Some(ctx));
             failing
                 .iter()
                 .map(|c| {
@@ -2334,6 +2443,7 @@ impl GitHub {
                         output_title: title,
                         output_summary: summary,
                         annotations,
+                        is_aggregator: aggregators.contains(&c.ext_id),
                     }
                 })
                 .collect()
@@ -2351,10 +2461,11 @@ impl GitHub {
         let triage_ctx = crate::ci_triage::RunTriageContext {
             annotations: Some(&fetched.annotations),
             output_text: Some(&fetched.output_text),
-            job_has_steps: Some(&fetched.job_has_steps),
+            job_steps: Some(&fetched.job_steps),
             live_runs: Some(&fetched.live_runs),
             webhook_run_attempts: Some(&fetched.webhook_run_attempts),
             run_jobs: Some(&fetched.run_jobs),
+            job_needs: None,
         };
         let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
             .into_iter()
@@ -2436,7 +2547,7 @@ impl GitHub {
                     }
                     let failed = failed_entries(&failing, Some(&fetched.annotations));
                     let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
-                    let evidence = build_evidence(&failing, fetched);
+                    let evidence = build_evidence(&failing, &pr_req, &triage_ctx, fetched);
                     let classification = classify_ci_failure(&evidence);
                     let owner = resolve_pr_owner(tx, &repo_view, &pr)?;
                     let prompt = build_ci_failure_prompt(
@@ -2533,6 +2644,15 @@ impl GitHub {
                                     &ev.payload,
                                     &fail_key,
                                 )?;
+                                ev.record_only = true;
+                            } else if merge_open_ci_item_proposal(
+                                tx,
+                                &repo.workspace_id,
+                                &prompt,
+                                &ev.payload,
+                            )?
+                            .is_some()
+                            {
                                 ev.record_only = true;
                             }
                         }
@@ -2631,7 +2751,8 @@ impl GitHub {
                                         failed_entries(&failing, Some(&fetched.annotations));
                                     let names: Vec<&str> =
                                         failing.iter().map(|c| c.name.as_str()).collect();
-                                    let evidence = build_evidence(&failing, fetched);
+                                    let evidence =
+                                        build_evidence(&failing, &branch_req, &triage_ctx, fetched);
                                     let classification = classify_ci_failure(&evidence);
                                     let commit_url = format!(
                                         "https://github.com/{}/commit/{sha}",
@@ -2710,6 +2831,16 @@ impl GitHub {
                                             true,
                                         );
                                         poll_state_dirty |= dirty;
+                                        if merge_open_ci_item_proposal(
+                                            tx,
+                                            &repo.workspace_id,
+                                            &prompt,
+                                            &payload,
+                                        )?
+                                        .is_some()
+                                        {
+                                            record_only = true;
+                                        }
                                     }
                                     poll_state_dirty |=
                                         record_emitted_ci_failure(&mut poll_state, &external_id);

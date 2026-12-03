@@ -575,13 +575,33 @@ pub enum DecisionPrompt {
     HealthAlert(Box<crate::health_watch::HealthAlertPrompt>),
 }
 
+/// Structured deduplication identity for a CI failure proposal:
+/// `(repo, head_sha, sorted normalized failed job names)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CiFailureIdentity {
+    pub repo: String,
+    pub head_sha: String,
+    pub failed_jobs: Vec<String>,
+}
+
+impl CiFailureIdentity {
+    /// Deterministic, collision-free serialized key for `(repo, head_sha, failed_jobs)`.
+    /// Canonical JSON tuple encoding avoids delimiter ambiguity across arbitrary job names.
+    pub fn to_key(&self) -> String {
+        let encoded = serde_json::to_string(&(&self.repo, &self.head_sha, &self.failed_jobs))
+            .unwrap_or_else(|_| "[]".to_owned());
+        format!("ci_failure:{encoded}")
+    }
+}
+
 impl DecisionPrompt {
-    /// Canonical deduplication key for a CI failure proposal: `(repo, PR/branch, head_sha)`.
-    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
+    /// Canonical structured deduplication identity `(repo, head_sha, sorted failed job names)`
+    /// for a [`DecisionPrompt::CiFailureProposal`].
+    pub fn ci_failure_identity(&self) -> Option<CiFailureIdentity> {
         let Self::CiFailureProposal {
             repo,
-            target,
             head_sha,
+            failed,
             ..
         } = self
         else {
@@ -594,22 +614,31 @@ impl DecisionPrompt {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "no_sha".to_owned());
-        let key = match target {
-            CiFailureTarget::PullRequest { number, .. } => {
-                format!("ci_failure:{repo_norm}:pr:{number}:{sha_norm}")
-            }
-            CiFailureTarget::Branch { name } => {
-                format!("ci_failure:{repo_norm}:branch:{}:{sha_norm}", name.trim())
-            }
-        };
-        Some(key)
+        let failed_jobs: Vec<String> = failed
+            .iter()
+            .map(|c| c.name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Some(CiFailureIdentity {
+            repo: repo_norm,
+            head_sha: sha_norm,
+            failed_jobs,
+        })
     }
 
-    /// Deterministically merges a later CI failure update for the same `(repo, target, head_sha)`
-    /// into `self`, returning `None` if either prompt is not a `CiFailureProposal` or keys differ.
+    /// Canonical serialized deduplication key for a CI failure proposal:
+    /// `(repo, head_sha, sorted failed job names)`.
+    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
+        self.ci_failure_identity().map(|id| id.to_key())
+    }
+
+    /// Deterministically merges a later CI failure update with the same [`CiFailureIdentity`]
+    /// into `self`, returning `None` if either prompt is not a `CiFailureProposal` or identities differ.
     pub fn merge_ci_failure(&self, incoming: &Self) -> Option<Self> {
-        let key = self.ci_failure_dedupe_key()?;
-        if incoming.ci_failure_dedupe_key().as_deref() != Some(key.as_str()) {
+        let identity = self.ci_failure_identity()?;
+        if incoming.ci_failure_identity().as_ref() != Some(&identity) {
             return None;
         }
         let (
@@ -926,4 +955,93 @@ pub struct PageOf<V> {
     pub rev: Rev,
     pub views: Vec<V>,
     pub next: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proposal(
+        repo: &str,
+        head_sha: Option<&str>,
+        names: &[&str],
+        target: CiFailureTarget,
+    ) -> DecisionPrompt {
+        DecisionPrompt::CiFailureProposal {
+            repo: repo.into(),
+            target,
+            head_sha: head_sha.map(str::to_owned),
+            url: None,
+            failed: names
+                .iter()
+                .map(|name| CiFailedCheck {
+                    name: (*name).into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                })
+                .collect(),
+            category: CiFailureCategory::CodeFailure,
+            suggested_action: CiSuggestedAction::FixCode,
+            configured_goal: None,
+        }
+    }
+
+    #[test]
+    fn ci_failure_identity_normalizes_order_case_and_separates_distinct_job_sets() {
+        let p1 = proposal(
+            "Infranite/Steve",
+            Some("DEADbeef1234"),
+            &["CI gate", "rust-test (macos-15, 1/1)"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        let p2 = proposal(
+            "infranite/steve",
+            Some("deadbeef1234"),
+            &[
+                "rust-test (macos-15, 1/1)",
+                "ci gate",
+                "rust-test (macos-15, 1/1)",
+            ],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(p1.ci_failure_identity(), p2.ci_failure_identity());
+        assert_eq!(p1.ci_failure_dedupe_key(), p2.ci_failure_dedupe_key());
+        assert!(p1.merge_ci_failure(&p2).is_some());
+
+        let p3 = proposal(
+            "Infranite/Steve",
+            Some("DEADbeef1234"),
+            &["CI gate", "web"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_ne!(p1.ci_failure_identity(), p3.ci_failure_identity());
+        assert_ne!(p1.ci_failure_dedupe_key(), p3.ci_failure_dedupe_key());
+        assert!(p1.merge_ci_failure(&p3).is_none());
+
+        // Delimiter collision guard: `["a:b", "c"]` vs `["a", "b:c"]` must stay distinct.
+        let d1 = proposal(
+            "acme/repo",
+            Some("abc"),
+            &["a:b", "c"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        let d2 = proposal(
+            "acme/repo",
+            Some("abc"),
+            &["a", "b:c"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_ne!(d1.ci_failure_identity(), d2.ci_failure_identity());
+        assert_ne!(d1.ci_failure_dedupe_key(), d2.ci_failure_dedupe_key());
+    }
 }

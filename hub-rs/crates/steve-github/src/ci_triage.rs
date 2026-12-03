@@ -1,5 +1,6 @@
 //! Deterministic CI failure triage (B-46):
-//! 1. Deduplicate per `(repo, PR/branch, head_sha)` and merge subsequent updates into the same card.
+//! 1. Deduplicate per `(repo, head_sha, sorted failed job set)` and merge subsequent updates into
+//!    the same card.
 //! 2. Reuse [`crate::sync::CheckConclusion::is_failure`] as the single source of truth for
 //!    actionable failures (`failure`, `timed_out`, `action_required`, `startup_failure`);
 //!    `cancelled`, `skipped`, `stale`, `neutral`, and superseded commits never trigger proposals.
@@ -12,7 +13,7 @@
 //!    protection, or repo `settings.required_checks`) plus failing/pending same-workflow-run
 //!    dependencies, ignoring non-gate checks and optional failures when required checks passed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,8 +32,9 @@ pub const REQUIRED_CHECKS_TTL_MS: i64 = 10 * 60_000;
 pub const REQUIRED_CHECKS_MAX_COUNT: usize = 64;
 /// Maximum character length of one configured required check name.
 pub const REQUIRED_CHECK_NAME_MAX_CHARS: usize = 200;
-/// Maximum failing check runs whose annotations are fetched during a single sync event.
-pub const MAX_ANNOTATIONS_FETCH_PER_SYNC: usize = 10;
+/// Maximum failing/cancelled check runs whose annotations are fetched during a single sync event
+/// (covers typical multi-shard CI workflows so active timed-out/failing jobs are never starved).
+pub const MAX_ANNOTATIONS_FETCH_PER_SYNC: usize = 20;
 /// Maximum failing Actions workflow runs inspected per sync for run conclusion and job steps.
 pub const MAX_RUNS_INSPECT_PER_SYNC: usize = 4;
 /// Substring written by GitHub Actions on the platform annotation when a job waited out its queue
@@ -113,6 +115,7 @@ pub enum InfraReason {
     ActionDownloadError,
     TokenExpired,
     GitHubUpstreamHttpError,
+    JobTimeout,
 }
 
 impl InfraReason {
@@ -126,6 +129,7 @@ impl InfraReason {
             Self::ActionDownloadError => "action_download_error",
             Self::TokenExpired => "token_expired",
             Self::GitHubUpstreamHttpError => "github_upstream_http_error",
+            Self::JobTimeout => "job_timeout",
         }
     }
 }
@@ -257,6 +261,9 @@ pub struct CheckEvidence<'a> {
     pub output_title: Option<&'a str>,
     pub output_summary: Option<&'a str>,
     pub annotations: &'a [CheckAnnotation],
+    /// `true` when structured workflow topology (`needs` or required-check execution order) marks
+    /// this check as a downstream aggregator/gate for failing/cancelled siblings in the same run.
+    pub is_aggregator: bool,
 }
 
 /// Deterministic classification output for a failing commit's checks.
@@ -271,7 +278,6 @@ pub struct CiClassification {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PerCheckClass {
     Infrastructure(InfraReason),
-    TimedOut,
     CodeFailure,
     Unknown,
 }
@@ -310,6 +316,25 @@ pub fn has_max_execution_time_evidence(
         || output_summary.is_some_and(contains_max_execution_time_phrase)
 }
 
+fn platform_infra_reason(
+    check: &CheckRow,
+    output_title: Option<&str>,
+    output_summary: Option<&str>,
+    annotations: &[CheckAnnotation],
+) -> Option<InfraReason> {
+    for ann in annotations {
+        if ann.is_platform_path()
+            && let Some(reason) =
+                match_infra_text(&ann.title).or_else(|| match_infra_text(&ann.message))
+        {
+            return Some(reason);
+        }
+    }
+    match_infra_text(&check.summary)
+        .or_else(|| output_title.and_then(match_infra_text))
+        .or_else(|| output_summary.and_then(match_infra_text))
+}
+
 fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
     if ev.check.conclusion.as_deref() == Some("timed_out")
         || has_max_execution_time_evidence(
@@ -319,19 +344,10 @@ fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
             ev.annotations,
         )
     {
-        return PerCheckClass::TimedOut;
+        return PerCheckClass::Infrastructure(InfraReason::JobTimeout);
     }
-    for ann in ev.annotations {
-        if ann.is_platform_path()
-            && let Some(reason) =
-                match_infra_text(&ann.title).or_else(|| match_infra_text(&ann.message))
-        {
-            return PerCheckClass::Infrastructure(reason);
-        }
-    }
-    if let Some(reason) = match_infra_text(&ev.check.summary)
-        .or_else(|| ev.output_title.and_then(match_infra_text))
-        .or_else(|| ev.output_summary.and_then(match_infra_text))
+    if let Some(reason) =
+        platform_infra_reason(ev.check, ev.output_title, ev.output_summary, ev.annotations)
     {
         return PerCheckClass::Infrastructure(reason);
     }
@@ -346,11 +362,9 @@ fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
 }
 
 /// Classifies a commit's actionable failing checks deterministically.
-/// - All checks matched as infrastructure -> `Infrastructure` + `RerunFailedJobs` (if Actions `run_id`
-///   exists, else `Investigate`).
-/// - All checks timed out (`conclusion == "timed_out"` or cancelled at `timeout-minutes` with
-///   [`MAX_EXECUTION_TIME_ANNOTATION`], optionally alongside infrastructure) -> `Timeout` +
-///   `Investigate`.
+/// - All non-aggregator checks matched as infrastructure or execution timeout (`timed_out` or
+///   cancelled at `timeout-minutes` with [`MAX_EXECUTION_TIME_ANNOTATION`]) ->
+///   `Infrastructure` + `RerunFailedJobs` (if Actions `run_id` exists, else `Investigate`).
 /// - Any source-file failure annotation -> `CodeFailure` + `FixCode`.
 /// - Otherwise (unsure) -> `Unknown` + `FixCode` (treated as a real failure).
 pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
@@ -369,6 +383,15 @@ pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
         };
     }
 
+    let mut evidence_platforms = BTreeSet::new();
+    for ev in evidence {
+        if let Some(platform) = platform_of_job(&ev.check.name, "rust-build")
+            .or_else(|| platform_of_job(&ev.check.name, "rust-test"))
+        {
+            evidence_platforms.insert(platform);
+        }
+    }
+
     let mut classes = Vec::with_capacity(evidence.len());
     let mut non_gate_classes = Vec::with_capacity(evidence.len());
     let mut infra_set = BTreeSet::new();
@@ -377,12 +400,15 @@ pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
         if let PerCheckClass::Infrastructure(reason) = c {
             infra_set.insert(reason);
         }
-        let pure_gate = is_gate_aggregator(&ev.check.name)
+        let pure_aggregator = (ev.is_aggregator
+            || is_gate_aggregator(&ev.check.name)
+            || platform_of_job(&ev.check.name, "rust")
+                .is_some_and(|p| evidence_platforms.contains(p)))
             && !ev
                 .annotations
                 .iter()
                 .any(CheckAnnotation::is_source_code_failure);
-        if !pure_gate {
+        if !pure_aggregator {
             non_gate_classes.push(c);
         }
         classes.push(c);
@@ -406,20 +432,6 @@ pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
             } else {
                 CiSuggestedAction::Investigate
             },
-            infra_reasons,
-            rerun_run_ids,
-        };
-    }
-
-    if effective.iter().all(|c| {
-        matches!(
-            c,
-            PerCheckClass::TimedOut | PerCheckClass::Infrastructure(_)
-        )
-    }) {
-        return CiClassification {
-            category: CiFailureCategory::Timeout,
-            suggested_action: CiSuggestedAction::Investigate,
             infra_reasons,
             rerun_run_ids,
         };
@@ -480,9 +492,18 @@ pub struct LiveRunState {
     pub run_attempt: Option<u64>,
 }
 
+/// Structured step-conclusion facts extracted from `GET /repos/{o}/{r}/actions/runs/{id}/jobs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobStepFacts {
+    pub has_steps: bool,
+    pub has_failed_step: bool,
+    pub has_cancelled_step: bool,
+}
+
 /// Supplementary per-sync run metadata used to suppress non-failure runs:
 /// - superseded earlier attempts when a newer attempt of the same run is queued, running, or passed,
-/// - manually or concurrency-cancelled workflow runs whose `if: always()` gate check failed, and
+/// - manually or concurrency-cancelled workflow runs (or manually-cancelled upstream jobs) whose
+///   `if: always()` gate check failed, and
 /// - unacquired hosted-runner runs matching `scripts/rerun-unacquired.py` (no step ran +
 ///   `"not acquired by Runner"` annotation, with every other failed/cancelled job being a gate
 ///   or starved `rust (RUNNER)` aggregator).
@@ -490,8 +511,8 @@ pub struct LiveRunState {
 pub struct RunTriageContext<'a> {
     pub annotations: Option<&'a BTreeMap<String, Vec<CheckAnnotation>>>,
     pub output_text: Option<&'a BTreeMap<String, (Option<String>, Option<String>)>>,
-    /// `true` = Actions job ran at least one step (`steps` non-empty); `false` = `steps: []`.
-    pub job_has_steps: Option<&'a BTreeMap<String, bool>>,
+    /// Structured per-job step facts keyed by check-run `ext_id`.
+    pub job_steps: Option<&'a BTreeMap<String, JobStepFacts>>,
     /// Live latest-attempt workflow run state (`status`, `conclusion`, `run_attempt`) keyed by
     /// Actions `run_id`.
     pub live_runs: Option<&'a BTreeMap<i64, LiveRunState>>,
@@ -501,11 +522,197 @@ pub struct RunTriageContext<'a> {
     /// Complete latest-attempt Actions job rows fetched from `/actions/runs/{run_id}/jobs` for
     /// failing workflow runs.
     pub run_jobs: Option<&'a BTreeMap<i64, Vec<CheckRow>>>,
+    /// Optional structured GitHub Actions `needs` DAG keyed by `run_id` -> job name -> upstream
+    /// job names, used to propagate upstream cancellations/failures through custom gate jobs.
+    pub job_needs: Option<&'a BTreeMap<i64, BTreeMap<String, Vec<String>>>>,
 }
 
 fn contains_unacquired_phrase(text: &str) -> bool {
     text.to_ascii_lowercase()
         .contains(&UNACQUIRED_ANNOTATION.to_ascii_lowercase())
+}
+
+fn check_context_evidence<'a>(
+    c: &CheckRow,
+    cx: &'a RunTriageContext<'_>,
+) -> (&'a [CheckAnnotation], Option<&'a str>, Option<&'a str>) {
+    let anns = cx
+        .annotations
+        .and_then(|m| m.get(&c.ext_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (title, summary) = cx
+        .output_text
+        .and_then(|m| m.get(&c.ext_id))
+        .map(|(t, s)| (t.as_deref(), s.as_deref()))
+        .unwrap_or((None, None));
+    (anns, title, summary)
+}
+
+fn has_platform_infra_evidence(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
+    if is_unacquired_job(c, ctx) {
+        return true;
+    }
+    let Some(cx) = ctx else {
+        return false;
+    };
+    let (anns, title, summary) = check_context_evidence(c, cx);
+    platform_infra_reason(c, title, summary, anns).is_some()
+}
+
+fn has_failed_step(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
+    ctx.and_then(|cx| cx.job_steps)
+        .and_then(|m| m.get(&c.ext_id))
+        .is_some_and(|s| s.has_failed_step)
+}
+
+fn has_source_code_failure(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
+    ctx.and_then(|cx| cx.annotations)
+        .and_then(|m| m.get(&c.ext_id))
+        .is_some_and(|anns| anns.iter().any(CheckAnnotation::is_source_code_failure))
+}
+
+fn normalized_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+fn normalize_required_set(
+    required_contexts: Option<&BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    let required = required_contexts.filter(|s| !s.is_empty())?;
+    let required_lower: BTreeSet<String> = required
+        .iter()
+        .map(|s| normalized_name(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!required_lower.is_empty()).then_some(required_lower)
+}
+
+fn lookup_job_needs<'a>(
+    needs_map: &'a BTreeMap<String, Vec<String>>,
+    job_norm: &str,
+) -> Option<&'a Vec<String>> {
+    needs_map.get(job_norm).or_else(|| {
+        needs_map
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(job_norm))
+            .map(|(_, v)| v)
+    })
+}
+
+fn transitively_needs(
+    needs_map: &BTreeMap<String, Vec<String>>,
+    job_norm: &str,
+    targets_lower: &BTreeSet<String>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    if let Some(deps) = lookup_job_needs(needs_map, job_norm) {
+        for dep in deps {
+            let dep_norm = normalized_name(dep);
+            if !dep_norm.is_empty() && visited.insert(dep_norm.clone()) {
+                queue.push_back(dep_norm);
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if targets_lower.contains(&cur) {
+            return true;
+        }
+        if let Some(deps) = lookup_job_needs(needs_map, &cur) {
+            for dep in deps {
+                let dep_norm = normalized_name(dep);
+                if !dep_norm.is_empty() && visited.insert(dep_norm.clone()) {
+                    queue.push_back(dep_norm);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_dependent_aggregator_of(
+    candidate: &CheckRow,
+    upstream: &[&CheckRow],
+    required_lower: Option<&BTreeSet<String>>,
+    ctx: Option<&RunTriageContext<'_>>,
+) -> bool {
+    if upstream.is_empty()
+        || upstream.iter().any(|u| u.ext_id == candidate.ext_id)
+        || has_source_code_failure(candidate, ctx)
+    {
+        return false;
+    }
+    let candidate_lower = normalized_name(&candidate.name);
+    if let Some(needs_map) = candidate
+        .run_id
+        .and_then(|rid| ctx.and_then(|cx| cx.job_needs).and_then(|m| m.get(&rid)))
+        && lookup_job_needs(needs_map, &candidate_lower).is_some()
+    {
+        let targets_lower: BTreeSet<String> = upstream
+            .iter()
+            .filter(|u| u.run_id == candidate.run_id)
+            .map(|u| normalized_name(&u.name))
+            .collect();
+        return transitively_needs(needs_map, &candidate_lower, &targets_lower);
+    }
+    if is_gate_aggregator(&candidate.name) {
+        return true;
+    }
+    let upstream_platforms: BTreeSet<&str> = upstream
+        .iter()
+        .filter(|u| u.run_id == candidate.run_id)
+        .filter_map(|u| {
+            platform_of_job(&u.name, "rust-build").or_else(|| platform_of_job(&u.name, "rust-test"))
+        })
+        .collect();
+    if platform_of_job(&candidate.name, "rust").is_some_and(|p| upstream_platforms.contains(p)) {
+        return true;
+    }
+    if let Some(req) = required_lower
+        && req.contains(&candidate_lower)
+    {
+        return upstream.iter().any(|u| {
+            u.run_id == candidate.run_id
+                && !req.contains(&normalized_name(&u.name))
+                && matches!(
+                    (candidate.started, u.started, u.completed),
+                    (Some(g_start), Some(u_start), Some(u_end))
+                        if g_start >= u_end && g_start > u_start
+                )
+        });
+    }
+    false
+}
+
+/// Returns the `ext_id`s of checks in `failing` that act as downstream aggregators/gates for at
+/// least one failing or cancelled sibling job in the same workflow run.
+pub fn dependent_aggregator_ext_ids(
+    failing: &[&CheckRow],
+    required_contexts: Option<&BTreeSet<String>>,
+    ctx: Option<&RunTriageContext<'_>>,
+) -> BTreeSet<String> {
+    let required_lower = normalize_required_set(required_contexts);
+    let mut by_run: BTreeMap<i64, Vec<&CheckRow>> = BTreeMap::new();
+    for c in failing {
+        if let Some(rid) = c.run_id {
+            by_run.entry(rid).or_default().push(c);
+        }
+    }
+    let mut out = BTreeSet::new();
+    for checks in by_run.into_values() {
+        for candidate in &checks {
+            let upstream: Vec<&CheckRow> = checks
+                .iter()
+                .copied()
+                .filter(|u| u.ext_id != candidate.ext_id && !is_gate_aggregator(&u.name))
+                .collect();
+            if is_dependent_aggregator_of(candidate, &upstream, required_lower.as_ref(), ctx) {
+                out.insert(candidate.ext_id.clone());
+            }
+        }
+    }
+    out
 }
 
 fn is_unacquired_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
@@ -523,38 +730,33 @@ fn is_unacquired_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
         return false;
     };
     // `scripts/rerun-unacquired.py`: must positively observe empty `steps` (`steps: []`) from
-    // `/actions/runs/{id}/jobs`; if `/jobs` was unavailable (`None`) or any step ran (`Some(true)`),
-    // NEVER treat the job as unacquired.
-    if cx.job_has_steps.and_then(|m| m.get(&c.ext_id)).copied() != Some(false) {
+    // `/actions/runs/{id}/jobs`; if `/jobs` was unavailable (`None`) or any step ran, NEVER treat
+    // the job as unacquired.
+    if cx
+        .job_steps
+        .and_then(|m| m.get(&c.ext_id))
+        .map(|s| s.has_steps)
+        != Some(false)
+    {
         return false;
     }
-    let ann_hit = cx
-        .annotations
-        .and_then(|m| m.get(&c.ext_id))
-        .is_some_and(|anns| {
-            anns.iter().any(|a| {
-                a.is_platform_path()
-                    && (contains_unacquired_phrase(&a.message)
-                        || contains_unacquired_phrase(&a.title))
-            })
-        });
+    let (anns, title, summary) = check_context_evidence(c, cx);
+    let ann_hit = anns.iter().any(|a| {
+        a.is_platform_path()
+            && (contains_unacquired_phrase(&a.message) || contains_unacquired_phrase(&a.title))
+    });
     if ann_hit {
         return true;
     }
     if contains_unacquired_phrase(&c.summary) {
         return true;
     }
-    cx.output_text
-        .and_then(|m| m.get(&c.ext_id))
-        .is_some_and(|(title, summary)| {
-            title.as_deref().is_some_and(contains_unacquired_phrase)
-                || summary.as_deref().is_some_and(contains_unacquired_phrase)
-        })
+    title.is_some_and(contains_unacquired_phrase) || summary.is_some_and(contains_unacquired_phrase)
 }
 
 /// True when `c` is a GitHub Actions job that was marked `conclusion = "cancelled"` because it
 /// exceeded its execution time limit (`timeout-minutes` / [`MAX_EXECUTION_TIME_ANNOTATION`]),
-/// distinct from unacquired runners and manually cancelled jobs.
+/// distinct from unacquired runners, failed steps, and manually cancelled jobs.
 pub fn is_timeout_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
     if c.status != "completed" || c.run_id.is_none() || c.conclusion.as_deref() != Some("cancelled")
     {
@@ -563,20 +765,31 @@ pub fn is_timeout_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>
     let Some(cx) = ctx else {
         return false;
     };
-    if is_unacquired_job(c, ctx) {
+    if is_unacquired_job(c, ctx) || has_failed_step(c, ctx) {
         return false;
     }
-    let anns = cx
-        .annotations
-        .and_then(|m| m.get(&c.ext_id))
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let (title, summary) = cx
-        .output_text
-        .and_then(|m| m.get(&c.ext_id))
-        .map(|(t, s)| (t.as_deref(), s.as_deref()))
-        .unwrap_or((None, None));
+    let (anns, title, summary) = check_context_evidence(c, cx);
     has_max_execution_time_evidence(c, title, summary, anns)
+}
+
+/// True when `c` is a GitHub Actions job marked `conclusion = "cancelled"` with structured platform
+/// infrastructure evidence (such as `RunnerShutdown` or `RunnerLostCommunication`) and without any
+/// failed step or unacquired-runner match.
+pub fn is_infra_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
+    if c.status != "completed"
+        || c.run_id.is_none()
+        || c.conclusion.as_deref() != Some("cancelled")
+        || ctx.is_none()
+        || is_unacquired_job(c, ctx)
+        || has_failed_step(c, ctx)
+    {
+        return false;
+    }
+    has_platform_infra_evidence(c, ctx)
+}
+
+fn is_actionable_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
+    is_timeout_cancelled_job(c, ctx) || is_infra_cancelled_job(c, ctx)
 }
 
 enum RunVerdict<'a> {
@@ -587,16 +800,18 @@ enum RunVerdict<'a> {
     Suppressed,
     /// This run's latest attempt genuinely failed; `stale_ext_ids` lists failing check-run IDs
     /// belonging to an earlier attempt that are absent from the latest attempt's jobs, and
-    /// `timeout_jobs` lists latest-attempt sibling jobs cancelled at `timeout-minutes`.
+    /// `extra_failing_jobs` lists latest-attempt failing, timeout-cancelled, or infra-cancelled
+    /// sibling jobs so out-of-order gate webhooks always include the real upstream jobs in `failed`.
     Active {
         stale_ext_ids: BTreeSet<String>,
-        timeout_jobs: Vec<&'a CheckRow>,
+        extra_failing_jobs: Vec<&'a CheckRow>,
     },
 }
 
 fn inspect_failing_run<'a>(
     rid: i64,
     latest: &[&'a CheckRow],
+    required_contexts: Option<&BTreeSet<String>>,
     ctx: Option<&RunTriageContext<'a>>,
 ) -> RunVerdict<'a> {
     let live = ctx.and_then(|cx| cx.live_runs).and_then(|m| m.get(&rid));
@@ -656,7 +871,8 @@ fn inspect_failing_run<'a>(
         }
         let latest_job_ids: BTreeSet<&str> = jobs.iter().map(|j| j.ext_id.as_str()).collect();
         for row in latest.iter().copied().filter(|c| {
-            c.run_id == Some(rid) && (is_actionable_failure(c) || is_timeout_cancelled_job(c, ctx))
+            c.run_id == Some(rid)
+                && (is_actionable_failure(c) || is_actionable_cancelled_job(c, ctx))
         }) {
             if !latest_job_ids.contains(row.ext_id.as_str()) {
                 stale_ext_ids.insert(row.ext_id.clone());
@@ -684,18 +900,34 @@ fn inspect_failing_run<'a>(
             .collect()
     };
 
-    let timeout_jobs: Vec<&'a CheckRow> = run_checks
+    let actionable_cancelled_jobs: Vec<&'a CheckRow> = run_checks
         .iter()
         .copied()
-        .filter(|c| is_timeout_cancelled_job(c, ctx))
+        .filter(|c| is_actionable_cancelled_job(c, ctx))
+        .collect();
+    let unacquired_ids: BTreeSet<&str> = run_checks
+        .iter()
+        .filter(|c| is_unacquired_job(c, ctx))
+        .map(|c| c.ext_id.as_str())
+        .collect();
+    let cancelled_with_failed_step: Vec<&'a CheckRow> = run_checks
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.status == "completed"
+                && c.conclusion.as_deref() == Some("cancelled")
+                && has_failed_step(c, ctx)
+                && !unacquired_ids.contains(c.ext_id.as_str())
+        })
         .collect();
     if has_fetched_jobs
         && !run_checks.iter().any(|c| is_actionable_failure(c))
-        && timeout_jobs.is_empty()
+        && actionable_cancelled_jobs.is_empty()
+        && cancelled_with_failed_step.is_empty()
     {
         return RunVerdict::Suppressed;
     }
-    if live_completed_cancelled && timeout_jobs.is_empty() {
+    if live_completed_cancelled && actionable_cancelled_jobs.is_empty() {
         return RunVerdict::Suppressed;
     }
 
@@ -703,9 +935,61 @@ fn inspect_failing_run<'a>(
         return RunVerdict::Suppressed;
     }
 
+    // 3. When only gate/aggregator job(s) ended `failure` because an upstream job in the same
+    //    workflow was manually cancelled (no timeout-minutes or runner/infra annotation, no failed
+    //    step inside the cancelled job, and no other non-gate job failed), suppress cleanly rather
+    //    than proposing a code fix or rerun.
+    let required_lower = normalize_required_set(required_contexts);
+    let cancelled_jobs: Vec<&'a CheckRow> = run_checks
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.status == "completed"
+                && c.conclusion.as_deref() == Some("cancelled")
+                && !has_failed_step(c, ctx)
+        })
+        .collect();
+    let has_non_gate_actionable_failure = !cancelled_with_failed_step.is_empty()
+        || run_checks.iter().copied().any(|c| {
+            is_actionable_failure(c)
+                && !unacquired_ids.contains(c.ext_id.as_str())
+                && !is_dependent_aggregator_of(c, &cancelled_jobs, required_lower.as_ref(), ctx)
+        });
+    let upstream_cancelled: Vec<&'a CheckRow> = cancelled_jobs
+        .iter()
+        .copied()
+        .filter(|c| !is_dependent_aggregator_of(c, &cancelled_jobs, required_lower.as_ref(), ctx))
+        .collect();
+    if (live.is_some() || has_fetched_jobs)
+        && !has_non_gate_actionable_failure
+        && actionable_cancelled_jobs.is_empty()
+        && !upstream_cancelled.is_empty()
+        && !upstream_cancelled
+            .iter()
+            .any(|c| has_platform_infra_evidence(c, ctx))
+    {
+        return RunVerdict::Suppressed;
+    }
+
+    let extra_failing_jobs: Vec<&'a CheckRow> = if has_fetched_jobs {
+        run_checks
+            .into_iter()
+            .filter(|c| {
+                is_actionable_cancelled_job(c, ctx)
+                    || (is_actionable_failure(c) && !unacquired_ids.contains(c.ext_id.as_str()))
+                    || (c.status == "completed"
+                        && c.conclusion.as_deref() == Some("cancelled")
+                        && has_failed_step(c, ctx)
+                        && !unacquired_ids.contains(c.ext_id.as_str()))
+            })
+            .collect()
+    } else {
+        actionable_cancelled_jobs
+    };
+
     RunVerdict::Active {
         stale_ext_ids,
-        timeout_jobs,
+        extra_failing_jobs,
     }
 }
 
@@ -793,17 +1077,9 @@ pub fn filter_gate_checks<'a>(
     latest: &[&'a CheckRow],
     required_contexts: Option<&BTreeSet<String>>,
 ) -> Vec<&'a CheckRow> {
-    let Some(required) = required_contexts.filter(|s| !s.is_empty()) else {
+    let Some(required_lower) = normalize_required_set(required_contexts) else {
         return latest.to_vec();
     };
-    let required_lower: BTreeSet<String> = required
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if required_lower.is_empty() {
-        return latest.to_vec();
-    }
     let matches_required =
         |c: &CheckRow| required_lower.contains(&c.name.trim().to_ascii_lowercase());
     let unsucceeded_required_run_ids: BTreeSet<i64> = latest
@@ -872,16 +1148,16 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
     let failing: Vec<&'a CheckRow> = scoped
         .iter()
         .copied()
-        .filter(|c| is_actionable_failure(c) || is_timeout_cancelled_job(c, ctx))
+        .filter(|c| is_actionable_failure(c) || is_actionable_cancelled_job(c, ctx))
         .collect();
     if !failing.is_empty() {
         let failing_run_ids: BTreeSet<i64> = failing.iter().filter_map(|c| c.run_id).collect();
         let mut pending_runs: BTreeSet<i64> = BTreeSet::new();
         let mut suppressed_runs: BTreeSet<i64> = BTreeSet::new();
         let mut stale_attempt_ext_ids: BTreeSet<String> = BTreeSet::new();
-        let mut extra_timeout_jobs: Vec<&'a CheckRow> = Vec::new();
+        let mut extra_failing_jobs: Vec<&'a CheckRow> = Vec::new();
         for rid in failing_run_ids {
-            match inspect_failing_run(rid, &latest, ctx) {
+            match inspect_failing_run(rid, &latest, required_contexts, ctx) {
                 RunVerdict::Pending => {
                     pending_runs.insert(rid);
                 }
@@ -890,10 +1166,10 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
                 }
                 RunVerdict::Active {
                     stale_ext_ids,
-                    timeout_jobs,
+                    extra_failing_jobs: run_extra,
                 } => {
                     stale_attempt_ext_ids.extend(stale_ext_ids);
-                    extra_timeout_jobs.extend(timeout_jobs);
+                    extra_failing_jobs.extend(run_extra);
                 }
             }
         }
@@ -909,7 +1185,7 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
             })
             .collect();
         let mut kept_ids: BTreeSet<&str> = kept.iter().map(|c| c.ext_id.as_str()).collect();
-        for job in extra_timeout_jobs {
+        for job in extra_failing_jobs {
             if kept_ids.insert(job.ext_id.as_str()) {
                 kept.push(job);
             }
@@ -1388,15 +1664,59 @@ pub fn merge_ci_draft_json(
     pretty.chars().take(CI_RAW_DETAIL_MAX_CHARS).collect()
 }
 
+/// Merges an incoming code-fix CI failure update into an already-open `"item"` proposal card
+/// matching the exact structured [`steve_types::CiFailureIdentity`] (`(repo, head_sha, sorted
+/// failed job set)`) inside the caller's write transaction, returning the merged item ID when
+/// found so callers avoid creating a duplicate card.
+pub fn merge_open_ci_item_proposal(
+    tx: &mut W<'_>,
+    ws: &str,
+    prompt: &DecisionPrompt,
+    draft_payload: &Value,
+) -> StoreResult<Option<String>> {
+    let Some(identity) = prompt.ci_failure_identity() else {
+        return Ok(None);
+    };
+    let open_items = steve_store::decision_repo::recent_templated_proposals(tx, ws, "item", 0)?;
+    let Some(open_item) = open_items.into_iter().find(|d| {
+        d.status == DecisionStatus::Open
+            && d.question_template
+                .as_ref()
+                .and_then(DecisionPrompt::ci_failure_identity)
+                .as_ref()
+                == Some(&identity)
+    }) else {
+        return Ok(None);
+    };
+    let merged_prompt = open_item
+        .question_template
+        .as_ref()
+        .and_then(|prev| prev.merge_ci_failure(prompt))
+        .unwrap_or_else(|| prompt.clone());
+    let merged_draft = merge_ci_draft_json(&open_item.draft, draft_payload, &merged_prompt);
+    DecisionRows(tx).update_template_and_draft(
+        &open_item.id,
+        &merged_prompt,
+        &merged_draft,
+        &open_item.options,
+    )?;
+    metrics::counter!(
+        "steve_github_ci_dedupe_total",
+        "subject" => "item",
+        "outcome" => "merged"
+    )
+    .increment(1);
+    Ok(Some(open_item.item_id.unwrap_or(open_item.id)))
+}
+
 /// Opens or merges an infrastructure rerun proposal card (`subject_type = "gh_ci_rerun"`)
-/// keyed by `(repo, target, head_sha)` (Rules ① and ③).
+/// keyed by [`steve_types::CiFailureIdentity`] (`(repo, head_sha, sorted failed job set)`).
 ///
-/// - If an open card already exists for the same `(repo, target, head_sha)`, merges the new checks
-///   and `run_ids` into it in place.
-/// - If the owner already rejected (`no`) or dismissed the card for this exact commit, suppresses
-///   re-opening.
-/// - If a previous card was approved (`yes`, rerun executed) and a new failing run arrived, opens a
-///   fresh card keyed by the new `fail_key`.
+/// - If an open card already exists for the exact same `(repo, head_sha, failed_jobs)`, merges the
+///   updated check metadata and `run_ids` into it in place.
+/// - If the owner already rejected (`no`) or dismissed the card for this exact identity,
+///   suppresses re-opening.
+/// - A different failed job set on the same `head_sha` receives a distinct identity and card.
 pub fn open_or_merge_ci_rerun_decision(
     tx: &mut W<'_>,
     repo: &RepoRow,
@@ -1404,12 +1724,14 @@ pub fn open_or_merge_ci_rerun_decision(
     draft_payload: &Value,
     fail_key: &str,
 ) -> StoreResult<Option<String>> {
-    let Some(dedupe_key) = prompt.ci_failure_dedupe_key() else {
+    let Some(identity) = prompt.ci_failure_identity() else {
         return Ok(None);
     };
+    let dedupe_key = identity.to_key();
     // Cross-category dedupe: if a code-fix `item` proposal already exists for this exact
-    // `(repo, target, head_sha)`, merge into the open item proposal (preserving higher severity)
-    // or suppress after an already-settled item proposal instead of opening a conflicting rerun card.
+    // `(repo, head_sha, failed_jobs)`, merge into the open item proposal (preserving higher
+    // severity) or suppress after an already-settled item proposal instead of opening a
+    // conflicting rerun card.
     let item_proposals = steve_store::decision_repo::recent_templated_proposals(
         tx,
         &repo.workspace_id,
@@ -1421,9 +1743,9 @@ pub fn open_or_merge_ci_rerun_decision(
         .filter(|d| {
             d.question_template
                 .as_ref()
-                .and_then(DecisionPrompt::ci_failure_dedupe_key)
-                .as_deref()
-                == Some(dedupe_key.as_str())
+                .and_then(DecisionPrompt::ci_failure_identity)
+                .as_ref()
+                == Some(&identity)
         })
         .collect();
     if let Some(open_item) = matching_items
@@ -1477,9 +1799,9 @@ pub fn open_or_merge_ci_rerun_decision(
             d.subject_id == dedupe_key
                 || d.question_template
                     .as_ref()
-                    .and_then(DecisionPrompt::ci_failure_dedupe_key)
-                    .as_deref()
-                    == Some(dedupe_key.as_str())
+                    .and_then(DecisionPrompt::ci_failure_identity)
+                    .as_ref()
+                    == Some(&identity)
         })
         .collect();
 
@@ -1505,8 +1827,8 @@ pub fn open_or_merge_ci_rerun_decision(
         return Ok(Some(open.id.clone()));
     }
 
-    // If the owner explicitly rejected or dismissed a rerun card for this exact SHA, do not spam
-    // another card for the same commit.
+    // If the owner explicitly rejected or dismissed a rerun card for this exact identity, do not
+    // spam another card for the same identity.
     let suppressed = matching.iter().any(|d| {
         d.status == DecisionStatus::Dismissed
             || (d.status == DecisionStatus::Resolved && d.result["choice"].as_str() == Some("no"))
@@ -1776,6 +2098,7 @@ mod tests {
             output_title: None,
             output_summary: None,
             annotations: &runner_ann,
+            is_aggregator: false,
         }]);
         assert_eq!(res.category, CiFailureCategory::Infrastructure);
         assert_eq!(res.suggested_action, CiSuggestedAction::RerunFailedJobs);
@@ -1795,6 +2118,7 @@ mod tests {
             output_title: None,
             output_summary: None,
             annotations: &dl_ann,
+            is_aggregator: false,
         }]);
         assert_eq!(dl_res.category, CiFailureCategory::Infrastructure);
         assert_eq!(dl_res.suggested_action, CiSuggestedAction::RerunFailedJobs);
@@ -1812,6 +2136,7 @@ mod tests {
             output_title: None,
             output_summary: None,
             annotations: &code_ann,
+            is_aggregator: false,
         }]);
         assert_eq!(code_res.category, CiFailureCategory::CodeFailure);
         assert_eq!(code_res.suggested_action, CiSuggestedAction::FixCode);
@@ -1824,12 +2149,14 @@ mod tests {
                 output_title: None,
                 output_summary: None,
                 annotations: &runner_ann,
+                is_aggregator: false,
             },
             CheckEvidence {
                 check: &unknown_row,
                 output_title: None,
                 output_summary: None,
                 annotations: &[],
+                is_aggregator: false,
             },
         ]);
         assert_eq!(mixed.category, CiFailureCategory::Unknown);
@@ -1841,6 +2168,7 @@ mod tests {
             output_title: None,
             output_summary: None,
             annotations: &[],
+            is_aggregator: false,
         }]);
         assert_eq!(unsure.category, CiFailureCategory::Unknown);
         assert_eq!(unsure.suggested_action, CiSuggestedAction::FixCode);
@@ -1947,11 +2275,18 @@ mod tests {
             },
             head_sha: Some("aaa111".into()),
             url: Some("https://github.com/acme/widget/commit/aaa111".into()),
-            failed: vec![CiFailedCheck {
-                name: "macos-1".into(),
-                conclusion: Some("failure".into()),
-                url: None,
-            }],
+            failed: vec![
+                CiFailedCheck {
+                    name: "CI gate".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                },
+                CiFailedCheck {
+                    name: "macos-1".into(),
+                    conclusion: Some("cancelled".into()),
+                    url: None,
+                },
+            ],
             category: CiFailureCategory::Infrastructure,
             suggested_action: CiSuggestedAction::RerunFailedJobs,
             configured_goal: None,
@@ -1959,8 +2294,11 @@ mod tests {
         let payload_1 = json!({
             "repo_id": "ghr_1",
             "run_ids": [501],
-            "infra_reasons": ["runner_not_acquired"],
-            "failed": [{"name": "macos-1", "conclusion": "failure", "run_id": 501}]
+            "infra_reasons": ["job_timeout"],
+            "failed": [
+                {"name": "CI gate", "conclusion": "failure", "run_id": 501},
+                {"name": "macos-1", "conclusion": "cancelled", "run_id": 501}
+            ]
         });
 
         let id1 = store
@@ -1968,8 +2306,64 @@ mod tests {
             .unwrap()
             .expect("first rerun card");
 
-        // Second failing shard on the SAME (repo, main, aaa111) merges into the SAME open card.
-        let prompt_2 = DecisionPrompt::CiFailureProposal {
+        // Second evaluation on the SAME (repo, aaa111, {CI gate, macos-1}) in reversed order merges into the SAME card.
+        let prompt_same_set = DecisionPrompt::CiFailureProposal {
+            repo: "ACME/WIDGET".into(),
+            target: CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+            head_sha: Some("AAA111".into()),
+            url: Some("https://github.com/acme/widget/commit/aaa111".into()),
+            failed: vec![
+                CiFailedCheck {
+                    name: "macos-1".into(),
+                    conclusion: Some("cancelled".into()),
+                    url: Some("https://github.com/acme/widget/actions/runs/502/job/11".into()),
+                },
+                CiFailedCheck {
+                    name: "ci gate".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                },
+            ],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+        let payload_same_set = json!({
+            "repo_id": "ghr_1",
+            "run_ids": [502],
+            "infra_reasons": ["job_timeout"],
+            "failed": [
+                {"name": "macos-1", "conclusion": "cancelled", "run_id": 502},
+                {"name": "CI gate", "conclusion": "failure", "run_id": 502}
+            ]
+        });
+        let id2 = store
+            .write(|tx| {
+                open_or_merge_ci_rerun_decision(
+                    tx,
+                    &repo,
+                    &prompt_same_set,
+                    &payload_same_set,
+                    "10,11",
+                )
+            })
+            .unwrap()
+            .expect("merged rerun card");
+        assert_eq!(id2, id1);
+
+        let card = store.decisions().get(&id1).unwrap().expect("card");
+        assert_eq!(card.revision, 2);
+        let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = card.question_template else {
+            panic!("expected CiFailureProposal");
+        };
+        assert_eq!(failed.len(), 2);
+        let draft: Value = serde_json::from_str(&card.draft).unwrap();
+        assert_eq!(draft["run_ids"], json!([501, 502]));
+
+        // Distinct failed job set on the SAME head_sha MUST open a separate card (never conflated).
+        let prompt_diff_set = DecisionPrompt::CiFailureProposal {
             repo: "acme/widget".into(),
             target: CiFailureTarget::Branch {
                 name: "main".into(),
@@ -1985,28 +2379,27 @@ mod tests {
             suggested_action: CiSuggestedAction::RerunFailedJobs,
             configured_goal: None,
         };
-        let payload_2 = json!({
+        let payload_diff_set = json!({
             "repo_id": "ghr_1",
-            "run_ids": [502],
-            "infra_reasons": ["artifact_service_error"],
-            "failed": [{"name": "macos-2", "conclusion": "timed_out", "run_id": 502}]
+            "run_ids": [503],
+            "infra_reasons": ["job_timeout"],
+            "failed": [{"name": "macos-2", "conclusion": "timed_out", "run_id": 503}]
         });
-        let id2 = store
-            .write(|tx| open_or_merge_ci_rerun_decision(tx, &repo, &prompt_2, &payload_2, "10,11"))
+        let id_diff = store
+            .write(|tx| {
+                open_or_merge_ci_rerun_decision(
+                    tx,
+                    &repo,
+                    &prompt_diff_set,
+                    &payload_diff_set,
+                    "20",
+                )
+            })
             .unwrap()
-            .expect("merged rerun card");
-        assert_eq!(id2, id1);
+            .expect("distinct failed-set rerun card");
+        assert_ne!(id_diff, id1);
 
-        let card = store.decisions().get(&id1).unwrap().expect("card");
-        assert_eq!(card.revision, 2);
-        let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = card.question_template else {
-            panic!("expected CiFailureProposal");
-        };
-        assert_eq!(failed.len(), 2);
-        let draft: Value = serde_json::from_str(&card.draft).unwrap();
-        assert_eq!(draft["run_ids"], json!([501, 502]));
-
-        // Rejecting the card suppresses any further rerun card for the exact same SHA.
+        // Rejecting card 1 suppresses ONLY that exact (repo, head_sha, failed_jobs) identity.
         store
             .decisions()
             .resolve(
@@ -2018,10 +2411,16 @@ mod tests {
             .unwrap();
         let id3 = store
             .write(|tx| {
-                open_or_merge_ci_rerun_decision(tx, &repo, &prompt_2, &payload_2, "10,11,12")
+                open_or_merge_ci_rerun_decision(
+                    tx,
+                    &repo,
+                    &prompt_same_set,
+                    &payload_same_set,
+                    "10,11,12",
+                )
             })
             .unwrap();
-        assert_eq!(id3, None, "rejected SHA must stay suppressed");
+        assert_eq!(id3, None, "rejected exact identity must stay suppressed");
     }
 
     #[test]
@@ -2141,6 +2540,18 @@ mod tests {
         );
     }
 
+    fn step_facts(
+        has_steps: bool,
+        has_failed_step: bool,
+        has_cancelled_step: bool,
+    ) -> JobStepFacts {
+        JobStepFacts {
+            has_steps,
+            has_failed_step,
+            has_cancelled_step,
+        }
+    }
+
     #[test]
     fn unacquired_and_cancelled_runs_match_rerun_unacquired_script_contract() {
         // Exact parity with `scripts/rerun-unacquired.py::platform(name, job)`.
@@ -2191,12 +2602,12 @@ mod tests {
             }],
         );
         let mut steps = BTreeMap::new();
-        steps.insert("1".to_owned(), true);
-        steps.insert("2".to_owned(), false);
-        steps.insert("4".to_owned(), true);
+        steps.insert("1".to_owned(), step_facts(true, false, false));
+        steps.insert("2".to_owned(), step_facts(false, false, false));
+        steps.insert("4".to_owned(), step_facts(true, true, false));
         let ctx = RunTriageContext {
             annotations: Some(&anns),
-            job_has_steps: Some(&steps),
+            job_steps: Some(&steps),
             ..Default::default()
         };
 
@@ -2244,12 +2655,12 @@ mod tests {
             SignalCheckOutcome::CancelledOrNeutral
         );
 
-        // 3) Job RAN steps (`job_has_steps == true`) -> NEVER suppressed as unacquired!
+        // 3) Job RAN steps (`has_steps == true`) -> NEVER suppressed as unacquired!
         let mut ran_steps = steps.clone();
-        ran_steps.insert("2".to_owned(), true);
+        ran_steps.insert("2".to_owned(), step_facts(true, true, false));
         let ctx_ran = RunTriageContext {
             annotations: Some(&anns),
-            job_has_steps: Some(&ran_steps),
+            job_steps: Some(&ran_steps),
             ..Default::default()
         };
         assert!(matches!(
@@ -2390,7 +2801,7 @@ mod tests {
         ));
 
         // 6a) Blocker 2 guard: a job that ran steps and was cancelled by GitHub `timeout-minutes`
-        //     (`conclusion = "cancelled"`, `job_has_steps = true`, `"maximum execution time"`
+        //     (`conclusion = "cancelled"`, `has_steps = true`, `"maximum execution time"`
         //     annotation) with `CI gate` failing and `workflow_run.conclusion = "failure"` MUST
         //     NEVER be suppressed as a non-failure!
         let timeout_cancelled = check(
@@ -2411,9 +2822,9 @@ mod tests {
             }],
         );
         let mut timeout_steps = BTreeMap::new();
-        timeout_steps.insert("1".to_owned(), true);
-        timeout_steps.insert("60".to_owned(), true);
-        timeout_steps.insert("4".to_owned(), true);
+        timeout_steps.insert("1".to_owned(), step_facts(true, false, false));
+        timeout_steps.insert("60".to_owned(), step_facts(true, false, true));
+        timeout_steps.insert("4".to_owned(), step_facts(true, true, false));
         let mut live_failed_run = BTreeMap::new();
         live_failed_run.insert(
             500,
@@ -2425,7 +2836,7 @@ mod tests {
         );
         let ctx_timeout = RunTriageContext {
             annotations: Some(&timeout_anns),
-            job_has_steps: Some(&timeout_steps),
+            job_steps: Some(&timeout_steps),
             live_runs: Some(&live_failed_run),
             ..Default::default()
         };
@@ -2452,16 +2863,16 @@ mod tests {
             SignalCheckOutcome::Failed { .. }
         ));
 
-        // 6b) Mixed run: unacquired macOS job (`steps = false`) + step-running timed-out/cancelled
-        //     Linux job (`steps = true`) + `CI gate` failure MUST surface as Failed (matches
+        // 6b) Mixed run: unacquired macOS job (`has_steps = false`) + step-running timed-out/cancelled
+        //     Linux job (`has_steps = true`) + `CI gate` failure MUST surface as Failed (matches
         //     `scripts/rerun-unacquired.py`).
         let mut mixed_anns = anns.clone();
         mixed_anns.extend(timeout_anns);
         let mut mixed_steps = steps.clone();
-        mixed_steps.insert("60".to_owned(), true);
+        mixed_steps.insert("60".to_owned(), step_facts(true, false, true));
         let ctx_mixed = RunTriageContext {
             annotations: Some(&mixed_anns),
-            job_has_steps: Some(&mixed_steps),
+            job_steps: Some(&mixed_steps),
             live_runs: Some(&live_failed_run),
             ..Default::default()
         };
@@ -2487,11 +2898,11 @@ mod tests {
         ));
 
         // 6c) Should-Fix 1 guard: `is_unacquired_job` requires positively observed `steps: []`
-        //     (`Some(false)`) AND `run_id.is_some()`. Missing `/jobs` (`job_has_steps = None`) or
+        //     (`has_steps = false`) AND `run_id.is_some()`. Missing `/jobs` (`job_steps = None`) or
         //     non-Actions check (`run_id = None`) must NOT suppress as unacquired!
         let ctx_no_jobs = RunTriageContext {
             annotations: Some(&anns),
-            job_has_steps: None,
+            job_steps: None,
             ..Default::default()
         };
         assert!(matches!(
@@ -2577,12 +2988,14 @@ mod tests {
                 output_title: None,
                 output_summary: None,
                 annotations: &shutdown_ann,
+                is_aggregator: false,
             },
             CheckEvidence {
                 check: &gate_fail,
                 output_title: None,
                 output_summary: None,
                 annotations: &[],
+                is_aggregator: false,
             },
         ]);
         assert_eq!(classified.category, CiFailureCategory::Infrastructure);
@@ -2622,16 +3035,23 @@ mod tests {
     }
 
     #[test]
-    fn timeout_cancelled_jobs_are_included_in_evidence_and_classified_as_timeout_investigate() {
+    fn timeout_cancelled_jobs_classify_as_infrastructure_rerun_while_manual_cancel_suppresses() {
         let mut req = BTreeSet::new();
         req.insert("CI gate".to_owned());
 
         let web_ok = check("web", "1", "completed", Some("success"), Some(881));
         let timed_out_job = check(
-            "rust-test (ubuntu-22.04, 4/4)",
+            "rust-build (macos-15)",
             "143716803912",
             "completed",
             Some("cancelled"),
+            Some(881),
+        );
+        let starved_platform = check(
+            "rust (macos-15)",
+            "143740000001",
+            "completed",
+            Some("failure"),
             Some(881),
         );
         let gate_fail = check(
@@ -2646,7 +3066,7 @@ mod tests {
             path: ".github".into(),
             annotation_level: "failure".into(),
             title: String::new(),
-            message: "The job has exceeded the maximum execution time of 45m0s".into(),
+            message: "The job has exceeded the maximum execution time of 1h0m0s".into(),
         }];
         let gate_ann = vec![CheckAnnotation {
             path: ".github".into(),
@@ -2659,9 +3079,13 @@ mod tests {
         anns.insert(gate_fail.ext_id.clone(), gate_ann.clone());
 
         let mut steps = BTreeMap::new();
-        steps.insert(web_ok.ext_id.clone(), true);
-        steps.insert(timed_out_job.ext_id.clone(), true);
-        steps.insert(gate_fail.ext_id.clone(), true);
+        steps.insert(web_ok.ext_id.clone(), step_facts(true, false, false));
+        steps.insert(timed_out_job.ext_id.clone(), step_facts(true, false, true));
+        steps.insert(
+            starved_platform.ext_id.clone(),
+            step_facts(true, true, false),
+        );
+        steps.insert(gate_fail.ext_id.clone(), step_facts(true, true, false));
 
         let mut live_failed = BTreeMap::new();
         live_failed.insert(
@@ -2675,27 +3099,41 @@ mod tests {
         let mut run_jobs = BTreeMap::new();
         run_jobs.insert(
             881,
-            vec![web_ok.clone(), timed_out_job.clone(), gate_fail.clone()],
+            vec![
+                web_ok.clone(),
+                timed_out_job.clone(),
+                starved_platform.clone(),
+                gate_fail.clone(),
+            ],
         );
 
         let ctx = RunTriageContext {
             annotations: Some(&anns),
-            job_has_steps: Some(&steps),
+            job_steps: Some(&steps),
             live_runs: Some(&live_failed),
             run_jobs: Some(&run_jobs),
             ..Default::default()
         };
 
-        // 1) #881 exact scenario: `rust-test (ubuntu-22.04, 4/4)` (cancelled at 45m0s) + `CI gate`
-        //    (failure) -> both are in `failing` in canonical `(kind, name)` order, classified as Timeout + Investigate!
-        let rows = [web_ok.clone(), timed_out_job.clone(), gate_fail.clone()];
+        // 1) #962 exact scenario: `rust-build (macos-15)` (cancelled at 60m timeout) + `rust (macos-15)`
+        //    + `CI gate` (`failure`) -> all failing/timeout-cancelled jobs appear in `failing` and
+        //    classify as `Infrastructure` + `RerunFailedJobs` (`InfraReason::JobTimeout`).
+        let rows = [
+            web_ok.clone(),
+            timed_out_job.clone(),
+            starved_platform.clone(),
+            gate_fail.clone(),
+        ];
         let SignalCheckOutcome::Failed { failing } =
             evaluate_checks_for_signal_with_context(&rows, Some(&req), Some(&ctx))
         else {
-            panic!("expected Failed outcome for #881 timeout-minutes run");
+            panic!("expected Failed outcome for #962 timeout-minutes run");
         };
         let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]);
+        assert_eq!(
+            names,
+            vec!["CI gate", "rust (macos-15)", "rust-build (macos-15)"]
+        );
 
         let evidence: Vec<CheckEvidence<'_>> = failing
             .iter()
@@ -2704,15 +3142,19 @@ mod tests {
                 output_title: None,
                 output_summary: None,
                 annotations: anns.get(&c.ext_id).map(Vec::as_slice).unwrap_or(&[]),
+                is_aggregator: false,
             })
             .collect();
         let classified = classify_ci_failure(&evidence);
-        assert_eq!(classified.category, CiFailureCategory::Timeout);
-        assert_eq!(classified.suggested_action, CiSuggestedAction::Investigate);
-        assert!(classified.infra_reasons.is_empty());
+        assert_eq!(classified.category, CiFailureCategory::Infrastructure);
+        assert_eq!(
+            classified.suggested_action,
+            CiSuggestedAction::RerunFailedJobs
+        );
+        assert_eq!(classified.infra_reasons, vec![InfraReason::JobTimeout]);
 
         // 2) Out-of-order `check_run` for `CI gate` ONLY in stored rows while `ctx.run_jobs` has
-        //    the timed-out sibling -> STILL surfaces both `CI gate` and `rust-test (ubuntu-22.04, 4/4)`!
+        //    the timed-out sibling -> surfaces upstream timeout job alongside aggregators!
         let gate_only = [gate_fail.clone()];
         let SignalCheckOutcome::Failed { failing: ooo } =
             evaluate_checks_for_signal_with_context(&gate_only, Some(&req), Some(&ctx))
@@ -2720,10 +3162,59 @@ mod tests {
             panic!("expected Failed for out-of-order CI gate check_run");
         };
         let ooo_names: Vec<&str> = ooo.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(ooo_names, vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]);
+        assert_eq!(
+            ooo_names,
+            vec!["CI gate", "rust (macos-15)", "rust-build (macos-15)"]
+        );
 
-        // 3) Workflow WITHOUT `CI gate` where `rust-test` hit `timeout-minutes` and GitHub marked
-        //    `workflow_run.conclusion = "cancelled"` -> still surfaces Timeout + Investigate!
+        // 2b) Out-of-order `CI gate` ONLY when upstream failed with a real code error -> `failed`
+        //     MUST include the upstream failing job (`rust-test`), never just `CI gate`!
+        let code_upstream = check(
+            "rust-test",
+            "143716809999",
+            "completed",
+            Some("failure"),
+            Some(882),
+        );
+        let gate_882 = check(
+            "CI gate",
+            "143748859999",
+            "completed",
+            Some("failure"),
+            Some(882),
+        );
+        let mut live_882 = BTreeMap::new();
+        live_882.insert(
+            882,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(1),
+            },
+        );
+        let mut run_jobs_882 = BTreeMap::new();
+        run_jobs_882.insert(
+            882,
+            vec![web_ok.clone(), code_upstream.clone(), gate_882.clone()],
+        );
+        let ctx_882 = RunTriageContext {
+            live_runs: Some(&live_882),
+            run_jobs: Some(&run_jobs_882),
+            ..Default::default()
+        };
+        let gate_882_rows = [gate_882];
+        let SignalCheckOutcome::Failed { failing: ooo_code } =
+            evaluate_checks_for_signal_with_context(&gate_882_rows, Some(&req), Some(&ctx_882))
+        else {
+            panic!("expected Failed for out-of-order code-failure CI gate check_run");
+        };
+        assert_eq!(
+            ooo_code.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["CI gate", "rust-test"]
+        );
+
+        // 3) Workflow WITHOUT `CI gate` where `rust-build` hit `timeout-minutes` and GitHub marked
+        //    `workflow_run.conclusion = "cancelled"` -> still surfaces Infrastructure + RerunFailedJobs!
         let mut live_cancelled = BTreeMap::new();
         live_cancelled.insert(
             881,
@@ -2737,7 +3228,7 @@ mod tests {
         run_jobs_no_gate.insert(881, vec![web_ok.clone(), timed_out_job.clone()]);
         let ctx_no_gate = RunTriageContext {
             annotations: Some(&anns),
-            job_has_steps: Some(&steps),
+            job_steps: Some(&steps),
             live_runs: Some(&live_cancelled),
             run_jobs: Some(&run_jobs_no_gate),
             ..Default::default()
@@ -2754,24 +3245,44 @@ mod tests {
                 .iter()
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["rust-test (ubuntu-22.04, 4/4)"]
+            vec!["rust-build (macos-15)"]
         );
 
-        // 4) Manual cancel (`workflow_run.conclusion = "cancelled"`, NO timeout annotation) stays suppressed!
-        let empty_anns: BTreeMap<String, Vec<CheckAnnotation>> = BTreeMap::new();
-        let ctx_manual_cancel = RunTriageContext {
-            annotations: Some(&empty_anns),
-            job_has_steps: Some(&steps),
-            live_runs: Some(&live_cancelled),
-            run_jobs: Some(&run_jobs),
-            ..Default::default()
-        };
-        assert_eq!(
-            evaluate_checks_for_signal_with_context(&rows, Some(&req), Some(&ctx_manual_cancel)),
-            SignalCheckOutcome::CancelledOrNeutral
+        // 4) Manual cancel (`workflow_run.conclusion = "cancelled"` OR `"failure"` when `CI gate` ran
+        //    `if: always()`, upstream job `cancelled` with NO timeout or infra annotation) MUST suppress!
+        let mut manual_anns = BTreeMap::new();
+        manual_anns.insert(
+            timed_out_job.ext_id.clone(),
+            vec![CheckAnnotation {
+                path: ".github".into(),
+                annotation_level: "failure".into(),
+                title: String::new(),
+                message: "The run was canceled by @maintainer.".into(),
+            }],
         );
+        for (label, live_map) in [
+            ("run=cancelled", &live_cancelled),
+            ("run=failure(gate)", &live_failed),
+        ] {
+            let ctx_manual_cancel = RunTriageContext {
+                annotations: Some(&manual_anns),
+                job_steps: Some(&steps),
+                live_runs: Some(live_map),
+                run_jobs: Some(&run_jobs),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_checks_for_signal_with_context(
+                    &rows,
+                    Some(&req),
+                    Some(&ctx_manual_cancel)
+                ),
+                SignalCheckOutcome::CancelledOrNeutral,
+                "manual cancel must suppress proposal when {label}"
+            );
+        }
 
-        // 5) Source-file failure annotation containing the timeout phrase is NOT misclassified as Timeout!
+        // 5) Source-file failure annotation containing the timeout phrase is NOT misclassified!
         let code_row = check("unit-test", "99", "completed", Some("failure"), Some(881));
         let code_ann = [CheckAnnotation {
             path: "src/ci_triage.rs".into(),
@@ -2784,6 +3295,7 @@ mod tests {
             output_title: None,
             output_summary: None,
             annotations: &code_ann,
+            is_aggregator: false,
         }]);
         assert_eq!(code_cls.category, CiFailureCategory::CodeFailure);
         assert_eq!(code_cls.suggested_action, CiSuggestedAction::FixCode);
@@ -2795,35 +3307,537 @@ mod tests {
                 output_title: None,
                 output_summary: None,
                 annotations: &code_ann,
+                is_aggregator: false,
             },
             CheckEvidence {
                 check: &timed_out_job,
                 output_title: None,
                 output_summary: None,
                 annotations: &timeout_ann,
+                is_aggregator: false,
             },
             CheckEvidence {
                 check: &gate_fail,
                 output_title: None,
                 output_summary: None,
                 annotations: &gate_ann,
+                is_aggregator: false,
             },
         ]);
         assert_eq!(mixed_cls.category, CiFailureCategory::CodeFailure);
         assert_eq!(mixed_cls.suggested_action, CiSuggestedAction::FixCode);
 
-        // 7) Explicit `conclusion = "timed_out"` also classifies as Timeout + Investigate!
+        // 7) Explicit `conclusion = "timed_out"` also classifies as Infrastructure + RerunFailedJobs!
         let explicit_timeout = check("e2e", "100", "completed", Some("timed_out"), Some(881));
         let explicit_cls = classify_ci_failure(&[CheckEvidence {
             check: &explicit_timeout,
             output_title: None,
             output_summary: None,
             annotations: &[],
+            is_aggregator: false,
         }]);
-        assert_eq!(explicit_cls.category, CiFailureCategory::Timeout);
+        assert_eq!(explicit_cls.category, CiFailureCategory::Infrastructure);
         assert_eq!(
             explicit_cls.suggested_action,
-            CiSuggestedAction::Investigate
+            CiSuggestedAction::RerunFailedJobs
         );
+        assert_eq!(explicit_cls.infra_reasons, vec![InfraReason::JobTimeout]);
+
+        // 8) Job whose step ITSELF had `conclusion == "failure"` is NOT treated as timeout-cancelled
+        //    even if the job ended `cancelled`.
+        let mut failed_step_map = steps.clone();
+        failed_step_map.insert(timed_out_job.ext_id.clone(), step_facts(true, true, true));
+        let ctx_step_failed = RunTriageContext {
+            annotations: Some(&anns),
+            job_steps: Some(&failed_step_map),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+        assert!(!is_timeout_cancelled_job(
+            &timed_out_job,
+            Some(&ctx_step_failed)
+        ));
+    }
+
+    #[test]
+    fn custom_gate_via_needs_and_required_timestamps_handles_timeout_manual_cancel_and_fail_fast() {
+        let mut build = check(
+            "build-macos",
+            "10",
+            "completed",
+            Some("cancelled"),
+            Some(901),
+        );
+        build.started = Some(100);
+        build.completed = Some(3700);
+        let mut gate = check(
+            "All checks passed",
+            "11",
+            "completed",
+            Some("failure"),
+            Some(901),
+        );
+        gate.started = Some(3703);
+        gate.completed = Some(3705);
+
+        let mut timeout_anns = BTreeMap::new();
+        timeout_anns.insert(
+            build.ext_id.clone(),
+            vec![CheckAnnotation {
+                path: ".github".into(),
+                annotation_level: "failure".into(),
+                title: String::new(),
+                message: "The job has exceeded the maximum execution time of 1h0m0s".into(),
+            }],
+        );
+        let mut manual_anns = BTreeMap::new();
+        manual_anns.insert(
+            build.ext_id.clone(),
+            vec![CheckAnnotation {
+                path: ".github".into(),
+                annotation_level: "failure".into(),
+                title: String::new(),
+                message: "The run was canceled by @maintainer.".into(),
+            }],
+        );
+        let mut steps = BTreeMap::new();
+        steps.insert(build.ext_id.clone(), step_facts(true, false, true));
+        steps.insert(gate.ext_id.clone(), step_facts(true, true, false));
+        let mut live_failed = BTreeMap::new();
+        live_failed.insert(
+            901,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(1),
+            },
+        );
+        let mut run_jobs = BTreeMap::new();
+        run_jobs.insert(901, vec![build.clone(), gate.clone()]);
+
+        // 1) Explicit multi-hop `job_needs` graph with a custom gate name `"All checks passed"`.
+        let mut per_run_needs = BTreeMap::new();
+        per_run_needs.insert("build-macos".to_owned(), vec![]);
+        per_run_needs.insert("summary-rust".to_owned(), vec!["build-macos".to_owned()]);
+        per_run_needs.insert(
+            "all checks passed".to_owned(),
+            vec!["summary-rust".to_owned()],
+        );
+        let mut job_needs = BTreeMap::new();
+        job_needs.insert(901, per_run_needs);
+
+        let rows = [build.clone(), gate.clone()];
+        let ctx_needs_timeout = RunTriageContext {
+            annotations: Some(&timeout_anns),
+            job_steps: Some(&steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            job_needs: Some(&job_needs),
+            ..Default::default()
+        };
+        let SignalCheckOutcome::Failed { failing } =
+            evaluate_checks_for_signal_with_context(&rows, None, Some(&ctx_needs_timeout))
+        else {
+            panic!("expected Failed for timeout under custom needs gate");
+        };
+        assert_eq!(
+            failing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["All checks passed", "build-macos"]
+        );
+        let aggs = dependent_aggregator_ext_ids(&failing, None, Some(&ctx_needs_timeout));
+        assert!(aggs.contains(&gate.ext_id));
+        assert!(!aggs.contains(&build.ext_id));
+        let ev: Vec<CheckEvidence<'_>> = failing
+            .iter()
+            .map(|c| CheckEvidence {
+                check: c,
+                output_title: None,
+                output_summary: None,
+                annotations: timeout_anns
+                    .get(&c.ext_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                is_aggregator: aggs.contains(&c.ext_id),
+            })
+            .collect();
+        let cls = classify_ci_failure(&ev);
+        assert_eq!(cls.category, CiFailureCategory::Infrastructure);
+        assert_eq!(cls.suggested_action, CiSuggestedAction::RerunFailedJobs);
+        assert_eq!(cls.infra_reasons, vec![InfraReason::JobTimeout]);
+
+        let ctx_needs_manual = RunTriageContext {
+            annotations: Some(&manual_anns),
+            job_steps: Some(&steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            job_needs: Some(&job_needs),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_for_signal_with_context(&rows, None, Some(&ctx_needs_manual)),
+            SignalCheckOutcome::CancelledOrNeutral,
+            "manual cancel must suppress when custom gate needs upstream cancelled job"
+        );
+
+        // 2) Repository-declared `required_contexts` without `job_needs`, using execution timestamps.
+        let mut req = BTreeSet::new();
+        req.insert("All checks passed".to_owned());
+        let ctx_req_timeout = RunTriageContext {
+            annotations: Some(&timeout_anns),
+            job_steps: Some(&steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+        let SignalCheckOutcome::Failed { failing: req_fail } =
+            evaluate_checks_for_signal_with_context(&rows, Some(&req), Some(&ctx_req_timeout))
+        else {
+            panic!("expected Failed for timeout under required_contexts gate");
+        };
+        let req_aggs = dependent_aggregator_ext_ids(&req_fail, Some(&req), Some(&ctx_req_timeout));
+        let req_ev: Vec<CheckEvidence<'_>> = req_fail
+            .iter()
+            .map(|c| CheckEvidence {
+                check: c,
+                output_title: None,
+                output_summary: None,
+                annotations: timeout_anns
+                    .get(&c.ext_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                is_aggregator: req_aggs.contains(&c.ext_id),
+            })
+            .collect();
+        let req_cls = classify_ci_failure(&req_ev);
+        assert_eq!(req_cls.category, CiFailureCategory::Infrastructure);
+        assert_eq!(req_cls.suggested_action, CiSuggestedAction::RerunFailedJobs);
+        assert_eq!(req_cls.infra_reasons, vec![InfraReason::JobTimeout]);
+
+        let ctx_req_manual = RunTriageContext {
+            annotations: Some(&manual_anns),
+            job_steps: Some(&steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_for_signal_with_context(&rows, Some(&req), Some(&ctx_req_manual)),
+            SignalCheckOutcome::CancelledOrNeutral,
+            "manual cancel must suppress when required gate started after upstream cancelled job"
+        );
+
+        // 3) Negative guard: parallel `fail-fast` peer (`lint` cancelled after starting alongside
+        //    required `unit-tests` which failed) MUST NOT be suppressed or marked aggregator!
+        let mut unit_tests = check("unit-tests", "20", "completed", Some("failure"), Some(902));
+        unit_tests.started = Some(100);
+        unit_tests.completed = Some(200);
+        let mut parallel_lint = check("lint", "21", "completed", Some("cancelled"), Some(902));
+        parallel_lint.started = Some(100);
+        parallel_lint.completed = Some(201);
+        let mut peer_req = BTreeSet::new();
+        peer_req.insert("unit-tests".to_owned());
+        let mut peer_steps = BTreeMap::new();
+        peer_steps.insert("20".to_owned(), step_facts(true, true, false));
+        peer_steps.insert("21".to_owned(), step_facts(true, false, true));
+        let mut peer_live = BTreeMap::new();
+        peer_live.insert(
+            902,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(1),
+            },
+        );
+        let mut peer_jobs = BTreeMap::new();
+        peer_jobs.insert(902, vec![unit_tests.clone(), parallel_lint.clone()]);
+        let ctx_peer = RunTriageContext {
+            job_steps: Some(&peer_steps),
+            live_runs: Some(&peer_live),
+            run_jobs: Some(&peer_jobs),
+            ..Default::default()
+        };
+        let peer_rows = [unit_tests.clone(), parallel_lint];
+        let SignalCheckOutcome::Failed {
+            failing: peer_failing,
+        } = evaluate_checks_for_signal_with_context(&peer_rows, Some(&peer_req), Some(&ctx_peer))
+        else {
+            panic!("parallel fail-fast peer must NOT suppress real failing required check");
+        };
+        let peer_aggs =
+            dependent_aggregator_ext_ids(&peer_failing, Some(&peer_req), Some(&ctx_peer));
+        assert!(peer_aggs.is_empty(), "{peer_aggs:?}");
+        let peer_ev: Vec<CheckEvidence<'_>> = peer_failing
+            .iter()
+            .map(|c| CheckEvidence {
+                check: c,
+                output_title: None,
+                output_summary: None,
+                annotations: &[],
+                is_aggregator: peer_aggs.contains(&c.ext_id),
+            })
+            .collect();
+        let peer_cls = classify_ci_failure(&peer_ev);
+        assert_eq!(peer_cls.category, CiFailureCategory::Unknown);
+        assert_eq!(peer_cls.suggested_action, CiSuggestedAction::FixCode);
+    }
+
+    #[test]
+    fn infra_cancelled_upstream_and_failed_step_cancelled_upstream_surface_real_jobs() {
+        let mut req = BTreeSet::new();
+        req.insert("CI gate".to_owned());
+
+        // 1) Upstream job ended `cancelled` with `RunnerShutdown` + failing `CI gate` ->
+        //    must surface BOTH jobs and classify as Infrastructure + RerunFailedJobs!
+        let upstream_shutdown = check(
+            "rust-build (macos-15)",
+            "50",
+            "completed",
+            Some("cancelled"),
+            Some(950),
+        );
+        let gate = check("CI gate", "51", "completed", Some("failure"), Some(950));
+        let mut shutdown_anns = BTreeMap::new();
+        shutdown_anns.insert(
+            upstream_shutdown.ext_id.clone(),
+            vec![CheckAnnotation {
+                path: ".github".into(),
+                annotation_level: "failure".into(),
+                title: String::new(),
+                message: "The runner has received a shutdown signal.".into(),
+            }],
+        );
+        let mut steps = BTreeMap::new();
+        steps.insert(
+            upstream_shutdown.ext_id.clone(),
+            step_facts(true, false, true),
+        );
+        steps.insert(gate.ext_id.clone(), step_facts(true, true, false));
+        let mut live_failed = BTreeMap::new();
+        live_failed.insert(
+            950,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(1),
+            },
+        );
+        let mut run_jobs = BTreeMap::new();
+        run_jobs.insert(950, vec![upstream_shutdown.clone(), gate.clone()]);
+        let ctx_shutdown = RunTriageContext {
+            annotations: Some(&shutdown_anns),
+            job_steps: Some(&steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+        let gate_rows = [gate];
+        let SignalCheckOutcome::Failed { failing } =
+            evaluate_checks_for_signal_with_context(&gate_rows, Some(&req), Some(&ctx_shutdown))
+        else {
+            panic!("expected Failed for infra-cancelled upstream job");
+        };
+        assert_eq!(
+            failing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["CI gate", "rust-build (macos-15)"]
+        );
+        let aggs = dependent_aggregator_ext_ids(&failing, Some(&req), Some(&ctx_shutdown));
+        let ev: Vec<CheckEvidence<'_>> = failing
+            .iter()
+            .map(|c| CheckEvidence {
+                check: c,
+                output_title: None,
+                output_summary: None,
+                annotations: shutdown_anns
+                    .get(&c.ext_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                is_aggregator: aggs.contains(&c.ext_id),
+            })
+            .collect();
+        let cls = classify_ci_failure(&ev);
+        assert_eq!(cls.category, CiFailureCategory::Infrastructure);
+        assert_eq!(cls.suggested_action, CiSuggestedAction::RerunFailedJobs);
+        assert_eq!(cls.infra_reasons, vec![InfraReason::RunnerShutdown]);
+
+        // 2) Upstream job ended `cancelled` AFTER a step failed (`has_failed_step == true`) while
+        //    `workflow_run.conclusion == "failure"` -> MUST NOT suppress as manual cancel, and MUST
+        //    surface upstream job in `failed`!
+        let mut failed_step_steps = steps.clone();
+        failed_step_steps.insert(
+            upstream_shutdown.ext_id.clone(),
+            step_facts(true, true, true),
+        );
+        let empty_anns = BTreeMap::new();
+        let ctx_failed_step = RunTriageContext {
+            annotations: Some(&empty_anns),
+            job_steps: Some(&failed_step_steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+        let SignalCheckOutcome::Failed {
+            failing: fs_failing,
+        } = evaluate_checks_for_signal_with_context(&gate_rows, Some(&req), Some(&ctx_failed_step))
+        else {
+            panic!(
+                "cancelled upstream job with failed step must NOT be suppressed as manual cancel"
+            );
+        };
+        assert_eq!(
+            fs_failing
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["CI gate", "rust-build (macos-15)"]
+        );
+    }
+
+    #[test]
+    fn concurrent_rerun_decision_dedupes_atomically_and_distinguishes_job_sets() {
+        use std::sync::Barrier;
+
+        let (_dir, store) = temp_store();
+        let repo = sample_repo();
+        let sha = "7777888899990000111122223333444455556666";
+
+        let prompt_a = DecisionPrompt::CiFailureProposal {
+            repo: "Infranite/steve".into(),
+            target: CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+            head_sha: Some(sha.into()),
+            url: None,
+            failed: vec![
+                CiFailedCheck {
+                    name: "CI gate".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                },
+                CiFailedCheck {
+                    name: "rust-build (macos-15)".into(),
+                    conclusion: Some("cancelled".into()),
+                    url: None,
+                },
+            ],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+        let payload_a = json!({
+            "repo_id": "ghr_1",
+            "run_ids": [501],
+            "infra_reasons": ["job_timeout"],
+            "failed": [
+                {"name": "CI gate", "conclusion": "failure", "run_id": 501},
+                {"name": "rust-build (macos-15)", "conclusion": "cancelled", "run_id": 501}
+            ]
+        });
+
+        let prompt_b = DecisionPrompt::CiFailureProposal {
+            repo: "infranite/steve".into(),
+            target: CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+            head_sha: Some(sha.to_ascii_uppercase()),
+            url: None,
+            failed: vec![
+                CiFailedCheck {
+                    name: "rust-build (macos-15)".into(),
+                    conclusion: Some("cancelled".into()),
+                    url: None,
+                },
+                CiFailedCheck {
+                    name: "ci gate".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                },
+            ],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+        let payload_b = json!({
+            "repo_id": "ghr_1",
+            "run_ids": [502],
+            "infra_reasons": ["job_timeout"],
+            "failed": [
+                {"name": "rust-build (macos-15)", "conclusion": "cancelled", "run_id": 502},
+                {"name": "CI gate", "conclusion": "failure", "run_id": 502}
+            ]
+        });
+
+        let barrier = Barrier::new(2);
+        let (id_a, id_b) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                barrier.wait();
+                store
+                    .write(|tx| {
+                        open_or_merge_ci_rerun_decision(tx, &repo, &prompt_a, &payload_a, "10,11")
+                    })
+                    .unwrap()
+                    .expect("card a")
+            });
+            let h2 = s.spawn(|| {
+                barrier.wait();
+                store
+                    .write(|tx| {
+                        open_or_merge_ci_rerun_decision(tx, &repo, &prompt_b, &payload_b, "12,13")
+                    })
+                    .unwrap()
+                    .expect("card b")
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(
+            id_a, id_b,
+            "concurrent rerun proposals must dedupe atomically"
+        );
+
+        let open = store.decisions().open("default").unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].revision, 2);
+
+        // Distinct failed job set on the exact same SHA opens a separate card.
+        let prompt_diff = DecisionPrompt::CiFailureProposal {
+            repo: "Infranite/steve".into(),
+            target: CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+            head_sha: Some(sha.into()),
+            url: None,
+            failed: vec![
+                CiFailedCheck {
+                    name: "CI gate".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                },
+                CiFailedCheck {
+                    name: "rust-test (macos-15, 1/1)".into(),
+                    conclusion: Some("cancelled".into()),
+                    url: None,
+                },
+            ],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+        let payload_diff = json!({
+            "repo_id": "ghr_1",
+            "run_ids": [503],
+            "infra_reasons": ["job_timeout"],
+            "failed": [
+                {"name": "CI gate", "conclusion": "failure", "run_id": 503},
+                {"name": "rust-test (macos-15, 1/1)", "conclusion": "cancelled", "run_id": 503}
+            ]
+        });
+        let id_diff = store
+            .write(|tx| {
+                open_or_merge_ci_rerun_decision(tx, &repo, &prompt_diff, &payload_diff, "14")
+            })
+            .unwrap()
+            .expect("distinct job set card");
+        assert_ne!(id_diff, id_a);
+        assert_eq!(store.decisions().open("default").unwrap().len(), 2);
     }
 }
