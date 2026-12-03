@@ -4,6 +4,9 @@
     python3 scripts/nextest-partitions.py full.json shard-1.json shard-2.json ... \
         --junit junit-1.xml --junit junit-2.xml ...
     python3 scripts/nextest-partitions.py full.json full.json --junit junit.xml
+    python3 scripts/nextest-partitions.py --summarize-full full.json [--github-output "$GITHUB_OUTPUT"]
+    python3 scripts/nextest-partitions.py --check-shard list.json \
+        --expected-binaries B --expected-total T --expected-selected S --shards N [--junit junit.xml]
 
 CI builds each platform's suite once (`rust-build-*`, `cargo nextest archive`) and shards
 archive execution across `rust-test-*` runners: the full list comes from `rust-build-*`'s
@@ -25,9 +28,17 @@ is duplicated here: nextest remains the authority for assigning tests to partiti
 import argparse
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
+
+# Nextest hash partitioning across N shards assigns ~T/N tests per shard (binomial std-dev
+# sqrt(T * (N - 1)) / N; e.g. for T=5721, N=4 the mean is ~1,430 and std-dev is ~33, so 50%
+# of the per-shard mean is >21 sigma below normal). Any shard selecting fewer than half the
+# per-shard mean indicates broken binary enumeration or misconfigured filtering and must fail
+# immediately instead of reporting a false green.
+MIN_SHARD_SHARE_RATIO = 0.5
 
 
 class Invalid(ValueError):
@@ -106,6 +117,94 @@ def verify_junit(path, expected):
                       f"missing={len(expected - seen)}; extra={len(seen - expected)}")
 
 
+def min_expected_shard_tests(expected_selected, shard_count):
+    """Return the minimum selected/executed test count a healthy shard must cover."""
+    if type(expected_selected) is not int or expected_selected < 1:
+        raise Invalid(f"expected_selected must be a positive integer (got {expected_selected!r})")
+    if type(shard_count) is not int or shard_count < 1:
+        raise Invalid(f"shard_count must be a positive integer (got {shard_count!r})")
+    if shard_count == 1:
+        return expected_selected
+    return max(1, math.floor((expected_selected / shard_count) * MIN_SHARD_SHARE_RATIO))
+
+
+def summarize_full(full_path):
+    """Validate `full.json` from `rust-build-*` and return its exact inventory counts."""
+    suites, cases, expected = read(full_path, full=True)
+    if not expected:
+        raise Invalid("the full list selects no tests")
+    return dict(
+        binaries=len(suites),
+        total=len(cases),
+        ignored=len(cases) - len(expected),
+        selected=len(expected),
+    )
+
+
+def write_github_output(output_path, summary):
+    with Path(output_path).open("a", encoding="utf-8") as handle:
+        handle.write(f"binaries={summary['binaries']}\n")
+        handle.write(f"total_tests={summary['total']}\n")
+        handle.write(f"selected_tests={summary['selected']}\n")
+
+
+def verify_shard(
+    shard_path,
+    *,
+    expected_total,
+    expected_selected,
+    shard_count,
+    expected_binaries=None,
+    junit_path=None,
+):
+    """Fail closed inside a single shard if its inventory or executed count drops below expectations."""
+    if type(expected_total) is not int or expected_total < 1:
+        raise Invalid(f"expected_total must be a positive integer (got {expected_total!r})")
+    if expected_binaries is not None and (type(expected_binaries) is not int or expected_binaries < 1):
+        raise Invalid(f"expected_binaries must be a positive integer (got {expected_binaries!r})")
+    min_expected = min_expected_shard_tests(expected_selected, shard_count)
+    if expected_selected > expected_total:
+        raise Invalid(
+            f"expected_selected ({expected_selected}) cannot exceed expected_total ({expected_total})"
+        )
+
+    shard_suites, shard_cases, selected = read(shard_path)
+    if expected_binaries is not None and len(shard_suites) != expected_binaries:
+        raise Invalid(
+            f"{shard_path}: binary count mismatch (got {len(shard_suites)}, expected {expected_binaries})"
+        )
+    if len(shard_cases) != expected_total:
+        raise Invalid(
+            f"{shard_path}: full test inventory mismatch "
+            f"(got {len(shard_cases)} tests, expected {expected_total} from rust-build)"
+        )
+    if len(selected) < min_expected:
+        raise Invalid(
+            f"{shard_path}: shard selected only {len(selected)} tests, below minimum {min_expected} "
+            f"(expected_selected={expected_selected}, shards={shard_count}, "
+            f"min_ratio={MIN_SHARD_SHARE_RATIO})"
+        )
+    if len(selected) > expected_selected:
+        raise Invalid(
+            f"{shard_path}: shard selected {len(selected)} tests, exceeding expected_selected={expected_selected}"
+        )
+
+    result = dict(
+        binaries=len(shard_suites),
+        total=len(shard_cases),
+        selected=len(selected),
+        min_expected=min_expected,
+        expected_total=expected_total,
+        expected_selected=expected_selected,
+        shards=shard_count,
+    )
+    if junit_path is not None:
+        verify_junit(junit_path, selected)
+        result["executed"] = len(selected)
+        result["execution"] = "all-selected-passed-first-try"
+    return result
+
+
 def verify(full_path, shard_paths, junit_paths=None):
     if not shard_paths:
         raise Invalid("provide at least one shard list")
@@ -139,12 +238,47 @@ def verify(full_path, shard_paths, junit_paths=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("full")
-    parser.add_argument("shards", nargs="+")
-    parser.add_argument("--junit", action="append", help="one actual report per shard, in shard order")
+    parser.add_argument("paths", nargs="*", help="full.json followed by shard-1.json shard-2.json ...")
+    parser.add_argument("--junit", action="append", help="JUnit report(s): one per shard in shard order")
+    parser.add_argument("--summarize-full", metavar="FULL_JSON",
+                        help="summarize full.json from rust-build and optionally emit GITHUB_OUTPUT lines")
+    parser.add_argument("--github-output", metavar="PATH",
+                        help="append binaries/total_tests/selected_tests outputs (used with --summarize-full)")
+    parser.add_argument("--check-shard", metavar="SHARD_JSON",
+                        help="validate a single shard's list.json (and optional --junit) against rust-build counts")
+    parser.add_argument("--expected-binaries", type=int, help="expected binary suite count from rust-build")
+    parser.add_argument("--expected-total", type=int, help="expected total test count from rust-build")
+    parser.add_argument("--expected-selected", type=int, help="expected selected (non-ignored) test count")
+    parser.add_argument("--shards", type=int, help="total shard count for this platform")
     args = parser.parse_args(argv)
     try:
-        result = verify(args.full, args.shards, args.junit)
+        if args.summarize_full and args.check_shard:
+            raise Invalid("--summarize-full and --check-shard are mutually exclusive")
+        if args.summarize_full:
+            if args.paths or args.junit:
+                raise Invalid("--summarize-full does not accept positional paths or --junit")
+            result = summarize_full(args.summarize_full)
+            if args.github_output:
+                write_github_output(args.github_output, result)
+        elif args.check_shard:
+            if args.paths:
+                raise Invalid("--check-shard does not accept positional paths")
+            if args.expected_total is None or args.expected_selected is None or args.shards is None:
+                raise Invalid("--check-shard requires --expected-total, --expected-selected, and --shards")
+            if args.junit and len(args.junit) != 1:
+                raise Invalid("--check-shard accepts at most one --junit report")
+            result = verify_shard(
+                args.check_shard,
+                expected_binaries=args.expected_binaries,
+                expected_total=args.expected_total,
+                expected_selected=args.expected_selected,
+                shard_count=args.shards,
+                junit_path=args.junit[0] if args.junit else None,
+            )
+        else:
+            if len(args.paths) < 2:
+                raise Invalid("provide full.json followed by at least one shard list")
+            result = verify(args.paths[0], args.paths[1:], args.junit)
     except (OSError, ValueError, ET.ParseError) as error:
         print(f"nextest partition validation failed: {error}", file=sys.stderr)
         return 1

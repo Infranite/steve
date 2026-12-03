@@ -12,7 +12,9 @@ import xml.etree.ElementTree as ET
 
 SCRIPT = Path(__file__).with_name("nextest-partitions.py")
 spec = importlib.util.spec_from_file_location("partitions", SCRIPT)
+assert spec is not None and spec.loader is not None
 partitions = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = partitions
 spec.loader.exec_module(partitions)
 
 
@@ -187,6 +189,160 @@ class Tests(unittest.TestCase):
                 with self.assertRaisesRegex(partitions.Invalid, "first try"):
                     partitions.verify_junit(report, {key})
 
+    def test_min_expected_shard_tests_scales_deterministically(self):
+        self.assertEqual(partitions.min_expected_shard_tests(5721, 1), 5721)
+        self.assertEqual(partitions.min_expected_shard_tests(5721, 2), 1430)
+        self.assertEqual(partitions.min_expected_shard_tests(5721, 4), 715)
+        self.assertEqual(partitions.min_expected_shard_tests(20, 4), 2)
+        for bad_args in [(0, 4), (-1, 4), (10, 0), (10, -2)]:
+            with self.subTest(bad_args=bad_args), self.assertRaises(partitions.Invalid):
+                partitions.min_expected_shard_tests(*bad_args)
+
+    def test_summarize_full_writes_github_outputs(self):
+        full = self.files()[0]
+        gh_out = Path(self.temp.name) / "github_output.txt"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--summarize-full", str(full), "--github-output", str(gh_out)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            dict(binaries=3, total=3, ignored=1, selected=2),
+        )
+        self.assertEqual(
+            gh_out.read_text(encoding="utf-8").splitlines(),
+            ["binaries=3", "total_tests=3", "selected_tests=2"],
+        )
+
+    def test_verify_shard_checks_inventory_share_floor_and_junit(self):
+        # Build a 20-test suite across 2 shards (mean 10/shard, floor = floor(10 * 0.5) = 5).
+        def build_shard_list(selected_count, *, total_cases=20, include_empty_bin=True):
+            suites = {
+                "pkg::main": {
+                    "binary-id": "pkg::main",
+                    "status": "listed",
+                    "package-name": "pkg",
+                    "binary-name": "main",
+                    "kind": "test",
+                    "build-platform": "target",
+                    "testcases": {
+                        f"t{i}": case(selected=(i < selected_count)) for i in range(total_cases)
+                    },
+                },
+            }
+            if include_empty_bin:
+                suites["pkg::empty"] = {
+                    "binary-id": "pkg::empty",
+                    "status": "listed",
+                    "package-name": "pkg",
+                    "binary-name": "empty",
+                    "kind": "test",
+                    "build-platform": "target",
+                    "testcases": {},
+                }
+            return {"test-count": total_cases, "rust-suites": suites}
+
+        shard_path = Path(self.temp.name) / "shard.json"
+        # Healthy shard (10 selected >= 5 min floor) passes both listing-only and JUnit verification.
+        shard_path.write_text(json.dumps(build_shard_list(10)), encoding="utf-8")
+        selected_keys = [("pkg::main", f"t{i}") for i in range(10)]
+        junit_ok = self.report(10, selected_keys)
+        res = partitions.verify_shard(
+            shard_path,
+            expected_binaries=2,
+            expected_total=20,
+            expected_selected=20,
+            shard_count=2,
+            junit_path=junit_ok,
+        )
+        self.assertEqual(res["selected"], 10)
+        self.assertEqual(res["min_expected"], 5)
+        self.assertEqual(res["executed"], 10)
+        self.assertEqual(res["execution"], "all-selected-passed-first-try")
+
+        # Shard selecting 4 tests (< 5 min floor) fails closed immediately.
+        shard_path.write_text(json.dumps(build_shard_list(4)), encoding="utf-8")
+        with self.assertRaisesRegex(partitions.Invalid, r"selected only 4 tests, below minimum 5"):
+            partitions.verify_shard(
+                shard_path, expected_binaries=2, expected_total=20, expected_selected=20, shard_count=2
+            )
+
+        # Missing even 1 test from full inventory (19 vs 20) fails closed even if 10 tests selected.
+        shard_path.write_text(json.dumps(build_shard_list(10, total_cases=19)), encoding="utf-8")
+        with self.assertRaisesRegex(partitions.Invalid, r"full test inventory mismatch.*19.*20"):
+            partitions.verify_shard(
+                shard_path, expected_binaries=2, expected_total=20, expected_selected=20, shard_count=2
+            )
+
+        # Missing binary (1 vs 2) fails closed.
+        shard_path.write_text(json.dumps(build_shard_list(10, include_empty_bin=False)), encoding="utf-8")
+        with self.assertRaisesRegex(partitions.Invalid, r"binary count mismatch.*1.*2"):
+            partitions.verify_shard(
+                shard_path, expected_binaries=2, expected_total=20, expected_selected=20, shard_count=2
+            )
+
+        # JUnit executing fewer tests than selected fails closed (blocks false-green executions).
+        shard_path.write_text(json.dumps(build_shard_list(10)), encoding="utf-8")
+        junit_short = self.report(11, selected_keys[:3])
+        with self.assertRaisesRegex(partitions.Invalid, r"differs from selection"):
+            partitions.verify_shard(
+                shard_path,
+                expected_binaries=2,
+                expected_total=20,
+                expected_selected=20,
+                shard_count=2,
+                junit_path=junit_short,
+            )
+
+        # CLI `--check-shard` exit codes propagate cleanly.
+        cli_ok = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--check-shard",
+                str(shard_path),
+                "--expected-binaries",
+                "2",
+                "--expected-total",
+                "20",
+                "--expected-selected",
+                "20",
+                "--shards",
+                "2",
+                "--junit",
+                str(junit_ok),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
+        self.assertEqual(json.loads(cli_ok.stdout)["executed"], 10)
+
+        cli_bad = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--check-shard",
+                str(shard_path),
+                "--expected-binaries",
+                "2",
+                "--expected-total",
+                "20",
+                "--expected-selected",
+                "20",
+                "--shards",
+                "2",
+                "--junit",
+                str(junit_short),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(cli_bad.returncode, 0)
+        self.assertIn("differs from selection", cli_bad.stderr)
+
 
 class WorkflowArchiveTests(unittest.TestCase):
     CI_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
@@ -258,6 +414,12 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn("--archive-file rust-test-archive.tar.zst", body)
             self.assertIn("python3 scripts/slim-nextest-archive.py repack rust-test-archive.tar.zst", body)
             self.assertIn("full.json", body)
+            self.assertIn(
+                'python3 scripts/nextest-partitions.py --summarize-full ci-build-artifacts/full.json --github-output "$GITHUB_OUTPUT"',
+                body,
+            )
+            for output_key in ("binaries", "total_tests", "selected_tests"):
+                self.assertIn(f"{output_key}: ${{{{ steps.rust-build.outputs.{output_key} }}}}", body)
             self.assertIn("--workspace --doc", body)
             self.assertIn(f"name: rust-archive-{runner}", body)
             self.assertIn("compression-level: 0", body)
@@ -275,7 +437,10 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn(build_job, body)
             self.assertNotIn("--no-run", body)
             self.assertIn("actions: read", body)
-            # Download uses bounded step timeout + independent per-attempt timeout/low-speed retry.
+            self.assertIn(f"EXPECTED_BINARIES: ${{{{ needs.{build_job}.outputs.binaries }}}}", body)
+            self.assertIn(f"EXPECTED_TOTAL_TESTS: ${{{{ needs.{build_job}.outputs.total_tests }}}}", body)
+            self.assertIn(f"EXPECTED_SELECTED_TESTS: ${{{{ needs.{build_job}.outputs.selected_tests }}}}", body)
+            # Download uses bounded step timeout + total-budget resumable retry downloader.
             self.assertRegex(
                 body,
                 rf"(?s)- name: Download compiled Rust test archive\n\s+timeout-minutes:\s*15\b.*"
@@ -297,6 +462,9 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn("--workspace-remap hub-rs", body)
             self.assertIn("mkdir -p hub-rs/target/tmp", body)
             self.assertIn('--partition "$PARTITION"', body)
+            # Per-shard guard runs twice: immediately after `list.json` and again with `--junit` after `Rust tests`.
+            self.assertEqual(body.count("--check-shard ci-artifacts/list.json"), 2)
+            self.assertIn("--junit ci-artifacts/junit.xml", body)
             self.assertIn("GITHUB_TOKEN", body)
             self.assertIn("STEVE_CI_TOOL_CACHE", body)
 

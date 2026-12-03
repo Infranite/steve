@@ -794,6 +794,17 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", rust_build_linux)
         self.assertIn("CARGO_PROFILE_DEV_STRIP: 'symbols'", rust_build_linux)
         self.assertIn("CARGO_PROFILE_TEST_STRIP: 'symbols'", rust_build_linux)
+        for build_job, test_job in (
+            ("rust-build-linux", "rust-test-linux"),
+            ("rust-build-macos", "rust-test-macos"),
+        ):
+            build_body = extract_job_block(self.text, build_job)
+            test_body = extract_job_block(self.text, test_job)
+            self.assertIn("--summarize-full ci-build-artifacts/full.json", build_body)
+            self.assertIn(f"needs.{build_job}.outputs.total_tests", test_body)
+            self.assertIn(f"needs.{build_job}.outputs.selected_tests", test_body)
+            self.assertEqual(test_body.count("--check-shard ci-artifacts/list.json"), 2)
+            self.assertIn("--junit ci-artifacts/junit.xml", test_body)
         for job_name in ("release-check", "postgres-contract"):
             body = extract_job_block(self.text, job_name)
             self.assertIn("toolchain: 1.99.1", body)
