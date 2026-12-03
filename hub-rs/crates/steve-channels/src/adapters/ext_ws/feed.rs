@@ -141,7 +141,7 @@ impl ConnectionHook for ExtWsHook {
 }
 
 impl ExtWsHook {
-    fn name_account(&self, run: &ConnRun, hello: &ChannelHello) {
+    async fn name_account(&self, run: &ConnRun, hello: &ChannelHello) {
         let Some(display) = hello
             .self_principal
             .display_name
@@ -151,21 +151,37 @@ impl ExtWsHook {
         else {
             return;
         };
-        let (ws, conn) = (&run.state.ws, &run.state.id);
+        let ws = run.state.ws.clone();
+        let conn = run.state.id.clone();
+        let conn_for_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
             name: Some(display.to_owned()),
             ..Default::default()
         };
-        let hooks = self.channels.party_hooks();
-        let r = self.channels.store().write(|w| {
-            let Some(owner) = steve_store::connections::owner(w, ws, conn)? else {
-                return Ok(());
-            };
-            steve_modules::accounts::enrich(w, hooks, ws, &owner.user, &owner.account, &e)?;
-            Ok::<_, ApiError>(())
-        });
+        let ch = self.channels.clone();
+        let r = self
+            .channels
+            .modules()
+            .blocking(move |m| {
+                let hooks = ch.party_hooks();
+                m.store.write(|w| {
+                    let Some(owner) = steve_store::connections::owner(w, &ws, &conn)? else {
+                        return Ok(());
+                    };
+                    steve_modules::accounts::enrich(
+                        w,
+                        hooks,
+                        &ws,
+                        &owner.user,
+                        &owner.account,
+                        &e,
+                    )?;
+                    Ok::<_, ApiError>(())
+                })
+            })
+            .await;
         if let Err(e) = r {
-            tracing::warn!(conn = %conn, "ext_ws: account name enrichment failed: {e}");
+            tracing::warn!(conn = %conn_for_log, "ext_ws: account name enrichment failed: {e}");
         }
     }
 
@@ -205,19 +221,27 @@ impl ExtWsHook {
             .await;
     }
 
-    fn lift_refusals(&self, conn: &str, policy: WritePolicy) {
+    async fn lift_refusals(&self, conn: &str, policy: WritePolicy) {
         if policy == WritePolicy::Forbidden {
             return;
         }
         let every = policy == WritePolicy::Allowed;
+        let conn = conn.to_owned();
+        let conn_for_log = conn.clone();
         match self
             .channels
-            .store()
-            .write(|w| crate::write_blocks::lift_connection(w, conn, every))
+            .modules()
+            .blocking(move |m| {
+                m.store
+                    .write(|w| Ok(crate::write_blocks::lift_connection(w, &conn, every)?))
+            })
+            .await
         {
-            Ok(true) => tracing::info!(conn, "ext_ws: writes allowed again"),
+            Ok(true) => tracing::info!(conn = %conn_for_log, "ext_ws: writes allowed again"),
             Ok(false) => {}
-            Err(e) => tracing::warn!(conn, "ext_ws: refused writes not lifted: {e}"),
+            Err(e) => {
+                tracing::warn!(conn = %conn_for_log, "ext_ws: refused writes not lifted: {e}")
+            }
         }
     }
 
@@ -242,19 +266,27 @@ impl ExtWsHook {
             }
         };
 
-        self.name_account(run, &hello);
+        self.name_account(run, &hello).await;
         self.keep_hello_meta(run, &hello, manifest.as_ref()).await;
         ExtWs::remember_write_policy(&run.cx, hello.write_policy).await;
-        self.lift_refusals(&run.state.id, hello.write_policy);
+        self.lift_refusals(&run.state.id, hello.write_policy).await;
 
         let now = self.channels.now();
-        let _ = self.channels.store().write(|w| {
-            steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
-                w,
-                &run.state.id,
-                now,
-            )
-        });
+        let conn_id = run.state.id.clone();
+        let _ = self
+            .channels
+            .modules()
+            .blocking(move |m| {
+                m.store.write(|w| {
+                    steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                        w,
+                        &conn_id,
+                        now,
+                    )
+                })?;
+                Ok(())
+            })
+            .await;
 
         let live = Arc::new(LiveV2Session::new(driver.clone(), manifest));
         self.ext.set_live(&run.state.id, Some(live));

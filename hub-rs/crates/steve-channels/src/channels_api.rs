@@ -57,7 +57,11 @@ fn viewer(ch: &Channels, who: &Caller) -> ApiResult<Viewer> {
 
 async fn list(Extension(a): Cx, who: Caller) -> ApiResult<Json<Value>> {
     let v = viewer(&a.ch, &who)?;
-    let accounts = a.ch.store().read(|r| accounts::list(&a.ch, r, &v))?;
+    let ch = a.ch.clone();
+    let accounts =
+        a.ch.modules()
+            .blocking(move |m| m.store.read(|r| accounts::list(&ch, r, &v)))
+            .await?;
     Ok(Json(json!({
         "providers": accounts::providers(&a.ch),
         "accounts": accounts,
@@ -70,7 +74,7 @@ fn account_json(ch: &Channels, v: &Viewer, id: &str, with_spaces: bool) -> ApiRe
         let acc = accounts::out(ch, r, v, id)?;
         let mut out = serde_json::to_value(acc)?;
         if with_spaces {
-                let list: Vec<Value> = spaces::list(r, v, Some(id), None)?
+            let list: Vec<Value> = spaces::list(r, v, Some(id), None)?
                 .iter()
                 .map(|s| -> ApiResult<Value> {
                     let set = spaces::settings(r, &s.id)?;
@@ -93,7 +97,12 @@ fn account_json(ch: &Channels, v: &Viewer, id: &str, with_spaces: bool) -> ApiRe
 
 async fn detail(Extension(a): Cx, who: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let v = viewer(&a.ch, &who)?;
-    Ok(Json(account_json(&a.ch, &v, &id, true)?))
+    let ch = a.ch.clone();
+    let out =
+        a.ch.modules()
+            .blocking(move |_| account_json(&ch, &v, &id, true))
+            .await?;
+    Ok(Json(out))
 }
 
 async fn patch(
@@ -104,9 +113,16 @@ async fn patch(
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&a.ch, &who)?;
     let now = a.ch.now();
-    a.ch.store()
-        .write(|tx| accounts::patch(&a.ch, tx, &v, &id, &p, now))?;
-    Ok(Json(account_json(&a.ch, &v, &id, false)?))
+    let ch = a.ch.clone();
+    let out =
+        a.ch.modules()
+            .blocking(move |m| {
+                m.store
+                    .write(|tx| accounts::patch(&ch, tx, &v, &id, &p, now))?;
+                account_json(&ch, &v, &id, false)
+            })
+            .await?;
+    Ok(Json(out))
 }
 
 /// `POST /channels`. No `Debug`: `fields` holds secrets.
@@ -176,17 +192,29 @@ async fn create_form(
     }
     let v = viewer(&a.ch, who)?;
     // checked before anything is created at the provider's side or in the vault
-    if let Some(p) = &persona {
-        a.ch.store().read(|c| crate::personas::own(c, &v.ws, p))?;
+    if let Some(p) = persona.clone() {
+        let ws = v.ws.clone();
+        a.ch.modules()
+            .blocking(move |m| m.store.read(|c| crate::personas::own(c, &ws, &p)))
+            .await?;
     }
     let conn =
         a.ch.connections()
             .create(who, &b.adapter, &b.fields, config)
             .await?;
     let now = a.ch.now();
-    a.ch.store()
-        .write(|tx| accounts::created(tx, &v, &conn.id, mode, persona.as_deref(), now))?;
-    Ok(Json(account_json(&a.ch, &v, &conn.id, false)?))
+    let ch = a.ch.clone();
+    let conn_id = conn.id.clone();
+    let out = a
+        .ch
+        .modules()
+        .blocking(move |m| {
+            m.store
+                .write(|tx| accounts::created(tx, &v, &conn_id, mode, persona.as_deref(), now))?;
+            account_json(&ch, &v, &conn_id, false)
+        })
+        .await?;
+    Ok(Json(out))
 }
 
 async fn start_oauth(
@@ -240,6 +268,9 @@ async fn members_page(
     let limit =
         num(q.limit, "limit", |n| (1..=members::PAGE_MAX).contains(&n))?.unwrap_or(members::PAGE);
     let v = viewer(&a.ch, &who)?;
-    let page = members::page(a.ch.store(), &v, &id, offset, limit)?;
+    let page =
+        a.ch.modules()
+            .blocking(move |m| members::page(&m.store, &v, &id, offset, limit))
+            .await?;
     Ok(Json(serde_json::to_value(page)?))
 }

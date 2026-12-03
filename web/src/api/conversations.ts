@@ -16,8 +16,10 @@ export type ConvBadge = { space: string; space_id: string; name: string; kind: s
   open_provider?: string | null
   /** the channel account that speaks there; null once disconnected (newer Hubs) */
   connection?: string | null }
+/** platform-agnostic authorship of a conversation's latest visible preview message */
+export type LastAuthor = "me" | "steve" | "other"
 /** `unread`: new messages since you last opened it here, counted up to 100 (newer Hubs) */
-export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_author: "me" | "steve"; closed: boolean; unread?: number }
+export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_author: LastAuthor; last_sender_name?: string | null; closed: boolean; unread?: number }
 export type ConvMessage = ConversationMessage & { channel_message?: ChanMessage | null }
 
 /** what Steve did with a received message of the record (#243) */

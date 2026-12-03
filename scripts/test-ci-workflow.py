@@ -757,6 +757,8 @@ class CiWorkflowTests(unittest.TestCase):
             build,
             r"(?m)^      - name: Boundary, migration lock and release script checks\n"
             r"        if: runner\.os == 'Linux'\n"
+            r"        env:\n"
+            r"          STEVE_PUBLIC_BOUNDARY_PATTERNS: \$\{\{ secrets\.STEVE_PUBLIC_BOUNDARY_PATTERNS \}\}\n"
             r"        run: sh scripts/ci-script-checks\.sh \"\$GITHUB_REF_NAME\"$",
         )
         self.assertIn(
@@ -953,6 +955,34 @@ class CiWorkflowTests(unittest.TestCase):
         rm_step = build_macos[rm_archive_pos:cache_save_pos]
         self.assertIn("if: ${{ always() }}", rm_step)
         self.assertIn('rm -f "$ARCHIVE_FILE"', rm_step)
+
+    def test_public_boundary_secret_is_wired_to_all_script_check_steps(self):
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        # Ensure we cover every single `sh scripts/ci-script-checks.sh` invocation across CI and Release.
+        self.assertEqual(self.text.count("sh scripts/ci-script-checks.sh"), 2)
+        self.assertEqual(release_text.count("sh scripts/ci-script-checks.sh"), 1)
+
+        step_re = re.compile(
+            r"(?m)^\s+- name:[^\n]*\n"
+            r"(?:\s+if:[^\n]*\n)?"
+            r"\s+env:\n"
+            r"(?:\s+[A-Z0-9_]+:[^\n]*\n)*?"
+            r"\s+STEVE_PUBLIC_BOUNDARY_PATTERNS:\s*\$\{\{\s*secrets\.STEVE_PUBLIC_BOUNDARY_PATTERNS\s*\}\}\n"
+            r"(?:\s+[A-Z0-9_]+:[^\n]*\n)*?"
+            r"\s+run:\s*sh scripts/ci-script-checks\.sh\b"
+        )
+        for wf_label, wf_text, job_name in (
+            ("ci.yml", self.text, "scripts"),
+            ("ci.yml", self.text, "rust-build-macos"),
+            ("release.yml", release_text, "build"),
+        ):
+            with self.subTest(workflow=wf_label, job=job_name):
+                body = extract_job_block(wf_text, job_name, CI_WORKFLOW if wf_label == "ci.yml" else RELEASE_WORKFLOW)
+                self.assertRegex(
+                    body,
+                    step_re,
+                    f"{wf_label} job `{job_name}` must pass STEVE_PUBLIC_BOUNDARY_PATTERNS secret to ci-script-checks.sh",
+                )
 
 
 if __name__ == "__main__":

@@ -651,34 +651,38 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_opt_out() {
-    let fake = FakeExtWs::start().await.unwrap();
-    let now = steve_store::now();
-    fake.with(|w| {
-        w.platform = Some("feishu".into());
-        w.features = vec!["me".into(), "changes".into()];
-        w.connector = Some(json!({
-            "version": 2,
-            "id": "openlark-connector",
-            "profiles": [
-                { "id": "calendar.v1", "caps": ["cal.read"], "features": ["instances"] }
-            ]
-        }));
-        w.connector_results.insert(
-            "calendar.v1 cal.calendars.list".into(),
-            json!({"calendars":[{"id":"primary","name":"Feishu Primary","role":"owner"}]}),
-        );
-        w.connector_results.insert(
-            "calendar.v1 cal.events.list".into(),
-            json!({"events":[{"id":"ev_1","title":"Standup","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]}),
-        );
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let mut non_im_caps = CapabilityProfile::MinimalTextOnly.capabilities();
+    non_im_caps.history = steve_channel_api::CapabilityState::unavailable(
+        steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+    );
+    fake.set_capabilities(non_im_caps);
+    fake.set_plugin_id("calfix");
+    fake.declare_extra_profile(ProfileDecl {
+        id: "calendar.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["cal.read".into(), "instances".into()],
     });
+    let now = steve_store::now();
+    fake.set_profile_handler(
+        move |req| match (req.profile.as_str(), req.method.as_str()) {
+            ("calendar.v1", "cal.calendars.list") => {
+                Ok(json!({"calendars":[{"id":"primary","name":"Feishu Primary","role":"owner"}]}))
+            }
+            ("calendar.v1", "cal.events.list") => Ok(json!({
+                "events":[{"id":"ev_1","title":"Standup","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]
+            })),
+            _ => Err(ChannelError::invalid_field("method", "unknown")),
+        },
+    );
+    let server = WsChannelServer::start(TOKEN, fake.clone()).await.unwrap();
     let e = start().await;
     assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
     let (status, created) = e
         .call(
             "POST",
             "/api/connections",
-            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
         )
         .await;
     assert_eq!(status, 200, "{created}");
@@ -705,7 +709,7 @@ async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_
         .iter()
         .flat_map(|p| p["connections"].as_array().into_iter().flatten())
         .find(|c| c["id"] == conn.as_str())
-        .expect("openlark-connector in integrations");
+        .expect("calendar connector in integrations");
     assert_eq!(ext_conn["caps"], json!(["msg.receive", "cal.read"]));
     assert_eq!(
         ext_conn["available_caps"],
@@ -804,7 +808,7 @@ async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_
         .call(
             "POST",
             "/api/connections",
-            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
         )
         .await;
     assert_eq!(s, 200, "{reconnected}");
@@ -854,7 +858,7 @@ async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_
         .call(
             "POST",
             "/api/connections",
-            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
         )
         .await;
     assert_eq!(s, 200, "{reconnected_off}");
@@ -874,35 +878,40 @@ async fn pre_023_calendar_connector_upgrades_with_calendar_enabled_and_respects_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn calendar_v1_with_empty_profile_caps_defaults_to_cal_read_source() {
-    let fake = FakeExtWs::start().await.unwrap();
-    let now = steve_store::now();
-    fake.with(|w| {
-        w.platform = Some("feishu".into());
-        w.features = vec!["me".into(), "changes".into()];
-        // `profile.caps: []` defaults to `cal.read` across ExtWs, migration 161, and ProfileSource.
-        w.connector = Some(json!({
-            "version": 2,
-            "id": "openlark-connector",
-            "profiles": [
-                { "id": "calendar.v1", "caps": [], "features": ["instances"] }
-            ]
-        }));
-        w.connector_results.insert(
-            "calendar.v1 cal.calendars.list".into(),
-            json!({"calendars":[{"id":"primary","name":"Implicit CalRead","role":"owner"}]}),
-        );
-        w.connector_results.insert(
-            "calendar.v1 cal.events.list".into(),
-            json!({"events":[{"id":"ev_imp","title":"Review","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]}),
-        );
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let mut non_im_caps = CapabilityProfile::MinimalTextOnly.capabilities();
+    non_im_caps.history = steve_channel_api::CapabilityState::unavailable(
+        steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+    );
+    fake.set_capabilities(non_im_caps);
+    fake.set_plugin_id("calfix");
+    // `profile.caps: []` (only feature `"instances"` declared) defaults to `cal.read` across ExtWs,
+    // migration 161, and ProfileSource.
+    fake.declare_extra_profile(ProfileDecl {
+        id: "calendar.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["instances".into()],
     });
+    let now = steve_store::now();
+    fake.set_profile_handler(
+        move |req| match (req.profile.as_str(), req.method.as_str()) {
+            ("calendar.v1", "cal.calendars.list") => {
+                Ok(json!({"calendars":[{"id":"primary","name":"Implicit CalRead","role":"owner"}]}))
+            }
+            ("calendar.v1", "cal.events.list") => Ok(json!({
+                "events":[{"id":"ev_imp","title":"Review","start":{"ms":now + 3_600_000},"end":{"ms":now + 5_400_000}}]
+            })),
+            _ => Err(ChannelError::invalid_field("method", "unknown")),
+        },
+    );
+    let server = WsChannelServer::start(TOKEN, fake.clone()).await.unwrap();
     let e = start().await;
     assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
     let (status, created) = e
         .call(
             "POST",
             "/api/connections",
-            Some(json!({"adapter":"ext_ws","fields":{"url":fake.url(),"token":TOKEN}})),
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
         )
         .await;
     assert_eq!(status, 200, "{created}");

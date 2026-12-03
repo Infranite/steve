@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -238,5 +238,47 @@ test("system_notice renders as a centered system timeline entry and resets adjac
   assert.deepEqual(
     items.map((x) => (x.k === "msg" ? `${x.r.id}:${x.head ? "head" : "-"}` : x.k === "system" ? `sys:${x.r.id}` : x.k)),
     ["day", "m1:head", "sys:s1", "m2:head", "sys:s2", "m3:head"],
+  )
+})
+
+test("conversationPreview shows real sender attribution for me, steve, group peers, alert bots, and DMs", () => {
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "告警群", last_text: "[P1] CPU > 95%", last_author: "other", last_sender_name: "告警机器人" }),
+    { sender: "告警机器人", text: "[P1] CPU > 95%" },
+  )
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "研发群", last_text: "看下日志", last_author: "other", last_sender_name: "李雷" }),
+    { sender: "李雷", text: "看下日志" },
+  )
+  // Unresolved sender in a group stays unprefixed instead of claiming `me`
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "研发群", last_text: "系统通知", last_author: "other", last_sender_name: null }),
+    { sender: null, text: "系统通知" },
+  )
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "研发群", last_text: "我来看下", last_author: "me", last_sender_name: null }),
+    { sender: "我", text: "我来看下" },
+  )
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "研发群", last_text: "已处理", last_author: "steve", last_sender_name: null }, "Steve"),
+    { sender: "Steve", text: "已处理" },
+  )
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "研发群", last_text: "巡检正常", last_author: "steve", last_sender_name: "值班小运" }, "Steve"),
+    { sender: "值班小运", text: "巡检正常" },
+  )
+  // 1:1 DM omits redundant counterpart prefix when sender matches DM title, but keeps `我` for owner replies
+  assert.deepEqual(
+    conversationPreview({ dm: true, name: "李雷", last_text: "明天见", last_author: "other", last_sender_name: "李雷" }),
+    { sender: null, text: "明天见" },
+  )
+  assert.deepEqual(
+    conversationPreview({ dm: true, name: "李雷", last_text: "好的", last_author: "me", last_sender_name: null }),
+    { sender: "我", text: "好的" },
+  )
+  // Empty preview never shows a dangling sender prefix
+  assert.deepEqual(
+    conversationPreview({ dm: false, name: "研发群", last_text: "   ", last_author: "me", last_sender_name: null }),
+    { sender: null, text: "暂无消息摘要" },
   )
 })

@@ -27,7 +27,11 @@ use super::AppState;
 use crate::error::ApiError;
 
 const MAX_AGE: Duration = Duration::from_secs(60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Per-Node deadline for probing the local machine (may start local CLI/ACP discovery).
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Hard per-Node deadline for probing a remote Node over its WebSocket link so a stalled or
+/// half-open remote link never holds an HTTP request for 45–90 seconds.
+pub(crate) const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Acceptance window for an owner-initiated harness adapter installation command.
 const INSTALL_ACCEPT_WINDOW_MS: i64 = 30_000;
 /// Timeout for submitting `harness.install` to a Node and receiving its initial receipt.
@@ -44,6 +48,7 @@ struct ProbedReport {
 pub struct Inventory {
     cache: steve_runtime::cache::Cached<String, ProbedReport>,
     caches: Arc<steve_runtime::cache::Caches>,
+    remote_probe_timeout_ms: std::sync::atomic::AtomicU64,
 }
 static INVENTORY_SPACE: steve_runtime::cache::CacheSpace<String, ProbedReport> =
     steve_runtime::cache::CacheSpace {
@@ -67,6 +72,29 @@ impl Inventory {
         Self {
             cache: caches.space(&INVENTORY_SPACE),
             caches,
+            remote_probe_timeout_ms: std::sync::atomic::AtomicU64::new(
+                REMOTE_PROBE_TIMEOUT.as_millis() as u64,
+            ),
+        }
+    }
+
+    /// Overrides the per-Node remote harness probe deadline (used by deterministic timeout tests).
+    pub fn set_remote_probe_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.remote_probe_timeout_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn probe_timeout(&self, id: &str) -> Duration {
+        if id == "local" {
+            LOCAL_PROBE_TIMEOUT
+        } else {
+            Duration::from_millis(
+                self.remote_probe_timeout_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
         }
     }
 
@@ -319,23 +347,35 @@ impl Inventory {
         let Some(node) = &t.node else {
             return self.view(t).await;
         };
-        let old = self.cache.peek(&t.id).await.map(|(v, _)| v);
+        let old = self.cache.peek(&t.id).await;
         let tag = steve_runtime::cache::Tag::of("node-inventory", &t.id);
         if old
             .as_ref()
-            .is_some_and(|v| fresh || v.connection != t.generation)
+            .is_some_and(|(v, current)| (*current && fresh) || v.connection != t.generation)
         {
             self.caches.invalidate(std::slice::from_ref(&tag));
         }
+        let deadline = self.probe_timeout(&t.id);
         // A manual refresh that joined automatic discovery gets one genuinely fresh probe.
         // This is request semantics, not a second cache or an unbounded publication loop.
         for attempt in 0..2 {
             let result = self
                 .cache
                 .get_or_load(t.id.clone(), || async {
-                    let mut report = old.as_ref().map(|v| v.report.clone()).unwrap_or_default();
-                    let result = tokio::time::timeout(PROBE_TIMEOUT, node.probe(fresh)).await;
+                    let mut report = old
+                        .as_ref()
+                        .map(|(v, _)| v.report.clone())
+                        .unwrap_or_default();
+                    let started = std::time::Instant::now();
+                    let result = tokio::time::timeout(deadline, node.probe(fresh)).await;
+                    let elapsed = started.elapsed();
                     if !t.current() {
+                        crate::metrics::record_node_probe(
+                            &t.id,
+                            crate::metrics::NodeProbeKind::Harness,
+                            crate::metrics::NodeProbeOutcome::StaleGeneration,
+                            elapsed,
+                        );
                         report.state = NodeHarnessReportState::Offline;
                         report.stale = report.checked_at.is_some();
                         return Ok::<_, ()>(ProbedReport {
@@ -346,16 +386,21 @@ impl Inventory {
                     }
                     report.attempted_at = Some(steve_store::now());
                     report.refreshing = false;
-                    let (state, error) = match result {
+                    let (state, error, outcome) = match result {
                         Ok(Ok(c)) if c.node.as_str() == t.id => {
                             report.checked_at = report.attempted_at;
                             report.exec_allowed = Some(c.capacity.execs > 0);
                             report.harnesses = c.harnesses.into_iter().map(harness).collect();
-                            (NodeHarnessReportState::Reported, None)
+                            (
+                                NodeHarnessReportState::Reported,
+                                None,
+                                crate::metrics::NodeProbeOutcome::Ok,
+                            )
                         }
                         Ok(Ok(_)) => (
                             NodeHarnessReportState::Failed,
                             Some("probe returned a different Node identity".into()),
+                            crate::metrics::NodeProbeOutcome::Error,
                         ),
                         Ok(Err(e)) => (
                             if e.code == Code::Unsupported {
@@ -364,12 +409,20 @@ impl Inventory {
                                 NodeHarnessReportState::Failed
                             },
                             Some(e.safe_detail),
+                            crate::metrics::NodeProbeOutcome::Error,
                         ),
                         Err(_) => (
                             NodeHarnessReportState::Failed,
                             Some("Node harness probe timed out".into()),
+                            crate::metrics::NodeProbeOutcome::Timeout,
                         ),
                     };
+                    crate::metrics::record_node_probe(
+                        &t.id,
+                        crate::metrics::NodeProbeKind::Harness,
+                        outcome,
+                        elapsed,
+                    );
                     report.state = state;
                     report.error = error;
                     report.stale =
@@ -382,8 +435,14 @@ impl Inventory {
                 })
                 .await
                 .expect("inventory loaders return report values");
+            // Never wait a second timeout when a same-generation in-flight probe already failed
+            // or timed out; still allow a manual fresh=1 read to supersede a cached fresh=false
+            // success or a stale generation.
             if !t.current()
-                || (result.connection == t.generation && (!fresh || result.fresh))
+                || (result.connection == t.generation
+                    && (result.report.state != NodeHarnessReportState::Reported
+                        || !fresh
+                        || result.fresh))
                 || attempt == 1
             {
                 return result.report.clone();
@@ -453,14 +512,23 @@ pub async fn list(
     caller: Caller,
 ) -> Result<Json<NodeHarnessesResponse>, ApiError> {
     let targets = targets(&st, caller).await?;
+    // Without retained entries the list must return direct observations; fan out concurrently so
+    // one hanging remote Node never multiplies across the fleet.
+    if st.cfg.cache.mode == steve_runtime::cache::CacheMode::Off {
+        let reports = futures::future::join_all(targets.into_iter().map(|t| {
+            let st = st.clone();
+            async move {
+                let report = st.node_harnesses.refresh(&t, false).await;
+                (t.id, report)
+            }
+        }))
+        .await;
+        return Ok(Json(NodeHarnessesResponse {
+            nodes: reports.into_iter().collect(),
+        }));
+    }
     let mut nodes = BTreeMap::new();
     for t in targets {
-        // Without retained entries the list must return the direct observation; a
-        // background probe alone would leave every later diagnostic list cold too.
-        if st.cfg.cache.mode == steve_runtime::cache::CacheMode::Off {
-            nodes.insert(t.id.clone(), st.node_harnesses.refresh(&t, false).await);
-            continue;
-        }
         let due = !t.upgrade_only
             && t.node.is_some()
             && st
