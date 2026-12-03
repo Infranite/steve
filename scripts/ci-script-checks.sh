@@ -20,6 +20,8 @@ python3 ops/test-check-migration-lock.py
 bash ops/check-migration-lock.sh "$@"
 python3 scripts/test-nextest-summary.py
 python3 scripts/test-nextest-partitions.py
+python3 scripts/test-slim-nextest-archive.py
+python3 scripts/test-download-ci-artifact.py
 python3 scripts/test-skip-rust-jobs.py
 python3 scripts/test-ci-changes.py
 python3 scripts/test-select-macos-runner.py

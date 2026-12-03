@@ -787,11 +787,29 @@ class CiWorkflowTests(unittest.TestCase):
                     f"cache step in {mac_job} must be skipped on self-hosted macOS:\n{step}",
                 )
 
-        # Read-only Linux consumers: release-check and postgres-contract reuse the exact same Linux cache key.
+        # Read-only Linux consumers: release-check and postgres-contract reuse the exact same Linux cache key
+        # and matching `CARGO_PROFILE_DEV_DEBUG` / `CARGO_PROFILE_DEV_STRIP` profile env vars.
+        rust_build_linux = extract_job_block(self.text, "rust-build-linux")
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", rust_build_linux)
+        self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", rust_build_linux)
+        self.assertIn("CARGO_PROFILE_DEV_STRIP: 'symbols'", rust_build_linux)
+        self.assertIn("CARGO_PROFILE_TEST_STRIP: 'symbols'", rust_build_linux)
+        for build_job, test_job in (
+            ("rust-build-linux", "rust-test-linux"),
+            ("rust-build-macos", "rust-test-macos"),
+        ):
+            build_body = extract_job_block(self.text, build_job)
+            test_body = extract_job_block(self.text, test_job)
+            self.assertIn("--summarize-full ci-build-artifacts/full.json", build_body)
+            self.assertIn(f"needs.{build_job}.outputs.total_tests", test_body)
+            self.assertIn(f"needs.{build_job}.outputs.selected_tests", test_body)
+            self.assertEqual(test_body.count("--check-shard ci-artifacts/list.json"), 2)
+            self.assertIn("--junit ci-artifacts/junit.xml", test_body)
         for job_name in ("release-check", "postgres-contract"):
             body = extract_job_block(self.text, job_name)
             self.assertIn("toolchain: 1.99.1", body)
             self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", body)
+            self.assertIn("CARGO_PROFILE_DEV_STRIP: 'symbols'", body)
             self.assertIn(linux_key, body)
             self.assertIn(linux_restore, body)
             self.assertIn("cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev", body)
