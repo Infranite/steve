@@ -305,20 +305,15 @@ pub async fn run(
     // Drain up to `window + 1` batches WITHOUT acking — at most `window` batches may arrive.
     let mut unacked_batches = Vec::new();
     let mut delivered_tags = HashSet::new();
-    loop {
-        match tokio::time::timeout(cfg.quiet_window, bp_rx.recv()).await {
-            Ok(Some(b)) => {
-                for env in &b.events {
-                    if let InboundEvent::MessageCreated(mc) = &env.payload {
-                        delivered_tags.insert(mc.content.plain_fallback.clone());
-                    }
-                }
-                unacked_batches.push(b);
-                if unacked_batches.len() > window {
-                    break;
-                }
+    while let Ok(Some(b)) = tokio::time::timeout(cfg.quiet_window, bp_rx.recv()).await {
+        for env in &b.events {
+            if let InboundEvent::MessageCreated(mc) = &env.payload {
+                delivered_tags.insert(mc.content.plain_fallback.clone());
             }
-            _ => break,
+        }
+        unacked_batches.push(b);
+        if unacked_batches.len() > window {
+            break;
         }
     }
     let exceeded_window = unacked_batches.len() > window;

@@ -383,7 +383,7 @@ pub async fn run(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("a")
             .to_owned();
-        let req_limit = dir_spec.map_or(2, |d| d.max_page_limit.min(2).max(1));
+        let req_limit = dir_spec.map_or(2, |d| d.max_page_limit.clamp(1, 2));
         let mut errs = Vec::new();
         match driver
             .directory_search_people(DirectorySearchReq {
