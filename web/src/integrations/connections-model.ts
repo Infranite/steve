@@ -358,10 +358,11 @@ export function toggleSingleCap(
   code: string,
   on: boolean,
 ): string[] {
-  if (!availableCaps.includes(code)) return [...enabledCaps]
+  const base = enabledCaps.filter((c) => availableCaps.includes(c))
+  if (!availableCaps.includes(code)) return base
   return on
-    ? (enabledCaps.includes(code) ? [...enabledCaps] : [...enabledCaps, code])
-    : enabledCaps.filter((c) => c !== code)
+    ? (base.includes(code) ? base : [...base, code])
+    : base.filter((c) => c !== code)
 }
 
 /** Whether `handle` is worth displaying beside `name` (skips duplicates and opaque internal ids). */

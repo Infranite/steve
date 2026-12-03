@@ -358,10 +358,89 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// or authorized again. Queues skip these connections so they don't hold up others.
 pub const WAITING: [&str; 2] = ["paused", "reauth"];
 
-/// May `r` write to the outside now, needing `cap` (if given)? A connection in `error` may: its
-/// health only says recent calls failed, and the write itself reports how it went.
-pub fn may_write(r: &ConnRow, cap: Option<&str>) -> Result<(), WriteRefusal> {
-    match r.status.as_str() {
+/// Converges enabled capability codes so they are always a deduplicated subset of `available`
+/// (in `available`'s order). Any capability in `disabled` stays off; otherwise a capability is on
+/// when it was already enabled in `stored` or declared default-on in `defaults`.
+pub fn converge_caps(
+    available: &[String],
+    stored: &[String],
+    disabled: &[String],
+    defaults: &[String],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(available.len());
+    for cap in available {
+        if out.iter().any(|existing| existing == cap) {
+            continue;
+        }
+        if disabled.iter().any(|d| d == cap) {
+            continue;
+        }
+        if stored.iter().any(|s| s == cap) || defaults.iter().any(|d| d == cap) {
+            out.push(cap.clone());
+        }
+    }
+    out
+}
+
+/// Applies an explicit owner capability selection against `available`, returning
+/// `(enabled_caps, disabled_caps)`.
+///
+/// - `enabled_caps` is strictly a deduplicated subset of `available` in `available`'s order.
+/// - `disabled_caps` records every capability in `available` that the owner left off, removes
+///   every capability the owner turned on, and preserves historical opt-outs for capabilities
+///   not currently in `available`.
+pub fn apply_explicit_caps(
+    available: &[String],
+    requested: &[String],
+    current_disabled: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut enabled = Vec::with_capacity(available.len());
+    let mut disabled: Vec<String> = current_disabled
+        .iter()
+        .filter(|cap| !available.iter().any(|a| a == *cap))
+        .cloned()
+        .collect();
+    for cap in available {
+        if enabled.iter().any(|existing| existing == cap) {
+            continue;
+        }
+        if requested.iter().any(|req| req == cap) {
+            enabled.push(cap.clone());
+        } else if !disabled.iter().any(|existing| existing == cap) {
+            disabled.push(cap.clone());
+        }
+    }
+    disabled.sort();
+    disabled.dedup();
+    (enabled, disabled)
+}
+
+pub(super) fn record_caps_convergence(path: &'static str, before: &[String], after: &[String]) {
+    let pruned = before.iter().any(|cap| !after.iter().any(|a| a == cap));
+    let added = after.iter().any(|cap| !before.iter().any(|b| b == cap));
+    if !pruned && !added {
+        return;
+    }
+    let action = match (pruned, added) {
+        (true, true) => "both",
+        (true, false) => "pruned",
+        (false, true) => "default_enabled",
+        (false, false) => return,
+    };
+    metrics::counter!(
+        "steve_connections_caps_converged_total",
+        "path" => path,
+        "action" => action
+    )
+    .increment(1);
+}
+
+fn may_write_with_caps(
+    status: &str,
+    caps: &[String],
+    cap: Option<&str>,
+) -> Result<(), WriteRefusal> {
+    match status {
         "ok" | "error" => {}
         "paused" => return Err(WriteRefusal::Later("这个连接已暂停，恢复后再发出".into())),
         "reauth" => {
@@ -373,11 +452,23 @@ pub fn may_write(r: &ConnRow, cap: Option<&str>) -> Result<(), WriteRefusal> {
         s => return Err(WriteRefusal::Never(format!("这个连接现在不能发出（{s}）"))),
     }
     match cap {
-        Some(c) if !r.caps.iter().any(|x| x == c) => Err(WriteRefusal::Never(format!(
+        Some(c) if !caps.iter().any(|x| x == c) => Err(WriteRefusal::Never(format!(
             "这个连接没有开启「{c}」，在“接入”里打开后才能发出"
         ))),
         _ => Ok(()),
     }
+}
+
+/// May `r` write to the outside now, needing `cap` (if given)? A connection in `error` may: its
+/// health only says recent calls failed, and the write itself reports how it went.
+pub fn may_write(r: &ConnRow, cap: Option<&str>) -> Result<(), WriteRefusal> {
+    let active_caps: Vec<String> = r
+        .caps
+        .iter()
+        .filter(|c| !r.disabled_caps.iter().any(|d| d == *c))
+        .cloned()
+        .collect();
+    may_write_with_caps(&r.status, &active_caps, cap)
 }
 
 /// [`may_write`] for connection `id` of `ws`, read in the caller's transaction.
@@ -622,15 +713,15 @@ impl Connections {
     }
 
     fn out(&self, r: &ConnRow) -> ConnectionOut {
-        let available = self.available_of(r);
+        let installed = self.provider(&r.adapter).is_some();
+        let (caps, available) = self.effective_caps_and_available(r);
+        if installed {
+            record_caps_convergence("read", &r.caps, &caps);
+        }
         let detail = self.provider(&r.adapter).and_then(|p| {
-            let caps = p
-                .integration()
-                .capabilities
-                .iter()
-                .map(|s| super::integration::cap_state(s, &r.caps, &available, &r.config))
-                .collect::<Vec<_>>();
-            p.integration_detail(&r.config, &caps)
+            let integ = p.integration_for(&r.config);
+            let states = p.connection_capabilities(&integ, &caps, &available, &r.config);
+            p.integration_detail(&r.config, &states)
         });
         ConnectionOut {
             id: r.id.clone(),
@@ -638,7 +729,7 @@ impl Connections {
             adapter: r.adapter.clone(),
             auth: r.auth.clone(),
             status: r.status.clone(),
-            caps: r.caps.clone(),
+            caps,
             available_caps: available,
             health: HealthOut {
                 last_ok: r.health.last_ok,
@@ -646,7 +737,7 @@ impl Connections {
                 error_at: r.health.error_at,
             },
             last_sync: r.last_sync,
-            installed: self.provider(&r.adapter).is_some(),
+            installed,
             detail,
         }
     }
@@ -721,11 +812,37 @@ impl Connections {
     }
 
     /// `available_caps` of a row (its provider's view of the granted scopes and connection config).
-    pub(super) fn available_of(&self, r: &ConnRow) -> Vec<String> {
+    pub fn available_of(&self, r: &ConnRow) -> Vec<String> {
         match self.provider(&r.adapter) {
             Some(p) => p.available_caps_for(&r.granted_scopes, &r.config),
-            None => r.caps.clone(),
+            None => Vec::new(),
         }
+    }
+
+    /// Converged `(effective_caps, available_caps)` for a row: `effective_caps` is always a subset
+    /// of `available_caps`, includes provider default-on profile capabilities unless explicitly
+    /// disabled in `r.disabled_caps`, and excludes any stale unavailable capability.
+    pub fn effective_caps_and_available(&self, r: &ConnRow) -> (Vec<String>, Vec<String>) {
+        match self.provider(&r.adapter) {
+            Some(p) => {
+                let available = p.available_caps_for(&r.granted_scopes, &r.config);
+                let defaults = p.default_caps_for(&available, &r.config);
+                let effective = converge_caps(&available, &r.caps, &r.disabled_caps, &defaults);
+                (effective, available)
+            }
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Converged enabled capabilities for `r` (always a subset of `available_caps`).
+    pub fn effective_caps(&self, r: &ConnRow) -> Vec<String> {
+        self.effective_caps_and_available(r).0
+    }
+
+    /// Whether `cap` is currently enabled on `r` after convergence against `available_caps` and
+    /// `disabled_caps`.
+    pub fn has_cap(&self, r: &ConnRow, cap: &str) -> bool {
+        self.effective_caps(r).iter().any(|c| c == cap)
     }
 
     pub fn get(&self, who: &Caller, id: &str) -> VaultResult<ConnectionOut> {
@@ -762,7 +879,11 @@ impl Connections {
             .read(|r| steve_store::Connections(r).get(id))?
             .filter(|r| r.workspace_id == ws)
             .ok_or_else(|| ApiError::not_found("连接"))?;
-        may_write(&r, cap).map_err(ApiError::from)?;
+        let caps = self.effective_caps(&r);
+        if self.provider(&r.adapter).is_some() {
+            record_caps_convergence("read", &r.caps, &caps);
+        }
+        may_write_with_caps(&r.status, &caps, cap).map_err(ApiError::from)?;
         Ok(self.cx_of(&r))
     }
 
@@ -959,6 +1080,7 @@ impl Connections {
             self.check_pair(tx, &viewer, p.as_ref(), &mut config, Some(&r.id), false)?;
             if config.get(PAIR_KEY) != r.config.get(PAIR_KEY) {
                 r.config = config;
+                r.caps = self.effective_caps(&r);
                 ConnectionRows(tx).update(&r, now)?;
                 tx.audit(
                     &viewer.ws,
@@ -1799,7 +1921,7 @@ impl Connections {
                         who,
                         origin,
                         &r.adapter,
-                        Some(r.caps.clone()),
+                        None,
                         r.config.clone(),
                         Some(r.id.clone()),
                     )
@@ -1826,19 +1948,30 @@ impl Connections {
         let now = self.now();
         let r = self.0.m.store.write(|tx| {
             let mut r = self.own(tx, &viewer, id)?;
-            let before = (r.status.clone(), r.caps.clone());
+            let before = (r.status.clone(), r.caps.clone(), r.disabled_caps.clone());
+            let installed = self.provider(&r.adapter).is_some();
             if let Some(c) = &caps {
-                let available = match self.provider(&r.adapter) {
-                    Some(p) => p.available_caps_for(&r.granted_scopes, &r.config),
-                    None => r.caps.clone(),
-                };
+                if !installed {
+                    return Err(ApiError::rule(steve_i18n::t!(
+                        "modules.connections.not_installed",
+                        adapter = r.adapter.as_str()
+                    ))
+                    .into());
+                }
+                let (_, available) = self.effective_caps_and_available(&r);
                 let mut ck = Check::new();
                 ck.that("caps", c.len() <= 20);
                 for (i, x) in c.iter().enumerate() {
                     ck.that(&format!("caps.{i}"), available.contains(x));
                 }
                 ck.done()?;
-                r.caps = available.into_iter().filter(|a| c.contains(a)).collect();
+                let (enabled, disabled) = apply_explicit_caps(&available, c, &r.disabled_caps);
+                r.caps = enabled;
+                r.disabled_caps = disabled;
+            } else if installed {
+                let (effective_before, _) = self.effective_caps_and_available(&r);
+                record_caps_convergence("patch", &r.caps, &effective_before);
+                r.caps = effective_before;
             }
             match paused {
                 Some(true) if r.status != "paused" => {
@@ -1857,7 +1990,7 @@ impl Connections {
                 }
                 _ => {}
             }
-            if (r.status.clone(), r.caps.clone()) != before {
+            if (r.status.clone(), r.caps.clone(), r.disabled_caps.clone()) != before {
                 ConnectionRows(tx).update(&r, now)?;
                 if r.status != before.0 {
                     steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
@@ -2211,6 +2344,9 @@ impl Connections {
                                     .filter(|x| !x.is_empty())
                                     .map(String::from)
                                     .collect();
+                                let converged = c.effective_caps(&r);
+                                record_caps_convergence("refresh", &r.caps, &converged);
+                                r.caps = converged;
                             }
                             ConnectionRows(tx).set_health(&id, &r.status, &r.health, c.now())?;
                             if scope.is_some() {
@@ -2292,11 +2428,32 @@ impl Connections {
                     else {
                         return Ok(());
                     };
-                    if matches!(r.status.as_str(), "paused" | "revoked") || !f(&mut r.config) {
+                    if matches!(r.status.as_str(), "paused" | "revoked") {
                         return Ok(());
                     }
-                    // learned, not edited: no revision bump (see repo::set_config)
-                    ConnectionRows(tx).set_config(&id, &r.config, now)?;
+                    let config_changed = f(&mut r.config);
+                    if c.provider(&r.adapter).is_some() {
+                        let converged = c.effective_caps(&r);
+                        let caps_changed = converged != r.caps;
+                        if !config_changed && !caps_changed {
+                            return Ok(());
+                        }
+                        let gained = converged
+                            .iter()
+                            .any(|cap| !r.caps.iter().any(|old| old == cap));
+                        record_caps_convergence("update_config", &r.caps, &converged);
+                        // learned, not edited: no revision bump (see repo::set_config_and_caps)
+                        ConnectionRows(tx).set_config_and_caps(&id, &r.config, &converged, now)?;
+                        if gained {
+                            ConnectionRows(tx).set_enabled_at(&id, now)?;
+                        }
+                    } else {
+                        if !config_changed {
+                            return Ok(());
+                        }
+                        // Uninstalled adapter: preserve stored caps intact until the adapter returns.
+                        ConnectionRows(tx).set_config(&id, &r.config, now)?;
+                    }
                     tx.emit(steve_types::DomainEvent::from(
                         steve_types::ChannelsEvent::Connection {
                             id: {
@@ -2660,6 +2817,7 @@ mod tests {
             auth: "none".into(),
             granted_scopes: vec![],
             caps: caps.iter().map(|c| c.to_string()).collect(),
+            disabled_caps: vec![],
             credential_item: None,
             status: status.into(),
             health: HealthState::default(),
@@ -2699,6 +2857,60 @@ mod tests {
             may_write(&conn("ok", &["mail.read"]), send),
             Err(WriteRefusal::Never(_))
         ));
+        let mut disabled = conn("ok", &["mail.send"]);
+        disabled.disabled_caps = vec!["mail.send".into()];
+        assert!(matches!(
+            may_write(&disabled, send),
+            Err(WriteRefusal::Never(_))
+        ));
+    }
+
+    #[test]
+    fn cap_convergence_keeps_subset_enables_defaults_and_respects_explicit_opt_out() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let available = s(&["msg.receive", "cal.read"]);
+        let defaults = s(&["cal.read"]);
+
+        // 0.22-shape row: stale msg.send_as_user pruned, default-on cal.read enabled.
+        assert_eq!(
+            converge_caps(
+                &available,
+                &s(&["msg.receive", "msg.send_as_user"]),
+                &[],
+                &defaults
+            ),
+            s(&["msg.receive", "cal.read"])
+        );
+
+        // Explicit opt-out via PATCH records cal.read in disabled_caps; convergence keeps it off.
+        let (enabled, disabled) = apply_explicit_caps(&available, &s(&["msg.receive"]), &[]);
+        assert_eq!(enabled, s(&["msg.receive"]));
+        assert_eq!(disabled, s(&["cal.read"]));
+        assert_eq!(
+            converge_caps(&available, &enabled, &disabled, &defaults),
+            s(&["msg.receive"])
+        );
+
+        // Re-enabling cal.read removes it from disabled_caps while keeping historical opt-outs
+        // for capabilities not currently in `available`.
+        let (re_enabled, after_on) = apply_explicit_caps(
+            &available,
+            &s(&["msg.receive", "cal.read"]),
+            &s(&["cal.read", "mail.send"]),
+        );
+        assert_eq!(re_enabled, s(&["msg.receive", "cal.read"]));
+        assert_eq!(after_on, s(&["mail.send"]));
+
+        // Non-default write capability stays off even when not in disabled_caps.
+        assert_eq!(
+            converge_caps(
+                &s(&["msg.receive", "msg.send_as_user"]),
+                &s(&["msg.receive"]),
+                &[],
+                &[],
+            ),
+            s(&["msg.receive"])
+        );
     }
 
     #[test]
@@ -2919,6 +3131,7 @@ mod due_contract_tests {
                         auth: "oauth".into(),
                         granted_scopes: vec![],
                         caps: vec![],
+                        disabled_caps: vec![],
                         credential_item: Some(item),
                         status: "ok".into(),
                         health: HealthState {

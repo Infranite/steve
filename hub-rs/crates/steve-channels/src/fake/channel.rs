@@ -222,6 +222,7 @@ impl FakeChannel {
                 caps: ["msg.receive", "msg.send", "msg.send_as_user"]
                     .map(str::to_owned)
                     .to_vec(),
+                disabled_caps: Vec::new(),
                 credential_item: None,
                 status: "ok".into(),
                 health: steve_store::HealthState::default(),

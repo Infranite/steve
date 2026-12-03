@@ -30,6 +30,9 @@ pub struct ConnRow {
     pub auth: String,
     pub granted_scopes: Vec<String>,
     pub caps: Vec<String>,
+    /// Capability codes explicitly turned off by the owner (distinguishes opt-out from newly
+    /// declared default-on profile capabilities such as `calendar.v1` -> `cal.read`).
+    pub disabled_caps: Vec<String>,
     pub credential_item: Option<String>,
     /// `ok|reauth|error|paused|revoked`.
     pub status: String,
@@ -42,7 +45,7 @@ pub struct ConnRow {
     pub updated: i64,
 }
 
-const COLS: [&str; 16] = [
+const COLS: [&str; 17] = [
     "id",
     "workspace_id",
     "account_id",
@@ -50,6 +53,7 @@ const COLS: [&str; 16] = [
     "auth",
     "granted_scopes",
     "caps",
+    "disabled_caps",
     "credential_item",
     "status",
     "health",
@@ -81,16 +85,17 @@ fn decode(row: &super::Row<'_>) -> Result<ConnRow> {
         auth: row.get(4)?,
         granted_scopes: serde_json::from_str(&row.get::<String>(5)?).unwrap_or_default(),
         caps: serde_json::from_str(&row.get::<String>(6)?).unwrap_or_default(),
-        credential_item: row.get(7)?,
-        status: row.get(8)?,
-        health: serde_json::from_str(&row.get::<String>(9)?).unwrap_or_default(),
-        config: serde_json::from_str(&row.get::<String>(10)?)
+        disabled_caps: serde_json::from_str(&row.get::<String>(7)?).unwrap_or_default(),
+        credential_item: row.get(8)?,
+        status: row.get(9)?,
+        health: serde_json::from_str(&row.get::<String>(10)?).unwrap_or_default(),
+        config: serde_json::from_str(&row.get::<String>(11)?)
             .unwrap_or(Value::Object(Default::default())),
-        last_sync: row.get(11)?,
-        created_by: row.get(12)?,
-        revision: row.get(13)?,
-        created: row.get(14)?,
-        updated: row.get(15)?,
+        last_sync: row.get(12)?,
+        created_by: row.get(13)?,
+        revision: row.get(14)?,
+        created: row.get(15)?,
+        updated: row.get(16)?,
     })
 }
 
@@ -338,6 +343,7 @@ impl<C: Read> Connections<'_, C> {
                     "status",
                     "granted_scopes",
                     "caps",
+                    "disabled_caps",
                     "credential_item",
                     "revision",
                 ])
@@ -347,14 +353,15 @@ impl<C: Read> Connections<'_, C> {
                 let status: String = row.get(0)?;
                 let scopes: String = row.get(1)?;
                 let caps: String = row.get(2)?;
-                let credential = row.get::<Option<String>>(3)?.unwrap_or_default();
-                let revision: i64 = row.get(4)?;
+                let disabled_caps: String = row.get(3)?;
+                let credential = row.get::<Option<String>>(4)?.unwrap_or_default();
+                let revision: i64 = row.get(5)?;
                 let checked = row
-                    .get::<Option<i64>>(5)?
+                    .get::<Option<i64>>(6)?
                     .map(|at| at.to_string())
                     .unwrap_or_default();
                 Ok(format!(
-                    "{status}|{scopes}|{caps}|{credential}|{checked}|{revision}"
+                    "{status}|{scopes}|{caps}|{disabled_caps}|{credential}|{checked}|{revision}"
                 ))
             },
         )
@@ -382,6 +389,7 @@ impl Connections<'_, W<'_>> {
                     row.auth.as_str().into(),
                     serde_json::to_string(&row.granted_scopes)?.into(),
                     serde_json::to_string(&row.caps)?.into(),
+                    serde_json::to_string(&row.disabled_caps)?.into(),
                     row.credential_item.as_deref().into(),
                     row.status.as_str().into(),
                     serde_json::to_string(&row.health)?.into(),
@@ -401,6 +409,7 @@ impl Connections<'_, W<'_>> {
             change(&r.id)
                 .value("granted_scopes", serde_json::to_string(&r.granted_scopes)?)
                 .value("caps", serde_json::to_string(&r.caps)?)
+                .value("disabled_caps", serde_json::to_string(&r.disabled_caps)?)
                 .value("credential_item", r.credential_item.as_deref())
                 .value("status", r.status.as_str())
                 .value("health", serde_json::to_string(&r.health)?)
@@ -421,6 +430,23 @@ impl Connections<'_, W<'_>> {
         self.0.exec(
             change(id)
                 .value("config", config.to_string())
+                .value("updated", at),
+        )?;
+        Ok(())
+    }
+
+    /// Updates adapter-learned `config` together with converged `caps` without bumping `revision`.
+    pub fn set_config_and_caps(
+        &mut self,
+        id: &str,
+        config: &Value,
+        caps: &[String],
+        at: i64,
+    ) -> Result<()> {
+        self.0.exec(
+            change(id)
+                .value("config", config.to_string())
+                .value("caps", serde_json::to_string(caps)?)
                 .value("updated", at),
         )?;
         Ok(())

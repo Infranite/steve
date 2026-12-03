@@ -362,6 +362,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                     auth: "oauth".into(),
                     granted_scopes: vec![],
                     caps: vec!["repo.write".into()],
+                    disabled_caps: vec![],
                     credential_item: None,
                     status: "ok".into(),
                     health: HealthState::default(),

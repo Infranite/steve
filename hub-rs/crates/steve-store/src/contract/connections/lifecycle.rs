@@ -30,17 +30,19 @@ pub struct RuntimeConnection {
 }
 
 pub fn has_enabled_cap(r: &mut impl Read, id: &str, cap: &str) -> Result<bool> {
-    let caps: Option<String> = r.one(
+    let row: Option<(String, String)> = r.one(
         Query::select()
-            .column("caps")
+            .columns(["caps", "disabled_caps"])
             .from("connections")
             .and_where(Expr::col("id").eq(id))
             .and_where(Expr::col("status").ne("revoked")),
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(caps
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .is_some_and(|caps| caps.iter().any(|enabled| enabled == cap)))
+    Ok(row.is_some_and(|(raw_caps, raw_disabled)| {
+        let caps = serde_json::from_str::<Vec<String>>(&raw_caps).unwrap_or_default();
+        let disabled = serde_json::from_str::<Vec<String>>(&raw_disabled).unwrap_or_default();
+        caps.iter().any(|enabled| enabled == cap) && !disabled.iter().any(|off| off == cap)
+    }))
 }
 
 pub fn is_live_account(r: &mut impl Read, ws: &str, conn: &str, account: &str) -> Result<bool> {

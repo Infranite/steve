@@ -187,11 +187,7 @@ pub fn is_channel_adapter(ch: &Channels, adapter: &str) -> bool {
 }
 
 struct ConnFacts {
-    account_id: String,
-    adapter: String,
-    status: String,
-    caps: Vec<String>,
-    config: Value,
+    row: steve_store::ConnRow,
     name: String,
 }
 
@@ -212,11 +208,7 @@ fn own_conn(
         return Err(ApiError::not_found("连接"));
     }
     Ok(ConnFacts {
-        account_id: row.account_id,
-        adapter: row.adapter,
-        status: row.status,
-        caps: row.caps,
-        config: row.config,
+        row,
         name: if account.display_name.is_empty() {
             account.handle_display
         } else {
@@ -233,9 +225,10 @@ pub fn out(
     conn: &str,
 ) -> ChannelResult<AccountOut> {
     let f = own_conn(r, viewer, conn)?;
-    if !is_channel_adapter(ch, &f.adapter) {
+    if !is_channel_adapter(ch, &f.row.adapter) {
         return Err(ApiError::not_found("连接"));
     }
+    let caps = ch.connections().effective_caps(&f.row);
     let ws = &viewer.ws;
     let (_, mode) = bindings::connection_account(r, ws, conn)?;
     let settings = spaces::channel_settings(r, ws, conn)?;
@@ -274,17 +267,19 @@ pub fn out(
         .filter(|l| crate::inbound::LATE_MS.contains(l))
         .unwrap_or(crate::inbound::DEFAULT_LATE_MS)
         / 60_000;
-    let (system, provider) = provider_of(ch, &f.adapter);
+    let (system, provider) = provider_of(ch, &f.row.adapter);
     let platform_name = match mode {
         Mode::Bot => format!("{}（应用机器人）", f.name),
         Mode::Own => format!("{}（你本人）", f.name),
     };
     let permissions = f
+        .row
         .config
         .get("permissions")
         .filter(|p| p.is_array())
         .cloned();
     let missing_permissions = f
+        .row
         .config
         .get("missing_permissions")
         .and_then(Value::as_array)
@@ -297,26 +292,27 @@ pub fn out(
         .unwrap_or_default();
     Ok(AccountOut {
         connection_id: conn.to_string(),
-        account_id: f.account_id,
+        account_id: f.row.account_id,
         persona: bindings::account_persona(r, ws, conn)?,
-        adapter: f.adapter.clone(),
+        adapter: f.row.adapter.clone(),
         system,
         provider,
         mode,
         name: f.name,
         platform_name,
-        status: f.status,
-        caps: f.caps,
+        status: f.row.status,
+        caps,
         duty,
         rules,
         trigger,
-        features: features_of(ch, &f.adapter),
-        receive: ch.decl(&f.adapter).map(|d| d.receive),
+        features: features_of(ch, &f.row.adapter),
+        receive: ch.decl(&f.row.adapter).map(|d| d.receive),
         spaces,
         permissions,
         missing_permissions,
-        self_built: f.config.get("self_built").and_then(Value::as_bool),
+        self_built: f.row.config.get("self_built").and_then(Value::as_bool),
         permissions_checked_at: f
+            .row
             .config
             .get("permissions_checked_at")
             .and_then(Value::as_i64),
@@ -532,7 +528,7 @@ pub fn patch(
 ) -> ChannelResult<()> {
     p.check()?;
     let f = own_conn(tx, viewer, conn)?;
-    if !is_channel_adapter(ch, &f.adapter) {
+    if !is_channel_adapter(ch, &f.row.adapter) {
         return Err(ApiError::not_found("连接"));
     }
     let ws = &viewer.ws;

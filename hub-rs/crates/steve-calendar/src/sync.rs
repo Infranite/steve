@@ -542,12 +542,9 @@ impl Calendar {
         if !matches!(row.status.as_str(), "ok" | "error") {
             return Ok(None);
         }
-        let checks_cal_read = self.connections().provider(&row.adapter).is_some_and(|p| {
-            p.available_caps_for(&row.granted_scopes, &row.config)
-                .iter()
-                .any(|c| c == "cal.read")
-        });
-        if checks_cal_read && !row.caps.iter().any(|c| c == "cal.read") {
+        let (caps, available) = self.connections().effective_caps_and_available(&row);
+        let checks_cal_read = available.iter().any(|c| c == "cal.read");
+        if checks_cal_read && !caps.iter().any(|c| c == "cal.read") {
             return Ok(None);
         }
         let cx = self.connections().cx(ws, conn).map_err(api)?;

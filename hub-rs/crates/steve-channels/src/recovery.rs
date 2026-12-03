@@ -128,9 +128,12 @@ impl ChangeOp for Permission {
             &Viewer::bare(cx.ws, cx.actor),
             op["connection_id"].as_str().unwrap_or(""),
         )?;
-        let enabled = row.caps.iter().any(|c| c == spaces::SEND_AS_USER_CAP);
+        let ch = self.0.get().ok_or_else(|| ApiError::rule("渠道尚未就绪"))?;
+        let enabled = ch.connections().has_cap(&row, spaces::SEND_AS_USER_CAP);
         if !enabled {
             row.caps.push(spaces::SEND_AS_USER_CAP.into());
+            row.disabled_caps.retain(|c| c != spaces::SEND_AS_USER_CAP);
+            row.caps = ch.connections().effective_caps(&row);
             Connections(w).update(&row, steve_store::now())?;
             Connections(w).set_enabled_at(&row.id, steve_store::now())?;
             w.emit(steve_types::DomainEvent::from(
@@ -168,6 +171,17 @@ impl ChangeOp for Permission {
                 return Ok(());
             }
             row.caps.retain(|c| c != spaces::SEND_AS_USER_CAP);
+            if !row
+                .disabled_caps
+                .iter()
+                .any(|c| c == spaces::SEND_AS_USER_CAP)
+            {
+                row.disabled_caps.push(spaces::SEND_AS_USER_CAP.into());
+                row.disabled_caps.sort();
+            }
+            if let Some(ch) = self.0.get() {
+                row.caps = ch.connections().effective_caps(&row);
+            }
             Connections(w).update(&row, steve_store::now())?;
             w.emit(steve_types::DomainEvent::from(
                 steve_types::ChannelsEvent::Connection {
@@ -213,15 +227,9 @@ pub fn propose(ch: &Channels, who: &Caller, message: &str) -> ApiResult<changes:
             })?;
         let conn = d.result["recovery"]["connection_id"].as_str().unwrap_or("");
         let row = own(r, &viewer, conn)?;
-        let provider = ch
-            .connections()
-            .provider(&row.adapter)
-            .ok_or_else(|| ApiError::rule("渠道服务不可用"))?;
-        if row.caps.iter().any(|c| c == spaces::SEND_AS_USER_CAP)
-            || !provider
-                .available_caps_for(&row.granted_scopes, &row.config)
-                .iter()
-                .any(|c| c == spaces::SEND_AS_USER_CAP)
+        let (caps, available) = ch.connections().effective_caps_and_available(&row);
+        if caps.iter().any(|c| c == spaces::SEND_AS_USER_CAP)
+            || !available.iter().any(|c| c == spaces::SEND_AS_USER_CAP)
         {
             return Err(ApiError::rule(
                 "本地代发能力无需恢复或平台尚未授权；请到接入核对平台权限",
