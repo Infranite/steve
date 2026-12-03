@@ -38,3 +38,46 @@ export function targetConversationMessage(
   const id = ctx?.reply_to?.id?.trim() || subjectId?.trim()
   return id || undefined
 }
+
+export type OwnedDraftSets = {
+  decisions: ReadonlySet<string>
+  subjects: ReadonlySet<string>
+}
+
+export type DraftRecordLike = {
+  id: string
+  direction: string
+  out?: { status: string; decision: string | null } | null
+}
+
+/** True when a channel record is rendered once by `<ConversationDraft>` rather than the IM timeline. */
+export function isOwnedDraftRecord(record: DraftRecordLike, owned: OwnedDraftSets): boolean {
+  return (
+    record.direction === "out" &&
+    record.out?.status === "draft" &&
+    ((!!record.out.decision && owned.decisions.has(record.out.decision)) || owned.subjects.has(record.id))
+  )
+}
+
+/** True when an anchored focus id belongs to an open `<ConversationDraft>` bubble, matching either
+ *  its `subject_id` directly or a filtered draft record owned only via `out.decision`. */
+export function isOwnedDraftAnchor(
+  focusId: string,
+  records: readonly DraftRecordLike[],
+  owned: OwnedDraftSets,
+): boolean {
+  return owned.subjects.has(focusId) || records.some((r) => r.id === focusId && isOwnedDraftRecord(r, owned))
+}
+
+/** Resolves the header fallback banner for the active anchor only, ignoring stale server or client
+ *  fallback state from a previous `?m=` anchor during same-conversation transitions. */
+export function activeFocusFallback<T extends string>(
+  focus: string | undefined,
+  anchoredTo: string | undefined,
+  serverFallback: T | null | undefined,
+  unresolved: { focus: string; reason: T } | null,
+): T | null {
+  if (!focus) return null
+  if (anchoredTo === focus && serverFallback) return serverFallback
+  return unresolved?.focus === focus ? unresolved.reason : null
+}
