@@ -967,6 +967,7 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_self_hosted_local_archive_handoff_and_structured_fallback(self):
         repo_root = CI_WORKFLOW.parents[2]
+        rerun_mod = load_script_module("test_ci_workflow_local_archive_rerun", "rerun-unacquired.py")
         build_macos = extract_job_block(self.text, "rust-build-macos")
         test_macos = extract_job_block(self.text, "rust-test-macos")
 
@@ -976,21 +977,37 @@ class CiWorkflowTests(unittest.TestCase):
 
         dl_pos = test_macos.index("- name: Download compiled Rust test archive")
         locate_pos = test_macos.index("- name: Locate local compiled Rust test archive on self-hosted runner")
+        require_step_header = f"- name: {rerun_mod.REQUIRE_LOCAL_ARCHIVE_STEP_NAME}"
+        require_pos = test_macos.index(require_step_header)
         extract_pos = test_macos.index("- name: Extract archive and record shard test list")
         self.assertLess(dl_pos, locate_pos)
-        self.assertLess(locate_pos, extract_pos)
+        self.assertLess(locate_pos, require_pos)
+        self.assertLess(require_pos, extract_pos)
 
         dl_step = test_macos[dl_pos:locate_pos]
         self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted != 'true' }}", dl_step)
-        locate_step = test_macos[locate_pos:extract_pos]
+        locate_step = test_macos[locate_pos:require_pos]
+        self.assertIn("id: locate-local-archive", locate_step)
         self.assertIn("if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}", locate_step)
         self.assertIn("python3 scripts/self-hosted-local-archive.py locate", locate_step)
         self.assertIn('--github-env "$GITHUB_ENV"', locate_step)
+        self.assertIn('--github-output "$GITHUB_OUTPUT"', locate_step)
+
+        require_step = test_macos[require_pos:extract_pos]
+        self.assertIn("id: require-local-archive", require_step)
+        self.assertIn(
+            "if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' && steps.locate-local-archive.outputs.status == 'missing' }}",
+            require_step,
+        )
+        self.assertIn("exit 1", require_step)
 
         extract_step = test_macos[extract_pos:test_macos.index("- name: Restore cached restic archives")]
         self.assertIn('if [ "${SELF_HOSTED:-}" = "true" ] && [ "${SHARDS:-1}" != "1" ]; then', extract_step)
         self.assertIn('slim-nextest-archive.py extract "${ARCHIVE_FILE:-rust-test-archive.tar.zst}" --to hub-rs', extract_step)
-        self.assertIn('prune-self-hosted-cache.py --remove-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', test_macos)
+
+        prune_step = test_macos[test_macos.index(f"- name: {rerun_mod.PRUNE_STEP_NAME}"):]
+        self.assertIn('prune-self-hosted-cache.py --remove-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', prune_step)
+        self.assertIn('prune-self-hosted-cache.py --keep-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', prune_step)
 
         for linux_job in ("rust-build-linux", "rust-test-linux"):
             linux_body = extract_job_block(self.text, linux_job)
@@ -1001,11 +1018,23 @@ class CiWorkflowTests(unittest.TestCase):
         local_archive_py = (repo_root / "scripts/self-hosted-local-archive.py").read_text(encoding="utf-8")
         rerun_py = (repo_root / "scripts/rerun-unacquired.py").read_text(encoding="utf-8")
         ci_rerun_yml = (CI_WORKFLOW.parent / "ci-rerun.yml").read_text(encoding="utf-8")
+        contributing_md = (repo_root / "CONTRIBUTING.md").read_text(encoding="utf-8")
         script_checks = (repo_root / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
 
-        self.assertIn("STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING", local_archive_py)
-        self.assertIn("STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING", rerun_py)
-        self.assertIn("STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING", ci_rerun_yml)
+        for rel, content in (
+            ("scripts/self-hosted-local-archive.py", local_archive_py),
+            ("scripts/rerun-unacquired.py", rerun_py),
+            (".github/workflows/ci.yml", self.text),
+            (".github/workflows/ci-rerun.yml", ci_rerun_yml),
+            ("CONTRIBUTING.md", contributing_md),
+        ):
+            self.assertNotIn(
+                "STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING",
+                content,
+                f"{rel} must not use text annotation marker fallback",
+            )
+        self.assertIn("REQUIRE_LOCAL_ARCHIVE_STEP_NAME", rerun_py)
+        self.assertIn(rerun_mod.REQUIRE_LOCAL_ARCHIVE_STEP_NAME, ci_rerun_yml)
         self.assertIn("python3 scripts/test-self-hosted-local-archive.py", script_checks)
 
     def test_all_rust_toolchain_jobs_use_composite_action_and_self_hosted_local_selection(self):

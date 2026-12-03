@@ -5,11 +5,14 @@ Runs as a post-step (`if: always()`) on self-hosted macOS CI and Release jobs:
 1. Deletes per-run ephemeral artifacts inside the checkout (`GITHUB_WORKSPACE`),
    such as `rust-test-archive.tar.zst`, `release-restic`, `release-assets`,
    `web/dist`, and extracted `hub-rs/target` directories.
-2. Measures total disk usage under the runner workspace (`RUNNER_WORKSPACE`)
+2. Removes explicitly completed (`--remove-local-archive`), expired (`> 2h`), and stale
+   `.tmp.` local handoff archives inside `$RUNNER_WORKSPACE/rust-test-archives`.
+3. Measures total disk usage under the runner workspace (`RUNNER_WORKSPACE`)
    without following symlinks.
-3. If usage exceeds `SELF_HOSTED_WORKSPACE_MAX_GB` (150 GiB), prunes persistent
-   `cargo-target-*` directories inside `RUNNER_WORKSPACE` (oldest first) until
-   usage is back under the cap.
+4. If usage exceeds `SELF_HOSTED_WORKSPACE_MAX_GB` (150 GiB), first prunes rebuildable
+   persistent `cargo-target-*` directories (oldest first) until usage is back under the cap;
+   only if usage still remains over the cap after all persistent caches are removed, falls back
+   to evicting surviving unkept local handoff archives (oldest first).
 """
 from __future__ import annotations
 
@@ -43,6 +46,9 @@ LOCAL_ARCHIVES_DIR = "rust-test-archives"
 # delete an active CI local handoff archive, while stale archives still expire deterministically.
 LOCAL_ARCHIVE_MAX_AGE_SECONDS = 2 * 60 * 60
 LOCAL_ARCHIVE_TMP_MARKER = ".tmp."
+# 30 minutes exceeds any cross-filesystem `.tmp.` copy duration during `stage`, preventing a
+# concurrent prune from deleting an in-flight staging file while still reaping abandoned temps.
+LOCAL_ARCHIVE_TMP_MAX_AGE_SECONDS = 30 * 60
 
 
 @dataclass(frozen=True)
@@ -173,6 +179,7 @@ def prune_workspace(
     keep_local_archive: str | None = None,
     remove_local_archive: str | None = None,
     local_archive_max_age_seconds: float = LOCAL_ARCHIVE_MAX_AGE_SECONDS,
+    local_archive_tmp_max_age_seconds: float = LOCAL_ARCHIVE_TMP_MAX_AGE_SECONDS,
     now: float | None = None,
 ) -> PruneReport:
     if keep_local_archive is not None:
@@ -195,15 +202,20 @@ def prune_workspace(
     effective_now = time.time() if now is None else now
     removed_local_archives: list[str] = []
 
-    # 1. Remove explicitly finished, leftover `.tmp.`, and expired local handoff archives.
+    # 1. Remove explicitly finished, expired, and stale leftover `.tmp.` local handoff files.
     _, local_files = _iter_local_archive_files(workspace_resolved)
     surviving_local_files: list[tuple[float, Path]] = []
     for mtime, cand in local_files:
         is_kept = keep_local_archive is not None and cand.name == keep_local_archive
-        expired = not is_kept and (effective_now - mtime) >= local_archive_max_age_seconds
+        age = effective_now - mtime
+        if LOCAL_ARCHIVE_TMP_MARKER in cand.name:
+            if not is_kept and age >= local_archive_tmp_max_age_seconds:
+                cand.unlink(missing_ok=True)
+                removed_local_archives.append(cand.name)
+            continue
+        expired = not is_kept and age >= local_archive_max_age_seconds
         explicit_rm = remove_local_archive is not None and cand.name == remove_local_archive and not is_kept
-        leftover_tmp = not is_kept and LOCAL_ARCHIVE_TMP_MARKER in cand.name
-        if explicit_rm or leftover_tmp or expired:
+        if explicit_rm or expired:
             cand.unlink(missing_ok=True)
             removed_local_archives.append(cand.name)
         else:
@@ -214,43 +226,45 @@ def prune_workspace(
     pruned: list[str] = []
 
     if current_bytes > limit_bytes:
-        # 2a. Under disk pressure, evict non-kept local archives (oldest first) before persistent Cargo caches.
-        for _, cand in surviving_local_files:
+        # 2a. Prune rebuildable persistent target caches first (oldest first) so active sibling
+        # runs' <2h handoff archives are preserved whenever disk cap can be met from caches.
+        candidates: list[tuple[float, Path]] = []
+        with os.scandir(workspace_resolved) as entries:
+            for entry in entries:
+                if not entry.name.startswith(persistent_prefix):
+                    continue
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                cand = Path(entry.path)
+                cand_resolved = cand.resolve()
+                if not _is_within(cand_resolved, workspace_resolved) or cand_resolved == workspace_resolved:
+                    continue
+                try:
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, cand))
+
+        candidates.sort(key=lambda item: (item[0], item[1].name))
+        for _, cand in candidates:
             if current_bytes <= limit_bytes:
                 break
-            if keep_local_archive is not None and cand.name == keep_local_archive:
-                continue
             cand_size = directory_size_bytes(cand)
-            cand.unlink(missing_ok=True)
-            removed_local_archives.append(cand.name)
+            shutil.rmtree(cand)
+            pruned.append(cand.name)
             current_bytes = max(0, current_bytes - cand_size)
 
-        # 2b. If still above the cap, prune oldest persistent target cache first.
+        # 2b. Only if still above the cap after emptying persistent caches, evict surviving
+        # non-kept local handoff archives (oldest first) as a last resort.
         if current_bytes > limit_bytes:
-            candidates: list[tuple[float, Path]] = []
-            with os.scandir(workspace_resolved) as entries:
-                for entry in entries:
-                    if not entry.name.startswith(persistent_prefix):
-                        continue
-                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                        continue
-                    cand = Path(entry.path)
-                    cand_resolved = cand.resolve()
-                    if not _is_within(cand_resolved, workspace_resolved) or cand_resolved == workspace_resolved:
-                        continue
-                    try:
-                        mtime = entry.stat(follow_symlinks=False).st_mtime
-                    except OSError:
-                        mtime = 0.0
-                    candidates.append((mtime, cand))
-
-            candidates.sort(key=lambda item: (item[0], item[1].name))
-            for _, cand in candidates:
+            for _, cand in surviving_local_files:
                 if current_bytes <= limit_bytes:
                     break
+                if keep_local_archive is not None and cand.name == keep_local_archive:
+                    continue
                 cand_size = directory_size_bytes(cand)
-                shutil.rmtree(cand)
-                pruned.append(cand.name)
+                cand.unlink(missing_ok=True)
+                removed_local_archives.append(cand.name)
                 current_bytes = max(0, current_bytes - cand_size)
 
         current_bytes = directory_size_bytes(workspace_resolved)
@@ -282,6 +296,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=LOCAL_ARCHIVE_MAX_AGE_SECONDS,
         help="delete unkept local handoff archives older than this age in seconds",
     )
+    parser.add_argument(
+        "--local-archive-tmp-max-age-seconds",
+        type=float,
+        default=LOCAL_ARCHIVE_TMP_MAX_AGE_SECONDS,
+        help="delete unkept `.tmp.` staging leftovers older than this age in seconds",
+    )
     return parser
 
 
@@ -292,6 +312,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
         return 2
     if args.local_archive_max_age_seconds < 0:
         print("error: --local-archive-max-age-seconds must be non-negative", file=sys.stderr)
+        return 2
+    if args.local_archive_tmp_max_age_seconds < 0:
+        print("error: --local-archive-tmp-max-age-seconds must be non-negative", file=sys.stderr)
         return 2
     try:
         keep_name = (
@@ -319,6 +342,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
         keep_local_archive=keep_name,
         remove_local_archive=remove_name,
         local_archive_max_age_seconds=args.local_archive_max_age_seconds,
+        local_archive_tmp_max_age_seconds=args.local_archive_tmp_max_age_seconds,
     )
     print(
         "self-hosted cache prune: "

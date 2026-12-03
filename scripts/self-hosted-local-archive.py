@@ -8,9 +8,12 @@ same disk wastes minutes and fails over slow links. Instead, `rust-build-macos` 
 archive under `$RUNNER_WORKSPACE/rust-test-archives/run-<run_id>-<run_attempt>.tar.zst`, and
 `rust-test-macos` locates that exact file directly on disk.
 
-If the archive is missing or empty, `locate` emits a structured GitHub Actions error annotation
-with `STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING` and exits 1 so `scripts/rerun-unacquired.py`
-falls back cleanly to GitHub-hosted runners on the next attempt.
+When the archive is missing or empty, `locate` writes `status=missing` to `GITHUB_OUTPUT`
+and exits `0` so the dedicated `Require self-hosted local Rust test archive` workflow gate
+step fails structurally and `scripts/rerun-unacquired.py` falls back cleanly to GitHub-hosted
+runners on the next attempt. Genuine configuration or security errors (invalid IDs, symlinks,
+path escapes, non-file paths) exit non-zero directly in `locate` without setting `status=missing`
+so they fail fast and are never masked by an automatic rerun.
 """
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ from typing import Mapping, Sequence
 LOCAL_ARCHIVES_DIR = "rust-test-archives"
 LOCAL_ARCHIVE_PREFIX = "run-"
 LOCAL_ARCHIVE_SUFFIX = ".tar.zst"
-LOCAL_ARCHIVE_MISSING_MARKER = "STEVE_SELF_HOSTED_LOCAL_ARCHIVE_MISSING"
+FALLBACK_MISSING_REASONS = frozenset({"missing", "empty"})
 COPY_CHUNK_BYTES = 1024 * 1024
 
 
@@ -168,6 +171,13 @@ def _format_mib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MiB"
 
 
+def _write_key_value(path: Path | None, key: str, value: str) -> None:
+    if path is None:
+        return
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f"{key}={value}\n")
+
+
 def _append_step_summary(line: str, env: Mapping[str, str]) -> None:
     summary_path = env.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
@@ -194,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     loc.add_argument("--run-id", required=True, help="GitHub Actions run ID")
     loc.add_argument("--run-attempt", required=True, help="GitHub Actions run attempt")
     loc.add_argument("--github-env", type=Path, default=None, help="GITHUB_ENV file to write ARCHIVE_FILE to")
+    loc.add_argument("--github-output", type=Path, default=None, help="GITHUB_OUTPUT file to write status=found|missing to")
     return parser
 
 
@@ -219,6 +230,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
         return 0
 
     if args.command == "locate":
+        gh_env_path = args.github_env or (Path(env["GITHUB_ENV"]) if env.get("GITHUB_ENV") else None)
+        gh_output_path = args.github_output or (Path(env["GITHUB_OUTPUT"]) if env.get("GITHUB_OUTPUT") else None)
         try:
             res = locate_archive(
                 workspace=args.workspace,
@@ -226,21 +239,20 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
                 run_attempt=args.run_attempt,
             )
         except LocalArchiveError as err:
-            expected_name = f"{LOCAL_ARCHIVE_PREFIX}{args.run_id}-{args.run_attempt}{LOCAL_ARCHIVE_SUFFIX}"
-            expected = args.workspace / LOCAL_ARCHIVES_DIR / expected_name
-            print(
-                f"::error title=Self-hosted local test archive missing::"
-                f"{LOCAL_ARCHIVE_MISSING_MARKER} expected={expected} "
-                f"run_id={args.run_id} run_attempt={args.run_attempt} reason={err.reason}",
-                flush=True,
-            )
+            if err.reason in FALLBACK_MISSING_REASONS:
+                _write_key_value(gh_output_path, "status", "missing")
+                summary = (
+                    f"self-hosted-local-archive locate: status=missing reason={err.reason} "
+                    f"run_id={args.run_id} run_attempt={args.run_attempt}"
+                )
+                print(f"{summary} ({err})", file=sys.stderr, flush=True)
+                _append_step_summary(summary, env)
+                return 0
             print(f"✗ self-hosted-local-archive locate failed ({err.reason}): {err}", file=sys.stderr, flush=True)
             return 1
 
-        gh_env_path = args.github_env or (Path(env["GITHUB_ENV"]) if env.get("GITHUB_ENV") else None)
-        if gh_env_path is not None:
-            with gh_env_path.open("a", encoding="utf-8") as handle:
-                handle.write(f"ARCHIVE_FILE={res.path}\n")
+        _write_key_value(gh_env_path, "ARCHIVE_FILE", str(res.path))
+        _write_key_value(gh_output_path, "status", "found")
 
         summary = (
             f"self-hosted-local-archive locate: path={res.path} size={_format_mib(res.size_bytes)} "

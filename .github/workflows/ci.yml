@@ -749,6 +749,7 @@ jobs:
           --name rust-archive-macos-15
           --expect-file rust-test-archive.tar.zst
       - name: Locate local compiled Rust test archive on self-hosted runner
+        id: locate-local-archive
         if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' }}
         env:
           RUN_ID: ${{ github.run_id }}
@@ -759,6 +760,13 @@ jobs:
           --run-id "$RUN_ID"
           --run-attempt "$RUN_ATTEMPT"
           --github-env "$GITHUB_ENV"
+          --github-output "$GITHUB_OUTPUT"
+      - name: Require self-hosted local Rust test archive
+        id: require-local-archive
+        if: ${{ needs.rust-plan.outputs.macos_self_hosted == 'true' && steps.locate-local-archive.outputs.status == 'missing' }}
+        run: |
+          echo "Local self-hosted Rust test archive is missing or empty; failing this gate step so CI rerun falls back to hosted macOS." >&2
+          exit 1
       - name: Extract archive and record shard test list
         id: rust-list
         env:
@@ -855,7 +863,7 @@ jobs:
           if [ "${SHARDS:-1}" = "1" ]; then
             python3 scripts/prune-self-hosted-cache.py --remove-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"
           else
-            python3 scripts/prune-self-hosted-cache.py
+            python3 scripts/prune-self-hosted-cache.py --keep-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"
           fi
   # Proves for each platform that its shards together ran the entire test inventory from `rust-build-*`,
   # each test exactly once and passing on its first try. Reads only JSON/XML on Linux.
