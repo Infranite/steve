@@ -513,17 +513,28 @@ struct Fetched {
     output_text: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Freshly fetched repository-declared required check contexts per branch.
     required_checks: BTreeMap<String, BTreeSet<String>>,
-    /// Whether an Actions job ran at least one step (`true` = steps non-empty, `false` = `steps: []`),
-    /// keyed by check-run/job `ext_id` (matches `scripts/rerun-unacquired.py`).
-    job_has_steps: BTreeMap<String, bool>,
+    /// Structured per-job step facts extracted from Actions `/jobs` (`has_steps`,
+    /// `has_failed_step`, `has_cancelled_step`, `has_timed_out_step`), keyed by check-run `ext_id`.
+    job_steps: BTreeMap<String, crate::ci_triage::JobStepFacts>,
     /// Live latest-attempt workflow run state (`status`, `conclusion`, `run_attempt`) keyed by
     /// Actions `run_id` (from `GET /repos/{o}/{r}/actions/runs/{id}`).
     live_runs: BTreeMap<i64, crate::ci_triage::LiveRunState>,
     /// `workflow_run.run_attempt` from the incoming webhook payload (if any).
     webhook_run_attempts: BTreeMap<i64, u64>,
+    /// `workflow_run.path` from the incoming webhook payload (if any).
+    webhook_workflow_paths: BTreeMap<i64, String>,
     /// Complete latest-attempt Actions job rows fetched for failing workflow runs so out-of-order
     /// webhooks observe cancelled/unacquired siblings and newer attempts.
     run_jobs: BTreeMap<i64, Vec<CheckRow>>,
+    /// Structured workflow YAML `jobs.<id>.needs` graph resolved onto job display names, keyed by
+    /// Actions `run_id`.
+    job_needs: BTreeMap<i64, BTreeMap<String, Vec<String>>>,
+    /// Structured workflow YAML `jobs.<id>.timeout-minutes` limits (ms) resolved onto job display
+    /// names, keyed by Actions `run_id`.
+    job_timeouts_ms: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// Workflow `run_id`s whose Contents API workflow YAML fetch failed with a transient error
+    /// (HTTP 408/429/5xx, rate limit, unreachable, or network timeout).
+    workflow_yaml_transient_errors: BTreeSet<i64>,
 }
 
 impl GitHub {
@@ -1006,16 +1017,235 @@ fn simulate_checks(existing: &[CheckRow], incoming: &[CheckRow], sha: &str) -> V
     out
 }
 
+fn extract_job_step_facts(v: &Value) -> crate::ci_triage::JobStepFacts {
+    let steps = v["steps"].as_array();
+    let has_steps = steps.is_some_and(|a| !a.is_empty());
+    let has_failed_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("failure"))
+    });
+    let has_cancelled_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("cancelled"))
+    });
+    let has_timed_out_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("timed_out"))
+    });
+    crate::ci_triage::JobStepFacts {
+        has_steps,
+        has_failed_step,
+        has_cancelled_step,
+        has_timed_out_step,
+    }
+}
+
+fn record_workflow_yaml_metric(outcome: &'static str) {
+    metrics::counter!(
+        "steve_github_workflow_yaml_fetch_total",
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
+#[derive(Clone)]
+enum WorkflowYamlFetch {
+    Loaded(crate::workflow_yaml::WorkflowDef),
+    Unavailable,
+    TransientError,
+}
+
+fn is_transient_yaml_fetch_error(err: &crate::api::GhError) -> bool {
+    is_transient_gh_error(err)
+        || matches!(
+            err,
+            crate::api::GhError::Status {
+                status: 408 | 429,
+                ..
+            }
+        )
+}
+
+async fn fetch_workflow_def(
+    conn: &crate::api::GhConn,
+    repo: &RepoRow,
+    wf_path: &str,
+    ref_sha: &str,
+    cache: &mut BTreeMap<(String, String), WorkflowYamlFetch>,
+) -> WorkflowYamlFetch {
+    let key = (wf_path.to_owned(), ref_sha.to_owned());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let Some(url) = crate::workflow_yaml::contents_api_path(&repo.full_name, wf_path, ref_sha)
+    else {
+        tracing::warn!(
+            repo = %repo.full_name,
+            wf_path,
+            ref_sha,
+            "skipping unsafe or empty workflow YAML path"
+        );
+        record_workflow_yaml_metric("invalid_path");
+        cache.insert(key, WorkflowYamlFetch::Unavailable);
+        return WorkflowYamlFetch::Unavailable;
+    };
+    let parsed = match conn.get(&url).await {
+        Ok(body) => match crate::workflow_yaml::decode_github_contents_yaml(&body) {
+            Ok(yaml) => {
+                record_workflow_yaml_metric("ok");
+                WorkflowYamlFetch::Loaded(crate::workflow_yaml::parse_workflow_yaml(&yaml))
+            }
+            Err(crate::workflow_yaml::ContentsDecodeError::TooLarge) => {
+                tracing::warn!(
+                    repo = %repo.full_name,
+                    wf_path,
+                    ref_sha,
+                    "workflow YAML exceeded max byte cap"
+                );
+                record_workflow_yaml_metric("too_large");
+                WorkflowYamlFetch::Unavailable
+            }
+            Err(crate::workflow_yaml::ContentsDecodeError::InvalidPayload) => {
+                tracing::warn!(
+                    repo = %repo.full_name,
+                    wf_path,
+                    ref_sha,
+                    "unexpected GitHub contents payload for workflow YAML"
+                );
+                record_workflow_yaml_metric("decode_error");
+                WorkflowYamlFetch::Unavailable
+            }
+        },
+        Err(crate::api::GhError::Status { status: 404, .. }) => {
+            tracing::debug!(
+                repo = %repo.full_name,
+                wf_path,
+                ref_sha,
+                "workflow YAML not found at ref"
+            );
+            record_workflow_yaml_metric("not_found");
+            WorkflowYamlFetch::Unavailable
+        }
+        Err(err) => {
+            tracing::debug!(
+                repo = %repo.full_name,
+                wf_path,
+                ref_sha,
+                %err,
+                "failed to fetch workflow YAML"
+            );
+            record_workflow_yaml_metric("error");
+            if is_transient_yaml_fetch_error(&err) {
+                WorkflowYamlFetch::TransientError
+            } else {
+                WorkflowYamlFetch::Unavailable
+            }
+        }
+    };
+    cache.insert(key, parsed.clone());
+    parsed
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_prioritized_annotations(
+    conn: &crate::api::GhConn,
+    repo: &RepoRow,
+    f: &mut Fetched,
+    failing_run_ids: &[String],
+    cancelled_run_ids: &[String],
+    seen_ann: &mut BTreeSet<String>,
+    known_required_lower: &BTreeSet<String>,
+) {
+    let find_check = |ext_id: &str| -> Option<&CheckRow> {
+        f.run_jobs
+            .values()
+            .flatten()
+            .chain(f.checks.iter())
+            .find(|c| c.ext_id == ext_id)
+    };
+    let has_dag_needs = |c: &CheckRow| -> bool {
+        let Some(rid) = c.run_id else {
+            return false;
+        };
+        let lower = c.name.trim().to_ascii_lowercase();
+        f.job_needs
+            .get(&rid)
+            .and_then(|m| {
+                m.get(&lower).or_else(|| {
+                    m.iter()
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case(&lower))
+                        .map(|(_, v)| v)
+                })
+            })
+            .is_some_and(|deps| !deps.is_empty())
+    };
+    let is_gate_id = |ext_id: &str| -> bool {
+        find_check(ext_id).is_some_and(|c| {
+            known_required_lower.contains(&c.name.trim().to_ascii_lowercase()) || has_dag_needs(c)
+        })
+    };
+    let mut prioritized_ids: Vec<String> = Vec::new();
+    for id in failing_run_ids.iter().filter(|id| !is_gate_id(id)) {
+        prioritized_ids.push(id.clone());
+    }
+    prioritized_ids.extend(failing_run_ids.iter().cloned());
+
+    // Fetch annotations on `cancelled` jobs ONLY when positively observed with `steps: []`
+    // (supporting pre-existing `#870` `is_unacquired_job` detection, follow-up F1). Step-running
+    // cancelled jobs are classified strictly via structured workflow `timeout-minutes` & step enums.
+    let empty_step_priority = |ext_id: &str| -> (u8, u8) {
+        let waited = find_check(ext_id)
+            .is_some_and(|c| matches!((c.started, c.completed), (Some(s), Some(e)) if e > s));
+        let root_job = find_check(ext_id).is_some_and(|c| !has_dag_needs(c));
+        (u8::from(!root_job), u8::from(!waited))
+    };
+    let mut empty_step_cancelled: Vec<&String> = cancelled_run_ids
+        .iter()
+        .filter(|id| f.job_steps.get(id.as_str()).is_some_and(|s| !s.has_steps))
+        .collect();
+    empty_step_cancelled.sort_by_key(|id| empty_step_priority(id));
+    for id in empty_step_cancelled {
+        prioritized_ids.push(id.clone());
+    }
+
+    let remaining = crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC.saturating_sub(seen_ann.len());
+    for ext_id in prioritized_ids
+        .into_iter()
+        .filter(|id| seen_ann.insert(id.clone()))
+        .take(remaining)
+    {
+        if ext_id.parse::<i64>().is_err() {
+            continue;
+        }
+        let ann_path = format!(
+            "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
+            repo.full_name,
+            crate::ci_triage::ANNOTATIONS_PER_PAGE
+        );
+        if let Ok(body) = conn.get(&ann_path).await {
+            let parsed = crate::ci_triage::parse_annotations(&body);
+            if !parsed.is_empty() {
+                f.annotations.insert(ext_id, parsed);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn inspect_actions_run(
     conn: &crate::api::GhConn,
     repo: &RepoRow,
     rid: i64,
     now: i64,
+    fallback_sha: &str,
     f: &mut Fetched,
     failing_run_ids: &mut Vec<String>,
     cancelled_run_ids: &mut Vec<String>,
+    workflow_cache: &mut BTreeMap<(String, String), WorkflowYamlFetch>,
 ) {
     let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
+    let mut wf_path = f.webhook_workflow_paths.get(&rid).cloned();
+    let mut ref_sha = (!fallback_sha.is_empty()).then(|| fallback_sha.to_owned());
     if let Ok(run_body) = conn.get(&run_path).await {
         let status = run_body["status"]
             .as_str()
@@ -1038,6 +1268,20 @@ async fn inspect_actions_run(
                 },
             );
         }
+        if let Some(p) = run_body["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            wf_path = Some(p.to_owned());
+        }
+        if let Some(s) = run_body["head_sha"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ref_sha = Some(s.to_owned());
+        }
     }
     if !f.run_jobs.contains_key(&rid) {
         let jobs_path = format!(
@@ -1047,11 +1291,9 @@ async fn inspect_actions_run(
         if let Ok(job_list) = conn.get_all(&jobs_path, Some("jobs")).await {
             let mut rows = Vec::with_capacity(job_list.len());
             for v in &job_list {
-                if let Some(id) = v["id"].as_i64() {
-                    let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                    f.job_has_steps.insert(id.to_string(), has_steps);
-                }
+                let step_facts = extract_job_step_facts(v);
                 if let Some(row) = check_from_job(repo, v, now) {
+                    f.job_steps.insert(row.ext_id.clone(), step_facts);
                     if crate::ci_triage::is_actionable_failure(&row)
                         && !failing_run_ids.contains(&row.ext_id)
                     {
@@ -1066,6 +1308,26 @@ async fn inspect_actions_run(
                 }
             }
             f.run_jobs.insert(rid, rows);
+        }
+    }
+    if !f.job_needs.contains_key(&rid)
+        && let (Some(wf_path), Some(ref_sha)) = (wf_path.as_deref(), ref_sha.as_deref())
+        && let Some(jobs) = f.run_jobs.get(&rid)
+        && !jobs.is_empty()
+    {
+        let job_names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+        match fetch_workflow_def(conn, repo, wf_path, ref_sha, workflow_cache).await {
+            WorkflowYamlFetch::Loaded(def) => {
+                let resolved = def.resolve_for_jobs(&job_names);
+                f.job_needs.insert(rid, resolved.job_needs);
+                if !resolved.job_timeouts_ms.is_empty() {
+                    f.job_timeouts_ms.insert(rid, resolved.job_timeouts_ms);
+                }
+            }
+            WorkflowYamlFetch::TransientError => {
+                f.workflow_yaml_transient_errors.insert(rid);
+            }
+            WorkflowYamlFetch::Unavailable => {}
         }
     }
 }
@@ -1186,6 +1448,13 @@ impl GitHub {
                 if let Some(attempt) = ev_attempt {
                     f.webhook_run_attempts.insert(run, attempt);
                 }
+                if let Some(wf_path) = payload["workflow_run"]["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    f.webhook_workflow_paths.insert(run, wf_path.to_owned());
+                }
                 let concl = payload["workflow_run"]["conclusion"]
                     .as_str()
                     .map(str::trim)
@@ -1266,16 +1535,15 @@ impl GitHub {
                         is_transient_gh_error(&e),
                     )
                 })?;
+                let mut checks = Vec::with_capacity(list.len());
                 for v in &list {
-                    if let Some(id) = v["id"].as_i64() {
-                        let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                        f.job_has_steps.insert(id.to_string(), has_steps);
+                    let step_facts = extract_job_step_facts(v);
+                    if let Some(row) = check_from_job(repo, v, now) {
+                        f.job_steps.insert(row.ext_id.clone(), step_facts);
+                        checks.push(row);
                     }
                 }
-                f.checks = list
-                    .iter()
-                    .filter_map(|v| check_from_job(repo, v, now))
-                    .collect();
+                f.checks = checks;
                 if let Some(run) = payload["workflow_run"]["id"].as_i64() {
                     f.run_jobs.insert(run, f.checks.clone());
                 }
@@ -1397,10 +1665,11 @@ impl GitHub {
             return Ok(f);
         };
 
-        // 0. For failing Actions workflow runs, always fetch live run state (`status`, `conclusion`,
-        //    `run_attempt` — matching `ops/cut-release.py` taking the run's latest attempt) and
-        //    latest-attempt job list (for `scripts/rerun-unacquired.py`'s `not j.get("steps")`
-        //    guard, cancelled siblings, and stale Attempt 1 `CI gate` detection).
+        // 0. For failing Actions workflow runs — and completed runs with cancelled jobs when
+        //    inspection slots remain — fetch live run state (`status`, `conclusion`, `run_attempt`
+        //    matching `ops/cut-release.py`), latest-attempt job/step facts, and workflow YAML
+        //    (`jobs.<id>.needs` + `timeout-minutes`) at `head_sha` without text heuristics.
+        let mut workflow_cache = BTreeMap::new();
         let mut inspected_runs: BTreeSet<i64> = BTreeSet::new();
         for rid in failing_actions_runs
             .iter()
@@ -1413,74 +1682,108 @@ impl GitHub {
                 repo,
                 rid,
                 now,
+                &sha,
                 &mut f,
                 &mut failing_run_ids,
                 &mut cancelled_run_ids,
+                &mut workflow_cache,
             )
             .await;
         }
 
-        // 1. Failing and cancelled check-run annotations (Rule ③ typed infrastructure classifier,
-        //    timeout-minutes cancelled job evidence, and `scripts/rerun-unacquired.py` detection).
-        let mut seen_ann: BTreeSet<String> = BTreeSet::new();
-        for ext_id in failing_run_ids
-            .iter()
-            .chain(cancelled_run_ids.iter())
-            .filter(|id| seen_ann.insert((*id).clone()))
-            .take(crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC)
-        {
-            if ext_id.parse::<i64>().is_err() {
-                continue;
-            }
-            let ann_path = format!(
-                "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
-                repo.full_name,
-                crate::ci_triage::ANNOTATIONS_PER_PAGE
-            );
-            if let Ok(body) = conn.get(&ann_path).await {
-                let parsed = crate::ci_triage::parse_annotations(&body);
-                if !parsed.is_empty() {
-                    f.annotations.insert(ext_id.clone(), parsed);
-                }
-            }
-        }
-
-        // 1b. If a workflow run had no failing gate check yet one of its cancelled jobs hit
-        //     `timeout-minutes`, inspect its live run state and latest-attempt jobs too so
-        //     superseded attempts are still suppressed and timeout evidence is complete.
-        let mut timeout_cancelled_runs: BTreeSet<i64> = BTreeSet::new();
-        for (ext_id, row) in &cancelled_rows_by_ext {
+        let mut cancelled_run_candidates: BTreeMap<i64, u8> = BTreeMap::new();
+        for row in cancelled_rows_by_ext.values() {
             let Some(rid) = row.run_id else {
                 continue;
             };
             if inspected_runs.contains(&rid) {
                 continue;
             }
-            let anns = f.annotations.get(ext_id).map(Vec::as_slice).unwrap_or(&[]);
-            let (title, summary) = f
-                .output_text
-                .get(ext_id)
-                .map(|(t, s)| (t.as_deref(), s.as_deref()))
-                .unwrap_or((None, None));
-            if crate::ci_triage::has_max_execution_time_evidence(row, title, summary, anns) {
-                timeout_cancelled_runs.insert(rid);
-            }
+            let rank = if f
+                .job_steps
+                .get(&row.ext_id)
+                .is_some_and(|s| s.has_timed_out_step)
+            {
+                0
+            } else if matches!((row.started, row.completed), (Some(s), Some(e)) if e > s)
+                || row.started.is_none()
+                || row.completed.is_none()
+            {
+                1
+            } else {
+                2
+            };
+            cancelled_run_candidates
+                .entry(rid)
+                .and_modify(|prev| *prev = (*prev).min(rank))
+                .or_insert(rank);
         }
-        for rid in timeout_cancelled_runs
+        if event == "workflow_run"
+            && let Some(rid) = payload["workflow_run"]["id"].as_i64()
+            && payload["workflow_run"]["conclusion"].as_str() == Some("cancelled")
+            && !inspected_runs.contains(&rid)
+        {
+            cancelled_run_candidates.entry(rid).or_insert(1);
+        }
+        let mut ordered_cancelled_runs: Vec<(u8, i64)> = cancelled_run_candidates
+            .into_iter()
+            .map(|(rid, rank)| (rank, rid))
+            .collect();
+        ordered_cancelled_runs.sort();
+        for (_, rid) in ordered_cancelled_runs
             .into_iter()
             .take(crate::ci_triage::MAX_RUNS_INSPECT_PER_SYNC.saturating_sub(inspected_runs.len()))
         {
+            inspected_runs.insert(rid);
             inspect_actions_run(
                 &conn,
                 repo,
                 rid,
                 now,
+                &sha,
                 &mut f,
                 &mut failing_run_ids,
                 &mut cancelled_run_ids,
+                &mut workflow_cache,
             )
             .await;
         }
+
+        // 1. Check-run annotations for failing checks and empty-step cancelled checks
+        //    (`scripts/rerun-unacquired.py` / F1), strictly prioritized so required gates and
+        //    downstream aggregators never starve root failing jobs.
+        let settings_req = Settings::of(&repo.settings).required_checks;
+        let mut known_required_lower: BTreeSet<String> =
+            crate::ci_triage::effective_required_checks(
+                &repo.poll_state,
+                &settings_req,
+                &repo.default_branch,
+            )
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        if let Some(obj) = repo.poll_state["required_checks"].as_object() {
+            for entry in obj.values() {
+                if let Some(arr) = entry["contexts"].as_array() {
+                    for v in arr {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            known_required_lower.insert(s.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen_ann: BTreeSet<String> = BTreeSet::new();
+        fetch_prioritized_annotations(
+            &conn,
+            repo,
+            &mut f,
+            &failing_run_ids,
+            &cancelled_run_ids,
+            &mut seen_ann,
+            &known_required_lower,
+        )
+        .await;
 
         // 2. Repository-declared required/gate checks (Rule ⑤: rulesets + classic branch protection).
         let mut rule_branches = BTreeSet::new();
@@ -2263,9 +2566,9 @@ impl GitHub {
             ci_failure_external_id_for_pr, classify_ci_failure, effective_required_checks,
             evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
             filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
-            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
-            record_emitted_ci_failure, resolve_pr_owner, store_required_checks,
-            update_default_branch_head,
+            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
+            store_required_checks, update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
 
@@ -2299,6 +2602,8 @@ impl GitHub {
                     && b.conclusion == r.conclusion
                     && b.name == r.name
                     && (r.job_id.is_none() || b.job_id == r.job_id)
+                    && (r.started.is_none() || b.started == r.started)
+                    && (r.completed.is_none() || b.completed == r.completed)
             });
             if !same {
                 steve_store::github::upsert_check(tx, r)?;
@@ -2314,8 +2619,10 @@ impl GitHub {
 
         fn build_evidence<'a>(
             failing: &[&'a CheckRow],
+            ctx: &crate::ci_triage::RunTriageContext<'a>,
             fetched: &'a Fetched,
         ) -> Vec<CheckEvidence<'a>> {
+            let aggregators = crate::ci_triage::dependent_aggregator_ext_ids(failing, Some(ctx));
             failing
                 .iter()
                 .map(|c| {
@@ -2334,6 +2641,8 @@ impl GitHub {
                         output_title: title,
                         output_summary: summary,
                         annotations,
+                        is_aggregator: aggregators.contains(&c.ext_id),
+                        is_timed_out: crate::ci_triage::is_structured_timeout_job(c, Some(ctx)),
                     }
                 })
                 .collect()
@@ -2351,10 +2660,13 @@ impl GitHub {
         let triage_ctx = crate::ci_triage::RunTriageContext {
             annotations: Some(&fetched.annotations),
             output_text: Some(&fetched.output_text),
-            job_has_steps: Some(&fetched.job_has_steps),
+            job_steps: Some(&fetched.job_steps),
             live_runs: Some(&fetched.live_runs),
             webhook_run_attempts: Some(&fetched.webhook_run_attempts),
             run_jobs: Some(&fetched.run_jobs),
+            job_needs: Some(&fetched.job_needs),
+            job_timeouts_ms: Some(&fetched.job_timeouts_ms),
+            workflow_yaml_transient_errors: Some(&fetched.workflow_yaml_transient_errors),
         };
         let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
             .into_iter()
@@ -2436,7 +2748,7 @@ impl GitHub {
                     }
                     let failed = failed_entries(&failing, Some(&fetched.annotations));
                     let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
-                    let evidence = build_evidence(&failing, fetched);
+                    let evidence = build_evidence(&failing, &triage_ctx, fetched);
                     let classification = classify_ci_failure(&evidence);
                     let owner = resolve_pr_owner(tx, &repo_view, &pr)?;
                     let prompt = build_ci_failure_prompt(
@@ -2533,6 +2845,15 @@ impl GitHub {
                                     &ev.payload,
                                     &fail_key,
                                 )?;
+                                ev.record_only = true;
+                            } else if merge_open_ci_item_proposal(
+                                tx,
+                                &repo.workspace_id,
+                                &prompt,
+                                &ev.payload,
+                            )?
+                            .is_some()
+                            {
                                 ev.record_only = true;
                             }
                         }
@@ -2631,7 +2952,7 @@ impl GitHub {
                                         failed_entries(&failing, Some(&fetched.annotations));
                                     let names: Vec<&str> =
                                         failing.iter().map(|c| c.name.as_str()).collect();
-                                    let evidence = build_evidence(&failing, fetched);
+                                    let evidence = build_evidence(&failing, &triage_ctx, fetched);
                                     let classification = classify_ci_failure(&evidence);
                                     let commit_url = format!(
                                         "https://github.com/{}/commit/{sha}",
@@ -2710,6 +3031,16 @@ impl GitHub {
                                             true,
                                         );
                                         poll_state_dirty |= dirty;
+                                        if merge_open_ci_item_proposal(
+                                            tx,
+                                            &repo.workspace_id,
+                                            &prompt,
+                                            &payload,
+                                        )?
+                                        .is_some()
+                                        {
+                                            record_only = true;
+                                        }
                                     }
                                     poll_state_dirty |=
                                         record_emitted_ci_failure(&mut poll_state, &external_id);
@@ -2770,7 +3101,6 @@ fn ci_category_label(category: steve_types::CiFailureCategory) -> &'static str {
     match category {
         steve_types::CiFailureCategory::Infrastructure => "infrastructure",
         steve_types::CiFailureCategory::CodeFailure => "code_failure",
-        steve_types::CiFailureCategory::Timeout => "timeout",
         steve_types::CiFailureCategory::Unknown => "unknown",
     }
 }
@@ -3116,5 +3446,36 @@ mod tests {
         assert_eq!(mergeable(&json!("behind")).as_deref(), Some("blocked"));
         assert_eq!(mergeable(&json!("unknown")).as_deref(), Some("unknown"));
         assert_eq!(mergeable(&Value::Null), None);
+    }
+
+    #[test]
+    fn extract_job_step_facts_collects_timed_out_failed_and_cancelled_steps() {
+        let empty = extract_job_step_facts(&json!({"steps": []}));
+        assert!(!empty.has_steps);
+        assert!(!empty.has_failed_step);
+        assert!(!empty.has_cancelled_step);
+        assert!(!empty.has_timed_out_step);
+
+        let timed_out = extract_job_step_facts(&json!({
+            "steps": [
+                {"name": "Checkout", "conclusion": "success"},
+                {"name": "Slow step", "conclusion": "timed_out"}
+            ]
+        }));
+        assert!(timed_out.has_steps);
+        assert!(!timed_out.has_failed_step);
+        assert!(!timed_out.has_cancelled_step);
+        assert!(timed_out.has_timed_out_step);
+
+        let mixed = extract_job_step_facts(&json!({
+            "steps": [
+                {"name": "Build", "conclusion": "failure"},
+                {"name": "Test", "conclusion": "cancelled"}
+            ]
+        }));
+        assert!(mixed.has_steps);
+        assert!(mixed.has_failed_step);
+        assert!(mixed.has_cancelled_step);
+        assert!(!mixed.has_timed_out_step);
     }
 }

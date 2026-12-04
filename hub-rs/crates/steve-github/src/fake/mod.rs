@@ -608,6 +608,56 @@ impl FakeGitHub {
         });
     }
 
+    /// Sets executed step names and explicit per-step `conclusion` strings for an Actions job.
+    pub fn set_check_steps_with_conclusions(&self, check_id: u64, steps: &[(&str, &str)]) {
+        self.with(|w| {
+            w.check_step_conclusions.insert(
+                check_id,
+                steps
+                    .iter()
+                    .map(|(name, concl)| ((*name).to_owned(), (*concl).to_owned()))
+                    .collect(),
+            );
+        });
+    }
+
+    /// Adjusts `completed_at` of an existing check run to `started_at + duration_secs`.
+    pub fn set_check_duration(&self, check_id: u64, duration_secs: i64) {
+        self.with(|w| {
+            if let Some(c) = w.check_runs.iter_mut().find(|c| c.id == check_id) {
+                c.completed = Some(c.started + duration_secs);
+            }
+        });
+    }
+
+    /// Explicitly sets `started_at` and `completed_at` (Unix seconds) on an existing check run.
+    pub fn set_check_times(&self, check_id: u64, started_secs: i64, completed_secs: Option<i64>) {
+        self.with(|w| {
+            if let Some(c) = w.check_runs.iter_mut().find(|c| c.id == check_id) {
+                c.started = started_secs;
+                c.completed = completed_secs;
+            }
+        });
+    }
+
+    /// Registers a file served by `GET /repos/{o}/{r}/contents/{path}?ref={git_ref}`.
+    pub fn set_repo_file(&self, repo: &str, git_ref: &str, path: &str, content: &str) {
+        let clean_path = path.trim().trim_start_matches('/').to_owned();
+        self.with(|w| {
+            w.repo_files.insert(
+                (repo.to_owned(), git_ref.to_owned(), clean_path),
+                content.to_owned(),
+            );
+        });
+    }
+
+    /// Sets explicit workflow file path returned by `GET /repos/{o}/{r}/actions/runs/{id}`.
+    pub fn set_run_workflow_path(&self, run_id: u64, path: &str) {
+        self.with(|w| {
+            w.run_paths.insert(run_id, path.to_owned());
+        });
+    }
+
     /// Sets the workflow run conclusion returned by `GET /repos/{o}/{r}/actions/runs/{id}`.
     pub fn set_run_conclusion(&self, run_id: u64, conclusion: &str) {
         self.with(|w| {

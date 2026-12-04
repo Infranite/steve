@@ -2165,15 +2165,16 @@ impl Tx<'_> {
                 strip_untrusted_fences(n.proposal_draft.as_deref().unwrap_or(&n.goal));
             if n.propose
                 && let Some(incoming_prompt) = n.proposal_prompt.as_ref()
-                && let Some(dedupe_key) = incoming_prompt.ci_failure_dedupe_key()
+                && let Some(identity) = incoming_prompt.ci_failure_identity()
             {
+                let dedupe_key = identity.to_key();
                 // Cross-category escalation + single-transaction atomic dedupe:
-                // 1) Fold any open infrastructure `gh_ci_rerun` card for the same
-                //    `(repo, target, head_sha)` into this proposal and supersede it so
-                //    the owner never sees two conflicting open cards for the same SHA.
-                // 2) Deduplicate against open/settled `"item"` proposals in the same
-                //    write transaction that creates the item and opens its proposal card,
-                //    eliminating concurrent webhook TOCTOU duplicates.
+                // 1) Fold any open infrastructure `gh_ci_rerun` card with the same structured
+                //    `(repo, head_sha, sorted failed job set)` identity into this proposal and
+                //    supersede it so the owner never sees duplicate cards for the same failure set.
+                // 2) Deduplicate against open/settled `"item"` proposals on `(repo, head_sha,
+                //    sorted failed job set)` inside the same write transaction that creates the
+                //    item and opens its proposal card, eliminating concurrent TOCTOU duplicates.
                 let mut escalated_prompt = incoming_prompt.clone();
                 let mut escalated_draft = proposal_draft.clone();
                 let existing_reruns = steve_store::decision_repo::recent_templated_proposals(
@@ -2188,9 +2189,9 @@ impl Tx<'_> {
                         || rerun
                             .question_template
                             .as_ref()
-                            .and_then(steve_types::DecisionPrompt::ci_failure_dedupe_key)
-                            .as_deref()
-                            == Some(dedupe_key.as_str());
+                            .and_then(steve_types::DecisionPrompt::ci_failure_identity)
+                            .as_ref()
+                            == Some(&identity);
                     if matches_key && rerun.status == steve_types::DecisionStatus::Open {
                         if let Some(prev) = rerun.question_template.as_ref()
                             && let Some(merged) = prev.merge_ci_failure(&escalated_prompt)
@@ -2218,9 +2219,9 @@ impl Tx<'_> {
                     .filter(|d| {
                         d.question_template
                             .as_ref()
-                            .and_then(steve_types::DecisionPrompt::ci_failure_dedupe_key)
-                            .as_deref()
-                            == Some(dedupe_key.as_str())
+                            .and_then(steve_types::DecisionPrompt::ci_failure_identity)
+                            .as_ref()
+                            == Some(&identity)
                     })
                     .collect();
                 for rerun in &open_reruns {
@@ -2250,19 +2251,33 @@ impl Tx<'_> {
                     steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
                     let merged_draft =
                         merge_ci_proposal_draft(&open.draft, &escalated_draft, &merged_prompt);
-                    steve_store::DecisionRows(w).update_template_and_draft(
+                    let updated = steve_store::DecisionRows(w).update_template_and_draft(
                         &open.id,
                         &merged_prompt,
                         &merged_draft,
                         &open.options,
                     )?;
+                    if updated {
+                        metrics::counter!(
+                            "steve_github_ci_dedupe_total",
+                            "subject" => "item",
+                            "outcome" => "merged"
+                        )
+                        .increment(1);
+                        return Ok(CreateItemTxOutcome::MergedOpen(item_id));
+                    }
+                    tracing::warn!(
+                        decision_id = %open.id,
+                        item_id = %item_id,
+                        ws,
+                        "ci failure item proposal merge skipped: decision no longer open"
+                    );
                     metrics::counter!(
                         "steve_github_ci_dedupe_total",
                         "subject" => "item",
-                        "outcome" => "merged"
+                        "outcome" => "skipped_not_open"
                     )
                     .increment(1);
-                    return Ok(CreateItemTxOutcome::MergedOpen(item_id));
                 }
                 if let Some(settled) = matching.iter().find(|d| {
                     matches!(
@@ -2490,7 +2505,7 @@ impl Tx<'_> {
             if n.propose {
                 let is_ci_proposal = proposal_prompt
                     .as_ref()
-                    .and_then(steve_types::DecisionPrompt::ci_failure_dedupe_key)
+                    .and_then(steve_types::DecisionPrompt::ci_failure_identity)
                     .is_some();
                 if let Some(p) = proposal_prompt.as_mut() {
                     steve_modules::outbound::strip_decision_prompt_fences(p);

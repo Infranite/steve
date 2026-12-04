@@ -2451,7 +2451,7 @@ fn split_and_compose_goal_trust_preserves_provenance_and_fails_closed() {
 }
 
 #[test]
-fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
+fn ci_failure_proposals_dedupe_and_merge_per_repo_head_sha_and_failed_job_set() {
     use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, quote_untrusted};
     use steve_types::{
         CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
@@ -2466,11 +2466,18 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         },
         head_sha: Some("1111aaaa".into()),
         url: Some("https://github.com/acme/widget/commit/1111aaaa".into()),
-        failed: vec![CiFailedCheck {
-            name: "ubuntu-test".into(),
-            conclusion: Some("failure".into()),
-            url: Some("https://github.com/acme/widget/actions/runs/1/job/10".into()),
-        }],
+        failed: vec![
+            CiFailedCheck {
+                name: "CI Gate".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+            CiFailedCheck {
+                name: "ubuntu-test".into(),
+                conclusion: Some("failure".into()),
+                url: Some("https://github.com/acme/widget/actions/runs/1/job/10".into()),
+            },
+        ],
         category: CiFailureCategory::Infrastructure,
         suggested_action: CiSuggestedAction::RerunFailedJobs,
         configured_goal: None,
@@ -2479,21 +2486,22 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"CI Gate\",\"ubuntu-test\"]}"),
             title: "CI failure 1".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
             proposal_prompt: Some(prompt_1),
             proposal_draft: Some(
-                r#"{"repo":"acme/widget","failed":[{"name":"ubuntu-test","conclusion":"failure"}]}"#
+                r#"{"repo":"acme/widget","failed":[{"name":"CI Gate","conclusion":"failure"},{"name":"ubuntu-test","conclusion":"failure"}]}"#
                     .into(),
             ),
             ..Default::default()
         })
         .unwrap();
 
-    // Subsequent status update on the SAME (repo, branch, head_sha) merges into the SAME card.
+    // Subsequent status update on the SAME (repo, head_sha, sorted failed job set) in reversed
+    // order/case merges into the SAME open card instead of creating a duplicate card.
     let prompt_2 = DecisionPrompt::CiFailureProposal {
         repo: "ACME/WIDGET".into(),
         target: CiFailureTarget::Branch {
@@ -2503,14 +2511,14 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         url: Some("https://github.com/acme/widget/commit/1111aaaa".into()),
         failed: vec![
             CiFailedCheck {
-                name: "macos-test".into(),
+                name: "ubuntu-test".into(),
                 conclusion: Some("failure".into()),
                 url: Some("https://github.com/acme/widget/actions/runs/1/job/11".into()),
             },
             CiFailedCheck {
-                name: "CI Gate".into(),
+                name: "ci gate".into(),
                 conclusion: Some("failure".into()),
-                url: None,
+                url: Some("https://github.com/acme/widget/actions/runs/1/job/12".into()),
             },
         ],
         category: CiFailureCategory::CodeFailure,
@@ -2521,14 +2529,14 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\",\"macos-test\",\"CI Gate\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\",\"ci gate\"]}"),
             title: "CI failure 2".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
             proposal_prompt: Some(prompt_2.clone()),
             proposal_draft: Some(
-                r#"{"repo":"acme/widget","failed":[{"name":"macos-test","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
+                r#"{"repo":"acme/widget","failed":[{"name":"ubuntu-test","conclusion":"failure"},{"name":"ci gate","conclusion":"failure"}]}"#
                     .into(),
             ),
             ..Default::default()
@@ -2552,7 +2560,7 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         panic!("expected CiFailureProposal");
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["ubuntu-test", "macos-test", "CI Gate"]);
+    assert_eq!(names, vec!["CI Gate", "ubuntu-test"]);
     assert_eq!(category, &CiFailureCategory::CodeFailure);
     assert_eq!(suggested_action, &CiSuggestedAction::FixCode);
 
@@ -2560,15 +2568,16 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
     let goal = k.db().goal(&item_1.id).unwrap();
     assert!(goal.contains(UNTRUSTED_OPEN));
     assert!(goal.contains(UNTRUSTED_CLOSE));
-    assert!(goal.contains("macos-test"));
+    assert!(goal.contains("ci gate"));
 
-    // Owner declines the proposal for sha1 -> a later update for sha1 does NOT reopen a second card.
+    // Owner declines the proposal for `(acme/widget, 1111aaaa, ["CI Gate", "ubuntu-test"])` ->
+    // re-evaluating that exact identity does NOT reopen a second card.
     k.core.resolve(&decs[0].id, "no", "", "me").unwrap();
     let suppressed = k
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"late-shard\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"CI Gate\",\"ubuntu-test\"]}"),
             title: "CI failure 3".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
@@ -2580,6 +2589,51 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         .unwrap();
     assert_eq!(suppressed.id, item_1.id);
     assert_eq!(k.db().decisions_of_item(&item_1.id).unwrap().len(), 1);
+
+    // A DIFFERENT failed job set on the SAME `head_sha` (`1111aaaa`) MUST be distinguished and
+    // open its own proposal item & card!
+    let prompt_diff_jobs = DecisionPrompt::CiFailureProposal {
+        repo: "acme/widget".into(),
+        target: CiFailureTarget::Branch {
+            name: "main".into(),
+        },
+        head_sha: Some("1111aaaa".into()),
+        url: None,
+        failed: vec![
+            CiFailedCheck {
+                name: "CI Gate".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+            CiFailedCheck {
+                name: "macos-test".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+        ],
+        category: CiFailureCategory::CodeFailure,
+        suggested_action: CiSuggestedAction::FixCode,
+        configured_goal: None,
+    };
+    let diff_jobs_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: quote_untrusted("{\"failed\":[\"CI Gate\",\"macos-test\"]}"),
+            title: "CI failure 4 diff jobs".into(),
+            bot: Some("steve".into()),
+            source: Some(("GitHub".into(), "sig".into())),
+            propose: true,
+            proposal_prompt: Some(prompt_diff_jobs),
+            proposal_draft: Some("{\"repo\":\"acme/widget\"}".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(diff_jobs_item.id, item_1.id);
+    assert_eq!(
+        k.db().decisions_of_item(&diff_jobs_item.id).unwrap().len(),
+        1
+    );
 
     // A different head_sha opens a brand-new proposal item and card.
     let prompt_sha2 = DecisionPrompt::CiFailureProposal {
@@ -2616,34 +2670,19 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
     let decs_2 = k.db().decisions_of_item(&item_2.id).unwrap();
     assert_eq!(decs_2.len(), 1);
 
-    // Approving sha2's card starts the item; a later failure on the same sha2 appends a timeline
-    // update instead of opening a duplicate card.
+    // Approving sha2's card starts the item; a later failure on the exact same `(repo, sha2,
+    // ["ubuntu-test"])` appends a timeline update instead of opening a duplicate card.
     k.core.resolve(&decs_2[0].id, "yes", "", "me").unwrap();
     let after_yes = k
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\",\"lint\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\"]}"),
             title: "CI failure sha2 update".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
-            proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
-                repo: "acme/widget".into(),
-                target: CiFailureTarget::Branch {
-                    name: "main".into(),
-                },
-                head_sha: Some("2222bbbb".into()),
-                url: None,
-                failed: vec![CiFailedCheck {
-                    name: "lint".into(),
-                    conclusion: Some("failure".into()),
-                    url: None,
-                }],
-                category: CiFailureCategory::Unknown,
-                suggested_action: CiSuggestedAction::FixCode,
-                configured_goal: None,
-            }),
+            proposal_prompt: Some(prompt_sha2),
             proposal_draft: Some("{}".into()),
             ..Default::default()
         })
@@ -2670,11 +2709,18 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         },
         head_sha: Some("90c91a1f7501".into()),
         url: Some("https://github.com/Infranite/steve/pull/866".into()),
-        failed: vec![CiFailedCheck {
-            name: "macos-test".into(),
-            conclusion: Some("failure".into()),
-            url: Some("https://github.com/Infranite/steve/actions/runs/100/job/1".into()),
-        }],
+        failed: vec![
+            CiFailedCheck {
+                name: "CI Gate".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+            CiFailedCheck {
+                name: "macos-test".into(),
+                conclusion: Some("cancelled".into()),
+                url: Some("https://github.com/Infranite/steve/actions/runs/100/job/1".into()),
+            },
+        ],
         category: CiFailureCategory::Infrastructure,
         suggested_action: CiSuggestedAction::RerunFailedJobs,
         configured_goal: None,
@@ -2692,7 +2738,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
             question: String::new(),
             question_template: Some(infra_prompt),
             draft: Some(
-                r#"{"repo":"Infranite/steve","run_ids":[100],"failed":[{"name":"macos-test","conclusion":"failure"}]}"#
+                r#"{"repo":"Infranite/steve","run_ids":[100],"failed":[{"name":"CI Gate","conclusion":"failure"},{"name":"macos-test","conclusion":"cancelled"}]}"#
                     .into(),
             ),
             options: Some(vec!["yes".into(), "no".into()]),
@@ -2704,7 +2750,8 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         })
         .unwrap();
 
-    // Shard 2 hits a real code failure on the exact same (repo, PR #866, head_sha).
+    // Exact same `(repo, head_sha, sorted failed job set)` escalates to CodeFailure and supersedes
+    // the open `gh_ci_rerun` card.
     let code_prompt = DecisionPrompt::CiFailureProposal {
         repo: "Infranite/steve".into(),
         target: CiFailureTarget::PullRequest {
@@ -2716,7 +2763,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         url: Some("https://github.com/Infranite/steve/pull/866".into()),
         failed: vec![
             CiFailedCheck {
-                name: "web".into(),
+                name: "macos-test".into(),
                 conclusion: Some("failure".into()),
                 url: None,
             },
@@ -2734,14 +2781,14 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"web\",\"CI Gate\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"macos-test\",\"CI Gate\"]}"),
             title: "CI failure escalated".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
             proposal_prompt: Some(code_prompt),
             proposal_draft: Some(
-                r#"{"repo":"Infranite/steve","failed":[{"name":"web","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
+                r#"{"repo":"Infranite/steve","failed":[{"name":"macos-test","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
                     .into(),
             ),
             ..Default::default()
@@ -2752,7 +2799,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
     assert_eq!(
         rerun_after.status,
         DecisionStatus::Superseded,
-        "open gh_ci_rerun card must be superseded when SHA escalates to CodeFailure"
+        "open gh_ci_rerun card must be superseded when SHA+failed_jobs escalates to CodeFailure"
     );
     assert_eq!(
         rerun_after.result["reason"],
@@ -2760,7 +2807,11 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
     );
 
     let open = k.db().decisions_open(WS).unwrap();
-    assert_eq!(open.len(), 1, "must leave only 1 open CI card for the SHA");
+    assert_eq!(
+        open.len(),
+        1,
+        "must leave only 1 open CI card for the identity"
+    );
     assert_eq!(open[0].subject_type, "item");
     assert_eq!(open[0].item_id.as_deref(), Some(item.id.as_str()));
     let Some(DecisionPrompt::CiFailureProposal {
@@ -2774,14 +2825,13 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"macos-test"), "{names:?}");
-    assert!(names.contains(&"web"), "{names:?}");
     assert!(names.contains(&"CI Gate"), "{names:?}");
     assert_eq!(*category, CiFailureCategory::CodeFailure);
     assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
 }
 
 #[test]
-fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() {
+fn ci_failure_proposals_concurrent_shards_dedupe_atomically_and_distinguish_changed_sets() {
     use std::sync::Barrier;
     use steve_modules::outbound::quote_untrusted;
     use steve_types::{
@@ -2791,9 +2841,10 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
     let k = Kit::new();
     let barrier = Barrier::new(2);
 
-    // Real-world regression (#866 / #870): two webhook shards for the exact same PR + head_sha
-    // arrive concurrently — one without CI Gate and one with CI Gate — and must collapse into a
-    // single item + single merged proposal card with zero TOCTOU duplicates.
+    // Real-world regression (#966): two concurrent evaluations for the EXACT same failed run
+    // `(repo, head_sha, ["CI gate", "rust-test (macos-15, 1/1)"])` (even arriving with jobs in
+    // different order) must collapse atomically inside one write transaction into a single item
+    // and single open card with zero TOCTOU duplicates.
     let (item_a, item_b) = std::thread::scope(|s| {
         let core_a = &k.core;
         let b_a = &barrier;
@@ -2802,28 +2853,26 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
             core_a
                 .create_item(CreateItem {
                     ws: WS.into(),
-                    goal: quote_untrusted("{\"failed\":[\"web\",\"browser-extended (1/2)\"]}"),
-                    title: "PR #866 shard 1".into(),
+                    goal: quote_untrusted("{\"failed\":[\"CI gate\",\"rust-test (macos-15, 1/1)\"]}"),
+                    title: "main CI failure 1".into(),
                     bot: Some("steve".into()),
                     source: Some(("GitHub".into(), "sig".into())),
                     propose: true,
                     proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
                         repo: "Infranite/steve".into(),
-                        target: CiFailureTarget::PullRequest {
-                            number: 866,
-                            title: Some("feat: open issue tool".into()),
-                            branch: Some("feat/github-open-issue-tool".into()),
+                        target: CiFailureTarget::Branch {
+                            name: "main".into(),
                         },
                         head_sha: Some("90c91a1f7501".into()),
-                        url: Some("https://github.com/Infranite/steve/pull/866".into()),
+                        url: Some("https://github.com/Infranite/steve/commit/90c91a1f7501".into()),
                         failed: vec![
                             CiFailedCheck {
-                                name: "web".into(),
+                                name: "CI gate".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
                             CiFailedCheck {
-                                name: "browser-extended (1/2)".into(),
+                                name: "rust-test (macos-15, 1/1)".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
@@ -2833,7 +2882,7 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
                         configured_goal: None,
                     }),
                     proposal_draft: Some(
-                        r#"{"repo":"Infranite/steve","failed":[{"name":"web","conclusion":"failure"},{"name":"browser-extended (1/2)","conclusion":"failure"}]}"#
+                        r#"{"repo":"Infranite/steve","failed":[{"name":"CI gate","conclusion":"failure"},{"name":"rust-test (macos-15, 1/1)","conclusion":"failure"}]}"#
                             .into(),
                     ),
                     ..Default::default()
@@ -2849,34 +2898,27 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
                 .create_item(CreateItem {
                     ws: WS.into(),
                     goal: quote_untrusted(
-                        "{\"failed\":[\"web\",\"browser-extended (2/2)\",\"CI Gate\"]}",
+                        "{\"failed\":[\"rust-test (macos-15, 1/1)\",\"CI gate\"]}",
                     ),
-                    title: "PR #866 shard 2".into(),
+                    title: "main CI failure 2".into(),
                     bot: Some("steve".into()),
                     source: Some(("GitHub".into(), "sig".into())),
                     propose: true,
                     proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
                         repo: "Infranite/steve".into(),
-                        target: CiFailureTarget::PullRequest {
-                            number: 866,
-                            title: Some("feat: open issue tool".into()),
-                            branch: Some("feat/github-open-issue-tool".into()),
+                        target: CiFailureTarget::Branch {
+                            name: "main".into(),
                         },
                         head_sha: Some("90c91a1f7501".into()),
-                        url: Some("https://github.com/Infranite/steve/pull/866".into()),
+                        url: Some("https://github.com/Infranite/steve/commit/90c91a1f7501".into()),
                         failed: vec![
                             CiFailedCheck {
-                                name: "web".into(),
+                                name: "rust-test (macos-15, 1/1)".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
                             CiFailedCheck {
-                                name: "browser-extended (2/2)".into(),
-                                conclusion: Some("failure".into()),
-                                url: None,
-                            },
-                            CiFailedCheck {
-                                name: "CI Gate".into(),
+                                name: "CI gate".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
@@ -2886,7 +2928,7 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
                         configured_goal: None,
                     }),
                     proposal_draft: Some(
-                        r#"{"repo":"Infranite/steve","failed":[{"name":"web","conclusion":"failure"},{"name":"browser-extended (2/2)","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
+                        r#"{"repo":"Infranite/steve","failed":[{"name":"rust-test (macos-15, 1/1)","conclusion":"failure"},{"name":"CI gate","conclusion":"failure"}]}"#
                             .into(),
                     ),
                     ..Default::default()
@@ -2899,21 +2941,66 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
 
     assert_eq!(
         item_a.id, item_b.id,
-        "concurrent CI shards on the same PR+SHA must resolve to one single item"
+        "concurrent evaluations with identical (repo, head_sha, failed_jobs) must resolve to one single item"
     );
     let open = k.db().decisions_open(WS).unwrap();
     assert_eq!(
         open.len(),
         1,
-        "concurrent CI shards must produce exactly 1 open proposal card"
+        "concurrent evaluations with identical identity must produce exactly 1 open proposal card"
     );
-    assert_eq!(open[0].revision, 2, "second shard must merge into first");
-    let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = &open[0].question_template else {
-        panic!("expected CiFailureProposal");
-    };
-    let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
-    assert!(names.contains(&"web"), "{names:?}");
-    assert!(names.contains(&"browser-extended (1/2)"), "{names:?}");
-    assert!(names.contains(&"browser-extended (2/2)"), "{names:?}");
-    assert!(names.contains(&"CI Gate"), "{names:?}");
+    assert_eq!(
+        open[0].revision, 2,
+        "second evaluation must merge into first"
+    );
+
+    // Different failed job set on the EXACT SAME `head_sha` must NOT collapse into Card 1!
+    let item_diff = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: quote_untrusted("{\"failed\":[\"CI gate\",\"web\"]}"),
+            title: "main CI failure diff set".into(),
+            bot: Some("steve".into()),
+            source: Some(("GitHub".into(), "sig".into())),
+            propose: true,
+            proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
+                repo: "Infranite/steve".into(),
+                target: CiFailureTarget::Branch {
+                    name: "main".into(),
+                },
+                head_sha: Some("90c91a1f7501".into()),
+                url: Some("https://github.com/Infranite/steve/commit/90c91a1f7501".into()),
+                failed: vec![
+                    CiFailedCheck {
+                        name: "CI gate".into(),
+                        conclusion: Some("failure".into()),
+                        url: None,
+                    },
+                    CiFailedCheck {
+                        name: "web".into(),
+                        conclusion: Some("failure".into()),
+                        url: None,
+                    },
+                ],
+                category: CiFailureCategory::CodeFailure,
+                suggested_action: CiSuggestedAction::FixCode,
+                configured_goal: None,
+            }),
+            proposal_draft: Some(
+                r#"{"repo":"Infranite/steve","failed":[{"name":"CI gate","conclusion":"failure"},{"name":"web","conclusion":"failure"}]}"#
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(
+        item_diff.id, item_a.id,
+        "different failed job set on the same head_sha must open a separate item"
+    );
+    assert_eq!(
+        k.db().decisions_open(WS).unwrap().len(),
+        2,
+        "different failed job sets on the same head_sha must leave 2 distinct open cards"
+    );
 }
