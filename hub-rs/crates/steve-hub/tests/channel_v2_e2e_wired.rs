@@ -3322,3 +3322,156 @@ exec cat >/dev/null
         "[e2e] Scenario 6 PASS: B10 protocol: 1 fail-closed rejection verified on rollback, connect, and reconcile"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_7_on_demand_history_sync_over_http_record_and_manual_backfill() {
+    let e = IsolatedHubEnv::start().await;
+    let now = TimestampMs::now_utc().as_i64();
+
+    // 1. Empty/stale space opens GET /api/conversations/{space}/record -> triggers UDS list_history.
+    let stale_ext = "oc_e2e_on_demand_stale";
+    e.bot_fake.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::from(stale_ext),
+            kind: SpaceKind::Group,
+            name: "On-Demand Wired Group".to_owned(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(4),
+            human_member_count: Some(3),
+            bot_member_count: Some(1),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        true,
+    );
+    let stale_space = e.seed_space(
+        &e.bot_conn_id,
+        stale_ext,
+        "On-Demand Wired Group",
+        None,
+        now,
+    );
+    e.bot_fake.inject_message(
+        stale_ext,
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("missed msg on remote"),
+        None,
+        None,
+    );
+    // Sleep slightly so wall-clock ch.now() > msg.created_at for half-open [from, to) filtering.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(e.bot_fake.history_call_count(), 0);
+
+    let rec_path = format!("/api/conversations/{}/record", conv_space(&stale_space));
+    let (st, rec) = e.call("GET", &rec_path, None).await;
+    assert_eq!(st, 200, "GET {rec_path} failed: {rec}");
+    let rows = rec["records"].as_array().expect("records array");
+    assert_eq!(rows.len(), 1, "{rec}");
+    assert_eq!(rows[0]["text"], "missed msg on remote");
+    assert_eq!(e.bot_fake.history_call_count(), 1);
+
+    // 2. Immediate reload hits cooldown (0 extra list_history RPCs).
+    let (st2, _) = e.call("GET", &rec_path, None).await;
+    assert_eq!(st2, 200);
+    assert_eq!(e.bot_fake.history_call_count(), 1);
+
+    // 3. Paging backward (`before`+`before_id`) must NOT trigger on-demand sync even after invalidate
+    // and clearing the durable per-space reconciliation marker.
+    e.channels.history_sync().invalidate(&e.ws, &stale_space);
+    e.channels
+        .store()
+        .write(|w| {
+            steve_store::channel_positions::clear_space_reconciled_at(
+                w,
+                &e.bot_conn_id,
+                &stale_space,
+            )
+        })
+        .unwrap();
+    let first_id = rows[0]["id"].as_str().unwrap();
+    let first_created = rows[0]["created"].as_i64().unwrap();
+    let (st_page, _) = e
+        .call(
+            "GET",
+            &format!("{rec_path}?before={first_created}&before_id={first_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st_page, 200);
+    assert_eq!(e.bot_fake.history_call_count(), 1);
+
+    // 4. Owner-only POST /api/channels/connections/{id}/backfill recovers targeted space + sets cooldown.
+    let manual_ext = "oc_e2e_manual_bf";
+    e.bot_fake.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::from(manual_ext),
+            kind: SpaceKind::Group,
+            name: "Manual Backfill Wired Group".to_owned(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(4),
+            human_member_count: Some(3),
+            bot_member_count: Some(1),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        true,
+    );
+    let manual_space = e.seed_space(
+        &e.bot_conn_id,
+        manual_ext,
+        "Manual Backfill Wired Group",
+        None,
+        now,
+    );
+    e.bot_fake.inject_message(
+        manual_ext,
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("missed manual backfill msg"),
+        None,
+        None,
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let bf_to = TimestampMs::now_utc().as_i64();
+    let (st_bf, bf_body) = e
+        .call(
+            "POST",
+            &format!("/api/channels/connections/{}/backfill", e.bot_conn_id),
+            Some(json!({
+                "space_ids": [&manual_space],
+                "from_ms": now - 60_000,
+                "to_ms": bf_to,
+            })),
+        )
+        .await;
+    assert_eq!(st_bf, 200, "POST manual backfill failed: {bf_body}");
+    assert_eq!(bf_body["succeeded_spaces"], 1);
+    assert_eq!(bf_body["recovered"], 1);
+    assert_eq!(e.bot_fake.history_call_count(), 2);
+
+    let (st_mrec, mrec) = e
+        .call(
+            "GET",
+            &format!("/api/conversations/{}/record", conv_space(&manual_space)),
+            None,
+        )
+        .await;
+    assert_eq!(st_mrec, 200, "{mrec}");
+    assert_eq!(mrec["records"][0]["text"], "missed manual backfill msg");
+    assert_eq!(
+        e.bot_fake.history_call_count(),
+        2,
+        "manual backfill recent window must put space in on-demand cooldown"
+    );
+}

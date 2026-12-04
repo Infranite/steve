@@ -107,3 +107,13 @@ pub fn count_audit_by_channel_patch_and_target(store: &Store, target: &str) -> R
         [target],
     )
 }
+
+pub fn audit_detail_for_cleanup_backup(store: &Store, snapshot: &str) -> Result<String> {
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            r#"SELECT detail FROM audit WHERE action = 'channel.cleanup' AND json_extract(detail, '$.backup') = ? ORDER BY id DESC LIMIT 1"#,
+            [snapshot],
+            |r| r.get(0),
+        )?)
+    })
+}

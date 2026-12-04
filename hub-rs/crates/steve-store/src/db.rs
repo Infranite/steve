@@ -342,8 +342,16 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/163.sql"),
     // 164: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
     include_str!("../migrations/164.sql"),
-    // 165: rewrite retired `ci_failure_proposal` category `"timeout"` to `"infrastructure"`.
+    // 165: strip stale WebSocket `url`/`pin` from socket-credential `ext_ws` connections (#986).
     include_str!("../migrations/165.sql"),
+    // 166: detach github_app bot accounts from self-org onto dedicated bot parties and clear github org_party_id.
+    include_str!("../migrations/166.sql"),
+    // 167: core indexes for channel disconnect cleanup preview (#983).
+    include_str!("../migrations/167.sql"),
+    // 168: partial covering indexes for conversation list replied filter and unseen counts (#994).
+    include_str!("../migrations/168.sql"),
+    // 169: rewrite retired `ci_failure_proposal` category `"timeout"` to `"infrastructure"`.
+    include_str!("../migrations/169.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

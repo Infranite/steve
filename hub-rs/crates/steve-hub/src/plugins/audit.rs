@@ -20,6 +20,7 @@ pub enum PluginAuditAction {
     StoreAdd,
     StoreRemove,
     StoreRefresh,
+    StoreReset,
     Install,
     Upgrade,
     Rollback,
@@ -40,6 +41,7 @@ impl PluginAuditAction {
             Self::StoreAdd => "plugin.store.add",
             Self::StoreRemove => "plugin.store.remove",
             Self::StoreRefresh => "plugin.store.refresh",
+            Self::StoreReset => "plugin.store.reset",
             Self::Install => "plugin.install",
             Self::Upgrade => "plugin.upgrade",
             Self::Rollback => "plugin.rollback",
@@ -85,6 +87,11 @@ pub struct StoreRefreshDetail {
     pub plugins: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreResetDetail {
+    pub reason: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -194,6 +201,7 @@ pub enum PluginAuditEvent {
     StoreAdd(StoreAddDetail),
     StoreRemove(StoreRemoveDetail),
     StoreRefresh(StoreRefreshDetail),
+    StoreReset(StoreResetDetail),
     Install(InstallDetail),
     Upgrade(UpgradeDetail),
     Rollback(RollbackDetail),
@@ -212,6 +220,7 @@ impl PluginAuditEvent {
             Self::StoreAdd(_) => PluginAuditAction::StoreAdd,
             Self::StoreRemove(_) => PluginAuditAction::StoreRemove,
             Self::StoreRefresh(_) => PluginAuditAction::StoreRefresh,
+            Self::StoreReset(_) => PluginAuditAction::StoreReset,
             Self::Install(_) => PluginAuditAction::Install,
             Self::Upgrade(_) => PluginAuditAction::Upgrade,
             Self::Rollback(_) => PluginAuditAction::Rollback,
@@ -230,6 +239,7 @@ impl PluginAuditEvent {
             Self::StoreAdd(d) => d.store.clone(),
             Self::StoreRemove(d) => d.store.clone(),
             Self::StoreRefresh(d) => d.store.clone(),
+            Self::StoreReset(_) => "stores".to_owned(),
             Self::Install(d) => format!("{}/{}", d.store, d.plugin),
             Self::Upgrade(d) => format!("{}/{}", d.store, d.plugin),
             Self::Rollback(d) => format!("{}/{}", d.store, d.plugin),
@@ -248,6 +258,7 @@ impl PluginAuditEvent {
             Self::StoreAdd(d) => serde_json::to_value(d),
             Self::StoreRemove(d) => serde_json::to_value(d),
             Self::StoreRefresh(d) => serde_json::to_value(d),
+            Self::StoreReset(d) => serde_json::to_value(d),
             Self::Install(d) => serde_json::to_value(d),
             Self::Upgrade(d) => serde_json::to_value(d),
             Self::Rollback(d) => serde_json::to_value(d),

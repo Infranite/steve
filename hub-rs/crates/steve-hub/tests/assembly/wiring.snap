@@ -222,6 +222,7 @@ api POST /chan-messages/x/recall
 api POST /channels
 api POST /channels/cleanup
 api POST /channels/cleanup/preview
+api POST /channels/connections/x/backfill
 api POST /channels/feishu/device/start
 api POST /channels/feishu/device/x/cancel
 api POST /channels/feishu/registrations
@@ -301,6 +302,7 @@ api POST /plugins/installed/x/x
 api POST /plugins/installed/x/x/connect
 api POST /plugins/installed/x/x/rollback
 api POST /plugins/stores
+api POST /plugins/stores/reset
 api POST /plugins/stores/x/refresh
 api POST /runs/x/cancel
 api POST /schedules

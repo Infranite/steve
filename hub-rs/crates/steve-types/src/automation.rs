@@ -233,6 +233,7 @@ pub struct BlockedSignalGroup {
 reasons! {
     pub enum CalendarReason = "calendar" {
         NotIcs = not_ics [Invalid] (),
+        Paused = paused [Conflict] (),
         Subscribed = subscribed [Conflict] (),
         FreeBusyOnly = free_busy_only [Invalid] (),
     }

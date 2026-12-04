@@ -61,8 +61,9 @@ pub(crate) fn new_since(read_up_to: Option<i64>, now: i64) -> i64 {
 }
 
 /// New messages of space `space` for user `user` (marker `read_up_to`) at `now`, up to
-/// [`UNREAD_MAX`]: received ones the user may see, live (not history read back), newer than the
-/// marker, not sent by the user themselves.
+/// [`UNREAD_MAX`]: received ones the user may see (live, gap-repair `"backfill"`, and `"late"`
+/// arrivals, while excluding pre-watermark `"before"` history), within [`UNREAD_HORIZON_MS`],
+/// newer than the marker, and not sent by the user themselves.
 pub fn unread(
     r: &mut impl steve_store::Read,
     space: &str,
@@ -77,6 +78,29 @@ pub fn unread(
         new_since(read_up_to, now),
         UNREAD_MAX as u64,
     )?)
+}
+
+/// Batched equivalent of [`unread`] across multiple `(space_id, read_up_to)` targets.
+pub fn unread_batch(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    user: &str,
+    targets: &[(&str, Option<i64>)],
+    now: i64,
+) -> ChannelResult<HashMap<String, i64>> {
+    let mapped: Vec<(&str, i64)> = targets
+        .iter()
+        .map(|&(space, read_up_to)| (space, new_since(read_up_to, now)))
+        .collect();
+    Ok(
+        steve_store::channel_spaces::conversations::count_unseen_batch(
+            r,
+            ws,
+            user,
+            &mapped,
+            UNREAD_MAX as u64,
+        )?,
+    )
 }
 
 /// What Steve did with a received message, as the record shows it.

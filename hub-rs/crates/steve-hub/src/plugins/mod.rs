@@ -139,6 +139,27 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Stable machine error code returned in `/api/plugins` when `stores.json`'s library list fails
+/// strict parsing.
+pub const STORE_LIST_INVALID_CODE: &str = "invalid_store_list";
+
+/// Structured store-level sync/cache error code surfaced on a library entry in `GET /api/plugins`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreErrorCode {
+    StaleIndexCache,
+}
+
+/// Typed failure reading or strictly parsing `<STEVE_HOME>/plugins/stores.json` library list
+/// metadata (never carries filesystem paths so API responses remain safe for clients).
+#[derive(Debug, thiserror::Error)]
+pub enum StoresFileError {
+    #[error("plugin library list is invalid: {detail}")]
+    InvalidList { detail: String },
+    #[error("could not read plugin library list: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 /// A library the owner added. Private library credentials are never stored here—only a Vault
 /// item reference (`auth_item`, `auth_ws`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,9 +170,15 @@ pub struct StoreRec {
     /// When its index was last read (or confirmed unchanged via 304) successfully.
     #[serde(default)]
     pub checked: Option<u64>,
-    /// Why the last read failed; the index before it stays.
+    /// Why the last read (or stale cache discard) failed; a previously valid cached index stays.
     #[serde(default)]
     pub error: Option<String>,
+    /// Structured error code for recoverable library issues (such as a discarded stale cache).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<StoreErrorCode>,
+    /// True when the library has no usable cached v2 index and should be fetched on next sync.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_refresh: bool,
     /// Last HTTP `ETag` returned by this library for conditional refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -166,6 +193,152 @@ pub struct StoreRec {
     pub auth_ws: Option<String>,
     #[serde(default)]
     pub index: Option<Index>,
+}
+
+/// Strict library-list entry deserialized before inspecting the disposable cached `index`.
+#[derive(Debug, Deserialize)]
+struct RawStoreRec {
+    id: String,
+    address: String,
+    added: u64,
+    #[serde(default)]
+    checked: Option<u64>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_code: Option<StoreErrorCode>,
+    #[serde(default)]
+    needs_refresh: bool,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    auth_item: Option<String>,
+    #[serde(default)]
+    auth_ws: Option<String>,
+    #[serde(default)]
+    index: Option<Value>,
+}
+
+struct DiscardedStoreCache {
+    store_id: String,
+    detail: String,
+}
+
+fn parse_stores_json_with_diagnostics(
+    bytes: &[u8],
+) -> std::result::Result<(Vec<StoreRec>, Vec<DiscardedStoreCache>), StoresFileError> {
+    let raw_list: Vec<RawStoreRec> =
+        serde_json::from_slice(bytes).map_err(|e| StoresFileError::InvalidList {
+            detail: e.to_string(),
+        })?;
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw_list.len());
+    let mut discarded = Vec::new();
+    for raw in raw_list {
+        if !index::id_ok(&raw.id) {
+            return Err(StoresFileError::InvalidList {
+                detail: format!("plugin library id {:?} is invalid", raw.id),
+            });
+        }
+        if !seen_ids.insert(raw.id.clone()) {
+            return Err(StoresFileError::InvalidList {
+                detail: format!("duplicate plugin library id {:?}", raw.id),
+            });
+        }
+        if Address::parse(&raw.address).is_err() {
+            return Err(StoresFileError::InvalidList {
+                detail: format!("plugin library {:?} has an invalid address", raw.id),
+            });
+        }
+        if raw.auth_item.is_some() != raw.auth_ws.is_some() {
+            return Err(StoresFileError::InvalidList {
+                detail: format!(
+                    "plugin library {:?} has an incomplete Vault auth reference",
+                    raw.id
+                ),
+            });
+        }
+        if raw
+            .auth_item
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+            || raw.auth_ws.as_deref().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(StoresFileError::InvalidList {
+                detail: format!(
+                    "plugin library {:?} has an empty Vault auth reference",
+                    raw.id
+                ),
+            });
+        }
+        if raw.private && raw.auth_item.is_none() {
+            return Err(StoresFileError::InvalidList {
+                detail: format!(
+                    "private plugin library {:?} is missing its Vault auth reference",
+                    raw.id
+                ),
+            });
+        }
+        let private = raw.private || raw.auth_item.is_some();
+
+        let (checked, error, error_code, needs_refresh, etag, index) = match raw.index {
+            None => (
+                raw.checked,
+                raw.error,
+                raw.error_code,
+                raw.needs_refresh || raw.checked.is_none(),
+                None,
+                None,
+            ),
+            Some(val) => match index::parse_value(val) {
+                Ok(parsed) => (
+                    raw.checked,
+                    raw.error,
+                    raw.error_code,
+                    raw.needs_refresh || raw.checked.is_none(),
+                    raw.etag,
+                    Some(parsed),
+                ),
+                Err(err) => {
+                    let detail = strip_url_queries(&format!("{err:#}"));
+                    discarded.push(DiscardedStoreCache {
+                        store_id: raw.id.clone(),
+                        detail: detail.clone(),
+                    });
+                    (
+                        None,
+                        Some(detail),
+                        Some(StoreErrorCode::StaleIndexCache),
+                        true,
+                        None,
+                        None,
+                    )
+                }
+            },
+        };
+
+        out.push(StoreRec {
+            id: raw.id,
+            address: raw.address,
+            added: raw.added,
+            checked,
+            error,
+            error_code,
+            needs_refresh,
+            etag,
+            private,
+            auth_item: raw.auth_item,
+            auth_ws: raw.auth_ws,
+            index,
+        });
+    }
+    Ok((out, discarded))
+}
+
+fn parse_stores_json(bytes: &[u8]) -> std::result::Result<Vec<StoreRec>, StoresFileError> {
+    parse_stores_json_with_diagnostics(bytes).map(|(stores, _)| stores)
 }
 
 /// One unpacked version of an installed plugin (either `current` or cached `previous`).
@@ -305,6 +478,8 @@ pub enum Refused {
     NotFound(String),
     /// A status with a sentence for the person.
     Rule(u16, String),
+    /// A status with both a machine-readable error code and a localized sentence.
+    Coded(u16, &'static str, String),
     /// The connection was not made: as the credential form answers it.
     Connection(Box<steve_modules::vault::VaultError>),
 }
@@ -318,8 +493,23 @@ impl Refused {
     }
     fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Refused::NotFound(m) | Refused::Rule(_, m) => anyhow!("{m}"),
+            Refused::NotFound(m) | Refused::Rule(_, m) | Refused::Coded(_, _, m) => anyhow!("{m}"),
             Refused::Connection(e) => anyhow!("{e}"),
+        }
+    }
+}
+
+impl From<StoresFileError> for Refused {
+    fn from(err: StoresFileError) -> Self {
+        match err {
+            StoresFileError::InvalidList { .. } => Refused::Coded(
+                409,
+                STORE_LIST_INVALID_CODE,
+                steve_i18n::t!("hub.plugins.library_list_invalid"),
+            ),
+            StoresFileError::Io(_) => {
+                Refused::Rule(500, steve_i18n::t!("hub.plugins.library_list_read_failed"))
+            }
         }
     }
 }
@@ -351,6 +541,51 @@ struct SecretRef {
     item_id: String,
 }
 
+/// Per-store monotonic sync generation state guarded strictly by [`Inner::change`].
+/// Prevents an earlier out-of-lock `sync_one` fetch from overwriting a newer committed sync or
+/// store lifecycle mutation (`add_store`, `remove_store`, `reset_stores`).
+#[derive(Default)]
+struct StoreSyncEpochs {
+    next_seq: u64,
+    reset_seq: u64,
+    last_committed: HashMap<String, u64>,
+}
+
+impl StoreSyncEpochs {
+    fn next(&mut self) -> u64 {
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("store sync sequence overflow");
+        self.next_seq
+    }
+
+    fn record_commit(&mut self, store_id: &str, seq: u64) {
+        let entry = self.last_committed.entry(store_id.to_owned()).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
+    fn advance(&mut self, store_id: &str) {
+        let seq = self.next();
+        self.last_committed.insert(store_id.to_owned(), seq);
+    }
+
+    fn advance_all(&mut self) {
+        self.reset_seq = self.next();
+        self.last_committed.clear();
+    }
+
+    fn is_stale(&self, store_id: &str, seq: u64) -> bool {
+        seq <= self.reset_seq
+            || self
+                .last_committed
+                .get(store_id)
+                .is_some_and(|&committed| committed >= seq)
+    }
+}
+
 struct Inner {
     home: PathBuf,
     dir: PathBuf,
@@ -364,8 +599,9 @@ struct Inner {
     companion_ready_within: Duration,
     /// One lifecycle mutation (`reconcile`, `install`, `rollback`, `uninstall`, `configure_companion`,
     /// `connect`, or `stores.json` write) at a time. Network store sync fetches and periodic
-    /// reconcile companion readiness probes run OUTSIDE this lock.
-    change: tokio::sync::Mutex<()>,
+    /// reconcile companion readiness probes run OUTSIDE this lock. Also protects per-store sync
+    /// epochs against out-of-order writebacks.
+    change: tokio::sync::Mutex<StoreSyncEpochs>,
     /// Monotonic generation counter for [`Self::companion_endpoints`] so a stopping supervisor's
     /// `on_stop` hook can never clear or unlink a newer supervisor's endpoint/socket.
     companion_endpoint_gen: AtomicU64,
@@ -507,6 +743,14 @@ fn record_lifecycle_metric(plugin: &str, op: &'static str, result: &'static str)
     .increment(1);
 }
 
+fn unsupported_plugin_error(reason: &str) -> Refused {
+    match reason {
+        "protocol_retired" => Refused::rule(steve_i18n::t!("hub.plugins.protocol_retired")),
+        "kind" => Refused::rule(steve_i18n::t!("hub.plugins.unsupported_kind")),
+        _ => Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")),
+    }
+}
+
 impl Plugins {
     /// `home` is `STEVE_HOME`; `first` the library a new installation starts with
     /// ([`LIBRARY_VAR`], else [`OFFICIAL_LIBRARY`]).
@@ -562,7 +806,7 @@ impl Plugins {
             auto_sync: AtomicBool::new(true),
             upgrade_ready_within: UPGRADE_READY_WITHIN,
             companion_ready_within,
-            change: tokio::sync::Mutex::new(()),
+            change: tokio::sync::Mutex::new(StoreSyncEpochs::default()),
             companion_endpoint_gen: AtomicU64::new(1),
             companion_endpoints: RwLock::new(HashMap::new()),
             plugin_socket_gen: AtomicU64::new(1),
@@ -880,21 +1124,50 @@ impl Plugins {
             .collect()
     }
 
-    /// The libraries: the stored v2 list, or the first library of an installation that never
-    /// changed it (not yet read until the startup auto-sync or owner refresh).
-    pub fn stores(&self) -> Result<Vec<StoreRec>> {
+    /// Strictly parses the library list from `stores.json` while discarding any stale/invalid
+    /// disposable cached v2 index (logging path diagnostics server-side only). Always read-only.
+    fn load_stores(&self) -> std::result::Result<Vec<StoreRec>, StoresFileError> {
         let file = self.stores_file();
         match read_bytes(&file) {
             Ok(bytes) => {
-                return serde_json::from_slice(&bytes).with_context(|| {
-                    format!(
-                        "{} is not a valid v2 plugin library file; remove it or reinstall libraries",
-                        file.display()
-                    )
-                });
+                let res = parse_stores_json_with_diagnostics(&bytes);
+                match res {
+                    Ok((stores, discarded)) => {
+                        for d in discarded {
+                            tracing::warn!(
+                                store = %d.store_id,
+                                error = %d.detail,
+                                "discarded stale cached plugin library index; marked for refresh"
+                            );
+                            metrics::counter!(
+                                "steve_plugin_store_cache_discarded_total",
+                                "reason" => "stale_index_cache"
+                            )
+                            .increment(1);
+                        }
+                        return Ok(stores);
+                    }
+                    Err(StoresFileError::InvalidList { detail }) => {
+                        tracing::error!(
+                            path = %file.display(),
+                            error = %detail,
+                            "plugin library list failed strict parsing"
+                        );
+                        metrics::counter!("steve_plugin_store_list_invalid_total").increment(1);
+                        return Err(StoresFileError::InvalidList { detail });
+                    }
+                    Err(e @ StoresFileError::Io(_)) => return Err(e),
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| file.display().to_string()),
+            Err(e) => {
+                tracing::error!(
+                    path = %file.display(),
+                    error = %e,
+                    "failed to read plugin library file"
+                );
+                return Err(StoresFileError::Io(e));
+            }
         }
         Ok(self
             .0
@@ -907,6 +1180,8 @@ impl Plugins {
                 added: 0,
                 checked: None,
                 error: None,
+                error_code: None,
+                needs_refresh: true,
                 etag: None,
                 private: false,
                 auth_item: None,
@@ -917,8 +1192,14 @@ impl Plugins {
             .collect())
     }
 
+    /// The libraries: the stored list (with disposable stale cached indexes discarded and marked
+    /// for refresh), or the first library of an installation that never changed it.
+    pub fn stores(&self) -> Result<Vec<StoreRec>> {
+        self.load_stores().map_err(anyhow::Error::from)
+    }
+
     fn store(&self, id: &str) -> Result<StoreRec, Refused> {
-        self.stores()?
+        self.load_stores()?
             .into_iter()
             .find(|s| s.id == id)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))
@@ -999,7 +1280,7 @@ impl Plugins {
         // Pre-check duplicates & capacity under a brief lock, then release before network fetch.
         {
             let _g = self.0.change.lock().await;
-            let stores = self.stores()?;
+            let stores = self.load_stores()?;
             if stores.iter().any(|s| s.address == address.display()) {
                 return Err(Refused::conflict(steve_i18n::t!(
                     "hub.plugins.library_twice"
@@ -1018,8 +1299,8 @@ impl Plugins {
         else {
             return Err(Refused::rule("unexpected 304 when adding library"));
         };
-        let _g = self.0.change.lock().await;
-        let mut stores = self.stores()?;
+        let mut g = self.0.change.lock().await;
+        let mut stores = self.load_stores()?;
         if stores.iter().any(|s| s.address == address.display()) {
             return Err(Refused::conflict(steve_i18n::t!(
                 "hub.plugins.library_twice"
@@ -1064,6 +1345,8 @@ impl Plugins {
             added: now(),
             checked: Some(now()),
             error: None,
+            error_code: None,
+            needs_refresh: false,
             etag,
             private,
             auth_item: auth_item.clone(),
@@ -1083,6 +1366,8 @@ impl Plugins {
             }
             return Err(e.into());
         }
+        g.advance(&rec.id);
+        drop(g);
         self.audit(
             &who.ws,
             &who.me,
@@ -1103,14 +1388,16 @@ impl Plugins {
         id: &str,
         respect_test_guard: bool,
     ) -> Result<Option<StoreRec>, Refused> {
-        // Phase 1: snapshot store metadata under a brief lock.
-        let snapshot = {
-            let _g = self.0.change.lock().await;
-            let stores = self.stores()?;
-            stores
+        // Phase 1: snapshot store metadata and allocate a monotonic sync generation under a brief lock.
+        let (snapshot, sync_seq) = {
+            let mut g = self.0.change.lock().await;
+            let stores = self.load_stores()?;
+            let snapshot = stores
                 .into_iter()
                 .find(|s| s.id == id)
-                .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?
+                .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
+            let sync_seq = g.next();
+            (snapshot, sync_seq)
         };
         let address = Address::parse(&snapshot.address)?;
         if respect_test_guard
@@ -1120,13 +1407,16 @@ impl Plugins {
             return Ok(None);
         }
         // Phase 2: fetch bearer token and HTTP index with ZERO `change` lock held.
+        // Only send ETag when a valid cached v2 index actually exists so a 304 never leaves a
+        // library without an index after discarding a stale cache.
+        let etag_for_fetch = snapshot.index.as_ref().and(snapshot.etag.as_deref());
         let bearer = self.store_bearer(&snapshot).await?;
         let started = Instant::now();
         let outcome = self
             .fetch_index(
                 &address,
                 bearer.as_deref().map(String::as_str),
-                snapshot.etag.as_deref(),
+                etag_for_fetch,
             )
             .await;
         let elapsed = started.elapsed().as_secs_f64();
@@ -1147,11 +1437,11 @@ impl Plugins {
         )
         .record(elapsed);
 
-        // Phase 3: commit result atomically under a brief lock, verifying the exact store record
-        // still exists (including `added` and `auth_item`, preventing a stale sync from clobbering
-        // a store that was removed and re-added at the same address).
-        let _g = self.0.change.lock().await;
-        let mut stores = self.stores()?;
+        // Phase 3: commit result atomically under a brief lock, verifying BOTH exact store
+        // identity (preventing clobbering across remove/re-add) AND per-store sync generation
+        // (preventing a slow out-of-lock sync from overwriting a newer completed refresh/mutation).
+        let mut g = self.0.change.lock().await;
+        let mut stores = self.load_stores()?;
         let Some(rec) = stores.iter_mut().find(|s| {
             s.id == id
                 && s.address == snapshot.address
@@ -1160,23 +1450,38 @@ impl Plugins {
         }) else {
             return Ok(None);
         };
+        if g.is_stale(id, sync_seq) {
+            tracing::debug!(
+                store = %id,
+                sync_seq,
+                "discarded superseded plugin store sync result"
+            );
+            return Ok(Some(rec.clone()));
+        }
         match outcome {
             Ok(Some((index, etag))) => {
                 rec.index = Some(index);
                 rec.etag = etag;
                 rec.checked = Some(now());
                 rec.error = None;
+                rec.error_code = None;
+                rec.needs_refresh = false;
             }
             Ok(None) => {
                 rec.checked = Some(now());
                 rec.error = None;
+                rec.error_code = None;
+                rec.needs_refresh = rec.index.is_none();
             }
             Err(e) => {
                 rec.error = Some(strip_url_queries(&format!("{e:#}")));
+                rec.error_code = None;
+                rec.needs_refresh = rec.index.is_none();
             }
         }
         let out = rec.clone();
         write_json(&self.stores_file(), &stores)?;
+        g.record_commit(id, sync_seq);
         Ok(Some(out))
     }
 
@@ -1205,24 +1510,91 @@ impl Plugins {
     /// when outbound real-host guard is active, never holds `change` across network fetches, and
     /// does not write noisy manual-refresh audit rows.
     pub async fn sync_stores(&self, only_unread: bool) {
-        let ids: Vec<(String, bool)> = match self.stores() {
+        let targets: Vec<(String, bool)> = match self.load_stores() {
             Ok(list) => list
                 .into_iter()
-                .map(|s| (s.id, s.checked.is_some()))
+                .map(|s| (s.id, s.checked.is_some() && !s.needs_refresh))
                 .collect(),
             Err(e) => {
                 tracing::warn!("plugin stores not read for auto-sync: {e:#}");
                 return;
             }
         };
-        for (id, checked) in ids {
-            if only_unread && checked {
+        for (id, fresh) in targets {
+            if only_unread && fresh {
                 continue;
             }
             if let Err(e) = self.sync_one(&id, true).await {
                 tracing::debug!(store = %id, "plugin store auto-sync skipped/failed: {e:?}");
             }
         }
+    }
+
+    /// Owner-only recovery for a corrupted or structurally invalid `stores.json` library list:
+    /// refuses with 409 if `stores.json` is absent (valid default state) or the stored list is
+    /// already valid (so installed-library guards and Vault token cleanup on normal removal cannot
+    /// be bypassed), removes an unreadable/invalid `stores.json`, advances sync epochs, and audits
+    /// the reset.
+    pub async fn reset_stores(&self, who: &Caller) -> Result<(), Refused> {
+        let mut g = self.0.change.lock().await;
+        let file = self.stores_file();
+        let bytes = match read_bytes(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Refused::conflict(steve_i18n::t!(
+                    "hub.plugins.library_list_valid"
+                )));
+            }
+            Err(e) => {
+                tracing::error!(
+                    path = %file.display(),
+                    error = %e,
+                    "failed to read plugin library file before reset"
+                );
+                return Err(StoresFileError::Io(e).into());
+            }
+        };
+        let reason = match parse_stores_json(&bytes) {
+            Ok(_) => {
+                return Err(Refused::conflict(steve_i18n::t!(
+                    "hub.plugins.library_list_valid"
+                )));
+            }
+            Err(StoresFileError::InvalidList { detail }) => detail,
+            Err(e @ StoresFileError::Io(_)) => return Err(e.into()),
+        };
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Refused::conflict(steve_i18n::t!(
+                    "hub.plugins.library_list_valid"
+                )));
+            }
+            Err(e) => {
+                tracing::error!(
+                    path = %file.display(),
+                    error = %e,
+                    "failed to delete invalid plugin library file"
+                );
+                return Err(StoresFileError::Io(e).into());
+            }
+        }
+        g.advance_all();
+        drop(g);
+        tracing::warn!(
+            actor = %who.me,
+            reason = %reason,
+            "owner reset invalid plugin library list file"
+        );
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::StoreReset(audit::StoreResetDetail {
+                reason: audit::bound_error(&reason),
+            }),
+        )
+        .await;
+        Ok(())
     }
 
     /// Removes a library nothing is installed from, destroying any private Vault auth token BEFORE
@@ -1244,8 +1616,8 @@ impl Plugins {
         F: FnOnce(String, String, String) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let _g = self.0.change.lock().await;
-        let mut stores = self.stores()?;
+        let mut g = self.0.change.lock().await;
+        let mut stores = self.load_stores()?;
         let Some(removed) = stores.iter().find(|s| s.id == id).cloned() else {
             return Err(Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")));
         };
@@ -1261,6 +1633,8 @@ impl Plugins {
         }
         stores.retain(|s| s.id != id);
         write_json(&self.stores_file(), &stores)?;
+        g.advance(id);
+        drop(g);
         self.audit(
             &who.ws,
             &who.me,
@@ -1319,7 +1693,7 @@ impl Plugins {
         store: &str,
         plugin: &str,
         requested_version: Option<&str>,
-        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        _guard: &tokio::sync::MutexGuard<'_, StoreSyncEpochs>,
     ) -> Result<Installed, Refused> {
         if let Some(other_store) = self.find_plugin_in_other_store(store, plugin) {
             return Err(Refused::conflict(steve_i18n::t!(
@@ -1340,14 +1714,17 @@ impl Plugins {
                 let v = p.version(ver).ok_or_else(|| {
                     Refused::NotFound(steve_i18n::t!("hub.plugins.no_version", version = ver))
                 })?;
-                if v.unsupported(&p.kind, self.hub_version()).is_some() {
-                    return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+                if let Some(reason) = v.unsupported(&p.kind, self.hub_version()) {
+                    return Err(unsupported_plugin_error(reason));
                 }
                 v
             }
-            None => p
-                .compatible_version(self.hub_version())
-                .ok_or_else(|| Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")))?,
+            None => p.compatible_version(self.hub_version()).ok_or_else(|| {
+                unsupported_plugin_error(
+                    p.unsupported(self.hub_version())
+                        .unwrap_or("protocol_newer"),
+                )
+            })?,
         };
         let artifact = target_ver.artifact(self.target()).ok_or_else(|| {
             Refused::rule(steve_i18n::t!(
@@ -1803,12 +2180,11 @@ impl Plugins {
         let Some(prev) = cached_prev.cloned() else {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.no_previous")));
         };
-        if prev
+        if let Some(reason) = prev
             .version
             .unsupported(&prev.plugin.kind, self.hub_version())
-            .is_some()
         {
-            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+            return Err(unsupported_plugin_error(reason));
         }
         let active: Vec<Instance> = self
             .instances()
@@ -4963,11 +5339,27 @@ impl Plugins {
     /// `GET /plugins`: the libraries with their plugins, what is installed (including rollback
     /// cache info) and the caller's own instances. Addresses, read errors, and shared companion
     /// internal diagnostics/endpoints are the owner's to see.
-    pub fn list(&self, who: &Caller, owner: bool) -> Result<Value> {
+    pub fn list(&self, who: &Caller, owner: bool) -> std::result::Result<Value, Refused> {
         let instances = self.instances();
         let hub_ver = self.hub_version();
+        let store_recs = match self.load_stores() {
+            Ok(recs) => recs,
+            Err(StoresFileError::InvalidList { detail }) => {
+                let mut stores_error = json!({ "code": STORE_LIST_INVALID_CODE });
+                if owner {
+                    stores_error["detail"] = json!(detail);
+                }
+                return Ok(json!({
+                    "target": self.target(),
+                    "owner": owner,
+                    "stores": [],
+                    "stores_error": stores_error,
+                }));
+            }
+            Err(e @ StoresFileError::Io(_)) => return Err(e.into()),
+        };
         let mut stores = Vec::new();
-        for s in self.stores()? {
+        for s in store_recs {
             let mut plugins: Vec<Value> = Vec::new();
             let listed: Vec<&Plugin> = s.index.iter().flat_map(|i| &i.plugins).collect();
             let installed = self.installed_in(&s.id);
@@ -5008,13 +5400,15 @@ impl Plugins {
                     .versions
                     .iter()
                     .map(|v| {
+                        let unsupported = v.unsupported(&p.kind, hub_ver);
                         json!({
                             "version": v.version,
                             "released_at": v.released_at,
                             "protocol": v.protocol,
                             "min_hub": v.min_hub,
                             "changelog": v.changelog,
-                            "compatible": v.unsupported(&p.kind, hub_ver).is_none(),
+                            "compatible": unsupported.is_none(),
+                            "unsupported": unsupported,
                             "available": v.artifact(self.target()).is_some(),
                             "has_companion": v.companion.is_some(),
                         })
@@ -5122,6 +5516,8 @@ impl Plugins {
                 "name": s.index.as_ref().map(|i| &i.name),
                 "updated_at": s.index.as_ref().and_then(|i| i.updated_at),
                 "checked": s.checked,
+                "needs_refresh": s.needs_refresh,
+                "error_code": s.error_code,
                 "official": s.address == OFFICIAL_LIBRARY,
                 "private": s.private,
                 "plugins": plugins,
@@ -5130,7 +5526,7 @@ impl Plugins {
                 v["address"] = json!(s.address);
                 v["error"] = json!(s.error);
             } else {
-                v["failed"] = json!(s.error.is_some());
+                v["failed"] = json!(s.error.is_some() || s.error_code.is_some());
             }
             stores.push(v);
         }

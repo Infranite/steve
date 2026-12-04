@@ -628,11 +628,62 @@ fn worktree_cleanup_timeline_deduplicates_across_locales_and_renders_per_request
     assert!(en.contains("worktree locked"), "{en}");
 }
 
+struct PauseGate {
+    entered: tokio::sync::watch::Sender<u64>,
+    released: tokio::sync::watch::Sender<u64>,
+}
+
+struct PauseWatch {
+    rx: tokio::sync::watch::Receiver<u64>,
+    seen: u64,
+}
+
+impl PauseWatch {
+    async fn wait_or_early_exit<T: std::fmt::Debug>(
+        mut self,
+        task: &mut tokio::task::JoinHandle<T>,
+        label: &str,
+    ) {
+        tokio::select! {
+            biased;
+            res = self.rx.wait_for(|&n| n > self.seen) => {
+                res.expect("pause gate watch channel stays open");
+            }
+            early = task => {
+                panic!("{label}: task completed before entering pause gate: {early:?}");
+            }
+        }
+    }
+}
+
+impl PauseGate {
+    fn new() -> Self {
+        let (entered, _) = tokio::sync::watch::channel(0);
+        let (released, _) = tokio::sync::watch::channel(0);
+        Self { entered, released }
+    }
+
+    fn watch(&self) -> PauseWatch {
+        let rx = self.entered.subscribe();
+        let seen = *rx.borrow();
+        PauseWatch { rx, seen }
+    }
+
+    async fn pause(&self) {
+        let mut release_rx = self.released.subscribe();
+        let released_before = *release_rx.borrow();
+        self.entered.send_modify(|n| *n += 1);
+        let _ = release_rx.wait_for(|&n| n > released_before).await;
+    }
+
+    fn release(&self) {
+        self.released.send_modify(|n| *n += 1);
+    }
+}
+
 struct HangingHousekeeping {
-    inspect_entered: tokio::sync::Notify,
-    inspect_release: tokio::sync::Notify,
-    reclaim_entered: tokio::sync::Notify,
-    reclaim_release: tokio::sync::Notify,
+    inspect: PauseGate,
+    reclaim: PauseGate,
     inspect_calls: std::sync::atomic::AtomicUsize,
     reclaim_calls: std::sync::atomic::AtomicUsize,
 }
@@ -640,10 +691,8 @@ struct HangingHousekeeping {
 impl HangingHousekeeping {
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            inspect_entered: tokio::sync::Notify::new(),
-            inspect_release: tokio::sync::Notify::new(),
-            reclaim_entered: tokio::sync::Notify::new(),
-            reclaim_release: tokio::sync::Notify::new(),
+            inspect: PauseGate::new(),
+            reclaim: PauseGate::new(),
             inspect_calls: std::sync::atomic::AtomicUsize::new(0),
             reclaim_calls: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -658,8 +707,7 @@ impl crate::workspace::NodeHousekeeping for HangingHousekeeping {
     ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
         self.inspect_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inspect_entered.notify_waiters();
-        self.inspect_release.notified().await;
+        self.inspect.pause().await;
         Ok(steve_node_api::DiskInspectResponse {
             free: None,
             total: None,
@@ -677,8 +725,7 @@ impl crate::workspace::NodeHousekeeping for HangingHousekeeping {
     ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
         self.reclaim_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.reclaim_entered.notify_waiters();
-        self.reclaim_release.notified().await;
+        self.reclaim.pause().await;
         Ok(steve_node_api::DiskReclaimResponse {
             free_before: None,
             free_after: None,
@@ -713,15 +760,15 @@ async fn hanging_tidy_branch_reclaim_does_not_hold_core_lock_and_times_out() {
         )
         .unwrap();
 
-    let entered = hk.reclaim_entered.notified();
+    let entered = hk.reclaim.watch();
     let core = k.core.clone();
     let done_id = done.clone();
     let started = Instant::now();
-    let task = tokio::spawn(async move { core.tidy_branch_outcome_async(&done_id).await });
+    let mut task = tokio::spawn(async move { core.tidy_branch_outcome_async(&done_id).await });
 
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tidy_branch_outcome_async entered disk_reclaim");
+    entered
+        .wait_or_early_exit(&mut task, "tidy_branch_outcome_async entered disk_reclaim")
+        .await;
 
     // Core::lock must remain immediately acquirable while disk_reclaim is hung on the Node.
     let lock_start = Instant::now();
@@ -784,13 +831,13 @@ async fn hanging_tidy_branch_backend_inspect_and_workspace_tidied_do_not_hold_co
 
     // 1. tidy_branch_outcome_async (backend-owned path): inspect_branch runs off Core::lock, and
     //    re-validation after re-acquiring Core::lock aborts dispatch if the session becomes busy.
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
     let done_id = done.clone();
-    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&done_id).await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tidy_branch entered inspect_branch");
+    let mut tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&done_id).await });
+    entered
+        .wait_or_early_exit(&mut tidy_task, "tidy_branch entered inspect_branch")
+        .await;
 
     let lock_start = Instant::now();
     {
@@ -803,7 +850,7 @@ async fn hanging_tidy_branch_backend_inspect_and_workspace_tidied_do_not_hold_co
     );
     // Mark session busy while inspect_branch is in flight, then release inspect_branch.
     k.rt.st().turning.insert(s.clone());
-    hk.inspect_release.notify_waiters();
+    hk.inspect.release();
 
     let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
         .await
@@ -821,14 +868,14 @@ async fn hanging_tidy_branch_backend_inspect_and_workspace_tidied_do_not_hold_co
     );
 
     // 2. workspace_tidied_async: inspect_branch runs off Core::lock and times out gracefully.
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
     let done_id = done.clone();
-    let tidied_task =
+    let mut tidied_task =
         tokio::spawn(async move { core.workspace_tidied_async(&done_id, true, None).await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("workspace_tidied entered inspect_branch");
+    entered
+        .wait_or_early_exit(&mut tidied_task, "workspace_tidied entered inspect_branch")
+        .await;
 
     let lock_start = Instant::now();
     {
@@ -855,10 +902,8 @@ async fn hanging_tidy_branch_backend_inspect_and_workspace_tidied_do_not_hold_co
 }
 
 struct RecordingHousekeeping {
-    inspect_entered: tokio::sync::Notify,
-    inspect_release: tokio::sync::Notify,
-    reclaim_entered: tokio::sync::Notify,
-    reclaim_release: tokio::sync::Notify,
+    inspect: PauseGate,
+    reclaim: PauseGate,
     pause_inspect: std::sync::atomic::AtomicBool,
     pause_reclaim: std::sync::atomic::AtomicBool,
     inspect_merged: std::sync::atomic::AtomicBool,
@@ -869,10 +914,8 @@ struct RecordingHousekeeping {
 impl RecordingHousekeeping {
     fn new(pause_inspect: bool, pause_reclaim: bool, inspect_merged: bool) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            inspect_entered: tokio::sync::Notify::new(),
-            inspect_release: tokio::sync::Notify::new(),
-            reclaim_entered: tokio::sync::Notify::new(),
-            reclaim_release: tokio::sync::Notify::new(),
+            inspect: PauseGate::new(),
+            reclaim: PauseGate::new(),
             pause_inspect: std::sync::atomic::AtomicBool::new(pause_inspect),
             pause_reclaim: std::sync::atomic::AtomicBool::new(pause_reclaim),
             inspect_merged: std::sync::atomic::AtomicBool::new(inspect_merged),
@@ -889,8 +932,7 @@ impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
         req: steve_node_api::DiskInspectRequest,
     ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
         if self.pause_inspect.load(std::sync::atomic::Ordering::SeqCst) {
-            self.inspect_entered.notify_waiters();
-            self.inspect_release.notified().await;
+            self.inspect.pause().await;
         }
         let merged = self
             .inspect_merged
@@ -930,8 +972,7 @@ impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
     ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
         self.reclaim_requests.lock().unwrap().push(req);
         if self.pause_reclaim.load(std::sync::atomic::Ordering::SeqCst) {
-            self.reclaim_entered.notify_waiters();
-            self.reclaim_release.notified().await;
+            self.reclaim.pause().await;
         }
         let resp = self.reclaim_response.lock().unwrap().clone().unwrap_or(
             steve_node_api::DiskReclaimResponse {
@@ -1004,12 +1045,15 @@ async fn reclaim_revalidates_before_disk_reclaim_dropping_reopened_and_busy_item
         .unwrap();
     let s_idle = k.session(&item_idle, "idle");
 
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
-    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("reclaim entered inspect_branch for item_a");
+    let mut reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    entered
+        .wait_or_early_exit(
+            &mut reclaim_task,
+            "reclaim entered inspect_branch for item_a",
+        )
+        .await;
 
     // While reclaim is paused off lock:
     // 1. Reopen item_b into active cycle 2.
@@ -1033,7 +1077,7 @@ async fn reclaim_revalidates_before_disk_reclaim_dropping_reopened_and_busy_item
     k.rt.st().turning.insert(s_idle);
 
     // Release inspect_branch and let reclaim finish.
-    hk.inspect_release.notify_waiters();
+    hk.inspect.release();
     tokio::time::timeout(Duration::from_secs(2), reclaim_task)
         .await
         .expect("reclaim joined")
@@ -1078,19 +1122,20 @@ async fn tidy_branch_and_reclaim_abort_backend_dispatch_when_branch_cwd_or_repo_
     let s_c = k.session(&item_c, "ended");
     k.rt.st().node_made.insert(s_c);
 
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
     let item_c_id = item_c.clone();
-    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c_id).await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tidy_branch entered inspect_branch");
+    let mut tidy_task =
+        tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c_id).await });
+    entered
+        .wait_or_early_exit(&mut tidy_task, "tidy_branch entered inspect_branch")
+        .await;
 
     // Mutate branch to unmerged while inspect_branch (which will return merged=true) is in flight.
     k.db()
         .item_patch(&item_c, patch![branch: "steve/unmerged"])
         .unwrap();
-    hk.inspect_release.notify_waiters();
+    hk.inspect.release();
 
     let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
         .await
@@ -1127,18 +1172,18 @@ async fn tidy_branch_and_reclaim_abort_backend_dispatch_when_branch_cwd_or_repo_
         )
         .unwrap()
         .id;
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
-    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("reclaim entered inspect_branch");
+    let mut reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    entered
+        .wait_or_early_exit(&mut reclaim_task, "reclaim entered inspect_branch")
+        .await;
 
     // Change project binding (repo path) while inspect_branch is paused.
     k.db()
         .item_patch(&item_c, patch![project_id: p2.as_str()])
         .unwrap();
-    hk.inspect_release.notify_waiters();
+    hk.inspect.release();
 
     tokio::time::timeout(Duration::from_secs(2), reclaim_task)
         .await
@@ -1158,19 +1203,23 @@ async fn tidy_branch_and_reclaim_abort_backend_dispatch_when_branch_cwd_or_repo_
     drop(reqs);
 
     // 3. tidy_branch_outcome_async: cwd changes while backend candidate is in inspect_branch.
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
     let item_c_id = item_c.clone();
-    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c_id).await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tidy_branch entered inspect_branch for cwd test");
+    let mut tidy_task =
+        tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c_id).await });
+    entered
+        .wait_or_early_exit(
+            &mut tidy_task,
+            "tidy_branch entered inspect_branch for cwd test",
+        )
+        .await;
 
     let alt_wt = k.core.config().worktrees.join(format!("{item_c}-alt"));
     k.db()
         .item_patch(&item_c, patch![cwd: alt_wt.to_string_lossy().to_string()])
         .unwrap();
-    hk.inspect_release.notify_waiters();
+    hk.inspect.release();
 
     let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
         .await
@@ -1206,14 +1255,14 @@ async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
         )
         .unwrap();
 
-    let entered = hk.inspect_entered.notified();
+    let entered = hk.inspect.watch();
     let core = k.core.clone();
     let item_d_id = item_d.clone();
-    let tidied_task =
+    let mut tidied_task =
         tokio::spawn(async move { core.workspace_tidied_async(&item_d_id, true, None).await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("workspace_tidied entered inspect_branch");
+    entered
+        .wait_or_early_exit(&mut tidied_task, "workspace_tidied entered inspect_branch")
+        .await;
 
     let d_row = k.db().item(&item_d).unwrap().unwrap();
     let d_reopened = k
@@ -1231,7 +1280,7 @@ async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
         .expect("reopen item_d");
     assert_eq!(d_reopened.cycle, 2);
 
-    hk.inspect_release.notify_waiters();
+    hk.inspect.release();
     tokio::time::timeout(Duration::from_secs(2), tidied_task)
         .await
         .expect("workspace_tidied joined")
@@ -1273,13 +1322,14 @@ async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
         absent_branch_delete_failed: vec![],
     });
 
-    let entered = hk.reclaim_entered.notified();
+    let entered = hk.reclaim.watch();
     let core = k.core.clone();
     let item_e_id = item_e.clone();
-    let tidy_task = tokio::spawn(async move { core.tidy_branch_outcome_async(&item_e_id).await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tidy_branch entered disk_reclaim");
+    let mut tidy_task =
+        tokio::spawn(async move { core.tidy_branch_outcome_async(&item_e_id).await });
+    entered
+        .wait_or_early_exit(&mut tidy_task, "tidy_branch entered disk_reclaim")
+        .await;
 
     let e_row = k.db().item(&item_e).unwrap().unwrap();
     let e_reopened = k
@@ -1297,7 +1347,7 @@ async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
         .expect("reopen item_e");
     assert_eq!(e_reopened.cycle, 2);
 
-    hk.reclaim_release.notify_waiters();
+    hk.reclaim.release();
     tokio::time::timeout(Duration::from_secs(2), tidy_task)
         .await
         .expect("tidy_branch joined")
@@ -1343,12 +1393,12 @@ async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
         absent_branch_delete_failed: vec![],
     });
 
-    let entered = hk.reclaim_entered.notified();
+    let entered = hk.reclaim.watch();
     let core = k.core.clone();
-    let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
-    tokio::time::timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("reclaim_workspaces entered disk_reclaim");
+    let mut reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+    entered
+        .wait_or_early_exit(&mut reclaim_task, "reclaim_workspaces entered disk_reclaim")
+        .await;
 
     let f_row = k.db().item(&item_f).unwrap().unwrap();
     let f_reopened = k
@@ -1366,7 +1416,7 @@ async fn workspace_tidied_and_reclaim_ignore_stale_cycle_notes_after_reopen() {
         .expect("reopen item_f");
     assert_eq!(f_reopened.cycle, 2);
 
-    hk.reclaim_release.notify_waiters();
+    hk.reclaim.release();
     tokio::time::timeout(Duration::from_secs(2), reclaim_task)
         .await
         .expect("reclaim_workspaces joined")
@@ -1453,17 +1503,17 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
         let s_c2 = k.session(&item_c2, "ended");
         k.rt.st().node_made.insert(s_c2);
 
-        let entered = hk.inspect_entered.notified();
+        let entered = hk.inspect.watch();
         let core = k.core.clone();
         let item_c2_id = item_c2.clone();
-        let tidy_task =
+        let mut tidy_task =
             tokio::spawn(async move { core.tidy_branch_outcome_async(&item_c2_id).await });
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("tidy_branch entered inspect_branch");
+        entered
+            .wait_or_early_exit(&mut tidy_task, "tidy_branch entered inspect_branch")
+            .await;
 
         advance_closed_cycle(&k, &item_c2);
-        hk.inspect_release.notify_waiters();
+        hk.inspect.release();
 
         let outcome = tokio::time::timeout(Duration::from_secs(2), tidy_task)
             .await
@@ -1505,15 +1555,15 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
             )
             .unwrap();
 
-        let entered = hk.inspect_entered.notified();
+        let entered = hk.inspect.watch();
         let core = k.core.clone();
-        let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("reclaim entered inspect_branch");
+        let mut reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+        entered
+            .wait_or_early_exit(&mut reclaim_task, "reclaim entered inspect_branch")
+            .await;
 
         advance_closed_cycle(&k, &item_y);
-        hk.inspect_release.notify_waiters();
+        hk.inspect.release();
 
         tokio::time::timeout(Duration::from_secs(2), reclaim_task)
             .await
@@ -1543,17 +1593,17 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
             )
             .unwrap();
 
-        let entered = hk.inspect_entered.notified();
+        let entered = hk.inspect.watch();
         let core = k.core.clone();
         let item_z_id = item_z.clone();
-        let tidied_task =
+        let mut tidied_task =
             tokio::spawn(async move { core.workspace_tidied_async(&item_z_id, true, None).await });
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("workspace_tidied entered inspect_branch");
+        entered
+            .wait_or_early_exit(&mut tidied_task, "workspace_tidied entered inspect_branch")
+            .await;
 
         advance_closed_cycle(&k, &item_z);
-        hk.inspect_release.notify_waiters();
+        hk.inspect.release();
 
         tokio::time::timeout(Duration::from_secs(2), tidied_task)
             .await
@@ -1600,17 +1650,17 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
             absent_branch_delete_failed: vec![],
         });
 
-        let entered = hk.reclaim_entered.notified();
+        let entered = hk.reclaim.watch();
         let core = k.core.clone();
         let item_e2_id = item_e2.clone();
-        let tidy_task =
+        let mut tidy_task =
             tokio::spawn(async move { core.tidy_branch_outcome_async(&item_e2_id).await });
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("tidy_branch entered disk_reclaim");
+        entered
+            .wait_or_early_exit(&mut tidy_task, "tidy_branch entered disk_reclaim")
+            .await;
 
         advance_closed_cycle(&k, &item_e2);
-        hk.reclaim_release.notify_waiters();
+        hk.reclaim.release();
 
         tokio::time::timeout(Duration::from_secs(2), tidy_task)
             .await
@@ -1661,15 +1711,15 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
             absent_branch_delete_failed: vec![],
         });
 
-        let entered = hk.reclaim_entered.notified();
+        let entered = hk.reclaim.watch();
         let core = k.core.clone();
-        let reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("reclaim_workspaces entered disk_reclaim");
+        let mut reclaim_task = tokio::spawn(async move { core.reclaim_workspaces_async().await });
+        entered
+            .wait_or_early_exit(&mut reclaim_task, "reclaim_workspaces entered disk_reclaim")
+            .await;
 
         advance_closed_cycle(&k, &item_f2);
-        hk.reclaim_release.notify_waiters();
+        hk.reclaim.release();
 
         tokio::time::timeout(Duration::from_secs(2), reclaim_task)
             .await

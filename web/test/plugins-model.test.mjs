@@ -308,6 +308,18 @@ test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, 
 test("pluginDestination routes strictly by platform-agnostic kind", () => {
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "any-platform" })), {
     kind: "integrations",
+    href: "#/integrations/any-platform",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "acme/chat 1" })), {
+    kind: "integrations",
+    href: "#/integrations/acme%2Fchat%201",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: null })), {
+    kind: "integrations",
+    href: "#/integrations",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "   " })), {
+    kind: "integrations",
     href: "#/integrations",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "theme" })), {
@@ -476,4 +488,57 @@ test("pluginsReferenceAnyConnection matches only installed provider plugin conne
   assert.equal(m.pluginsReferenceAnyConnection(view, new Set(["con_theme"])), false)
   assert.equal(m.pluginsReferenceAnyConnection(view, new Set()), false)
   assert.equal(m.pluginsReferenceAnyConnection(null, new Set(["con_1"])), false)
+})
+
+test("collectAttentionItems and countTabIndicators surface discarded stale store cache", () => {
+  const staleStore = makeStore({
+    id: "stale-lib",
+    name: null,
+    checked: null,
+    plugins: [],
+    error: "the index: missing field `latest`",
+    error_code: "stale_index_cache",
+    needs_refresh: true,
+  })
+  const view = {
+    target: "aarch64-apple-darwin",
+    owner: true,
+    stores: [staleStore],
+  }
+  const attention = m.collectAttentionItems(view)
+  assert.deepEqual(
+    attention.failedStores.map((s) => s.id),
+    ["stale-lib"],
+  )
+  const counts = m.countTabIndicators(view)
+  assert.equal(counts.sourcesTroubles, 1)
+})
+
+test("unsupportedReasonSpec distinguishes retired protocols from newer Hub requirements", () => {
+  assert.deepEqual(m.unsupportedReasonSpec("protocol_retired", { protocol: 1 }), {
+    key: "pages:plugins.protocolRetiredVersion",
+    params: { version: 1 },
+    tone: "neutral",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("protocol_retired"), {
+    key: "pages:plugins.protocolRetired",
+    tone: "neutral",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("protocol_newer", { protocol: 99 }), {
+    key: "pages:plugins.needsNewer",
+    tone: "warning",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("min_hub", { minHub: "0.99.0" }), {
+    key: "pages:plugins.needsNewerHub",
+    params: { version: "0.99.0" },
+    tone: "warning",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("kind"), {
+    key: "pages:plugins.unsupportedKind",
+    tone: "neutral",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec(null), {
+    key: "pages:plugins.incompatible",
+    tone: "neutral",
+  })
 })

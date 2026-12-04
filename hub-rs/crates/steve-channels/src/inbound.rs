@@ -406,6 +406,15 @@ enum InboundWriteStage {
     Publish { inbound: Inbound, ev: RawEvent },
 }
 
+pub(crate) enum PrefetchedSpaceInfo {
+    /// No `channel.v2` prefetch ran for this call (v1 adapters or existing named spaces).
+    None,
+    /// `channel.v2` already resolved space metadata for this new/empty space.
+    Resolved(SpaceInfo),
+    /// `channel.v2` already attempted or suppressed `get_space`; skip redundant `space_info`.
+    SkippedOrFailed,
+}
+
 impl Channels {
     /// Steps 1–3 for one message received through connection `conn` of `ws`.
     pub async fn on_inbound(
@@ -413,6 +422,19 @@ impl Channels {
         ws: &str,
         conn: &str,
         msg: InboundMessage,
+    ) -> ChannelResult<Inbound> {
+        self.on_inbound_with_prefetched_space(ws, conn, msg, PrefetchedSpaceInfo::None)
+            .await
+    }
+
+    /// Variant of [`Self::on_inbound`] carrying any `channel.v2` `get_space` prefetch outcome so
+    /// adapters wrapping `v2` sessions (such as `ext_ws.bot`) do not call `get_space` twice.
+    pub(crate) async fn on_inbound_with_prefetched_space(
+        &self,
+        ws: &str,
+        conn: &str,
+        msg: InboundMessage,
+        prefetched: PrefetchedSpaceInfo,
     ) -> ChannelResult<Inbound> {
         let (ws_owned, conn_owned, msg_check) = (ws.to_string(), conn.to_string(), msg.clone());
         let pre = self
@@ -485,7 +507,16 @@ impl Channels {
         };
 
         let described = self
-            .describe_inbound(ws, conn, &facts, &msg, existing.as_ref(), known, cx)
+            .describe_inbound(
+                ws,
+                conn,
+                &facts,
+                &msg,
+                existing.as_ref(),
+                known,
+                cx,
+                prefetched,
+            )
             .await;
 
         let (ws_owned, conn_owned) = (ws.to_string(), conn.to_string());
@@ -630,6 +661,7 @@ impl Channels {
         existing: Option<&spaces::SpaceRow>,
         known: bool,
         cx: Option<steve_modules::accounts::connections::ConnCx>,
+        prefetched: PrefetchedSpaceInfo,
     ) -> DescribedInbound {
         // What the adapter can tell about a new space and its members (best effort: a failure
         // falls back to what the payload says).
@@ -662,12 +694,22 @@ impl Channels {
             existing.is_none() || refresh || (msg.sender.display_name.is_none() && !known);
         if let (Some(a), Some(cx)) = (&adapter, &cx) {
             if existing.is_none() || refresh {
-                match a.space_info(cx, &msg.space_ext_id).await {
-                    Ok(i) => {
-                        info = Some(i);
+                match prefetched {
+                    PrefetchedSpaceInfo::Resolved(pre_info) => {
+                        info = Some(pre_info);
                         info_supports_members = a.features().members;
                     }
-                    Err(e) => tracing::warn!(conn, "channel inbound: space_info failed: {e}"),
+                    PrefetchedSpaceInfo::SkippedOrFailed => {
+                        // Prefetch already attempted or suppressed `get_space` for this space;
+                        // fail open to payload metadata without calling `space_info` again.
+                    }
+                    PrefetchedSpaceInfo::None => match a.space_info(cx, &msg.space_ext_id).await {
+                        Ok(i) => {
+                            info = Some(i);
+                            info_supports_members = a.features().members;
+                        }
+                        Err(e) => tracing::warn!(conn, "channel inbound: space_info failed: {e}"),
+                    },
                 }
             }
             if need_members && a.features().members {
@@ -1170,24 +1212,26 @@ impl InboundWrite<'_> {
             && info.bot_count.is_some())
         .then_some(info_conn);
         // 1. the space
-        let (mut space, created) = spaces::locate_or_create(
-            w,
-            &NewSpace {
-                ws,
-                system_id: system,
-                connection_id: conn,
-                kind: info.kind,
-                external_id: &msg.space_ext_id,
-                name: &info.name,
-                member_count: info.member_count,
-                bot_count: info.bot_count,
-                membership_verified_conn: verified_conn,
-                has_external: info.has_external,
-                muted: spaces::default_new_space_muted(mode, info.kind),
-                now,
-                platform: facts.platform.as_deref(),
-            },
-        )?;
+        let new_space = NewSpace {
+            ws,
+            system_id: system,
+            connection_id: conn,
+            kind: info.kind,
+            external_id: &msg.space_ext_id,
+            name: &info.name,
+            member_count: info.member_count,
+            bot_count: info.bot_count,
+            membership_verified_conn: verified_conn,
+            has_external: info.has_external,
+            muted: spaces::default_new_space_muted(mode, info.kind),
+            now,
+            platform: facts.platform.as_deref(),
+        };
+        let (mut space, created) = if msg.backfill {
+            spaces::locate_or_create_deferred(w, &new_space)?
+        } else {
+            spaces::locate_or_create(w, &new_space)?
+        };
         let label = if space.name.is_empty() {
             "渠道消息".to_string()
         } else {
@@ -1306,7 +1350,8 @@ impl InboundWrite<'_> {
                 &s.account_id,
                 role,
                 now,
-            )? {
+            )? && !msg.backfill
+            {
                 steve_store::channel_spaces::registration::emit(w, ws, &space.id);
             }
         }

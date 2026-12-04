@@ -165,6 +165,7 @@ async fn v2_session_persists_cursor_resumes_backfills_gap_and_locks_account_mode
         gap_page_limit: 50,
         gap_max_pages: 3,
         gap_max_spaces: 10,
+        ..V2SessionConfig::default()
     };
 
     let cancel = CancellationToken::new();
