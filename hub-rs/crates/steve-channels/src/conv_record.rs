@@ -80,6 +80,29 @@ pub fn unread(
     )?)
 }
 
+/// Batched equivalent of [`unread`] across multiple `(space_id, read_up_to)` targets.
+pub fn unread_batch(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    user: &str,
+    targets: &[(&str, Option<i64>)],
+    now: i64,
+) -> ChannelResult<HashMap<String, i64>> {
+    let mapped: Vec<(&str, i64)> = targets
+        .iter()
+        .map(|&(space, read_up_to)| (space, new_since(read_up_to, now)))
+        .collect();
+    Ok(
+        steve_store::channel_spaces::conversations::count_unseen_batch(
+            r,
+            ws,
+            user,
+            &mapped,
+            UNREAD_MAX as u64,
+        )?,
+    )
+}
+
 /// What Steve did with a received message, as the record shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

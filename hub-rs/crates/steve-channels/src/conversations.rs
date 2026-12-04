@@ -2572,15 +2572,47 @@ impl Channels {
     }
 }
 
+#[derive(Default)]
+struct BadgeCache {
+    providers: std::collections::HashMap<(String, String, String), String>,
+    modes: std::collections::HashMap<(String, String), &'static str>,
+}
+
 /// The badge of a conversation: where it lives.
 fn badge(r: &mut impl steve_store::Read, space: &crate::spaces::SpaceRow) -> ChannelResult<Value> {
-    let provider = crate::spaces::provider_label(
-        r,
-        &space.workspace_id,
-        &space.system_id,
-        &space.connection_id,
-    )?;
-    let mode = crate::arbiter::mode_of(r, &space.workspace_id, &space.connection_id)?;
+    badge_with_cache(r, space, &mut BadgeCache::default())
+}
+
+fn badge_with_cache(
+    r: &mut impl steve_store::Read,
+    space: &crate::spaces::SpaceRow,
+    cache: &mut BadgeCache,
+) -> ChannelResult<Value> {
+    let provider_key = (
+        space.workspace_id.clone(),
+        space.system_id.clone(),
+        space.connection_id.clone(),
+    );
+    let provider = if let Some(cached) = cache.providers.get(&provider_key) {
+        cached.clone()
+    } else {
+        let resolved = crate::spaces::provider_label(
+            r,
+            &space.workspace_id,
+            &space.system_id,
+            &space.connection_id,
+        )?;
+        cache.providers.insert(provider_key, resolved.clone());
+        resolved
+    };
+    let mode_key = (space.workspace_id.clone(), space.connection_id.clone());
+    let mode_code = if let Some(&cached) = cache.modes.get(&mode_key) {
+        cached
+    } else {
+        let code = crate::arbiter::mode_of(r, &space.workspace_id, &space.connection_id)?.code();
+        cache.modes.insert(mode_key, code);
+        code
+    };
     let link = crate::open_link::space_link(r, space)?;
     let (counterpart, self_chat) =
         if crate::channel::SpaceKind::parse(&space.kind) == Some(crate::channel::SpaceKind::Dm) {
@@ -2604,7 +2636,7 @@ fn badge(r: &mut impl steve_store::Read, space: &crate::spaces::SpaceRow) -> Cha
         "provider": provider,
         "has_external": space.has_external,
         "member_count": space.member_count,
-        "mode": mode.code(),
+        "mode": mode_code,
         // the channel account that speaks there (its voice); `null` once disconnected
         "connection": (!space.connection_id.is_empty()).then_some(&space.connection_id),
         // opens the chat in its platform's client; `null` without one
@@ -3049,15 +3081,16 @@ pub fn list_page(
     now: i64,
 ) -> ChannelResult<ListPage> {
     use steve_store::channel_spaces::conversations as repo;
+    let started = std::time::Instant::now();
     store.read(|r| {
         member(r, ws, viewer)?;
-        let closed = match query.state.as_deref().unwrap_or("all") {
-            "all" | "replied" => None,
-            "open" => Some(false),
-            "closed" => Some(true),
+        let (state_label, closed, replied) = match query.state.as_deref().unwrap_or("all") {
+            "all" => ("all", None, false),
+            "replied" => ("replied", None, true),
+            "open" => ("open", Some(false), false),
+            "closed" => ("closed", Some(true), false),
             _ => return Err(steve_modules::ApiError::invalid("state")),
         };
-        let replied = query.state.as_deref() == Some("replied");
         let offset = query.offset.unwrap_or(0);
         if offset < 0 || query.limit.is_some_and(|n| !(1..=200).contains(&n)) {
             return Err(steve_modules::ApiError::invalid("pagination"));
@@ -3067,10 +3100,12 @@ pub fn list_page(
             return Err(steve_modules::ApiError::invalid("q"));
         }
         let conn = query.connection.as_deref().unwrap_or("").trim();
-        let all_systems = steve_store::Systems(r).all(ws)?;
-        let known_systems: Vec<String> = all_systems.iter().map(|s| s.id.clone()).collect();
-        let mut provider_systems = Vec::new();
-        if !q.is_empty() {
+        let (known_systems, provider_systems) = if q.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let all_systems = steve_store::Systems(r).all(ws)?;
+            let known: Vec<String> = all_systems.iter().map(|s| s.id.clone()).collect();
+            let mut providers = Vec::new();
             let ql = q.to_lowercase();
             for sys in &all_systems {
                 let label = crate::spaces::system_provider_label(r, ws, &sys.id)?;
@@ -3078,12 +3113,13 @@ pub fn list_page(
                 if (label.to_lowercase().contains(&ql)
                     || sys.id.to_lowercase().contains(&ql)
                     || base.to_lowercase().contains(&ql))
-                    && !provider_systems.contains(&sys.id)
+                    && !providers.contains(&sys.id)
                 {
-                    provider_systems.push(sys.id.clone());
+                    providers.push(sys.id.clone());
                 }
             }
-        }
+            (known, providers)
+        };
         let page = repo::list(
             r,
             &repo::Filter {
@@ -3099,6 +3135,13 @@ pub fn list_page(
                 offset,
             },
         )?;
+        let unread_targets: Vec<(&str, Option<i64>)> = page
+            .rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.read_up_to))
+            .collect();
+        let unreads = crate::conv_record::unread_batch(r, ws, &viewer.user, &unread_targets, now)?;
+        let mut badge_cache = BadgeCache::default();
         let total = page.total;
         let mut out = Vec::with_capacity(page.rows.len());
         for row in page.rows {
@@ -3108,24 +3151,36 @@ pub fn list_page(
             };
             let (last_author, last_sender_name) =
                 resolve_last_sender(r, ws, viewer, &row.id, &row.preview)?;
-            let mut b = badge(r, &space)?;
+            let mut b = badge_with_cache(r, &space, &mut badge_cache)?;
             b["count"] = json!(row.count);
             b["last"] = json!(row.last);
             b["last_text"] = json!(row.text.chars().take(80).collect::<String>());
             b["last_author"] = json!(last_author);
             b["last_sender_name"] = json!(last_sender_name);
             b["closed"] = json!(row.closed);
-            b["unread"] = json!(crate::conv_record::unread(
-                r,
-                &row.id,
-                &viewer.user,
-                row.read_up_to,
-                now
-            )?);
+            b["unread"] = json!(unreads.get(&row.id).copied().unwrap_or(0));
             out.push(b);
         }
         let next = offset.saturating_add(out.len() as i64);
         let has_more = next < total;
+        metrics::histogram!(
+            "steve_channel_conversations_list_seconds",
+            "state" => state_label,
+            "has_search" => if q.is_empty() { "false" } else { "true" },
+        )
+        .record(started.elapsed().as_secs_f64());
+        metrics::histogram!("steve_channel_conversations_list_rows", "state" => state_label)
+            .record(out.len() as f64);
+        tracing::debug!(
+            state = state_label,
+            has_search = !q.is_empty(),
+            has_connection = !conn.is_empty(),
+            total,
+            rows = out.len(),
+            offset,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "conversations list_page"
+        );
         Ok(ListPage {
             conversations: out,
             total,
