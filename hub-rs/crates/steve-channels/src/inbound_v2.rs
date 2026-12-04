@@ -294,7 +294,7 @@ pub(crate) fn map_space_kind(kind: V2SpaceKind) -> SpaceKind {
     }
 }
 
-pub(crate) fn map_member_role(role: MemberRole) -> &'static str {
+fn map_member_role(role: MemberRole) -> &'static str {
     match role {
         MemberRole::Owner => "owner",
         MemberRole::Admin => "admin",
@@ -302,6 +302,25 @@ pub(crate) fn map_member_role(role: MemberRole) -> &'static str {
         MemberRole::Guest => "guest",
         MemberRole::Bot => "bot",
     }
+}
+
+/// Projects a `channel.v2` principal + membership role into the persisted `space_members.role`
+/// string. [`PrincipalKind::Bot`] always takes precedence over `Owner`/`Admin`/`Member` so a bot
+/// with elevated role is never misclassified as a human member.
+pub(crate) fn map_principal_member_role(
+    principal: &PrincipalRef,
+    role: MemberRole,
+) -> &'static str {
+    if principal.kind == PrincipalKind::Bot {
+        "bot"
+    } else {
+        map_member_role(role)
+    }
+}
+
+/// Returns `true` when the provider failed to supply a verified identity for `principal`.
+pub(crate) fn is_unidentified_principal(principal: &PrincipalRef) -> bool {
+    principal.kind == PrincipalKind::Unknown || principal.id.as_str().trim().is_empty()
 }
 
 pub(crate) fn format_v2_handle(system: &str, realm: &str, id: &str) -> String {
@@ -325,6 +344,9 @@ pub(crate) fn principal_to_handle(
     realm: &str,
     principal: &PrincipalRef,
 ) -> HandleRef {
+    if is_unidentified_principal(principal) {
+        return HandleRef::new(system, "");
+    }
     let mut handle = HandleRef::new(
         system,
         format_v2_handle(system, realm, principal.id.as_str()),
@@ -344,6 +366,13 @@ pub(crate) fn principal_to_handle(
 }
 
 pub(crate) fn principal_to_sender(system: &str, realm: &str, principal: &PrincipalRef) -> Sender {
+    if is_unidentified_principal(principal) {
+        let mut sender = Sender::new(HandleRef::new(system, "")).external(principal.is_external);
+        if let Some(name) = principal.display_name.as_deref() {
+            sender = sender.display_name(name);
+        }
+        return sender;
+    }
     let mut sender = Sender::new(principal_to_handle(system, realm, principal))
         .bot(principal.kind == PrincipalKind::Bot)
         .external(principal.is_external || principal.kind == PrincipalKind::ExternalGuest);
@@ -620,10 +649,11 @@ const V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES: usize = 4_096;
 
 type PrefetchWatchTx = Arc<watch::Sender<Option<Option<SpaceMetadata>>>>;
 
-/// Differentiates empty-name title-backfill suppression from failed/timed-out/unsupported `get_space`
-/// lookups so unnamed DMs can still reuse cached metadata for member sync without re-polling `get_space`.
+/// Differentiates cached metadata cooldowns (empty-name spaces and named/unnamed unverified DMs)
+/// from failed/timed-out/unsupported `get_space` lookups so subsequent messages reuse cached
+/// metadata without re-polling `get_space` on every event.
 enum CooldownKind {
-    EmptyName(Box<SpaceMetadata>),
+    Cached(Box<SpaceMetadata>),
     Failure,
 }
 
@@ -674,9 +704,7 @@ impl SpacePrefetchCache {
         if let Some(entry) = st.cooldowns.get(&key) {
             if entry.until > now {
                 return match &entry.kind {
-                    CooldownKind::EmptyName(meta) => {
-                        PrefetchTicket::EmptyNameCooldown((**meta).clone())
-                    }
+                    CooldownKind::Cached(meta) => PrefetchTicket::CachedCooldown((**meta).clone()),
                     CooldownKind::Failure => PrefetchTicket::Cooldown,
                 };
             }
@@ -706,9 +734,146 @@ impl SpacePrefetchCache {
 
 enum PrefetchTicket {
     Cooldown,
-    EmptyNameCooldown(SpaceMetadata),
+    CachedCooldown(SpaceMetadata),
     Follow(watch::Receiver<Option<Option<SpaceMetadata>>>),
     Lead(InFlightGuard),
+}
+
+type MemberSyncWatchTx = Arc<watch::Sender<Option<bool>>>;
+
+#[derive(Default)]
+struct MemberSyncState {
+    cooldowns: HashMap<(String, String), Instant>,
+    in_flight: HashMap<(String, String), MemberSyncWatchTx>,
+}
+
+/// Coordinates per-`(connection_id, space_id)` single-flight deduplication and retry cooldowns for
+/// failed or incomplete `channel.v2` `list_members` syncs so unverified spaces never amplify RPCs.
+#[derive(Clone)]
+pub(crate) struct MemberSyncCache {
+    state: Arc<Mutex<MemberSyncState>>,
+    cooldown_ttl: Duration,
+}
+
+impl Default for MemberSyncCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemberSyncCache {
+    pub(crate) fn new() -> Self {
+        Self::with_cooldown_ttl(crate::v2_session::V2_SPACE_PREFETCH_COOLDOWN)
+    }
+
+    fn with_cooldown_ttl(cooldown_ttl: Duration) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MemberSyncState::default())),
+            cooldown_ttl,
+        }
+    }
+
+    fn begin_or_join(&self, conn: &str, space_id: &str) -> MemberSyncTicket {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = st.in_flight.get(&key) {
+            return MemberSyncTicket::Follow(tx.subscribe());
+        }
+        if let Some(&until) = st.cooldowns.get(&key) {
+            if until > now {
+                return MemberSyncTicket::Cooldown;
+            }
+            st.cooldowns.remove(&key);
+        }
+        let (tx, _rx) = watch::channel(None);
+        let tx = Arc::new(tx);
+        st.in_flight.insert(key.clone(), Arc::clone(&tx));
+        MemberSyncTicket::Lead(MemberSyncGuard {
+            state: Arc::clone(&self.state),
+            cooldown_ttl: self.cooldown_ttl,
+            key,
+            tx,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
+        let key = (conn.to_owned(), space_id.to_owned());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cooldowns
+            .remove(&key);
+    }
+}
+
+enum MemberSyncTicket {
+    Cooldown,
+    Follow(watch::Receiver<Option<bool>>),
+    Lead(MemberSyncGuard),
+}
+
+struct MemberSyncGuard {
+    state: Arc<Mutex<MemberSyncState>>,
+    cooldown_ttl: Duration,
+    key: (String, String),
+    tx: MemberSyncWatchTx,
+    finished: bool,
+}
+
+impl MemberSyncGuard {
+    fn finish(mut self, completed: bool, arm_cooldown: bool) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+            {
+                st.in_flight.remove(&self.key);
+            }
+            if arm_cooldown && !self.cooldown_ttl.is_zero() {
+                let now = Instant::now();
+                let until = now + self.cooldown_ttl;
+                if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+                    && !st.cooldowns.contains_key(&self.key)
+                {
+                    st.cooldowns.retain(|_, expiry| *expiry > now);
+                    if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+                        && let Some(oldest_key) = st
+                            .cooldowns
+                            .iter()
+                            .min_by_key(|(_, expiry)| *expiry)
+                            .map(|(k, _)| k.clone())
+                    {
+                        st.cooldowns.remove(&oldest_key);
+                    }
+                }
+                st.cooldowns.insert(self.key.clone(), until);
+            } else {
+                st.cooldowns.remove(&self.key);
+            }
+            self.finished = true;
+        }
+        let _ = self.tx.send(Some(completed));
+    }
+}
+
+impl Drop for MemberSyncGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+        {
+            st.in_flight.remove(&self.key);
+        }
+    }
 }
 
 struct InFlightGuard {
@@ -911,7 +1076,7 @@ enum PrefetchOutcome {
         snap: Option<EmptySpaceSnapshot>,
         meta: SpaceMetadata,
     },
-    EmptyNameCooldown(SpaceMetadata),
+    CachedCooldown(SpaceMetadata),
     SuppressedOrFailed,
 }
 
@@ -948,6 +1113,7 @@ async fn prefetch_space_metadata(
         };
         let is_dm = sp.kind == "dm";
         let dm_verified = is_dm
+            && sp.bot_count.is_some()
             && space_v2::get_meta(r, &sp.id)?.is_some_and(|m| {
                 m.members_complete && m.external_boundary != ExternalBoundary::Unknown
             });
@@ -993,14 +1159,14 @@ async fn prefetch_space_metadata(
             .increment(1);
             Ok(PrefetchOutcome::SuppressedOrFailed)
         }
-        PrefetchTicket::EmptyNameCooldown(meta) => {
+        PrefetchTicket::CachedCooldown(meta) => {
             metrics::counter!(
                 "steve_channel_v2_space_metadata_fetch_total",
                 "source" => source,
                 "result" => "cooldown",
             )
             .increment(1);
-            Ok(PrefetchOutcome::EmptyNameCooldown(meta))
+            Ok(PrefetchOutcome::CachedCooldown(meta))
         }
         PrefetchTicket::Follow(mut rx) => {
             match tokio::time::timeout(prefetch_timeout, rx.wait_for(Option::is_some)).await {
@@ -1033,11 +1199,11 @@ async fn prefetch_space_metadata(
             match fetch {
                 SpaceMetaFetch::Ok(meta) => {
                     let meta = *meta;
-                    let cooldown = meta
-                        .name
-                        .trim()
-                        .is_empty()
-                        .then(|| CooldownKind::EmptyName(Box::new(meta.clone())));
+                    let is_dm_meta =
+                        matches!(meta.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote)
+                            || snap.as_ref().is_some_and(|s| s.kind == "dm");
+                    let cooldown = (meta.name.trim().is_empty() || is_dm_meta)
+                        .then(|| CooldownKind::Cached(Box::new(meta.clone())));
                     guard.finish(Some(meta.clone()), cooldown);
                     Ok(PrefetchOutcome::Resolved { snap, meta })
                 }
@@ -1111,13 +1277,32 @@ async fn run_member_sync_v2(
     source: &'static str,
     call_timeout: Duration,
     prefetched_meta: Option<SpaceMetadata>,
-    allow_dm_meta_only: bool,
 ) {
-    let audience = bound.effective_hello().capabilities.audience;
-    let can_list = audience.spec().is_some_and(|a| a.can_list_members);
-    if !can_list && !(allow_dm_meta_only && audience.is_usable()) {
+    if !bound
+        .effective_hello()
+        .capabilities
+        .audience
+        .spec()
+        .is_some_and(|a| a.can_list_members)
+    {
         return;
     }
+    let guard = match ch.member_sync_cache().begin_or_join(conn, space_ext) {
+        MemberSyncTicket::Cooldown => {
+            tracing::debug!(
+                conn,
+                space = space_ext,
+                source,
+                "channel.v2 member sync suppressed by cooldown"
+            );
+            return;
+        }
+        MemberSyncTicket::Follow(mut rx) => {
+            let _ = tokio::time::timeout(call_timeout, rx.wait_for(Option::is_some)).await;
+            return;
+        }
+        MemberSyncTicket::Lead(guard) => guard,
+    };
     match ch
         .sync_space_members_v2_with_timeout(
             ws,
@@ -1129,25 +1314,17 @@ async fn run_member_sync_v2(
         )
         .await
     {
-        Ok(true) => {}
+        Ok(true) => guard.finish(true, false),
         Ok(false) => {
             // Specific failure/incomplete metric was already recorded inside
             // `sync_space_members_v2_with_timeout` so one failure never double-counts.
-            if can_list {
-                tracing::warn!(
-                    conn,
-                    space = space_ext,
-                    source,
-                    "channel.v2 member sync did not complete"
-                );
-            } else {
-                tracing::debug!(
-                    conn,
-                    space = space_ext,
-                    source,
-                    "channel.v2 DM metadata-only reconciliation incomplete"
-                );
-            }
+            tracing::warn!(
+                conn,
+                space = space_ext,
+                source,
+                "channel.v2 member sync did not complete"
+            );
+            guard.finish(false, true);
         }
         Err(err) => {
             tracing::warn!(
@@ -1162,13 +1339,14 @@ async fn run_member_sync_v2(
                 "reason" => "error",
             )
             .increment(1);
+            guard.finish(false, true);
         }
     }
 }
 
-/// Triggers a bounded `run_member_sync_v2` pass before rules/disclosure when an inbound live
-/// message touches a v2 space whose membership is unverified (or a DM whose `ExternalBoundary` is
-/// newly reported as known).
+/// Triggers a bounded, single-flight `run_member_sync_v2` pass before rules/disclosure when an
+/// inbound live message touches a v2 space whose membership is unverified (or a DM whose
+/// `ExternalBoundary` or `bot_member_count` is newly reported as known).
 #[allow(clippy::too_many_arguments)]
 async fn maybe_sync_space_members_v2(
     ch: &Channels,
@@ -1179,30 +1357,36 @@ async fn maybe_sync_space_members_v2(
     space_ext: &str,
     is_backfill: bool,
     skip_member_sync: bool,
+    dm_only: bool,
     call_timeout: Duration,
     prefetched_meta: Option<SpaceMetadata>,
 ) {
     if is_backfill || skip_member_sync || space_id.is_empty() {
         return;
     }
-    let Ok((space_kind, v2_meta)) = ch.store().read(|r| {
-        let kind = steve_store::channel_spaces::rows::get(r, space_id)?.map(|s| s.kind);
+    let Ok((space_row, v2_meta)) = ch.store().read(|r| {
+        let row = steve_store::channel_spaces::rows::get(r, space_id)?;
         let meta = space_v2::get_meta(r, space_id)?;
-        Ok::<_, steve_store::StoreError>((kind, meta))
+        Ok::<_, steve_store::StoreError>((row, meta))
     }) else {
         return;
     };
-    let is_dm = space_kind.as_deref() == Some("dm")
-        || prefetched_meta
+    let is_dm = space_row.as_ref().is_some_and(|s| s.kind == "dm")
+        && prefetched_meta
             .as_ref()
-            .is_some_and(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
+            .is_none_or(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
+    if dm_only && !is_dm {
+        return;
+    }
+    let bot_count = space_row.as_ref().and_then(|s| s.bot_count);
     let needs_sync = v2_meta.as_ref().is_none_or(|m| {
         !m.members_complete
             || (is_dm
-                && m.external_boundary == ExternalBoundary::Unknown
-                && prefetched_meta
-                    .as_ref()
-                    .is_some_and(|pm| pm.external_boundary != ExternalBoundary::Unknown))
+                && prefetched_meta.as_ref().is_some_and(|pm| {
+                    (m.external_boundary == ExternalBoundary::Unknown
+                        && pm.external_boundary != ExternalBoundary::Unknown)
+                        || (bot_count.is_none() && pm.bot_member_count.is_some())
+                }))
     });
     if needs_sync {
         run_member_sync_v2(
@@ -1214,7 +1398,6 @@ async fn maybe_sync_space_members_v2(
             "message_created",
             call_timeout,
             prefetched_meta,
-            is_dm,
         )
         .await;
     }
@@ -1289,18 +1472,10 @@ async fn handle_space_updated(
                         )
                     })?;
                 }
-                run_member_sync_v2(
-                    ch,
-                    ws,
-                    conn,
-                    bound,
-                    ext,
-                    "space_joined",
-                    call_timeout,
-                    None,
-                    false,
-                )
-                .await;
+                ch.space_prefetch().clear_cooldown(conn, ext);
+                ch.member_sync_cache().clear_cooldown(conn, ext);
+                run_member_sync_v2(ch, ws, conn, bound, ext, "space_joined", call_timeout, None)
+                    .await;
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
                 });
@@ -1314,7 +1489,7 @@ async fn handle_space_updated(
     }
 
     let facts = ch.facts(ws, conn)?;
-    let (space_id, space_is_dm) = ch.store().write(|w| -> ChannelResult<(String, bool)> {
+    let space_id = ch.store().write(|w| -> ChannelResult<String> {
         let system_id = facts_system(w, &facts.account_id)?;
         let space = ensure_space_row(
             w,
@@ -1387,7 +1562,7 @@ async fn handle_space_updated(
             // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
             registration::clear_membership_verified(w, &space.id, now)?;
         }
-        Ok((space.id, space.kind == "dm"))
+        Ok(space.id)
     })?;
 
     if ev
@@ -1410,11 +1585,7 @@ async fn handle_space_updated(
             | SpaceChangeKind::ExternalBoundaryChanged
             | SpaceChangeKind::MetadataChanged
     ) {
-        let is_dm = space_is_dm
-            || ev
-                .metadata
-                .as_ref()
-                .is_some_and(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
+        ch.member_sync_cache().clear_cooldown(conn, ext);
         run_member_sync_v2(
             ch,
             ws,
@@ -1424,7 +1595,6 @@ async fn handle_space_updated(
             "space_updated",
             call_timeout,
             None,
-            is_dm,
         )
         .await;
     }
@@ -1535,7 +1705,7 @@ async fn handle_message_created(
                 crate::inbound::PrefetchedSpaceInfo::Resolved(space_info_from_v2(&meta));
             prefetched_meta = Some(meta);
         }
-        PrefetchOutcome::EmptyNameCooldown(meta) => {
+        PrefetchOutcome::CachedCooldown(meta) => {
             msg.space_kind = Some(map_space_kind(meta.kind));
             prefetched_info = crate::inbound::PrefetchedSpaceInfo::SkippedOrFailed;
             prefetched_meta = Some(meta);
@@ -1605,19 +1775,22 @@ async fn handle_message_created(
                 && !inbound.message_id.is_empty()
                 && inbound.next != crate::Next::Record(crate::inbound::LABEL_ECHO)
             {
-                maybe_sync_space_members_v2(
-                    ch,
-                    ws,
-                    conn,
-                    bound,
-                    &inbound.space_id,
-                    space_ext,
-                    is_backfill,
-                    skip_member_sync,
-                    call_timeout,
-                    prefetched_meta,
-                )
-                .await;
+                if !is_backfill && ch.has_pending_dm_command(ws, conn, &inbound).await? {
+                    maybe_sync_space_members_v2(
+                        ch,
+                        ws,
+                        conn,
+                        bound,
+                        &inbound.space_id,
+                        space_ext,
+                        is_backfill,
+                        skip_member_sync,
+                        true,
+                        call_timeout,
+                        prefetched_meta,
+                    )
+                    .await;
+                }
                 inbound.response = ch.on_command(ws, conn, &inbound).await?;
                 if let Some(r) = &inbound.response {
                     ch.store().write(|tx| {
@@ -1638,6 +1811,7 @@ async fn handle_message_created(
                 space_ext,
                 is_backfill,
                 skip_member_sync,
+                false,
                 call_timeout,
                 prefetched_meta,
             )
@@ -1775,7 +1949,7 @@ async fn handle_system_notice(
             apply_empty_space_metadata(w, ws, conn, snap, meta, "system_notice", now)?;
         }
         let prefetched_meta = match &prefetched {
-            PrefetchOutcome::Resolved { meta, .. } | PrefetchOutcome::EmptyNameCooldown(meta) => {
+            PrefetchOutcome::Resolved { meta, .. } | PrefetchOutcome::CachedCooldown(meta) => {
                 Some(meta)
             }
             PrefetchOutcome::Skipped | PrefetchOutcome::SuppressedOrFailed => None,
@@ -1986,7 +2160,7 @@ async fn handle_membership_changed(
                             .display_name
                             .clone()
                             .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                        role: map_member_role(m.role).to_owned(),
+                        role: map_principal_member_role(&m.principal, m.role).to_owned(),
                         external: sender.external,
                     }
                 })
@@ -2068,6 +2242,9 @@ async fn handle_membership_changed(
         )?;
         Ok(())
     })?;
+
+    ch.space_prefetch().clear_cooldown(conn, space_ext);
+    ch.member_sync_cache().clear_cooldown(conn, space_ext);
 
     Ok(InboundV2Outcome::MembershipUpdated { space_id })
 }
@@ -2626,7 +2803,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_name_cooldown_preserves_metadata_while_failure_cooldown_fails_closed() {
+    fn cached_cooldown_preserves_metadata_while_failure_cooldown_fails_closed() {
         let cache = SpacePrefetchCache::with_cooldown_ttl(Duration::from_secs(30));
 
         let PrefetchTicket::Lead(empty_guard) = cache.begin_or_join("c1", "dm_empty") else {
@@ -2649,11 +2826,11 @@ mod tests {
         };
         empty_guard.finish(
             Some(meta.clone()),
-            Some(CooldownKind::EmptyName(Box::new(meta.clone()))),
+            Some(CooldownKind::Cached(Box::new(meta.clone()))),
         );
         match cache.begin_or_join("c1", "dm_empty") {
-            PrefetchTicket::EmptyNameCooldown(cached) => assert_eq!(cached, meta),
-            _ => panic!("expected EmptyNameCooldown carrying cached metadata"),
+            PrefetchTicket::CachedCooldown(cached) => assert_eq!(cached, meta),
+            _ => panic!("expected CachedCooldown carrying cached metadata"),
         }
         cache.clear_cooldown("c1", "dm_empty");
         assert!(matches!(
@@ -2673,6 +2850,57 @@ mod tests {
         assert!(matches!(
             cache.begin_or_join("c1", "sp_fail"),
             PrefetchTicket::Lead(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn member_sync_cache_coalesces_inflight_and_cools_down_incomplete_syncs() {
+        let cache = MemberSyncCache::with_cooldown_ttl(Duration::from_secs(30));
+
+        let MemberSyncTicket::Lead(lead) = cache.begin_or_join("c1", "sp1") else {
+            panic!("expected lead ticket");
+        };
+        let MemberSyncTicket::Follow(mut rx) = cache.begin_or_join("c1", "sp1") else {
+            panic!("expected follower ticket while leader is in flight");
+        };
+        lead.finish(false, true);
+        let res = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*res, Some(false));
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp1"),
+            MemberSyncTicket::Cooldown
+        ));
+        cache.clear_cooldown("c1", "sp1");
+
+        let MemberSyncTicket::Lead(ok_lead) = cache.begin_or_join("c1", "sp1") else {
+            panic!("expected lead ticket after cooldown clear");
+        };
+        ok_lead.finish(true, false);
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp1"),
+            MemberSyncTicket::Lead(_)
+        ));
+
+        // Dropping an unfinished leader wakes followers and clears in-flight entry.
+        let MemberSyncTicket::Lead(drop_lead) = cache.begin_or_join("c1", "sp2") else {
+            panic!("expected lead ticket for sp2");
+        };
+        let MemberSyncTicket::Follow(mut rx2) = cache.begin_or_join("c1", "sp2") else {
+            panic!("expected follower for sp2");
+        };
+        drop(drop_lead);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx2.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp2"),
+            MemberSyncTicket::Lead(_)
         ));
     }
 }

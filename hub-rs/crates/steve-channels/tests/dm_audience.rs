@@ -706,9 +706,9 @@ async fn real_ext_ws_websocket_scripted_dm_audience_flow() {
         dm_meta(
             oc_self,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(1),
+            Some(1),
+            Some(0),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -720,9 +720,9 @@ async fn real_ext_ws_websocket_scripted_dm_audience_flow() {
         dm_meta(
             oc_peer,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(2),
+            Some(2),
+            Some(0),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -737,9 +737,9 @@ async fn real_ext_ws_websocket_scripted_dm_audience_flow() {
         dm_meta(
             oc_unknown,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(2),
+            Some(2),
+            Some(0),
             ExternalBoundary::Unknown,
         ),
         page(
@@ -949,9 +949,9 @@ async fn backfill_empty_name_cooldown_does_not_suppress_live_dm_member_sync() {
         dm_meta(
             oc_self,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(1),
+            Some(1),
+            Some(0),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -963,9 +963,9 @@ async fn backfill_empty_name_cooldown_does_not_suppress_live_dm_member_sync() {
         dm_meta(
             oc_peer,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(2),
+            Some(2),
+            Some(0),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -1134,10 +1134,81 @@ async fn backfill_empty_name_cooldown_does_not_suppress_live_dm_member_sync() {
     assert_eq!(eval_peer.reason, AudienceReason::WorkspaceComplete);
     assert_eq!(eval_peer.recorded_people, 2);
     assert_eq!(eval_peer.expected_people, 2);
+
+    // 5. [B3] Named unverified DM caches `get_space` across repeated backfill & live events, and
+    //    an incomplete `list_members` sync enters cooldown so repeated live events do not amplify RPCs.
+    let oc_named_unk = "oc_cd_named_unk_000000000000003";
+    let mut named_meta = dm_meta(
+        oc_named_unk,
+        V2SpaceKind::Direct,
+        Some(2),
+        Some(2),
+        Some(0),
+        ExternalBoundary::Unknown,
+    );
+    named_meta.name = "Ada 私聊".into();
+    driver.set_space(
+        named_meta,
+        page(
+            vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member)],
+            false,
+        ),
+    );
+    for idx in 0..3 {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                &format!("ev_named_bf_{idx}"),
+                oc_named_unk,
+                PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                ActorOrigin::SelfManual,
+                "named backfill",
+                true,
+                now + 30 + idx,
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(driver.get_space_calls(oc_named_unk), 1);
+    assert_eq!(driver.list_members_calls(oc_named_unk), 0);
+
+    for idx in 0..3 {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                &format!("ev_named_live_{idx}"),
+                oc_named_unk,
+                PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                ActorOrigin::SelfManual,
+                "named live",
+                false,
+                now + 40 + idx,
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(driver.get_space_calls(oc_named_unk), 1);
+    assert_eq!(
+        driver.list_members_calls(oc_named_unk),
+        1,
+        "incomplete list_members must cool down instead of firing on every live message"
+    );
+    assert_eq!(
+        h.eval_space(&conn, oc_named_unk).scope,
+        AudienceScope::SpaceOnly
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn omitted_get_space_counts_and_self_note_derive_dm_membership() {
+async fn omitted_counts_and_unknown_boundary_fail_closed_without_fabrication() {
     let h = Harness::new();
     let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     fake.set_platform_code("feishu");
@@ -1149,7 +1220,10 @@ async fn omitted_get_space_counts_and_self_note_derive_dm_membership() {
     h.seed_owner_and_peer_workspace_accounts();
     let now = h.channels.now();
 
+    // [B1] Missing bot_member_count / member_count or ExternalBoundary::Unknown MUST fail closed
+    // without fabricating counts or upgrading Unknown -> InternalOnly.
     let spaces_to_test = [
+        // Counterexample 1C: SelfNote with all counts None & Unknown boundary.
         (
             "oc_self_note_unk_000000000000001",
             V2SpaceKind::SelfNote,
@@ -1158,24 +1232,50 @@ async fn omitted_get_space_counts_and_self_note_derive_dm_membership() {
             None,
             ExternalBoundary::Unknown,
             vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member)],
-            AudienceScope::Private,
-            AudienceReason::OwnerOnly,
-            1_i64,
+            ExternalBoundary::Unknown,
+            AudienceScope::SpaceOnly,
         ),
+        // Counterexample 1A: silent third-party bot invisible to human-only list_members,
+        // `human_member_count = Some(1)`, `bot_member_count = None`, `member_count = Some(1)`.
         (
-            "oc_direct_h1_unk_000000000000002",
+            "oc_direct_ce1a_unk_0000000000002",
             V2SpaceKind::Direct,
-            None,
+            Some(1),
             Some(1),
             None,
             ExternalBoundary::Unknown,
             vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member)],
-            AudienceScope::Private,
-            AudienceReason::OwnerOnly,
-            1_i64,
+            ExternalBoundary::Unknown,
+            AudienceScope::SpaceOnly,
         ),
         (
-            "oc_direct_peer_omit_000000000003",
+            "oc_direct_ce1a_int_0000000000003",
+            V2SpaceKind::Direct,
+            Some(1),
+            Some(1),
+            None,
+            ExternalBoundary::InternalOnly,
+            vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member)],
+            ExternalBoundary::InternalOnly,
+            AudienceScope::SpaceOnly,
+        ),
+        // Counterexample 1B: Direct DM with all counts None, InternalOnly.
+        (
+            "oc_direct_ce1b_omit_000000000004",
+            V2SpaceKind::Direct,
+            None,
+            None,
+            None,
+            ExternalBoundary::InternalOnly,
+            vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member)],
+            ExternalBoundary::InternalOnly,
+            AudienceScope::SpaceOnly,
+        ),
+        // Peer DM omitting bot_member_count: never synthesizes bot_count = 0 or member_count = 2
+        // and never stamps verified_conn; by `disclosure.rs:1284` a 1:1 DM with 2 identified
+        // workspace humans does not require `bot_count` for `Workspace`.
+        (
+            "oc_direct_peer_omit_000000000005",
             V2SpaceKind::Direct,
             None,
             None,
@@ -1185,13 +1285,12 @@ async fn omitted_get_space_counts_and_self_note_derive_dm_membership() {
                 human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member),
                 human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
             ],
+            ExternalBoundary::InternalOnly,
             AudienceScope::Workspace,
-            AudienceReason::WorkspaceComplete,
-            2_i64,
         ),
     ];
 
-    for (idx, (ext, kind, total, h_cnt, b_cnt, boundary, mems, exp_scope, exp_reason, exp_count)) in
+    for (idx, (ext, kind, total, h_cnt, b_cnt, boundary, mems, exp_boundary, exp_scope)) in
         spaces_to_test.into_iter().enumerate()
     {
         driver.set_space(
@@ -1203,7 +1302,7 @@ async fn omitted_get_space_counts_and_self_note_derive_dm_membership() {
             WS,
             &bound,
             env_msg(
-                &format!("ev_derive_{idx}"),
+                &format!("ev_no_fab_{idx}"),
                 ext,
                 PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
                 ActorOrigin::SelfManual,
@@ -1217,24 +1316,102 @@ async fn omitted_get_space_counts_and_self_note_derive_dm_membership() {
         .unwrap();
         let eval = h.eval_space(&conn, ext);
         assert_eq!(eval.scope, exp_scope, "scope for {ext}");
-        assert_eq!(eval.reason, exp_reason, "reason for {ext}");
         let sp = h
             .env
             .store()
             .read(|r| spaces::find_as(r, WS, &conn, ext, Some("feishu")))
             .unwrap()
             .unwrap();
-        assert_eq!(sp.member_count, exp_count, "member_count for {ext}");
-        assert_eq!(sp.bot_count, Some(0), "bot_count for {ext}");
-        assert!(
-            h.env
-                .store()
-                .read(|r| space_v2::get_meta(r, &sp.id))
-                .unwrap()
-                .unwrap()
-                .members_complete
+        assert_eq!(sp.bot_count, None, "must not fabricate bot_count for {ext}");
+        if total.is_none() {
+            assert_eq!(
+                sp.member_count, 0,
+                "must not fabricate member_count from None for {ext}"
+            );
+        }
+        let v2 = h
+            .env
+            .store()
+            .read(|r| space_v2::get_meta(r, &sp.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v2.external_boundary, exp_boundary, "boundary for {ext}");
+        assert_eq!(
+            sp.membership_verified_conn, None,
+            "missing bot_count or Unknown boundary must not stamp verified_conn for {ext}"
         );
     }
+
+    // Verified DM upgraded in `meta.kind` to `Group` (without `receives_membership_events`) must
+    // NOT receive DM `verified_conn` relaxation.
+    let oc_promoted = "oc_dm_promoted_grp_0000000000006";
+    h.env
+        .store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let _ = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn,
+                    kind: steve_channels::channel::SpaceKind::Dm,
+                    external_id: oc_promoted,
+                    name: "",
+                    member_count: 0,
+                    bot_count: None,
+                    has_external: false,
+                    membership_verified_conn: None,
+                    muted: false,
+                    platform: Some("feishu"),
+                    now,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut promoted_meta = dm_meta(
+        oc_promoted,
+        V2SpaceKind::Group,
+        Some(1),
+        Some(1),
+        Some(0),
+        ExternalBoundary::InternalOnly,
+    );
+    promoted_meta.name = "升级群".into();
+    driver.set_space(
+        promoted_meta,
+        page(
+            vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner)],
+            true,
+        ),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_promoted_1",
+            oc_promoted,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::SelfManual,
+            "promoted",
+            false,
+            now + 20,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let promoted_sp = h
+        .env
+        .store()
+        .read(|r| spaces::find_as(r, WS, &conn, oc_promoted, Some("feishu")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        promoted_sp.membership_verified_conn, None,
+        "DM whose meta.kind became Group must not receive DM verified_conn relaxation"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1243,7 +1420,7 @@ async fn owner_to_own_bot_dm_is_private_without_model_calls() {
     h.seed_owner_and_peer_workspace_accounts();
     let now = h.channels.now();
 
-    // Case A: `Mode::Bot` (`ext_ws::BOT_ADAPTER`) 1:1 DM with owner, omitted `bot_member_count` ->
+    // Case A: `Mode::Bot` (`ext_ws::BOT_ADAPTER`) 1:1 DM with owner and explicit provider counts ->
     // `skipped_self_bots = 1`, `bot_count = Some(1) == own_bots = 1` -> `Private (OwnerOnly)`.
     let bot_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
     bot_fake.set_platform_code("feishu");
@@ -1267,9 +1444,9 @@ async fn owner_to_own_bot_dm_is_private_without_model_calls() {
         dm_meta(
             oc_bot_dm,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(2),
+            Some(1),
+            Some(1),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -1315,9 +1492,9 @@ async fn owner_to_own_bot_dm_is_private_without_model_calls() {
         dm_meta(
             oc_own_bot_dm,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(2),
+            Some(1),
+            Some(1),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -1411,7 +1588,7 @@ async fn owner_to_own_bot_dm_is_private_without_model_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dm_reconciles_when_can_list_members_is_false_and_groups_stay_incomplete() {
+async fn dm_and_group_fail_closed_when_can_list_members_is_false() {
     let h = Harness::new();
     let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     fake.set_platform_code("feishu");
@@ -1424,16 +1601,41 @@ async fn dm_reconciles_when_can_list_members_is_false_and_groups_stay_incomplete
     let now = h.channels.now();
 
     let oc_self = "oc_nolist_self_00000000000000001";
-    let oc_peer = "oc_nolist_peer_00000000000000002";
-    let oc_omit = "oc_nolist_omit_00000000000000003";
-    let oc_group = "oc_nolist_grp_000000000000000004";
+    let oc_ce2a = "oc_nolist_ce2a_00000000000000002";
+    let oc_ce2b = "oc_nolist_ce2b_00000000000000003";
+    let oc_peer = "oc_nolist_peer_00000000000000004";
+    let oc_group = "oc_nolist_grp_000000000000000005";
 
     driver.set_space(
         dm_meta(
             oc_self,
             V2SpaceKind::Direct,
+            Some(1),
+            Some(1),
+            Some(0),
+            ExternalBoundary::InternalOnly,
+        ),
+        page(vec![], false),
+    );
+    // Counterexample 2A: excluding-self human_member_count = Some(1), member_count = None, Unknown.
+    driver.set_space(
+        dm_meta(
+            oc_ce2a,
+            V2SpaceKind::Direct,
             None,
             Some(1),
+            Some(0),
+            ExternalBoundary::Unknown,
+        ),
+        page(vec![], false),
+    );
+    // Counterexample 2B: `PrincipalKind::Unknown` sender (`id = "unknown"`) with h=2, InternalOnly.
+    driver.set_space(
+        dm_meta(
+            oc_ce2b,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(2),
             Some(0),
             ExternalBoundary::InternalOnly,
         ),
@@ -1447,17 +1649,6 @@ async fn dm_reconciles_when_can_list_members_is_false_and_groups_stay_incomplete
             Some(2),
             Some(0),
             ExternalBoundary::InternalOnly,
-        ),
-        page(vec![], false),
-    );
-    driver.set_space(
-        dm_meta(
-            oc_omit,
-            V2SpaceKind::Direct,
-            None,
-            None,
-            None,
-            ExternalBoundary::Unknown,
         ),
         page(vec![], false),
     );
@@ -1472,52 +1663,30 @@ async fn dm_reconciles_when_can_list_members_is_false_and_groups_stay_incomplete
     grp_meta.name = "无成员接口群".into();
     driver.set_space(grp_meta, page(vec![], false));
 
-    // Self-chat with verified (h=1, b=0, InternalOnly) verifies cleanly without `list_members`.
-    inbound_v2::handle_envelope_with_timeout(
-        &h.channels,
-        WS,
-        &bound,
-        env_msg(
-            "ev_nl_self",
-            oc_self,
-            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
-            ActorOrigin::SelfManual,
-            "self dm without list_members",
-            false,
-            now,
-        ),
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    let eval_self = h.eval_space(&conn, oc_self);
-    assert_eq!(eval_self.scope, AudienceScope::Private);
-    assert_eq!(eval_self.reason, AudienceReason::OwnerOnly);
-    assert_eq!(driver.list_members_calls(oc_self), 0);
-
-    // Peer DM (h=2) after only owner spoke fails closed (`MembersIncomplete`); once peer speaks
-    // within cooldown, `get_space` stays at 1 and DM becomes `Workspace (WorkspaceComplete)`.
-    inbound_v2::handle_envelope_with_timeout(
-        &h.channels,
-        WS,
-        &bound,
-        env_msg(
-            "ev_nl_peer_1",
-            oc_peer,
-            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
-            ActorOrigin::SelfManual,
-            "first msg",
-            false,
-            now + 10,
-        ),
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    let eval_peer_1 = h.eval_space(&conn, oc_peer);
-    assert_eq!(eval_peer_1.scope, AudienceScope::SpaceOnly);
-    assert_eq!(eval_peer_1.reason, AudienceReason::MembersIncomplete);
-
+    for (ev, ext) in [
+        ("ev_nl_self", oc_self),
+        ("ev_nl_ce2a", oc_ce2a),
+        ("ev_nl_peer_1", oc_peer),
+        ("ev_nl_grp", oc_group),
+    ] {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                ev,
+                ext,
+                PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                ActorOrigin::SelfManual,
+                "without list_members",
+                false,
+                now,
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    }
     inbound_v2::handle_envelope_with_timeout(
         &h.channels,
         WS,
@@ -1529,28 +1698,50 @@ async fn dm_reconciles_when_can_list_members_is_false_and_groups_stay_incomplete
             ActorOrigin::Peer,
             "peer reply",
             false,
+            now + 10,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    // Counterexample 2B: owner speaks, then an unidentifiable `PrincipalKind::Unknown` peer speaks.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_nl_ce2b_1",
+            oc_ce2b,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::SelfManual,
+            "owner msg",
+            false,
             now + 20,
         ),
         Duration::from_secs(2),
     )
     .await
     .unwrap();
-    assert_eq!(driver.get_space_calls(oc_peer), 1);
-    let eval_peer_2 = h.eval_space(&conn, oc_peer);
-    assert_eq!(eval_peer_2.scope, AudienceScope::Workspace);
-    assert_eq!(eval_peer_2.reason, AudienceReason::WorkspaceComplete);
-
-    // Omitted counts without `list_members` fail closed.
     inbound_v2::handle_envelope_with_timeout(
         &h.channels,
         WS,
         &bound,
         env_msg(
-            "ev_nl_omit",
-            oc_omit,
-            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
-            ActorOrigin::SelfManual,
-            "omit",
+            "ev_nl_ce2b_2",
+            oc_ce2b,
+            PrincipalRef {
+                id: PrincipalId::from("unknown"),
+                kind: PrincipalKind::Unknown,
+                display_name: None,
+                name_source: None,
+                avatar_url: None,
+                avatar_asset_id: None,
+                is_external: false,
+                cross_app_keys: Vec::new(),
+            },
+            ActorOrigin::Peer,
+            "unknown peer msg",
             false,
             now + 30,
         ),
@@ -1558,36 +1749,75 @@ async fn dm_reconciles_when_can_list_members_is_false_and_groups_stay_incomplete
     )
     .await
     .unwrap();
-    let eval_omit = h.eval_space(&conn, oc_omit);
-    assert_eq!(eval_omit.scope, AudienceScope::SpaceOnly);
-    assert_eq!(eval_omit.reason, AudienceReason::MembersIncomplete);
 
-    // Non-DM group with `can_list_members: false` stays incomplete even with counts.
-    inbound_v2::handle_envelope_with_timeout(
-        &h.channels,
-        WS,
-        &bound,
-        env_msg(
-            "ev_nl_grp",
-            oc_group,
-            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
-            ActorOrigin::SelfManual,
-            "group msg",
-            false,
-            now + 40,
-        ),
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    let eval_grp = h.eval_space(&conn, oc_group);
-    assert_eq!(eval_grp.scope, AudienceScope::SpaceOnly);
-    assert_eq!(eval_grp.reason, AudienceReason::MembersIncomplete);
+    for ext in [oc_self, oc_ce2a, oc_ce2b, oc_peer, oc_group] {
+        let eval = h.eval_space(&conn, ext);
+        assert_eq!(eval.scope, AudienceScope::SpaceOnly, "scope for {ext}");
+        assert_eq!(
+            eval.reason,
+            AudienceReason::MembersIncomplete,
+            "reason for {ext}"
+        );
+        assert_eq!(driver.list_members_calls(ext), 0);
+        assert_eq!(driver.get_space_calls(ext), 1);
+        let sp = h
+            .env
+            .store()
+            .read(|r| spaces::find_as(r, WS, &conn, ext, Some("feishu")))
+            .unwrap()
+            .unwrap();
+        let v2 = h
+            .env
+            .store()
+            .read(|r| space_v2::get_meta(r, &sp.id))
+            .unwrap();
+        assert_eq!(
+            sp.membership_verified_conn, None,
+            "must remain unverified without list_members for {ext}"
+        );
+        assert!(
+            v2.as_ref().is_none_or(
+                |m| !m.members_complete && m.external_boundary == ExternalBoundary::Unknown
+            ),
+            "must remain unverified without list_members for {ext}: {v2:?}"
+        );
+    }
+    // Verify `PrincipalKind::Unknown` inbound sender did NOT create a placeholder `space_members` row.
+    let ce2b_people = h
+        .env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<_> {
+            let sp = spaces::find_as(r, WS, &conn, oc_ce2b, Some("feishu"))?.unwrap();
+            Ok(steve_store::channel_spaces::members::people(r, &sp.id)?)
+        })
+        .unwrap();
+    assert_eq!(
+        ce2b_people.len(),
+        1,
+        "PrincipalKind::Unknown sender must not insert a placeholder member row"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_live_command_recovers_unverified_dm_membership() {
     let h = Harness::new();
+    let bot_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    bot_fake.set_platform_code("feishu");
+    let mut bot_caps = CapabilityProfile::FullBot.capabilities();
+    bot_caps.audience = CapabilityState::available(AudienceSpec {
+        can_list_spaces: true,
+        can_list_members: false,
+        reports_member_count: true,
+        reports_external_boundary: true,
+        receives_membership_events: false,
+        cross_app_keys: Vec::new(),
+    });
+    bot_fake.set_capabilities(bot_caps);
+    let bot_driver = Arc::new(ScriptedDmDriver::new(bot_fake.clone()));
+    let (bot_conn, bot_bound) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, bot_driver.clone())
+        .await;
+
     let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     fake.set_platform_code("feishu");
     fake.set_capabilities(feishu_openlark_caps(true));
@@ -1597,15 +1827,76 @@ async fn duplicate_live_command_recovers_unverified_dm_membership() {
         .await;
     h.seed_owner_and_peer_workspace_accounts();
     let now = h.channels.now();
+    h.env
+        .store()
+        .write(|w| {
+            spaces::ensure_channel_settings(w, WS, &conn, steve_channels::spaces::Mode::Own, now)
+        })
+        .expect("ensure own channel_settings");
+    steve_store::testkit::channels::seed::connections::set_channel_trigger(
+        h.env.store(),
+        &json!({"on":true,"words":["/a"],"where":["*"],"who":["*"],"reply":"thread","mark":true})
+            .to_string(),
+        &conn,
+    )
+    .expect("enable /a trigger");
 
-    let oc_dup = "oc_dup_self_dm_0000000000000001";
+    let oc_plain = "oc_dup_plain_dm_0000000000000001";
+    let oc_hist = "oc_dup_hist_dm_00000000000000002";
+    let oc_dup = "oc_dup_cmd_dm_000000000000000003";
+    for ext in [oc_plain, oc_dup] {
+        let meta = dm_meta(
+            ext,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(1),
+            Some(1),
+            ExternalBoundary::InternalOnly,
+        );
+        bot_driver.set_space(meta.clone(), page(vec![], false));
+        driver.set_space(
+            meta,
+            page(
+                vec![
+                    human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member),
+                    bot_member(DEFAULT_BOT_ID, "Steve Bot"),
+                ],
+                true,
+            ),
+        );
+        h.env
+            .store()
+            .write(|w| -> steve_channels::ChannelResult<()> {
+                let (sp, _) = spaces::locate_or_create(
+                    w,
+                    &NewSpace {
+                        ws: WS,
+                        system_id: ext_ws::SYSTEM,
+                        connection_id: &conn,
+                        kind: steve_channels::channel::SpaceKind::Dm,
+                        external_id: ext,
+                        name: "",
+                        member_count: 0,
+                        bot_count: None,
+                        has_external: false,
+                        membership_verified_conn: None,
+                        muted: false,
+                        now,
+                        platform: Some("feishu"),
+                    },
+                )?;
+                registration::see(w, WS, &sp.id, &bot_conn, Some("feishu"), now)?;
+                Ok(())
+            })
+            .unwrap();
+    }
     driver.set_space(
         dm_meta(
-            oc_dup,
+            oc_hist,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(1),
+            Some(1),
+            Some(0),
             ExternalBoundary::InternalOnly,
         ),
         page(
@@ -1614,20 +1905,106 @@ async fn duplicate_live_command_recovers_unverified_dm_membership() {
         ),
     );
 
-    // First store message via backfill (`members_complete = false`), simulating a message seen by
-    // backfill or a sibling connection before live command dispatch.
+    // 1. Live duplicate of an ordinary non-command message stored first by sibling `bot_conn`
+    //    must NOT run `list_members` (`[B3]`).
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "dup_plain_1",
+            oc_plain,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::Peer,
+            "just a normal message",
+            false,
+            now,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
     inbound_v2::handle_envelope_with_timeout(
         &h.channels,
         WS,
         &bound,
         env_msg(
+            "dup_plain_1",
+            oc_plain,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::SelfManual,
+            "just a normal message",
+            false,
+            now + 10,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        driver.list_members_calls(oc_plain),
+        0,
+        "non-command duplicate live delivery must not trigger member sync"
+    );
+
+    // 2. Historical/backfilled `/a` command cannot authorize a personal trigger (`m.history` set),
+    //    so its duplicate live arrival must also NOT run `list_members`.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "dup_hist_1",
+            oc_hist,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::SelfManual,
+            "/a historical",
+            true,
+            now,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "dup_hist_1",
+            oc_hist,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::SelfManual,
+            "/a historical",
+            false,
+            now + 20,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        driver.list_members_calls(oc_hist),
+        0,
+        "historical backfilled /a duplicate is not a pending command"
+    );
+
+    // 3. Live `/a` command first stored by sibling `bot_conn` (`m.history IS NULL`, space still
+    //    unverified because `bot_conn` lacks `can_list_members`), then received on `own_conn` as a
+    //    duplicate -> `has_pending_dm_command == true` triggers `list_members` once and resolves
+    //    `Private (OwnerOnly)`.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
             "dup_cmd_1",
             oc_dup,
             PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
-            ActorOrigin::SelfManual,
+            ActorOrigin::Peer,
             "/a ping",
-            true,
-            now,
+            false,
+            now + 30,
         ),
         Duration::from_secs(2),
     )
@@ -1639,7 +2016,6 @@ async fn duplicate_live_command_recovers_unverified_dm_membership() {
         AudienceReason::MembersIncomplete
     );
 
-    // Deliver live duplicate command (`om_dup_cmd_1` already exists -> `inbound.duplicate = true`).
     let dup_out = inbound_v2::handle_envelope_with_timeout(
         &h.channels,
         WS,
@@ -1763,16 +2139,16 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
                 true,
             ),
             AudienceScope::SpaceOnly,
-            AudienceReason::MembershipUnverified,
+            AudienceReason::BotCountUnknown,
         ),
         (
             "oc_fc_non_ws_peer_00000000000005",
             dm_meta(
                 "oc_fc_non_ws_peer_00000000000005",
                 V2SpaceKind::Direct,
-                None,
-                None,
-                None,
+                Some(2),
+                Some(2),
+                Some(0),
                 ExternalBoundary::InternalOnly,
             ),
             page(
@@ -1790,9 +2166,9 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
             dm_meta(
                 "oc_fc_external_peer_000000000006",
                 V2SpaceKind::Direct,
-                None,
-                None,
-                None,
+                Some(2),
+                Some(2),
+                Some(0),
                 ExternalBoundary::Unknown,
             ),
             page(
@@ -1814,15 +2190,62 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
             dm_meta(
                 "oc_fc_foreign_bot_00000000000007",
                 V2SpaceKind::Direct,
-                None,
-                None,
-                None,
+                Some(2),
+                Some(1),
+                Some(1),
                 ExternalBoundary::InternalOnly,
             ),
             page(
                 vec![
                     human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member),
                     bot_member(foreign_bot_id, "OtherBot"),
+                ],
+                true,
+            ),
+            AudienceScope::SpaceOnly,
+            AudienceReason::ForeignBotPresent,
+        ),
+        // [SF1] Third-party bot carrying Admin/Owner role MUST stay classified as `role = "bot"`.
+        (
+            "oc_fc_admin_bot_000000000000007b",
+            dm_meta(
+                "oc_fc_admin_bot_000000000000007b",
+                V2SpaceKind::Direct,
+                Some(2),
+                Some(1),
+                Some(1),
+                ExternalBoundary::InternalOnly,
+            ),
+            page(
+                vec![
+                    human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member),
+                    SpaceMember {
+                        role: MemberRole::Admin,
+                        ..bot_member("bot_admin_role_1", "AdminBot")
+                    },
+                ],
+                true,
+            ),
+            AudienceScope::SpaceOnly,
+            AudienceReason::ForeignBotPresent,
+        ),
+        (
+            "oc_fc_owner_bot_000000000000007c",
+            dm_meta(
+                "oc_fc_owner_bot_000000000000007c",
+                V2SpaceKind::Direct,
+                Some(2),
+                Some(1),
+                Some(1),
+                ExternalBoundary::InternalOnly,
+            ),
+            page(
+                vec![
+                    human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member),
+                    SpaceMember {
+                        role: MemberRole::Owner,
+                        ..bot_member("bot_owner_role_1", "OwnerBot")
+                    },
                 ],
                 true,
             ),
@@ -1925,6 +2348,89 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
         .unwrap();
     assert_eq!(grp_row.bot_count, None);
 
+    // [SF2] Two human accounts sharing the same `party_id` deduplicate to 1 human in
+    // `reconcile_v2_member_snapshot`, matching `disclosure.rs` (`1 < reported 2` -> incomplete).
+    let oc_same_party = "oc_fc_same_party_000000000000011";
+    let alt_owner_id = "u_owner_second_account_1";
+    let realm = bound.effective_hello().realm.clone();
+    let alt_handle = format!("{realm}:id:{alt_owner_id}");
+    h.env
+        .store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let owner_party = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))
+                .expect("owner base party");
+            steve_store::Accounts(w).insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: ext_ws::SYSTEM.into(),
+                    party_id: owner_party.id,
+                    kind: "personal".into(),
+                    handle: alt_handle,
+                    handle_display: "Owner Alt".into(),
+                    display_name: "Owner Alt".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    driver.set_space(
+        dm_meta(
+            oc_same_party,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(2),
+            Some(0),
+            ExternalBoundary::InternalOnly,
+        ),
+        page(
+            vec![
+                human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Member),
+                human_member(alt_owner_id, "Owner Alt", MemberRole::Member),
+            ],
+            true,
+        ),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_same_party_1",
+            oc_same_party,
+            PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            ActorOrigin::SelfManual,
+            "same party check",
+            false,
+            now + 95,
+        ),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let eval_same_party = h.eval_space(&conn, oc_same_party);
+    assert_eq!(eval_same_party.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_same_party.reason, AudienceReason::MembersIncomplete);
+    let sp_same_party = h
+        .env
+        .store()
+        .read(|r| spaces::find_as(r, WS, &conn, oc_same_party, Some("feishu")))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !h.env
+            .store()
+            .read(|r| space_v2::get_meta(r, &sp_same_party.id))
+            .unwrap()
+            .unwrap()
+            .members_complete,
+        "two accounts for one party_id must not pass humans_consistent against reported_humans = 2"
+    );
+
     // Boundary recovery (`Unknown` -> `InternalOnly` via `SpaceUpdated`): promotes peer DM to `Workspace`.
     let oc_recover = "oc_fc_recover_peer_0000000000010";
     let peer_list = page(
@@ -1938,9 +2444,9 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
         dm_meta(
             oc_recover,
             V2SpaceKind::Direct,
-            None,
-            None,
-            None,
+            Some(2),
+            Some(2),
+            Some(0),
             ExternalBoundary::Unknown,
         ),
         peer_list.clone(),
@@ -1971,9 +2477,9 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
     let recovered_meta = dm_meta(
         oc_recover,
         V2SpaceKind::Direct,
-        None,
-        None,
-        None,
+        Some(2),
+        Some(2),
+        Some(0),
         ExternalBoundary::InternalOnly,
     );
     driver.set_space(recovered_meta.clone(), peer_list);
