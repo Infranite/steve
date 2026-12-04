@@ -62,6 +62,8 @@ export type Handling = { state: HandlingState; label: string; reason: string; er
 export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null; send_at?: number | null } }
 export type RecordBeforeCursor = { before: number; before_id: string }
 export type RecordAfterCursor = { after: number; after_id: string }
+export type RecordRemoteCursor = { before_ms: number; page_token?: string | null }
+export type RecordRemoteStatus = "idle" | "fetched" | "exhausted" | "unsupported" | "unavailable" | "error"
 export type RecordAroundFallback = "missing" | "purged"
 export type RecordPage = {
   records: ConvRecord[]
@@ -71,6 +73,10 @@ export type RecordPage = {
   newer?: RecordAfterCursor | null
   around_found?: boolean
   around_reason?: RecordAroundFallback | null
+  remote_more?: boolean
+  remote_next?: RecordRemoteCursor | null
+  history_end?: boolean
+  remote_status?: RecordRemoteStatus
 }
 /** an entry of the channel switcher: a channel account you see and how many of its conversations have new messages */
 export type ChannelEntry = { connection: string; name: string; provider: string; mode: "bot" | "self"; status: string; conversations: number; unread: number }
@@ -86,7 +92,24 @@ export const conversationsApi = {
   /** the channel switcher */
   channels: () => modReq<{ channels: ChannelEntry[] }>("GET", "/conversations/channels").then((r) => r.channels),
   /** a page of the record, oldest first */
-  record: (space: string, before?: RecordBeforeCursor | null, limit = 100) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?limit=${limit}${before ? `&before=${before.before}&before_id=${e(before.before_id)}` : ""}`),
+  record: (
+    space: string,
+    before?: RecordBeforeCursor | null,
+    limit = 100,
+    remote?: { includeRemote: true; before?: number; pageToken?: string | null },
+  ) => {
+    const q = new URLSearchParams({ limit: String(limit) })
+    if (before) {
+      q.set("before", String(before.before))
+      q.set("before_id", before.before_id)
+    }
+    if (remote?.includeRemote) {
+      q.set("include_remote", "true")
+      if (remote.before != null) q.set("remote_before", String(remote.before))
+      if (remote.pageToken?.trim()) q.set("remote_page_token", remote.pageToken.trim())
+    }
+    return modReq<RecordPage>("GET", `/conversations/${e(space)}/record?${q.toString()}`)
+  },
   /** a context window of the record centered on a specific message, oldest first */
   recordAround: (space: string, messageId: string, limit?: number) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?around=${e(messageId)}${limit ? `&limit=${limit}` : ""}`),
   /** a newer page of the record strictly after the given cursor, oldest first */
