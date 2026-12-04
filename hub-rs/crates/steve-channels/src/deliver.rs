@@ -178,6 +178,15 @@ pub struct TopicReply {
 pub enum UntrackedInput {
     /// Read-only research run output / tool outputs (`ComposeOpts::research`).
     Research,
+    /// Contact card carries confirmed attributes with `level != Level::Public` or belongs to a
+    /// party whose `visibility != Visibility::Workspace`.
+    ContactCardAttr,
+    /// Unsent same-space pending/draft outbound messages rendered in `H_PENDING`.
+    PendingDraft,
+    /// `cross_context` open workspace items rendered as `Level::Reasoning` with a "do not mention
+    /// Steve or internal item numbers" prompt rule (whose `Visibility::Workspace` would otherwise
+    /// promote to `Public` under workspace audience).
+    CrossContextItem,
     /// An anchor in `Generation::anchors` could not be loaded during initial delivery.
     UnresolvedAnchor,
     /// Unrecognized persisted marker from a newer build (fail-closed deserialization).

@@ -5554,6 +5554,9 @@ mod permission_tests {
         // for either `Mode::Bot` or `Mode::Own`.
         for marker in [
             crate::deliver::UntrackedInput::Research,
+            crate::deliver::UntrackedInput::ContactCardAttr,
+            crate::deliver::UntrackedInput::PendingDraft,
+            crate::deliver::UntrackedInput::CrossContextItem,
             crate::deliver::UntrackedInput::UnresolvedAnchor,
             crate::deliver::UntrackedInput::Unknown,
         ] {

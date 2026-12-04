@@ -8,7 +8,7 @@
 
 use steve_store::base::links::Links;
 use steve_store::base::mems::MemFilter;
-use steve_store::base::{Level, ObjRef, Viewer};
+use steve_store::base::{Level, ObjRef, Viewer, Visibility};
 
 use super::item_people::{ITEM, role_label};
 use super::people_repo::ROLES;
@@ -119,6 +119,8 @@ pub struct ContactCard {
     /// `contact` | `org` | `team`
     pub kind: String,
     pub name: String,
+    /// Authoritative party visibility (`Visibility::Workspace`, `Private`, `Team(_)`, …).
+    pub visibility: Visibility,
     /// Roles on the item, for [`item_contact_cards`] (`raised_by`, …); empty otherwise.
     pub roles: Vec<String>,
     pub attrs: Vec<CardAttr>,
@@ -286,6 +288,7 @@ fn card(
         party_id: p.id.clone(),
         kind: p.kind.clone(),
         name: p.name.clone(),
+        visibility: p.visibility.clone(),
         roles: roles.to_vec(),
         attrs,
         mems,

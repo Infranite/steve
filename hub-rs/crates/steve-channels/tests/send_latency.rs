@@ -1212,3 +1212,443 @@ async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_skip() {
+    use steve_channels::basis;
+    use steve_channels::compose::{self, ComposeOpts};
+    use steve_channels::deliver::{
+        Auth, Generation, OutRequest, OutTarget, Outbound, Purpose, UntrackedInput,
+    };
+    use steve_knowledge::Hit;
+    use steve_modules::testkit::OTHER;
+    use steve_store::base::{Level, Visibility};
+    use steve_store::knowledge::{
+        ChunkMeta, Chunks, ConfidenceTier, Documents, EntryStatus, IndexChunk, MemoryEntries,
+        MemoryKind, NewMemoryEntry, OriginClass, SourceRole, SourceTrustTier, WriteMode,
+    };
+
+    let h = setup().await;
+    let (_peer_conn, _) =
+        FakeChannel::seed_connection(h.env.store(), &caller(WS, OTHER), Some("upeer"))
+            .expect("peer workspace user connection");
+    h.fake.space(
+        "D_PROVENANCE",
+        "Provenance DM",
+        SpaceKind::Dm,
+        false,
+        &[("upx", "Owner"), ("upeer", "Colleague")],
+    );
+    let now = h.ch.now();
+    let inbound =
+        h.ch.on_message(
+            WS,
+            &h.me,
+            msg(
+                "D_PROVENANCE",
+                "in_prov_1",
+                "upx",
+                "/a 请总结 apollo_launch 进度",
+                now,
+            ),
+        )
+        .await
+        .expect("inbound");
+    h.env
+        .store()
+        .write(|w| {
+            update_meta(
+                w,
+                WS,
+                &inbound.space_id,
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(2),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(&h.me),
+                },
+                now,
+            )
+        })
+        .unwrap();
+    let plan = steve_channels::flow_actions::plan_of(h.env.store(), WS, &inbound.message_id)
+        .expect("plan");
+    let sender_party = plan.sender_party_id.clone().expect("owner party id");
+    let ks = steve_knowledge::port::SqliteStore;
+
+    // 1. Clean baseline with only a `Level::Public` confirmed attr -> `untracked_inputs` empty.
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::Attributes(w).insert_value(
+                WS,
+                &steve_store::attribute_rows::NewValue {
+                    party_id: sender_party.clone(),
+                    key: "timezone".into(),
+                    label: "时区".into(),
+                    value: "Asia/Shanghai".into(),
+                    source: "manual".into(),
+                    source_label: "test".into(),
+                    source_ref: None,
+                    level: Level::Public,
+                    status: "confirmed".into(),
+                    decision_id: None,
+                },
+            )
+        })
+        .unwrap();
+    let base_layers =
+        compose::gather(h.env.store(), &ks, &plan, &ComposeOpts::default(), now).unwrap();
+    assert!(
+        base_layers.untracked_inputs.is_empty(),
+        "clean workspace card with Public attr must have empty untracked_inputs: {:?}",
+        base_layers.untracked_inputs
+    );
+
+    // 2. D1: `opts.research = Some(...)` records `UntrackedInput::Research`.
+    let res_layers = compose::gather(
+        h.env.store(),
+        &ks,
+        &plan,
+        &ComposeOpts {
+            research: Some("只读研究工具输出".into()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(res_layers.untracked_inputs, vec![UntrackedInput::Research]);
+
+    // 3. D2a: file-backed private `me` memory on contact card enters `anchor_ids` as
+    //    `memory_entry:<id>` (never `mem:<id>`).
+    let file_id = h
+        .env
+        .store()
+        .write(|w| -> steve_store::Result<String> {
+            Documents(w).insert_source(
+                "src_prov_me",
+                WS,
+                "folder",
+                "Owner Memory",
+                &json!({}),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::DirectWrite,
+                ME,
+                now,
+            )?;
+            let row = MemoryEntries(w).insert(&NewMemoryEntry {
+                id: Some("me_prov_priv"),
+                workspace_id: WS,
+                source_id: "src_prov_me",
+                doc_id: None,
+                rel_path: "me.md",
+                block_anchor: "me_prov_priv",
+                obsidian_id: None,
+                heading_path: "me",
+                line_start: 1,
+                line_end: 2,
+                content_sha256: "me_prov_priv_sha",
+                simhash: 1,
+                bigram_fingerprint: "",
+                kind: MemoryKind::Fact,
+                subject_type: "me",
+                subject_id: "me",
+                scope_hint: "",
+                confidence_tier: ConfidenceTier::Verified,
+                origin_class: OriginClass::OwnerFile,
+                source_tier: SourceTrustTier::Tier1Owner,
+                episode_count: 1,
+                correction_count: 0,
+                has_conflict: false,
+                level: Level::Reasoning,
+                visibility: &Visibility::Private,
+                pinned: false,
+                status: EntryStatus::Active,
+                verified_at: Some(now),
+                created_by: ME,
+                now,
+            })?;
+            let prose = "私密底线预算 99万元 切勿透露";
+            Chunks(w).append(
+                &ChunkMeta {
+                    ws: WS,
+                    kind: "memory_entry",
+                    id: &row.id,
+                    visibility: &Visibility::Private,
+                    level: Level::Reasoning,
+                    created_by: ME,
+                    source_kind: "memory",
+                    label: "me.md",
+                    updated: now,
+                },
+                "me.md",
+                IndexChunk {
+                    seq: 0,
+                    heading: "",
+                    text: prose.into(),
+                    start: 0,
+                    end: prose.len() as i64,
+                    terms: String::new(),
+                },
+            )?;
+            Ok(row.id)
+        })
+        .unwrap();
+    let d2a_layers =
+        compose::gather(h.env.store(), &ks, &plan, &ComposeOpts::default(), now).unwrap();
+    assert!(
+        d2a_layers
+            .anchor_ids
+            .contains(&format!("memory_entry:{file_id}")),
+        "file-backed card memory must use memory_entry: prefix: {:?}",
+        d2a_layers.anchor_ids
+    );
+    assert!(
+        !d2a_layers.anchor_ids.contains(&format!("mem:{file_id}")),
+        "file-backed card memory must not use legacy mem: prefix"
+    );
+
+    // 4. D2b (non-Public confirmed attr) sets `ContactCardAttr`.
+    let secret_attr = h
+        .env
+        .store()
+        .write(|w| {
+            steve_store::Attributes(w).insert_value(
+                WS,
+                &steve_store::attribute_rows::NewValue {
+                    party_id: sender_party.clone(),
+                    key: "personal_note".into(),
+                    label: "私密备注".into(),
+                    value: "内部偏好".into(),
+                    source: "manual".into(),
+                    source_label: "test".into(),
+                    source_ref: None,
+                    level: Level::Reasoning,
+                    status: "confirmed".into(),
+                    decision_id: None,
+                },
+            )
+        })
+        .unwrap();
+    let d2b_layers =
+        compose::gather(h.env.store(), &ks, &plan, &ComposeOpts::default(), now).unwrap();
+    assert!(
+        d2b_layers
+            .untracked_inputs
+            .contains(&UntrackedInput::ContactCardAttr),
+        "non-Public contact card attr must set ContactCardAttr: {:?}",
+        d2b_layers.untracked_inputs
+    );
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::Attributes(w).update_value(
+                &secret_attr.id,
+                None,
+                Some(Level::Public),
+                None,
+            )
+        })
+        .unwrap();
+
+    // 5. D2b (Visibility::Private sender party card, even with zero attrs) sets `ContactCardAttr`.
+    let priv_party = h
+        .env
+        .store()
+        .write(|w| {
+            let mut np = steve_store::party_rows::NewParty::new("contact", "私密联系人", ME);
+            np.visibility = Visibility::Private;
+            steve_store::Contacts::new(w).insert(WS, &np)
+        })
+        .unwrap();
+    let mut priv_plan = plan.clone();
+    priv_plan.sender_party_id = Some(priv_party.id);
+    let priv_card_layers =
+        compose::gather(h.env.store(), &ks, &priv_plan, &ComposeOpts::default(), now).unwrap();
+    assert!(
+        priv_card_layers
+            .untracked_inputs
+            .contains(&UntrackedInput::ContactCardAttr),
+        "Visibility::Private contact card must set ContactCardAttr: {:?}",
+        priv_card_layers.untracked_inputs
+    );
+
+    // 6. D2c: same-space unsent draft (`H_PENDING`) sets `PendingDraft`.
+    let pub_hit = Hit {
+        n: 1,
+        obj_type: "memory_entry".into(),
+        obj_id: "me_pub_clean".into(),
+        seq: 0,
+        title: "公开进度".into(),
+        heading: String::new(),
+        text: "公开进度：周四同步。".into(),
+        label: "公开进度".into(),
+        source_kind: "memory".into(),
+        level: Level::Public,
+        visibility: Visibility::Workspace,
+        score: 0.9,
+        href: String::new(),
+        about: Vec::new(),
+    };
+    let _draft = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan),
+                text: "尚未发出的敏感草稿内容".into(),
+                purpose: Purpose::Reply,
+                approve: true,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![pub_hit.clone()],
+                    ..Default::default()
+                }),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let d2c_layers =
+        compose::gather(h.env.store(), &ks, &plan, &ComposeOpts::default(), now).unwrap();
+    assert!(
+        !d2c_layers.pending.is_empty(),
+        "fixture must render unsent draft in H_PENDING"
+    );
+    assert!(
+        d2c_layers
+            .untracked_inputs
+            .contains(&UntrackedInput::PendingDraft),
+        "non-empty H_PENDING must set PendingDraft: {:?}",
+        d2c_layers.untracked_inputs
+    );
+
+    // 7. D2d: `cross_context` open item matching topic sets `CrossContextItem`.
+    let created_item = h
+        .env
+        .store()
+        .items()
+        .create(
+            WS,
+            &steve_store::NewItem {
+                title: "apollo_launch 内部上线检查".into(),
+                goal: "内部核对 apollo_launch 发布节奏".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(created_item.is_some());
+    let d2d_layers =
+        compose::gather(h.env.store(), &ks, &plan, &ComposeOpts::default(), now).unwrap();
+    assert!(
+        d2d_layers
+            .cross_hits
+            .iter()
+            .any(|hit| hit.obj_type == "item"),
+        "fixture must inject matching open item via cross_context"
+    );
+    assert!(
+        d2d_layers
+            .untracked_inputs
+            .contains(&UntrackedInput::CrossContextItem),
+        "cross_context open item must set CrossContextItem: {:?}",
+        d2d_layers.untracked_inputs
+    );
+
+    // 8. End-to-end delivery: every D2b/D2c/D2d marker forces step 3 model review (`skipped == None`).
+    let calls_before = h.disclosure_gw.calls();
+    for (idx, marker) in [
+        UntrackedInput::ContactCardAttr,
+        UntrackedInput::PendingDraft,
+        UntrackedInput::CrossContextItem,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = h
+            .outbox
+            .deliver(
+                &h.ch,
+                &OutRequest {
+                    target: OutTarget::reply(&plan),
+                    text: format!("收到，apollo_launch 第 {idx} 次同步。"),
+                    purpose: Purpose::Trigger,
+                    approve: false,
+                    generation: Some(Generation {
+                        model: "claude-opus-5-5".into(),
+                        hits: vec![pub_hit.clone()],
+                        untracked_inputs: vec![marker],
+                        ..Default::default()
+                    }),
+                    auth: Auth::Trigger {
+                        source: inbound.message_id.clone(),
+                    },
+                    operation_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mid = out.message_id().unwrap().to_string();
+        assert_eq!(
+            h.disclosure_gw.calls(),
+            calls_before + idx + 1,
+            "{marker:?} must run disclosure model"
+        );
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| basis::of_message(r, WS, &mid))
+                .unwrap()
+                .unwrap()
+                .skipped,
+            None
+        );
+    }
+
+    // 9. End-to-end D2a proof: private file memory anchor on contact card forces step 3 review.
+    let out_d2a = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan),
+                text: "收到，周四同步。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![pub_hit],
+                    anchors: d2a_layers.anchor_ids,
+                    ..Default::default()
+                }),
+                auth: Auth::Trigger {
+                    source: inbound.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let d2a_mid = out_d2a.message_id().unwrap().to_string();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        calls_before + 4,
+        "private file-backed contact card memory anchor must force step 3 model review"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| basis::of_message(r, WS, &d2a_mid))
+            .unwrap()
+            .unwrap()
+            .skipped,
+        None
+    );
+}
