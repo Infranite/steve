@@ -743,6 +743,14 @@ fn record_lifecycle_metric(plugin: &str, op: &'static str, result: &'static str)
     .increment(1);
 }
 
+fn unsupported_plugin_error(reason: &str) -> Refused {
+    match reason {
+        "protocol_retired" => Refused::rule(steve_i18n::t!("hub.plugins.protocol_retired")),
+        "kind" => Refused::rule(steve_i18n::t!("hub.plugins.unsupported_kind")),
+        _ => Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")),
+    }
+}
+
 impl Plugins {
     /// `home` is `STEVE_HOME`; `first` the library a new installation starts with
     /// ([`LIBRARY_VAR`], else [`OFFICIAL_LIBRARY`]).
@@ -1706,14 +1714,17 @@ impl Plugins {
                 let v = p.version(ver).ok_or_else(|| {
                     Refused::NotFound(steve_i18n::t!("hub.plugins.no_version", version = ver))
                 })?;
-                if v.unsupported(&p.kind, self.hub_version()).is_some() {
-                    return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+                if let Some(reason) = v.unsupported(&p.kind, self.hub_version()) {
+                    return Err(unsupported_plugin_error(reason));
                 }
                 v
             }
-            None => p
-                .compatible_version(self.hub_version())
-                .ok_or_else(|| Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")))?,
+            None => p.compatible_version(self.hub_version()).ok_or_else(|| {
+                unsupported_plugin_error(
+                    p.unsupported(self.hub_version())
+                        .unwrap_or("protocol_newer"),
+                )
+            })?,
         };
         let artifact = target_ver.artifact(self.target()).ok_or_else(|| {
             Refused::rule(steve_i18n::t!(
@@ -2169,12 +2180,11 @@ impl Plugins {
         let Some(prev) = cached_prev.cloned() else {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.no_previous")));
         };
-        if prev
+        if let Some(reason) = prev
             .version
             .unsupported(&prev.plugin.kind, self.hub_version())
-            .is_some()
         {
-            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+            return Err(unsupported_plugin_error(reason));
         }
         let active: Vec<Instance> = self
             .instances()
@@ -5390,13 +5400,15 @@ impl Plugins {
                     .versions
                     .iter()
                     .map(|v| {
+                        let unsupported = v.unsupported(&p.kind, hub_ver);
                         json!({
                             "version": v.version,
                             "released_at": v.released_at,
                             "protocol": v.protocol,
                             "min_hub": v.min_hub,
                             "changelog": v.changelog,
-                            "compatible": v.unsupported(&p.kind, hub_ver).is_none(),
+                            "compatible": unsupported.is_none(),
+                            "unsupported": unsupported,
                             "available": v.artifact(self.target()).is_some(),
                             "has_companion": v.companion.is_some(),
                         })

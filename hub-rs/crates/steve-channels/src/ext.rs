@@ -16,7 +16,7 @@ use crate::channel::{ActAsUser, ChannelAdapter, ChannelFeatures, ProfileAdapter}
 pub use crate::channel::{
     ActTarget, MessageRef, ReactionEvent, ReactionOrigin, ReactionTimeSource, SendKey, Sent,
 };
-pub use crate::connector::ConnectorTools;
+pub use crate::connector::{ConnectorTools, ProfileCallError};
 pub use crate::history::HistoryRead;
 pub use crate::lifecycle::{ConnRun, ConnSink, ConnState, ConnectionHook};
 pub use crate::media::{MediaError, MediaFetch};

@@ -26,6 +26,7 @@ export type IConnection = {
   caps?: string[]; available_caps?: string[]
   capabilities: CapState[]; warning?: string
   owner?: IOwnerRef
+  tenant_name?: string | null
   linked?: ILinkedSummary[]
   /** provider-specific facts (Feishu: the app, the console links, what is 未开通); absent when the provider has none */
   detail?: FeishuAppDetail | FeishuUserDetail | Record<string, unknown>

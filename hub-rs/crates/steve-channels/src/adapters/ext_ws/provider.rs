@@ -13,10 +13,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use steve_channel_api::{
-    AccountMode, AssetId, AuthState, CHANNEL_PROFILE_ID, ChannelDriver, ChannelError,
-    ChannelErrorCode, ChannelHello, ContentBlock, DeleteMessageReq, DisconnectReq, DisconnectRes,
-    ErrorDetail, HistoryOrder, HistoryReq, IdempotencyKey, IdentityKeyKind, InlineNode,
-    MediaDownloadReq, MemberListReq, MentionTarget, MessageLocator, MessageSourceId,
+    AccountMode, AssetId, AuthState, CHANNEL_PROFILE_ID, CapabilityGapReason, ChannelDriver,
+    ChannelError, ChannelErrorCode, ChannelHello, ContentBlock, DeleteMessageReq, DisconnectReq,
+    DisconnectRes, ErrorDetail, HistoryOrder, HistoryReq, IdempotencyKey, IdentityKeyKind,
+    InlineNode, MediaDownloadReq, MemberListReq, MentionTarget, MessageLocator, MessageSourceId,
     PlatformMessageId, PrincipalId, PrincipalRef, ProfileCallReq, ProfileLookupReq, RawJson,
     ReactionId, ReactionOp, ReactionReq, ReactionValue, RemoteSpaceId, RevokeStatus,
     SemanticReaction, SpaceKind as V2SpaceKind, ThreadId, ThreadTarget, TimestampMs, UpstreamState,
@@ -32,6 +32,7 @@ use steve_modules::accounts::connections::{
     FieldOut, Health, Integration, Owner, ProviderError, StartCx, UpstreamCredentialInfo,
     UpstreamRevoke, area_of, cap_state,
 };
+use steve_modules::vault::VaultError;
 
 use super::wire::{self, Identity};
 use super::{ADAPTER, BOT_ADAPTER, SYSTEM};
@@ -40,6 +41,7 @@ use crate::channel::{
     OutContent, Profile, ProfileAdapter, ProfileAnswer, ProfileQuery, ReactionKind, SendKey, Sent,
     SpaceInfo,
 };
+use crate::connector::ProfileCallError;
 use crate::drivers::BoundDriver;
 use crate::history::HistoryRead;
 use crate::inbound_v2;
@@ -1834,17 +1836,143 @@ impl ProfileAdapter for ExtWs {
     }
 }
 
+fn profile_call_error_for_auth_state(state: AuthState) -> ProfileCallError {
+    match state {
+        AuthState::AuthRequired => {
+            ProfileCallError::Auth(steve_i18n::t!("channels.ext_ws.unauthorized"))
+        }
+        AuthState::Locked => {
+            ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_locked"))
+        }
+        AuthState::Degraded | AuthState::Ready => {
+            ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_expired"))
+        }
+    }
+}
+
+fn profile_call_error_from_provider(err: ProviderError) -> ProfileCallError {
+    match err {
+        ProviderError::Auth(m) => ProfileCallError::Auth(m),
+        ProviderError::Unsupported => ProfileCallError::Unsupported(err.to_string()),
+        ProviderError::Blocked(_, m) => ProfileCallError::MissingPermission {
+            scope: None,
+            message: m,
+        },
+        ProviderError::Rejected(m) => ProfileCallError::Invalid(m),
+        ProviderError::Transient(m) | ProviderError::Config(m) => ProfileCallError::Transient(m),
+    }
+}
+
+fn profile_call_error_for_cap(cx: &ConnCx, cap: &str, err: VaultError) -> ProfileCallError {
+    match err {
+        VaultError::Api(_) => {
+            let status = cx
+                .connections()
+                .modules()
+                .store
+                .read(|r| steve_store::Connections(r).get(cx.id()))
+                .ok()
+                .flatten()
+                .map(|r| r.status);
+            match status.as_deref() {
+                Some("reauth") => {
+                    ProfileCallError::Auth(steve_i18n::t!("channels.ext_ws.unauthorized"))
+                }
+                Some("paused") => {
+                    ProfileCallError::Transient(format!("Hub capability {cap}: {err}"))
+                }
+                Some("revoked") | None => {
+                    ProfileCallError::Invalid(format!("Hub capability {cap}: {err}"))
+                }
+                _ => ProfileCallError::MissingPermission {
+                    scope: Some(cap.to_string()),
+                    message: format!("Hub capability {cap}: {err}"),
+                },
+            }
+        }
+        other => ProfileCallError::Transient(format!("Hub capability {cap}: {other}")),
+    }
+}
+
+fn profile_call_error_from_channel(err: ChannelError) -> ProfileCallError {
+    match err.code {
+        ChannelErrorCode::AuthRevoked
+        | ChannelErrorCode::AuthExpired
+        | ChannelErrorCode::AccountChanged => {
+            ProfileCallError::Auth(map_channel_err(err).to_string())
+        }
+        ChannelErrorCode::CapabilityUnsupported => match &err.detail {
+            ErrorDetail::UnsupportedCapability {
+                reason: CapabilityGapReason::MissingPermission { scope_code },
+                ..
+            } => ProfileCallError::MissingPermission {
+                scope: Some(scope_code.clone()),
+                message: steve_i18n::t!("channels.ext_ws.refused", detail = err.to_string()),
+            },
+            ErrorDetail::UnsupportedCapability {
+                reason: CapabilityGapReason::AuthRequired,
+                ..
+            } => ProfileCallError::Auth(steve_i18n::t!("channels.ext_ws.unauthorized")),
+            _ => ProfileCallError::Unsupported(err.to_string()),
+        },
+        ChannelErrorCode::PermissionDenied => {
+            let scope = match &err.detail {
+                ErrorDetail::MissingScope { scope_code } => Some(scope_code.clone()),
+                _ => None,
+            };
+            ProfileCallError::MissingPermission {
+                scope,
+                message: steve_i18n::t!("channels.ext_ws.refused", detail = err.to_string()),
+            }
+        }
+        ChannelErrorCode::WriteForbidden | ChannelErrorCode::TargetForbidden => {
+            ProfileCallError::MissingPermission {
+                scope: None,
+                message: map_channel_err(err).to_string(),
+            }
+        }
+        ChannelErrorCode::UnsupportedVersion
+        | ChannelErrorCode::InvalidRequest
+        | ChannelErrorCode::ContentTooLarge
+        | ChannelErrorCode::AttachmentInvalid
+        | ChannelErrorCode::UnsupportedContent
+        | ChannelErrorCode::SpaceNotFound
+        | ChannelErrorCode::ThreadNotFound
+        | ChannelErrorCode::MessageNotFound
+        | ChannelErrorCode::MessageNotEditable
+        | ChannelErrorCode::NotSpaceMember
+        | ChannelErrorCode::SpaceArchived
+        | ChannelErrorCode::IdempotencyConflict
+        | ChannelErrorCode::CallbackDeadlineMissed => {
+            ProfileCallError::Invalid(map_channel_err(err).to_string())
+        }
+        ChannelErrorCode::SessionLocked
+        | ChannelErrorCode::RateLimited
+        | ChannelErrorCode::UpstreamUnavailable
+        | ChannelErrorCode::NetworkTimeout
+        | ChannelErrorCode::CursorUnknown
+        | ChannelErrorCode::CursorTooOld
+        | ChannelErrorCode::NotReady
+        | ChannelErrorCode::InternalError => {
+            ProfileCallError::Transient(map_channel_err(err).to_string())
+        }
+    }
+}
+
 #[async_trait]
 impl crate::connector::ConnectorTools for ExtWs {
     fn adapter_id(&self) -> &str {
         self.adapter()
     }
 
-    async fn catalog(&self, cx: &ConnCx) -> Result<Option<crate::connector::Manifest>, String> {
+    async fn catalog(
+        &self,
+        cx: &ConnCx,
+    ) -> Result<Option<crate::connector::Manifest>, ProfileCallError> {
         if let Some(live) = self.live(cx.id()) {
             let hello = live.driver.handshake();
             if hello.auth_state != AuthState::Ready {
-                return Err("connector session is not signed in".into());
+                return Err(profile_call_error_for_auth_state(hello.auth_state));
             }
             return Ok(live.connector());
         }
@@ -1853,6 +1981,7 @@ impl crate::connector::ConnectorTools for ExtWs {
             .filter(|v| !v.is_null())
             .map(crate::connector::Manifest::parse)
             .transpose()
+            .map_err(ProfileCallError::Invalid)
     }
 
     async fn call(
@@ -1933,23 +2062,35 @@ impl crate::connector::ConnectorTools for ExtWs {
         profile: &str,
         method: &str,
         args: Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ProfileCallError> {
         if profile == WORKSPACE_OPS_PROFILE {
-            return Err("workspace_ops.v1 must be invoked via ConnectorTools::call".into());
+            return Err(ProfileCallError::Invalid(
+                "workspace_ops.v1 must be invoked via ConnectorTools::call".into(),
+            ));
         }
-        let guard = self.session(cx).await.map_err(|e| e.to_string())?;
-        let hello = guard.driver.hello().await.map_err(|e| e.to_string())?;
+        let guard = self
+            .session(cx)
+            .await
+            .map_err(profile_call_error_from_provider)?;
+        let hello = guard
+            .driver
+            .hello()
+            .await
+            .map_err(profile_call_error_from_channel)?;
         if hello.auth_state != AuthState::Ready {
-            return Err("connector session is not signed in".into());
+            return Err(profile_call_error_for_auth_state(hello.auth_state));
         }
         let profiles = non_im_profiles(&hello);
         let Some(decl) = profiles.iter().find(|p| p.id == profile) else {
-            return Err(format!("connector does not declare profile {profile}"));
+            return Err(ProfileCallError::Unsupported(format!(
+                "connector does not declare profile {profile}"
+            )));
         };
         if decl.caps.is_empty() {
-            return Err(format!(
-                "profile {profile} declares no authorized capability"
-            ));
+            return Err(ProfileCallError::MissingPermission {
+                scope: None,
+                message: format!("profile {profile} declares no authorized capability"),
+            });
         }
         match profile_method_access(profile, method) {
             ProfileAccess::Read => {
@@ -1967,7 +2108,7 @@ impl crate::connector::ConnectorTools for ExtWs {
                 for cap in required {
                     cx.connections()
                         .cx_for(cx.ws(), cx.id(), Some(cap))
-                        .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+                        .map_err(|e| profile_call_error_for_cap(cx, cap, e))?;
                 }
             }
             ProfileAccess::Write => {
@@ -1978,23 +2119,28 @@ impl crate::connector::ConnectorTools for ExtWs {
                     .filter(|c| capability_access(c) == ProfileAccess::Write)
                     .collect();
                 if write_caps.is_empty() {
-                    return Err(format!(
-                        "profile {profile} does not declare a write capability for method {method}"
-                    ));
+                    return Err(ProfileCallError::MissingPermission {
+                        scope: None,
+                        message: format!(
+                            "profile {profile} does not declare a write capability for method {method}"
+                        ),
+                    });
                 }
                 for cap in write_caps {
                     cx.connections()
                         .cx_for(cx.ws(), cx.id(), Some(cap))
-                        .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+                        .map_err(|e| profile_call_error_for_cap(cx, cap, e))?;
                 }
-                self.hub_writable(cx).map_err(|e| e.to_string())?;
-                check_writable(&hello).map_err(|e| e.to_string())?;
+                self.hub_writable(cx)
+                    .map_err(profile_call_error_from_provider)?;
+                check_writable(&hello).map_err(profile_call_error_from_provider)?;
             }
         }
         let raw_args = RawJson::from_str(
-            &serde_json::to_string(&args).map_err(|e| format!("encode args: {e}"))?,
+            &serde_json::to_string(&args)
+                .map_err(|e| ProfileCallError::Invalid(format!("encode args: {e}")))?,
         )
-        .map_err(|e| format!("raw json: {e}"))?;
+        .map_err(|e| ProfileCallError::Invalid(format!("raw json: {e}")))?;
         let res = guard
             .driver
             .profile_call(ProfileCallReq {
@@ -2003,8 +2149,9 @@ impl crate::connector::ConnectorTools for ExtWs {
                 arguments: raw_args,
             })
             .await
-            .map_err(|e| format!("profile call: {e}"))?;
-        serde_json::to_value(&res.result).map_err(|e| format!("profile call invalid JSON: {e}"))
+            .map_err(profile_call_error_from_channel)?;
+        serde_json::to_value(&res.result)
+            .map_err(|e| ProfileCallError::Invalid(format!("profile call invalid JSON: {e}")))
     }
 }
 

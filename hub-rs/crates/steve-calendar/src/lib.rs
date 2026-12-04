@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use steve_modules::Modules;
 use steve_modules::accounts::connections::Connections;
 
-pub use profile::{CalendarSource, Features, SourceError};
+pub use profile::{CalendarSource, Features, SourceError, SourceErrorKind, SourceSyncError};
 
 /// How a calendar relates to its viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -183,6 +183,13 @@ struct Inner {
     deadlines: steve_runtime::due::RowDeadlines,
     /// Consecutive sync failure count per connection for exponential backoff.
     failures: Mutex<HashMap<String, u32>>,
+    /// Last observed live connection signature (`status`, `cal.read`, `revision`) to detect
+    /// recovery, reauth, or `cal.read` enablement and lift backoff fences immediately.
+    observed: Mutex<HashMap<String, sync::ConnSig>>,
+    /// Monotonic counter incremented per connection whenever recovery lifts backoff fences.
+    recovery_epoch: Mutex<HashMap<String, u64>>,
+    /// Last per-connection calendar sync failure (kept in memory without a schema migration).
+    last_errors: Mutex<HashMap<String, SourceSyncError>>,
 }
 
 pub struct CalendarBuilder {
@@ -215,6 +222,9 @@ impl CalendarBuilder {
             running: Mutex::default(),
             deadlines: steve_runtime::due::RowDeadlines::default(),
             failures: Mutex::default(),
+            observed: Mutex::default(),
+            recovery_epoch: Mutex::default(),
+            last_errors: Mutex::default(),
         }))
     }
 }
@@ -239,6 +249,27 @@ impl Calendar {
     }
     pub fn source(&self, adapter: &str) -> Option<Arc<dyn CalendarSource>> {
         self.0.sources.get(adapter).cloned()
+    }
+    pub fn last_source_error(&self, conn: &str) -> Option<SourceSyncError> {
+        let err = lock(&self.0.last_errors).get(conn).cloned()?;
+        let active = self
+            .0
+            .m
+            .store
+            .read(|r| steve_store::Connections(r).get(conn))
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.status != "revoked");
+        if !active {
+            lock(&self.0.last_errors).remove(conn);
+            return None;
+        }
+        Some(err)
+    }
+    /// Number of per-connection source error entries currently retained in memory (for tests).
+    #[doc(hidden)]
+    pub fn last_error_count(&self) -> usize {
+        lock(&self.0.last_errors).len()
     }
     pub fn adapters(&self) -> Vec<String> {
         self.0.sources.keys().cloned().collect()

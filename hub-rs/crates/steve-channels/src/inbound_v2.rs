@@ -18,15 +18,17 @@
 //!   underlying `steve-core` guest thread, and fast-acks unknown actions with `ActionExpired`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use steve_channel_api::{
-    ActorOrigin, AuthState, CommandEvent, ContentBlock, ExternalBoundary, IdempotencyKey,
-    IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck, InteractionEvent,
-    MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget, MessageCreatedEvent,
-    MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind, PrincipalRef,
-    ReactionChangedEvent, ReactionOp, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
-    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
+    ActorOrigin, AuthState, ChannelErrorCode, CommandEvent, ContentBlock, ExternalBoundary,
+    IdempotencyKey, IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck,
+    InteractionEvent, MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget,
+    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind,
+    PrincipalRef, ReactionChangedEvent, ReactionOp, RemoteSpaceId, SpaceChangeKind,
+    SpaceKind as V2SpaceKind, SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent,
+    TurnTerminalStatus,
 };
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::{
@@ -44,7 +46,7 @@ use crate::drivers::BoundDriver;
 use crate::ext::MessageIds;
 use crate::inbound::{ConnFacts, facts_system, identify_handle_as};
 use crate::live_turn::{CloseBotTurnParams, HandledInteraction};
-use crate::spaces::{self, Mode, NewSpace};
+use crate::spaces::{self, Attention, Mode, NewSpace};
 use crate::{ChannelResult, Channels, incoming_reactions, messages};
 
 /// Maximum length accepted for `external_id` / `source_id` / `space_ext_id` in v2 ingress.
@@ -171,15 +173,27 @@ pub(crate) async fn cancel_and_close_space_turns(
 }
 
 /// Dispatches one `channel.v2` [`InboundEnvelope`] into Hub storage, rules/automation, live-turn
-/// callbacks, or session control.
+/// callbacks, or session control using the default [`crate::v2_session::V2_CALL_TIMEOUT`] bound.
 pub async fn handle_envelope(
     ch: &Channels,
     ws: &str,
     bound: &BoundDriver,
     env: InboundEnvelope,
 ) -> ChannelResult<InboundV2Outcome> {
+    handle_envelope_with_timeout(ch, ws, bound, env, crate::v2_session::V2_CALL_TIMEOUT).await
+}
+
+/// Dispatches one `channel.v2` [`InboundEnvelope`] into Hub storage, rules/automation, live-turn
+/// callbacks, or session control with an explicit per-RPC `call_timeout` bound.
+pub async fn handle_envelope_with_timeout(
+    ch: &Channels,
+    ws: &str,
+    bound: &BoundDriver,
+    env: InboundEnvelope,
+    call_timeout: Duration,
+) -> ChannelResult<InboundV2Outcome> {
     let kind = event_kind_label(&env.payload);
-    let result = dispatch_envelope(ch, ws, bound, env).await;
+    let result = dispatch_envelope(ch, ws, bound, env, call_timeout).await;
     let outcome = match &result {
         Ok(out) => out.metric_label(),
         Err(_) => "error",
@@ -198,6 +212,7 @@ async fn dispatch_envelope(
     ws: &str,
     bound: &BoundDriver,
     env: InboundEnvelope,
+    call_timeout: Duration,
 ) -> ChannelResult<InboundV2Outcome> {
     let conn = bound.connection_id();
     let now = ch.now();
@@ -206,7 +221,7 @@ async fn dispatch_envelope(
 
     match env.payload {
         InboundEvent::MessageCreated(ev) => {
-            handle_message_created(ch, ws, conn, bound, &event_id, ev, now).await
+            handle_message_created(ch, ws, conn, bound, &event_id, ev, now, call_timeout).await
         }
         InboundEvent::MessageEdited(ev) => handle_message_edited(ch, ws, conn, ev),
         InboundEvent::MessageDeleted(ev) => handle_message_deleted(ch, ws, conn, ev),
@@ -215,13 +230,26 @@ async fn dispatch_envelope(
         }
         InboundEvent::ReadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("read_updated")),
         InboundEvent::PinChanged(_ev) => Ok(InboundV2Outcome::Ignored("pin_changed")),
-        InboundEvent::SpaceUpdated(ev) => handle_space_updated(ch, ws, conn, ev, now).await,
+        InboundEvent::SpaceUpdated(ev) => {
+            handle_space_updated(ch, ws, conn, bound, ev, now, call_timeout).await
+        }
         InboundEvent::MembershipChanged(ev) => {
             handle_membership_changed(ch, ws, conn, bound, ev, now).await
         }
         InboundEvent::ThreadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("thread_updated")),
         InboundEvent::SystemNotice(ev) => {
-            handle_system_notice(ch, ws, conn, &event_id, ev, occurred_at, now)
+            handle_system_notice(
+                ch,
+                ws,
+                conn,
+                bound,
+                &event_id,
+                ev,
+                occurred_at,
+                now,
+                call_timeout,
+            )
+            .await
         }
         InboundEvent::InteractionTriggered(ev) => {
             handle_interaction_triggered(ch, ws, conn, bound, ev, now).await
@@ -258,7 +286,8 @@ async fn dispatch_envelope(
 pub(crate) fn map_space_kind(kind: V2SpaceKind) -> SpaceKind {
     match kind {
         V2SpaceKind::SelfNote | V2SpaceKind::Direct => SpaceKind::Dm,
-        V2SpaceKind::Group | V2SpaceKind::Channel | V2SpaceKind::Forum => SpaceKind::Group,
+        V2SpaceKind::Group => SpaceKind::Group,
+        V2SpaceKind::Channel | V2SpaceKind::Forum => SpaceKind::Channel,
     }
 }
 
@@ -574,12 +603,279 @@ fn update_presentation_only(
     Ok(())
 }
 
+pub(crate) enum SpaceMetaFetch {
+    Ok(Box<SpaceMetadata>),
+    Unavailable,
+    Unsupported,
+    Mismatch,
+    Timeout,
+    Error,
+}
+
+/// Fetches space metadata via `get_space` whenever `audience` capability is usable, bounded by
+/// `call_timeout`, recording structured telemetry and warnings on failure.
+pub(crate) async fn fetch_space_metadata(
+    bound: &BoundDriver,
+    space_id: &RemoteSpaceId,
+    source: &'static str,
+    call_timeout: Duration,
+) -> SpaceMetaFetch {
+    if !bound.effective_hello().capabilities.audience.is_usable() {
+        tracing::debug!(
+            conn = bound.connection_id(),
+            space = %space_id,
+            source,
+            "channel.v2 get_space skipped: audience capability unavailable"
+        );
+        metrics::counter!(
+            "steve_channel_v2_space_metadata_fetch_total",
+            "source" => source,
+            "result" => "unavailable",
+        )
+        .increment(1);
+        return SpaceMetaFetch::Unavailable;
+    }
+
+    match tokio::time::timeout(call_timeout, bound.driver().get_space(space_id)).await {
+        Ok(Ok(meta)) if meta.space_id == *space_id => {
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "ok",
+            )
+            .increment(1);
+            SpaceMetaFetch::Ok(Box::new(meta))
+        }
+        Ok(Ok(meta)) => {
+            tracing::warn!(
+                conn = bound.connection_id(),
+                expected = %space_id,
+                actual = %meta.space_id,
+                source,
+                "channel.v2 get_space returned mismatched space_id"
+            );
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "mismatch",
+            )
+            .increment(1);
+            SpaceMetaFetch::Mismatch
+        }
+        Ok(Err(err)) if err.code == ChannelErrorCode::CapabilityUnsupported => {
+            tracing::warn!(
+                conn = bound.connection_id(),
+                space = %space_id,
+                source,
+                code = err.code.as_code(),
+                "channel.v2 get_space unsupported: {err}"
+            );
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "unsupported",
+            )
+            .increment(1);
+            SpaceMetaFetch::Unsupported
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                conn = bound.connection_id(),
+                space = %space_id,
+                source,
+                code = err.code.as_code(),
+                "channel.v2 get_space failed: {err}"
+            );
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "error",
+            )
+            .increment(1);
+            SpaceMetaFetch::Error
+        }
+        Err(_) => {
+            tracing::warn!(
+                conn = bound.connection_id(),
+                space = %space_id,
+                source,
+                timeout_ms = u64::try_from(call_timeout.as_millis()).unwrap_or(u64::MAX),
+                "channel.v2 get_space timed out"
+            );
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "timeout",
+            )
+            .increment(1);
+            SpaceMetaFetch::Timeout
+        }
+    }
+}
+
+struct EmptySpaceSnapshot {
+    id: String,
+    external_id: String,
+    name: String,
+    kind: String,
+    status: String,
+    updated: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prefetch_space_metadata(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    facts: &ConnFacts,
+    space_id: &RemoteSpaceId,
+    source: &'static str,
+    call_timeout: Duration,
+) -> ChannelResult<Option<(Option<EmptySpaceSnapshot>, SpaceMetadata)>> {
+    enum Lookup {
+        Skip,
+        Fetch(Option<EmptySpaceSnapshot>),
+    }
+
+    let lookup = ch.store().read(|r| -> ChannelResult<Lookup> {
+        let existing = spaces::find_as(r, ws, conn, space_id.as_str(), facts.platform.as_deref())?;
+        let Some(sp) = existing else {
+            return Ok(Lookup::Fetch(None));
+        };
+        if !sp.name.trim().is_empty()
+            || spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
+        {
+            return Ok(Lookup::Skip);
+        }
+        Ok(Lookup::Fetch(Some(EmptySpaceSnapshot {
+            id: sp.id,
+            external_id: sp.external_id,
+            name: sp.name,
+            kind: sp.kind,
+            status: sp.status,
+            updated: sp.updated,
+        })))
+    })?;
+
+    let Lookup::Fetch(snap) = lookup else {
+        return Ok(None);
+    };
+
+    match fetch_space_metadata(bound, space_id, source, call_timeout).await {
+        SpaceMetaFetch::Ok(meta) => Ok(Some((snap, *meta))),
+        SpaceMetaFetch::Unavailable
+        | SpaceMetaFetch::Unsupported
+        | SpaceMetaFetch::Mismatch
+        | SpaceMetaFetch::Timeout
+        | SpaceMetaFetch::Error => Ok(None),
+    }
+}
+
+fn apply_empty_space_metadata(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    conn: &str,
+    snap: &EmptySpaceSnapshot,
+    meta: &SpaceMetadata,
+    source: &'static str,
+    now: i64,
+) -> ChannelResult<()> {
+    let outcome = registration::fill_empty_metadata_cas(
+        w,
+        &registration::EmptySpaceMetadataCas {
+            ws,
+            space_id: &snap.id,
+            external_id: &snap.external_id,
+            expected_name: &snap.name,
+            expected_kind: &snap.kind,
+            expected_status: &snap.status,
+            expected_updated: snap.updated,
+            name: &meta.name,
+            kind: map_space_kind(meta.kind).code(),
+            now,
+        },
+    )?;
+    if outcome == registration::EmptySpaceFill::Stale {
+        tracing::warn!(
+            conn,
+            space = %snap.external_id,
+            space_id = %snap.id,
+            source,
+            "channel.v2 space metadata backfill discarded stale snapshot after concurrent update"
+        );
+        metrics::counter!(
+            "steve_channel_v2_space_metadata_fetch_total",
+            "source" => source,
+            "result" => "stale",
+        )
+        .increment(1);
+    }
+    Ok(())
+}
+
+async fn run_member_sync_v2(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_ext: &str,
+    source: &'static str,
+    call_timeout: Duration,
+) {
+    if !bound
+        .effective_hello()
+        .capabilities
+        .audience
+        .spec()
+        .is_some_and(|a| a.can_list_members)
+    {
+        return;
+    }
+    match ch
+        .sync_space_members_v2_with_timeout(ws, conn, space_ext, call_timeout)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                conn,
+                space = space_ext,
+                source,
+                "channel.v2 member sync did not complete"
+            );
+            metrics::counter!(
+                "steve_channel_v2_member_sync_failures_total",
+                "source" => source,
+                "reason" => "incomplete",
+            )
+            .increment(1);
+        }
+        Err(err) => {
+            tracing::warn!(
+                conn,
+                space = space_ext,
+                source,
+                "channel.v2 member sync failed: {err}"
+            );
+            metrics::counter!(
+                "steve_channel_v2_member_sync_failures_total",
+                "source" => source,
+                "reason" => "error",
+            )
+            .increment(1);
+        }
+    }
+}
+
 async fn handle_space_updated(
     ch: &Channels,
     ws: &str,
     conn: &str,
+    bound: &BoundDriver,
     ev: SpaceUpdatedEvent,
     now: i64,
+    call_timeout: Duration,
 ) -> ChannelResult<InboundV2Outcome> {
     let ext = ev.space_id.as_str();
     if ext.is_empty() || ext.len() > MAX_V2_ID_LEN {
@@ -641,7 +937,7 @@ async fn handle_space_updated(
                         )
                     })?;
                 }
-                let _ = ch.sync_space_members_v2(ws, conn, ext).await;
+                run_member_sync_v2(ch, ws, conn, bound, ext, "space_joined", call_timeout).await;
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
                 });
@@ -737,12 +1033,13 @@ async fn handle_space_updated(
             | SpaceChangeKind::ExternalBoundaryChanged
             | SpaceChangeKind::MetadataChanged
     ) {
-        let _ = ch.sync_space_members_v2(ws, conn, ext).await;
+        run_member_sync_v2(ch, ws, conn, bound, ext, "space_updated", call_timeout).await;
     }
 
     Ok(InboundV2Outcome::SpaceSynced { space_id })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_message_created(
     ch: &Channels,
     ws: &str,
@@ -751,6 +1048,7 @@ async fn handle_message_created(
     event_id: &str,
     ev: MessageCreatedEvent,
     now: i64,
+    call_timeout: Duration,
 ) -> ChannelResult<InboundV2Outcome> {
     let space_ext_owned = ev.locator.space_id.as_str().to_owned();
     let space_ext = space_ext_owned.as_str();
@@ -799,7 +1097,7 @@ async fn handle_message_created(
         .decl(&facts.adapter)
         .is_some_and(|d| d.message_ids == MessageIds::None);
     let hello = bound.hello();
-    let msg = message_created_to_inbound(
+    let mut msg = message_created_to_inbound(
         &system_id,
         hello.realm.as_str(),
         &hello.self_principal,
@@ -810,6 +1108,30 @@ async fn handle_message_created(
     );
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
+
+    if let Some((snap, meta)) = prefetch_space_metadata(
+        ch,
+        ws,
+        conn,
+        bound,
+        &facts,
+        &ev.locator.space_id,
+        "message_created",
+        call_timeout,
+    )
+    .await?
+    {
+        msg.space_kind = Some(map_space_kind(meta.kind));
+        let trimmed = meta.name.trim();
+        if !trimmed.is_empty() {
+            msg.space_name = Some(trimmed.to_owned());
+        }
+        if let Some(snap) = snap {
+            ch.store().write(|w| {
+                apply_empty_space_metadata(w, ws, conn, &snap, &meta, "message_created", now)
+            })?;
+        }
+    }
 
     // Persist Layer 1 v2 fields (`content_json`, `reply_to_message_id`, `actor_origin`) and any
     // `deleted` tombstone BEFORE rule evaluation / responder execution so rules always see
@@ -884,15 +1206,17 @@ async fn handle_message_created(
                 .ok()
                 .flatten()
                 .is_none_or(|m| !m.members_complete);
-            if needs_member_sync
-                && bound
-                    .effective_hello()
-                    .capabilities
-                    .audience
-                    .spec()
-                    .is_some_and(|a| a.can_list_members)
-            {
-                let _ = ch.sync_space_members_v2(ws, conn, space_ext).await;
+            if needs_member_sync {
+                run_member_sync_v2(
+                    ch,
+                    ws,
+                    conn,
+                    bound,
+                    space_ext,
+                    "message_created",
+                    call_timeout,
+                )
+                .await;
             }
             let r = ch.respond(ws, conn, &inbound).await?;
             inbound.response = Some(r);
@@ -984,27 +1308,53 @@ fn handle_message_deleted(
     })
 }
 
-fn handle_system_notice(
+#[allow(clippy::too_many_arguments)]
+async fn handle_system_notice(
     ch: &Channels,
     ws: &str,
     conn: &str,
+    bound: &BoundDriver,
     event_id: &str,
     ev: SystemNoticeEvent,
     occurred_at: i64,
     now: i64,
+    call_timeout: Duration,
 ) -> ChannelResult<InboundV2Outcome> {
     let space_ext = ev.space_id.as_str();
     if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
         return Err(ApiError::invalid("space_id"));
     }
     let facts = ch.facts(ws, conn)?;
+    let prefetched = prefetch_space_metadata(
+        ch,
+        ws,
+        conn,
+        bound,
+        &facts,
+        &ev.space_id,
+        "system_notice",
+        call_timeout,
+    )
+    .await?;
     let ext_id = format!("sys:{event_id}");
     let created = if occurred_at > 0 { occurred_at } else { now };
     let empty_arr = json!([]);
 
     let outcome = ch.store().write(|w| -> ChannelResult<InboundV2Outcome> {
         let system_id = facts_system(w, &facts.account_id)?;
-        let space = ensure_space_row(w, ws, conn, &facts, &system_id, space_ext, None, now)?;
+        if let Some((Some(snap), meta)) = prefetched.as_ref() {
+            apply_empty_space_metadata(w, ws, conn, snap, meta, "system_notice", now)?;
+        }
+        let space = ensure_space_row(
+            w,
+            ws,
+            conn,
+            &facts,
+            &system_id,
+            space_ext,
+            prefetched.as_ref().map(|(_, m)| m),
+            now,
+        )?;
         let bit = steve_store::channel_spaces::identity_bit(w, &space.id, conn)?;
         let inserted = ingress::insert(
             w,
@@ -1798,4 +2148,18 @@ async fn handle_command_invoked(
         )
         .await;
     Ok(InboundV2Outcome::CommandAcked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_space_kind_preserves_channel_and_forum_as_channel() {
+        assert_eq!(map_space_kind(V2SpaceKind::SelfNote), SpaceKind::Dm);
+        assert_eq!(map_space_kind(V2SpaceKind::Direct), SpaceKind::Dm);
+        assert_eq!(map_space_kind(V2SpaceKind::Group), SpaceKind::Group);
+        assert_eq!(map_space_kind(V2SpaceKind::Channel), SpaceKind::Channel);
+        assert_eq!(map_space_kind(V2SpaceKind::Forum), SpaceKind::Channel);
+    }
 }

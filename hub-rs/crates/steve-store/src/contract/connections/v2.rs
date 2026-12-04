@@ -2,6 +2,8 @@
 //! plugin-reported [`TenantKind`] / `tenant_name`, enterprise `org_party_id` binding, and
 //! persisted runtime [`ChannelCapabilities`] snapshots.
 
+use std::collections::HashMap;
+
 use sea_query::{Expr, ExprTrait, Query};
 use steve_channel_api::{AccountMode, ChannelCapabilities, TenantInfo, TenantKind};
 
@@ -276,4 +278,55 @@ pub fn cleanup_orphaned_tenant_org(w: &mut W<'_>, ws: &str, org_party_id: &str) 
             .and_where(Expr::col("org_id").eq(org_party_id)),
     )?;
     Ok(true)
+}
+
+/// Structured `channel.v2` tenant fields projected for a connection overview row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionTenantFact {
+    pub kind: Option<TenantKind>,
+    pub name: Option<String>,
+}
+
+impl ConnectionTenantFact {
+    /// True when the `channel.v2` handshake explicitly marked this connection as personal.
+    pub fn is_personal(&self) -> bool {
+        self.kind == Some(TenantKind::Personal)
+    }
+}
+
+/// Batch-loads persisted `tenant_kind` and `tenant_name` for `conn_ids` in `ws`.
+/// Enforces fail-closed suppression of `name` when `tenant_kind = 'personal'`.
+pub fn tenant_facts_for_connections(
+    r: &mut impl Read,
+    ws: &str,
+    conn_ids: &[&str],
+) -> Result<HashMap<String, ConnectionTenantFact>> {
+    if conn_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = r.db().dialect().text_array(conn_ids)?;
+    let rows = r.all(
+        Query::select()
+            .columns(["id", "tenant_kind", "tenant_name"])
+            .from("connections")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").in_subquery(ids)),
+        |row| {
+            let id: String = row.get(0)?;
+            let kind_raw: Option<String> = row.get(1)?;
+            let name_raw: Option<String> = row.get(2)?;
+            let kind = kind_raw.as_deref().and_then(parse_tenant_kind);
+            let name = if kind == Some(TenantKind::Personal) {
+                None
+            } else {
+                name_raw
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            Ok((id, ConnectionTenantFact { kind, name }))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
