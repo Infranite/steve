@@ -194,6 +194,7 @@ pub struct CurrentVersions {
     pub hub: String,
     pub web: String,
     pub build_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub build_channel: Option<String>,
 }
 
@@ -212,8 +213,8 @@ impl CurrentVersions {
         Self {
             hub,
             web,
-            build_commit: build_commit.filter(|s| !s.is_empty()).map(str::to_owned),
-            build_channel: build_channel.filter(|s| !s.is_empty()).map(str::to_owned),
+            build_commit: crate::normalize_build_value(build_commit).map(str::to_owned),
+            build_channel: crate::normalize_build_value(build_channel).map(str::to_owned),
         }
     }
 }

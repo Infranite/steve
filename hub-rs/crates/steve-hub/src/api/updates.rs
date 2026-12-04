@@ -349,8 +349,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             dev,
-            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": null, "build_channel": null})
+            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": null})
         );
+        assert!(!dev.as_object().unwrap().contains_key("build_channel"));
 
         let release = serde_json::to_value(CurrentVersions::from_build(
             "0.24.2".into(),
@@ -361,8 +362,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             release,
-            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": sha, "build_channel": null})
+            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": sha})
         );
+        assert!(!release.as_object().unwrap().contains_key("build_channel"));
 
         let pre_online = serde_json::to_value(CurrentVersions::from_build(
             "0.24.2".into(),
@@ -376,15 +378,29 @@ mod tests {
             json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": sha, "build_channel": "pre-online"})
         );
 
-        let empty = serde_json::to_value(CurrentVersions::from_build(
+        for (raw_commit, raw_channel) in [("", ""), ("   ", " \t\n ")] {
+            let blank = serde_json::to_value(CurrentVersions::from_build(
+                "0.24.2".into(),
+                "0.24.2".into(),
+                Some(raw_commit),
+                Some(raw_channel),
+            ))
+            .unwrap();
+            assert_eq!(blank["build_commit"], Value::Null);
+            assert!(!blank.as_object().unwrap().contains_key("build_channel"));
+        }
+
+        let trimmed = serde_json::to_value(CurrentVersions::from_build(
             "0.24.2".into(),
             "0.24.2".into(),
-            Some(""),
-            Some(""),
+            Some(&format!(" {sha} ")),
+            Some(" pre-online "),
         ))
         .unwrap();
-        assert_eq!(empty["build_commit"], Value::Null);
-        assert_eq!(empty["build_channel"], Value::Null);
+        assert_eq!(
+            trimmed,
+            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": sha, "build_channel": "pre-online"})
+        );
     }
 
     #[tokio::test]
@@ -397,7 +413,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_string_lossy().to_string();
         let cfg = Arc::new(
-            Config::from_vars(&|k: &str| match k {
+            Config::from_vars(|k: &str| match k {
                 "HOME" | "STEVE_HOME" => Some(home.clone()),
                 "STEVE_VERSION" => Some("0.24.2".into()),
                 "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
@@ -439,9 +455,15 @@ mod tests {
                 serde_json::to_value(&expected_commit).unwrap()
             );
             assert_eq!(
-                v["current"]["build_channel"],
-                serde_json::to_value(&expected_channel).unwrap()
+                v["current"].as_object().unwrap().get("build_channel"),
+                expected_channel.as_deref().map(|c| json!(c)).as_ref()
             );
+            if role == "member" {
+                assert!(v["backup"].is_null());
+                assert!(v["install"]["home"].is_null());
+                assert!(v["install"]["release"].is_null());
+                assert!(v["install"]["repo"].is_null());
+            }
         }
     }
 }

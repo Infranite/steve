@@ -186,8 +186,8 @@ async fn me_with_build(
 ) -> ApiResult {
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
-    let build_commit = build_commit.filter(|s| !s.is_empty()).map(str::to_owned);
-    let build_channel = build_channel.filter(|s| !s.is_empty()).map(str::to_owned);
+    let build_commit = crate::normalize_build_value(build_commit).map(str::to_owned);
+    let build_channel = crate::normalize_build_value(build_channel).map(str::to_owned);
     st.read(move |r| {
         let ws = super::workspaces_out(r.workspaces_of_user(&c.me)?);
         let person = r.member_identity(&c.ws, &c.me)?;
@@ -207,18 +207,23 @@ async fn me_with_build(
                 user.insert("subtitle".into(), json!(sub));
             }
         }
-        ok(json!({
+        let mut body = json!({
             "user": user,
             "person": person,
             "timezone": timezone,
             "version": version,
             "web_version": web_version,
             "build_commit": build_commit,
-            "build_channel": build_channel,
             "workspaces": objs(ws),
             "workspace": c.ws,
             "client": c.client
-        }))
+        });
+        if let Some(channel) = build_channel {
+            body.as_object_mut()
+                .expect("me response is a JSON object")
+                .insert("build_channel".into(), json!(channel));
+        }
+        ok(body)
     })
     .await
 }
@@ -307,7 +312,7 @@ struct Shell {
     web_version: String,
     #[serde(rename = "build_commit")]
     build_commit: Option<String>,
-    #[serde(rename = "build_channel")]
+    #[serde(rename = "build_channel", skip_serializing_if = "Option::is_none")]
     build_channel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<UpdateNotice>,
@@ -355,8 +360,8 @@ async fn shell_with_build(
     let update = update(&st, owner);
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
-    let build_commit = build_commit.filter(|s| !s.is_empty()).map(str::to_owned);
-    let build_channel = build_channel.filter(|s| !s.is_empty()).map(str::to_owned);
+    let build_commit = crate::normalize_build_value(build_commit).map(str::to_owned);
+    let build_channel = crate::normalize_build_value(build_channel).map(str::to_owned);
     let modules = st.optional_modules;
     let harness_names = st
         .cfg
@@ -2245,7 +2250,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_string_lossy().to_string();
         let cfg = Arc::new(
-            Config::from_vars(&|k: &str| match k {
+            Config::from_vars(|k: &str| match k {
                 "HOME" | "STEVE_HOME" => Some(home.clone()),
                 "STEVE_VERSION" => Some("0.24.2".into()),
                 "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
@@ -2291,18 +2296,22 @@ mod tests {
     #[tokio::test]
     async fn me_and_shell_expose_build_commit_and_channel() {
         let (_dir, st, cx) = test_app_state();
-        let sha = "afdc761960000000000000000000000000000000";
+        let sha_a = "afdc761960000000000000000000000000000000";
+        let sha_b = "b01dface70000000000000000000000000000000";
+        let expected_commit = serde_json::to_value(crate::build_commit()).unwrap();
+        let expected_channel = crate::build_channel();
 
         let me_default =
             resp_json(me(State(st.clone()), Extension(cx.clone())).await.unwrap()).await;
         assert_eq!(me_default["version"], "0.24.2");
+        assert_eq!(me_default["build_commit"], expected_commit);
         assert_eq!(
-            me_default["build_commit"],
-            serde_json::to_value(crate::build_commit()).unwrap()
-        );
-        assert_eq!(
-            me_default["build_channel"],
-            serde_json::to_value(crate::build_channel()).unwrap()
+            me_default
+                .as_object()
+                .unwrap()
+                .get("build_channel")
+                .and_then(Value::as_str),
+            expected_channel
         );
 
         let shell_default = resp_json(
@@ -2312,36 +2321,41 @@ mod tests {
         )
         .await;
         assert_eq!(shell_default["version"], "0.24.2");
+        assert_eq!(shell_default["build_commit"], expected_commit);
         assert_eq!(
-            shell_default["build_commit"],
-            serde_json::to_value(crate::build_commit()).unwrap()
-        );
-        assert_eq!(
-            shell_default["build_channel"],
-            serde_json::to_value(crate::build_channel()).unwrap()
+            shell_default
+                .as_object()
+                .unwrap()
+                .get("build_channel")
+                .and_then(Value::as_str),
+            expected_channel
         );
 
-        let cases = [
-            (None, None, Value::Null, Value::Null),
-            (Some(sha), None, json!(sha), Value::Null),
-            (
-                Some(sha),
-                Some("pre-online"),
-                json!(sha),
-                json!("pre-online"),
-            ),
-            (Some(""), Some(""), Value::Null, Value::Null),
-        ];
-        let mut etags = Vec::new();
-        for (commit_in, channel_in, commit_out, channel_out) in cases {
+        let etag_of = |resp: &axum::response::Response| {
+            resp.headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // Dev / empty / whitespace-only inputs serialize `build_commit: null`, omit `build_channel`,
+        // and produce an identical `/api/shell` ETag.
+        let mut dev_etags = Vec::new();
+        for (commit_in, channel_in) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("   "), Some(" \t ")),
+        ] {
             let me_v = resp_json(
                 me_with_build(st.clone(), cx.clone(), commit_in, channel_in)
                     .await
                     .unwrap(),
             )
             .await;
-            assert_eq!(me_v["build_commit"], commit_out);
-            assert_eq!(me_v["build_channel"], channel_out);
+            assert_eq!(me_v["build_commit"], Value::Null);
+            assert!(!me_v.as_object().unwrap().contains_key("build_channel"));
 
             let sh_resp = shell_with_build(
                 st.clone(),
@@ -2352,24 +2366,116 @@ mod tests {
             )
             .await
             .unwrap();
-            let etag = sh_resp
-                .headers()
-                .get(header::ETAG)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned();
-            if commit_in != Some("") {
-                etags.push(etag);
-            }
+            dev_etags.push(etag_of(&sh_resp));
             let sh_v = resp_json(sh_resp).await;
-            assert_eq!(sh_v["build_commit"], commit_out);
-            assert_eq!(sh_v["build_channel"], channel_out);
+            assert_eq!(sh_v["build_commit"], Value::Null);
+            assert!(!sh_v.as_object().unwrap().contains_key("build_channel"));
         }
+        assert_eq!(dev_etags[0], dev_etags[1]);
+        assert_eq!(dev_etags[0], dev_etags[2]);
 
-        assert_eq!(etags.len(), 3);
-        assert_ne!(etags[0], etags[1]);
-        assert_ne!(etags[1], etags[2]);
-        assert_ne!(etags[0], etags[2]);
+        // Official release: `build_commit` present, `build_channel` omitted, distinct ETag from dev.
+        let me_rel = resp_json(
+            me_with_build(st.clone(), cx.clone(), Some(sha_a), None)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(me_rel["build_commit"], json!(sha_a));
+        assert!(!me_rel.as_object().unwrap().contains_key("build_channel"));
+
+        let sh_rel_resp =
+            shell_with_build(st.clone(), cx.clone(), HeaderMap::new(), Some(sha_a), None)
+                .await
+                .unwrap();
+        let etag_rel = etag_of(&sh_rel_resp);
+        let sh_rel = resp_json(sh_rel_resp).await;
+        assert_eq!(sh_rel["build_commit"], json!(sha_a));
+        assert!(!sh_rel.as_object().unwrap().contains_key("build_channel"));
+        assert_ne!(etag_rel, dev_etags[0]);
+
+        // Pre-online with and without surrounding whitespace produces identical JSON and ETag.
+        let mut pre_a_etags = Vec::new();
+        for ch_in in ["pre-online", "  pre-online  "] {
+            let me_pre = resp_json(
+                me_with_build(st.clone(), cx.clone(), Some(sha_a), Some(ch_in))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(me_pre["build_commit"], json!(sha_a));
+            assert_eq!(me_pre["build_channel"], json!("pre-online"));
+
+            let sh_pre_resp = shell_with_build(
+                st.clone(),
+                cx.clone(),
+                HeaderMap::new(),
+                Some(sha_a),
+                Some(ch_in),
+            )
+            .await
+            .unwrap();
+            pre_a_etags.push(etag_of(&sh_pre_resp));
+            let sh_pre = resp_json(sh_pre_resp).await;
+            assert_eq!(sh_pre["build_commit"], json!(sha_a));
+            assert_eq!(sh_pre["build_channel"], json!("pre-online"));
+        }
+        assert_eq!(pre_a_etags[0], pre_a_etags[1]);
+        let etag_a = &pre_a_etags[0];
+        assert_ne!(etag_a, &etag_rel);
+        assert_ne!(etag_a, &dev_etags[0]);
+
+        // Switching commit SHA under the same pre-online channel changes ETag.
+        let sh_b_resp = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            HeaderMap::new(),
+            Some(sha_b),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        let etag_b = etag_of(&sh_b_resp);
+        let sh_b = resp_json(sh_b_resp).await;
+        assert_eq!(sh_b["build_commit"], json!(sha_b));
+        assert_eq!(sh_b["build_channel"], json!("pre-online"));
+        assert_ne!(etag_b, *etag_a);
+
+        // Conditional GET returns 304 for matching pre-online ETag and 200 after commit changes.
+        let mut if_none_match = HeaderMap::new();
+        if_none_match.insert(
+            header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(etag_a).unwrap(),
+        );
+        let resp_304 = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            if_none_match.clone(),
+            Some(sha_a),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(etag_of(&resp_304), *etag_a);
+        let body_304 = axum::body::to_bytes(resp_304.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body_304.is_empty());
+
+        let resp_200 = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            if_none_match,
+            Some(sha_b),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_eq!(etag_of(&resp_200), etag_b);
+        let sh_200 = resp_json(resp_200).await;
+        assert_eq!(sh_200["build_commit"], json!(sha_b));
+        assert_eq!(sh_200["build_channel"], json!("pre-online"));
     }
 }

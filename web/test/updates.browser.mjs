@@ -490,7 +490,8 @@ try {
   await phase("rolled_back")
   assert.equal(await page.locator("[data-upgrade-record-title]").innerText(), "升级到 0.12.0 失败，已恢复到 0.11.0")
 
-  // AboutVersions shows `0.24.2 (pre-online @ <sha>)` for pre-online builds and plain `0.24.2` for releases.
+  // AboutVersions shows `0.24.2 (pre-online @ <sha>)` for pre-online builds and plain `0.24.2` for releases,
+  // while the copy button copies the full version matching its `copyFull` tooltip.
   const preCommit = "afdc761960000000000000000000000000000000"
   state.check = null
   state.operation = null
@@ -501,9 +502,19 @@ try {
   await preBackend.waitFor()
   assert.equal((await preBackend.innerText()).trim(), "0.24.2 (pre-online @ afdc7619)")
   assert.equal(await preBackend.getAttribute("title"), `0.24.2 (pre-online @ ${preCommit})`)
+  await page.evaluate(() => {
+    window.__copied = []
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async text => { window.__copied.push(text) } },
+    })
+  })
+  await page.locator('[data-version-info] button[aria-label="复制后端版本"]').click()
+  await page.waitForFunction(() => window.__copied.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.__copied), [`0.24.2 (pre-online @ ${preCommit})`])
   assert.equal(await page.locator("[data-version-differ]").count(), 0)
 
-  state.current = { hub: "0.24.2", web: "0.24.2", build_commit: preCommit, build_channel: null }
+  state.current = { hub: "0.24.2", web: "0.24.2", build_commit: preCommit }
   await page.goto(base + `/test/fixtures/updates.html?web=0.24.2&hub=0.24.2&commit=${preCommit}`)
   await page.locator("[data-version-info]").waitFor()
   assert.equal(await page.locator('[data-version-info] [data-build-channel]').count(), 0)
@@ -511,6 +522,16 @@ try {
   assert.equal(await relValues.count(), 2)
   assert.equal((await relValues.nth(1).innerText()).trim(), "0.24.2")
   assert.equal(await relValues.nth(1).getAttribute("title"), "0.24.2")
+  await page.evaluate(() => {
+    window.__copied = []
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async text => { window.__copied.push(text) } },
+    })
+  })
+  await page.locator('[data-version-info] button[aria-label="复制后端版本"]').click()
+  await page.waitForFunction(() => window.__copied.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.__copied), ["0.24.2"])
 
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ passed: true, scenarios: ["source check only", "owner capability", "agent approve and reject", "ambiguous POST recovery", "restart disconnect", "reload without POST", "stable version key", "manual refresh preserves draft", "rollback and explicit retry", "ahead and unknown versions", "390px layout", "keychain capability reason", "drain and rollback health phases", "unrelated receipt cannot clear errors", "definite 4xx", "8s status timeout recovery", "same-version paired repair after old success", "stable repair intent", "repair refresh never POSTs", "later explicit repair gets fresh key", "local signing uses release packages and offline diagnostics", "read-back retries through restart and outage", "old page needs reload", "non-owner gets no paths", "per-install guides", "managed progress steps", "rollback backup and recovery", "committed failure keeps new database", "pre-switch failure untouched", "upgraded only after health and versions agree", "local: found by itself", "local: sidebar notice", "local: one click, no commands", "local: measured bytes and indeterminate signing", "local: last snapshot survives disconnect", "local: unknown totals", "local: drain blocker links and legacy counts", "local: progress across restart", "local: rolled back with backup", "local: committed failure", "local: refused before switch", "local: upgraded", "member: no check, no button", "member: no drain or error leak", "transient upstream 500 with collapsible details", "terminal deploy supersedes stale failure into history", "manifest error with collapsible details", "rolled-back card labels target and restored versions"], gets, writes: writes.length, approvals, rejections }))

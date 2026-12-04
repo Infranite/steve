@@ -23,8 +23,8 @@ function VersionValue({ v, label, build }: { v: string; label: string; build?: B
   if (!v) return <span className="type-callout text-muted-foreground">{t("pages:version.fetching")}</span>
   const r = readableVersion(v)
   const display = r.when ? undefined : formatBuildVersion(r.raw, build)
-  const copyValue = display ?? formatBuildVersion(r.raw, build)
   const titleValue = formatBuildVersionTitle(r.raw, build)
+  const copyValue = titleValue
   return <span className="flex min-w-0 items-center gap-1">
     <span className="type-callout tabular-nums text-muted-foreground" title={titleValue} data-version-value data-build-channel={isPreOnlineBuild(build) ? PRE_ONLINE_CHANNEL : undefined}>
       {r.when ? <>{r.when}<span className="mx-1.5 text-tertiary">·</span><span className="type-code">{formatBuildVersion(r.commit!, build)}</span></> : <span className="type-code">{display}</span>}
