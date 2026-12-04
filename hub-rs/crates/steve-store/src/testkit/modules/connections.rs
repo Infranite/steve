@@ -63,7 +63,7 @@ pub fn wrapped_key(store: &Store, key: &str) -> Result<Option<Vec<serde_json::Va
 pub fn bot_account(store: &Store, key: &str) -> Result<Option<Vec<serde_json::Value>>> {
     row(
         store,
-        "SELECT a.handle, a.kind, p.type, p.org_kind FROM accounts a JOIN parties p ON p.id = a.party_id WHERE a.id = ?",
+        "SELECT a.handle, a.kind, p.type, p.contact_kind, p.org_kind FROM accounts a JOIN parties p ON p.id = a.party_id WHERE a.id = ?",
         rusqlite::params![key],
     )
 }
@@ -79,7 +79,7 @@ pub fn connected_address(store: &Store, key: &str) -> Result<Option<Vec<serde_js
 pub fn claimed_account(store: &Store, key: &str) -> Result<Option<Vec<serde_json::Value>>> {
     row(
         store,
-        "SELECT a.handle, a.kind, p.org_kind FROM accounts a JOIN parties p ON p.id = a.party_id WHERE a.id = ?",
+        "SELECT a.handle, a.kind, p.contact_kind, p.org_kind FROM accounts a JOIN parties p ON p.id = a.party_id WHERE a.id = ?",
         rusqlite::params![key],
     )
 }

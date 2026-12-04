@@ -196,10 +196,6 @@ pub fn fields_shown<P: ConnectionProvider + ?Sized>(p: &P) -> Option<Vec<FieldOu
 pub enum Owner {
     /// The connecting user's “我” (OAuth user tokens, PATs, mailboxes).
     Me,
-    /// The workspace's own organization (app bots, GitHub Apps).
-    SelfOrg,
-    /// A team party.
-    Team(String),
     /// A bot party of its own, named after the account (an app bot is not a person).
     /// Its 负责人 is the person the provider names ([`AccountInfo::steward_hint`], source `sync`),
     /// else the connecting user (source `connect`).
@@ -670,6 +666,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         caps: &[super::integration::CapState],
     ) -> Option<Value> {
         let _ = (config, caps);
+        None
+    }
+
+    /// Structured tenant or installation target name owned by this connection itself
+    /// (for example, a GitHub App installation's `account_login`), never inherited from
+    /// another platform's organization party. Default: none.
+    fn integration_tenant(&self, config: &Value) -> Option<String> {
+        let _ = config;
         None
     }
 

@@ -684,6 +684,29 @@ impl CalendarRepo<'_, W<'_>> {
         Ok(())
     }
 
+    /// Restores a calendar's prior `(sync_state, sync_error)` only if it still holds the
+    /// `expected_error` written by an aborted sync round whose connection recovered concurrently.
+    pub fn restore_sync_state(
+        &mut self,
+        id: &str,
+        expected_error: &str,
+        prev_state: &str,
+        prev_error: Option<&str>,
+        now: i64,
+    ) -> Result<bool> {
+        let changed = self.0.exec(
+            Query::update()
+                .table(CALENDARS)
+                .value("sync_state", prev_state)
+                .value("sync_error", prev_error)
+                .value("updated", now)
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("sync_state").eq("error"))
+                .and_where(Expr::col("sync_error").eq(expected_error)),
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn set_settings(&mut self, id: &str, s: CalendarSettings<'_>, now: i64) -> Result<()> {
         self.0.exec(
             Query::update()

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use steve_calendar::profile::{Features, JsonSource, PROFILE, ProfileCall, SourceError};
-use steve_channels::ext::ConnectorTools;
+use steve_channels::ext::{ConnectorTools, ProfileCallError};
 use steve_modules::accounts::connections::ConnCx;
 
 /// [`ProfileCall`] over a channel side's connector.
@@ -20,6 +20,18 @@ impl ProfileSource {
     }
 }
 
+fn map_profile_err(err: ProfileCallError) -> SourceError {
+    match err {
+        ProfileCallError::MissingPermission { scope, message } => {
+            SourceError::MissingPermission { scope, message }
+        }
+        ProfileCallError::Auth(m) => SourceError::Auth(m),
+        ProfileCallError::Unsupported(_) => SourceError::Unsupported,
+        ProfileCallError::Invalid(m) => SourceError::Invalid(m),
+        ProfileCallError::Transient(m) => SourceError::Transient(m),
+    }
+}
+
 #[async_trait]
 impl ProfileCall for ProfileSource {
     fn adapter(&self) -> &str {
@@ -28,7 +40,7 @@ impl ProfileCall for ProfileSource {
 
     /// The connection's declared `calendar.v1`, when it offers reading through it.
     async fn declared(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
-        let manifest = self.0.catalog(cx).await.map_err(SourceError::Transient)?;
+        let manifest = self.0.catalog(cx).await.map_err(map_profile_err)?;
         Ok(manifest
             .and_then(|m| m.profiles.into_iter().find(|p| p.id == PROFILE))
             .filter(|p| p.caps.is_empty() || p.caps.iter().any(|c| c == "cal.read"))
@@ -39,6 +51,6 @@ impl ProfileCall for ProfileSource {
         self.0
             .profile_call(cx, PROFILE, method, args)
             .await
-            .map_err(SourceError::Transient)
+            .map_err(map_profile_err)
     }
 }

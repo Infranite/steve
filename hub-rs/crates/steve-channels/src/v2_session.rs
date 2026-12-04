@@ -158,6 +158,14 @@ pub const V2_RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// Per-RPC deadline for handshake, subscribe, ack, and history backfill calls.
 pub const V2_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Bounded per-call timeout for inline `channel.v2` inbound `get_space` metadata prefetches so a
+/// stalled remote gateway cannot stall a connection's serial event stream by multiples of `V2_CALL_TIMEOUT`.
+pub const V2_SPACE_PREFETCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Short negative/empty-name cooldown TTL keyed by `(connection_id, space_id)` after a failed,
+/// timed-out, mismatched, unsupported, or empty-name inbound `get_space` prefetch.
+pub const V2_SPACE_PREFETCH_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// Maximum messages requested per `list_history` page during bounded `StreamGap` backfill.
 pub const V2_GAP_BACKFILL_PAGE_LIMIT: u32 = 50;
 
@@ -1267,7 +1275,9 @@ async fn run_subscription_loop(
             let mut recoverable_failed = false;
             for env in batch.events {
                 let event_id = env.event_id.as_str().to_owned();
-                match inbound_v2::handle_envelope(ch, ws, bound, env).await {
+                match inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, cfg.call_timeout)
+                    .await
+                {
                     Ok(InboundV2Outcome::StreamGapRequested(gap)) => {
                         clear_connection_membership_verified(ch, connection_id);
                         gap_worker.enqueue(

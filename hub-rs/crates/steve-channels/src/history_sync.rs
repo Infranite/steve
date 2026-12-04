@@ -443,7 +443,7 @@ pub async fn backfill_single_space(
                 received_at,
                 payload: InboundEvent::MessageCreated(msg),
             };
-            match inbound_v2::handle_envelope(ch, ws, bound, env).await {
+            match inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, call_timeout).await {
                 Ok(InboundV2Outcome::StoredMessage {
                     space_id,
                     duplicate: false,
