@@ -939,6 +939,27 @@ async fn conversation_list_projects_structured_previews_for_system_and_unsupport
         row["last_preview"],
         json!({"kind": "unsupported", "category": "system", "platform_type": "system"})
     );
+    let search_hits = conversations::list_page(
+        h.env.store(),
+        WS,
+        &viewer,
+        &ListQuery {
+            q: Some("Feishu system".into()),
+            ..ListQuery::default()
+        },
+        h.ch.now(),
+    )
+    .expect("search list_page");
+    let search_row = search_hits
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .expect("legacy sys found via LIST_SEARCH_CTE");
+    assert_eq!(search_row["last_sender_name"], Value::Null);
+    assert_eq!(
+        search_row["last_preview"],
+        json!({"kind": "unsupported", "category": "system", "platform_type": "system"})
+    );
 
     // 2. Untitled SystemNotice emits structured `{kind: "system_notice"}` (no raw English fallback text).
     let untitled_sys = MessageContent::unsupported(UnsupportedBlock {

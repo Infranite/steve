@@ -10,7 +10,7 @@ import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import type { ChanMessage, ChanReaction } from "@/api/channels"
 import type { AttachmentRef } from "@/gen/channel-v2/AttachmentRef"
 import { useT } from "@/i18n"
-import { unsupportedCategoryLabel } from "@/thread/channel-record"
+import { isSystemNoticeRecord, unsupportedCategoryLabel } from "@/thread/channel-record"
 
 const CardMarkdown = lazy(() => import("@/channels/card-markdown"))
 import type { CardAttachment, CardBlock } from "@/api/channel-content"
@@ -199,7 +199,7 @@ export function ChannelMessageBody({ message: m, provider }: {
   if (m.purged || m.text === null) return <p className="type-body text-muted-foreground" data-message-purged>{t("channels:body.purged")}</p>
   if (m.status === "recalled" || m.deleted_at != null) return <p className="type-body text-muted-foreground" data-message-recalled>{t("channels:body.recalled")}</p>
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.sourceApp")
-  if (m.kind === "system_notice") {
+  if (isSystemNoticeRecord(m)) {
     const single = hasV2Blocks && m.content_v2!.blocks.length === 1 ? m.content_v2!.blocks[0] : null
     if (single?.type === "unsupported") {
       const label = single.unsupported.title?.trim() || unsupportedCategoryLabel(single.unsupported.category)
