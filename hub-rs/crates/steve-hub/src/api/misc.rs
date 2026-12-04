@@ -175,8 +175,19 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) use crate::js::num_value as js_num;
 
 pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
+    me_with_build(st, c, crate::build_commit(), crate::build_channel()).await
+}
+
+async fn me_with_build(
+    st: AppState,
+    c: Ctx,
+    build_commit: Option<&str>,
+    build_channel: Option<&str>,
+) -> ApiResult {
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
+    let build_commit = build_commit.filter(|s| !s.is_empty()).map(str::to_owned);
+    let build_channel = build_channel.filter(|s| !s.is_empty()).map(str::to_owned);
     st.read(move |r| {
         let ws = super::workspaces_out(r.workspaces_of_user(&c.me)?);
         let person = r.member_identity(&c.ws, &c.me)?;
@@ -196,7 +207,18 @@ pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> Api
                 user.insert("subtitle".into(), json!(sub));
             }
         }
-        ok(json!({ "user": user, "person": person, "timezone": timezone, "version": version, "web_version": web_version, "workspaces": objs(ws), "workspace": c.ws, "client": c.client }))
+        ok(json!({
+            "user": user,
+            "person": person,
+            "timezone": timezone,
+            "version": version,
+            "web_version": web_version,
+            "build_commit": build_commit,
+            "build_channel": build_channel,
+            "workspaces": objs(ws),
+            "workspace": c.ws,
+            "client": c.client
+        }))
     })
     .await
 }
@@ -283,6 +305,10 @@ struct Shell {
     version: String,
     #[serde(rename = "web_version")]
     web_version: String,
+    #[serde(rename = "build_commit")]
+    build_commit: Option<String>,
+    #[serde(rename = "build_channel")]
+    build_channel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<UpdateNotice>,
     owner: bool,
@@ -308,10 +334,29 @@ pub async fn shell(
     Extension(c): Extension<Ctx>,
     headers: HeaderMap,
 ) -> ApiResult {
+    shell_with_build(
+        st,
+        c,
+        headers,
+        crate::build_commit(),
+        crate::build_channel(),
+    )
+    .await
+}
+
+async fn shell_with_build(
+    st: AppState,
+    c: Ctx,
+    headers: HeaderMap,
+    build_commit: Option<&str>,
+    build_channel: Option<&str>,
+) -> ApiResult {
     let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
     let update = update(&st, owner);
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
+    let build_commit = build_commit.filter(|s| !s.is_empty()).map(str::to_owned);
+    let build_channel = build_channel.filter(|s| !s.is_empty()).map(str::to_owned);
     let modules = st.optional_modules;
     let harness_names = st
         .cfg
@@ -356,6 +401,8 @@ pub async fn shell(
             &Shell {
                 version,
                 web_version,
+                build_commit,
+                build_channel,
                 update,
                 owner,
                 me,
@@ -2184,4 +2231,145 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/system/outbox/revive", post(misc::system_outbox_revive))
         .route("/system/health", get(misc::system_health))
         .route("/system/web-perf", post(misc::system_web_perf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::config::Config;
+    use crate::wire::{core::CoreDomain, store::StoreBackend};
+    use std::sync::Arc;
+
+    fn test_app_state() -> (tempfile::TempDir, AppState, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().to_string();
+        let cfg = Arc::new(
+            Config::from_vars(&|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VERSION" => Some("0.24.2".into()),
+                "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_FORBID_REAL_HOSTS" => Some("1".into()),
+                "STEVE_NO_RESUME" => Some("1".into()),
+                "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let store = steve_store::Store::open(
+            dir.path().join("steve.sqlite3"),
+            steve_store::FnPublisher(|_| {}),
+        )
+        .unwrap();
+        store.ensure_workspace().unwrap();
+        let uid = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let domain = CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        let st = AppState::new(cfg, StoreBackend(store), domain, bus);
+        let cx = Ctx {
+            user: serde_json::from_value(json!({"id": uid, "role": "owner"})).unwrap(),
+            me: uid,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        (dir, st, cx)
+    }
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn me_and_shell_expose_build_commit_and_channel() {
+        let (_dir, st, cx) = test_app_state();
+        let sha = "afdc761960000000000000000000000000000000";
+
+        let me_default =
+            resp_json(me(State(st.clone()), Extension(cx.clone())).await.unwrap()).await;
+        assert_eq!(me_default["version"], "0.24.2");
+        assert_eq!(
+            me_default["build_commit"],
+            serde_json::to_value(crate::build_commit()).unwrap()
+        );
+        assert_eq!(
+            me_default["build_channel"],
+            serde_json::to_value(crate::build_channel()).unwrap()
+        );
+
+        let shell_default = resp_json(
+            shell(State(st.clone()), Extension(cx.clone()), HeaderMap::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(shell_default["version"], "0.24.2");
+        assert_eq!(
+            shell_default["build_commit"],
+            serde_json::to_value(crate::build_commit()).unwrap()
+        );
+        assert_eq!(
+            shell_default["build_channel"],
+            serde_json::to_value(crate::build_channel()).unwrap()
+        );
+
+        let cases = [
+            (None, None, Value::Null, Value::Null),
+            (Some(sha), None, json!(sha), Value::Null),
+            (
+                Some(sha),
+                Some("pre-online"),
+                json!(sha),
+                json!("pre-online"),
+            ),
+            (Some(""), Some(""), Value::Null, Value::Null),
+        ];
+        let mut etags = Vec::new();
+        for (commit_in, channel_in, commit_out, channel_out) in cases {
+            let me_v = resp_json(
+                me_with_build(st.clone(), cx.clone(), commit_in, channel_in)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(me_v["build_commit"], commit_out);
+            assert_eq!(me_v["build_channel"], channel_out);
+
+            let sh_resp = shell_with_build(
+                st.clone(),
+                cx.clone(),
+                HeaderMap::new(),
+                commit_in,
+                channel_in,
+            )
+            .await
+            .unwrap();
+            let etag = sh_resp
+                .headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            if commit_in != Some("") {
+                etags.push(etag);
+            }
+            let sh_v = resp_json(sh_resp).await;
+            assert_eq!(sh_v["build_commit"], commit_out);
+            assert_eq!(sh_v["build_channel"], channel_out);
+        }
+
+        assert_eq!(etags.len(), 3);
+        assert_ne!(etags[0], etags[1]);
+        assert_ne!(etags[1], etags[2]);
+        assert_ne!(etags[0], etags[2]);
+    }
 }

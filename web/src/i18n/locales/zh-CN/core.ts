@@ -368,6 +368,8 @@ export default {
     webUpdate: "前端有更新 · 查看",
     /* ST-21: this page's frontend and the Hub's backend, at a glance */
     versions: "客户端 {{web}} · 服务端 {{hub}}",
+    versionFrontend: "客户端 {{web}}",
+    versionBackend: "服务端 {{hub}}",
     versionUnknown: "…",
     hubUpdate: "新版本 {{version}} 可升级 · 查看",
     search: "搜索…",

@@ -55,3 +55,14 @@ pub use extension::{Assembly, Extension, run};
 pub fn build_identity() -> Option<(&'static str, &'static str)> {
     option_env!("STEVE_BUILD_VERSION").zip(option_env!("STEVE_BUILD_COMMIT"))
 }
+
+/// Compiled-in Git commit SHA from `build_identity()`, if this binary carries release identity.
+pub fn build_commit() -> Option<&'static str> {
+    build_identity().map(|(_, commit)| commit)
+}
+
+/// Optional compiled-in build channel (for example `pre-online`). Unset on official releases
+/// and default development builds; runtime environment cannot forge it.
+pub fn build_channel() -> Option<&'static str> {
+    option_env!("STEVE_BUILD_CHANNEL").filter(|s| !s.is_empty())
+}

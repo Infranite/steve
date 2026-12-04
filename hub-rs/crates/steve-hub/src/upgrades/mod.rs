@@ -193,6 +193,29 @@ pub struct BackupStatus {
 pub struct CurrentVersions {
     pub hub: String,
     pub web: String,
+    pub build_commit: Option<String>,
+    pub build_channel: Option<String>,
+}
+
+impl CurrentVersions {
+    /// Current Hub/Web versions paired with compile-time build identity metadata.
+    pub fn current(hub: String, web: String) -> Self {
+        Self::from_build(hub, web, crate::build_commit(), crate::build_channel())
+    }
+
+    pub(crate) fn from_build(
+        hub: String,
+        web: String,
+        build_commit: Option<&str>,
+        build_channel: Option<&str>,
+    ) -> Self {
+        Self {
+            hub,
+            web,
+            build_commit: build_commit.filter(|s| !s.is_empty()).map(str::to_owned),
+            build_channel: build_channel.filter(|s| !s.is_empty()).map(str::to_owned),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1016,10 +1039,7 @@ impl Updates {
             .then_some(CapabilityReasonCode::LegacyMacosService);
         Ok(UpdateStatus {
             repository: self.repository.clone(),
-            current: CurrentVersions {
-                hub: self.current_hub.clone(),
-                web: self.current_web.clone(),
-            },
+            current: CurrentVersions::current(self.current_hub.clone(), self.current_web.clone()),
             capability: Capability {
                 managed: self.managed,
                 can_execute: execution_reason.is_none(),

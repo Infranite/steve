@@ -1,4 +1,6 @@
 pub fn main() {
+    const MAX_BUILD_CHANNEL_LEN: usize = 32;
+
     println!("cargo:rerun-if-changed=../../build-identity.rs");
     println!(
         "cargo:rustc-env=STEVE_BUILD_TARGET={}",
@@ -26,5 +28,21 @@ pub fn main() {
             println!("cargo:rustc-env=STEVE_BUILD_COMMIT={commit}");
         }
         _ => panic!("set both STEVE_RELEASE_VERSION and STEVE_RELEASE_COMMIT"),
+    }
+    println!("cargo:rerun-if-env-changed=STEVE_BUILD_CHANNEL");
+    if let Ok(raw_channel) = std::env::var("STEVE_BUILD_CHANNEL") {
+        let channel = raw_channel.trim();
+        if !channel.is_empty() {
+            assert!(
+                channel.len() <= MAX_BUILD_CHANNEL_LEN
+                    && channel.as_bytes()[0].is_ascii_lowercase()
+                    && !channel.ends_with('-')
+                    && channel
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+                "build channel must be a lowercase ASCII slug (a-z, 0-9, '-', max {MAX_BUILD_CHANNEL_LEN} chars)"
+            );
+            println!("cargo:rustc-env=STEVE_BUILD_CHANNEL={channel}");
+        }
     }
 }

@@ -334,6 +334,116 @@ mod tests {
                 .contains("POST /api/test/hang/{id}")
         );
     }
+
+    #[test]
+    fn current_versions_from_build_serializes_commit_and_channel() {
+        use crate::upgrades::CurrentVersions;
+        let sha = "afdc761960000000000000000000000000000000";
+
+        let dev = serde_json::to_value(CurrentVersions::from_build(
+            "0.24.2".into(),
+            "0.24.2".into(),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            dev,
+            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": null, "build_channel": null})
+        );
+
+        let release = serde_json::to_value(CurrentVersions::from_build(
+            "0.24.2".into(),
+            "0.24.2".into(),
+            Some(sha),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            release,
+            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": sha, "build_channel": null})
+        );
+
+        let pre_online = serde_json::to_value(CurrentVersions::from_build(
+            "0.24.2".into(),
+            "0.24.2".into(),
+            Some(sha),
+            Some("pre-online"),
+        ))
+        .unwrap();
+        assert_eq!(
+            pre_online,
+            json!({"hub": "0.24.2", "web": "0.24.2", "build_commit": sha, "build_channel": "pre-online"})
+        );
+
+        let empty = serde_json::to_value(CurrentVersions::from_build(
+            "0.24.2".into(),
+            "0.24.2".into(),
+            Some(""),
+            Some(""),
+        ))
+        .unwrap();
+        assert_eq!(empty["build_commit"], Value::Null);
+        assert_eq!(empty["build_channel"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn status_exposes_current_build_metadata_for_owner_and_member() {
+        use crate::bus::Bus;
+        use crate::config::Config;
+        use crate::wire::{core::CoreDomain, store::StoreBackend};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().to_string();
+        let cfg = Arc::new(
+            Config::from_vars(&|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VERSION" => Some("0.24.2".into()),
+                "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_FORBID_REAL_HOSTS" => Some("1".into()),
+                "STEVE_NO_RESUME" => Some("1".into()),
+                "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let store = steve_store::Store::open(
+            dir.path().join("steve.sqlite3"),
+            steve_store::FnPublisher(|_| {}),
+        )
+        .unwrap();
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let domain = CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        let st = AppState::new(cfg, StoreBackend(store), domain, bus);
+
+        let expected_commit = crate::build_commit().map(str::to_owned);
+        let expected_channel = crate::build_channel().map(str::to_owned);
+
+        for (id, role) in [("o1", "owner"), ("m1", "member")] {
+            let cx = Ctx {
+                user: serde_json::from_value(json!({"id": id, "role": role})).unwrap(),
+                me: id.into(),
+                ws: "default".into(),
+                client: None,
+            };
+            let Json(s) = status(State(st.clone()), Extension(cx)).await.unwrap();
+            assert_eq!(s.current.build_commit, expected_commit);
+            assert_eq!(s.current.build_channel, expected_channel);
+            let v = serde_json::to_value(&s).unwrap();
+            assert_eq!(
+                v["current"]["build_commit"],
+                serde_json::to_value(&expected_commit).unwrap()
+            );
+            assert_eq!(
+                v["current"]["build_channel"],
+                serde_json::to_value(&expected_channel).unwrap()
+            );
+        }
+    }
 }
 
 /// Routes mounted behind the shared API login and body-limit layers.
