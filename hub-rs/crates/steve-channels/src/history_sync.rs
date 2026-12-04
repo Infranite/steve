@@ -268,11 +268,11 @@ fn duration_to_ms(d: Duration) -> i64 {
 
 /// Fetches bounded history pages for one `space_ext_id` in `[from_ms, to_ms)` using `order`
 /// (`Asc` or `Desc`) and ingests every message via [`inbound_v2::handle_envelope`] with
-/// `is_backfill = true`. When `order == HistoryOrder::Desc` and `stop_on_local_overlap_at_or_before`
-/// is `Some(boundary_ms)`, encountering a local duplicate message whose timestamp is
-/// `<= boundary_ms` finishes scanning the current page (preserving equal-millisecond siblings)
-/// and stops pagination cleanly with [`SpaceBackfillStatus::Ok`], ignoring newer post-recovery
-/// duplicates sitting in front of an earlier gap.
+/// `is_backfill = true`. Existing local messages are skipped idempotently via `external_id` and
+/// never terminate pagination early; when `order == HistoryOrder::Desc`, pagination stops once a
+/// page's oldest message timestamp is strictly earlier than `from_ms` (i.e. older than
+/// `max(last_reconciled_at - OVERLAP, now - LOOKBACK)`), when `next_page_token` is exhausted, or
+/// when `max_pages` is reached.
 #[allow(clippy::too_many_arguments)]
 pub async fn backfill_single_space(
     ch: &Channels,
@@ -283,7 +283,6 @@ pub async fn backfill_single_space(
     from_ms: i64,
     to_ms: i64,
     order: HistoryOrder,
-    stop_on_local_overlap_at_or_before: Option<i64>,
     page_limit: u32,
     max_pages: usize,
     call_timeout: Duration,
@@ -360,7 +359,7 @@ pub async fn backfill_single_space(
         };
         pages_fetched = pages_fetched.saturating_add(1);
 
-        let mut hit_local_overlap = false;
+        let mut page_oldest_ms: Option<i64> = None;
         let received_at = TimestampMs::new(ch.now());
         for (idx, mut msg) in page.messages.into_iter().enumerate() {
             if cancel.is_cancelled() {
@@ -378,10 +377,15 @@ pub async fn backfill_single_space(
                 );
                 continue;
             }
+            let occurred_at = msg.created_at;
+            let occurred_ms = occurred_at.as_i64();
+            page_oldest_ms = Some(page_oldest_ms.map_or(occurred_ms, |prev| prev.min(occurred_ms)));
+            if order == HistoryOrder::Desc && occurred_ms < from_ms {
+                continue;
+            }
             // Mark every recovered message as backfill so inbound_v2/inbound never re-triggers
             // automation, rules, starred alerts, or LLM triage.
             msg.is_backfill = true;
-            let occurred_at = msg.created_at;
             let eid = msg
                 .locator
                 .platform_id
@@ -411,13 +415,8 @@ pub async fn backfill_single_space(
                 Ok(InboundV2Outcome::StoredMessage {
                     duplicate: true, ..
                 }) => {
+                    // Existing messages skip idempotently and never stop descending pagination.
                     duplicates = duplicates.saturating_add(1);
-                    if order == HistoryOrder::Desc
-                        && stop_on_local_overlap_at_or_before
-                            .is_some_and(|boundary_ms| occurred_at.as_i64() <= boundary_ms)
-                    {
-                        hit_local_overlap = true;
-                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -435,7 +434,9 @@ pub async fn backfill_single_space(
                 }
             }
         }
-        if status == SpaceBackfillStatus::Cancelled || hit_local_overlap {
+        let passed_floor =
+            order == HistoryOrder::Desc && page_oldest_ms.is_some_and(|oldest| oldest < from_ms);
+        if status == SpaceBackfillStatus::Cancelled || passed_floor {
             break;
         }
 
@@ -681,7 +682,6 @@ pub async fn sync_space_if_stale_with_config(
             generation: u64,
             from_ms: i64,
             to_ms: i64,
-            stop_at_or_before: Option<i64>,
             tx: watch::Sender<Option<SingleSpaceBackfill>>,
             rx: watch::Receiver<Option<SingleSpaceBackfill>>,
             notify_state: Arc<AtomicU8>,
@@ -717,11 +717,11 @@ pub async fn sync_space_if_stale_with_config(
             LaunchPlan::Early(SpaceSyncOutcome::Fresh, "fresh")
         } else {
             let floor = now_ms.saturating_sub(cfg.max_lookback_ms).max(0);
-            let (from_ms, stop_at_or_before) = match effective_reconciled_at {
-                Some(r) if r <= now_ms => (r.saturating_sub(cfg.overlap_ms).max(floor), Some(r)),
-                // Unreconciled space (or backward clock skew): walk backwards across the full
-                // lookback ceiling without stopping on post-recovery live duplicates ahead of a hole.
-                _ => (floor, None),
+            let from_ms = match effective_reconciled_at {
+                Some(r) if r <= now_ms => r.saturating_sub(cfg.overlap_ms).max(floor),
+                // Unreconciled space (or backward clock skew): walk back to the full LOOKBACK
+                // ceiling without letting recent live duplicates mask older gaps.
+                _ => floor,
             };
             let to_ms = now_ms;
             if to_ms <= from_ms {
@@ -739,7 +739,6 @@ pub async fn sync_space_if_stale_with_config(
                     generation,
                     from_ms,
                     to_ms,
-                    stop_at_or_before,
                     tx,
                     rx,
                     notify_state,
@@ -783,7 +782,6 @@ pub async fn sync_space_if_stale_with_config(
             generation,
             from_ms,
             to_ms,
-            stop_at_or_before,
             tx,
             mut rx,
             notify_state,
@@ -834,7 +832,6 @@ pub async fn sync_space_if_stale_with_config(
                         from_ms,
                         to_ms,
                         HistoryOrder::Desc,
-                        stop_at_or_before,
                         cfg.page_limit,
                         cfg.max_pages,
                         cfg.call_timeout,
@@ -1198,7 +1195,6 @@ pub async fn backfill_connection(
                     req.from_ms,
                     req.to_ms,
                     HistoryOrder::Asc,
-                    None,
                     BACKFILL_PAGE_LIMIT,
                     max_pages,
                     BACKFILL_CALL_TIMEOUT,

@@ -9,7 +9,7 @@
 #[path = "support/digest_env.rs"]
 mod digest_env;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,6 +88,7 @@ type RecordedHistoryCall = (String, i64, i64, HistoryOrder, Option<String>);
 struct HistoryTestDriver {
     inner: Arc<FakeChannelDriver>,
     custom_history: Mutex<HashMap<String, Vec<MessageCreatedEvent>>>,
+    unfiltered_spaces: Mutex<HashSet<String>>,
     fail_spaces: Mutex<HashMap<String, ChannelError>>,
     subscribe_errors: Mutex<VecDeque<ChannelError>>,
     history_calls: Mutex<Vec<RecordedHistoryCall>>,
@@ -100,6 +101,7 @@ impl HistoryTestDriver {
         Self {
             inner: Arc::new(FakeChannelDriver::new(profile)),
             custom_history: Mutex::new(HashMap::new()),
+            unfiltered_spaces: Mutex::new(HashSet::new()),
             fail_spaces: Mutex::new(HashMap::new()),
             subscribe_errors: Mutex::new(VecDeque::new()),
             history_calls: Mutex::new(Vec::new()),
@@ -113,6 +115,15 @@ impl HistoryTestDriver {
             .lock()
             .unwrap()
             .insert(space_ext_id.to_owned(), msgs);
+    }
+
+    fn set_ignore_from_ms(&self, space_ext_id: &str, ignore: bool) {
+        let mut guard = self.unfiltered_spaces.lock().unwrap();
+        if ignore {
+            guard.insert(space_ext_id.to_owned());
+        } else {
+            guard.remove(space_ext_id);
+        }
     }
 
     fn fail_space_history(&self, space_ext_id: &str, err: ChannelError) {
@@ -256,12 +267,19 @@ impl ChannelDriver for HistoryTestDriver {
         if let Some(err) = fail_err {
             return Err(err);
         }
+        let ignore_from = self
+            .unfiltered_spaces
+            .lock()
+            .unwrap()
+            .contains(req.space_id.as_str());
         let custom_page = {
             let custom = self.custom_history.lock().unwrap();
             custom.get(req.space_id.as_str()).map(|all| {
                 let mut filtered: Vec<MessageCreatedEvent> = all
                     .iter()
-                    .filter(|m| m.created_at >= req.from_ms && m.created_at < req.to_ms)
+                    .filter(|m| {
+                        (ignore_from || m.created_at >= req.from_ms) && m.created_at < req.to_ms
+                    })
                     .cloned()
                     .collect();
                 filtered.sort_by_key(|m| m.created_at);
@@ -1606,7 +1624,7 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
             oc_ext,
             &format!("om_pre_{i:02}"),
             &format!("before T0 #{i}"),
-            now - 3 * 60 * 60_000 + (i as i64) * 60_000,
+            now - 4 * 60 * 60_000 + (i as i64) * 60_000,
         );
         oc_remote.push(msg.clone());
         ingest_live(msg).await;
@@ -1616,7 +1634,7 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
             oc_ext,
             &format!("om_gap_{i:02}"),
             &format!("hole T0..T2 #{i}"),
-            now - 2 * 60 * 60_000 + (i as i64) * 2 * 60_000,
+            now - 160 * 60_000 + (i as i64) * 4 * 60_000,
         ));
     }
     for i in 0..55usize {
@@ -1780,11 +1798,21 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
     assert_eq!(h.core.calls().len(), core_dm_before);
 
     // Subcase C: already-reconciled space (`r_prev = now`) suffers a silent hole in `(r_prev, T2)`
-    // followed by 5 post-T2 live messages. Walking Desc with a multi-page lookback window skips
-    // past the > r_prev live duplicates, recovers the 10 missed messages, then stops on the first
-    // local overlap <= r_prev (Page 1 of 3) without fetching older pages.
+    // AND has a late message (`om_overlap_late`) inside `[r_prev - OVERLAP, r_prev]` behind an
+    // entire page of pre-existing local live duplicates (`ts <= r_prev`), while post-T2 live
+    // messages (`t_later - 30s..`) already exist locally. Even with an unfiltered provider that
+    // keeps paging past `from_ms`, descending pagination must NOT stop on duplicate message IDs
+    // on Page 1; it walks Page 2, recovers `om_overlap_late`, stops once `page_oldest_ms < from_ms`,
+    // and never fetches Page 3.
     let t_later = h.env.clock.advance(9 * 60_000);
     assert_eq!(t_later, now + 10 * 60_000);
+    drv.set_ignore_from_ms(oc_ext, true);
+    oc_remote.push(make_remote_msg(
+        oc_ext,
+        "om_overlap_late",
+        "skewed late inside overlap",
+        now - 208_000,
+    ));
     for i in 0..10usize {
         oc_remote.push(make_remote_msg(
             oc_ext,
@@ -1806,7 +1834,7 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
     drv.set_space_history(oc_ext, oc_remote);
 
     let cfg = SpaceHistorySyncConfig {
-        overlap_ms: 4 * 60 * 60_000,
+        overlap_ms: 4 * 60_000,
         ..SpaceHistorySyncConfig::default()
     };
     let out_overlap =
@@ -1815,19 +1843,27 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
     assert_eq!(
         out_overlap,
         SpaceSyncOutcome::Synced {
-            recovered: 10,
-            duplicates: 40,
+            recovered: 11,
+            duplicates: 48,
             status: SpaceBackfillStatus::Ok,
         }
     );
     let oc_calls_after = drv.history_calls_for(oc_ext);
     assert_eq!(
         oc_calls_after.len(),
-        3,
-        "must issue 1 Desc page and stop early on <= r_prev overlap: {oc_calls_after:?}"
+        4,
+        "must walk past duplicate Page 1 to recover Page 2 overlap msg, then stop at floor < from_ms before Page 3: {oc_calls_after:?}"
     );
     assert_eq!(oc_calls_after[2].2, HistoryOrder::Desc);
-    assert_eq!(count_messages_in_space(h.env.store(), "spc_gap_oc"), 105);
+    assert_eq!(oc_calls_after[3].2, HistoryOrder::Desc);
+    assert_eq!(oc_calls_after[3].3.as_deref(), Some("off:50"));
+    let oc_msgs_final = all_messages_in_space(h.env.store(), "spc_gap_oc");
+    assert_eq!(oc_msgs_final.len(), 106);
+    let overlap_msg = oc_msgs_final
+        .iter()
+        .find(|m| m.text.as_deref() == Some("skewed late inside overlap"))
+        .expect("overlap message behind local live duplicates must be recovered");
+    assert!(overlap_msg.history.is_some());
     assert_eq!(
         h.env
             .store()

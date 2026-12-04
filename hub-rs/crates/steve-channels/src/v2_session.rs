@@ -1430,7 +1430,6 @@ async fn backfill_gap_with_source(
             gap.from_ms.as_i64(),
             gap.to_ms.as_i64(),
             steve_channel_api::HistoryOrder::Asc,
-            None,
             cfg.gap_page_limit,
             cfg.gap_max_pages,
             cfg.call_timeout,
