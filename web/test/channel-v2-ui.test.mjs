@@ -523,3 +523,42 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   assert.match(recalledLegacySys, /data-message-recalled/)
   assert.doesNotMatch(recalledLegacySys, /data-message-system-notice/)
 })
+
+test("ReactionPills counts unnamed reactors separately and deduplicates duplicate entries per actor", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_rx_unnamed",
+        text: "Ack",
+        status: "received",
+        purged: null,
+        reactions: [
+          {
+            actor: { name: "Alice", party_id: "p_a", account_id: "acc_a" },
+            emoji: "👌",
+            emoji_ref: { kind: "unicode", glyph: "👌" },
+            origin: "manual",
+            at: 100,
+          },
+          {
+            actor: { name: "", party_id: null, account_id: "acc_b" },
+            emoji: "👌",
+            emoji_ref: { kind: "unicode", glyph: "👌" },
+            origin: "unknown",
+            at: 101,
+          },
+          {
+            actor: { name: "", party_id: null, account_id: "acc_b" },
+            emoji: "👌",
+            emoji_ref: { kind: "unicode", glyph: "👌" },
+            origin: "unknown",
+            at: 102,
+          },
+        ],
+      },
+    }),
+  )
+  assert.match(html, /data-reaction-label="👌"/)
+  assert.match(html, />2</)
+  assert.doesNotMatch(html, />3</)
+})

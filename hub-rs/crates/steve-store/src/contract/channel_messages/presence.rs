@@ -13,6 +13,10 @@ const MINE: &str = "WITH RECURSIVE mine(id) AS (
            JOIN accounts a ON a.id = c.account_id
            JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
         WHERE s.id = ?2
+       UNION SELECT a.party_id FROM space_identities si JOIN connections c ON c.id = si.connection_id
+           JOIN accounts a ON a.id = c.account_id
+           JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
+        WHERE si.space_id = ?2
        UNION SELECT p.id FROM parties p JOIN mine ON p.merged_into = mine.id
         WHERE p.merged_into IS NOT NULL
      ), my_accounts(id) AS MATERIALIZED (

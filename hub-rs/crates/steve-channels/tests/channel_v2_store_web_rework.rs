@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use steve_channel_api::{
     ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardHeader,
     CardTone, ContentBlock, EmojiRef, EventId, InboundEnvelope, InboundEvent, MediaKind,
-    MessageContent, MessageCreatedEvent, MessageLocator, PrincipalRef, ReactionChangedEvent,
-    ReactionOp, SemanticCard, TimestampMs,
+    MessageContent, MessageCreatedEvent, MessageLocator, MessageReactionSummary, PrincipalId,
+    PrincipalRef, ReactionChangedEvent, ReactionOp, SemanticCard, TimestampMs,
 };
 use steve_channels::channel::{HandleRef, InboundMessage, MessageRef};
 use steve_channels::drivers::BoundDriver;
@@ -1135,4 +1135,209 @@ async fn conversation_list_projects_structured_previews_for_system_and_unsupport
     assert_eq!(row["last_text"], "正常文本消息");
     assert_eq!(row["last_sender_name"], "李雷");
     assert!(row.get("last_preview").is_none(), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_reactions_persist_and_monotonic_upsert_prevents_resurrection() {
+    use steve_store::channel_message_repo::v2::{self as cm_v2, UpsertReactionV2};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let loc = MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450235637");
+
+    // 1. Fresh `MessageCreated` carrying `reactions` persists immediately (`count = 1`, 👌).
+    let fresh = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_fresh",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("fresh history message");
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id,
+        duplicate: false,
+    } = fresh
+    else {
+        panic!("expected fresh StoredMessage, got {fresh:?}");
+    };
+    let got1 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got1.reactions.len(), 1);
+    assert_eq!(got1.reactions[0].emoji, "👍");
+
+    // 2. Duplicate re-read (`list_history`) carrying an extra reactor (`u_carol`) ALSO persists.
+    let dup = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_dup",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 2,
+                    reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("duplicate history message");
+    assert!(matches!(
+        dup,
+        InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let got2 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got2.reactions.len(), 2);
+
+    // 3. Live removal at `now + 200` sets `removed = 1`; older history snapshot (`now`) MUST NOT resurrect it.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rx_rem_bob",
+            now + 200,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc.clone(),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👍"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("remove reaction");
+
+    let stale_resync = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_stale",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 2,
+                    reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("stale history resync");
+    assert!(matches!(
+        stale_resync,
+        InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let got3 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        got3.reactions.len(),
+        1,
+        "stale history snapshot must not resurrect removed reaction"
+    );
+
+    // 4. Orphan `upsert_v2_reaction(message_id: None)` at newer timestamp must preserve non-null `message_id`.
+    let carol_acc = got3.reactions[0].actor.account_id.clone().unwrap();
+    h.env
+        .store()
+        .write(|w| {
+            cm_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws: WS,
+                    conn: &h.con,
+                    space_ext_id: DEFAULT_GROUP_SPACE,
+                    message_ext_id: "",
+                    message_source_id: "7715418368450235637",
+                    message_id: None,
+                    actor_account_id: &carol_acc,
+                    emoji: &EmojiRef::unicode("👍"),
+                    origin: "manual",
+                    removed: false,
+                    at: now + 500,
+                    time_source: "provider",
+                    revision: None,
+                },
+            )
+        })
+        .expect("coalesce message_id");
+    let got4 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got4.reactions.len(), 1);
+
+    // 5. `resolve_locator` resolves `source_id`-only locator via `external_id` fallback on another conn.
+    let resolved_other_conn = h
+        .env
+        .store()
+        .read(|r| cm_v2::resolve_locator(r, "con_other", &space_id, &loc))
+        .expect("resolve_locator");
+    assert_eq!(resolved_other_conn.as_deref(), Some(message_id.as_str()));
 }

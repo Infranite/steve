@@ -173,11 +173,15 @@ pub fn resolve_locator(
     {
         return Ok(Some(id));
     }
-    if let Some(sid) = locator.source_id.as_ref()
-        && let Some(found) = super::ingress::by_source(r, conn, sid.as_str())?
-        && found.space_id == space_id
-    {
-        return Ok(Some(found.id));
+    if let Some(sid) = locator.source_id.as_ref() {
+        if let Some(found) = super::ingress::by_source(r, conn, sid.as_str())?
+            && found.space_id == space_id
+        {
+            return Ok(Some(found.id));
+        }
+        if let Some(id) = super::ingress::by_external(r, space_id, sid.as_str())? {
+            return Ok(Some(id));
+        }
     }
     Ok(None)
 }
@@ -435,66 +439,70 @@ pub fn apply_delete(
 }
 
 /// Stores a `channel.v2` reaction (or removal tombstone) with structured `emoji_json` alongside
-/// the canonical deduplication `emoji` key.
+/// the canonical deduplication `emoji` key, preserving monotonic producer ordering matching
+/// [`super::incoming_reactions::upsert`].
 pub fn upsert_v2_reaction(w: &mut W<'_>, r: &UpsertReactionV2<'_>) -> Result<()> {
     let emoji_key = emoji_storage_key(r.emoji);
     let emoji_json = serde_json::to_string(r.emoji)?;
-    w.exec(
-        Query::insert()
-            .into_table("chan_message_reactions")
-            .columns([
-                "workspace_id",
-                "connection_id",
-                "space_external_id",
-                "message_external_id",
-                "message_source_id",
-                "message_id",
-                "actor_account_id",
-                "emoji",
-                "emoji_json",
-                "origin",
-                "removed",
-                "action_at",
-                "time_source",
-                "source_revision",
-            ])
-            .values_panic([
-                r.ws.into(),
-                r.conn.into(),
-                r.space_ext_id.into(),
-                r.message_ext_id.into(),
-                r.message_source_id.into(),
-                r.message_id.into(),
-                r.actor_account_id.into(),
-                emoji_key.into(),
-                emoji_json.into(),
-                r.origin.into(),
-                i64::from(r.removed).into(),
-                r.at.into(),
-                r.time_source.into(),
-                r.revision.into(),
-            ])
-            .on_conflict(
-                OnConflict::columns([
-                    "workspace_id",
-                    "connection_id",
-                    "space_external_id",
-                    "message_external_id",
-                    "message_source_id",
-                    "actor_account_id",
-                    "emoji",
-                ])
-                .update_columns([
-                    "message_id",
-                    "emoji_json",
-                    "origin",
-                    "removed",
-                    "action_at",
-                    "time_source",
-                    "source_revision",
-                ])
-                .to_owned(),
-            ),
+    w.db.exec(
+        "INSERT INTO chan_message_reactions (
+            workspace_id, connection_id, space_external_id, message_external_id,
+            message_source_id, message_id, actor_account_id, emoji, emoji_json,
+            origin, removed, action_at, time_source, source_revision
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT (
+            workspace_id, connection_id, space_external_id, message_external_id,
+            message_source_id, actor_account_id, emoji
+         )
+         DO UPDATE SET
+            message_id = coalesce(excluded.message_id, chan_message_reactions.message_id),
+            emoji_json = excluded.emoji_json,
+            origin = excluded.origin,
+            removed = excluded.removed,
+            action_at = excluded.action_at,
+            time_source = excluded.time_source,
+            source_revision = excluded.source_revision
+         WHERE (
+                excluded.source_revision IS NOT NULL
+                AND (
+                    chan_message_reactions.source_revision IS NULL
+                    OR excluded.source_revision > chan_message_reactions.source_revision
+                )
+            )
+            OR (
+                excluded.source_revision IS NULL
+                AND chan_message_reactions.source_revision IS NULL
+                AND (
+                    excluded.action_at > chan_message_reactions.action_at
+                    OR (
+                        excluded.action_at = chan_message_reactions.action_at
+                        AND (
+                            excluded.removed > chan_message_reactions.removed
+                            OR (
+                                excluded.removed = chan_message_reactions.removed
+                                AND excluded.origin NOT IN ('manual', 'unknown')
+                            )
+                        )
+                    )
+                )
+            )",
+        &Values(vec![
+            r.ws.into(),
+            r.conn.into(),
+            r.space_ext_id.into(),
+            r.message_ext_id.into(),
+            r.message_source_id.into(),
+            r.message_id.into(),
+            r.actor_account_id.into(),
+            emoji_key.into(),
+            emoji_json.into(),
+            r.origin.into(),
+            i64::from(r.removed).into(),
+            r.at.into(),
+            r.time_source.into(),
+            r.revision.into(),
+        ]),
     )?;
     Ok(())
 }
