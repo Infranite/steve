@@ -538,8 +538,9 @@ async fn feishu_app_credential_and_user_oauth_with_single_use_refresh() {
         vec![
             json!(ids::APP_ID),
             json!("app_bot"),
-            json!("org"),
-            json!("self")
+            json!("contact"),
+            json!("bot"),
+            Value::Null
         ]
     );
     let c = conn_of(&h, &acc);
@@ -728,7 +729,8 @@ async fn github_app_installation_tokens_are_minted_and_cached() {
         vec![
             json!(format!("{}[bot]", defaults::APP_SLUG)),
             json!("app_bot"),
-            json!("self")
+            json!("bot"),
+            Value::Null
         ]
     );
     let c = conn_of(&h, &done.account_id);
@@ -805,7 +807,7 @@ impl ConnectionUsage for Uses {
 async fn credential_health_backoff_caps_pause_and_disconnect() {
     let mut info = AccountInfo::new("cli_fake", "Fake Bot");
     info.kind = "app_bot".into();
-    info.owner = steve_modules::accounts::connections::Owner::SelfOrg;
+    info.owner = steve_modules::accounts::connections::Owner::Bot;
     info.extra_handles = vec!["ou_fakebot".into()];
     let fp = Arc::new(FakeProvider::credential(info));
     let env_h = setup(vec![fp.clone() as Arc<dyn ConnectionProvider>]);
