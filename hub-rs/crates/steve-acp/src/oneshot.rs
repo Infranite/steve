@@ -21,7 +21,7 @@ use crate::normalize::{Fact, Normalizer};
 use crate::permission;
 use crate::rpc::{Conn, Incoming, RpcError, Spawn};
 use crate::session::{self, OpenConfig, Reports};
-use crate::usage::{POLL_INTERVAL, SETTLE_WAIT, Sampler};
+use crate::usage::{POLL_INTERVAL, Sampler};
 use serde_json::{Value, json};
 
 use steve_node_api::{
@@ -608,7 +608,9 @@ pub async fn run_cancellable(
             .unwrap_or_default();
         out.events(norm.finish(), on_event, true, req.emit_thoughts);
         out.events(
-            sampler.finish(native, SETTLE_WAIT).await,
+            sampler
+                .finish_oneshot(native, req.tools_off, result.is_ok())
+                .await,
             on_event,
             true,
             false,
