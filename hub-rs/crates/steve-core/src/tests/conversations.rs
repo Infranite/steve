@@ -918,3 +918,59 @@ async fn guest_route_and_researcher_failures_omit_owner_config_details() {
     );
     assert!(!ms[3].text.contains("本机 Node"), "{}", ms[3].text);
 }
+
+#[tokio::test]
+async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_research() {
+    use crate::testkit::{FakeResearch, Step};
+
+    let k = Kit::new();
+    let host = Arc::new(Host::default());
+    assert!(k.core.set_conv_host(host.clone()));
+    let res = FakeResearch::new(vec![Step::Text("今天 14:00 有评审会")]);
+    assert!(k.core.set_researcher(res.clone()));
+
+    // Even when `owner_only == false` (e.g. unverified v2 DM or shared internal chat), an owner
+    // `/a` lookup/calendar query with `research: true, hands_on: true` must use research instead
+    // of the tool-less guest answer path.
+    let conv = Conv {
+        space: SPACE.into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: true,
+        hands_on: true,
+    };
+    let m1 = turn(&k, "看下我今天的日程", conv.clone());
+    let ms = settle(&k, SPACE, 2).await;
+    assert_eq!(ms[1].meta["origin"], json!(m1));
+    assert_eq!(
+        ms[1].meta["research_result"],
+        json!("今天 14:00 有评审会"),
+        "{:?}",
+        ms[1].meta
+    );
+    assert!(
+        host.answered.lock().unwrap().is_empty(),
+        "calendar lookup should run research rather than tool-less answer: {:?}",
+        host.answered.lock().unwrap()
+    );
+
+    // Non-pure-question phrasing routed through the gateway model that asks about calendar still
+    // upgrades from `"answer"` to `"research"`.
+    router(
+        &k,
+        Arc::new(Mutex::new(vec![])),
+        |_| json!({"kind": "answer", "confidence": 0.9, "signals": ["question"], "title": "看日程", "goal": "", "bot": "steve"}),
+    );
+    *res.script.lock().unwrap() = vec![Step::Text("今天只有一场会")];
+    let m2 = turn(&k, "帮我看下今天的日程", conv.clone());
+    let ms = settle(&k, SPACE, 4).await;
+    assert_eq!(ms[3].meta["origin"], json!(m2));
+    assert_eq!(ms[3].meta["research_result"], json!("今天只有一场会"));
+
+    // Machine-tool requests still preflight deterministically to `needs_tools` (no research probe).
+    turn(&k, "看下我现在磁盘情况", conv);
+    let ms = settle(&k, SPACE, 6).await;
+    assert_eq!(ms[5].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
+    assert_eq!(ms[5].meta["error"], json!(true));
+}

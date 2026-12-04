@@ -1140,9 +1140,15 @@ impl Core {
         if guest {
             d = decide::for_guest(d, &r, conv.research, conv.items);
         }
-        // Obvious greetings stay a single lightweight answer; owner-only chat questions use research.
+        // Obvious greetings stay a single lightweight answer; owner-only chat questions and
+        // owner `/a` lookup or calendar queries (that do not need machine tools) use research.
         if det_guard != Some("obvious") {
-            d = decide::for_owner(d, conv.owner_only && conv.research);
+            let owner_research = conv.research
+                && (conv.owner_only
+                    || (conv.hands_on
+                        && !decide::needs_machine_tools(text)
+                        && (det_guard == Some("q") || decide::needs_calendar_lookup(text))));
+            d = decide::for_owner(d, owner_research);
         }
         let mut r = r;
         if !guest

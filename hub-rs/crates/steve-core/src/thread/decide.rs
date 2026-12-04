@@ -177,6 +177,20 @@ pub fn needs_machine_tools(text: &str) -> bool {
     !t.is_empty() && MACHINE_TOOL_NOUN.is_match(t) && MACHINE_TOOL_VERB.is_match(t)
 }
 
+/// Read-only calendar/schedule lookup queries (without a change verb) that can be answered by the
+/// read-only calendar tools rather than a tool-less model reply.
+static CALENDAR_LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)日程|日历|会议安排|有什么会|几个会|哪几个会|开会|空闲时间|有空吗|有没有空|档期|\b(calendar|agenda|schedule|meetings?|free\s*/?\s*busy)\b",
+    )
+    .expect("valid regex")
+});
+
+pub fn needs_calendar_lookup(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty() && CALENDAR_LOOKUP.is_match(t) && !CHANGE.is_match(t)
+}
+
 /// Asking Steve to do something, even as a question (“给我讲一下”, “你看看怎么设计”): the router may see
 /// work in it and offer it as an item.
 static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
@@ -317,6 +331,16 @@ mod tests {
         assert!(needs_machine_tools("查一下服务日志"));
         assert!(!needs_machine_tools("在吗"));
         assert!(!needs_machine_tools("谢谢"));
+        assert!(needs_calendar_lookup("看下我今天的日程"));
+        assert!(needs_calendar_lookup("帮我看下今天的日程"));
+        assert!(needs_calendar_lookup("今天有什么会"));
+        assert!(needs_calendar_lookup("下午有空吗"));
+        assert!(needs_calendar_lookup("show today's agenda"));
+        assert!(!needs_calendar_lookup("帮我改一下明天的日程"));
+        assert!(!needs_calendar_lookup("加个会议"));
+        assert!(!needs_calendar_lookup("简短回复一下"));
+        assert!(!needs_calendar_lookup("说一下预算"));
+        assert!(!needs_calendar_lookup("看下我现在磁盘情况"));
     }
 
     #[test]
