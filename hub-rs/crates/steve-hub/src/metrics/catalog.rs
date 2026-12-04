@@ -276,6 +276,28 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Number of inbound messages grouped into one reply burst.",
     ),
     MetricSpec::histogram(
+        "steve_channel_cleanup_preview_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel disconnect cleanup preview planning. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_preview_total",
+        Count,
+        "Channel disconnect cleanup preview requests. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_run_seconds",
+        Seconds,
+        Buckets::Long,
+        "Duration of confirmed channel disconnect cleanup runs including backup. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_run_total",
+        Count,
+        "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",
         Seconds,
         Buckets::Default,

@@ -322,10 +322,39 @@ impl Drop for EndRead<'_> {
     }
 }
 
+#[cfg(test)]
+impl<'a> R<'a> {
+    pub(crate) fn test_with_backend(conn: &'a Connection, db: &'a mut dyn Backend) -> Self {
+        Self {
+            db,
+            conn,
+            windows: None,
+        }
+    }
+
+    pub(crate) fn split_for_test(&mut self) -> (&Connection, &mut dyn Backend) {
+        (self.conn, self.db)
+    }
+}
+
 impl<'a> W<'a> {
     #[cfg(feature = "testkit")]
     pub(crate) fn fixture_connection(&self) -> &Connection {
         self.conn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_backend(
+        store: &'a Store,
+        conn: &'a Connection,
+        db: &'a mut dyn Backend,
+    ) -> Self {
+        Self { db, store, conn }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_for_test(&mut self) -> (&Store, &Connection, &mut dyn Backend) {
+        (self.store, self.conn, self.db)
     }
 
     /// Published after the commit; dropped if this write, or the scope it is in, rolls back.

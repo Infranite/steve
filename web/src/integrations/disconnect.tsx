@@ -13,7 +13,7 @@ import { useT } from "@/i18n"
 import { toast } from "@/store"
 import { report } from "@/accounts/load"
 import { accountsApi, type RUsage } from "@/api/accounts"
-import { cleanupApi, LEVEL_TEXT, type CleanupLevel, type CleanupPlan, type CleanupTarget } from "@/api/cleanup"
+import { cleanupApi, CLEANUP_PREVIEW_TIMEOUT_MS, LEVEL_TEXT, type CleanupLevel, type CleanupPlan, type CleanupTarget } from "@/api/cleanup"
 import {
   createDisconnectProgress,
   executeDisconnectBatch,
@@ -72,29 +72,117 @@ function Choices({ value, onChange, allowKeep, disabled }: { value: Choice; onCh
   )
 }
 
-/** The dry run belongs to the current targets and cleanup level. */
-function usePlan(targets: CleanupTarget[], level: Choice) {
-  const [result, setResult] = useState<{ key: string; plan?: CleanupPlan; error?: string }>()
+/** The dry run belongs to the current targets and cleanup level, cancelling cleanly on timeout or close. */
+function usePlan(targets: CleanupTarget[], level: Choice, timeoutMs = CLEANUP_PREVIEW_TIMEOUT_MS) {
+  const t = useT()
+  const [result, setResult] = useState<{
+    key: string
+    plan?: CleanupPlan
+    error?: string
+    timedOut?: boolean
+    done?: number
+  }>()
   const [attempt, setAttempt] = useState(0)
-  const key = JSON.stringify([targets, level, attempt])
+  const key = JSON.stringify([targets, level, timeoutMs, attempt])
   useEffect(() => {
     setResult(undefined)
     if (level === "keep") return
     let stop = false
-    Promise.all(targets.map((t) => cleanupApi.preview(t, level))).then(
-      (ps) => { if (!stop) setResult({ key, plan: sum(ps) }) },
-      (e: Error) => { if (!stop) setResult({ key, error: e.message }) },
+    let timedOut = false
+    const ac = new AbortController()
+    const timer = window.setTimeout(() => {
+      timedOut = true
+      ac.abort()
+    }, timeoutMs)
+    let done = 0
+    Promise.all(
+      targets.map((target) =>
+        cleanupApi.preview(target, level, ac.signal).then((p) => {
+          if (!stop) {
+            done += 1
+            setResult((prev) => (prev?.plan || prev?.error ? prev : { key, done }))
+          }
+          return p
+        }),
+      ),
+    ).then(
+      (ps) => {
+        window.clearTimeout(timer)
+        if (!stop) setResult({ key, plan: sum(ps), done: ps.length })
+      },
+      (e: Error) => {
+        window.clearTimeout(timer)
+        if (stop) return
+        const wasAborted = ac.signal.aborted
+        ac.abort()
+        if (timedOut) {
+          setResult({ key, error: t("integrations:cleanup.previewTimedOut"), timedOut: true })
+        } else if (!wasAborted) {
+          setResult({ key, error: e.message })
+        }
+      },
     )
-    return () => { stop = true }
+    return () => {
+      stop = true
+      window.clearTimeout(timer)
+      ac.abort()
+    }
   }, [key])
-  return { ...(result?.key === key ? result : undefined), retry: () => setAttempt((n) => n + 1) }
+  const current = result?.key === key ? result : undefined
+  return {
+    plan: current?.plan,
+    error: current?.error,
+    timedOut: current?.timedOut,
+    done: current?.done ?? 0,
+    total: targets.length,
+    retry: () => setAttempt((n) => n + 1),
+  }
 }
 
-function CleanupPreview({ plan, error, retry, level }: { plan?: CleanupPlan; error?: string; retry: () => void; level: CleanupLevel }) {
+function CleanupPreview({
+  plan,
+  error,
+  timedOut,
+  done,
+  total,
+  retry,
+  level,
+}: {
+  plan?: CleanupPlan
+  error?: string
+  timedOut?: boolean
+  done: number
+  total: number
+  retry: () => void
+  level: CleanupLevel
+}) {
   const t = useT()
-  if (error) return <div role="alert" className="flex flex-wrap items-center gap-2 type-footnote text-destructive">{error}<Button variant="outline" size="sm" onClick={retry}>{t("common:action.retry")}</Button></div>
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="flex flex-wrap items-center gap-2 type-footnote text-destructive"
+        data-cleanup-preview-error
+        data-cleanup-preview-timeout={timedOut ? "true" : undefined}
+      >
+        {error}
+        <Button variant="outline" size="sm" onClick={retry} data-cleanup-preview-retry>
+          {t("common:action.retry")}
+        </Button>
+      </div>
+    )
+  }
   if (plan) return <PlanSummary plan={plan} level={level} />
-  return <div role="status" className="flex items-center gap-2 type-footnote text-muted-foreground"><Spinner className="size-3" />{t("integrations:cleanup.counting")}</div>
+  return (
+    <div
+      role="status"
+      className="flex items-center gap-2 type-footnote text-muted-foreground"
+      data-cleanup-preview-loading
+    >
+      <Spinner className="size-3" />
+      {total > 1 ? t("integrations:cleanup.countingProgress", { done, total }) : t("integrations:cleanup.counting")}
+    </div>
+  )
 }
 
 /** Shared default-checked upstream credential revocation toggle for Integrations and Account detail dialogs. */
@@ -129,7 +217,7 @@ export function UpstreamPreDisconnectSection({
 }
 
 /** 断开: one identity, or the whole installation (all its identities, you first) */
-export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDone }: { title: string; name: string; leaving: Leaving[]; keptNote?: string; onClose: () => void; onDone: () => void }) {
+export function DisconnectDialog({ title, name, leaving, keptNote, previewTimeoutMs, onClose, onDone }: { title: string; name: string; leaving: Leaving[]; keptNote?: string; previewTimeoutMs?: number; onClose: () => void; onDone: () => void }) {
   const t = useT()
   const [usage, setUsage] = useState<RUsage[] | null>(null), [choice, setChoice] = useState<Choice>("keep"), [typed, setTyped] = useState(""), [busy, setBusy] = useState(false)
   const [revokeUpstream, setRevokeUpstream] = useState(true)
@@ -137,7 +225,7 @@ export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDo
   const progressRef = useRef<DisconnectProgress>(createDisconnectProgress())
   useEffect(() => { Promise.all(leaving.map((l) => accountsApi.usage(l.id))).then(setUsage, () => setUsage([])) }, [])
   const targets = leaving.map((l) => ({ connection_id: l.id }))
-  const preview = usePlan(targets, choice), { plan } = preview
+  const preview = usePlan(targets, choice, previewTimeoutMs), { plan } = preview
   const used = (usage ?? []).flatMap((u) => [...u.flows.map((f) => t("integrations:cleanup.usageFlow", { name: f.name })), ...u.sources.map((x) => t("integrations:cleanup.usageSource", { name: x.name }))])
   const spaces = (usage ?? []).reduce((n, u) => n + (u.spaces || 0), 0)
   const needName = choice === "all", ok = !needName || typed.trim() === name.trim()
@@ -205,10 +293,10 @@ export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDo
 }
 
 /** 清理记录 without disconnecting (or for an identity already disconnected) */
-export function CleanupDialog({ target, name, onClose, onDone }: { target: CleanupTarget; name: string; onClose: () => void; onDone: () => void }) {
+export function CleanupDialog({ target, name, previewTimeoutMs, onClose, onDone }: { target: CleanupTarget; name: string; previewTimeoutMs?: number; onClose: () => void; onDone: () => void }) {
   const t = useT()
   const [choice, setChoice] = useState<Choice>("text"), [typed, setTyped] = useState(""), [busy, setBusy] = useState(false)
-  const preview = usePlan([target], choice), { plan } = preview
+  const preview = usePlan([target], choice, previewTimeoutMs), { plan } = preview
   const level = choice as CleanupLevel, ok = level !== "all" || typed.trim() === name.trim()
   const empty = !!plan && !plan.messages && !plan.spaces && !plan.contacts && !plan.messages_purged && !plan.decisions
   const go = async () => {

@@ -702,3 +702,96 @@ async fn missing_or_failed_backup_capability_prevents_cleanup() {
         assert!(!h.env.dir.path().join("backups").exists());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_space_connection_cleanup_skips_backup_and_succeeds() {
+    let (h, con, _) = setup_with_backup(None).await;
+    assert_eq!(
+        inspect::spaces::spaces_for_connection(h.env.store(), &con).unwrap(),
+        0
+    );
+
+    let (status, preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["spaces"], 0, "{preview}");
+    assert_eq!(preview["messages"], 0, "{preview}");
+    assert_eq!(preview["messages_purged"], 0, "{preview}");
+    assert_eq!(preview["contacts"], 0, "{preview}");
+    assert_eq!(preview["accounts"], 0, "{preview}");
+    assert_eq!(preview["decisions"], 0, "{preview}");
+
+    let (status, result) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({"connection_id": con, "level": "all", "confirm": true})),
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert!(
+        result.get("backup").is_none(),
+        "no-op skips backup: {result}"
+    );
+    assert!(!h.env.dir.path().join("backups").exists());
+
+    let audit = h.env.store().audit_page(WS, ME, None, 200).unwrap();
+    let entry = audit
+        .entries
+        .iter()
+        .find(|e| e.action == "channel.cleanup")
+        .expect("channel.cleanup audit entry");
+    assert!(entry.detail["backup"].is_null(), "{entry:?}");
+    assert_eq!(entry.detail["spaces"], 0, "{entry:?}");
+    assert_eq!(entry.detail["messages"], 0, "{entry:?}");
+    assert_eq!(entry.detail["messages_purged"], 0, "{entry:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_space_standalone_decision_protects_message_from_text_purge() {
+    let (h, con, _) = setup().await;
+    h.seed("", &con, "");
+    seed::decisions::seed_decision(h.env.store(), "d_kept_m4", 1, "m4").unwrap();
+
+    let (status, preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(
+        preview["messages_purged"], 0,
+        "standalone decision on m4 must protect m4 from kept-space purge: {preview}"
+    );
+    let decs = preview["decision_ids"].as_array().expect("decision_ids");
+    assert!(
+        !decs.iter().any(|d| d == "d_kept_m4"),
+        "decision protecting kept message must stay: {preview}"
+    );
+
+    let (status, run_res) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "all",
+                "confirm": true,
+                "decision_ids": preview["decision_ids"],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{run_res}");
+    assert_eq!(run_res["messages_purged"], 0, "{run_res}");
+    assert_eq!(
+        inspect::messages::message_text(h.env.store(), "m4").unwrap(),
+        vec![json!("顺便问下")]
+    );
+}
