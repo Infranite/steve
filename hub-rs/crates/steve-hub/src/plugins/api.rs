@@ -149,8 +149,8 @@ async fn reset_stores(
     who: Caller,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    let reset = p.reset_stores(&who).await?;
-    Ok(Json(json!({"ok": true, "reset": reset})))
+    p.reset_stores(&who).await?;
+    Ok(Json(json!({"ok": true, "reset": true})))
 }
 
 async fn remove_store(

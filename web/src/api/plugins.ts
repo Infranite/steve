@@ -62,7 +62,7 @@ export type PluginStoreErrorCode = "stale_index_cache"
 export type PluginStoreListErrorCode = "invalid_store_list"
 export type PluginStoresError = { code: PluginStoreListErrorCode; detail?: string }
 
-/** `address`, `error`, and `error_code` are the owner's to see; anyone else gets `failed` */
+/** `address` and `error` are the owner's to see; low-cardinality `error_code` is exposed to all callers, and non-owners also get `failed` */
 export type PluginStore = {
   id: string; name: PluginText | null; updated_at?: number | null; checked: number | null; official: boolean; private?: boolean
   plugins: Plugin[]; address?: string; error?: string | null; error_code?: PluginStoreErrorCode | null
@@ -84,7 +84,7 @@ export const pluginsApi = {
       `/plugins/stores/${e(store)}/refresh`,
       {},
     ),
-  resetStores: () => modReq<{ ok: true; reset: boolean }>("POST", "/plugins/stores/reset", {}),
+  resetStores: () => modReq<{ ok: true; reset: true }>("POST", "/plugins/stores/reset", {}),
   removeStore: (store: string) => modReq<{ ok: true }>("DELETE", `/plugins/stores/${e(store)}`),
   /** also the update: installs the latest compatible version (or a specific historical version) */
   install: (store: string, plugin: string, version?: string) =>

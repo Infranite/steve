@@ -5406,6 +5406,44 @@ cat >/dev/null
     p.stop_all().await;
 }
 
+fn prod_0_23_store_entry(id: &str, address: &str, store_format: u32) -> Value {
+    json!({
+        "id": id,
+        "address": address,
+        "added": 1700000000000u64,
+        "checked": 1700000000000u64,
+        "error": null,
+        "index": {
+            "store": store_format,
+            "name": { "en": "Official extensions", "zh-CN": "官方扩展库" },
+            "plugins": [{
+                "id": "echo",
+                "name": { "en": "Echo", "zh-CN": "回声" },
+                "summary": { "en": "Says it back", "zh-CN": "原样回复" },
+                "kind": "channel",
+                "version": "0.1.0",
+                "contract": 1,
+                "identity": "self",
+                "entry": "bin/echo",
+                "homepage": "https://example.invalid/echo",
+                "config": [{
+                    "key": "token",
+                    "label": { "en": "Token", "zh-CN": "令牌" },
+                    "hint": { "en": "Bot token", "zh-CN": "机器人令牌" },
+                    "secret": true,
+                    "required": true
+                }],
+                "artifacts": {
+                    env!("STEVE_BUILD_TARGET"): {
+                        "url": "dist/echo-0.1.0.tar.gz",
+                        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }
+                }
+            }]
+        }
+    })
+}
+
 #[tokio::test]
 async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh() {
     use axum::body::{Body as AxumBody, to_bytes};
@@ -5416,6 +5454,8 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
     let home = tempfile::tempdir().unwrap();
     let stale_dir =
         library_with_versions(home.path(), "stale-lib", &[("0.1.0", b"#!/bin/sh\ncat\n")]);
+    let legacy_dir =
+        library_with_versions(home.path(), "legacy-v1", &[("0.1.0", b"#!/bin/sh\ncat\n")]);
     let healthy_dir = library_with_versions(
         home.path(),
         "healthy-lib",
@@ -5447,33 +5487,25 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
         .await
         .unwrap();
 
-    // Seed an older-version cached `index` (missing `latest`) with a stale ETag and checked timestamp
-    // on `stale-lib`, while leaving the sibling `healthy-lib` entry valid.
+    // Seed real production 0.23.0 `stores.json` entries:
+    // - `stale-lib`: outer 6-key 0.23.0 record + full 0.23.0 plugin schema (`store: 2`, missing `latest`)
+    // - `legacy-v1`: outer 6-key 0.23.0 record + full 0.23.0 plugin schema (`store: 1`, no `updated_at`)
+    // while keeping sibling `healthy-lib` intact.
     let mut raw: Vec<Value> = read_json(&p.stores_file()).unwrap();
     for entry in &mut raw {
         if entry["id"] == "stale-lib" {
-            let obj = entry.as_object_mut().unwrap();
-            obj.insert("checked".into(), json!(1700000000000u64));
-            obj.insert("etag".into(), json!("\"v1-stale-etag\""));
-            obj.insert("error".into(), Value::Null);
-            obj.insert("error_code".into(), Value::Null);
-            obj.insert("needs_refresh".into(), json!(false));
-            obj.insert(
-                "index".into(),
-                json!({
-                    "store": index::STORE_FORMAT,
-                    "name": "Legacy Cached Store",
-                    "updated_at": 1700000000000u64,
-                    "plugins": [{
-                        "id": "echo",
-                        "kind": "provider",
-                        "name": "Echo",
-                        "summary": "Legacy cached entry without latest"
-                    }]
-                }),
+            *entry = prod_0_23_store_entry(
+                "stale-lib",
+                stale_dir.to_str().unwrap(),
+                index::STORE_FORMAT,
             );
         }
     }
+    raw.push(prod_0_23_store_entry(
+        "legacy-v1",
+        legacy_dir.to_str().unwrap(),
+        1,
+    ));
     write_json(&p.stores_file(), &raw).unwrap();
     let before_disk = std::fs::read_to_string(p.stores_file()).unwrap();
 
@@ -5528,6 +5560,7 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
 
     let stores = body["stores"].as_array().unwrap();
     let stale_view = stores.iter().find(|s| s["id"] == "stale-lib").unwrap();
+    let legacy_view = stores.iter().find(|s| s["id"] == "legacy-v1").unwrap();
     let healthy_view = stores.iter().find(|s| s["id"] == "healthy-lib").unwrap();
     assert_eq!(stale_view["needs_refresh"], true);
     assert!(stale_view["checked"].is_null());
@@ -5537,6 +5570,15 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
     assert!(
         !stale_err.contains(steve_home.to_string_lossy().as_ref()),
         "{stale_err}"
+    );
+    assert_eq!(legacy_view["needs_refresh"], true);
+    assert!(legacy_view["checked"].is_null());
+    assert_eq!(legacy_view["error_code"], "stale_index_cache");
+    let legacy_err = legacy_view["error"].as_str().unwrap();
+    assert!(legacy_err.contains("format 1"), "{legacy_err}");
+    assert!(
+        !legacy_err.contains(steve_home.to_string_lossy().as_ref()),
+        "{legacy_err}"
     );
     // Installed plugin remains surfaced on the Plugins page even while catalog cache is dropped.
     let stale_plugins = stale_view["plugins"].as_array().unwrap();
@@ -5559,7 +5601,7 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
     assert_eq!(stale_rec.error_code, Some(StoreErrorCode::StaleIndexCache));
 
     // Non-owners also get HTTP 200 with structured `error_code` and `failed: true`, without
-    // exposing owner- diagnostic `error` or `address` fields.
+    // exposing owner-only diagnostic `error` or `address` fields.
     let (status, member_view) = call_json(app.clone(), "GET", "/plugins", "member", None).await;
     assert_eq!(status, StatusCode::OK, "{member_view}");
     let member_stale = member_view["stores"]
@@ -5602,9 +5644,24 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
     assert!(stale_after["error_code"].is_null());
     assert_eq!(stale_after["plugins"][0]["id"], "echo");
     assert_eq!(stale_after["plugins"][0]["listed"], true);
+    assert_eq!(stale_after["plugins"][0]["latest"], "0.1.0");
+    assert_eq!(
+        p.stores()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == "stale-lib")
+            .unwrap()
+            .index
+            .as_ref()
+            .unwrap()
+            .plugins[0]
+            .latest,
+        "0.1.0"
+    );
 
     // Also verify HTTP conditional sync never sends stale ETag after cache discard, and
-    // `sync_stores(true)` picks up `needs_refresh = true` libraries automatically.
+    // `sync_stores(true)` picks up `needs_refresh = true` libraries automatically (both `legacy-v1`
+    // and `remote-stale`, using full 0.23.0 shape).
     let v2_body = std::fs::read(stale_dir.join(index::INDEX_FILE)).unwrap();
     let seen_if_none_match = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
     let seen_clone = Arc::clone(&seen_if_none_match);
@@ -5629,18 +5686,16 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
         let _ = axum::serve(listener, http_srv).await;
     });
     let mut with_http: Vec<Value> = read_json(&p.stores_file()).unwrap();
-    with_http.push(json!({
-        "id": "remote-stale",
-        "address": format!("http://127.0.0.1:{port}/steve-store.json"),
-        "added": 1700000000000u64,
-        "checked": 1700000000000u64,
-        "error": null,
-        "etag": "\"stale-v1-etag\"",
-        "private": false,
-        "auth_item": null,
-        "auth_ws": null,
-        "index": { "store": 1, "name": "Old Remote", "updated_at": 1, "plugins": [] }
-    }));
+    let mut remote_entry = prod_0_23_store_entry(
+        "remote-stale",
+        &format!("http://127.0.0.1:{port}/steve-store.json"),
+        1,
+    );
+    remote_entry
+        .as_object_mut()
+        .unwrap()
+        .insert("etag".into(), json!("\"stale-v1-etag\""));
+    with_http.push(remote_entry);
     write_json(&p.stores_file(), &with_http).unwrap();
 
     let before_sync = p.stores().unwrap();
@@ -5666,12 +5721,16 @@ async fn stale_cached_index_returns_200_flags_refresh_and_repopulates_on_refresh
         "stale ETag must not be sent after cache discard"
     );
     let after_sync = p.stores().unwrap();
+    for id in ["legacy-v1", "remote-stale"] {
+        let synced = after_sync.iter().find(|s| s.id == id).unwrap();
+        assert!(!synced.needs_refresh, "{id} should be synced");
+        assert!(synced.error.is_none(), "{id}: {:?}", synced.error);
+        assert!(synced.error_code.is_none(), "{id}: {:?}", synced.error_code);
+        assert_eq!(synced.index.as_ref().unwrap().plugins[0].id, "echo");
+        assert_eq!(synced.index.as_ref().unwrap().plugins[0].latest, "0.1.0");
+    }
     let remote = after_sync.iter().find(|s| s.id == "remote-stale").unwrap();
-    assert!(!remote.needs_refresh);
-    assert!(remote.error.is_none());
-    assert!(remote.error_code.is_none());
     assert_eq!(remote.etag.as_deref(), Some("\"fresh-v2\""));
-    assert_eq!(remote.index.as_ref().unwrap().plugins[0].id, "echo");
 
     p.stop_all().await;
 }
@@ -5804,9 +5863,35 @@ async fn invalid_store_list_stays_strict_and_owner_can_reset_without_500_or_path
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].action, "plugin.store.reset");
 
+    // When `stores.json` is absent (valid default state), repeating reset returns 409 Conflict
+    // and writes no additional audit entry (SF1).
+    let (status, absent_reset) =
+        call_json(app.clone(), "POST", "/plugins/stores/reset", "owner", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{absent_reset}");
+    assert_eq!(audit_entries(&store, "default").len(), 1);
+
     let (status, healthy_after) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
     assert_eq!(status, StatusCode::OK, "{healthy_after}");
     assert!(healthy_after.get("stores_error").is_none());
+
+    // Valid library list containing a stale 0.23.0 cache also refuses reset with 409 AND pure
+    // `parse_stores_json` vs diagnostic `parse_stores_json_with_diagnostics` stay separated (SF2).
+    let stale_valid_bytes = serde_json::to_vec(&vec![prod_0_23_store_entry(
+        "stale-only",
+        valid_dir.to_str().unwrap(),
+        1,
+    )])
+    .unwrap();
+    let (parsed_recs, discarded) = parse_stores_json_with_diagnostics(&stale_valid_bytes).unwrap();
+    assert_eq!(parsed_recs.len(), 1);
+    assert_eq!(discarded.len(), 1);
+    assert_eq!(discarded[0].store_id, "stale-only");
+    write_private(&p.stores_file(), &stale_valid_bytes).unwrap();
+    let (status, stale_reset_refused) =
+        call_json(app.clone(), "POST", "/plugins/stores/reset", "owner", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_reset_refused}");
+    assert!(p.stores_file().exists());
+    std::fs::remove_file(p.stores_file()).unwrap();
 
     // Valid `stores.json` refuses reset with 409 so normal removal / Vault cleanup cannot be bypassed.
     let (status, added) = call_json(
@@ -5822,5 +5907,160 @@ async fn invalid_store_list_stays_strict_and_owner_can_reset_without_500_or_path
         call_json(app, "POST", "/plugins/stores/reset", "owner", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reset_refused}");
 
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn sync_one_ignores_superseded_slow_autosync_success_and_error() {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::watch;
+
+    let home = tempfile::tempdir().unwrap();
+    let dir_v1 = library_with_versions(home.path(), "v1", &[("0.1.0", b"#!/bin/sh\ncat\n")]);
+    let dir_v2 = library_with_versions(home.path(), "v2", &[("0.2.0", b"#!/bin/sh\ncat\n")]);
+    let dir_v3 = library_with_versions(home.path(), "v3", &[("0.3.0", b"#!/bin/sh\ncat\n")]);
+    let body_v1 = std::fs::read(dir_v1.join(index::INDEX_FILE)).unwrap();
+    let body_v2 = std::fs::read(dir_v2.join(index::INDEX_FILE)).unwrap();
+    let body_v3 = std::fs::read(dir_v3.join(index::INDEX_FILE)).unwrap();
+
+    let (entered_ok_tx, mut entered_ok_rx) = watch::channel(false);
+    let (release_ok_tx, release_ok_rx) = watch::channel(false);
+    let (entered_err_tx, mut entered_err_rx) = watch::channel(false);
+    let (release_err_tx, release_err_rx) = watch::channel(false);
+
+    let req_seq = Arc::new(AtomicUsize::new(0));
+    let req_seq_srv = Arc::clone(&req_seq);
+    let app = Router::new().route(
+        "/steve-store.json",
+        get(move || {
+            let n = req_seq_srv.fetch_add(1, Ordering::SeqCst);
+            let entered_ok_tx = entered_ok_tx.clone();
+            let mut release_ok_rx = release_ok_rx.clone();
+            let entered_err_tx = entered_err_tx.clone();
+            let mut release_err_rx = release_err_rx.clone();
+            let body_v1 = body_v1.clone();
+            let body_v2 = body_v2.clone();
+            let body_v3 = body_v3.clone();
+            async move {
+                match n {
+                    0 => {
+                        let _ = entered_ok_tx.send_replace(true);
+                        let _ = release_ok_rx.wait_for(|&go| go).await;
+                        let mut headers = HeaderMap::new();
+                        headers.insert(axum::http::header::ETAG, "\"etag-v1\"".parse().unwrap());
+                        (StatusCode::OK, headers, body_v1)
+                    }
+                    1 => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(axum::http::header::ETAG, "\"etag-v2\"".parse().unwrap());
+                        (StatusCode::OK, headers, body_v2)
+                    }
+                    2 => {
+                        let _ = entered_err_tx.send_replace(true);
+                        let _ = release_err_rx.wait_for(|&go| go).await;
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            HeaderMap::new(),
+                            b"upstream error".to_vec(),
+                        )
+                    }
+                    _ => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(axum::http::header::ETAG, "\"etag-v3\"".parse().unwrap());
+                        (StatusCode::OK, headers, body_v3)
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+    let owner = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+
+    let address = format!("http://127.0.0.1:{port}/steve-store.json");
+    write_json(
+        &p.stores_file(),
+        &vec![prod_0_23_store_entry("race-lib", &address, 1)],
+    )
+    .unwrap();
+
+    // Case 1: Slow `auto-sync` (`req == 0`) returns older v0.1.0 index after manual `refresh`
+    // (`req == 1`) already committed v0.2.0. The stale auto-sync writeback must be dropped.
+    let p_slow_ok = p.clone();
+    let slow_ok_task = tokio::spawn(async move {
+        p_slow_ok.sync_stores(true).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_ok_rx.wait_for(|&v| v))
+        .await
+        .expect("slow auto-sync must reach HTTP handler")
+        .unwrap();
+
+    let refreshed_v2 = p.refresh(&owner, "race-lib").await.unwrap();
+    assert_eq!(refreshed_v2.etag.as_deref(), Some("\"etag-v2\""));
+    assert_eq!(
+        refreshed_v2.index.as_ref().unwrap().plugins[0].latest,
+        "0.2.0"
+    );
+
+    let _ = release_ok_tx.send_replace(true);
+    slow_ok_task.await.unwrap();
+
+    let after_ok_race = p.stores().unwrap();
+    let rec = after_ok_race.iter().find(|s| s.id == "race-lib").unwrap();
+    assert_eq!(rec.index.as_ref().unwrap().plugins[0].latest, "0.2.0");
+    assert_eq!(rec.etag.as_deref(), Some("\"etag-v2\""));
+    assert_eq!(rec.checked, refreshed_v2.checked);
+    assert!(rec.error.is_none(), "{rec:?}");
+    assert!(rec.error_code.is_none(), "{rec:?}");
+    assert!(!rec.needs_refresh);
+
+    // Case 2: Slow `auto-sync` (`req == 2`) fails with HTTP 500 after manual `refresh`
+    // (`req == 3`) already committed v0.3.0. The superseded error must not overwrite `error`.
+    let p_slow_err = p.clone();
+    let slow_err_task = tokio::spawn(async move {
+        p_slow_err.sync_stores(false).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_err_rx.wait_for(|&v| v))
+        .await
+        .expect("slow failing sync must reach HTTP handler")
+        .unwrap();
+
+    let refreshed_v3 = p.refresh(&owner, "race-lib").await.unwrap();
+    assert_eq!(refreshed_v3.etag.as_deref(), Some("\"etag-v3\""));
+    assert_eq!(
+        refreshed_v3.index.as_ref().unwrap().plugins[0].latest,
+        "0.3.0"
+    );
+
+    let _ = release_err_tx.send_replace(true);
+    slow_err_task.await.unwrap();
+
+    let after_err_race = p.stores().unwrap();
+    let rec = after_err_race.iter().find(|s| s.id == "race-lib").unwrap();
+    assert_eq!(rec.index.as_ref().unwrap().plugins[0].latest, "0.3.0");
+    assert_eq!(rec.etag.as_deref(), Some("\"etag-v3\""));
+    assert_eq!(rec.checked, refreshed_v3.checked);
+    assert!(
+        rec.error.is_none(),
+        "stale failed sync overwrote error: {rec:?}"
+    );
+    assert!(rec.error_code.is_none(), "{rec:?}");
+    assert!(!rec.needs_refresh);
+
+    srv.abort();
     p.stop_all().await;
 }
