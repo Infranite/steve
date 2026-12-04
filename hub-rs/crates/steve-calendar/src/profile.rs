@@ -202,11 +202,38 @@ pub struct Busy {
     pub end_ms: i64,
 }
 
+/// Bounded error category exposed by `/api/calendar/sources` without string parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceErrorKind {
+    MissingPermission,
+    Auth,
+    Unsupported,
+    Invalid,
+    Transient,
+}
+
+/// Structured last-sync failure for one calendar source connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSyncError {
+    pub kind: SourceErrorKind,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceError {
     /// The source has no such method (a feature it did not declare).
     #[error("这个日历来源不支持这个操作")]
     Unsupported,
+    /// Upstream refused the operation because a required permission/scope is missing.
+    #[error("{message}")]
+    MissingPermission {
+        scope: Option<String>,
+        message: String,
+    },
     /// The credential was refused: the connection needs a new authorization.
     #[error("{0}")]
     Auth(String),
@@ -216,6 +243,25 @@ pub enum SourceError {
     /// The answer is not what the profile says.
     #[error("{0}")]
     Invalid(String),
+}
+
+impl SourceError {
+    pub fn kind(&self) -> SourceErrorKind {
+        match self {
+            Self::MissingPermission { .. } => SourceErrorKind::MissingPermission,
+            Self::Auth(_) => SourceErrorKind::Auth,
+            Self::Unsupported => SourceErrorKind::Unsupported,
+            Self::Invalid(_) => SourceErrorKind::Invalid,
+            Self::Transient(_) => SourceErrorKind::Transient,
+        }
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        match self {
+            Self::MissingPermission { scope, .. } => scope.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// A calendar source for the connections of one adapter.

@@ -98,9 +98,10 @@ impl Calendar {
                 .map(|x| cal_view(c, mep.as_deref(), x))
                 .collect::<ApiResult<Vec<_>>>()
         })?;
+        let last_error = self.last_source_error(&out.id);
         Ok(
             json!({"connection_id": out.id, "adapter": out.adapter, "status": out.status,
-            "features": features, "calendars": calendars, "ics": ics}),
+            "features": features, "calendars": calendars, "ics": ics, "last_error": last_error}),
         )
     }
 
