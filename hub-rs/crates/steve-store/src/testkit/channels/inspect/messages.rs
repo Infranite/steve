@@ -892,3 +892,13 @@ pub fn drafts_in_space(store: &Store, space: &str) -> Result<i64> {
         Ok(c.query_row("SELECT count(*) FROM chan_messages WHERE space_id=? AND direction='out' AND status='draft'", [space], |r| r.get(0))?)
     })
 }
+
+pub fn message_text_and_attachments(store: &Store, id: &str) -> Result<(Option<String>, String)> {
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT text, attachments FROM chan_messages WHERE id = ?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })
+}
