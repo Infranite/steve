@@ -1588,6 +1588,7 @@ async fn v2_owner_reactions_suppress_and_supersede_across_source_ids_and_dual_co
                     emoji: EmojiRef::unicode("👌"),
                     count: 1,
                     reactors: Vec::new(),
+                    reactor_profiles: Vec::new(),
                     includes_self: true,
                 }],
                 deleted: None,

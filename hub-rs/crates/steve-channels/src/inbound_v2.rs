@@ -3029,13 +3029,39 @@ fn persist_v2_history_reactions(
 
     for summary in reactions {
         let emoji_key = msg_v2::emoji_storage_key(&summary.emoji);
+        let profiles_by_id: HashMap<&str, &PrincipalRef> = summary
+            .reactor_profiles
+            .iter()
+            .map(|profile| (profile.id.as_str(), profile))
+            .collect();
         let mut wrote_self = false;
         for reactor_id in &summary.reactors {
             let is_self_principal =
                 !self_principal_id.is_empty() && reactor_id.as_str() == self_principal_id;
+            let profile = profiles_by_id.get(reactor_id.as_str()).copied();
             let actor_account_id = if is_self_mode && is_self_principal {
                 wrote_self = true;
                 facts.account_id.clone()
+            } else if let Some(profile) = profile {
+                let actor_is_bot = profile.kind == PrincipalKind::Bot;
+                let Ok(account_id) = resolve_reaction_actor_account(
+                    w,
+                    ws,
+                    conn,
+                    facts,
+                    system_id,
+                    realm,
+                    profile,
+                    actor_is_bot,
+                    is_self_mode,
+                    is_self_principal,
+                ) else {
+                    continue;
+                };
+                if account_id == facts.account_id {
+                    wrote_self = true;
+                }
+                account_id
             } else {
                 let handle = HandleRef::new(
                     system_id,
