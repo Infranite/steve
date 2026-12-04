@@ -61,8 +61,9 @@ pub(crate) fn new_since(read_up_to: Option<i64>, now: i64) -> i64 {
 }
 
 /// New messages of space `space` for user `user` (marker `read_up_to`) at `now`, up to
-/// [`UNREAD_MAX`]: received ones the user may see, live (not history read back), newer than the
-/// marker, not sent by the user themselves.
+/// [`UNREAD_MAX`]: received ones the user may see (live, gap-repair `"backfill"`, and `"late"`
+/// arrivals, while excluding pre-watermark `"before"` history), within [`UNREAD_HORIZON_MS`],
+/// newer than the marker, and not sent by the user themselves.
 pub fn unread(
     r: &mut impl steve_store::Read,
     space: &str,

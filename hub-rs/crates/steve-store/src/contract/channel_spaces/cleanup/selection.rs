@@ -12,6 +12,7 @@ pub enum Keep {
     Decision,
     Memory,
     Link,
+    Conversation,
     Knowledge,
     TeamSpace,
     Steward,
@@ -125,24 +126,25 @@ pub enum Target<'a> {
     Account(&'a str),
 }
 
+fn another_live_connection(excluded_conn: Option<&str>) -> Expr {
+    let mut q = Query::select();
+    q.expr(Expr::cust("1"))
+        .from_as("space_identities", "i")
+        .join_as(
+            JoinType::InnerJoin,
+            "connections",
+            "c",
+            Expr::col(("c", "id")).eq(Expr::col(("i", "connection_id"))),
+        )
+        .and_where(Expr::col(("i", "space_id")).eq(Expr::col(("s", "id"))))
+        .and_where(Expr::col(("i", "left_at")).is_null());
+    if let Some(conn) = excluded_conn {
+        q.and_where(Expr::col(("i", "connection_id")).ne(conn));
+    }
+    Expr::exists(q.take())
+}
+
 pub fn spaces(r: &mut impl Read, ws: &str, target: Target<'_>) -> Result<Vec<(String, String)>> {
-    let another = |excluded_conn: Option<&str>| {
-        let mut q = Query::select();
-        q.expr(Expr::cust("1"))
-            .from_as("space_identities", "i")
-            .join_as(
-                JoinType::InnerJoin,
-                "connections",
-                "c",
-                Expr::col(("c", "id")).eq(Expr::col(("i", "connection_id"))),
-            )
-            .and_where(Expr::col(("i", "space_id")).eq(Expr::col(("s", "id"))))
-            .and_where(Expr::col(("i", "left_at")).is_null());
-        if let Some(conn) = excluded_conn {
-            q.and_where(Expr::col(("i", "connection_id")).ne(conn));
-        }
-        Expr::exists(q.take())
-    };
     let mut q = Query::select();
     match target {
         Target::Connection(conn) => {
@@ -156,7 +158,7 @@ pub fn spaces(r: &mut impl Read, ws: &str, target: Target<'_>) -> Result<Vec<(St
                 .and_where(Expr::col(("own", "connection_id")).eq(conn))
                 .and_where(Expr::col(("s", "id")).eq(Expr::col(("own", "space_id"))))
                 .and_where(Expr::col(("s", "workspace_id")).eq(ws))
-                .and_where(another(Some(conn)).not())
+                .and_where(another_live_connection(Some(conn)).not())
                 .order_by(("s", "id"), Order::Asc);
         }
         Target::Account(account) => {
@@ -166,11 +168,141 @@ pub fn spaces(r: &mut impl Read, ws: &str, target: Target<'_>) -> Result<Vec<(St
                 .and_where(Expr::col(("s", "connection_id")).is_null())
                 .and_where(Expr::col(("s", "account_id")).is_not_null())
                 .and_where(Expr::col(("s", "account_id")).eq(account))
-                .and_where(another(None).not())
+                .and_where(another_live_connection(None).not())
                 .order_by(("s", "id"), Order::Asc);
         }
     }
     r.all(&q, |row| Ok((row.get(0)?, row.get(1)?)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceRejectionReason {
+    /// Space does not exist or belongs to another workspace (kept indistinguishable so
+    /// cross-workspace IDs cannot be enumerated).
+    NotFound,
+    /// Space exists in this workspace but is not owned by the requested connection or account.
+    NotOwned,
+    /// Space is still visible to another active connection in this workspace.
+    Shared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceRejection {
+    pub id: String,
+    pub reason: SpaceRejectionReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetedSpaces {
+    /// Eligible `(space_id, name)` pairs ordered by `id ASC`.
+    pub eligible: Vec<(String, String)>,
+    /// Requested IDs failing workspace, ownership, or exclusivity checks (in caller order).
+    pub rejected: Vec<SpaceRejection>,
+}
+
+/// Validates explicit `space_ids` in one batched lookup against workspace membership, target
+/// ownership, and single-identity exclusivity so non-eligible spaces are refused uniformly.
+pub fn inspect_target_spaces(
+    r: &mut impl Read,
+    ws: &str,
+    target: Target<'_>,
+    ids: &[String],
+) -> Result<TargetedSpaces> {
+    if ids.is_empty() {
+        return Ok(TargetedSpaces {
+            eligible: Vec::new(),
+            rejected: Vec::new(),
+        });
+    }
+    let id_list = r.db().dialect().text_array(ids)?;
+    let (owned, excluded_conn) = match target {
+        Target::Connection(conn) => (
+            observed(
+                "space_identities",
+                "i",
+                Expr::col(("i", "space_id"))
+                    .eq(Expr::col(("s", "id")))
+                    .and(Expr::col(("i", "connection_id")).eq(conn)),
+            ),
+            Some(conn),
+        ),
+        Target::Account(account) => (
+            Expr::col(("s", "connection_id"))
+                .is_null()
+                .and(Expr::col(("s", "account_id")).eq(account)),
+            None,
+        ),
+    };
+    let another = another_live_connection(excluded_conn);
+    let in_ws_flag: Expr = CaseStatement::new()
+        .case(
+            Expr::col(("s", "workspace_id")).eq(ws),
+            Expr::Constant(1_i64.into()),
+        )
+        .finally(0_i64)
+        .into();
+    let owned_flag: Expr = CaseStatement::new()
+        .case(owned, Expr::Constant(1_i64.into()))
+        .finally(0_i64)
+        .into();
+    let shared_flag: Expr = CaseStatement::new()
+        .case(another, Expr::Constant(1_i64.into()))
+        .finally(0_i64)
+        .into();
+
+    // Filter `id IN (...)` in SQL without competing `WHERE workspace_id = ?` so SQLite always
+    // drives by `spaces` primary key (`sqlite_autoindex_spaces_1`) even before ANALYZE; enforce
+    // workspace isolation via `in_ws_flag` so foreign IDs are indistinguishable from missing ones.
+    let mut found: HashMap<String, (String, bool, bool)> = HashMap::new();
+    for (id, name, in_ws, is_owned, is_shared) in r.all(
+        Query::select()
+            .columns([("s", "id"), ("s", "name")])
+            .expr(in_ws_flag)
+            .expr(owned_flag)
+            .expr(shared_flag)
+            .from_as("spaces", "s")
+            .and_where(Expr::col(("s", "id")).in_subquery(id_list)),
+        |row| {
+            Ok((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<i64>(2)? != 0,
+                row.get::<i64>(3)? != 0,
+                row.get::<i64>(4)? != 0,
+            ))
+        },
+    )? {
+        if in_ws {
+            found.insert(id, (name, is_owned, is_shared));
+        }
+    }
+
+    let mut eligible = Vec::new();
+    let mut rejected = Vec::new();
+    for id in ids {
+        let Some((name, is_owned, is_shared)) = found.get(id) else {
+            rejected.push(SpaceRejection {
+                id: id.clone(),
+                reason: SpaceRejectionReason::NotFound,
+            });
+            continue;
+        };
+        if !*is_owned {
+            rejected.push(SpaceRejection {
+                id: id.clone(),
+                reason: SpaceRejectionReason::NotOwned,
+            });
+        } else if *is_shared {
+            rejected.push(SpaceRejection {
+                id: id.clone(),
+                reason: SpaceRejectionReason::Shared,
+            });
+        } else {
+            eligible.push((id.clone(), name.clone()));
+        }
+    }
+    eligible.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(TargetedSpaces { eligible, rejected })
 }
 
 pub struct MessageSelection {
@@ -348,9 +480,11 @@ pub fn space_references(r: &mut impl Read, spaces: &[String]) -> Result<HashMap<
     if spaces.is_empty() {
         return Ok(HashMap::new());
     }
-    let space_list = r.db().dialect().text_array(spaces)?;
+    let dialect = r.db().dialect();
+    let space_list = dialect.text_array(spaces)?;
     let id = || Expr::col(("s", "id"));
     let ws = || Expr::col(("s", "workspace_id"));
+    let conv_space = dialect.concat(Expr::val("chan:"), id());
     let checks = [
         (
             ref_to(
@@ -411,6 +545,16 @@ pub fn space_references(r: &mut impl Read, spaces: &[String]) -> Result<HashMap<
             Keep::Item,
         ),
         (link(id(), ws(), "space", false), Keep::Link),
+        (
+            observed(
+                "messages",
+                "msg",
+                Expr::col(("msg", "workspace_id"))
+                    .eq(ws())
+                    .and(Expr::col(("msg", "space")).eq(conv_space)),
+            ),
+            Keep::Conversation,
+        ),
     ];
     let mut out = HashMap::new();
     for (sid, keep) in r.all(
@@ -1025,6 +1169,10 @@ mod tests {
             plan_names: &["links", "l"],
         },
         HotTableSpec {
+            table: "messages",
+            plan_names: &["messages", "msg"],
+        },
+        HotTableSpec {
             table: "thread_dispatch_refs",
             plan_names: &["thread_dispatch_refs", "tdr"],
         },
@@ -1619,6 +1767,51 @@ mod tests {
                     assert!(!analyze || sp0_msgs.is_empty());
                     assert!(analyze || sp0_msgs.len() == CLEAN_SPACE_MESSAGE_COUNT);
                     let _ = removable_decs;
+
+                    // 2b. Targeted 20-space `space_ids` subset stays indexed via #988 indexes + `messages_space`.
+                    {
+                        let subset: Vec<String> = (0..20).map(|i| format!("sp_{i}")).collect();
+                        let mut obs = ObservingBackend::new(conn, inner, &guard);
+                        guard.reset();
+                        let mut ro = R::test_with_backend(conn, &mut obs);
+                        let targeted = inspect_target_spaces(
+                            &mut ro,
+                            "w1",
+                            Target::Connection("conn_im"),
+                            &subset,
+                        )?;
+                        assert_eq!(targeted.eligible.len(), subset.len());
+                        assert!(targeted.rejected.is_empty());
+                        let dec_map = removable_decisions(&mut ro, "w1", &subset)?;
+                        let all_decs: Vec<String> = dec_map.values().flatten().cloned().collect();
+                        let _ = messages_for_spaces(&mut ro, &subset, false, &all_decs)?;
+                        let _ = space_references(&mut ro, &subset)?;
+                        let _ = protected_space_decisions(&mut ro, &subset, &all_decs)?;
+                        let pids = contact_ids(&mut ro, &subset)?;
+                        let evaluated = contacts(&mut ro, &pids, &subset, "acc_im")?;
+                        let free_parties: Vec<String> = evaluated
+                            .into_iter()
+                            .filter(|c| c.reason.is_none())
+                            .map(|c| c.id)
+                            .collect();
+                        let _ = account_ids_for_parties(&mut ro, "w1", &free_parties)?;
+                        assert!(
+                            obs.queries <= FULL_PLAN_QUERY_LIMIT,
+                            "targeted plan issued {} queries > {FULL_PLAN_QUERY_LIMIT}",
+                            obs.queries
+                        );
+                        assert!(
+                            obs.violations.is_empty(),
+                            "targeted Level::All violations (analyze={analyze}): {:?}",
+                            obs.violations
+                        );
+                        let steps = guard.vm_steps();
+                        let budget = full_plan_vm_step_budget();
+                        assert!(
+                            steps <= budget,
+                            "targeted Level::All VM steps {steps} exceeded budget {budget} (analyze={analyze})"
+                        );
+                    }
 
                     // 3. Full 65k-message Level::Text selection.
                     {

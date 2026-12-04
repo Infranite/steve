@@ -266,6 +266,18 @@ pub fn delete(w: &mut W<'_>, plan: Deletion<'_>, now: i64) -> Result<()> {
             remove_rows(w, table, "space_id", sp)?;
         }
         untag(w, plan.workspace, "space", sp)?;
+        let digest_convs: Vec<String> = plan
+            .spaces
+            .iter()
+            .map(|id| format!("space:{id}"))
+            .collect();
+        let convs = dialect.text_array(&digest_convs)?;
+        w.exec(
+            Query::delete()
+                .from_table("digest_cursors")
+                .and_where(Expr::col("workspace_id").eq(plan.workspace))
+                .and_where(Expr::col("conv").in_subquery(convs)),
+        )?;
         remove_rows(w, "spaces", "id", sp)?;
     }
     remove_contacts(w, plan.workspace, parties.as_ref(), accounts.as_ref())?;

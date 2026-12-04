@@ -456,3 +456,15 @@ pub fn conversation_history(store: &Store, space: &str) -> Result<(String, Strin
         [space], |r| Ok((r.get(0)?, r.get(1)?))
     )?))
 }
+
+pub fn count_space_by_id(store: &Store, id: &str) -> Result<i64> {
+    cell(store, "SELECT count(*) FROM spaces WHERE id = ?", [id])
+}
+
+pub fn count_digest_cursor(store: &Store, ws: &str, conv: &str) -> Result<i64> {
+    cell(
+        store,
+        "SELECT count(*) FROM digest_cursors WHERE workspace_id = ? AND conv = ?",
+        [ws, conv],
+    )
+}
