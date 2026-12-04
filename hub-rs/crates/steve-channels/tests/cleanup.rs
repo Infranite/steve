@@ -820,7 +820,9 @@ async fn targeted_space_ids_deletes_only_requested_duplicates_and_keeps_oc_and_d
             .as_array()
             .expect("kept")
             .iter()
-            .any(|k| k["kind"] == "contact" && k["id"] == "p_shared" && k["reason"] == "在别的群里"),
+            .any(|k| k["kind"] == "contact"
+                && k["id"] == "p_shared"
+                && k["reason"] == "在别的群里"),
         "{preview}"
     );
     assert!(!h.env.dir.path().join("backups").exists());
@@ -990,8 +992,9 @@ async fn targeted_space_ids_protects_conversation_messages_and_never_purges_kept
         "{preview}"
     );
     assert!(
-        kept.iter()
-            .any(|k| k["kind"] == "message" && k["id"] == "m_dup_item_ref" && k["reason"] == "被事项引用"),
+        kept.iter().any(|k| k["kind"] == "message"
+            && k["id"] == "m_dup_item_ref"
+            && k["reason"] == "被事项引用"),
         "{preview}"
     );
 

@@ -143,12 +143,16 @@ fn backfill_and_late_messages_count_as_unread_while_before_stays_excluded() {
         .read(|c| conversations::attention(c, WS, &Viewer::bare(WS, ME), now))
         .unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
-    assert!(entries
-        .iter()
-        .any(|x| x.id == "chan:dm" && x.event_id == "u_late" && x.notify));
-    assert!(entries
-        .iter()
-        .any(|x| x.id == "chan:bf_only" && x.event_id == "bf_only_msg" && !x.notify));
+    assert!(
+        entries
+            .iter()
+            .any(|x| x.id == "chan:dm" && x.event_id == "u_late" && x.notify)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|x| x.id == "chan:bf_only" && x.event_id == "bf_only_msg" && !x.notify)
+    );
 
     // Monotonic read_up_to clears live -> backfill -> late cleanly without regressing.
     e.store()
@@ -191,7 +195,16 @@ fn backfill_and_late_messages_count_as_unread_while_before_stays_excluded() {
         .unwrap();
 
     e.store()
-        .write(|tx| mark_read(tx, WS, &Viewer::bare(WS, ME), "chan:bf_only", base + 15, now))
+        .write(|tx| {
+            mark_read(
+                tx,
+                WS,
+                &Viewer::bare(WS, ME),
+                "chan:bf_only",
+                base + 15,
+                now,
+            )
+        })
         .unwrap();
     assert!(list(&e, ME).is_empty());
     assert!(

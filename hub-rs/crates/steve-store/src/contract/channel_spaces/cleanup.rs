@@ -266,11 +266,8 @@ pub fn delete(w: &mut W<'_>, plan: Deletion<'_>, now: i64) -> Result<()> {
             remove_rows(w, table, "space_id", sp)?;
         }
         untag(w, plan.workspace, "space", sp)?;
-        let digest_convs: Vec<String> = plan
-            .spaces
-            .iter()
-            .map(|id| format!("space:{id}"))
-            .collect();
+        let digest_convs: Vec<String> =
+            plan.spaces.iter().map(|id| format!("space:{id}")).collect();
         let convs = dialect.text_array(&digest_convs)?;
         w.exec(
             Query::delete()
