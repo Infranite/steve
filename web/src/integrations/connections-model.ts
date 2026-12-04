@@ -256,6 +256,17 @@ export type ConnectionsFilter = {
   domainLabels?: Partial<Record<DomainId, string>>
 }
 
+/** Build the connection subtitle from the provider, plugin, and the connection's own tenant target.
+ * Never inherits `owner.name` (the linked workspace/contact party), avoiding cross-platform org leaks. */
+export function connectionSubline(r: ResolvedConnection): string {
+  const c = r.connection
+  const parts: string[] = [r.providerName]
+  if (c.plugin_id && c.plugin_id !== r.providerId) parts.push(c.plugin_id)
+  const tenant = c.tenant_name?.trim()
+  if (tenant && tenant !== c.name.trim() && tenant !== r.providerName) parts.push(tenant)
+  return parts.join(" · ")
+}
+
 function matchesQuery(r: ResolvedConnection, q: string, domainLabels?: Partial<Record<DomainId, string>>): boolean {
   if (!q) return true
   const c = r.connection
@@ -267,7 +278,7 @@ function matchesQuery(r: ResolvedConnection, q: string, domainLabels?: Partial<R
     c.adapter,
     c.adapter_name,
     c.plugin_id ?? "",
-    c.owner?.name ?? "",
+    c.tenant_name ?? "",
     ...r.domains.map((d) => domainLabels?.[d] ?? d),
   ]
   return parts.some((s) => s.toLowerCase().includes(q))

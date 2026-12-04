@@ -4,6 +4,7 @@ import {
   areaAvailableCodes,
   buildConnectionsModel,
   connectionAttention,
+  connectionSubline,
   displayableHandle,
   domainsOfConnection,
   filterAccountConnections,
@@ -313,4 +314,69 @@ test("connections with an off capability still project into that domain so users
     linked: [{ domain: "im", count: 4, href: "#/channels/acc/con_hybrid_off" }],
   }
   assert.deepEqual(domainsOfConnection(hybrid, ig.providers[0]), ["im", "calendar"])
+})
+
+test("connectionSubline and search isolate connection tenant_name from unrelated owner party names", () => {
+  const ig = sampleIntegrations()
+  const model = buildConnectionsModel({
+    ...ig,
+    providers: [
+      ...ig.providers,
+      {
+        id: "github",
+        name: "GitHub",
+        status: "supported",
+        adapters: [],
+        areas: [{ area: "repo", state: "supported" }],
+        connections: [
+          {
+            id: "con_gh_1",
+            account_id: "acc_gh_1",
+            adapter: "github_app",
+            adapter_name: "GitHub App",
+            identity: "bot",
+            name: "steve-one[bot]",
+            handle: "steve-one[bot]",
+            status: "ok",
+            health: okHealth,
+            last_sync: null,
+            capabilities: [{ area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read"] }],
+            owner: { party_id: "p_unrelated", name: "Unrelated Feishu Org", is_me: false },
+            tenant_name: "acme-labs",
+            installed: true,
+          },
+          {
+            id: "con_gh_2",
+            account_id: "acc_gh_2",
+            adapter: "github_app",
+            adapter_name: "GitHub App",
+            identity: "bot",
+            name: "acme-labs",
+            handle: "acme-labs",
+            status: "ok",
+            health: okHealth,
+            last_sync: null,
+            capabilities: [{ area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read"] }],
+            tenant_name: "acme-labs",
+            installed: true,
+          },
+        ],
+      },
+    ],
+  })
+  const gh1 = model.all.find((r) => r.connection.id === "con_gh_1")
+  const gh2 = model.all.find((r) => r.connection.id === "con_gh_2")
+  assert.ok(gh1 && gh2)
+  assert.equal(connectionSubline(gh1), "GitHub · acme-labs")
+  assert.equal(connectionSubline(gh2), "GitHub")
+  assert.equal(
+    filterDomainSections(model, { query: "Unrelated Feishu Org", domain: "all", onlyAttention: false }).active.length,
+    0,
+  )
+  assert.deepEqual(
+    filterDomainSections(model, { query: "acme-labs", domain: "repo", onlyAttention: false }).active[0]?.entries.map(
+      (e) => e.resolved.connection.id,
+    ),
+    ["con_gh_1", "con_gh_2"],
+  )
 })
