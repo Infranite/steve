@@ -620,9 +620,21 @@ const V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES: usize = 4_096;
 
 type PrefetchWatchTx = Arc<watch::Sender<Option<Option<SpaceMetadata>>>>;
 
+/// Differentiates empty-name title-backfill suppression from failed/timed-out/unsupported `get_space`
+/// lookups so unnamed DMs can still reuse cached metadata for member sync without re-polling `get_space`.
+enum CooldownKind {
+    EmptyName(Box<SpaceMetadata>),
+    Failure,
+}
+
+struct CooldownEntry {
+    until: Instant,
+    kind: CooldownKind,
+}
+
 #[derive(Default)]
 struct SpacePrefetchState {
-    cooldowns: HashMap<(String, String), Instant>,
+    cooldowns: HashMap<(String, String), CooldownEntry>,
     in_flight: HashMap<(String, String), PrefetchWatchTx>,
 }
 
@@ -659,9 +671,14 @@ impl SpacePrefetchCache {
         if let Some(tx) = st.in_flight.get(&key) {
             return PrefetchTicket::Follow(tx.subscribe());
         }
-        if let Some(&until) = st.cooldowns.get(&key) {
-            if until > now {
-                return PrefetchTicket::Cooldown;
+        if let Some(entry) = st.cooldowns.get(&key) {
+            if entry.until > now {
+                return match &entry.kind {
+                    CooldownKind::EmptyName(meta) => {
+                        PrefetchTicket::EmptyNameCooldown((**meta).clone())
+                    }
+                    CooldownKind::Failure => PrefetchTicket::Cooldown,
+                };
             }
             st.cooldowns.remove(&key);
         }
@@ -689,6 +706,7 @@ impl SpacePrefetchCache {
 
 enum PrefetchTicket {
     Cooldown,
+    EmptyNameCooldown(SpaceMetadata),
     Follow(watch::Receiver<Option<Option<SpaceMetadata>>>),
     Lead(InFlightGuard),
 }
@@ -702,7 +720,7 @@ struct InFlightGuard {
 }
 
 impl InFlightGuard {
-    fn finish(mut self, result: Option<SpaceMetadata>, record_cooldown: bool) {
+    fn finish(mut self, result: Option<SpaceMetadata>, cooldown: Option<CooldownKind>) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st
@@ -712,24 +730,27 @@ impl InFlightGuard {
             {
                 st.in_flight.remove(&self.key);
             }
-            if record_cooldown && !self.cooldown_ttl.is_zero() {
+            if let Some(kind) = cooldown
+                && !self.cooldown_ttl.is_zero()
+            {
                 let now = Instant::now();
                 let until = now + self.cooldown_ttl;
                 if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
                     && !st.cooldowns.contains_key(&self.key)
                 {
-                    st.cooldowns.retain(|_, exp| *exp > now);
+                    st.cooldowns.retain(|_, entry| entry.until > now);
                     if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
                         && let Some(oldest_key) = st
                             .cooldowns
                             .iter()
-                            .min_by_key(|(_, exp)| *exp)
+                            .min_by_key(|(_, entry)| entry.until)
                             .map(|(k, _)| k.clone())
                     {
                         st.cooldowns.remove(&oldest_key);
                     }
                 }
-                st.cooldowns.insert(self.key.clone(), until);
+                st.cooldowns
+                    .insert(self.key.clone(), CooldownEntry { until, kind });
             } else {
                 st.cooldowns.remove(&self.key);
             }
@@ -890,6 +911,7 @@ enum PrefetchOutcome {
         snap: Option<EmptySpaceSnapshot>,
         meta: SpaceMetadata,
     },
+    EmptyNameCooldown(SpaceMetadata),
     SuppressedOrFailed,
 }
 
@@ -924,7 +946,13 @@ async fn prefetch_space_metadata(
         let Some(sp) = existing else {
             return Ok(Lookup::Fetch(None));
         };
-        if !sp.name.trim().is_empty()
+        let is_dm = sp.kind == "dm";
+        let dm_verified = is_dm
+            && space_v2::get_meta(r, &sp.id)?.is_some_and(|m| {
+                m.members_complete && m.external_boundary != ExternalBoundary::Unknown
+            });
+        if (!is_dm && !sp.name.trim().is_empty())
+            || dm_verified
             || spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
         {
             return Ok(Lookup::Skip);
@@ -965,6 +993,15 @@ async fn prefetch_space_metadata(
             .increment(1);
             Ok(PrefetchOutcome::SuppressedOrFailed)
         }
+        PrefetchTicket::EmptyNameCooldown(meta) => {
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "cooldown",
+            )
+            .increment(1);
+            Ok(PrefetchOutcome::EmptyNameCooldown(meta))
+        }
         PrefetchTicket::Follow(mut rx) => {
             match tokio::time::timeout(prefetch_timeout, rx.wait_for(Option::is_some)).await {
                 Ok(Ok(val)) => {
@@ -996,21 +1033,25 @@ async fn prefetch_space_metadata(
             match fetch {
                 SpaceMetaFetch::Ok(meta) => {
                     let meta = *meta;
-                    let empty_name = meta.name.trim().is_empty();
-                    guard.finish(Some(meta.clone()), empty_name);
+                    let cooldown = meta
+                        .name
+                        .trim()
+                        .is_empty()
+                        .then(|| CooldownKind::EmptyName(Box::new(meta.clone())));
+                    guard.finish(Some(meta.clone()), cooldown);
                     Ok(PrefetchOutcome::Resolved { snap, meta })
                 }
                 SpaceMetaFetch::Unavailable => {
                     // Capability toggles can enable `audience` without restarting the session, and
                     // the check is already a local in-memory read.
-                    guard.finish(None, false);
+                    guard.finish(None, None);
                     Ok(PrefetchOutcome::SuppressedOrFailed)
                 }
                 SpaceMetaFetch::Unsupported
                 | SpaceMetaFetch::Mismatch
                 | SpaceMetaFetch::Timeout
                 | SpaceMetaFetch::Error => {
-                    guard.finish(None, true);
+                    guard.finish(None, Some(CooldownKind::Failure));
                     Ok(PrefetchOutcome::SuppressedOrFailed)
                 }
             }
@@ -1070,14 +1111,11 @@ async fn run_member_sync_v2(
     source: &'static str,
     call_timeout: Duration,
     prefetched_meta: Option<SpaceMetadata>,
+    allow_dm_meta_only: bool,
 ) {
-    if !bound
-        .effective_hello()
-        .capabilities
-        .audience
-        .spec()
-        .is_some_and(|a| a.can_list_members)
-    {
+    let audience = bound.effective_hello().capabilities.audience;
+    let can_list = audience.spec().is_some_and(|a| a.can_list_members);
+    if !can_list && !(allow_dm_meta_only && audience.is_usable()) {
         return;
     }
     match ch
@@ -1095,12 +1133,21 @@ async fn run_member_sync_v2(
         Ok(false) => {
             // Specific failure/incomplete metric was already recorded inside
             // `sync_space_members_v2_with_timeout` so one failure never double-counts.
-            tracing::warn!(
-                conn,
-                space = space_ext,
-                source,
-                "channel.v2 member sync did not complete"
-            );
+            if can_list {
+                tracing::warn!(
+                    conn,
+                    space = space_ext,
+                    source,
+                    "channel.v2 member sync did not complete"
+                );
+            } else {
+                tracing::debug!(
+                    conn,
+                    space = space_ext,
+                    source,
+                    "channel.v2 DM metadata-only reconciliation incomplete"
+                );
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -1116,6 +1163,60 @@ async fn run_member_sync_v2(
             )
             .increment(1);
         }
+    }
+}
+
+/// Triggers a bounded `run_member_sync_v2` pass before rules/disclosure when an inbound live
+/// message touches a v2 space whose membership is unverified (or a DM whose `ExternalBoundary` is
+/// newly reported as known).
+#[allow(clippy::too_many_arguments)]
+async fn maybe_sync_space_members_v2(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_id: &str,
+    space_ext: &str,
+    is_backfill: bool,
+    skip_member_sync: bool,
+    call_timeout: Duration,
+    prefetched_meta: Option<SpaceMetadata>,
+) {
+    if is_backfill || skip_member_sync || space_id.is_empty() {
+        return;
+    }
+    let Ok((space_kind, v2_meta)) = ch.store().read(|r| {
+        let kind = steve_store::channel_spaces::rows::get(r, space_id)?.map(|s| s.kind);
+        let meta = space_v2::get_meta(r, space_id)?;
+        Ok::<_, steve_store::StoreError>((kind, meta))
+    }) else {
+        return;
+    };
+    let is_dm = space_kind.as_deref() == Some("dm")
+        || prefetched_meta
+            .as_ref()
+            .is_some_and(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
+    let needs_sync = v2_meta.as_ref().is_none_or(|m| {
+        !m.members_complete
+            || (is_dm
+                && m.external_boundary == ExternalBoundary::Unknown
+                && prefetched_meta
+                    .as_ref()
+                    .is_some_and(|pm| pm.external_boundary != ExternalBoundary::Unknown))
+    });
+    if needs_sync {
+        run_member_sync_v2(
+            ch,
+            ws,
+            conn,
+            bound,
+            space_ext,
+            "message_created",
+            call_timeout,
+            prefetched_meta,
+            is_dm,
+        )
+        .await;
     }
 }
 
@@ -1188,8 +1289,18 @@ async fn handle_space_updated(
                         )
                     })?;
                 }
-                run_member_sync_v2(ch, ws, conn, bound, ext, "space_joined", call_timeout, None)
-                    .await;
+                run_member_sync_v2(
+                    ch,
+                    ws,
+                    conn,
+                    bound,
+                    ext,
+                    "space_joined",
+                    call_timeout,
+                    None,
+                    false,
+                )
+                .await;
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
                 });
@@ -1203,7 +1314,7 @@ async fn handle_space_updated(
     }
 
     let facts = ch.facts(ws, conn)?;
-    let space_id = ch.store().write(|w| -> ChannelResult<String> {
+    let (space_id, space_is_dm) = ch.store().write(|w| -> ChannelResult<(String, bool)> {
         let system_id = facts_system(w, &facts.account_id)?;
         let space = ensure_space_row(
             w,
@@ -1276,13 +1387,19 @@ async fn handle_space_updated(
             // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
             registration::clear_membership_verified(w, &space.id, now)?;
         }
-        Ok(space.id)
+        Ok((space.id, space.kind == "dm"))
     })?;
 
     if ev
         .metadata
         .as_ref()
         .is_some_and(|m| !m.name.trim().is_empty())
+        || matches!(
+            ev.change,
+            SpaceChangeKind::Unarchived
+                | SpaceChangeKind::ExternalBoundaryChanged
+                | SpaceChangeKind::MetadataChanged
+        )
     {
         ch.space_prefetch().clear_cooldown(conn, ext);
     }
@@ -1293,6 +1410,11 @@ async fn handle_space_updated(
             | SpaceChangeKind::ExternalBoundaryChanged
             | SpaceChangeKind::MetadataChanged
     ) {
+        let is_dm = space_is_dm
+            || ev
+                .metadata
+                .as_ref()
+                .is_some_and(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
         run_member_sync_v2(
             ch,
             ws,
@@ -1302,6 +1424,7 @@ async fn handle_space_updated(
             "space_updated",
             call_timeout,
             None,
+            is_dm,
         )
         .await;
     }
@@ -1401,13 +1524,20 @@ async fn handle_message_created(
             if !trimmed.is_empty() {
                 msg.space_name = Some(trimmed.to_owned());
             }
-            if let Some(snap) = snap {
+            if let Some(snap) = snap
+                && snap.name.trim().is_empty()
+            {
                 ch.store().write(|w| {
                     apply_empty_space_metadata(w, ws, conn, &snap, &meta, "message_created", now)
                 })?;
             }
             prefetched_info =
                 crate::inbound::PrefetchedSpaceInfo::Resolved(space_info_from_v2(&meta));
+            prefetched_meta = Some(meta);
+        }
+        PrefetchOutcome::EmptyNameCooldown(meta) => {
+            msg.space_kind = Some(map_space_kind(meta.kind));
+            prefetched_info = crate::inbound::PrefetchedSpaceInfo::SkippedOrFailed;
             prefetched_meta = Some(meta);
         }
         PrefetchOutcome::SuppressedOrFailed => {
@@ -1475,6 +1605,19 @@ async fn handle_message_created(
                 && !inbound.message_id.is_empty()
                 && inbound.next != crate::Next::Record(crate::inbound::LABEL_ECHO)
             {
+                maybe_sync_space_members_v2(
+                    ch,
+                    ws,
+                    conn,
+                    bound,
+                    &inbound.space_id,
+                    space_ext,
+                    is_backfill,
+                    skip_member_sync,
+                    call_timeout,
+                    prefetched_meta,
+                )
+                .await;
                 inbound.response = ch.on_command(ws, conn, &inbound).await?;
                 if let Some(r) = &inbound.response {
                     ch.store().write(|tx| {
@@ -1486,25 +1629,19 @@ async fn handle_message_created(
             // Ensure newly discovered or unverified v2 spaces attempt a full member sync before
             // rules/disclosure run so verified internal DMs/groups are not permanently stuck at
             // `SpaceOnly`.
-            let needs_member_sync = ch
-                .store()
-                .read(|r| space_v2::get_meta(r, &inbound.space_id))
-                .ok()
-                .flatten()
-                .is_none_or(|m| !m.members_complete);
-            if !is_backfill && needs_member_sync && !skip_member_sync {
-                run_member_sync_v2(
-                    ch,
-                    ws,
-                    conn,
-                    bound,
-                    space_ext,
-                    "message_created",
-                    call_timeout,
-                    prefetched_meta,
-                )
-                .await;
-            }
+            maybe_sync_space_members_v2(
+                ch,
+                ws,
+                conn,
+                bound,
+                &inbound.space_id,
+                space_ext,
+                is_backfill,
+                skip_member_sync,
+                call_timeout,
+                prefetched_meta,
+            )
+            .await;
             let r = ch.respond(ws, conn, &inbound).await?;
             inbound.response = Some(r);
         }
@@ -1633,11 +1770,14 @@ async fn handle_system_notice(
             snap: Some(snap),
             meta,
         } = &prefetched
+            && snap.name.trim().is_empty()
         {
             apply_empty_space_metadata(w, ws, conn, snap, meta, "system_notice", now)?;
         }
         let prefetched_meta = match &prefetched {
-            PrefetchOutcome::Resolved { meta, .. } => Some(meta),
+            PrefetchOutcome::Resolved { meta, .. } | PrefetchOutcome::EmptyNameCooldown(meta) => {
+                Some(meta)
+            }
             PrefetchOutcome::Skipped | PrefetchOutcome::SuppressedOrFailed => None,
         };
         let space = ensure_space_row(
@@ -2483,5 +2623,56 @@ mod tests {
             panic!("after leader drop, subsequent caller must be able to lead");
         };
         drop(next_guard);
+    }
+
+    #[test]
+    fn empty_name_cooldown_preserves_metadata_while_failure_cooldown_fails_closed() {
+        let cache = SpacePrefetchCache::with_cooldown_ttl(Duration::from_secs(30));
+
+        let PrefetchTicket::Lead(empty_guard) = cache.begin_or_join("c1", "dm_empty") else {
+            panic!("expected lead ticket for dm_empty");
+        };
+        let meta = SpaceMetadata {
+            space_id: RemoteSpaceId::from("oc_dm_empty"),
+            kind: V2SpaceKind::Direct,
+            name: String::new(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(1),
+            human_member_count: Some(1),
+            bot_member_count: Some(0),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        };
+        empty_guard.finish(
+            Some(meta.clone()),
+            Some(CooldownKind::EmptyName(Box::new(meta.clone()))),
+        );
+        match cache.begin_or_join("c1", "dm_empty") {
+            PrefetchTicket::EmptyNameCooldown(cached) => assert_eq!(cached, meta),
+            _ => panic!("expected EmptyNameCooldown carrying cached metadata"),
+        }
+        cache.clear_cooldown("c1", "dm_empty");
+        assert!(matches!(
+            cache.begin_or_join("c1", "dm_empty"),
+            PrefetchTicket::Lead(_)
+        ));
+
+        let PrefetchTicket::Lead(fail_guard) = cache.begin_or_join("c1", "sp_fail") else {
+            panic!("expected lead ticket for sp_fail");
+        };
+        fail_guard.finish(None, Some(CooldownKind::Failure));
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp_fail"),
+            PrefetchTicket::Cooldown
+        ));
+        cache.clear_cooldown("c1", "sp_fail");
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp_fail"),
+            PrefetchTicket::Lead(_)
+        ));
     }
 }
