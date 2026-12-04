@@ -522,7 +522,19 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_inbound_events_total",
         Count,
-        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
+        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome, mode (live, backfill).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_handle_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration spent handling one channel.v2 inbound envelope in the Hub. Labels: kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_lag_seconds",
+        Seconds,
+        Buckets::Long,
+        "Per-hop live channel.v2 inbound lag clamped at zero for negative clock skew (backfill and zero timestamps excluded). Labels: hop (source, delivery).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_member_sync_failures_total",

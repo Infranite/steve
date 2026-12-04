@@ -55,6 +55,194 @@ use crate::{ChannelResult, Channels, incoming_reactions, messages};
 /// Maximum length accepted for `external_id` / `source_id` / `space_ext_id` in v2 ingress.
 const MAX_V2_ID_LEN: usize = 500;
 
+/// Total live inbound lag threshold (`hub_now - occurred_at`, 30 s) above which the Hub emits
+/// `WARN channel inbound late` (after adding [`INBOUND_LAG_CLOCK_SKEW_MS`] and the envelope's
+/// `time_precision_ms`).
+pub const INBOUND_LATE_WARN_MS: i64 = 30_000;
+
+/// Modest host/NTP clock-skew tolerance (5 s) added on top of [`INBOUND_LATE_WARN_MS`] and
+/// `time_precision_ms` so slight provider clock drift or coarse timestamps do not trigger false
+/// alarms. Intentionally smaller than [`crate::inbound::CLOCK_SKEW_MS`] (120 s), which guards the
+/// 30-minute history cutoff and would otherwise hide 30–150 s live lag.
+pub const INBOUND_LAG_CLOCK_SKEW_MS: i64 = 5_000;
+
+/// Single-envelope live handling duration threshold (5 s) above which the Hub emits
+/// `WARN channel inbound slow handling`.
+pub const INBOUND_SLOW_HANDLE_MS: u64 = 5_000;
+
+/// Live session batch context attached when `v2_session` dispatches an envelope sequentially.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InboundBatchMeta {
+    pub seq: u64,
+    pub size: usize,
+    pub prev_handle_ms: Option<u64>,
+}
+
+/// Per-hop lag snapshot captured when the Hub takes an envelope for handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InboundLag {
+    pub source_lag_ms: Option<i64>,
+    pub delivery_lag_ms: Option<i64>,
+    pub total_lag_ms: Option<i64>,
+    pub threshold_ms: i64,
+}
+
+impl InboundLag {
+    pub(crate) const fn is_late(self) -> bool {
+        match self.total_lag_ms {
+            Some(lag) => lag > self.threshold_ms,
+            None => false,
+        }
+    }
+}
+
+/// Computes `source_lag = received_at - occurred_at`, `delivery_lag = hub_now - received_at`,
+/// and `total_lag = hub_now - occurred_at`, plus the precision- and skew-adjusted warning
+/// threshold. Missing/zero (`<= 0`) timestamps are ignored (`None`).
+pub(crate) fn compute_inbound_lag(
+    occurred_at: i64,
+    received_at: i64,
+    hub_now: i64,
+    time_precision_ms: u32,
+) -> InboundLag {
+    let threshold_ms = INBOUND_LATE_WARN_MS
+        .saturating_add(INBOUND_LAG_CLOCK_SKEW_MS)
+        .saturating_add(i64::from(time_precision_ms));
+    if occurred_at <= 0 || received_at <= 0 || hub_now <= 0 {
+        return InboundLag {
+            source_lag_ms: None,
+            delivery_lag_ms: None,
+            total_lag_ms: None,
+            threshold_ms,
+        };
+    }
+    InboundLag {
+        source_lag_ms: Some(received_at.saturating_sub(occurred_at)),
+        delivery_lag_ms: Some(hub_now.saturating_sub(received_at)),
+        total_lag_ms: Some(hub_now.saturating_sub(occurred_at)),
+        threshold_ms,
+    }
+}
+
+/// Cheap per-step monotonic timings (`ms`) collected while handling one envelope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepTimings {
+    pub prefetch_ms: u64,
+    pub store_ms: u64,
+    pub member_sync_ms: u64,
+    pub respond_ms: u64,
+}
+
+impl StepTimings {
+    pub(crate) const fn slowest_step(self) -> &'static str {
+        let mut best_ms = 0u64;
+        let mut best = "dispatch";
+        if self.prefetch_ms > best_ms {
+            best_ms = self.prefetch_ms;
+            best = "prefetch";
+        }
+        if self.store_ms > best_ms {
+            best_ms = self.store_ms;
+            best = "store";
+        }
+        if self.member_sync_ms > best_ms {
+            best_ms = self.member_sync_ms;
+            best = "member_sync";
+        }
+        if self.respond_ms > best_ms {
+            best = "respond";
+        }
+        best
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+const fn is_backfill_envelope(ev: &InboundEvent) -> bool {
+    matches!(ev, InboundEvent::MessageCreated(m) if m.is_backfill)
+}
+
+fn lag_ms_to_histogram_secs(lag_ms: i64) -> f64 {
+    lag_ms.max(0) as f64 / 1000.0
+}
+
+fn record_inbound_lag_metrics(lag: InboundLag) {
+    if let Some(source_ms) = lag.source_lag_ms {
+        metrics::histogram!(
+            "steve_channel_v2_inbound_lag_seconds",
+            "hop" => "source",
+        )
+        .record(lag_ms_to_histogram_secs(source_ms));
+    }
+    if let Some(delivery_ms) = lag.delivery_lag_ms {
+        metrics::histogram!(
+            "steve_channel_v2_inbound_lag_seconds",
+            "hop" => "delivery",
+        )
+        .record(lag_ms_to_histogram_secs(delivery_ms));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_warn_inbound_late(
+    conn: &str,
+    kind: &'static str,
+    event_id: &str,
+    space_id: Option<&str>,
+    lag: InboundLag,
+    time_precision_ms: u32,
+    batch: Option<InboundBatchMeta>,
+    is_backfill: bool,
+) {
+    if is_backfill || !lag.is_late() {
+        return;
+    }
+    tracing::warn!(
+        connection = conn,
+        kind,
+        event_id,
+        space_id = space_id.unwrap_or(""),
+        total_lag_ms = lag.total_lag_ms,
+        source_lag_ms = lag.source_lag_ms,
+        delivery_lag_ms = lag.delivery_lag_ms,
+        time_precision_ms,
+        threshold_ms = lag.threshold_ms,
+        batch_seq = batch.map(|b| b.seq),
+        batch_size = batch.map(|b| b.size),
+        prev_handle_ms = batch.and_then(|b| b.prev_handle_ms),
+        "channel inbound late"
+    );
+}
+
+fn maybe_warn_inbound_slow(
+    conn: &str,
+    kind: &'static str,
+    event_id: &str,
+    space_id: Option<&str>,
+    handle_ms: u64,
+    timings: StepTimings,
+    is_backfill: bool,
+) {
+    if is_backfill || handle_ms <= INBOUND_SLOW_HANDLE_MS {
+        return;
+    }
+    tracing::warn!(
+        connection = conn,
+        kind,
+        event_id,
+        space_id = space_id.unwrap_or(""),
+        handle_ms,
+        slowest_step = timings.slowest_step(),
+        prefetch_ms = timings.prefetch_ms,
+        store_ms = timings.store_ms,
+        member_sync_ms = timings.member_sync_ms,
+        respond_ms = timings.respond_ms,
+        "channel inbound slow handling"
+    );
+}
+
 /// Structured outcome of dispatching one [`InboundEnvelope`] through [`handle_envelope`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboundV2Outcome {
@@ -115,6 +303,25 @@ impl InboundV2Outcome {
             Self::AuthStateUpdated(_) => "auth_state_updated",
             Self::Ignored(_) => "ignored",
         }
+    }
+
+    fn space_id(&self) -> Option<&str> {
+        let id = match self {
+            Self::StoredMessage { space_id, .. }
+            | Self::Edited { space_id, .. }
+            | Self::Deleted { space_id, .. }
+            | Self::SystemNotice { space_id, .. }
+            | Self::SpaceSynced { space_id }
+            | Self::MembershipUpdated { space_id } => Some(space_id.as_str()),
+            Self::ReactionRecorded { space_id, .. } => space_id.as_deref(),
+            Self::InteractionHandled(_)
+            | Self::CommandAcked
+            | Self::StreamGapRequested(_)
+            | Self::CapabilitiesUpdated
+            | Self::AuthStateUpdated(_)
+            | Self::Ignored(_) => None,
+        };
+        id.filter(|s| !s.is_empty())
     }
 }
 
@@ -195,19 +402,83 @@ pub async fn handle_envelope_with_timeout(
     env: InboundEnvelope,
     call_timeout: Duration,
 ) -> ChannelResult<InboundV2Outcome> {
+    handle_envelope_with_batch(ch, ws, bound, env, call_timeout, None)
+        .await
+        .0
+}
+
+/// Same as [`handle_envelope_with_timeout`], attaching sequential session batch metadata and
+/// returning the measured `handle_ms` for the next envelope's `prev_handle_ms` field.
+pub(crate) async fn handle_envelope_with_batch(
+    ch: &Channels,
+    ws: &str,
+    bound: &BoundDriver,
+    env: InboundEnvelope,
+    call_timeout: Duration,
+    batch: Option<InboundBatchMeta>,
+) -> (ChannelResult<InboundV2Outcome>, u64) {
+    let conn = bound.connection_id().to_owned();
     let kind = event_kind_label(&env.payload);
-    let result = dispatch_envelope(ch, ws, bound, env, call_timeout).await;
+    let event_id = env.event_id.as_str().to_owned();
+    let is_backfill = is_backfill_envelope(&env.payload);
+    let mode = if is_backfill { "backfill" } else { "live" };
+    let time_precision_ms = env.time_precision_ms;
+    let taken_at_ms = ch.now();
+    let lag = compute_inbound_lag(
+        env.occurred_at.as_i64(),
+        env.received_at.as_i64(),
+        taken_at_ms,
+        time_precision_ms,
+    );
+    if !is_backfill {
+        record_inbound_lag_metrics(lag);
+    }
+
+    let started = Instant::now();
+    let mut timings = StepTimings::default();
+    let result =
+        dispatch_envelope(ch, ws, bound, env, taken_at_ms, call_timeout, &mut timings).await;
+    let elapsed = started.elapsed();
+    let handle_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let space_id = result.as_ref().ok().and_then(InboundV2Outcome::space_id);
+
+    maybe_warn_inbound_late(
+        &conn,
+        kind,
+        &event_id,
+        space_id,
+        lag,
+        time_precision_ms,
+        batch,
+        is_backfill,
+    );
+    maybe_warn_inbound_slow(
+        &conn,
+        kind,
+        &event_id,
+        space_id,
+        handle_ms,
+        timings,
+        is_backfill,
+    );
+
     let outcome = match &result {
         Ok(out) => out.metric_label(),
         Err(_) => "error",
     };
+    metrics::histogram!(
+        "steve_channel_v2_inbound_handle_seconds",
+        "kind" => kind,
+    )
+    .record(elapsed.as_secs_f64());
     metrics::counter!(
         "steve_channel_v2_inbound_events_total",
         "kind" => kind,
         "outcome" => outcome,
+        "mode" => mode,
     )
     .increment(1);
-    result
+    (result, handle_ms)
 }
 
 async fn dispatch_envelope(
@@ -215,16 +486,28 @@ async fn dispatch_envelope(
     ws: &str,
     bound: &BoundDriver,
     env: InboundEnvelope,
+    now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let conn = bound.connection_id();
-    let now = ch.now();
     let event_id = env.event_id.as_str().to_owned();
     let occurred_at = env.occurred_at.as_i64();
 
     match env.payload {
         InboundEvent::MessageCreated(ev) => {
-            handle_message_created(ch, ws, conn, bound, &event_id, ev, now, call_timeout).await
+            handle_message_created(
+                ch,
+                ws,
+                conn,
+                bound,
+                &event_id,
+                ev,
+                now,
+                call_timeout,
+                timings,
+            )
+            .await
         }
         InboundEvent::MessageEdited(ev) => handle_message_edited(ch, ws, conn, ev),
         InboundEvent::MessageDeleted(ev) => handle_message_deleted(ch, ws, conn, ev),
@@ -234,7 +517,7 @@ async fn dispatch_envelope(
         InboundEvent::ReadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("read_updated")),
         InboundEvent::PinChanged(_ev) => Ok(InboundV2Outcome::Ignored("pin_changed")),
         InboundEvent::SpaceUpdated(ev) => {
-            handle_space_updated(ch, ws, conn, bound, ev, now, call_timeout).await
+            handle_space_updated(ch, ws, conn, bound, ev, now, call_timeout, timings).await
         }
         InboundEvent::MembershipChanged(ev) => {
             handle_membership_changed(ch, ws, conn, bound, ev, now).await
@@ -251,6 +534,7 @@ async fn dispatch_envelope(
                 occurred_at,
                 now,
                 call_timeout,
+                timings,
             )
             .await
         }
@@ -1119,6 +1403,7 @@ async fn run_member_sync_v2(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_space_updated(
     ch: &Channels,
     ws: &str,
@@ -1127,6 +1412,7 @@ async fn handle_space_updated(
     ev: SpaceUpdatedEvent,
     now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let ext = ev.space_id.as_str();
     if ext.is_empty() || ext.len() > MAX_V2_ID_LEN {
@@ -1188,8 +1474,10 @@ async fn handle_space_updated(
                         )
                     })?;
                 }
+                let t_sync = Instant::now();
                 run_member_sync_v2(ch, ws, conn, bound, ext, "space_joined", call_timeout, None)
                     .await;
+                timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
                 });
@@ -1293,6 +1581,7 @@ async fn handle_space_updated(
             | SpaceChangeKind::ExternalBoundaryChanged
             | SpaceChangeKind::MetadataChanged
     ) {
+        let t_sync = Instant::now();
         run_member_sync_v2(
             ch,
             ws,
@@ -1304,6 +1593,7 @@ async fn handle_space_updated(
             None,
         )
         .await;
+        timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
     }
 
     Ok(InboundV2Outcome::SpaceSynced { space_id })
@@ -1319,6 +1609,7 @@ async fn handle_message_created(
     ev: MessageCreatedEvent,
     now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let space_ext_owned = ev.locator.space_id.as_str().to_owned();
     let space_ext = space_ext_owned.as_str();
@@ -1383,7 +1674,8 @@ async fn handle_message_created(
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
     let mut skip_member_sync = false;
-    match prefetch_space_metadata(
+    let t_prefetch = Instant::now();
+    let prefetch_outcome = prefetch_space_metadata(
         ch,
         ws,
         conn,
@@ -1393,8 +1685,9 @@ async fn handle_message_created(
         "message_created",
         call_timeout,
     )
-    .await?
-    {
+    .await?;
+    timings.prefetch_ms = timings.prefetch_ms.saturating_add(elapsed_ms(t_prefetch));
+    match prefetch_outcome {
         PrefetchOutcome::Resolved { snap, meta } => {
             msg.space_kind = Some(map_space_kind(meta.kind));
             let trimmed = meta.name.trim();
@@ -1420,9 +1713,11 @@ async fn handle_message_created(
     // Persist Layer 1 v2 fields (`content_json`, `reply_to_message_id`, `actor_origin`) and any
     // `deleted` tombstone BEFORE rule evaluation / responder execution so rules always see
     // structured v2 metadata and deleted inbound messages never trigger rules.
+    let t_store = Instant::now();
     let mut inbound = ch
         .on_inbound_with_prefetched_space(ws, conn, msg, prefetched_info)
         .await?;
+    timings.store_ms = timings.store_ms.saturating_add(elapsed_ms(t_store));
 
     if !inbound.blocked && !inbound.message_id.is_empty() && !inbound.duplicate {
         let space_id = inbound.space_id.clone();
@@ -1475,7 +1770,9 @@ async fn handle_message_created(
                 && !inbound.message_id.is_empty()
                 && inbound.next != crate::Next::Record(crate::inbound::LABEL_ECHO)
             {
+                let t_respond = Instant::now();
                 inbound.response = ch.on_command(ws, conn, &inbound).await?;
+                timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
                 if let Some(r) = &inbound.response {
                     ch.store().write(|tx| {
                         crate::respond::mark_message_event(tx, &inbound.message_id, r)
@@ -1493,6 +1790,7 @@ async fn handle_message_created(
                 .flatten()
                 .is_none_or(|m| !m.members_complete);
             if !is_backfill && needs_member_sync && !skip_member_sync {
+                let t_sync = Instant::now();
                 run_member_sync_v2(
                     ch,
                     ws,
@@ -1504,8 +1802,11 @@ async fn handle_message_created(
                     prefetched_meta,
                 )
                 .await;
+                timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
             }
+            let t_respond = Instant::now();
             let r = ch.respond(ws, conn, &inbound).await?;
+            timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
             inbound.response = Some(r);
         }
     }
@@ -1606,12 +1907,14 @@ async fn handle_system_notice(
     occurred_at: i64,
     now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let space_ext = ev.space_id.as_str();
     if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
         return Err(ApiError::invalid("space_id"));
     }
     let facts = ch.facts(ws, conn)?;
+    let t_prefetch = Instant::now();
     let prefetched = prefetch_space_metadata(
         ch,
         ws,
@@ -1623,10 +1926,12 @@ async fn handle_system_notice(
         call_timeout,
     )
     .await?;
+    timings.prefetch_ms = timings.prefetch_ms.saturating_add(elapsed_ms(t_prefetch));
     let ext_id = format!("sys:{event_id}");
     let created = if occurred_at > 0 { occurred_at } else { now };
     let empty_arr = json!([]);
 
+    let t_store = Instant::now();
     let outcome = ch.store().write(|w| -> ChannelResult<InboundV2Outcome> {
         let system_id = facts_system(w, &facts.account_id)?;
         if let PrefetchOutcome::Resolved {
@@ -1691,6 +1996,7 @@ async fn handle_system_notice(
             message_id,
         })
     })?;
+    timings.store_ms = timings.store_ms.saturating_add(elapsed_ms(t_store));
     Ok(outcome)
 }
 
@@ -2483,5 +2789,297 @@ mod tests {
             panic!("after leader drop, subsequent caller must be able to lead");
         };
         drop(next_guard);
+    }
+
+    #[derive(Clone, Debug)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: BTreeMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct CaptureSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    struct FieldVisitor(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.insert(field.name().into(), value.to_string());
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().into(), value.to_string());
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().into(), value.into());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() <= &tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = FieldVisitor(BTreeMap::new());
+            event.record(&mut visitor);
+            self.events.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields: visitor.0,
+            });
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warns(f: impl FnOnce()) -> Vec<CapturedEvent> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: events.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, f);
+        let guard = events.lock().unwrap();
+        guard.clone()
+    }
+
+    #[test]
+    fn inbound_lag_thresholds_precision_and_zero_timestamps() {
+        let base = 1_750_000_000_000_i64;
+        // Precision = 1 ms -> threshold = 30_000 + 5_000 + 1 = 35_001 ms.
+        let at_limit = compute_inbound_lag(base, base + 20_000, base + 35_001, 1);
+        assert_eq!(at_limit.source_lag_ms, Some(20_000));
+        assert_eq!(at_limit.delivery_lag_ms, Some(15_001));
+        assert_eq!(at_limit.total_lag_ms, Some(35_001));
+        assert_eq!(at_limit.threshold_ms, 35_001);
+        assert!(!at_limit.is_late());
+
+        let over_limit = compute_inbound_lag(base, base + 25_000, base + 35_002, 1);
+        assert!(over_limit.is_late());
+
+        let batch = Some(InboundBatchMeta {
+            seq: 42,
+            size: 3,
+            prev_handle_ms: Some(1_234),
+        });
+        let captured = capture_warns(|| {
+            maybe_warn_inbound_late(
+                "con_1",
+                "message_created",
+                "ev_ok",
+                Some("spc_1"),
+                at_limit,
+                1,
+                batch,
+                false,
+            );
+            maybe_warn_inbound_late(
+                "con_1",
+                "message_created",
+                "ev_late",
+                Some("spc_1"),
+                over_limit,
+                1,
+                batch,
+                false,
+            );
+        });
+        assert_eq!(captured.len(), 1);
+        let ev = &captured[0];
+        assert_eq!(ev.level, tracing::Level::WARN);
+        assert_eq!(
+            ev.fields.get("message").map(String::as_str),
+            Some("channel inbound late")
+        );
+        assert_eq!(
+            ev.fields.get("connection").map(String::as_str),
+            Some("con_1")
+        );
+        assert_eq!(
+            ev.fields.get("kind").map(String::as_str),
+            Some("message_created")
+        );
+        assert_eq!(
+            ev.fields.get("event_id").map(String::as_str),
+            Some("ev_late")
+        );
+        assert_eq!(ev.fields.get("space_id").map(String::as_str), Some("spc_1"));
+        assert_eq!(
+            ev.fields.get("source_lag_ms").map(String::as_str),
+            Some("25000")
+        );
+        assert_eq!(
+            ev.fields.get("delivery_lag_ms").map(String::as_str),
+            Some("10002")
+        );
+        assert_eq!(ev.fields.get("batch_seq").map(String::as_str), Some("42"));
+        assert_eq!(ev.fields.get("batch_size").map(String::as_str), Some("3"));
+        assert_eq!(
+            ev.fields.get("prev_handle_ms").map(String::as_str),
+            Some("1234")
+        );
+        assert!(!ev.fields.contains_key("text"));
+        assert!(!ev.fields.contains_key("sender_name"));
+
+        // Coarse provider clock (minute precision) does not false-alarm at 59 s lag.
+        let coarse_ok = compute_inbound_lag(base, base + 59_000, base + 59_000, 60_000);
+        assert_eq!(coarse_ok.threshold_ms, 95_000);
+        assert!(!coarse_ok.is_late());
+        let coarse_late = compute_inbound_lag(base, base + 95_001, base + 95_001, 60_000);
+        assert!(coarse_late.is_late());
+
+        // Negative clock skew never false-alarms and clamps histogram seconds to 0.0.
+        let skewed = compute_inbound_lag(base + 3_000, base, base + 50, 1);
+        assert_eq!(skewed.source_lag_ms, Some(-3_000));
+        assert!(!skewed.is_late());
+        assert_eq!(lag_ms_to_histogram_secs(-3_000), 0.0);
+
+        // Zero or negative timestamps are ignored without warning.
+        for (occ, rec) in [(0, base), (base, 0), (0, 0), (-1, base)] {
+            let ignored = compute_inbound_lag(occ, rec, base + 120_000, 1);
+            assert_eq!(ignored.source_lag_ms, None);
+            assert_eq!(ignored.delivery_lag_ms, None);
+            assert_eq!(ignored.total_lag_ms, None);
+            assert!(!ignored.is_late());
+            let warns = capture_warns(|| {
+                maybe_warn_inbound_late(
+                    "con_1",
+                    "message_created",
+                    "ev_zero",
+                    None,
+                    ignored,
+                    1,
+                    None,
+                    false,
+                );
+            });
+            assert!(warns.is_empty());
+        }
+    }
+
+    #[test]
+    fn inbound_lag_and_slow_warns_exclude_backfill_and_report_slowest_step() {
+        let base = 1_750_000_000_000_i64;
+        let very_late = compute_inbound_lag(base, base + 3_600_000, base + 3_600_500, 1);
+        assert!(very_late.is_late());
+
+        let mut msg_ev = MessageCreatedEvent {
+            locator: steve_channel_api::MessageLocator::from_source("sp_ext", "m_1"),
+            thread_id: None,
+            root_locator: None,
+            reply_to: None,
+            sender: PrincipalRef::human("u_1", "Alice"),
+            actor_origin: ActorOrigin::Peer,
+            content: steve_channel_api::MessageContent::plain("secret message body"),
+            created_at: steve_channel_api::TimestampMs::new(base),
+            edited_at: None,
+            mentions_self: false,
+            is_backfill: true,
+            reactions: vec![],
+            deleted: None,
+        };
+        assert!(is_backfill_envelope(&InboundEvent::MessageCreated(
+            msg_ev.clone()
+        )));
+        msg_ev.is_backfill = false;
+        assert!(!is_backfill_envelope(&InboundEvent::MessageCreated(msg_ev)));
+
+        let backfill_warns = capture_warns(|| {
+            maybe_warn_inbound_late(
+                "con_1",
+                "message_created",
+                "ev_bf",
+                Some("spc_1"),
+                very_late,
+                1,
+                None,
+                true,
+            );
+            maybe_warn_inbound_slow(
+                "con_1",
+                "message_created",
+                "ev_bf",
+                Some("spc_1"),
+                INBOUND_SLOW_HANDLE_MS + 500,
+                StepTimings {
+                    prefetch_ms: 5_500,
+                    ..StepTimings::default()
+                },
+                true,
+            );
+        });
+        assert!(backfill_warns.is_empty());
+
+        let timings = StepTimings {
+            prefetch_ms: 120,
+            store_ms: 40,
+            member_sync_ms: 4_700,
+            respond_ms: 141,
+        };
+        assert_eq!(timings.slowest_step(), "member_sync");
+        assert_eq!(StepTimings::default().slowest_step(), "dispatch");
+        assert_eq!(
+            StepTimings {
+                respond_ms: 10,
+                ..StepTimings::default()
+            }
+            .slowest_step(),
+            "respond"
+        );
+
+        let slow_warns = capture_warns(|| {
+            // Exactly at threshold does not warn.
+            maybe_warn_inbound_slow(
+                "con_1",
+                "message_created",
+                "ev_edge",
+                Some("spc_1"),
+                INBOUND_SLOW_HANDLE_MS,
+                timings,
+                false,
+            );
+            // Above threshold warns with step breakdown.
+            maybe_warn_inbound_slow(
+                "con_1",
+                "message_created",
+                "ev_slow",
+                Some("spc_1"),
+                INBOUND_SLOW_HANDLE_MS + 1,
+                timings,
+                false,
+            );
+        });
+        assert_eq!(slow_warns.len(), 1);
+        let ev = &slow_warns[0];
+        assert_eq!(ev.level, tracing::Level::WARN);
+        assert_eq!(
+            ev.fields.get("message").map(String::as_str),
+            Some("channel inbound slow handling")
+        );
+        assert_eq!(
+            ev.fields.get("event_id").map(String::as_str),
+            Some("ev_slow")
+        );
+        assert_eq!(ev.fields.get("handle_ms").map(String::as_str), Some("5001"));
+        assert_eq!(
+            ev.fields.get("slowest_step").map(String::as_str),
+            Some("member_sync")
+        );
+        assert_eq!(
+            ev.fields.get("member_sync_ms").map(String::as_str),
+            Some("4700")
+        );
+        assert_eq!(
+            ev.fields.get("prefetch_ms").map(String::as_str),
+            Some("120")
+        );
+        assert_eq!(ev.fields.get("respond_ms").map(String::as_str), Some("141"));
     }
 }

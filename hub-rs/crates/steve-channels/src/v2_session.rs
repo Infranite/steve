@@ -1262,6 +1262,7 @@ async fn run_subscription_loop(
         }
 
         let mut stream_reason = "stream_closed";
+        let mut prev_handle_ms: Option<u64> = None;
         loop {
             let maybe_batch = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -1273,11 +1274,25 @@ async fn run_subscription_loop(
 
             let mut auth_revoked = false;
             let mut recoverable_failed = false;
+            let batch_size = batch.events.len();
             for env in batch.events {
                 let event_id = env.event_id.as_str().to_owned();
-                match inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, cfg.call_timeout)
-                    .await
-                {
+                let batch_meta = inbound_v2::InboundBatchMeta {
+                    seq: batch.seq,
+                    size: batch_size,
+                    prev_handle_ms,
+                };
+                let (outcome, handle_ms) = inbound_v2::handle_envelope_with_batch(
+                    ch,
+                    ws,
+                    bound,
+                    env,
+                    cfg.call_timeout,
+                    Some(batch_meta),
+                )
+                .await;
+                prev_handle_ms = Some(handle_ms);
+                match outcome {
                     Ok(InboundV2Outcome::StreamGapRequested(gap)) => {
                         clear_connection_membership_verified(ch, connection_id);
                         gap_worker.enqueue(
