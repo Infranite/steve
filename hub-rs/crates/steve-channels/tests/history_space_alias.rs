@@ -439,6 +439,49 @@ fn messages_in_space(store: &Store, space_id: &str) -> Vec<messages::ChanMessage
     messages::page_before(store, space_id, ME, None, 100).unwrap()
 }
 
+const BG_GET_SPACE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+const BG_GET_SPACE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const BG_GET_SPACE_QUIET_WINDOW: Duration = Duration::from_millis(100);
+
+async fn wait_for_completed_get_space(drv: &AliasTestDriver, space_ext: &str, expected: usize) {
+    let deadline = tokio::time::Instant::now() + BG_GET_SPACE_POLL_TIMEOUT;
+    loop {
+        let completed = drv.completed_get_space_calls();
+        let count = completed.iter().filter(|s| s.as_str() == space_ext).count();
+        if count >= expected {
+            assert_eq!(
+                count,
+                expected,
+                "expected {expected} completed get_space calls for {space_ext}, got {count} (all calls={:?}, completed={completed:?})",
+                drv.get_space_calls()
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out after {:?} waiting for {expected} completed get_space calls for {space_ext} (got {count}, all calls={:?}, completed={completed:?})",
+            BG_GET_SPACE_POLL_TIMEOUT,
+            drv.get_space_calls()
+        );
+        tokio::time::sleep(BG_GET_SPACE_POLL_INTERVAL).await;
+    }
+}
+
+async fn assert_get_space_stays<F>(drv: &AliasTestDriver, label: &str, mut predicate: F)
+where
+    F: FnMut(&[String]) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + BG_GET_SPACE_QUIET_WINDOW;
+    loop {
+        let calls = drv.get_space_calls();
+        assert!(predicate(&calls), "{label}: calls={calls:?}");
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(BG_GET_SPACE_POLL_INTERVAL).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn history_sync_resolves_canonical_space_aliases_and_fails_closed_otherwise() {
     let h = setup();
@@ -712,12 +755,12 @@ async fn history_sync_resolves_canonical_space_aliases_and_fails_closed_otherwis
     assert_eq!(direct.recovered, 2);
     assert_eq!(direct.alias_resolved, 0);
     assert_eq!(direct.dropped_unexpected_space, 0);
-    tokio::task::yield_now().await;
-    assert_eq!(drv.get_space_calls().len(), calls_before);
-    assert!(
-        !drv.get_space_calls().iter().any(|s| s == "ext_direct_1"),
-        "exact-match backfill must not trigger get_space when avatar is already present"
-    );
+    assert_get_space_stays(
+        &drv,
+        "exact-match backfill must not trigger get_space when avatar is already present",
+        |calls| calls.len() == calls_before && !calls.iter().any(|s| s == "ext_direct_1"),
+    )
+    .await;
 
     // Case 2: legacy numeric/alternate id resolved via `meta.space_id` (`get_space` called once).
     let alias_res = backfill_single_space(
@@ -982,10 +1025,15 @@ async fn history_sync_exact_match_missing_avatar_backfill_is_bounded_and_cooled_
     assert_eq!(pass1.alias_resolved, 0);
     assert_eq!(pass1.dropped_unexpected_space, 0);
 
-    steve_runtime::testkit::eventually(
-        "missing-avatar group backfill get_space completes",
-        || async {
-            drv.completed_get_space_calls()
+    wait_for_completed_get_space(&drv, "ext_direct_no_avatar", 1).await;
+    // Poll across a quiet window so `run_group_avatar_backfill` can settle
+    // `AvatarBackfillGuard::finish(Absent)` (atomic transition from `in_flight` to `cooldowns`)
+    // while failing immediately if a duplicate `get_space` arrives.
+    assert_get_space_stays(
+        &drv,
+        "exact-match missing-avatar backfill must issue at most 1 off-loop get_space across a page",
+        |calls| {
+            calls
                 .iter()
                 .filter(|s| s.as_str() == "ext_direct_no_avatar")
                 .count()
@@ -993,17 +1041,6 @@ async fn history_sync_exact_match_missing_avatar_backfill_is_bounded_and_cooled_
         },
     )
     .await;
-    // Allow `run_group_avatar_backfill` to settle `guard.finish(Absent)` before the second pass;
-    // `GroupAvatarBackfillGuard::finish` transitions atomically from `in_flight` to `cooldowns`.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(
-        drv.get_space_calls()
-            .iter()
-            .filter(|s| s.as_str() == "ext_direct_no_avatar")
-            .count(),
-        1,
-        "exact-match missing-avatar backfill must issue at most 1 off-loop get_space across a page"
-    );
 
     drv.set_history(
         "ext_direct_no_avatar",
@@ -1050,13 +1087,16 @@ async fn history_sync_exact_match_missing_avatar_backfill_is_bounded_and_cooled_
     assert_eq!(pass2.alias_resolved, 0);
     assert_eq!(pass2.dropped_unexpected_space, 0);
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(
-        drv.get_space_calls()
-            .iter()
-            .filter(|s| s.as_str() == "ext_direct_no_avatar")
-            .count(),
-        1,
-        "absent cooldown must keep missing-avatar group backfill bounded to 1 get_space across passes"
-    );
+    assert_get_space_stays(
+        &drv,
+        "absent cooldown must keep missing-avatar group backfill bounded to 1 get_space across passes",
+        |calls| {
+            calls
+                .iter()
+                .filter(|s| s.as_str() == "ext_direct_no_avatar")
+                .count()
+                == 1
+        },
+    )
+    .await;
 }
