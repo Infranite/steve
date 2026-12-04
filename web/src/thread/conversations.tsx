@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon, SquareIcon } from "lucide-react"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordAroundFallback, type RecordBeforeCursor, type RecordRemoteCursor, type RecordRemoteStatus, type SkipDetail } from "@/api/conversations"
-import { deriveOlderPagingState, handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, mergeLiveRecordReload, mergeOlderRecords, shownUpTo, skipConnectionHref, UNDO_TICK_MS, workingHandlingLabel } from "@/thread/channel-record"
+import { deriveOlderPagingState, handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, shownUpTo, skipConnectionHref, UNDO_TICK_MS, workingHandlingLabel } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -30,7 +30,11 @@ export const READ_EV = "steve-conversation-read"
 /** one IM conversation, its messages as the chat renders them plus what only IM turns have, and its full record (#243):
  *  every message of the chat you may see, newest page first (or centered around `focusMessage` when anchored from a
  *  decision card), with older and newer pages on demand. Showing up to the newest end moves your read marker. */
-export function useConversation(space: string | undefined, focusMessage?: string) {
+export function useConversation(
+  space: string | undefined,
+  focusMessage?: string,
+  opts?: { readingOlder?: () => boolean },
+) {
   type Data = {
     badge: ConvBadge
     msgs: Msg[]
@@ -50,6 +54,8 @@ export function useConversation(space: string | undefined, focusMessage?: string
   const scope = JSON.stringify([hub, workspace, space])
   const [state, setState] = useState<{ scope: string; data?: Data | null; error: boolean; loading: boolean; older: boolean; olderError: string; emptyAutoAttempts: number; newer: boolean }>({ scope, error: false, loading: !!space, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
   const request = useRef(0), scopeEpoch = useRef(0), current = useRef(scope), marked = useRef({ scope, at: 0 }), olderInFlight = useRef(false)
+  const readingOlderRef = useRef(opts?.readingOlder)
+  readingOlderRef.current = opts?.readingOlder
   current.current = scope
   /* what is on screen now, for a reload whose record failed */
   const shown = useRef<typeof state>(state); shown.current = state
@@ -63,11 +69,12 @@ export function useConversation(space: string | undefined, focusMessage?: string
     marked.current.at = at
     conversationsApi.read(space, at).then(() => window.dispatchEvent(new CustomEvent(READ_EV, { detail: { space } })), () => {})
   }, [space, scope])
-  const load = useCallback(() => {
+  const load = useCallback((loadOpts?: { reset?: boolean }) => {
     const id = ++request.current
     if (!space) return
+    const reset = !!loadOpts?.reset
     setState(old => old.scope === scope
-      ? { ...old, error: false, loading: true, newer: false }
+      ? { ...old, error: false, loading: true, newer: false, ...(reset ? { olderError: "", emptyAutoAttempts: 0 } : {}) }
       : { scope, data: undefined, error: false, loading: true, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
     /* the record only adds to the conversation: when it fails, what was shown of it stays and the turns still load */
     const recordReq = focus
@@ -77,7 +84,8 @@ export function useConversation(space: string | undefined, focusMessage?: string
     Promise.all([conversationsApi.messages(space), record]).then(([r, rec]) => {
       if (!active(id)) return
       setState(old => {
-        const before = old.scope === scope ? old.data ?? undefined : undefined
+        const before = !reset && old.scope === scope ? old.data ?? undefined : undefined
+        const keepOldest = !reset && readingOlderRef.current?.() === true
         const merged = !rec.ok
           ? {
               records: before?.records ?? [],
@@ -86,11 +94,12 @@ export function useConversation(space: string | undefined, focusMessage?: string
               remoteNext: before?.remoteNext ?? null,
               historyEnd: before?.historyEnd ?? false,
               remoteStatus: before?.remoteStatus,
+              newer: before?.newer ?? null,
             }
           : focus
-            ? { records: rec.r?.records ?? [], ...deriveOlderPagingState(rec.r) }
-            : mergeLiveRecordReload(before && before.anchoredTo === focus ? before : undefined, rec.r)
-        const newer = rec.ok ? (rec.r?.has_newer ? rec.r.newer ?? null : null) : before?.newer ?? null
+            ? { records: rec.r?.records ?? [], ...deriveOlderPagingState(rec.r), newer: null }
+            : mergeLiveRecordReload(before && before.anchoredTo === focus ? before : undefined, rec.r, undefined, keepOldest)
+        const newer = rec.ok ? (merged.newer ?? (rec.r?.has_newer ? rec.r.newer ?? null : null)) : before?.newer ?? null
         const aroundFallback: RecordAroundFallback | null = !!focus && rec.ok && rec.r?.around_found === false
           ? (rec.r.around_reason === "purged" ? "purged" : "missing")
           : null
@@ -162,7 +171,7 @@ export function useConversation(space: string | undefined, focusMessage?: string
       setState(old => {
         if (old.scope !== scope || !old.data) return { ...old, older: false }
         if (isRemote && (rec?.remote_status === "error" || rec?.remote_status === "unavailable")) {
-          const { records } = mergeOlderRecords(old.data.records, rec?.records ?? [])
+          const { records, trimmedNewer } = mergeOlderRecords(old.data.records, rec?.records ?? [])
           return {
             ...old,
             older: false,
@@ -174,14 +183,15 @@ export function useConversation(space: string | undefined, focusMessage?: string
               remoteNext: rec.remote_next ?? remoteCursor ?? old.data.remoteNext,
               historyEnd: false,
               remoteStatus: rec.remote_status,
+              newer: trimmedNewer ?? old.data.newer,
             },
           }
         }
-        const { records, addedCount } = mergeOlderRecords(old.data.records, rec?.records ?? [])
+        const { records, addedCount, trimmedNewer } = mergeOlderRecords(old.data.records, rec?.records ?? [])
         const paging = deriveOlderPagingState(rec)
         const emptyAutoAttempts = addedCount > 0 || manual
           ? 0
-          : isRemote && !paging.historyEnd
+          : !paging.historyEnd && (!!paging.next || paging.remoteMore)
             ? old.emptyAutoAttempts + 1
             : old.emptyAutoAttempts
         return {
@@ -197,6 +207,7 @@ export function useConversation(space: string | undefined, focusMessage?: string
             remoteNext: paging.remoteNext,
             historyEnd: paging.historyEnd,
             remoteStatus: paging.remoteStatus,
+            newer: trimmedNewer ?? old.data.newer,
           },
         }
       })
@@ -218,10 +229,20 @@ export function useConversation(space: string | undefined, focusMessage?: string
       let updatedForRead: Data | null = null
       setState(old => {
         if (old.scope !== scope || !old.data) return { ...old, newer: false }
-        const have = new Set(old.data.records.map((r) => r.id))
-        const records = [...old.data.records, ...(rec?.records ?? []).filter((r) => !have.has(r.id))]
+        const { records, trimmedOlder } = mergeNewerRecords(old.data.records, rec?.records ?? [])
         const nextNewer = rec?.has_newer ? rec.newer ?? null : null
-        const nextData: Data = { ...old.data, records, newer: nextNewer }
+        const nextData: Data = {
+          ...old.data,
+          records,
+          newer: nextNewer,
+          ...(trimmedOlder ? {
+            next: trimmedOlder,
+            remoteMore: false,
+            remoteNext: null,
+            historyEnd: false,
+            remoteStatus: "idle" as const,
+          } : {}),
+        }
         if (!nextNewer) updatedForRead = nextData
         return { ...old, newer: false, data: nextData }
       })
@@ -238,6 +259,8 @@ export function useConversation(space: string | undefined, focusMessage?: string
       olderInFlight.current = false
     }
   }, [load])
+  const reload = useCallback(() => load(), [load])
+  const jumpToLatest = useCallback(() => load({ reset: true }), [load])
   const liveReload = useCallback(() => {
     if (shown.current?.scope === scope && shown.current.data?.newer) return
     load()
@@ -251,12 +274,13 @@ export function useConversation(space: string | undefined, focusMessage?: string
     data: mine ? state.data : undefined,
     error: mine && state.error,
     loading: mine ? state.loading : !!space,
-    reload: load,
+    reload,
     older,
     loadingOlder: mine && state.older,
     olderError: mine ? state.olderError : "",
     emptyAutoAttempts: mine ? state.emptyAutoAttempts : 0,
     loadNewer,
+    jumpToLatest,
     loadingNewer: mine && state.newer,
   }
 }

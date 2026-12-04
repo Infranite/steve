@@ -390,13 +390,25 @@ async fn conversation_record(
     }
 
     if query.wants_remote() && (local.record_count == 0 || query.remote_before.is_some()) {
+        let now_ms = ch.now();
+        let page_token = query.trimmed_remote_page_token();
+        let server_ceiling_ms = local
+            .oldest_local_ms
+            .or(query.before)
+            .unwrap_or(now_ms)
+            .min(now_ms);
+        let requested_before_ms = query
+            .remote_before
+            .or(query.before)
+            .unwrap_or(server_ceiling_ms);
+        let before_ms = if page_token.is_none() {
+            requested_before_ms.min(server_ceiling_ms)
+        } else {
+            requested_before_ms.min(now_ms)
+        };
         let cursor = steve_channels::history_paging::RemoteBeforeCursor {
-            before_ms: query
-                .remote_before
-                .or(query.before)
-                .or(local.oldest_local_ms)
-                .unwrap_or_else(|| ch.now()),
-            page_token: query.trimmed_remote_page_token(),
+            before_ms,
+            page_token,
         };
         let meta = ch
             .older_history_fetch(&viewer, &local.space_id, cursor, local.limit)

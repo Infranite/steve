@@ -129,7 +129,8 @@ export default function ImPage({ connection, space, focusMessage }: { connection
   const t = useT()
   const { channels, error: channelsError, retry } = useChannels()
   useShellSelector(() => st.bots.steve)
-  const conversation = useConversation(space, focusMessage)
+  const readingOlderRef = useRef(() => false)
+  const conversation = useConversation(space, focusMessage, { readingOlder: () => readingOlderRef.current() })
   const desktop = useDesktopLayout(DESKTOP_LG_BREAKPOINT_PX)
   /* remember whether `space` was opened from the visible list so opening a shared group keeps the user's chosen account */
   const openedFromList = useRef<{ space: string; fromList: boolean } | null>(null)
@@ -182,7 +183,7 @@ export default function ImPage({ connection, space, focusMessage }: { connection
             onOpened={(openedSpace) => { openedFromList.current = { space: openedSpace, fromList: true } }}
             className={desktop ? "w-80 shrink-0 border-r border-border/60" : space ? "hidden" : "min-w-0 flex-1"} />
           {(desktop || space) && (space
-            ? <ImConversation key={space} space={space} focusMessage={focusMessage} conversation={conversation} back={desktop ? undefined : backHref} cameFromList={cameFromList} closeTo={backHref}
+            ? <ImConversation key={space} space={space} focusMessage={focusMessage} conversation={conversation} readingOlderRef={readingOlderRef} back={desktop ? undefined : backHref} cameFromList={cameFromList} closeTo={backHref}
                 onClosed={(closedSpace) => setListChange((prev) => ({ space: closedSpace, closed: true, seq: (prev?.seq ?? 0) + 1 }))} />
             : <div className="flex min-w-0 flex-1 items-center justify-center" data-im-empty><Empty icon={<MessagesSquareIcon />} title={t("thread:conv.pickOne")} /></div>)}
         </div>
@@ -361,11 +362,11 @@ const ConversationRow = memo(function ConversationRow({ r, on, busy, onOpen, onC
 /** how far from the end still counts as reading the latest: new messages keep it in view */
 const STICK_PX = 80
 
-function ImConversation({ space, focusMessage, conversation, back, cameFromList, closeTo, onClosed }: {
-  space: string; focusMessage?: string; conversation: ReturnType<typeof useConversation>; back?: string; cameFromList?: boolean; closeTo: string; onClosed?: (space: string) => void
+function ImConversation({ space, focusMessage, conversation, readingOlderRef, back, cameFromList, closeTo, onClosed }: {
+  space: string; focusMessage?: string; conversation: ReturnType<typeof useConversation>; readingOlderRef: { current: () => boolean }; back?: string; cameFromList?: boolean; closeTo: string; onClosed?: (space: string) => void
 }) {
   const t = useT()
-  const { data, error, loading, reload, older, loadingOlder, olderError, emptyAutoAttempts, loadNewer, loadingNewer } = conversation
+  const { data, error, loading, reload, older, loadingOlder, olderError, emptyAutoAttempts, loadNewer, jumpToLatest, loadingNewer } = conversation
   const focus = focusMessage?.trim() || undefined
   const focusKey = focus ? `${space}\0${focus}` : null
   const me = useMe()?.party_id ?? null
@@ -409,16 +410,32 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
   const [stoppingTurn, setStoppingTurn] = useState(false)
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(!focusKey), fromEnd = useRef(0)
-  const prependAnchor = useRef<{ oldestId: string | null; count: number; scrollHeight: number; scrollTop: number } | null>(null)
+  readingOlderRef.current = () => !stuck.current
+  const prependAnchor = useRef<{ oldestId: string | null; oldestTop: number | null; scrollHeight: number; scrollTop: number } | null>(null)
+  const programmaticTop = useRef<number | null>(null)
   const scrolledFocus = useRef<string | null>(null)
   const [unresolvedFallback, setUnresolvedFallback] = useState<{ focus: string; reason: RecordAroundFallback } | null>(null)
   const lastTop = useRef(0), lastHeight = useRef(0)
-  const pinBottom = useCallback((el: HTMLDivElement) => {
-    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
-    lastTop.current = el.scrollTop
+  const setProgrammaticScrollTop = useCallback((el: HTMLDivElement, target: number) => {
+    const prev = el.scrollTop
+    const max = Math.max(0, el.scrollHeight - el.clientHeight)
+    el.scrollTop = Math.max(0, Math.min(target, max))
+    const applied = el.scrollTop
+    if (Math.abs(applied - prev) > 0.5) {
+      programmaticTop.current = applied
+    }
+    lastTop.current = applied
     lastHeight.current = el.scrollHeight
-    fromEnd.current = el.scrollHeight - el.scrollTop
+    fromEnd.current = el.scrollHeight - applied
   }, [])
+  const relativeTopOf = (el: HTMLDivElement, id: string | null): number | null => {
+    if (!id) return null
+    const node = el.querySelector(`[data-msg="${CSS.escape(id)}"]`) as HTMLElement | null
+    return node ? node.getBoundingClientRect().top - el.getBoundingClientRect().top : null
+  }
+  const pinBottom = useCallback((el: HTMLDivElement) => {
+    setProgrammaticScrollTop(el, Math.max(0, el.scrollHeight - el.clientHeight))
+  }, [setProgrammaticScrollTop])
   const hold = useCallback(() => {
     stuck.current = false
     const el = scroller.current
@@ -448,10 +465,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
           const targetRect = target.getBoundingClientRect()
           const targetTopInScroller = targetRect.top - elRect.top + el.scrollTop
           const centered = targetTopInScroller - Math.max(0, (el.clientHeight - targetRect.height) / 2)
-          el.scrollTop = Math.max(0, Math.min(centered, el.scrollHeight - el.clientHeight))
-          lastTop.current = el.scrollTop
-          lastHeight.current = el.scrollHeight
-          fromEnd.current = el.scrollHeight - el.scrollTop
+          setProgrammaticScrollTop(el, centered)
           scrolledFocus.current = focusKey
           setUnresolvedFallback(null)
           return
@@ -474,23 +488,28 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     const anchor = prependAnchor.current
     if (anchor) {
       const curOldest = visibleRecords[0]?.id ?? null
-      const prepended = curOldest !== anchor.oldestId || visibleRecords.length > anchor.count
+      const prepended = anchor.oldestId !== null && curOldest !== null && curOldest !== anchor.oldestId
       if (prepended) {
-        const delta = Math.max(0, el.scrollHeight - anchor.scrollHeight)
-        el.scrollTop = Math.max(0, anchor.scrollTop + delta)
-        lastTop.current = el.scrollTop
-        lastHeight.current = el.scrollHeight
-        fromEnd.current = el.scrollHeight - el.scrollTop
+        const curRel = anchor.oldestTop !== null ? relativeTopOf(el, anchor.oldestId) : null
+        if (curRel !== null && anchor.oldestTop !== null) {
+          setProgrammaticScrollTop(el, el.scrollTop + (curRel - anchor.oldestTop))
+        } else {
+          const delta = Math.max(0, el.scrollHeight - anchor.scrollHeight)
+          setProgrammaticScrollTop(el, anchor.scrollTop + delta)
+        }
         prependAnchor.current = null
       } else if (!loadingOlder) {
         prependAnchor.current = null
+      } else {
+        anchor.scrollHeight = el.scrollHeight
+        anchor.oldestTop = relativeTopOf(el, anchor.oldestId)
       }
     } else if (stuck.current) pinBottom(el)
-  }, [items, ownedDrafts, hasSpaceLive, pinBottom, focusKey, focus, data, visibleRecords, loadingOlder])
+  }, [items, ownedDrafts, hasSpaceLive, pinBottom, setProgrammaticScrollTop, focusKey, focus, data, visibleRecords, loadingOlder])
   useEffect(() => {
     scrolledFocus.current = null
     setUnresolvedFallback(null)
-    stuck.current = !focusKey; prependAnchor.current = null; lastTop.current = 0; lastHeight.current = 0
+    stuck.current = !focusKey; prependAnchor.current = null; programmaticTop.current = null; lastTop.current = 0; lastHeight.current = 0
     const el = scroller.current, inner = el?.firstElementChild
     if (!el || !inner) return
     const syncBottom = () => {
@@ -510,9 +529,10 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     const el = scroller.current
     if (!el || loadingOlder) return
     if (!prependAnchor.current) {
+      const oldestId = visibleRecords[0]?.id ?? null
       prependAnchor.current = {
-        oldestId: visibleRecords[0]?.id ?? null,
-        count: visibleRecords.length,
+        oldestId,
+        oldestTop: relativeTopOf(el, oldestId),
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
       }
@@ -524,6 +544,17 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
     const el = scroller.current
     if (!el) return
     const top = el.scrollTop
+    const prevTop = lastTop.current
+    const wasProgrammatic =
+      programmaticTop.current !== null && Math.abs(top - programmaticTop.current) <= 1.5
+    if (programmaticTop.current !== null) programmaticTop.current = null
+    if (wasProgrammatic) {
+      lastTop.current = top
+      lastHeight.current = el.scrollHeight
+      fromEnd.current = el.scrollHeight - top
+      return
+    }
+    const scrolledUp = top < prevTop - 1
     const dist = el.scrollHeight - top - el.clientHeight
     if (dist < STICK_PX) {
       stuck.current = true
@@ -535,13 +566,17 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
       lastHeight.current = el.scrollHeight
     }
     fromEnd.current = el.scrollHeight - top
-    if (prependAnchor.current) prependAnchor.current.scrollTop = top
+    if (prependAnchor.current) {
+      prependAnchor.current.scrollTop = top
+      prependAnchor.current.oldestTop = relativeTopOf(el, prependAnchor.current.oldestId)
+    }
     const focusSettled = !focusKey || scrolledFocus.current === focusKey
     if (focusSettled && data && shouldAutoLoadOlder({
       scrollTop: top,
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
       stuckAtBottom: stuck.current,
+      scrolledUp,
       hasNext: !!data.next,
       hasRemote: data.remoteMore,
       loadingOlder,
@@ -675,7 +710,11 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
             const focused = x.k === "msg" && !!focus && x.r.id === focus
             return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
-          {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => go("#/c/" + encodeURIComponent(space))} />}
+          {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => {
+            stuck.current = true
+            if (focus) go("#/c/" + encodeURIComponent(space))
+            else jumpToLatest()
+          }} />}
           {data && !data.newer && <SpaceLiveSteps space={space} memory={memory} onStop={() => void stopLiveTurn()} stopping={stoppingTurn} />}
           {data && !data.newer && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>

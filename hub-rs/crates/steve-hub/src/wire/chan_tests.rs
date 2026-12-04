@@ -2292,6 +2292,18 @@ async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isola
     )
     .await
     .unwrap();
+    h.store
+        .write(|w| {
+            steve_store::channel_positions::save_space_reconciled_at(
+                w,
+                WS,
+                &con_bot,
+                "spc_http_old",
+                now,
+                now,
+            )
+        })
+        .unwrap();
 
     drv.seed_history_message(MessageCreatedEvent {
         locator: MessageLocator {
@@ -2327,7 +2339,32 @@ async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isola
     }
     assert_eq!(drv.history_call_count(), calls_before_validation);
 
-    // 2) Non-owner regular member opens record (probe reports remote_more=true), then pages >7d.
+    // 1b) Seed an uncached message newer than `local_ms` on the driver and verify that passing a
+    //     far-future `remote_before` (OP-1) gets clamped to server ceiling (`local_ms`), never
+    //     fetching messages newer than `local_ms` or poisoning later member requests.
+    let between_ms = now - 30_000;
+    drv.seed_history_message(MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from("http_between_future_guard")),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain("should stay outside clamped remote window"),
+        created_at: TimestampMs::new(between_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    });
+
+    // 2) Non-owner regular member opens record (probe reports remote_more=true), then pages >7d
+    //    even with an inflated far-future `remote_before` parameter (clamped to `before`/`local_ms`).
     let (st_open, open_body) =
         get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", "limit=100").await;
     assert_eq!(st_open, axum::http::StatusCode::OK, "{open_body}");
@@ -2339,10 +2376,12 @@ async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isola
     let before = open_records[0]["created"].as_i64().unwrap();
     let before_id = open_records[0]["id"].as_str().unwrap();
     let remote_before = open_body["remote_next"]["before_ms"].as_i64().unwrap();
+    assert_eq!(remote_before, local_ms);
 
     let calls_before_remote = drv.history_call_count();
+    let far_future = now + 86_400_000;
     let remote_q = format!(
-        "limit=100&before={before}&before_id={before_id}&include_remote=true&remote_before={remote_before}"
+        "limit=100&before={before}&before_id={before_id}&include_remote=true&remote_before={far_future}"
     );
     let (st_remote, remote_body) =
         get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", &remote_q).await;
@@ -2353,6 +2392,13 @@ async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isola
             .iter()
             .any(|r| r["text"] == "archived nine days ago"),
         "expected >7d remote message in records: {remote_body}"
+    );
+    assert!(
+        !steve_channels::messages::page_before(&h.store, "spc_http_old", OTHER, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.text.as_deref() == Some("should stay outside clamped remote window")),
+        "server ceiling clamping must prevent far-future remote_before from fetching newer messages"
     );
     assert_eq!(remote_body["history_end"], true, "{remote_body}");
     assert_eq!(remote_body["remote_status"], "exhausted", "{remote_body}");

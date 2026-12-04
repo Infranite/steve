@@ -63,6 +63,7 @@ struct PagingTestDriver {
     inner: Arc<FakeChannelDriver>,
     paged_history: Mutex<HashMap<String, Vec<MessageCreatedEvent>>>,
     token_mode: Mutex<HashSet<String>>,
+    custom_pages: Mutex<HashMap<(String, Option<String>), HistoryPage>>,
     force_complete: Mutex<HashMap<String, bool>>,
     fail_spaces: Mutex<HashMap<String, ChannelError>>,
     space_meta: Mutex<HashMap<String, SpaceMetadata>>,
@@ -78,6 +79,7 @@ impl PagingTestDriver {
             inner: Arc::new(FakeChannelDriver::new(profile)),
             paged_history: Mutex::new(HashMap::new()),
             token_mode: Mutex::new(HashSet::new()),
+            custom_pages: Mutex::new(HashMap::new()),
             force_complete: Mutex::new(HashMap::new()),
             fail_spaces: Mutex::new(HashMap::new()),
             space_meta: Mutex::new(HashMap::new()),
@@ -243,6 +245,15 @@ impl ChannelDriver for PagingTestDriver {
             .cloned()
         {
             return Err(err);
+        }
+        if let Some(p) = self
+            .custom_pages
+            .lock()
+            .unwrap()
+            .get(&(req.space_id.as_str().to_owned(), req.page_token.clone()))
+            .cloned()
+        {
+            return Ok(p);
         }
         let page = {
             let map = self.paged_history.lock().unwrap();
@@ -744,8 +755,38 @@ async fn backward_paging_covers_local_over_100_remote_over_7d_member_access_isol
         "recovered remote rows should be marked as history backfill without re-triggering"
     );
 
-    // Repeat probe / fetch hits exhausted TTL cache with 0 extra RPCs.
+    // OP-1: Token-driven `fetch2` must NOT poison the shared exhausted cache for `page_token: None`!
     let rpc_after_tok = drv.calls_for("ext_remote_tok").len();
+    let probe_not_poisoned =
+        h.ch.older_history_probe(&member_viewer, "spc_remote_tok", Some(local_t))
+            .await
+            .expect("probe after token fetch");
+    assert_eq!(probe_not_poisoned.remote_status, RemoteHistoryStatus::Idle);
+    assert!(probe_not_poisoned.remote_more);
+    assert!(!probe_not_poisoned.history_end);
+
+    // Now trigger a clean no-token exhausted fetch at `old_base`, which warms the TTL cache.
+    let fetch_clean_exhausted =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_remote_tok",
+            RemoteBeforeCursor {
+                before_ms: old_base,
+                page_token: None,
+            },
+            2,
+        )
+        .await
+        .expect("clean no-token exhausted fetch");
+    assert_eq!(
+        fetch_clean_exhausted.remote_status,
+        RemoteHistoryStatus::Exhausted
+    );
+    assert!(fetch_clean_exhausted.history_end);
+    assert_eq!(drv.calls_for("ext_remote_tok").len(), rpc_after_tok + 1);
+
+    // Repeat probe / fetch at <= old_base hits exhausted TTL cache with 0 extra RPCs.
+    let rpc_after_clean = drv.calls_for("ext_remote_tok").len();
     let probe_cached =
         h.ch.older_history_probe(&member_viewer, "spc_remote_tok", Some(old_base))
             .await
@@ -765,7 +806,7 @@ async fn backward_paging_covers_local_over_100_remote_over_7d_member_access_isol
         .await
         .expect("cached fetch");
     assert_eq!(fetch_cached.remote_status, RemoteHistoryStatus::Exhausted);
-    assert_eq!(drv.calls_for("ext_remote_tok").len(), rpc_after_tok);
+    assert_eq!(drv.calls_for("ext_remote_tok").len(), rpc_after_clean);
 
     // 3) No-token descending truncated driver advances `before_ms`, hits end on short page,
     //    and breaks timestamp-tie infinite loops cleanly.
@@ -1081,4 +1122,248 @@ async fn backward_paging_covers_local_over_100_remote_over_7d_member_access_isol
             .len(),
         1
     );
+
+    // 8) OP-1: Arbitrary caller-supplied `page_token` or future `before_ms > now` must NEVER poison
+    //    the workspace-shared 10-minute `exhausted` cache.
+    seed_space(
+        h.env.store(),
+        &h.con_bot,
+        "spc_poison",
+        "ext_poison",
+        "group",
+        "Poison Guard Group",
+    );
+    seed_local_msg(&h.ch, &bound, "ext_poison", "ps_now", "today", now - 5_000).await;
+    drv.set_history(
+        "ext_poison",
+        vec![mk_msg(
+            "ext_poison",
+            "ps_old",
+            "real archive",
+            now - 900_000,
+        )],
+        true,
+    );
+    drv.custom_pages.lock().unwrap().insert(
+        ("ext_poison".into(), Some("bogus_tail".into())),
+        HistoryPage {
+            messages: Vec::new(),
+            next_page_token: None,
+            complete: true,
+        },
+    );
+    let bogus_tok_res =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_poison",
+            RemoteBeforeCursor {
+                before_ms: now - 5_000,
+                page_token: Some("bogus_tail".into()),
+            },
+            10,
+        )
+        .await
+        .expect("bogus tok");
+    assert_eq!(bogus_tok_res.remote_status, RemoteHistoryStatus::Exhausted);
+
+    // Future `before_ms > now` with no page returning Exhausted must also not poison `<= now`.
+    let future_probe = now + 86_400_000;
+    {
+        let mut custom = drv.custom_pages.lock().unwrap();
+        custom.insert(
+            ("ext_poison".into(), None),
+            HistoryPage {
+                messages: Vec::new(),
+                next_page_token: None,
+                complete: true,
+            },
+        );
+    }
+    let future_res =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_poison",
+            RemoteBeforeCursor {
+                before_ms: future_probe,
+                page_token: None,
+            },
+            10,
+        )
+        .await
+        .expect("future before");
+    assert_eq!(future_res.remote_status, RemoteHistoryStatus::Exhausted);
+    drv.custom_pages
+        .lock()
+        .unwrap()
+        .remove(&("ext_poison".into(), None));
+
+    // Subsequent clean member fetch (`before_ms <= now`, `page_token: None`) still calls driver
+    // and recovers `ps_old`!
+    let clean_probe =
+        h.ch.older_history_probe(&member_viewer, "spc_poison", Some(now - 5_000))
+            .await
+            .expect("probe unpoisoned");
+    assert!(clean_probe.remote_more);
+    assert!(!clean_probe.history_end);
+    let clean_fetch =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_poison",
+            RemoteBeforeCursor {
+                before_ms: now - 5_000,
+                page_token: None,
+            },
+            10,
+        )
+        .await
+        .expect("clean recovery");
+    assert!(
+        messages::page_before(h.env.store(), "spc_poison", OTHER, None, 10)
+            .unwrap()
+            .iter()
+            .any(|m| m.text.as_deref() == Some("real archive"))
+    );
+    assert_eq!(clean_fetch.remote_status, RemoteHistoryStatus::Exhausted);
+
+    // 9) OP-2: Empty filtered page that still carries a distinct `next_page_token` continues paging
+    //    instead of falsely declaring Exhausted.
+    seed_space(
+        h.env.store(),
+        &h.con_bot,
+        "spc_empty_tok",
+        "ext_empty_tok",
+        "group",
+        "Filtered Empty Page Group",
+    );
+    seed_local_msg(
+        &h.ch,
+        &bound,
+        "ext_empty_tok",
+        "et_now",
+        "today",
+        now - 5_000,
+    )
+    .await;
+    {
+        let mut custom = drv.custom_pages.lock().unwrap();
+        custom.insert(
+            ("ext_empty_tok".into(), None),
+            HistoryPage {
+                messages: Vec::new(),
+                next_page_token: Some("tok_page2".into()),
+                complete: true,
+            },
+        );
+        custom.insert(
+            ("ext_empty_tok".into(), Some("tok_page2".into())),
+            HistoryPage {
+                messages: vec![mk_msg(
+                    "ext_empty_tok",
+                    "et_real_old",
+                    "survived system filter",
+                    now - 700_000,
+                )],
+                next_page_token: None,
+                complete: true,
+            },
+        );
+    }
+    let emp_res =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_empty_tok",
+            RemoteBeforeCursor {
+                before_ms: now - 5_000,
+                page_token: None,
+            },
+            10,
+        )
+        .await
+        .expect("empty filtered page fetch");
+    assert_eq!(emp_res.remote_status, RemoteHistoryStatus::Exhausted);
+    assert_eq!(drv.calls_for("ext_empty_tok").len(), 2);
+    assert!(
+        messages::page_before(h.env.store(), "spc_empty_tok", OTHER, None, 10)
+            .unwrap()
+            .iter()
+            .any(|m| m.text.as_deref() == Some("survived system filter"))
+    );
+
+    // 3 consecutive empty filtered pages with distinct tokens returns `Fetched` with the next token
+    // (bounded by `OLDER_HISTORY_MAX_PAGES_PER_REQUEST = 3`), NOT `Exhausted`; a repeated token
+    // still terminates cleanly as `Exhausted`.
+    seed_space(
+        h.env.store(),
+        &h.con_bot,
+        "spc_empty_loop",
+        "ext_empty_loop",
+        "group",
+        "Empty Loop Bounded Group",
+    );
+    {
+        let mut custom = drv.custom_pages.lock().unwrap();
+        custom.insert(
+            ("ext_empty_loop".into(), None),
+            HistoryPage {
+                messages: Vec::new(),
+                next_page_token: Some("tok_e1".into()),
+                complete: true,
+            },
+        );
+        custom.insert(
+            ("ext_empty_loop".into(), Some("tok_e1".into())),
+            HistoryPage {
+                messages: Vec::new(),
+                next_page_token: Some("tok_e2".into()),
+                complete: true,
+            },
+        );
+        custom.insert(
+            ("ext_empty_loop".into(), Some("tok_e2".into())),
+            HistoryPage {
+                messages: Vec::new(),
+                next_page_token: Some("tok_e3".into()),
+                complete: true,
+            },
+        );
+        custom.insert(
+            ("ext_empty_loop".into(), Some("tok_e3".into())),
+            HistoryPage {
+                messages: Vec::new(),
+                next_page_token: Some("tok_e3".into()),
+                complete: true,
+            },
+        );
+    }
+    let emp3 =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_empty_loop",
+            RemoteBeforeCursor {
+                before_ms: now - 5_000,
+                page_token: None,
+            },
+            10,
+        )
+        .await
+        .expect("3 empty filtered pages");
+    assert_eq!(emp3.remote_status, RemoteHistoryStatus::Fetched);
+    assert!(emp3.remote_more);
+    assert_eq!(
+        emp3.remote_next
+            .as_ref()
+            .and_then(|c| c.page_token.as_deref()),
+        Some("tok_e3")
+    );
+    let emp_repeat =
+        h.ch.older_history_fetch(
+            &member_viewer,
+            "spc_empty_loop",
+            emp3.remote_next.unwrap(),
+            10,
+        )
+        .await
+        .expect("repeated token stops");
+    assert_eq!(emp_repeat.remote_status, RemoteHistoryStatus::Exhausted);
+    assert!(emp_repeat.history_end);
 }

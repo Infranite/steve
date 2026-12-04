@@ -719,7 +719,7 @@ pub async fn older_history_fetch(
 
             let next_cur_opt = match next_token {
                 Some(tok) => {
-                    if raw_count == 0 || !seen_tokens.insert(tok.clone()) {
+                    if !seen_tokens.insert(tok.clone()) {
                         None
                     } else {
                         Some(RemoteBeforeCursor {
@@ -766,11 +766,20 @@ pub async fn older_history_fetch(
         let mut slots = ch.older_pager().lock_slots();
         let slot = slots.entry(key).or_default();
         slot.in_flight = None;
-        if meta.remote_status == RemoteHistoryStatus::Exhausted {
-            slot.exhausted = Some(ExhaustedEntry {
-                exhausted_before_ms: start_cursor.before_ms,
-                until_ms: done_ms.saturating_add(duration_to_ms(OLDER_HISTORY_EXHAUSTED_TTL)),
+        if meta.remote_status == RemoteHistoryStatus::Exhausted
+            && start_cursor.page_token.is_none()
+            && start_cursor.before_ms <= done_ms
+        {
+            let exhausted_before_ms = start_cursor.before_ms;
+            let keep_existing = slot.exhausted.as_ref().is_some_and(|e| {
+                done_ms < e.until_ms && e.exhausted_before_ms > exhausted_before_ms
             });
+            if !keep_existing {
+                slot.exhausted = Some(ExhaustedEntry {
+                    exhausted_before_ms,
+                    until_ms: done_ms.saturating_add(duration_to_ms(OLDER_HISTORY_EXHAUSTED_TTL)),
+                });
+            }
         }
     }
     guard.committed = true;

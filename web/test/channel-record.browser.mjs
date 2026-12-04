@@ -227,6 +227,7 @@ try {
       await page.locator('[data-msg="cm_old"]').waitFor()
       assert.equal(await page.locator('[data-msg="cm_old"] [data-handling]').count(), 0, "a skip says nothing")
       await page.locator('[data-record-older="more"] button').waitFor()
+      assert.equal(await page.locator('[data-msg="cm_remote_old"]').count(), 0, "programmatic scrollTop restore after local prepend must not cascade into remote fetch")
       await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
       await page.locator('[data-msg="cm_remote_old"]').waitFor()
       await page.locator("[data-record-history-end]").waitFor()
