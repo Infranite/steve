@@ -2580,12 +2580,13 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CheckEvidence, CiFailureOwner, OwnerNoticeDecision, SignalCheckOutcome,
-            build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
-            ci_failure_external_id_for_pr, classify_ci_failure, decide_pr_ci_owner_notice,
-            effective_required_checks, evaluate_checks_for_signal,
-            evaluate_checks_for_signal_with_context, filter_gate_checks, has_emitted_ci_failure,
-            is_sha_superseded, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
+            cached_default_branch_head, ci_failure_external_id_for_branch,
+            ci_failure_external_id_for_pr, classify_ci_failure,
+            classify_owned_pr_ci_notice_suppression, effective_required_checks,
+            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
+            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
+            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
             prune_closed_pr_ci_notices, reconcile_pr_ci_notice_passes,
             record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
             store_required_checks, update_default_branch_head,
@@ -2860,31 +2861,18 @@ impl GitHub {
                                     &fail_key,
                                 )?;
                             } else if notify_owner {
-                                let (decision, dirty) =
-                                    decide_pr_ci_owner_notice(&mut poll_state, &pr, &failing, now);
-                                poll_state_dirty |= dirty;
+                                let decision =
+                                    classify_owned_pr_ci_notice_suppression(&poll_state, &pr);
                                 fx.notice_metrics.push(decision.metric_label());
-                                if decision == OwnerNoticeDecision::Post {
-                                    fx.notices.push(crate::after::OwnerNotice {
-                                        external_id: format!("ci_owner:{}:{sha}:{fail_key}", pr.id),
-                                        text: steve_i18n::t!(
-                                            "github.ci.external_owner_notice",
-                                            repo = repo.full_name,
-                                            number = pr.number,
-                                            branch = pr.head_ref,
-                                            checks = names.join("、"),
-                                            owner = owner_name
-                                        ),
-                                    });
-                                } else {
-                                    tracing::debug!(
-                                        repo = %repo.full_name,
-                                        pr = pr.number,
-                                        sha,
-                                        reason = decision.metric_label(),
-                                        "github PR owner CI notice suppressed"
-                                    );
-                                }
+                                tracing::debug!(
+                                    repo = %repo.full_name,
+                                    pr = pr.number,
+                                    sha,
+                                    owner = %owner_name,
+                                    checks = %names.join(", "),
+                                    reason = decision.metric_label(),
+                                    "github PR owner CI notice suppressed"
+                                );
                             }
                         }
                         CiFailureOwner::None => {
