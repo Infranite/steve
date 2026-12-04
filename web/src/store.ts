@@ -191,7 +191,7 @@ export const LOADED_WEB_VERSION = document.querySelector('meta[name="steve-web-v
 export const st = {
   ready: false, error: "" as string, login: null as string | null,
   /* the live stream has been broken for a while: what is on screen may be old, and nothing sent will arrive */
-  down: false, version: "", webVersion: "", update: null as StateUpdate | null,
+  down: false, version: "", webVersion: "", buildCommit: null as string | null, buildChannel: null as string | null, update: null as StateUpdate | null,
   modules: null as Shell["modules"] | null,
   me: null as MemberIdentity | null, members: [] as MemberIdentity[],
   timezone: null as UserTimezone | null,
@@ -699,7 +699,7 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
 }
 
 function applyShell(s: Shell) {
-  st.version = s.version; st.webVersion = s.web_version ?? ""; st.update = s.update ?? null; announceUpdate(st.update); st.workspace = s.workspace; st.workspaces = s.workspaces; st.prefix = s.workspace.item_prefix; st.projects = s.projects
+  st.version = s.version; st.webVersion = s.web_version ?? ""; st.buildCommit = s.build_commit ?? null; st.buildChannel = s.build_channel ?? null; st.update = s.update ?? null; announceUpdate(st.update); st.workspace = s.workspace; st.workspaces = s.workspaces; st.prefix = s.workspace.item_prefix; st.projects = s.projects
   st.me = s.me ?? null
   st.members = s.members ?? []
   st.timezone = s.timezone ?? null

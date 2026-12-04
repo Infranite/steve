@@ -361,6 +361,8 @@ export default {
     appearance: "Appearance",
     webUpdate: "Web update available · View",
     versions: "Frontend {{web}} · Backend {{hub}}",
+    versionFrontend: "Frontend {{web}}",
+    versionBackend: "Backend {{hub}}",
     versionUnknown: "…",
     hubUpdate: "Steve {{version}} is available · View",
     search: "Search…",
