@@ -1855,10 +1855,20 @@ impl ChannelDriver for FakeChannelDriver {
         if req.order == HistoryOrder::Desc {
             msgs.reverse();
         }
-        msgs.truncate(req.limit.min(s.limits.history_max_limit as u32) as usize);
+        let max_lim = (req.limit as usize).min(s.limits.history_max_limit).max(1);
+        let offset = req
+            .page_token
+            .as_deref()
+            .and_then(|t| t.strip_prefix("fake_offset:"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(msgs.len());
+        let end = offset.saturating_add(max_lim).min(msgs.len());
+        let next_page_token = (end < msgs.len()).then(|| format!("fake_offset:{end}"));
+        let page = msgs[offset..end].to_vec();
         Ok(HistoryPage {
-            messages: msgs,
-            next_page_token: None,
+            messages: page,
+            next_page_token,
             complete: true,
         })
     }

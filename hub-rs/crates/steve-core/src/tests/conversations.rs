@@ -977,7 +977,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     // Plain short question (`det_guard == Some("q")`, not a calendar lookup) in a non-owner-only
     // space must stay on the lightweight `answer` path rather than escalating to `research`.
     *res.script.lock().unwrap() = vec![Step::Text("should not run research")];
-    let m4 = turn(&k, "今天天气怎么样？", conv);
+    let m4 = turn(&k, "今天天气怎么样？", conv.clone());
     let ms = settle(&k, SPACE, 8).await;
     assert_eq!(ms[7].meta["origin"], json!(m4));
     assert!(
@@ -989,5 +989,133 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
         host.answered.lock().unwrap().as_slice(),
         &[m4],
         "plain short question should use lightweight host.answer"
+    );
+
+    // Owner `/a` summary & doc lookup queries MUST route to research in any space so paged IM
+    // history and read-only cross-source tools are available.
+    for (idx, q) in [
+        "总结一下这个群里最近1000条消息",
+        "回顾今天群里聊了什么",
+        "查下飞书文档里的发布方案",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let expected_msgs = 10 + idx * 2;
+        *res.script.lock().unwrap() = vec![Step::Text("已汇总")];
+        let mid = turn(&k, q, conv.clone());
+        let ms = settle(&k, SPACE, expected_msgs).await;
+        assert_eq!(ms[expected_msgs - 1].meta["origin"], json!(mid));
+        assert_eq!(
+            ms[expected_msgs - 1].meta["research_result"],
+            json!("已汇总"),
+            "expected research route for {q:?}: {:?}",
+            ms[expected_msgs - 1].meta
+        );
+    }
+}
+
+#[tokio::test]
+async fn skip_workspace_context_omits_hub_chat_context_for_space_only_research() {
+    use crate::testkit::{FakeResearch, Step};
+
+    #[derive(Default)]
+    struct SpaceOnlyHost {
+        skip: Mutex<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConvHost for SpaceOnlyHost {
+        async fn answer(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::thread::GuestAnswer, steve_modules::gateway::GatewayError> {
+            Ok("inline".into())
+        }
+        fn research_context(&self, _: &str, _: &str, _: &str) -> String {
+            "<steve_im_context>SPACE_ONLY_HOST_CTX</steve_im_context>".into()
+        }
+        fn skip_workspace_context(&self, _: &str, _: &str, _: &str) -> bool {
+            *self.skip.lock().unwrap()
+        }
+        fn said(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    struct WorkspaceChatCtx;
+    impl steve_modules::context::PromptContext for WorkspaceChatCtx {
+        fn session(
+            &self,
+            _: &steve_store::Store,
+            _: &str,
+            _: &crate::repo::Item,
+        ) -> Option<steve_modules::context::SessionPrompt> {
+            None
+        }
+        fn chat(
+            &self,
+            _: &steve_store::Store,
+            _: &str,
+            _: &steve_store::base::Viewer,
+            _: &str,
+        ) -> Option<steve_modules::context::ChatCtx> {
+            Some(steve_modules::context::ChatCtx {
+                text: "WORKSPACE_SECRET_CHAT_CONTEXT".into(),
+                cites: vec![],
+            })
+        }
+    }
+
+    let k = Kit::new();
+    let mut reg = steve_modules::Registry::new();
+    reg.prompt_context(Box::new(WorkspaceChatCtx));
+    k.core.attach_modules(steve_modules::Modules::new(
+        k.db().store().clone(),
+        k.core.module_gateway(),
+        reg,
+    ));
+    let host = Arc::new(SpaceOnlyHost {
+        skip: Mutex::new(true),
+    });
+    assert!(k.core.set_conv_host(host.clone()));
+    let res = FakeResearch::new(vec![Step::Text("ok1")]);
+    assert!(k.core.set_researcher(res.clone()));
+    router(
+        &k,
+        Arc::new(Mutex::new(vec![])),
+        |_| json!({"kind": "answer", "confidence": 0.9, "signals": ["question"], "title": "总结", "goal": "", "bot": "steve"}),
+    );
+
+    let conv = Conv {
+        space: SPACE.into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: true,
+        hands_on: true,
+    };
+    turn(&k, "总结一下这个群里最近1000条消息", conv.clone());
+    let _ = settle(&k, SPACE, 2).await;
+
+    *host.skip.lock().unwrap() = false;
+    *res.script.lock().unwrap() = vec![Step::Text("ok2")];
+    turn(&k, "总结一下这个群里最近1000条消息", conv);
+    let _ = settle(&k, SPACE, 4).await;
+
+    let seen = res.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].context.trim(),
+        "<steve_im_context>SPACE_ONLY_HOST_CTX</steve_im_context>",
+        "skip_workspace_context=true must omit workspace bot/project chat_context: {}",
+        seen[0].context
+    );
+    assert!(!seen[0].context.contains("WORKSPACE_SECRET_CHAT_CONTEXT"));
+    assert!(seen[1].context.contains("SPACE_ONLY_HOST_CTX"));
+    assert!(
+        seen[1].context.contains("WORKSPACE_SECRET_CHAT_CONTEXT"),
+        "skip_workspace_context=false must include workspace chat_context: {}",
+        seen[1].context
     );
 }

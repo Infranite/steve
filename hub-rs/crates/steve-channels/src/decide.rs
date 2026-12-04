@@ -350,6 +350,24 @@ pub fn keep_composed(
     if !g.style_samples.is_empty() {
         v["style_samples"] = json!(g.style_samples);
     }
+    let tool_knowledge: Vec<steve_modules::outbound::KnowledgeUse> = g
+        .hits
+        .iter()
+        .filter(|h| h.obj_type == crate::conversations::TOOL_RESULT_SOURCE_TYPE)
+        .map(|h| steve_modules::outbound::KnowledgeUse {
+            source_type: h.obj_type.clone(),
+            source_id: h.obj_id.clone(),
+            source_label: h.label.clone(),
+            level: h.level,
+            visibility: h.visibility.code(),
+            text: h.text.clone(),
+            seq: None,
+        })
+        .collect();
+    if !tool_knowledge.is_empty() {
+        v["tool_knowledge"] =
+            serde_json::to_value(&tool_knowledge).map_err(steve_modules::ApiError::from)?;
+    }
     steve_store::channel_message_repo::outbound::store_composer_result(w, message, &v)?;
     Ok(())
 }

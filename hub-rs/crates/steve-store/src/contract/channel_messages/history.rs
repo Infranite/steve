@@ -201,6 +201,93 @@ pub fn thread_root(r: &mut impl Read, space: &str, message: &str) -> Result<Opti
 }
 
 #[derive(Debug)]
+pub struct HistoryRow {
+    pub id: String,
+    pub external_id: Option<String>,
+    pub source_id: Option<String>,
+    pub at: i64,
+    pub sender: String,
+    pub out: bool,
+    pub status: String,
+    pub content_json: Option<String>,
+    pub history: Option<String>,
+}
+
+/// Backward keyset-paged chronological history rows for `space`, returned newest-first
+/// (`(created DESC, id DESC)`) using the same sender and visibility rules as [`lines`].
+/// When `before` is `Some((at, id))`: if `id` is empty, matches `created < at`; otherwise
+/// matches `(created < at) OR (created = at AND id < id)`.
+pub fn page_before(
+    r: &mut impl Read,
+    space: &str,
+    before: Option<(i64, &str)>,
+    limit: u64,
+) -> Result<Vec<HistoryRow>> {
+    let name = Func::coalesce([
+        Expr::cust_with_expr("NULLIF(?, '')", Expr::col(("a", "display_name"))),
+        Expr::cust_with_expr("NULLIF(?, '')", Expr::col(("p", "name"))),
+        Expr::col(("a", "handle_display")),
+        Expr::cust("''"),
+    ]);
+    let mut q = Query::select();
+    q.from_as("chan_messages", "m")
+        .columns([("m", "id"), ("m", "external_id")])
+        .expr(Expr::cust(
+            "(SELECT x.source_id FROM chan_message_seen x JOIN spaces s ON s.id = m.space_id WHERE x.message_id = m.id ORDER BY (x.connection_id = s.connection_id) DESC LIMIT 1)",
+        ))
+        .column(("m", "created"))
+        .expr(name)
+        .columns([
+            ("m", "direction"),
+            ("m", "status"),
+            ("m", "content_json"),
+            ("m", "history"),
+        ])
+        .join_as(
+            JoinType::LeftJoin,
+            "accounts",
+            "a",
+            Expr::col(("a", "id")).equals(("m", "sender_account_id")),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            "parties",
+            "p",
+            Expr::col(("p", "id")).equals(("m", "sender_party_id")),
+        )
+        .and_where(Expr::col(("m", "space_id")).eq(space))
+        .and_where(visible());
+    if let Some((at, id)) = before {
+        if id.is_empty() {
+            q.and_where(Expr::col(("m", "created")).lt(at));
+        } else {
+            q.and_where(
+                Expr::col(("m", "created"))
+                    .lt(at)
+                    .or(Expr::col(("m", "created"))
+                        .eq(at)
+                        .and(Expr::col(("m", "id")).lt(id))),
+            );
+        }
+    }
+    q.order_by_columns([(("m", "created"), Order::Desc), (("m", "id"), Order::Desc)])
+        .limit(limit);
+    r.all(&q, |row| {
+        Ok(HistoryRow {
+            id: row.get(0)?,
+            external_id: row.get(1)?,
+            source_id: row.get(2)?,
+            at: row.get(3)?,
+            sender: row.get(4)?,
+            out: row.get::<String>(5)? == "out",
+            status: row.get(6)?,
+            content_json: row.get(7)?,
+            history: row.get(8)?,
+        })
+    })
+}
+
+#[derive(Debug)]
 pub struct ThreadLine {
     pub id: String,
     pub external_id: Option<String>,
@@ -210,6 +297,7 @@ pub struct ThreadLine {
     pub sender: String,
     pub out: bool,
     pub status: String,
+    pub content_json: Option<String>,
 }
 
 fn visible() -> Expr {
@@ -233,7 +321,7 @@ fn visible_line() -> sea_query::SelectStatement {
             Expr::col(("a", "handle_display")),
             Expr::Constant("".into()),
         ]))
-        .columns([("m", "direction"), ("m", "status")])
+        .columns([("m", "direction"), ("m", "status"), ("m", "content_json")])
         .from_as("chan_messages", "m")
         .join_as(
             JoinType::LeftJoin,
@@ -261,6 +349,7 @@ fn decode_thread(row: &crate::contract::Row<'_>) -> Result<ThreadLine> {
         sender: row.get(5)?,
         out: row.get::<String>(6)? == "out",
         status: row.get(7)?,
+        content_json: row.get(8)?,
     })
 }
 

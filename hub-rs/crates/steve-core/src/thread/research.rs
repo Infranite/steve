@@ -1371,7 +1371,11 @@ impl Core {
         lock(&self.0.thread.running_phase).insert((ws.clone(), space.clone()), "research");
         self.phase_in(ws, (space != super::MAIN).then_some(space), "research");
 
-        let own = own_reader(db, space, mid)?;
+        let space_only = space != super::MAIN
+            && self
+                .conv_host()
+                .is_some_and(|h| h.space_only_research(ws, space, mid));
+        let own = !space_only && own_reader(db, space, mid)?;
         let projects: Vec<Project> = if own {
             db.projects(ws)?
                 .into_iter()
@@ -1392,7 +1396,16 @@ impl Core {
                 })
             })
             .cloned();
-        let cx = self.chat_context(ws, task.user_id.as_deref().filter(|_| own), text);
+        let skip_workspace_context = space_only
+            || (space != super::MAIN
+                && self
+                    .conv_host()
+                    .is_some_and(|h| h.skip_workspace_context(ws, space, mid)));
+        let cx = if skip_workspace_context {
+            None
+        } else {
+            self.chat_context(ws, task.user_id.as_deref().filter(|_| own), text)
+        };
         let guest_frame = match (space != super::MAIN, self.conv_host()) {
             (true, Some(h)) => h.research_context(ws, space, mid),
             _ => String::new(),
@@ -1526,6 +1539,14 @@ impl Core {
         }
         let first = (*lock(&sink.first_text)).or(out.first_text_ms);
         drop(sink);
+        if space != super::MAIN
+            && let Some(host) = self.conv_host()
+        {
+            push_guest_steps(
+                &mut lock(&steps),
+                &host.command_tool_steps(ws, space, mid, &run),
+            );
+        }
         {
             let mut s = lock(&steps);
             let mut research = json!({

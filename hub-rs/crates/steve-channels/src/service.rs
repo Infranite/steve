@@ -121,6 +121,9 @@ struct Inner {
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
     locks: Locks,
+    /// Tier C switch: allow cross-source read-only tools + connectors for owner `/a` turns in
+    /// external or unverified-boundary spaces (default true).
+    allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool,
     handoffs: Handoffs,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
     media: BTreeMap<String, Arc<dyn MediaFetch>>,
@@ -325,6 +328,7 @@ impl ChannelsBuilder {
             reactor: self.reactor,
             thread: self.thread,
             locks: Locks::default(),
+            allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool::new(true),
             handoffs: Handoffs::default(),
             profiles: self.profiles,
             media: self.media,
@@ -376,6 +380,22 @@ impl Channels {
             syntaxes: Vec::new(),
             burst_settle: std::time::Duration::ZERO,
         }
+    }
+
+    /// Configures whether Tier C cross-source read-only tools are enabled for owner `/a` turns
+    /// in external or unverified-boundary spaces (default `true`).
+    pub fn set_allow_external_command_cross_source_tools(&self, enabled: bool) {
+        self.0
+            .allow_external_command_cross_source_tools
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether Tier C cross-source read-only tools are enabled for owner `/a` turns in
+    /// external or unverified-boundary spaces.
+    pub fn allow_external_command_cross_source_tools(&self) -> bool {
+        self.0
+            .allow_external_command_cross_source_tools
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn burst_gate(&self) -> &crate::burst::BurstGate {
