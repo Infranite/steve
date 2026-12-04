@@ -197,11 +197,36 @@ impl Manifest {
     }
 }
 
+/// Typed error returned by [`ConnectorTools::catalog`] and [`ConnectorTools::profile_call`] so
+/// profile consumers can classify permission, auth, support, and transient failures without parsing
+/// error strings.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProfileCallError {
+    /// The connector does not declare the profile/method, or the platform/account mode refuses it.
+    #[error("{0}")]
+    Unsupported(String),
+    /// Upstream or Hub policy refused the operation because a required permission/scope is missing.
+    #[error("{message}")]
+    MissingPermission {
+        scope: Option<String>,
+        message: String,
+    },
+    /// Upstream session or token is no longer valid and requires re-authentication.
+    #[error("{0}")]
+    Auth(String),
+    /// Profile call arguments or payload violated the contract.
+    #[error("{0}")]
+    Invalid(String),
+    /// Network, timeout, rate limit, or not-ready failure that may succeed on retry.
+    #[error("{0}")]
+    Transient(String),
+}
+
 /// Registered by a channel side. The same object owns its live websocket sessions.
 #[async_trait]
 pub trait ConnectorTools: Send + Sync {
     fn adapter_id(&self) -> &str;
-    async fn catalog(&self, cx: &ConnCx) -> Result<Option<Manifest>, String>;
+    async fn catalog(&self, cx: &ConnCx) -> Result<Option<Manifest>, ProfileCallError>;
     /// Arguments are schema-checked and IDs resolved by Channels first. Writes must not be
     /// transparently replayed after a timeout/disconnect; `key` is an explicit request identity.
     async fn call(
@@ -220,9 +245,11 @@ pub trait ConnectorTools: Send + Sync {
         profile: &str,
         method: &str,
         args: Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ProfileCallError> {
         let _ = (cx, profile, method, args);
-        Err("this connector has no profiles".into())
+        Err(ProfileCallError::Unsupported(
+            "this connector has no profiles".into(),
+        ))
     }
 }
 
