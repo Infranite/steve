@@ -29,8 +29,8 @@ import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { MineButton, useMe } from "@/mine"
 import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
-import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, type ImItem } from "@/thread/channel-record"
-import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation } from "@/thread/conversations"
+import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, pendingStatusLabel, type ImItem } from "@/thread/channel-record"
+import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation, useUndoCountdown } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
 import { Empty, go, SearchField } from "@/ui"
 import { Select } from "@/view-shared"
@@ -701,10 +701,12 @@ function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side:
   useEffect(() => setClosed(false), [out.status, decision])
   /* only a draft can be assumed closed: whatever the Hub says past it wins over a late click */
   const shown = closed && out.status === "draft" ? "discarded" : out.status
+  const now = useUndoCountdown(shown === "pending", out.send_at)
   if (shown === "sent") return null
+  const label = shown === "pending" ? pendingStatusLabel(out.send_at, now) : outStatusLabel(shown)
   const note = (
-    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown}>
-      {outStatusText(outStatusLabel(shown), out.error)}
+    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown} data-chan-out-send-at={shown === "pending" && out.send_at != null ? String(out.send_at) : undefined}>
+      {outStatusText(label, out.error)}
     </span>
   )
   if (!decision || (shown !== "draft" && shown !== "failed" && shown !== "blocked" && shown !== "unknown")) return <div className="px-1">{note}</div>

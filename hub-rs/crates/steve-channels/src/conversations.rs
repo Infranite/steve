@@ -2223,8 +2223,8 @@ impl Channels {
         purpose: &str,
     ) -> ChannelResult<OutboundClaim> {
         let op = conv_operation(m, origin, purpose);
-        let claim = self.store().write(|w| {
-            steve_store::thread::claim_delivery_ref(
+        let claim = self.store().write(|w| -> ChannelResult<_> {
+            let claim = steve_store::thread::claim_delivery_ref(
                 w,
                 &m.workspace_id,
                 &m.space,
@@ -2232,7 +2232,17 @@ impl Channels {
                 purpose,
                 &op,
                 self.now(),
-            )
+            )?;
+            if matches!(claim, steve_store::DeliveryRefClaim::Claimed(_)) {
+                w.emit(steve_types::DomainEvent::from(
+                    steve_types::WorkEvent::Message {
+                        space: m.space.clone(),
+                        ws: m.workspace_id.clone().into(),
+                        id: m.id.clone().into(),
+                    },
+                ));
+            }
+            Ok(claim)
         })?;
         match claim {
             steve_store::DeliveryRefClaim::Claimed(r)
@@ -3500,8 +3510,14 @@ pub fn messages_of(
             if let Some(out_id) = m.meta["chan_out"]["message"].as_str()
                 && let Some((st, decision)) = out_state(db, ws, out_id)?
             {
+                let send_at = if st == "pending" {
+                    out_pending_send_at(db, ws, out_id)?
+                } else {
+                    None
+                };
                 v["meta"]["chan_out"]["status"] = json!(st);
                 v["meta"]["chan_out"]["decision"] = json!(decision);
+                v["meta"]["chan_out"]["send_at"] = json!(send_at);
                 v["meta"]["chan_out"]["reason"] =
                     if matches!(st.as_str(), "failed" | "blocked" | "unknown") {
                         json!(crate::conv_record::out_error(db, ws, out_id)?)
@@ -3557,6 +3573,35 @@ pub(crate) fn out_state(
         ("draft", None) => (crate::outbound::DISCARDED.to_owned(), None),
         _ => (status, None),
     }))
+}
+
+/// Scheduled epoch-ms send timestamp (`decisions.result.send_at`) for an approved `pending`
+/// outbound message still in its undo/send queue window, else `None`.
+pub(crate) fn out_pending_send_at(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    id: &str,
+) -> ChannelResult<Option<i64>> {
+    let Some(row) = steve_store::channel_message_repo::outbound::approval(r, ws, id)? else {
+        return Ok(None);
+    };
+    if row.status != "pending" {
+        return Ok(None);
+    }
+    let Some(decision_id) = row.decision else {
+        return Ok(None);
+    };
+    let Some(decision) = steve_store::decision_repo::get(r, &decision_id)? else {
+        return Ok(None);
+    };
+    if decision.workspace_id == ws
+        && decision.status == steve_types::DecisionStatus::Resolved
+        && decision.kind == steve_store::base::DecisionKind::Approve.code()
+        && decision.result["choice"].as_str() == Some("yes")
+    {
+        return Ok(decision.result["send_at"].as_i64());
+    }
+    Ok(None)
 }
 
 /// Link the work and its originating message together.
