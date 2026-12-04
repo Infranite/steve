@@ -2017,15 +2017,21 @@ impl Channels {
                     {
                         Ok((_, cm_id_opt)) => {
                             let cm_id = cm_id_opt.clone().unwrap_or(op_msg_id);
-                            if cm_id_opt.is_some() {
+                            let pending_basis = if cm_id_opt.is_some() {
                                 basis.message_id = cm_id.clone();
-                                let _ = self
-                                    .store()
-                                    .write(|w| crate::basis::insert(w, &basis, now_close));
-                            }
+                                Some((&basis, now_close))
+                            } else {
+                                None
+                            };
                             let d = Delivered::Sent { message_id: cm_id };
                             let check_ms = check_t0.elapsed().as_millis() as i64;
-                            self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+                            self.mark_out_inner(
+                                &m,
+                                Some((origin, OP_SAID)),
+                                &d,
+                                Some(check_ms),
+                                pending_basis,
+                            )?;
                             return Ok(Some(d));
                         }
                         Err(err)
@@ -2041,7 +2047,13 @@ impl Channels {
                             );
                             let d = Delivered::skipped(detail);
                             let check_ms = check_t0.elapsed().as_millis() as i64;
-                            self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+                            self.mark_out_inner(
+                                &m,
+                                Some((origin, OP_SAID)),
+                                &d,
+                                Some(check_ms),
+                                None,
+                            )?;
                             return Ok(Some(d));
                         }
                         Err(err) => {
@@ -2072,7 +2084,7 @@ impl Channels {
                     .await;
                     let d = Delivered::skipped(detail);
                     let check_ms = check_t0.elapsed().as_millis() as i64;
-                    self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+                    self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms), None)?;
                     return Ok(Some(d));
                 }
             }
@@ -2087,7 +2099,7 @@ impl Channels {
         }
         let d = out.deliver(self, &req).await?;
         let check_ms = check_t0.elapsed().as_millis() as i64;
-        self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
+        self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms), None)?;
         if command && as_you {
             self.after_trigger_send(ws, &plan.connection_id, &d);
         }
@@ -2275,7 +2287,7 @@ impl Channels {
     }
 
     pub(crate) fn mark_out(&self, m: &steve_store::Message, d: &Delivered) -> ChannelResult<()> {
-        self.mark_out_inner(m, None, d, None)
+        self.mark_out_inner(m, None, d, None, None)
     }
 
     fn mark_out_for(
@@ -2285,7 +2297,7 @@ impl Channels {
         purpose: &str,
         d: &Delivered,
     ) -> ChannelResult<()> {
-        self.mark_out_inner(m, Some((origin, purpose)), d, None)
+        self.mark_out_inner(m, Some((origin, purpose)), d, None, None)
     }
 
     fn mark_out_inner(
@@ -2294,6 +2306,7 @@ impl Channels {
         origin_ref: Option<(&str, &str)>,
         d: &Delivered,
         disclosure_ms: Option<i64>,
+        pending_basis: Option<(&crate::basis::NewBasis, i64)>,
     ) -> ChannelResult<()> {
         let said = match d {
             Delivered::Sent { .. } => "sent",
@@ -2306,6 +2319,9 @@ impl Channels {
         use steve_store::channel_message_repo::records::{self, Content, StepUpsert};
         let now_ts = self.now();
         let disclosure_upsert = self.store().write(|w| -> ChannelResult<StepUpsert> {
+            if let Some((pending, basis_at)) = pending_basis {
+                crate::basis::insert(w, pending, basis_at)?;
+            }
             let now = match d.message_id() {
                 Some(id) => out_state(w, &m.workspace_id, id)?.map(|(status, _)| status),
                 None => None,
