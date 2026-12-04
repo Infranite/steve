@@ -5,7 +5,7 @@
 //! `{app_id, installation_id, account_login, account_type, api_base}`.
 
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 use steve_modules::accounts::connections::{
     AccountInfo, AuthKind, ConnCx, ConnectionProvider, FieldDef, Minted, Owner, ProviderError,
     TokenKind,
@@ -107,12 +107,21 @@ impl ConnectionProvider for GitHubApp {
         let bot = format!("{slug}[bot]");
         let mut a = AccountInfo::new(bot.clone(), bot);
         a.kind = "app_bot".into();
-        a.owner = Owner::SelfOrg;
+        a.owner = Owner::Bot;
         a.config = json!({
             "account_login": v["account"]["login"],
             "account_type": v["target_type"].as_str().or(v["account"]["type"].as_str()),
         });
         Ok(a)
+    }
+
+    fn integration_tenant(&self, config: &Value) -> Option<String> {
+        config
+            .get("account_login")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
     }
 
     async fn mint(&self, cx: &ConnCx) -> Result<Minted, ProviderError> {

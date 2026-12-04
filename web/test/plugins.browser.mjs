@@ -79,10 +79,10 @@ function view(owner, state = {}) {
               { key: "token", label: "Token", required: true, secret: true },
             ],
             versions: [
-              { version: "0.3.0-incompatible", released_at: Date.now() - 43_200_000, protocol: 2, min_hub: "0.99.0", changelog: text("Future hub only", "需要更新版 Hub"), compatible: false, available: true, has_companion: true },
-              { version: "0.2.0", released_at: Date.now() - 86_400_000, protocol: 1, min_hub: "0.28.0", changelog: text("Improve reconnection", "优化断线重连"), compatible: true, available: true, has_companion: true },
-              { version: "0.1.0", released_at: Date.now() - 7 * 86_400_000, protocol: 1, changelog: text("Initial release", "首个版本"), compatible: true, available: true, has_companion: true },
-              { version: "0.0.9", released_at: Date.now() - 14 * 86_400_000, protocol: 1, changelog: text("Early build", "早期版本"), compatible: false, available: false, has_companion: true },
+              { version: "0.3.0-incompatible", released_at: Date.now() - 43_200_000, protocol: 2, min_hub: "0.99.0", changelog: text("Future hub only", "需要更新版 Hub"), compatible: false, unsupported: "min_hub", available: true, has_companion: true },
+              { version: "0.2.0", released_at: Date.now() - 86_400_000, protocol: 2, min_hub: "0.28.0", changelog: text("Improve reconnection", "优化断线重连"), compatible: true, unsupported: null, available: true, has_companion: true },
+              { version: "0.1.0", released_at: Date.now() - 7 * 86_400_000, protocol: 2, changelog: text("Initial release", "首个版本"), compatible: true, unsupported: null, available: true, has_companion: true },
+              { version: "0.0.9", released_at: Date.now() - 14 * 86_400_000, protocol: 1, changelog: text("Early build", "早期版本"), compatible: false, unsupported: "protocol_retired", available: false, has_companion: true },
             ],
             installed: {
               version: imVersion,

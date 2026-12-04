@@ -321,8 +321,8 @@ async fn manifest_install_and_connection_on_the_fake() {
         json!(r#"["repo.read","repo.write","events"]"#)
     );
     assert_eq!(
-        scalar(&h, Inspect::ConnectionsAHandleAKindPOrgKind, &con),
-        json!(format!("{}[bot]|app_bot|self", defaults::APP_SLUG))
+        scalar(&h, Inspect::ConnectionsAHandleAKindPContactKind, &con),
+        json!(format!("{}[bot]|app_bot|bot|", defaults::APP_SLUG))
     );
     // the connection's own credential: key and webhook secret, encrypted as well
     let citem = scalar(&h, Inspect::ConnectionsCredentialItem, &con);
@@ -891,6 +891,53 @@ async fn multiple_apps_personal_and_org_coexist() {
             .expect("org repos");
     assert_eq!(org_repos.len(), 1);
     assert_eq!(org_repos[0]["full_name"], json!("acme-org/core-app"));
+
+    // Simulate an IM directory sync renaming the workspace's self-org party: the two GitHub App
+    // bot connections must keep their own bot owners and report their respective `account_login`
+    // as `tenant_name`, never the unrelated self-org name.
+    h.env
+        .store()
+        .write(|w| {
+            let mut contacts = w.contacts();
+            let org = contacts.own_org(WS)?.expect("self org");
+            contacts.update(
+                &org.id,
+                &steve_store::PartyPatch {
+                    name: Some("Acme Enterprise".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("rename self org");
+
+    let (s, integrations) = call(&h.api, Some(&me), "GET", "/connections/integrations", None).await;
+    assert_eq!(s, 200, "{integrations}");
+    let gh_conns = integrations["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "github")
+        .and_then(|p| p["connections"].as_array())
+        .expect("github connections");
+    assert_eq!(gh_conns.len(), 2);
+    let mut tenants: Vec<&str> = gh_conns
+        .iter()
+        .map(|c| {
+            assert_ne!(
+                c["owner"]["name"],
+                json!("Acme Enterprise"),
+                "github_app connection owner leaked workspace self-org: {c}"
+            );
+            assert_eq!(c["owner"]["name"], c["name"]);
+            c["tenant_name"].as_str().expect(
+                "github_app connection must expose installation account_login as tenant_name",
+            )
+        })
+        .collect();
+    tenants.sort_unstable();
+    assert_eq!(tenants, vec!["acme-org", "alice-dev"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -71,8 +71,10 @@ import {
   type PluginText,
   type PluginsView,
 } from "@/api/plugins"
+import { Markdown } from "@/components/markdown"
 import { useBusy, report } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
+import { ProviderGlyph } from "@/integrations/provider-glyph"
 import { toast } from "@/store"
 import { t as tr, useT, lang } from "@/i18n"
 import { ago, date } from "@/i18n/format"
@@ -105,6 +107,7 @@ import {
   storeInstalledCount,
   summarizeCompanion,
   summarizeUninstallImpact,
+  unsupportedReasonSpec,
   versionHistory,
   type CompanionSummary,
   type PluginEntry,
@@ -123,7 +126,15 @@ export const PLUGINS_CAT = Object.defineProperties(["plugins", "", PlugIcon, ""]
 const DOT: Record<PluginState, string> = { starting: "run", running: "done", waiting: "wait", stopped: "idle" }
 const say = (x: PluginText | null | undefined) => resolvePluginText(x, lang())
 const isTheme = (p: Plugin) => p.kind === "theme"
-const kindIcon = (p: Plugin) => (isTheme(p) ? PaletteIcon : p.kind === "driver" ? HardDriveIcon : PlugIcon)
+
+function PluginGlyph({ plugin, className }: { plugin: Plugin; className?: string }) {
+  if (isTheme(plugin)) return <PaletteIcon className={className} aria-hidden />
+  if (plugin.kind === "driver") return <HardDriveIcon className={className} aria-hidden />
+  if (plugin.kind === "provider" && plugin.platform) {
+    return <ProviderGlyph id={plugin.platform} className={className} />
+  }
+  return <PlugIcon className={className} aria-hidden />
+}
 const kindKey = (p: Plugin) =>
   isTheme(p)
     ? "pages:plugins.kindTheme"
@@ -597,7 +608,6 @@ function InstalledCard({
   const [busy, setBusy] = useState(false)
   const [actionErr, setActionErr] = useState("")
   const name = nameOf(p)
-  const I = kindIcon(p)
   const canUpdate = canUpgradePlugin(p, v.owner)
   const themeState = usePluginTheme(s.id, p.id)
   const rawHealth = pluginHealth(p)
@@ -643,7 +653,7 @@ function InstalledCard({
   return (
     <IntegrationSettings
       name={name}
-      logo={<I className="size-5" />}
+      logo={<PluginGlyph plugin={p} className="size-5 text-muted-foreground" />}
       data-plugin={p.id}
       data-plugin-installed={inst.version}
       data-plugin-update={p.update}
@@ -1206,9 +1216,12 @@ function StorePluginCard({
   const { store: s, plugin: p } = entry
   const [busy, act] = useBusy()
   const name = nameOf(p)
-  const I = kindIcon(p)
-  const why = p.unsupported
-    ? t("pages:plugins.needsNewer")
+  const targetVer = (p.versions ?? []).find((ver) => ver.version === (p.latest ?? p.version)) ?? p.versions?.[0]
+  const unsupportedSpec = p.unsupported
+    ? unsupportedReasonSpec(p.unsupported, { protocol: targetVer?.protocol, minHub: targetVer?.min_hub })
+    : null
+  const why = unsupportedSpec
+    ? t(unsupportedSpec.key, unsupportedSpec.params)
     : !p.available
       ? t("pages:plugins.noBuild", { target: v.target })
       : ""
@@ -1234,7 +1247,7 @@ function StorePluginCard({
       <CardHeader
         icon={
           <span className="grid size-8 place-items-center rounded-lg bg-muted text-muted-foreground">
-            <I className="size-4" aria-hidden />
+            <PluginGlyph plugin={p} className="size-4 text-muted-foreground" />
           </span>
         }
         title={
@@ -1786,7 +1799,6 @@ function PluginDetailSheet({
   const { store: s, plugin: p } = entry
   const inst = p.installed
   const name = nameOf(p)
-  const I = kindIcon(p)
   const dest = pluginDestination(p)
   const companion = summarizeCompanion(p)
   const versions = versionHistory(p)
@@ -1794,8 +1806,12 @@ function PluginDetailSheet({
   const identities = p.identities ?? []
   const configPreview = inst?.config?.length ? inst.config : p.config
   const companionConfigPreview = inst?.companion?.config ?? []
-  const why = p.unsupported
-    ? t("pages:plugins.needsNewer")
+  const targetVer = versions.find((ver) => ver.version === (p.latest ?? p.version)) ?? versions[0]
+  const unsupportedSpec = p.unsupported
+    ? unsupportedReasonSpec(p.unsupported, { protocol: targetVer?.protocol, minHub: targetVer?.min_hub })
+    : null
+  const why = unsupportedSpec
+    ? t(unsupportedSpec.key, unsupportedSpec.params)
     : !p.available
       ? t("pages:plugins.noBuild", { target: v.target })
       : ""
@@ -1828,7 +1844,7 @@ function PluginDetailSheet({
         <SheetHeader className="border-b border-border/60 pr-12">
           <div className="flex items-start gap-3">
             <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-              <I className="size-5" aria-hidden />
+              <PluginGlyph plugin={p} className="size-5 text-muted-foreground" />
             </span>
             <div className="min-w-0 flex-1">
               <SheetTitle className="truncate">{name}</SheetTitle>
@@ -1880,7 +1896,7 @@ function PluginDetailSheet({
                   {t("pages:plugins.installVersion", { version: p.version })}
                 </Button>
               ) : why ? (
-                <Badge tone="warning" size="md">
+                <Badge tone={unsupportedSpec?.tone ?? "warning"} size="md">
                   {why}
                 </Badge>
               ) : (
@@ -2180,13 +2196,21 @@ function PluginDetailSheet({
                   const switchAction = canSwitchVersion(p, ver, v.owner)
                   const note = say(ver.changelog)
                   const rowBusy = busyKey === `ver:${ver.version}`
+                  const verUnsupported = !ver.compatible
+                    ? unsupportedReasonSpec(ver.unsupported, {
+                        protocol: ver.protocol,
+                        minHub: ver.min_hub,
+                      })
+                    : null
 
                   return (
-                    <Row
+                    <div
                       key={ver.version}
                       data-plugin-version-row={ver.version}
-                      title={
-                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                      className="flex flex-col gap-1.5 rounded-lg px-2 py-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 type-body">
                           <span className="font-mono">v{ver.version}</span>
                           {isCurrent && (
                             <Badge tone="success" size="sm">
@@ -2203,70 +2227,82 @@ function PluginDetailSheet({
                               {t("pages:plugins.companionShort")}
                             </Badge>
                           )}
-                          {!ver.compatible && (
-                            <Badge tone="warning" size="sm">
-                              {t("pages:plugins.needsNewer")}
+                          {verUnsupported && (
+                            <Badge
+                              tone={verUnsupported.tone}
+                              size="sm"
+                              data-plugin-version-unsupported={ver.unsupported ?? "incompatible"}
+                            >
+                              {t(verUnsupported.key, verUnsupported.params)}
                             </Badge>
                           )}
                         </span>
-                      }
-                      sub={
-                        <span className="flex flex-col gap-0.5">
-                          {note && <span>{note}</span>}
-                          <Meta inline>
-                            {ver.released_at != null && (
-                              <span>
-                                {date(ver.released_at, { year: "numeric", month: "short", day: "numeric" })}
-                              </span>
+                        {switchAction && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="shrink-0"
+                            disabled={!!busyKey}
+                            onClick={() =>
+                              void runAction(
+                                `ver:${ver.version}`,
+                                () =>
+                                  switchAction === "rollback"
+                                    ? pluginsApi.rollback(s.id, p.id, ver.version)
+                                    : switchAction === "restore_cached"
+                                      ? pluginsApi.rollback(s.id, p.id)
+                                      : pluginsApi.install(s.id, p.id, ver.version),
+                                switchAction === "upgrade"
+                                  ? t("pages:plugins.updated", { name })
+                                  : switchAction === "install"
+                                    ? t("pages:plugins.installed", { name })
+                                    : t("pages:plugins.rolledBack", { name, version: ver.version }),
+                              )
+                            }
+                            data-plugin-version-switch={ver.version}
+                            data-plugin-version-action={switchAction}
+                          >
+                            {rowBusy ? (
+                              <Spinner className="size-3" />
+                            ) : switchAction === "upgrade" ? (
+                              t("pages:plugins.update")
+                            ) : switchAction === "install" ? (
+                              t("pages:plugins.install")
+                            ) : switchAction === "rollback" ? (
+                              t("pages:plugins.rollback")
+                            ) : (
+                              t("pages:plugins.switchVersion")
                             )}
-                            {ver.protocol != null && (
-                              <span className="font-mono">
-                                {t("pages:plugins.protocolVersion", { version: ver.protocol })}
-                              </span>
-                            )}
-                            {ver.min_hub && <span className="font-mono">Hub ≥ {ver.min_hub}</span>}
-                          </Meta>
-                        </span>
-                      }
-                    >
-                      {switchAction && (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={!!busyKey}
-                          onClick={() =>
-                            void runAction(
-                              `ver:${ver.version}`,
-                              () =>
-                                switchAction === "rollback"
-                                  ? pluginsApi.rollback(s.id, p.id, ver.version)
-                                  : switchAction === "restore_cached"
-                                    ? pluginsApi.rollback(s.id, p.id)
-                                    : pluginsApi.install(s.id, p.id, ver.version),
-                              switchAction === "upgrade"
-                                ? t("pages:plugins.updated", { name })
-                                : switchAction === "install"
-                                  ? t("pages:plugins.installed", { name })
-                                  : t("pages:plugins.rolledBack", { name, version: ver.version }),
-                            )
-                          }
-                          data-plugin-version-switch={ver.version}
-                          data-plugin-version-action={switchAction}
+                          </Button>
+                        )}
+                      </div>
+
+                      <Meta inline>
+                        {ver.released_at != null && (
+                          <span>
+                            {date(ver.released_at, { year: "numeric", month: "short", day: "numeric" })}
+                          </span>
+                        )}
+                        {ver.protocol != null && (
+                          <span className="font-mono">
+                            {t("pages:plugins.protocolVersion", { version: ver.protocol })}
+                          </span>
+                        )}
+                        {ver.min_hub && <span className="font-mono">Hub ≥ {ver.min_hub}</span>}
+                      </Meta>
+
+                      {note && (
+                        <div
+                          className="mt-1 min-w-0 break-words text-muted-foreground"
+                          data-plugin-version-changelog
                         >
-                          {rowBusy ? (
-                            <Spinner className="size-3" />
-                          ) : switchAction === "upgrade" ? (
-                            t("pages:plugins.update")
-                          ) : switchAction === "install" ? (
-                            t("pages:plugins.install")
-                          ) : switchAction === "rollback" ? (
-                            t("pages:plugins.rollback")
-                          ) : (
-                            t("pages:plugins.switchVersion")
-                          )}
-                        </Button>
+                          <Markdown
+                            text={note}
+                            className="type-footnote [&_h1]:mt-2 [&_h1]:mb-1 [&_h1]:type-callout [&_h1]:font-semibold [&_h1]:text-foreground [&_h1:first-child]:mt-0 [&_h2]:mt-2 [&_h2]:mb-1 [&_h2]:type-callout [&_h2]:font-semibold [&_h2]:text-foreground [&_h2:first-child]:mt-0 [&_h3]:mt-2 [&_h3]:mb-1 [&_h3]:type-footnote [&_h3]:font-semibold [&_h3]:text-foreground [&_h3:first-child]:mt-0 [&_p]:my-1 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-1 [&_ul]:pl-4 [&_ol]:my-1 [&_ol]:pl-4 [&_li]:my-0.5 [&_strong]:font-medium [&_strong]:text-foreground"
+                          />
+                        </div>
                       )}
-                    </Row>
+                    </div>
                   )
                 })}
               </Panel>

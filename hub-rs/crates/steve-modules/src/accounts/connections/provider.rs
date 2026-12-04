@@ -673,6 +673,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         None
     }
 
+    /// Structured tenant or installation target name owned by this connection itself
+    /// (for example, a GitHub App installation's `account_login`), never inherited from
+    /// another platform's organization party. Default: none.
+    fn integration_tenant(&self, config: &Value) -> Option<String> {
+        let _ = config;
+        None
+    }
+
     /// What a check you asked for (`POST /connections/:id/test`) learned besides health: a patch
     /// merged into `config` (Feishu: the permission check again, after you enabled scopes in the
     /// console). Default: nothing.
