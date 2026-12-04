@@ -536,9 +536,15 @@ pub async fn run() -> Result<()> {
         "the local Node, in a process of its own, links to {}",
         pairing.hub_url
     );
+    let commit = option_env!("STEVE_BUILD_VERSION")
+        .zip(option_env!("STEVE_BUILD_COMMIT"))
+        .map(|(_, c)| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned);
     let pid_record = LocalServicePid {
         pid: std::process::id(),
         version: Some(version),
+        commit,
     };
     std::fs::write(node_home.join(LOCAL_SERVICE_PID_FILE), pid_record.format())?;
     let retirement_node = node.clone();
