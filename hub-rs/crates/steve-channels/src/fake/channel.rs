@@ -110,6 +110,7 @@ impl FakeChannel {
                 handle: Self::handle(h),
                 aliases: Vec::new(),
                 name: (*n).into(),
+                avatar_asset_id: None,
                 role: "member".into(),
                 external: false,
             })

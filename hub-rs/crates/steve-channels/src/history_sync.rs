@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::Channels;
+use crate::channel::SpaceKind;
 use crate::drivers::BoundDriver;
 use crate::inbound_v2::{self, InboundV2Outcome};
 
@@ -128,6 +129,8 @@ pub struct SingleSpaceBackfill {
     pub fetched: usize,
     pub recovered: usize,
     pub duplicates: usize,
+    pub alias_resolved: usize,
+    pub dropped_unexpected_space: usize,
     pub error: Option<String>,
     pub error_code: Option<ChannelErrorCode>,
     pub(crate) space_id: Option<String>,
@@ -150,6 +153,8 @@ impl SingleSpaceBackfill {
             fetched: 0,
             recovered: 0,
             duplicates: 0,
+            alias_resolved: 0,
+            dropped_unexpected_space: 0,
             error: Some(error.into()),
             error_code,
             space_id: None,
@@ -324,6 +329,81 @@ fn duration_ms_u64(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+enum AliasLookup {
+    Resolved,
+    Cancelled,
+}
+
+/// Resolves canonical identifiers for `space_ext_id` at most once per backfill call when a
+/// provider answers under a canonical alias. Fails closed on errors, timeouts, or unsupported.
+async fn resolve_canonical_space_aliases(
+    bound: &BoundDriver,
+    space_ext_id: &RemoteSpaceId,
+    call_timeout: Duration,
+    cancel: &CancellationToken,
+    cache: &mut Option<HashSet<RemoteSpaceId>>,
+) -> AliasLookup {
+    if cache.is_some() {
+        return AliasLookup::Resolved;
+    }
+    let mut aliases = HashSet::new();
+    if bound.is_get_space_unsupported() {
+        tracing::debug!(
+            connection = bound.connection_id(),
+            space = %space_ext_id,
+            "channel.v2 history sync alias lookup skipped: get_space unsupported circuit open"
+        );
+        *cache = Some(aliases);
+        return AliasLookup::Resolved;
+    }
+    let res = tokio::select! {
+        _ = cancel.cancelled() => return AliasLookup::Cancelled,
+        res = tokio::time::timeout(call_timeout, bound.driver().get_space(space_ext_id)) => res,
+    };
+    match res {
+        Ok(Ok(meta)) => {
+            let primary = meta.space_id.as_str().trim();
+            if !primary.is_empty() {
+                aliases.insert(RemoteSpaceId::new(primary));
+            }
+            if let Some(shared) = meta
+                .shared_space_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                aliases.insert(RemoteSpaceId::new(shared));
+            }
+        }
+        Ok(Err(err)) if err.code == ChannelErrorCode::CapabilityUnsupported => {
+            bound.mark_get_space_unsupported();
+            tracing::debug!(
+                connection = bound.connection_id(),
+                space = %space_ext_id,
+                code = err.code.as_code(),
+                "channel.v2 history sync alias lookup unsupported: {err}"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                connection = bound.connection_id(),
+                space = %space_ext_id,
+                code = err.code.as_code(),
+                "channel.v2 history sync alias lookup failed: {err}"
+            );
+        }
+        Err(_) => {
+            tracing::debug!(
+                connection = bound.connection_id(),
+                space = %space_ext_id,
+                "channel.v2 history sync alias lookup timed out"
+            );
+        }
+    }
+    *cache = Some(aliases);
+    AliasLookup::Resolved
+}
+
 /// Fetches bounded history pages for one `space_ext_id` in `[from_ms, to_ms)` using `order`
 /// (`Asc` or `Desc`) and ingests every message via [`inbound_v2::handle_envelope`] with
 /// `is_backfill = true`. Existing local messages are skipped idempotently via `external_id` and
@@ -380,6 +460,10 @@ pub async fn backfill_single_space(
     let mut fetched = 0usize;
     let mut recovered = 0usize;
     let mut duplicates = 0usize;
+    let mut alias_resolved = 0usize;
+    let mut dropped_unexpected_space = 0usize;
+    let mut canonical_aliases: Option<HashSet<RemoteSpaceId>> = None;
+    let mut canonical_alias_logged = false;
     let mut ingest_errors = 0usize;
     let mut status = SpaceBackfillStatus::Ok;
     let mut truncation_reason: Option<TruncationReason> = None;
@@ -452,14 +536,47 @@ pub async fn backfill_single_space(
                 break;
             }
             if msg.locator.space_id != *space_ext_id {
-                tracing::warn!(
-                    connection = connection_id,
-                    expected_space = %space_ext_id,
-                    got_space = %msg.locator.space_id,
-                    source,
-                    "channel.v2 history sync dropped message for unexpected space"
-                );
-                continue;
+                match resolve_canonical_space_aliases(
+                    bound,
+                    space_ext_id,
+                    call_timeout,
+                    cancel,
+                    &mut canonical_aliases,
+                )
+                .await
+                {
+                    AliasLookup::Cancelled => {
+                        status = SpaceBackfillStatus::Cancelled;
+                        error = Some("cancelled".to_owned());
+                        break;
+                    }
+                    AliasLookup::Resolved => {}
+                }
+                let matched = canonical_aliases
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&msg.locator.space_id));
+                if !matched {
+                    dropped_unexpected_space = dropped_unexpected_space.saturating_add(1);
+                    tracing::warn!(
+                        connection = connection_id,
+                        expected_space = %space_ext_id,
+                        got_space = %msg.locator.space_id,
+                        source,
+                        "channel.v2 history sync dropped message for unexpected space"
+                    );
+                    continue;
+                }
+                alias_resolved = alias_resolved.saturating_add(1);
+                if !canonical_alias_logged {
+                    canonical_alias_logged = true;
+                    tracing::info!(
+                        connection = connection_id,
+                        requested_space = %space_ext_id,
+                        canonical_space = %msg.locator.space_id,
+                        source,
+                        "channel.v2 history sync resolved canonical space alias"
+                    );
+                }
             }
             let occurred_at = msg.created_at;
             let occurred_ms = occurred_at.as_i64();
@@ -474,18 +591,19 @@ pub async fn backfill_single_space(
             // Mark every recovered message as backfill so inbound_v2/inbound never re-triggers
             // automation, rules, starred alerts, or LLM triage.
             msg.is_backfill = true;
+            let eid_space = msg.locator.space_id.as_str();
             let eid = msg
                 .locator
                 .platform_id
                 .as_ref()
-                .map(|p| format!("gap:{}:{}", space_ext_id.as_str(), p.as_str()))
+                .map(|p| format!("gap:{eid_space}:{}", p.as_str()))
                 .or_else(|| {
                     msg.locator
                         .source_id
                         .as_ref()
-                        .map(|s| format!("gap:{}:{}", space_ext_id.as_str(), s.as_str()))
+                        .map(|s| format!("gap:{eid_space}:{}", s.as_str()))
                 })
-                .unwrap_or_else(|| format!("gap:{}:{page_idx}:{idx}", space_ext_id.as_str()));
+                .unwrap_or_else(|| format!("gap:{eid_space}:{page_idx}:{idx}"));
             let env = InboundEnvelope {
                 event_id: EventId::new(eid),
                 cursor: None,
@@ -596,6 +714,34 @@ pub async fn backfill_single_space(
         )
         .increment(duplicates as u64);
     }
+    if alias_resolved > 0 {
+        metrics::counter!(
+            "steve_channel_history_sync_messages_total",
+            "source" => source,
+            "kind" => "canonical_alias",
+        )
+        .increment(alias_resolved as u64);
+    }
+    if dropped_unexpected_space > 0 {
+        metrics::counter!(
+            "steve_channel_history_sync_messages_total",
+            "source" => source,
+            "kind" => "dropped_unexpected_space",
+        )
+        .increment(dropped_unexpected_space as u64);
+    }
+    if alias_resolved > 0 || dropped_unexpected_space > 0 {
+        tracing::debug!(
+            connection = connection_id,
+            space = %space_ext_id,
+            source,
+            recovered,
+            duplicates,
+            alias_resolved,
+            dropped_unexpected_space,
+            "channel.v2 history sync alias/drop summary"
+        );
+    }
     metrics::counter!(
         "steve_channel_history_sync_total",
         "source" => source,
@@ -610,6 +756,8 @@ pub async fn backfill_single_space(
         fetched,
         recovered,
         duplicates,
+        alias_resolved,
+        dropped_unexpected_space,
         error,
         error_code,
         space_id: recovered_space_id,
@@ -964,6 +1112,39 @@ pub async fn sync_space_if_stale_with_config(
                 "outcome" => label,
             )
             .increment(1);
+            if SpaceKind::parse(&space.kind).is_some_and(SpaceKind::is_group)
+                && !ch.closed_token().is_cancelled()
+                && bound.effective_hello().capabilities.audience.is_usable()
+                && !bound.is_get_space_unsupported()
+                && !ch
+                    .group_avatar_backfill()
+                    .is_suppressed(&conn_id, &space.external_id)
+            {
+                let space_id_bg = space.id.clone();
+                let missing_avatar = ch
+                    .store()
+                    .read(|r| {
+                        Ok::<_, steve_store::StoreError>(
+                            steve_store::channel_spaces::v2::get_meta(r, &space_id_bg)?
+                                .and_then(|m| m.avatar_asset_id)
+                                .as_deref()
+                                .is_none_or(|id| !crate::avatars::is_valid_avatar_asset_id(id)),
+                        )
+                    })
+                    .unwrap_or(false);
+                if missing_avatar {
+                    let remote_id = RemoteSpaceId::new(space.external_id.clone());
+                    let _ = crate::inbound_v2::spawn_group_avatar_backfill(
+                        ch,
+                        &viewer.ws,
+                        &conn_id,
+                        Arc::clone(&bound),
+                        &remote_id,
+                        "on_demand",
+                        cfg.call_timeout,
+                    );
+                }
+            }
             outcome
         }
         LaunchPlan::Join {
@@ -1005,6 +1186,7 @@ pub async fn sync_space_if_stale_with_config(
             let ch_bg = ch.clone();
             let ws_bg = viewer.ws.clone();
             let space_id_bg = space.id.clone();
+            let is_group_bg = SpaceKind::parse(&space.kind).is_some_and(SpaceKind::is_group);
             let expected_ext = space.external_id.clone();
             let conn_bg = conn_id.clone();
             let bound_bg = Arc::clone(&bound);
@@ -1067,7 +1249,7 @@ pub async fn sync_space_if_stale_with_config(
                     )
                 } else {
                     let remote_id = RemoteSpaceId::new(expected_ext);
-                    backfill_single_space(
+                    let hist_res = backfill_single_space(
                         &ch_bg,
                         &ws_bg,
                         &conn_bg,
@@ -1082,7 +1264,33 @@ pub async fn sync_space_if_stale_with_config(
                         &cancel,
                         "on_demand",
                     )
-                    .await
+                    .await;
+                    if is_group_bg
+                        && hist_res.status != SpaceBackfillStatus::Cancelled
+                        && !cancel.is_cancelled()
+                    {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            res_ava = crate::inbound_v2::backfill_space_avatar_if_missing(
+                                &ch_bg,
+                                &ws_bg,
+                                &conn_bg,
+                                &bound_bg,
+                                &remote_id,
+                                "on_demand",
+                                cfg.call_timeout,
+                            ) => {
+                                if let Err(err) = res_ava {
+                                    tracing::debug!(
+                                        space = %remote_id,
+                                        conn = conn_bg,
+                                        "on-demand group avatar backfill failed: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    hist_res
                 };
 
                 let writeback = compute_sync_writeback(
@@ -1223,8 +1431,9 @@ pub async fn sync_space_if_stale_with_config(
                     "on-demand history sync completed"
                 );
 
-                let _ = tx.send(Some(res.clone()));
-
+                // Publish completion event and finalize `notify_bg` before waking `rx` so a
+                // foreground caller observing `Synced` / `Coalesced` cannot drain events and start
+                // a follow-up sync before this sync's `ChannelsEvent::Space` has been emitted.
                 if committed_done_ms.is_some() {
                     if res.recovered > 0 {
                         notify_bg.store(STATE_DONE_EMITTED, Ordering::Release);
@@ -1257,6 +1466,8 @@ pub async fn sync_space_if_stale_with_config(
                         notify_bg.store(STATE_DONE_EMITTED, Ordering::Release);
                     }
                 }
+
+                let _ = tx.send(Some(res.clone()));
             });
 
             if has_local_records {
@@ -1685,6 +1896,8 @@ mod tests {
             fetched: 50,
             recovered: 50,
             duplicates: 0,
+            alias_resolved: 0,
+            dropped_unexpected_space: 0,
             error: None,
             error_code: None,
             space_id: None,

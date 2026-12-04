@@ -251,6 +251,118 @@ pub fn sync_space_v2_metadata(
     )?)
 }
 
+/// Persists a validated opaque `channel.v2` avatar asset onto an identified account's party
+/// (`space_id: None`, served only via `/api/parties/{id}/avatar`). Fails open with a warning so
+/// inbound message or member sync transactions never fail on avatar metadata updates.
+pub(crate) fn persist_v2_account_avatar(
+    w: &mut W<'_>,
+    hooks: &[Arc<dyn steve_modules::contacts::PartyHooks>],
+    ws: &str,
+    actor: &str,
+    conn: &str,
+    account_id: &str,
+    avatar_asset_id: Option<&str>,
+) -> bool {
+    let conn = conn.trim();
+    let account_id = account_id.trim();
+    let Some(asset_id) = avatar_asset_id
+        .map(str::trim)
+        .filter(|id| is_valid_avatar_asset_id(id))
+    else {
+        return false;
+    };
+    if conn.is_empty() || account_id.is_empty() {
+        return false;
+    }
+    let e = steve_modules::accounts::Enrichment {
+        avatar_asset: Some(steve_modules::accounts::AvatarAsset {
+            asset_id: asset_id.to_owned(),
+            connection_id: conn.to_owned(),
+            space_id: None,
+        }),
+        ..Default::default()
+    };
+    match steve_modules::accounts::enrich(w, hooks, ws, actor, account_id, &e) {
+        Ok(res) => res.avatar_updated,
+        Err(err) => {
+            tracing::warn!(
+                ws,
+                conn,
+                account_id,
+                "channel.v2 account avatar enrichment failed: {err}"
+            );
+            false
+        }
+    }
+}
+
+/// Checks via a read transaction whether `account_id`'s party avatar needs updating for
+/// `(conn, avatar_asset_id)` and only opens a write transaction when an update is needed.
+pub(crate) fn sync_v2_account_avatar_if_changed(
+    ch: &Channels,
+    ws: &str,
+    actor: &str,
+    conn: &str,
+    account_id: &str,
+    avatar_asset_id: Option<&str>,
+) -> bool {
+    let conn = conn.trim();
+    let account_id = account_id.trim();
+    let Some(asset_id) = avatar_asset_id
+        .map(str::trim)
+        .filter(|id| is_valid_avatar_asset_id(id))
+    else {
+        return false;
+    };
+    if conn.is_empty() || account_id.is_empty() {
+        return false;
+    }
+    let needs_write = ch
+        .store()
+        .read(|r| -> steve_store::Result<bool> {
+            let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+                return Ok(false);
+            };
+            let Some(party) = r.contacts().current_party(&acc.party_id)? else {
+                return Ok(false);
+            };
+            if party.status != "active" || !matches!(party.kind.as_str(), "contact" | "bot") {
+                return Ok(false);
+            }
+            let proxy_url = party_avatar_api_url(&party.id);
+            let cur_asset = party.avatar.get("asset_id").and_then(Value::as_str);
+            let cur_conn = party.avatar.get("connection_id").and_then(Value::as_str);
+            let cur_url = party.avatar.get("url").and_then(Value::as_str);
+            let keep_conn = cur_conn.filter(|c| !c.is_empty()).is_some_and(|c| {
+                c == conn
+                    || steve_store::Connections(r)
+                        .get(c)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|rc| rc.workspace_id == ws && rc.status != "revoked")
+            });
+            Ok(cur_asset != Some(asset_id) || !keep_conn || cur_url != Some(proxy_url.as_str()))
+        })
+        .unwrap_or(false);
+    if !needs_write {
+        return false;
+    }
+    let hooks = ch.party_hooks();
+    ch.store()
+        .write(|w| {
+            Ok::<_, steve_modules::ApiError>(persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                actor,
+                conn,
+                account_id,
+                Some(asset_id),
+            ))
+        })
+        .unwrap_or(false)
+}
+
 /// Successfully fetched and raster-verified space avatar bytes.
 #[derive(Debug, Clone)]
 pub struct FetchedAvatar {

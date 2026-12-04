@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use serde_json::{Value, json};
 use steve_channel_api::{
@@ -891,23 +891,43 @@ fn ensure_space_row(
     Ok(space)
 }
 
+fn normalized_native_url(meta: &SpaceMetadata) -> Option<&str> {
+    meta.native_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_presentation_update(
+    meta: &SpaceMetadata,
+    prev_avatar: Option<&str>,
+    prev_native_url: Option<&str>,
+) -> bool {
+    let avatar_changed = crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref())
+        .as_deref()
+        .is_some_and(|id| Some(id) != prev_avatar);
+    let url_changed = normalized_native_url(meta).is_some_and(|url| Some(url) != prev_native_url);
+    avatar_changed || url_changed
+}
+
 fn update_presentation_only(
     w: &mut steve_store::W<'_>,
     ws: &str,
     space_id: &str,
     meta: &SpaceMetadata,
     now: i64,
-) -> ChannelResult<()> {
+) -> ChannelResult<bool> {
     let existing = space_v2::get_meta(w, space_id)?;
+    let prev_avatar = existing.as_ref().and_then(|p| p.avatar_asset_id.clone());
+    let prev_native_url = existing.and_then(|p| p.native_url);
     let avatar_asset_id = crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref())
-        .or_else(|| existing.as_ref().and_then(|p| p.avatar_asset_id.clone()));
-    let native_url = meta
-        .native_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .or_else(|| prev_avatar.clone());
+    let native_url = normalized_native_url(meta)
         .map(str::to_owned)
-        .or_else(|| existing.and_then(|p| p.native_url));
+        .or_else(|| prev_native_url.clone());
+    if avatar_asset_id == prev_avatar && native_url == prev_native_url {
+        return Ok(false);
+    }
     space_v2::update_presentation_meta(
         w,
         ws,
@@ -916,7 +936,7 @@ fn update_presentation_only(
         native_url.as_deref(),
         now,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) enum SpaceMetaFetch {
@@ -1227,6 +1247,194 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvatarBackfillOutcome {
+    /// Upstream returned a valid group `avatar_asset_id` (or space already had one).
+    Found,
+    /// Upstream `get_space` returned `Ok` without a valid `avatar_asset_id` -> long `absent_ttl`.
+    Absent,
+    /// Transient error, timeout, mismatch, or unsupported -> short `failure_ttl`.
+    TransientFailure,
+    /// Local pre-condition skipped (`Unavailable`, non-group, blocked, or missing space).
+    SkipNoCooldown,
+}
+
+#[derive(Default)]
+struct AvatarBackfillState {
+    cooldowns: HashMap<(String, String), Instant>,
+    /// Value tracks whether `clear_cooldown` invalidated this space while the fetch was in flight,
+    /// preventing a stale pre-`AvatarChanged` `Absent` result from stamping a multi-hour cooldown.
+    in_flight: HashMap<(String, String), bool>,
+}
+
+impl AvatarBackfillState {
+    fn insert_cooldown(&mut self, key: (String, String), now: Instant, ttl: Duration) {
+        if ttl.is_zero() {
+            self.cooldowns.remove(&key);
+            return;
+        }
+        let until = now + ttl;
+        if self.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+            && !self.cooldowns.contains_key(&key)
+        {
+            self.cooldowns.retain(|_, exp| *exp > now);
+            if self.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .cooldowns
+                    .iter()
+                    .min_by_key(|(_, exp)| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                self.cooldowns.remove(&oldest_key);
+            }
+        }
+        self.cooldowns.insert(key, until);
+    }
+}
+
+/// Bounded concurrency, single-flight, and split-TTL cooldown cache for background `channel.v2`
+/// group avatar `get_space` backfills. Kept separate from [`SpacePrefetchCache`] so avatar-only
+/// cooldowns never interfere with inline unknown/empty-name prefetching or member sync.
+#[derive(Clone)]
+pub(crate) struct GroupAvatarBackfillCache {
+    state: Arc<Mutex<AvatarBackfillState>>,
+    slots: Arc<Semaphore>,
+    failure_ttl: Duration,
+    absent_ttl: Duration,
+}
+
+impl Default for GroupAvatarBackfillCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GroupAvatarBackfillCache {
+    pub(crate) fn new() -> Self {
+        Self::with_config(
+            crate::v2_session::V2_SPACE_PREFETCH_COOLDOWN,
+            crate::v2_session::V2_GROUP_AVATAR_ABSENT_TTL,
+            crate::v2_session::V2_GROUP_AVATAR_BACKFILL_CONCURRENCY,
+        )
+    }
+
+    fn with_config(failure_ttl: Duration, absent_ttl: Duration, max_concurrency: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AvatarBackfillState::default())),
+            slots: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            failure_ttl,
+            absent_ttl,
+        }
+    }
+
+    pub(crate) fn is_suppressed(&self, conn: &str, space_id: &str) -> bool {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_flight.contains_key(&key) {
+            return true;
+        }
+        if let Some(&until) = st.cooldowns.get(&key) {
+            if until > now {
+                return true;
+            }
+            st.cooldowns.remove(&key);
+        }
+        false
+    }
+
+    fn try_acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.slots).try_acquire_owned().ok()
+    }
+
+    async fn acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.slots).acquire_owned().await.ok()
+    }
+
+    fn try_begin(&self, conn: &str, space_id: &str) -> Option<AvatarBackfillGuard> {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_flight.contains_key(&key) {
+            return None;
+        }
+        if let Some(&until) = st.cooldowns.get(&key) {
+            if until > now {
+                return None;
+            }
+            st.cooldowns.remove(&key);
+        }
+        st.in_flight.insert(key.clone(), false);
+        Some(AvatarBackfillGuard {
+            state: Arc::clone(&self.state),
+            failure_ttl: self.failure_ttl,
+            absent_ttl: self.absent_ttl,
+            key,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn record_absent(&self, conn: &str, space_id: &str) {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.insert_cooldown(key, now, self.absent_ttl);
+    }
+
+    pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cooldowns.remove(&key);
+        if let Some(invalidated) = st.in_flight.get_mut(&key) {
+            *invalidated = true;
+        }
+    }
+}
+
+struct AvatarBackfillGuard {
+    state: Arc<Mutex<AvatarBackfillState>>,
+    failure_ttl: Duration,
+    absent_ttl: Duration,
+    key: (String, String),
+    finished: bool,
+}
+
+impl AvatarBackfillGuard {
+    fn finish(mut self, outcome: AvatarBackfillOutcome) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let invalidated = st.in_flight.remove(&self.key).unwrap_or(false);
+        let now = Instant::now();
+        match outcome {
+            AvatarBackfillOutcome::Found => {
+                st.cooldowns.remove(&self.key);
+            }
+            AvatarBackfillOutcome::Absent if !invalidated => {
+                st.insert_cooldown(self.key.clone(), now, self.absent_ttl);
+            }
+            AvatarBackfillOutcome::TransientFailure if !invalidated => {
+                st.insert_cooldown(self.key.clone(), now, self.failure_ttl);
+            }
+            AvatarBackfillOutcome::Absent
+            | AvatarBackfillOutcome::TransientFailure
+            | AvatarBackfillOutcome::SkipNoCooldown => {}
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for AvatarBackfillGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .remove(&self.key);
+    }
+}
+
 /// Fetches space metadata via `get_space` whenever `audience` capability is usable and the
 /// session's `Unsupported` circuit breaker has not tripped, bounded by `call_timeout`.
 pub(crate) async fn fetch_space_metadata(
@@ -1387,6 +1595,7 @@ async fn prefetch_space_metadata(
 ) -> ChannelResult<PrefetchOutcome> {
     enum Lookup {
         Skip,
+        BackfillAvatarAsync,
         Fetch(Option<EmptySpaceSnapshot>),
     }
 
@@ -1395,16 +1604,39 @@ async fn prefetch_space_metadata(
         let Some(sp) = existing else {
             return Ok(Lookup::Fetch(None));
         };
+        if spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked) {
+            return Ok(Lookup::Skip);
+        }
         let is_dm = sp.kind == "dm";
-        let dm_verified = is_dm
-            && sp.bot_count.is_some()
-            && space_v2::get_meta(r, &sp.id)?.is_some_and(|m| {
-                m.members_complete && m.external_boundary != ExternalBoundary::Unknown
-            });
-        if (!is_dm && !sp.name.trim().is_empty())
-            || dm_verified
-            || spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
-        {
+        if is_dm {
+            let dm_verified = sp.bot_count.is_some()
+                && space_v2::get_meta(r, &sp.id)?.is_some_and(|m| {
+                    m.members_complete && m.external_boundary != ExternalBoundary::Unknown
+                });
+            if dm_verified {
+                return Ok(Lookup::Skip);
+            }
+        } else if !sp.name.trim().is_empty() {
+            // Named groups without an avatar must NEVER stall the serial inbound loop on
+            // `get_space` or suppress follow-up member sync; check in-memory suppression before
+            // touching `space_v2::get_meta`, then offload at most one bounded background fetch.
+            let is_group = SpaceKind::parse(&sp.kind).is_some_and(SpaceKind::is_group);
+            if is_group
+                && !ch.closed_token().is_cancelled()
+                && bound.effective_hello().capabilities.audience.is_usable()
+                && !bound.is_get_space_unsupported()
+                && !ch
+                    .group_avatar_backfill()
+                    .is_suppressed(conn, space_id.as_str())
+            {
+                let missing_avatar = space_v2::get_meta(r, &sp.id)?
+                    .and_then(|m| m.avatar_asset_id)
+                    .as_deref()
+                    .is_none_or(|id| !crate::avatars::is_valid_avatar_asset_id(id));
+                if missing_avatar {
+                    return Ok(Lookup::BackfillAvatarAsync);
+                }
+            }
             return Ok(Lookup::Skip);
         }
         Ok(Lookup::Fetch(Some(EmptySpaceSnapshot {
@@ -1417,8 +1649,23 @@ async fn prefetch_space_metadata(
         })))
     })?;
 
-    let Lookup::Fetch(snap) = lookup else {
-        return Ok(PrefetchOutcome::Skipped);
+    let snap = match lookup {
+        Lookup::Skip => return Ok(PrefetchOutcome::Skipped),
+        Lookup::BackfillAvatarAsync => {
+            if let Some(bound_arc) = ch.drivers().get(conn) {
+                let _ = spawn_group_avatar_backfill(
+                    ch,
+                    ws,
+                    conn,
+                    bound_arc,
+                    space_id,
+                    source,
+                    call_timeout,
+                );
+            }
+            return Ok(PrefetchOutcome::Skipped);
+        }
+        Lookup::Fetch(snap) => snap,
     };
 
     if bound.is_get_space_unsupported() {
@@ -1483,6 +1730,17 @@ async fn prefetch_space_metadata(
             match fetch {
                 SpaceMetaFetch::Ok(meta) => {
                     let meta = *meta;
+                    if map_space_kind(meta.kind).is_group() {
+                        if crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref())
+                            .is_none()
+                        {
+                            ch.group_avatar_backfill()
+                                .record_absent(conn, space_id.as_str());
+                        } else {
+                            ch.group_avatar_backfill()
+                                .clear_cooldown(conn, space_id.as_str());
+                        }
+                    }
                     let is_dm_meta =
                         matches!(meta.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote)
                             || snap.as_ref().is_some_and(|s| s.kind == "dm");
@@ -1517,38 +1775,271 @@ fn apply_empty_space_metadata(
     meta: &SpaceMetadata,
     source: &'static str,
     now: i64,
-) -> ChannelResult<()> {
-    let outcome = registration::fill_empty_metadata_cas(
-        w,
-        &registration::EmptySpaceMetadataCas {
-            ws,
-            space_id: &snap.id,
-            external_id: &snap.external_id,
-            expected_name: &snap.name,
-            expected_kind: &snap.kind,
-            expected_status: &snap.status,
-            expected_updated: snap.updated,
-            name: &meta.name,
-            kind: map_space_kind(meta.kind).code(),
-            now,
-        },
-    )?;
-    if outcome == registration::EmptySpaceFill::Stale {
-        tracing::warn!(
-            conn,
-            space = %snap.external_id,
-            space_id = %snap.id,
-            source,
-            "channel.v2 space metadata backfill discarded stale snapshot after concurrent update"
-        );
-        metrics::counter!(
-            "steve_channel_v2_space_metadata_fetch_total",
-            "source" => source,
-            "result" => "stale",
-        )
-        .increment(1);
+) -> ChannelResult<bool> {
+    if snap.name.trim().is_empty() {
+        let outcome = registration::fill_empty_metadata_cas(
+            w,
+            &registration::EmptySpaceMetadataCas {
+                ws,
+                space_id: &snap.id,
+                external_id: &snap.external_id,
+                expected_name: &snap.name,
+                expected_kind: &snap.kind,
+                expected_status: &snap.status,
+                expected_updated: snap.updated,
+                name: &meta.name,
+                kind: map_space_kind(meta.kind).code(),
+                now,
+            },
+        )?;
+        if outcome == registration::EmptySpaceFill::Stale {
+            tracing::warn!(
+                conn,
+                space = %snap.external_id,
+                space_id = %snap.id,
+                source,
+                "channel.v2 space metadata backfill discarded stale snapshot after concurrent update"
+            );
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "stale",
+            )
+            .increment(1);
+        }
     }
-    Ok(())
+    update_presentation_only(w, ws, &snap.id, meta, now)
+}
+
+struct AvatarBackfillSnapshot {
+    space: EmptySpaceSnapshot,
+    prev_avatar: Option<String>,
+    prev_native_url: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_group_avatar_backfill(
+    ch_weak: &crate::service::WeakChannels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_id: &RemoteSpaceId,
+    source: &'static str,
+    fetch_timeout: Duration,
+    guard: AvatarBackfillGuard,
+) -> ChannelResult<bool> {
+    // Never hold a strong `Channels` across `fetch_space_metadata().await`, otherwise dropping
+    // the last external `Channels` handle would not fire `Inner::drop` / `closed_token()`.
+    let snap = {
+        let Some(ch) = ch_weak.upgrade() else {
+            return Ok(false);
+        };
+        let facts = ch.facts(ws, conn)?;
+        ch.store()
+            .read(|r| -> ChannelResult<Option<AvatarBackfillSnapshot>> {
+                let Some(sp) =
+                    spaces::find_as(r, ws, conn, space_id.as_str(), facts.platform.as_deref())?
+                else {
+                    return Ok(None);
+                };
+                if !SpaceKind::parse(&sp.kind).is_some_and(SpaceKind::is_group)
+                    || spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
+                {
+                    return Ok(None);
+                }
+                let existing = space_v2::get_meta(r, &sp.id)?;
+                let prev_avatar = existing.as_ref().and_then(|m| m.avatar_asset_id.clone());
+                let prev_native_url = existing.and_then(|m| m.native_url);
+                let missing_avatar = prev_avatar
+                    .as_deref()
+                    .is_none_or(|id| !crate::avatars::is_valid_avatar_asset_id(id));
+                if !missing_avatar && !sp.name.trim().is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(AvatarBackfillSnapshot {
+                    space: EmptySpaceSnapshot {
+                        id: sp.id,
+                        external_id: sp.external_id,
+                        name: sp.name,
+                        kind: sp.kind,
+                        status: sp.status,
+                        updated: sp.updated,
+                    },
+                    prev_avatar,
+                    prev_native_url,
+                }))
+            })?
+    };
+    let Some(snap) = snap else {
+        guard.finish(AvatarBackfillOutcome::SkipNoCooldown);
+        return Ok(false);
+    };
+
+    match fetch_space_metadata(bound, space_id, source, fetch_timeout).await {
+        SpaceMetaFetch::Ok(meta) => {
+            let meta = *meta;
+            let has_valid_avatar =
+                crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref()).is_some();
+            let outcome = if has_valid_avatar {
+                AvatarBackfillOutcome::Found
+            } else {
+                AvatarBackfillOutcome::Absent
+            };
+            let needs_name_or_kind = snap.space.name.trim().is_empty()
+                && (!meta.name.trim().is_empty()
+                    || map_space_kind(meta.kind).code() != snap.space.kind);
+            let needs_pres = has_presentation_update(
+                &meta,
+                snap.prev_avatar.as_deref(),
+                snap.prev_native_url.as_deref(),
+            );
+            let updated = if needs_name_or_kind || needs_pres {
+                let Some(ch) = ch_weak.upgrade() else {
+                    return Ok(false);
+                };
+                let now = ch.now();
+                ch.store().write(|w| {
+                    apply_empty_space_metadata(w, ws, conn, &snap.space, &meta, source, now)
+                })?
+            } else {
+                false
+            };
+            guard.finish(outcome);
+            Ok(updated)
+        }
+        SpaceMetaFetch::Unavailable => {
+            guard.finish(AvatarBackfillOutcome::SkipNoCooldown);
+            Ok(false)
+        }
+        SpaceMetaFetch::Unsupported
+        | SpaceMetaFetch::Mismatch
+        | SpaceMetaFetch::Timeout
+        | SpaceMetaFetch::Error => {
+            guard.finish(AvatarBackfillOutcome::TransientFailure);
+            Ok(false)
+        }
+    }
+}
+
+/// Schedules a bounded, cancellable background `get_space` call to backfill a missing group
+/// avatar (`avatar_asset_id`). Capability/circuit checks, cancellation, cooldown/in-flight
+/// suppression, and the global concurrency semaphore are all checked **before** `tokio::spawn`.
+/// Holds only a [`crate::service::WeakChannels`] handle across `await` so dropping the last
+/// [`Channels`] owner immediately cancels in-flight RPCs. Returns `true` iff a task was spawned.
+pub(crate) fn spawn_group_avatar_backfill(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: Arc<BoundDriver>,
+    space_id: &RemoteSpaceId,
+    source: &'static str,
+    call_timeout: Duration,
+) -> bool {
+    let cancel = ch.closed_token();
+    if cancel.is_cancelled()
+        || !bound.effective_hello().capabilities.audience.is_usable()
+        || bound.is_get_space_unsupported()
+    {
+        return false;
+    }
+    let cache = ch.group_avatar_backfill();
+    if cache.is_suppressed(conn, space_id.as_str()) {
+        return false;
+    }
+    let Some(permit) = cache.try_acquire_slot() else {
+        tracing::debug!(
+            conn,
+            space = %space_id,
+            source,
+            "channel.v2 group avatar backfill skipped: concurrency cap reached"
+        );
+        return false;
+    };
+    let Some(guard) = cache.try_begin(conn, space_id.as_str()) else {
+        drop(permit);
+        return false;
+    };
+    let ch_weak = ch.downgrade();
+    let ws_bg = ws.to_owned();
+    let conn_bg = conn.to_owned();
+    let remote_id = space_id.clone();
+    let fetch_timeout = call_timeout.min(crate::v2_session::V2_SPACE_PREFETCH_TIMEOUT);
+    tokio::spawn(async move {
+        let _permit = permit;
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            res = run_group_avatar_backfill(
+                &ch_weak,
+                &ws_bg,
+                &conn_bg,
+                &bound,
+                &remote_id,
+                source,
+                fetch_timeout,
+                guard,
+            ) => {
+                if let Err(err) = res {
+                    tracing::debug!(
+                        space = %remote_id,
+                        conn = conn_bg,
+                        source,
+                        "channel.v2 background group avatar backfill failed: {err}"
+                    );
+                }
+            }
+        }
+    });
+    true
+}
+
+/// Fetches `SpaceMetadata` through [`GroupAvatarBackfillCache`] (bounded concurrency, single-flight
+/// dedup, long absent TTL, zero empty write tx) and persists any missing group avatar
+/// (`avatar_asset_id`) or empty name when `audience` is usable.
+pub(crate) async fn backfill_space_avatar_if_missing(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_id: &RemoteSpaceId,
+    source: &'static str,
+    call_timeout: Duration,
+) -> ChannelResult<bool> {
+    let cancel = ch.closed_token();
+    if cancel.is_cancelled()
+        || !bound.effective_hello().capabilities.audience.is_usable()
+        || bound.is_get_space_unsupported()
+    {
+        return Ok(false);
+    }
+    let cache = ch.group_avatar_backfill();
+    if cache.is_suppressed(conn, space_id.as_str()) {
+        return Ok(false);
+    }
+    let permit = tokio::select! {
+        _ = cancel.cancelled() => return Ok(false),
+        p = cache.acquire_slot() => match p {
+            Some(p) => p,
+            None => return Ok(false),
+        },
+    };
+    let Some(guard) = cache.try_begin(conn, space_id.as_str()) else {
+        drop(permit);
+        return Ok(false);
+    };
+    let _permit = permit;
+    let ch_weak = ch.downgrade();
+    let fetch_timeout = call_timeout.min(crate::v2_session::V2_SPACE_PREFETCH_TIMEOUT);
+    run_group_avatar_backfill(
+        &ch_weak,
+        ws,
+        conn,
+        bound,
+        space_id,
+        source,
+        fetch_timeout,
+        guard,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1722,16 +2213,19 @@ async fn handle_space_updated(
             let Some(change) = change else {
                 return Ok(InboundV2Outcome::Ignored("unknown_space_left"));
             };
-            if let Some(meta) = ev.metadata.as_ref() {
+            if let Some(meta) = ev.metadata.as_ref()
+                && has_presentation_update(meta, None, None)
+            {
                 let space_id = change.space_id.clone();
                 ch.store()
-                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now))?;
+                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now).map(|_| ()))?;
             }
             return Ok(InboundV2Outcome::SpaceSynced {
                 space_id: change.space_id,
             });
         }
         SpaceChangeKind::Joined => {
+            ch.group_avatar_backfill().clear_cooldown(conn, ext);
             let name = ev
                 .metadata
                 .as_ref()
@@ -1869,6 +2363,17 @@ async fn handle_space_updated(
     {
         ch.space_prefetch().clear_cooldown(conn, ext);
     }
+    if matches!(
+        ev.change,
+        SpaceChangeKind::AvatarChanged
+            | SpaceChangeKind::Joined
+            | SpaceChangeKind::MetadataChanged
+            | SpaceChangeKind::Unarchived
+    ) {
+        // Clear even when `ev.metadata` is `None` so an avatarless group re-fetches once on the
+        // next inbound event or on-demand open after an upstream avatar/metadata change.
+        ch.group_avatar_backfill().clear_cooldown(conn, ext);
+    }
 
     if matches!(
         ev.change,
@@ -1966,12 +2471,15 @@ async fn handle_message_created(
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
     let is_backfill = ev.is_backfill;
+    let sender_avatar_asset =
+        crate::avatars::sanitize_avatar_asset_id(ev.sender.avatar_asset_id.as_ref());
     let created_at_ms = ev.created_at.as_i64();
     let realm_owned = hello.realm.as_str().to_owned();
     let self_principal_id = hello.self_principal.id.as_str().to_owned();
 
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
+    let mut prefetched_created_new_space = false;
     let mut skip_member_sync = false;
     let t_prefetch = Instant::now();
     let prefetch_outcome = prefetch_space_metadata(
@@ -1998,7 +2506,10 @@ async fn handle_message_created(
             {
                 ch.store().write(|w| {
                     apply_empty_space_metadata(w, ws, conn, &snap, &meta, "message_created", now)
+                        .map(|_| ())
                 })?;
+            } else {
+                prefetched_created_new_space = true;
             }
             prefetched_info =
                 crate::inbound::PrefetchedSpaceInfo::Resolved(space_info_from_v2(&meta));
@@ -2102,6 +2613,34 @@ async fn handle_message_created(
         if should_cancel_handoffs {
             let _ = ch.cancel_in_flight_handoffs(ws, &space_id, Some(&msg_id));
         }
+    }
+
+    if !inbound.blocked
+        && !inbound.space_id.is_empty()
+        && prefetched_created_new_space
+        && let Some(meta) = prefetched_meta.as_ref()
+        && has_presentation_update(meta, None, None)
+    {
+        let space_id_pres = inbound.space_id.clone();
+        ch.store()
+            .write(|w| update_presentation_only(w, ws, &space_id_pres, meta, now).map(|_| ()))?;
+    }
+
+    if !inbound.blocked
+        && let (Some(sender_acc), Some(asset_id)) = (
+            inbound.sender_account_id.as_deref(),
+            sender_avatar_asset.as_deref(),
+        )
+    {
+        let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+        crate::avatars::sync_v2_account_avatar_if_changed(
+            ch,
+            ws,
+            owner_actor,
+            conn,
+            sender_acc,
+            Some(asset_id),
+        );
     }
 
     // Owner takeover: manual owner message cancels active Bot live turns on this space.
@@ -2286,6 +2825,13 @@ async fn handle_system_notice(
     let ext_id = format!("sys:{event_id}");
     let created = if occurred_at > 0 { occurred_at } else { now };
     let empty_arr = json!([]);
+    let notice_actor = ev.actor.clone();
+    let notice_actor_avatar = notice_actor
+        .as_ref()
+        .and_then(|a| crate::avatars::sanitize_avatar_asset_id(a.avatar_asset_id.as_ref()));
+    let realm = bound.hello().realm;
+    let hooks = ch.party_hooks();
+    let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
 
     let t_store = Instant::now();
     let outcome = ch.store().write(|w| -> ChannelResult<InboundV2Outcome> {
@@ -2314,6 +2860,68 @@ async fn handle_system_notice(
             prefetched_meta,
             now,
         )?;
+        if let Some(meta) = prefetched_meta {
+            let _ = update_presentation_only(w, ws, &space.id, meta, now)?;
+        }
+        if let (Some(actor_ref), Some(asset_id)) =
+            (notice_actor.as_ref(), notice_actor_avatar.as_deref())
+        {
+            let trimmed_id = actor_ref.id.as_str().trim();
+            if !matches!(actor_ref.kind, PrincipalKind::System)
+                && !trimmed_id.is_empty()
+                && trimmed_id != "0"
+            {
+                let sender = principal_to_sender(&system_id, realm.as_str(), actor_ref);
+                let mut acc_id = None;
+                for h in std::iter::once(&sender.handle.handle)
+                    .chain(sender.aliases.iter().map(|a| &a.handle))
+                {
+                    let trimmed_h = h.trim();
+                    if trimmed_h.is_empty() {
+                        continue;
+                    }
+                    if let Some(found) = steve_store::accounts::by_any_handle(w, ws, trimmed_h)? {
+                        acc_id = Some(found);
+                        break;
+                    }
+                }
+                if acc_id.is_none()
+                    && actor_ref
+                        .display_name
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty())
+                    && matches!(
+                        actor_ref.kind,
+                        PrincipalKind::Human | PrincipalKind::ExternalGuest | PrincipalKind::Bot
+                    )
+                {
+                    let source_label = format!("channel:{}", facts.adapter);
+                    acc_id = identify_with_aliases(
+                        w,
+                        ws,
+                        conn,
+                        &facts.created_by,
+                        &sender.handle,
+                        &sender.aliases,
+                        actor_ref.display_name.as_deref(),
+                        &source_label,
+                        actor_ref.kind == PrincipalKind::Bot,
+                    )
+                    .map(|id| id.account_id);
+                }
+                if let Some(ref account_id) = acc_id {
+                    crate::avatars::persist_v2_account_avatar(
+                        w,
+                        hooks,
+                        ws,
+                        owner_actor,
+                        conn,
+                        account_id,
+                        Some(asset_id),
+                    );
+                }
+            }
+        }
         let bit = steve_store::channel_spaces::identity_bit(w, &space.id, conn)?;
         let inserted = ingress::insert(
             w,
@@ -2591,6 +3199,10 @@ fn handle_reaction_changed(
 
     let hello = bound.hello();
     let realm = hello.realm;
+    let actor_avatar_asset =
+        crate::avatars::sanitize_avatar_asset_id(ev.actor.avatar_asset_id.as_ref());
+    let hooks = ch.party_hooks();
+    let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
     let is_self_actor = matches!(
         ev.actor_origin,
         ActorOrigin::SelfManual | ActorOrigin::SelfViaPlugin { .. }
@@ -2627,6 +3239,15 @@ fn handle_reaction_changed(
                 is_self_mode,
                 is_self_actor,
             )?;
+            crate::avatars::persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                owner_actor,
+                conn,
+                &actor_account_id,
+                actor_avatar_asset.as_deref(),
+            );
 
             let space = spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?;
             let target_id = match &space {
@@ -2756,6 +3377,9 @@ async fn handle_membership_changed(
                             .display_name
                             .clone()
                             .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                        avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                            m.principal.avatar_asset_id.as_ref(),
+                        ),
                         role: map_principal_member_role(&m.principal, m.role).to_owned(),
                         external: sender.external,
                     }
@@ -2836,6 +3460,44 @@ async fn handle_membership_changed(
             },
             now,
         )?;
+        if matches!(ev.change, MembershipChangeKind::RoleChanged) {
+            let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+            let source_label = format!("channel:{}", facts.adapter);
+            for m in &ev.members {
+                if is_self_bot_principal(&hello, &m.principal) {
+                    continue;
+                }
+                let Some(asset_id) =
+                    crate::avatars::sanitize_avatar_asset_id(m.principal.avatar_asset_id.as_ref())
+                else {
+                    continue;
+                };
+                let sender = principal_to_sender(&system_id, realm, &m.principal);
+                let is_bot =
+                    m.principal.kind == PrincipalKind::Bot || map_member_role(m.role) == "bot";
+                if let Some(id) = identify_with_aliases(
+                    w,
+                    ws,
+                    conn,
+                    &facts.created_by,
+                    &sender.handle,
+                    &sender.aliases,
+                    m.principal.display_name.as_deref(),
+                    &source_label,
+                    is_bot,
+                ) {
+                    crate::avatars::persist_v2_account_avatar(
+                        w,
+                        ch.party_hooks(),
+                        ws,
+                        owner_actor,
+                        conn,
+                        &id.account_id,
+                        Some(&asset_id),
+                    );
+                }
+            }
+        }
         Ok(())
     })?;
 
@@ -3396,6 +4058,69 @@ mod tests {
             panic!("after leader drop, subsequent caller must be able to lead");
         };
         drop(next_guard);
+    }
+
+    #[tokio::test]
+    async fn group_avatar_backfill_cache_splits_absent_and_failure_ttls_and_clears_inflight() {
+        let cache = GroupAvatarBackfillCache::with_config(
+            Duration::from_millis(40),
+            Duration::from_secs(3600),
+            2,
+        );
+
+        // Single-flight deduplication and Drop cleanup on cancellation.
+        let g1 = cache.try_begin("c1", "g_cancel").expect("first leads");
+        assert!(cache.is_suppressed("c1", "g_cancel"));
+        assert!(cache.try_begin("c1", "g_cancel").is_none());
+        drop(g1);
+        assert!(
+            !cache.is_suppressed("c1", "g_cancel"),
+            "dropping unfinished guard must not stamp a cooldown"
+        );
+
+        // Absent gets the long TTL, cleared explicitly by `clear_cooldown`.
+        let g_abs = cache.try_begin("c1", "g_absent").expect("absent leads");
+        g_abs.finish(AvatarBackfillOutcome::Absent);
+        assert!(cache.is_suppressed("c1", "g_absent"));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            cache.is_suppressed("c1", "g_absent"),
+            "absent TTL must outlive failure TTL"
+        );
+        cache.clear_cooldown("c1", "g_absent");
+        assert!(!cache.is_suppressed("c1", "g_absent"));
+
+        // Clear during an in-flight fetch stops a stale Absent response from re-stamping cooldown.
+        let g_race = cache.try_begin("c1", "g_race").expect("race leads");
+        cache.clear_cooldown("c1", "g_race");
+        g_race.finish(AvatarBackfillOutcome::Absent);
+        assert!(
+            !cache.is_suppressed("c1", "g_race"),
+            "invalidated in-flight fetch must not stamp absent cooldown"
+        );
+
+        // Transient failure expires after the short failure TTL.
+        let g_fail = cache.try_begin("c1", "g_fail").expect("fail leads");
+        g_fail.finish(AvatarBackfillOutcome::TransientFailure);
+        assert!(cache.is_suppressed("c1", "g_fail"));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!cache.is_suppressed("c1", "g_fail"));
+
+        // Found clears cooldown immediately.
+        cache.record_absent("c1", "g_found");
+        assert!(cache.is_suppressed("c1", "g_found"));
+        cache.clear_cooldown("c1", "g_found");
+        let g_found = cache.try_begin("c1", "g_found").expect("found leads");
+        g_found.finish(AvatarBackfillOutcome::Found);
+        assert!(!cache.is_suppressed("c1", "g_found"));
+
+        // Global concurrency cap rejects excess permits without queuing.
+        let p1 = cache.try_acquire_slot().expect("slot 1");
+        let p2 = cache.try_acquire_slot().expect("slot 2");
+        assert!(cache.try_acquire_slot().is_none(), "slot 3 must fail fast");
+        drop(p1);
+        let p3 = cache.try_acquire_slot().expect("slot released");
+        drop((p2, p3));
     }
 
     #[derive(Clone, Debug)]

@@ -100,6 +100,7 @@ struct HistoryTestDriver {
     mid_rpc_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     active_history_calls: AtomicUsize,
     max_concurrent_history_calls: AtomicUsize,
+    history_call_exited: Notify,
 }
 
 impl HistoryTestDriver {
@@ -117,6 +118,7 @@ impl HistoryTestDriver {
             mid_rpc_gate: Mutex::new(None),
             active_history_calls: AtomicUsize::new(0),
             max_concurrent_history_calls: AtomicUsize::new(0),
+            history_call_exited: Notify::new(),
         }
     }
 
@@ -179,6 +181,21 @@ impl HistoryTestDriver {
             .filter(|(s, _, _, _, _)| s == space_ext_id)
             .map(|(_, f, t, ord, p)| (*f, *t, *ord, p.clone()))
             .collect()
+    }
+
+    async fn wait_for_no_active_history_calls(&self, desc: &str) {
+        let deadline = tokio::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        loop {
+            let wait = self.history_call_exited.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            if self.active_history_calls.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::timeout_at(deadline, wait)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for: {desc}"));
+        }
     }
 }
 
@@ -273,14 +290,16 @@ impl ChannelDriver for HistoryTestDriver {
         self.inner.get_messages(req).await
     }
     async fn list_history(&self, req: HistoryReq) -> Result<HistoryPage, ChannelError> {
-        struct ActiveGuard<'a>(&'a AtomicUsize);
+        struct ActiveGuard<'a>(&'a AtomicUsize, &'a Notify);
         impl Drop for ActiveGuard<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
+                if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.1.notify_waiters();
+                }
             }
         }
         let now_active = self.active_history_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let _active_guard = ActiveGuard(&self.active_history_calls);
+        let _active_guard = ActiveGuard(&self.active_history_calls, &self.history_call_exited);
         let mut prev_max = self.max_concurrent_history_calls.load(Ordering::SeqCst);
         while now_active > prev_max {
             match self.max_concurrent_history_calls.compare_exchange_weak(
@@ -303,8 +322,11 @@ impl ChannelDriver for HistoryTestDriver {
         ));
         let gate = self.mid_rpc_gate.lock().unwrap().take();
         if let Some((entered, proceed)) = gate {
+            let wait = proceed.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
             entered.notify_one();
-            proceed.notified().await;
+            wait.await;
         }
         let delay = *self.history_delay.lock().unwrap();
         if let Some(delay) = delay {
@@ -601,35 +623,46 @@ fn total_chan_messages(store: &Store) -> i64 {
     steve_store::channel_message_repo::fixtures::total_messages(store).unwrap()
 }
 
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const TEST_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn has_space_event(events: &[BusEvent], space_id: &str) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e,
+            BusEvent::Domain(steve_types::DomainEvent::Channels(
+                ChannelsEvent::Space { ws, id }
+            )) if ws.as_str() == WS && id.as_str() == space_id
+        )
+    })
+}
+
 async fn wait_for_space_event(env: &TestEnv, space_id: &str) {
-    for _ in 0..100 {
-        let evs = env.take_events();
-        if evs.iter().any(|e| {
-            matches!(
-                e,
-                BusEvent::Domain(steve_types::DomainEvent::Channels(
-                    ChannelsEvent::Space { ws, id }
-                )) if ws.as_str() == WS && id.as_str() == space_id
-            )
-        }) {
+    let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        if has_space_event(&env.take_events(), space_id) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ChannelsEvent::Space {{ ws: {WS}, id: {space_id} }}"
+        );
+        tokio::time::sleep(TEST_WAIT_POLL_INTERVAL).await;
     }
-    panic!("timed out waiting for ChannelsEvent::Space {{ ws: {WS}, id: {space_id} }}");
 }
 
 async fn wait_until<F>(desc: &str, mut pred: F)
 where
     F: FnMut() -> bool,
 {
-    for _ in 0..100 {
+    let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
         if pred() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(Instant::now() < deadline, "timed out waiting for: {desc}");
+        tokio::time::sleep(TEST_WAIT_POLL_INTERVAL).await;
     }
-    panic!("timed out waiting for: {desc}");
 }
 
 async fn api_call(
@@ -1235,11 +1268,9 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
     assert_eq!(fut.await.unwrap(), SpaceSyncOutcome::StartedInBackground);
     entered.notified().await;
     h.ch.history_sync().invalidate(WS, "spc_od_stale");
-    proceed.notify_waiters();
-    wait_until("superseded list_history RPC exits", || {
-        drv.active_history_calls.load(Ordering::SeqCst) == 0
-    })
-    .await;
+    proceed.notify_one();
+    drv.wait_for_no_active_history_calls("superseded list_history RPC exits")
+        .await;
     // Allow post-RPC generation check to run before probing the store/slot.
     tokio::time::sleep(Duration::from_millis(30)).await;
     // Since the superseded worker's writeback was rejected, neither cooldown nor `later` advanced.
@@ -2862,6 +2893,7 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     // Open #1 (empty locally): allow debug-mode ingestion of 500 messages to settle within test
     // bounds; hits max_pages=10 (500 msgs), returns Truncated, records tail `[oldest_500_ms + 1, t0)`
     // without claiming `reconciled_at`.
+    let _ = h.env.take_events();
     let out_1 =
         h.ch.sync_space_if_stale_with_config(
             &viewer,
@@ -2926,7 +2958,10 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     ));
     drv.set_space_history(busy_ext, remote_msgs);
 
-    let _ = h.env.take_events();
+    assert!(
+        has_space_event(&h.env.take_events(), "spc_busy_trunc"),
+        "out_1 Synced must publish its ChannelsEvent::Space before returning"
+    );
     let out_2 = h.ch.sync_space_if_stale(&viewer, "spc_busy_trunc").await;
     assert_eq!(out_2, SpaceSyncOutcome::StartedInBackground);
     wait_for_space_event(&h.env, "spc_busy_trunc").await;
@@ -3071,8 +3106,10 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     let burst_cfg = SpaceHistorySyncConfig {
         page_limit: 20,
         max_pages: 3,
+        open_wait: TEST_WAIT_TIMEOUT,
         ..SpaceHistorySyncConfig::default()
     };
+    let _ = h.env.take_events();
     let b1 =
         h.ch.sync_space_if_stale_with_config(&viewer, "spc_burst_trunc", burst_cfg)
             .await;
@@ -3109,7 +3146,10 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     ));
     drv.set_space_history(burst_ext, burst_msgs);
 
-    let _ = h.env.take_events();
+    assert!(
+        has_space_event(&h.env.take_events(), "spc_burst_trunc"),
+        "b1 Synced must publish its ChannelsEvent::Space before returning"
+    );
     let b2 =
         h.ch.sync_space_if_stale_with_config(&viewer, "spc_burst_trunc", burst_cfg)
             .await;
@@ -3337,6 +3377,6 @@ async fn on_demand_open_with_local_records_returns_immediately_while_empty_space
         "empty slow open should wait bounded near 60ms, got {waited:?}"
     );
     entered.notified().await;
-    proceed.notify_waiters();
+    proceed.notify_one();
     wait_for_space_event(&h.env, "spc_open_empty_slow").await;
 }
