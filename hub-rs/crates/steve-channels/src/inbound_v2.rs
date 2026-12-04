@@ -1064,7 +1064,6 @@ struct PendingMemberSync {
     ch_weak: crate::service::WeakChannels,
     ws: String,
     conn: String,
-    bound: Arc<BoundDriver>,
     space_ext: String,
     source: &'static str,
     is_dm: bool,
@@ -1098,6 +1097,7 @@ struct MemberSyncState {
     /// while a cancelled task had not yet dropped its permit. Drained as soon as any permit in the
     /// matching pool (`is_dm`) is released.
     pending_resync: HashMap<(String, String), PendingMemberSync>,
+    pending_resync_dropped: u64,
 }
 
 /// Coordinates per-`(connection_id, space_id)` single-flight deduplication, global concurrency
@@ -1187,57 +1187,90 @@ impl MemberSyncCache {
             &self.group_slots
         };
         let Ok(permit) = Arc::clone(pool).try_acquire_owned() else {
-            if let Some(pending) = pending_if_capped
-                && (st.pending_resync.contains_key(&key)
-                    || st.pending_resync.len() < V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES)
-            {
-                st.pending_resync.insert(key, pending);
+            if let Some(pending) = pending_if_capped {
+                if st.pending_resync.contains_key(&key)
+                    || st.pending_resync.len() < V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+                {
+                    st.pending_resync.insert(key, pending);
+                } else {
+                    st.pending_resync_dropped = st.pending_resync_dropped.saturating_add(1);
+                    tracing::debug!(
+                        conn,
+                        space = space_id,
+                        is_dm,
+                        cap = V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES,
+                        dropped_total = st.pending_resync_dropped,
+                        "channel.v2 member sync pending_resync queue full; dropping re-sync request"
+                    );
+                }
             }
             return MemberSyncTicket::DeferredCap;
         };
         st.pending_resync.remove(&key);
-        let (tx, _rx) = watch::channel(None);
-        let tx = Arc::new(tx);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        st.in_flight.insert(
-            key.clone(),
-            MemberSyncInFlight {
-                tx: Arc::clone(&tx),
-                started_at: now,
-                cancel: cancel.clone(),
-                invalidated: false,
-            },
+        let (guard, cancel) = activate_in_flight_locked(
+            &mut st,
+            &self.state,
+            pool,
+            self.cooldown_ttl,
+            key,
+            is_dm,
+            permit,
         );
-        MemberSyncTicket::Lead {
-            guard: MemberSyncGuard {
-                state: Arc::clone(&self.state),
-                cooldown_ttl: self.cooldown_ttl,
-                key,
-                tx,
-                is_dm,
-                permit: Some(permit),
-                finished: false,
-            },
-            cancel,
-        }
+        MemberSyncTicket::Lead { guard, cancel }
     }
 
     /// Clears cooldown, drops any queued re-sync, and removes + cancels any in-flight sync for
     /// `(conn, space_id)` so stale pre-change RPCs neither write back nor block a fresh leader.
     pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
-        let key = (conn.to_owned(), space_id.to_owned());
-        let old_cancel = {
+        self.clear_cooldown_for_connections([conn], space_id);
+    }
+
+    /// Atomically clears cooldowns, pending re-syncs, and in-flight entries for all `conns`
+    /// linked to `space_id` under one `state` lock acquisition, then cancels every removed token.
+    pub(crate) fn clear_cooldown_for_connections<I, S>(&self, conns: I, space_id: &str)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let cancels: Vec<tokio_util::sync::CancellationToken> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.cooldowns.remove(&key);
-            st.pending_resync.remove(&key);
-            st.in_flight.remove(&key).map(|mut entry| {
-                entry.invalidated = true;
-                entry.cancel
-            })
+            let mut out = Vec::new();
+            for conn in conns {
+                let key = (conn.as_ref().to_owned(), space_id.to_owned());
+                st.cooldowns.remove(&key);
+                st.pending_resync.remove(&key);
+                if let Some(mut entry) = st.in_flight.remove(&key) {
+                    entry.invalidated = true;
+                    out.push(entry.cancel);
+                }
+            }
+            out
         };
-        if let Some(cancel) = old_cancel {
+        for cancel in cancels {
             cancel.cancel();
         }
+    }
+
+    fn inflight_waiters(&self, conn: &str, space_id: &str) -> usize {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight
+            .get(&key)
+            .map_or(0, |entry| entry.tx.receiver_count())
+    }
+
+    fn is_inflight(&self, conn: &str, space_id: &str) -> bool {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight.contains_key(&key)
+    }
+
+    #[cfg(test)]
+    fn pending_resync_dropped(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_resync_dropped
     }
 
     /// Connection-wide invalidation for reconnects, `StreamGap`, `sync_spaces`, and
@@ -1284,6 +1317,7 @@ enum MemberSyncTicket {
 
 struct MemberSyncGuard {
     state: Arc<Mutex<MemberSyncState>>,
+    pool: Arc<Semaphore>,
     cooldown_ttl: Duration,
     key: (String, String),
     tx: MemberSyncWatchTx,
@@ -1292,6 +1326,80 @@ struct MemberSyncGuard {
     /// watch followers or draining any pending `SpaceUpdated` re-sync (eliminates false `DeferredCap`).
     permit: Option<OwnedSemaphorePermit>,
     finished: bool,
+}
+
+fn activate_in_flight_locked(
+    st: &mut MemberSyncState,
+    state: &Arc<Mutex<MemberSyncState>>,
+    pool: &Arc<Semaphore>,
+    cooldown_ttl: Duration,
+    key: (String, String),
+    is_dm: bool,
+    permit: OwnedSemaphorePermit,
+) -> (MemberSyncGuard, tokio_util::sync::CancellationToken) {
+    let now = Instant::now();
+    let (tx, _rx) = watch::channel(None);
+    let tx = Arc::new(tx);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    st.in_flight.insert(
+        key.clone(),
+        MemberSyncInFlight {
+            tx: Arc::clone(&tx),
+            started_at: now,
+            cancel: cancel.clone(),
+            invalidated: false,
+        },
+    );
+    (
+        MemberSyncGuard {
+            state: Arc::clone(state),
+            pool: Arc::clone(pool),
+            cooldown_ttl,
+            key,
+            tx,
+            is_dm,
+            permit: Some(permit),
+            finished: false,
+        },
+        cancel,
+    )
+}
+
+/// Returns how many `watch` receivers are attached to the currently in-flight member sync for
+/// `(conn, space_ext)` (1 per active bounded waiter or `Follow` subscriber; 0 when no entry is in
+/// flight or only an unbounded off-loop sync is running). Exposed only for deterministic
+/// integration test synchronization.
+#[doc(hidden)]
+pub fn member_sync_inflight_waiters(ch: &Channels, conn: &str, space_ext: &str) -> usize {
+    ch.member_sync_cache().inflight_waiters(conn, space_ext)
+}
+
+/// Returns `true` while an uninvalidated member sync entry for `(conn, space_ext)` is present
+/// in `in_flight`. Exposed only for deterministic integration test synchronization.
+#[doc(hidden)]
+pub fn member_sync_is_inflight(ch: &Channels, conn: &str, space_ext: &str) -> bool {
+    ch.member_sync_cache().is_inflight(conn, space_ext)
+}
+
+/// Invalidates cooldowns, queued re-syncs, and active in-flight member syncs for `receiving_conn`
+/// and every currently active connection linked to `space_id` via `space_identities`
+/// (`left_at IS NULL`).
+///
+/// Must run inside `store.write` (lock order: `store.write -> MemberSyncState`).
+pub(crate) fn invalidate_space_member_syncs(
+    w: &mut steve_store::W<'_>,
+    ch: &Channels,
+    space_id: &str,
+    receiving_conn: &str,
+    space_ext: &str,
+) -> ChannelResult<()> {
+    let mut conns = steve_store::channel_spaces::active_connections(w, space_id)?;
+    if !conns.iter().any(|c| c == receiving_conn) {
+        conns.push(receiving_conn.to_owned());
+    }
+    ch.member_sync_cache()
+        .clear_cooldown_for_connections(&conns, space_ext);
+    Ok(())
 }
 
 impl MemberSyncGuard {
@@ -1308,57 +1416,91 @@ impl MemberSyncGuard {
     }
 
     fn release_permit_and_drain_pending(&mut self) {
-        // Drop the semaphore permit FIRST, then lock `state` to check `pending_resync`.
-        // Paired with `begin_or_join` calling `try_acquire_owned` + inserting `pending_resync`
-        // under the same `state` lock, no wakeup can be lost across threads.
+        // Drop the semaphore permit FIRST, then acquire `state` ONCE to atomically acquire the
+        // next permit, pop from `pending_resync`, upgrade `WeakChannels` + resolve the current
+        // `BoundDriver`, and register `in_flight` without unlocking in between.
         let had_permit = self.permit.take().is_some();
         if !had_permit || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let next = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let next_key = if st
-                .pending_resync
-                .get(&self.key)
-                .is_some_and(|p| p.is_dm == self.is_dm)
-            {
-                Some(self.key.clone())
-            } else {
-                st.pending_resync
-                    .iter()
-                    .find(|(_, p)| p.is_dm == self.is_dm)
-                    .map(|(k, _)| k.clone())
-            };
-            next_key.and_then(|k| st.pending_resync.remove(&k))
-        };
-        let Some(p) = next else {
-            return;
-        };
-        let Some(ch) = p.ch_weak.upgrade() else {
-            return;
-        };
-        if ch.closed_token().is_cancelled() {
-            return;
-        }
-        let retry = PendingMemberSync {
-            ch_weak: ch.downgrade(),
-            ws: p.ws.clone(),
-            conn: p.conn.clone(),
-            bound: Arc::clone(&p.bound),
-            space_ext: p.space_ext.clone(),
-            source: p.source,
-            is_dm: p.is_dm,
-            call_timeout: p.call_timeout,
-        };
-        if let MemberSyncTicket::Lead { guard, cancel } =
-            ch.member_sync_cache()
-                .begin_or_join(&p.conn, &p.space_ext, p.is_dm, Some(retry))
+        let mut stale_channels: Vec<Channels> = Vec::new();
+        let mut spawned = None;
         {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            loop {
+                let next_key = if st
+                    .pending_resync
+                    .get(&self.key)
+                    .is_some_and(|p| p.is_dm == self.is_dm)
+                {
+                    Some(self.key.clone())
+                } else {
+                    st.pending_resync
+                        .iter()
+                        .find(|(_, p)| p.is_dm == self.is_dm)
+                        .map(|(k, _)| k.clone())
+                };
+                let Some(key) = next_key else {
+                    break;
+                };
+                if st.in_flight.contains_key(&key) {
+                    st.pending_resync.remove(&key);
+                    continue;
+                }
+                if let Some(&until) = st.cooldowns.get(&key) {
+                    if until > now {
+                        st.pending_resync.remove(&key);
+                        continue;
+                    }
+                    st.cooldowns.remove(&key);
+                }
+                let Ok(permit) = Arc::clone(&self.pool).try_acquire_owned() else {
+                    break;
+                };
+                let Some(p) = st.pending_resync.remove(&key) else {
+                    drop(permit);
+                    break;
+                };
+                let Some(ch) = p.ch_weak.upgrade() else {
+                    drop(permit);
+                    continue;
+                };
+                if ch.closed_token().is_cancelled() {
+                    stale_channels.push(ch);
+                    drop(permit);
+                    continue;
+                }
+                let Some(bound) = ch.drivers().get(&p.conn) else {
+                    tracing::debug!(
+                        conn = p.conn,
+                        space = p.space_ext,
+                        "dropping pending member resync: driver unregistered"
+                    );
+                    stale_channels.push(ch);
+                    drop(permit);
+                    continue;
+                };
+                let (guard, cancel) = activate_in_flight_locked(
+                    &mut st,
+                    &self.state,
+                    &self.pool,
+                    self.cooldown_ttl,
+                    key,
+                    p.is_dm,
+                    permit,
+                );
+                spawned = Some((ch, bound, p, guard, cancel));
+                break;
+            }
+        }
+        drop(stale_channels);
+        if let Some((ch, bound, p, guard, cancel)) = spawned {
             spawn_member_sync_task(
                 &ch,
                 &p.ws,
                 &p.conn,
-                p.bound,
+                bound,
                 &p.space_ext,
                 p.source,
                 p.call_timeout,
@@ -2371,6 +2513,7 @@ fn spawn_member_sync_task(
     let space_bg = space_ext.to_owned();
     tokio::spawn(async move {
         tokio::select! {
+            biased;
             _ = hub_cancel.cancelled() => {
                 // Dropping `guard` removes `in_flight` (if still active), releases the semaphore
                 // permit without stamping a cooldown, and wakes any DM follower immediately.
@@ -2487,7 +2630,6 @@ async fn run_member_sync_v2(
         ch_weak: ch.downgrade(),
         ws: ws.to_owned(),
         conn: conn.to_owned(),
-        bound: Arc::clone(&bound_arc),
         space_ext: space_ext.to_owned(),
         source,
         is_dm,
@@ -2707,7 +2849,7 @@ async fn handle_space_updated(
                             w, ws, &space_id, meta, false, None, now,
                         )?;
                         ch.group_avatar_backfill().clear_cooldown(conn, ext);
-                        ch.member_sync_cache().clear_cooldown(conn, ext);
+                        invalidate_space_member_syncs(w, ch, &space_id, conn, ext)?;
                         Ok::<_, crate::ChannelError>(())
                     })?;
                 } else {
@@ -2781,7 +2923,7 @@ async fn handle_space_updated(
                         crate::avatars::sync_space_v2_metadata(
                             w, ws, &space.id, meta, false, None, now,
                         )?;
-                        ch.member_sync_cache().clear_cooldown(conn, ext);
+                        invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
                     }
                 }
                 _ => {
@@ -2844,7 +2986,7 @@ async fn handle_space_updated(
                 | SpaceChangeKind::ExternalBoundaryChanged
                 | SpaceChangeKind::MetadataChanged
         ) {
-            ch.member_sync_cache().clear_cooldown(conn, ext);
+            invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
         }
         let is_dm = space.kind == "dm"
             && ev
@@ -3967,7 +4109,7 @@ async fn handle_membership_changed(
                 }
             }
         }
-        ch.member_sync_cache().clear_cooldown(conn, space_ext);
+        invalidate_space_member_syncs(w, ch, &space_id, conn, space_ext)?;
         Ok(())
     })?;
 
@@ -5108,5 +5250,103 @@ mod tests {
             MemberSyncTicket::Lead { .. }
         ));
         drop((g2, dm1));
+    }
+
+    #[tokio::test]
+    async fn member_sync_cache_pending_resync_cap_counts_drops_and_clear_for_connections_batches() {
+        let batch_cache = MemberSyncCache::with_config(Duration::from_secs(30), 4, 1);
+        let MemberSyncTicket::Lead {
+            guard: b1,
+            cancel: b1_cancel,
+        } = batch_cache.begin_or_join("c1", "sp_shared", false, None)
+        else {
+            panic!("batch c1 lead");
+        };
+        let MemberSyncTicket::Lead {
+            guard: b2,
+            cancel: b2_cancel,
+        } = batch_cache.begin_or_join("c2", "sp_shared", false, None)
+        else {
+            panic!("batch c2 lead");
+        };
+        let MemberSyncTicket::Lead {
+            guard: b2_other,
+            cancel: b2_other_cancel,
+        } = batch_cache.begin_or_join("c2", "sp_other", false, None)
+        else {
+            panic!("batch c2 other lead");
+        };
+        let MemberSyncTicket::Lead {
+            guard: b3,
+            cancel: b3_cancel,
+        } = batch_cache.begin_or_join("c3", "sp_shared", false, None)
+        else {
+            panic!("batch c3 lead");
+        };
+        batch_cache.clear_cooldown_for_connections(["c1", "c2"], "sp_shared");
+        assert!(b1_cancel.is_cancelled());
+        assert!(b2_cancel.is_cancelled());
+        assert!(b1.stale_check().is_stale());
+        assert!(b2.stale_check().is_stale());
+        assert!(!b2_other_cancel.is_cancelled());
+        assert!(!b2_other.stale_check().is_stale());
+        assert!(!b3_cancel.is_cancelled());
+        assert!(!b3.stale_check().is_stale());
+        drop((b1, b2, b2_other, b3));
+
+        // Saturation + pending_resync cap 4096 drop tracking and dead-WeakChannels drain without leak.
+        let cache = MemberSyncCache::with_config(Duration::from_secs(30), 1, 1);
+        let MemberSyncTicket::Lead { guard: active, .. } =
+            cache.begin_or_join("c1", "grp_active", false, None)
+        else {
+            panic!("saturate group slot");
+        };
+        let mk_pending = |ext: String| PendingMemberSync {
+            ch_weak: crate::service::WeakChannels::disconnected(),
+            ws: "ws_1".to_owned(),
+            conn: "c1".to_owned(),
+            space_ext: ext,
+            source: "test_cap",
+            is_dm: false,
+            call_timeout: Duration::from_secs(1),
+        };
+        for i in 0..V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES {
+            assert!(matches!(
+                cache.begin_or_join(
+                    "c1",
+                    &format!("sp_{i}"),
+                    false,
+                    Some(mk_pending(format!("sp_{i}")))
+                ),
+                MemberSyncTicket::DeferredCap
+            ));
+        }
+        assert_eq!(cache.pending_resync_dropped(), 0);
+
+        // Replacing an already-queued key does not count as dropped.
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp_0", false, Some(mk_pending("sp_0".to_owned()))),
+            MemberSyncTicket::DeferredCap
+        ));
+        assert_eq!(cache.pending_resync_dropped(), 0);
+
+        // Distinct key past the 4096 cap is dropped and counted.
+        assert!(matches!(
+            cache.begin_or_join(
+                "c1",
+                "sp_overflow",
+                false,
+                Some(mk_pending("sp_overflow".to_owned())),
+            ),
+            MemberSyncTicket::DeferredCap
+        ));
+        assert_eq!(cache.pending_resync_dropped(), 1);
+
+        // Releasing `active` drains all dead WeakChannels entries without leaking the semaphore permit.
+        active.finish(true, false);
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp_overflow", false, None),
+            MemberSyncTicket::Lead { .. }
+        ));
     }
 }

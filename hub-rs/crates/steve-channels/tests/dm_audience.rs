@@ -4216,7 +4216,11 @@ async fn sf4_joined_offloop_dm_mid_budget_follow_and_total_pagination_budget() {
         .await
         .unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    eventually(
+        "second DM message subscribes as mid-budget Follow",
+        || async { inbound_v2::member_sync_inflight_waiters(&h.channels, &conn, oc_dm_mid) >= 2 },
+    )
+    .await;
     driver.clear_list_members_barrier(oc_dm_mid);
     dm_release.notify_waiters();
     let (r1, r2) = tokio::join!(f1, f2);
@@ -4281,4 +4285,707 @@ async fn sf4_joined_offloop_dm_mid_budget_follow_and_total_pagination_budget() {
         AudienceScope::SpaceOnly,
         "budget-truncated pagination must fail closed"
     );
+}
+
+/// R2-2 regression: when Bot and personal connections share one `spaces.id`, invalidation and
+/// writeback guards must cover every active connection on that space without clobbering sibling
+/// spaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_dual_connection_shared_space_leave_and_cross_conn_invalidation() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+
+    let (_own_fake, own_driver) = setup_member_sync_group_driver();
+    let (conn_own, own_bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, own_driver.clone())
+        .await;
+    h.store()
+        .write(|w| {
+            spaces::ensure_channel_settings(
+                w,
+                WS,
+                &conn_own,
+                steve_channels::spaces::Mode::Own,
+                now,
+            )
+        })
+        .expect("ensure own mode settings");
+
+    let bot_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    bot_fake.set_platform_code("feishu");
+    let mut bot_caps = CapabilityProfile::FullBot.capabilities();
+    bot_caps.audience = CapabilityState::available(AudienceSpec {
+        can_list_spaces: true,
+        can_list_members: true,
+        reports_member_count: true,
+        reports_external_boundary: true,
+        receives_membership_events: true,
+        cross_app_keys: Vec::new(),
+    });
+    bot_fake.set_capabilities(bot_caps);
+    let bot_driver = Arc::new(ScriptedDmDriver::new(bot_fake.clone()));
+    let (conn_bot, bot_bound) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, bot_driver.clone())
+        .await;
+
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    let link_shared_group = |ext: &str, name: &str| {
+        h.store()
+            .write(|w| -> steve_channels::ChannelResult<String> {
+                let (sp, _) = spaces::locate_or_create(
+                    w,
+                    &NewSpace {
+                        ws: WS,
+                        system_id: ext_ws::SYSTEM,
+                        connection_id: &conn_own,
+                        kind: steve_channels::channel::SpaceKind::Group,
+                        external_id: ext,
+                        name,
+                        member_count: 2,
+                        bot_count: Some(0),
+                        has_external: false,
+                        membership_verified_conn: None,
+                        muted: false,
+                        now,
+                        platform: Some("feishu"),
+                    },
+                )?;
+                registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+                Ok(sp.id)
+            })
+            .expect("link dual-connection group")
+    };
+
+    // Keep an unrelated space verified by `conn_bot` to assert per-space isolation.
+    let oc_bot_other = "oc_r3_bot_other_group_00000001";
+    bot_driver.set_space(
+        mk_test_group_meta(oc_bot_other, "Bot独立群", None),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_r3_other_m1",
+            oc_bot_other,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "seed unrelated bot group",
+            false,
+            now,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually("unrelated bot group completes member sync", || async {
+        h.v2_meta(&conn_bot, oc_bot_other)
+            .is_some_and(|m| m.members_complete)
+    })
+    .await;
+    assert_eq!(
+        h.eval_space(&conn_bot, oc_bot_other).scope,
+        AudienceScope::Workspace
+    );
+
+    // Part A: `conn_own` leaves a shared group while `conn_bot` remains active.
+    let oc_shared_leave = "oc_r3_dual_shared_leave_0000001";
+    let shared_leave_id = link_shared_group(oc_shared_leave, "双连接退群测试");
+    h.store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp_own = spaces::find_as(r, WS, &conn_own, oc_shared_leave, Some("feishu"))?
+                .expect("own sees shared");
+            let sp_bot = spaces::find_as(r, WS, &conn_bot, oc_shared_leave, Some("feishu"))?
+                .expect("bot sees shared");
+            assert_eq!(sp_own.id, shared_leave_id);
+            assert_eq!(sp_bot.id, shared_leave_id);
+            Ok(())
+        })
+        .unwrap();
+
+    own_driver.set_space(
+        mk_test_group_meta(oc_shared_leave, "双连接退群测试", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_shared_leave, "双连接退群测试", None),
+        page(two_members.clone(), true),
+    );
+    let leave_entered = Arc::new(tokio::sync::Notify::new());
+    let leave_release = Arc::new(tokio::sync::Notify::new());
+    own_driver.set_list_members_barrier(
+        oc_shared_leave,
+        leave_entered.clone(),
+        leave_release.clone(),
+    );
+    let wait_leave = leave_entered.notified();
+    tokio::pin!(wait_leave);
+    wait_leave.as_mut().enable();
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r3_leave_m1",
+            oc_shared_leave,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "before own leaves",
+            false,
+            now + 10,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wait_leave)
+        .await
+        .expect("own background sync parked");
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r3_own_left"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 20),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 20),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_shared_leave),
+                change: SpaceChangeKind::Left,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    h.store()
+        .read(|r| -> steve_store::Result<()> {
+            let row = steve_store::channel_spaces::rows::get(r, &shared_leave_id)?.unwrap();
+            assert_eq!(
+                row.status, "active",
+                "space stays active while conn_bot remains"
+            );
+            assert!(!steve_store::channel_spaces::is_active_connection(
+                r,
+                &shared_leave_id,
+                &conn_own
+            )?);
+            assert!(steve_store::channel_spaces::is_active_connection(
+                r,
+                &shared_leave_id,
+                &conn_bot
+            )?);
+            Ok(())
+        })
+        .unwrap();
+
+    own_driver.clear_list_members_barrier(oc_shared_leave);
+    leave_release.notify_waiters();
+    eventually("departed own sync drains", || async {
+        own_driver.active_list_members() == 0
+    })
+    .await;
+
+    let bot_eval_before = h.eval_space(&conn_bot, oc_shared_leave);
+    assert_eq!(bot_eval_before.scope, AudienceScope::SpaceOnly);
+    let meta_after_leave = h.v2_meta(&conn_bot, oc_shared_leave).unwrap();
+    assert!(!meta_after_leave.members_complete);
+
+    // Staying connection (`conn_bot`) can still sync and verify the shared group, and its
+    // unrelated verified group stays intact.
+    assert!(
+        h.channels
+            .sync_space_members_v2(WS, &conn_bot, oc_shared_leave)
+            .await
+            .expect("staying bot sync")
+    );
+    assert_eq!(
+        h.eval_space(&conn_bot, oc_shared_leave).scope,
+        AudienceScope::Workspace
+    );
+    assert_eq!(
+        h.eval_space(&conn_bot, oc_bot_other).scope,
+        AudienceScope::Workspace
+    );
+
+    // Direct `sync_space_members_v2` call from departed `conn_own` (with `stale_check = None`)
+    // must still refuse writeback via `is_active_connection` and preserve `conn_bot`'s snapshot.
+    let mut single_human_meta = mk_test_group_meta(oc_shared_leave, "双连接退群测试", None);
+    single_human_meta.member_count = Some(1);
+    single_human_meta.human_member_count = Some(1);
+    own_driver.set_space(
+        single_human_meta,
+        page(
+            vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner)],
+            true,
+        ),
+    );
+    let own_committed = h
+        .channels
+        .sync_space_members_v2(WS, &conn_own, oc_shared_leave)
+        .await
+        .expect("departed conn direct sync returns Ok(false)");
+    assert!(
+        !own_committed,
+        "departed conn_own must not write back while space stays active for conn_bot"
+    );
+    h.store()
+        .read(|r| -> steve_store::Result<()> {
+            let row = steve_store::channel_spaces::rows::get(r, &shared_leave_id)?.unwrap();
+            assert_eq!(
+                row.membership_verified_conn.as_deref(),
+                Some(conn_bot.as_str())
+            );
+            let meta = space_v2::get_meta(r, &shared_leave_id)?.unwrap();
+            assert!(meta.members_complete);
+            assert_eq!(
+                steve_store::channel_spaces::members::page(r, &shared_leave_id, 0, 50)?.len(),
+                2,
+                "departed conn_own snapshot must not prune Peer"
+            );
+            let unrelated = spaces::find_as(r, WS, &conn_bot, oc_bot_other, Some("feishu"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                unrelated.membership_verified_conn.as_deref(),
+                Some(conn_bot.as_str())
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Part B: `MembershipChanged(HasExternal)` on `conn_bot` invalidates in-flight `conn_own`.
+    let oc_shared_xconn = "oc_r3_dual_xconn_ext_0000000002";
+    let shared_xconn_id = link_shared_group(oc_shared_xconn, "跨连接失效群");
+    own_driver.set_space(
+        mk_test_group_meta(oc_shared_xconn, "跨连接失效群", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_shared_xconn, "跨连接失效群", None),
+        page(two_members.clone(), true),
+    );
+    let x_entered = Arc::new(tokio::sync::Notify::new());
+    let x_release = Arc::new(tokio::sync::Notify::new());
+    own_driver.set_list_members_barrier(oc_shared_xconn, x_entered.clone(), x_release.clone());
+    let wait_x = x_entered.notified();
+    tokio::pin!(wait_x);
+    wait_x.as_mut().enable();
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r3_xconn_m1",
+            oc_shared_xconn,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "before bot sees external guest",
+            false,
+            now + 30,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wait_x)
+        .await
+        .expect("own xconn sync parked");
+
+    let mut guest = PrincipalRef::human("ou_r3_ext_guest", "Ext Guest");
+    guest.kind = PrincipalKind::ExternalGuest;
+    guest.is_external = true;
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r3_bot_ext_add"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 35),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 35),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_shared_xconn),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: guest,
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 35)),
+                }],
+                external_boundary: Some(ExternalBoundary::HasExternal),
+                member_count: Some(3),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    own_driver.clear_list_members_barrier(oc_shared_xconn);
+    x_release.notify_waiters();
+    eventually("stale own xconn sync drains", || async {
+        own_driver.active_list_members() == 0
+    })
+    .await;
+
+    let eval_x = h.eval_space(&conn_bot, oc_shared_xconn);
+    assert_eq!(eval_x.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_x.reason, AudienceReason::HasExternal);
+    let meta_x = h.v2_meta(&conn_own, oc_shared_xconn).unwrap();
+    assert!(!meta_x.members_complete);
+    assert_eq!(meta_x.external_boundary, ExternalBoundary::HasExternal);
+    h.store()
+        .read(|r| -> steve_store::Result<()> {
+            let row = steve_store::channel_spaces::rows::get(r, &shared_xconn_id)?.unwrap();
+            assert_eq!(row.membership_verified_conn, None);
+            assert!(
+                steve_store::channel_spaces::members::page(r, &shared_xconn_id, 0, 50)?
+                    .iter()
+                    .any(|m| m.name == "Ext Guest"),
+                "stale conn_own snapshot must not prune guest added via conn_bot"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Part C: `SpaceUpdated(ExternalBoundaryChanged)` on `conn_bot` invalidates in-flight `conn_own`.
+    let oc_shared_ext = "oc_r3_dual_ext_upd_00000000003";
+    let shared_ext_id = link_shared_group(oc_shared_ext, "跨连接边界变更群");
+    own_driver.set_space(
+        mk_test_group_meta(oc_shared_ext, "跨连接边界变更群", None),
+        page(two_members.clone(), true),
+    );
+    let mut updated_ext_meta = mk_test_group_meta(oc_shared_ext, "跨连接边界变更群", None);
+    updated_ext_meta.external_boundary = ExternalBoundary::HasExternal;
+    let mut bot_ext_members = two_members;
+    bot_ext_members.push(human_member(
+        "ou_r3_bot_boundary_peer",
+        "Boundary Peer",
+        MemberRole::Member,
+    ));
+    bot_driver.set_space(updated_ext_meta.clone(), page(bot_ext_members, true));
+
+    let e_entered = Arc::new(tokio::sync::Notify::new());
+    let e_release = Arc::new(tokio::sync::Notify::new());
+    own_driver.set_list_members_barrier(oc_shared_ext, e_entered.clone(), e_release.clone());
+    let wait_e = e_entered.notified();
+    tokio::pin!(wait_e);
+    wait_e.as_mut().enable();
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r3_ext_m1",
+            oc_shared_ext,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "before bot sees boundary change",
+            false,
+            now + 40,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wait_e)
+        .await
+        .expect("own ext sync parked");
+    assert!(
+        inbound_v2::member_sync_is_inflight(&h.channels, &conn_own, oc_shared_ext),
+        "conn_own sync must be in-flight while parked"
+    );
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r3_bot_ext_upd"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 45),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 45),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_shared_ext),
+                change: SpaceChangeKind::ExternalBoundaryChanged,
+                metadata: Some(updated_ext_meta),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !inbound_v2::member_sync_is_inflight(&h.channels, &conn_own, oc_shared_ext),
+        "SpaceUpdated on conn_bot must cancel conn_own in-flight sync"
+    );
+    eventually(
+        "conn_bot finishes fresh resync after ExternalBoundaryChanged",
+        || async {
+            bot_driver.list_members_calls(oc_shared_ext) >= 1
+                && bot_driver.active_list_members() == 0
+                && h.v2_meta(&conn_bot, oc_shared_ext).is_some_and(|m| {
+                    m.members_complete && m.external_boundary == ExternalBoundary::HasExternal
+                })
+        },
+    )
+    .await;
+
+    own_driver.clear_list_members_barrier(oc_shared_ext);
+    e_release.notify_waiters();
+    eventually("stale own ext sync drains", || async {
+        own_driver.active_list_members() == 0
+    })
+    .await;
+
+    let eval_ext = h.eval_space(&conn_bot, oc_shared_ext);
+    assert_eq!(eval_ext.scope, AudienceScope::SpaceOnly);
+    assert_eq!(eval_ext.reason, AudienceReason::HasExternal);
+    let meta_ext = h.v2_meta(&conn_own, oc_shared_ext).unwrap();
+    assert!(meta_ext.members_complete);
+    assert_eq!(meta_ext.external_boundary, ExternalBoundary::HasExternal);
+    h.store()
+        .read(|r| -> steve_store::Result<()> {
+            assert!(
+                steve_store::channel_spaces::members::page(r, &shared_ext_id, 0, 50)?
+                    .iter()
+                    .any(|m| m.name == "Boundary Peer"),
+                "stale conn_own snapshot must not overwrite conn_bot's fresh 3-member sync"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// R2-1 regression: session exit (`v2_session` unregister) and connection lifecycle stop/pause
+/// (`lifecycle::clear_verified_for_conn`) must invalidate both persisted verification and active
+/// in-flight member syncs for that connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_lifecycle_stop_and_v2_session_exit_invalidate_inflight_member_sync() {
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // 1a. `v2_session::run_v2_session` exit unregisters the driver and cancels in-flight sync.
+    {
+        let h = Harness::new();
+        h.seed_owner_and_peer_workspace_accounts();
+        let (fake, driver) = setup_member_sync_group_driver();
+        let oc_sess = "oc_r3_sess_exit_grp_000000001";
+        driver.set_space(
+            mk_test_group_meta(oc_sess, "会话退出失效群", None),
+            page(two_members.clone(), true),
+        );
+        let sess_entered = Arc::new(tokio::sync::Notify::new());
+        let sess_release = Arc::new(tokio::sync::Notify::new());
+        driver.set_list_members_barrier(oc_sess, sess_entered.clone(), sess_release.clone());
+        let wait_sess = sess_entered.notified();
+        tokio::pin!(wait_sess);
+        wait_sess.as_mut().enable();
+
+        let (conn_sess, _) = h
+            .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+            .await;
+        h.channels.drivers().unregister(&conn_sess);
+
+        let sess_cancel = tokio_util::sync::CancellationToken::new();
+        let cfg = v2_session::V2SessionConfig {
+            reconnect_base: Duration::from_millis(20),
+            reconnect_max: Duration::from_millis(80),
+            call_timeout: Duration::from_secs(5),
+            gap_page_limit: 50,
+            gap_max_pages: 3,
+            gap_max_spaces: 10,
+            ..v2_session::V2SessionConfig::default()
+        };
+        let sess_task = tokio::spawn(v2_session::run_v2_session(
+            h.channels.clone(),
+            WS.to_owned(),
+            conn_sess.clone(),
+            driver.clone(),
+            cfg,
+            sess_cancel.clone(),
+        ));
+        eventually("v2_session subscribes and registers driver", || async {
+            h.channels.drivers().get(&conn_sess).is_some() && fake.subscriber_count() > 0
+        })
+        .await;
+
+        fake.inject_message(
+            RemoteSpaceId::from(oc_sess),
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            MessageContent::plain("trigger before exit"),
+            None,
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(5), wait_sess)
+            .await
+            .expect("session sync entered barrier");
+
+        sess_cancel.cancel();
+        sess_task
+            .await
+            .expect("session task joined")
+            .expect("clean shutdown");
+        assert!(h.channels.drivers().get(&conn_sess).is_none());
+
+        driver.clear_list_members_barrier(oc_sess);
+        sess_release.notify_waiters();
+        eventually("cancelled session member sync drains", || async {
+            driver.active_list_members() == 0
+        })
+        .await;
+
+        assert_eq!(
+            h.eval_space(&conn_sess, oc_sess).scope,
+            AudienceScope::SpaceOnly
+        );
+        assert!(
+            h.v2_meta(&conn_sess, oc_sess)
+                .is_none_or(|m| !m.members_complete),
+            "sync in flight at session exit must never commit complete snapshot"
+        );
+    }
+
+    // 1b. Connection pause through `ConnectionRuntime` (`lifecycle::clear_verified_for_conn`)
+    //     clears already-verified spaces AND invalidates active in-flight member syncs.
+    {
+        let h = Harness::new();
+        h.seed_owner_and_peer_workspace_accounts();
+        let (fake, driver) = setup_member_sync_group_driver();
+
+        let oc_verified = "oc_r3_lifecycle_verified_0001";
+        let oc_inflight = "oc_r3_lifecycle_inflight_0002";
+        driver.set_space(
+            mk_test_group_meta(oc_verified, "已验证停机清空群", None),
+            page(two_members.clone(), true),
+        );
+        driver.set_space(
+            mk_test_group_meta(oc_inflight, "在途停机取消群", None),
+            page(two_members, true),
+        );
+
+        let srv = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, driver.clone())
+            .await
+            .expect("start ws server");
+        let mut fields = BTreeMap::new();
+        fields.insert(ext_ws::URL.to_string(), Zeroizing::new(srv.ws_url()));
+        fields.insert(
+            ext_ws::TOKEN.to_string(),
+            Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+        );
+        let conn_lc = h
+            .conns
+            .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+            .await
+            .expect("create lifecycle ws conn")
+            .id;
+        h.flush_events().await;
+        eventually("lifecycle runtime connects v2 driver", || async {
+            h.channels.drivers().get(&conn_lc).is_some() && fake.subscriber_count() > 0
+        })
+        .await;
+
+        fake.inject_message(
+            RemoteSpaceId::from(oc_verified),
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            MessageContent::plain("verify first"),
+            None,
+            None,
+        );
+        eventually("verified group completes member sync", || async {
+            h.v2_meta(&conn_lc, oc_verified)
+                .is_some_and(|m| m.members_complete)
+                && h.eval_space(&conn_lc, oc_verified).scope == AudienceScope::Workspace
+        })
+        .await;
+
+        let lc_entered = Arc::new(tokio::sync::Notify::new());
+        let lc_release = Arc::new(tokio::sync::Notify::new());
+        driver.set_list_members_barrier(oc_inflight, lc_entered.clone(), lc_release.clone());
+        let wait_lc = lc_entered.notified();
+        tokio::pin!(wait_lc);
+        wait_lc.as_mut().enable();
+
+        fake.inject_message(
+            RemoteSpaceId::from(oc_inflight),
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            MessageContent::plain("park during pause"),
+            None,
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(5), wait_lc)
+            .await
+            .expect("inflight lifecycle sync parked");
+        assert!(
+            inbound_v2::member_sync_is_inflight(&h.channels, &conn_lc, oc_inflight),
+            "lifecycle sync must be in-flight while parked"
+        );
+
+        seed::connections::set_connection_status(h.env.store(), &conn_lc, "paused")
+            .expect("pause connection");
+        h.tx.send(steve_modules::testkit::notification(
+            steve_types::ChannelsEvent::Connection {
+                id: conn_lc.clone().into(),
+                ws: WS.into(),
+            },
+        ))
+        .await
+        .expect("deliver pause event");
+
+        eventually(
+            "paused lifecycle clears verification and unregisters driver",
+            || async {
+                h.channels.drivers().get(&conn_lc).is_none()
+                    && h.eval_space(&conn_lc, oc_verified).scope == AudienceScope::SpaceOnly
+                    && !inbound_v2::member_sync_is_inflight(&h.channels, &conn_lc, oc_inflight)
+            },
+        )
+        .await;
+
+        driver.clear_list_members_barrier(oc_inflight);
+        lc_release.notify_waiters();
+        eventually("paused lifecycle server handler drains", || async {
+            driver.active_list_members() == 0
+        })
+        .await;
+        assert_eq!(
+            h.eval_space(&conn_lc, oc_inflight).scope,
+            AudienceScope::SpaceOnly
+        );
+        assert!(
+            h.v2_meta(&conn_lc, oc_inflight)
+                .is_none_or(|m| !m.members_complete)
+        );
+        h.store()
+            .read(|r| -> steve_channels::ChannelResult<()> {
+                let row = spaces::find_as(r, WS, &conn_lc, oc_verified, Some("feishu"))?
+                    .expect("verified row exists");
+                assert_eq!(row.membership_verified_conn, None);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

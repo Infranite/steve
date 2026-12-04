@@ -527,6 +527,13 @@ impl Channels {
                             ..SpaceChange::of(&updated)
                         };
                     }
+                    crate::inbound_v2::invalidate_space_member_syncs(
+                        w,
+                        ch,
+                        &change.space_id,
+                        &cx.conn,
+                        &cx.ext,
+                    )?;
                     Ok(change)
                 })
                 .map(Some)
@@ -552,6 +559,13 @@ impl Channels {
                     member_repo::remove(w, &s.id, &cx.facts.account_id)?;
                     if s.kind != "dm" {
                         registration::reset_membership(w, &s.id, cx.now)?;
+                    }
+                    if archived || s.kind != "dm" {
+                        crate::inbound_v2::invalidate_space_member_syncs(
+                            w, ch, &s.id, &cx.conn, &cx.ext,
+                        )?;
+                    } else {
+                        ch.member_sync_cache().clear_cooldown(&cx.conn, &cx.ext);
                     }
                     let still_active = !archived && registration::has_active_identity(w, &s.id)?;
                     if !still_active {
@@ -1433,7 +1447,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         else {
             return Ok(None);
         };
-        if space.status != "active" {
+        if space.status != "active"
+            || !steve_store::channel_spaces::is_active_connection(w, &space.id, conn)?
+        {
             return Ok(None);
         }
         let mut write_meta = meta.clone();

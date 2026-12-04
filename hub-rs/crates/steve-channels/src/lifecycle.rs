@@ -821,8 +821,13 @@ fn clear_verified_for_conn(inner: &Inner, id: &str) {
     if let Err(e) = inner.channels.store().write(|w| {
         steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
             w, id, now,
-        )
+        )?;
+        // Invalidate inside the SQLite write lock (`store.write -> MemberSyncState`) so an
+        // in-flight background `list_members` cannot commit stale verification after this clear.
+        inner.channels.member_sync_cache().invalidate_connection(id);
+        Ok::<_, steve_store::StoreError>(())
     }) {
+        inner.channels.member_sync_cache().invalidate_connection(id);
         tracing::warn!(
             conn = id,
             "connection runtime: failed to clear membership verification: {e}"

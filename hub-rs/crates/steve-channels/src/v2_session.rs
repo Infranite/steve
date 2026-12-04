@@ -1069,6 +1069,7 @@ pub async fn run_v2_session_with_liveness(
     .await;
     drop(_stop_gap_on_exit);
     ch.drivers().unregister(&connection_id);
+    ch.member_sync_cache().invalidate_connection(&connection_id);
     ch.live_turns().drop_connection(&connection_id);
     result
 }

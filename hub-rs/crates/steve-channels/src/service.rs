@@ -43,6 +43,11 @@ impl WeakChannels {
     pub fn upgrade(&self) -> Option<Channels> {
         self.0.upgrade().map(Channels)
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(Weak::new(), tokio_util::sync::CancellationToken::new())
+    }
 }
 
 /// Handle returned by [`Channels::cancel_in_flight_handoffs`] so a stop caller can wait on
