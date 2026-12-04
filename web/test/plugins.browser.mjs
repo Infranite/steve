@@ -256,6 +256,29 @@ const open = async ({ width = 1440, theme = "light", owner = true, vaultInitiali
   return { page, calls }
 }
 
+const openWithRoutes = async ({ viewFn }) => {
+  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce", colorScheme: "light" })
+  page.on("pageerror", (e) => errors.push(e.message))
+  const calls = []
+  await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
+  await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+    const r = route.request()
+    const u = new URL(r.url())
+    const body = r.method() === "POST" || r.method() === "PUT" ? r.postDataJSON() : undefined
+    calls.push({ method: r.method(), path: u.pathname, search: u.search, ...(body !== undefined ? { body } : {}) })
+    const json = (data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) })
+    if (u.pathname === "/api/shell") return
+    if (u.pathname === "/api/plugins") return json(viewFn(calls))
+    if (u.pathname === "/api/plugins/themes") return json({ themes: [] })
+    if (u.pathname === "/api/accounts") return json([])
+    if (u.pathname === "/api/plugins/stores/reset" && r.method() === "POST") return json({ ok: true, reset: true })
+    if (u.pathname.endsWith("/refresh")) return json({ id: "stale", checked: Date.now(), error: null, error_code: null, needs_refresh: false })
+    return json({ ok: true })
+  })
+  await page.goto(base + "/test/fixtures/settings-panes.html#/settings/plugins")
+  return { page, calls }
+}
+
 try {
   /* Owner: attention notices + 3 tabs (已安装 / 商店 / 来源) */
   {
@@ -865,6 +888,113 @@ try {
     await page.locator('[data-plugin-connect-dialog="no-vault"]').waitFor()
     assert.equal(await page.locator("[data-go-enable-vault]").count(), 1)
     assert.equal(calls.filter((c) => c.path.endsWith("/connect")).length, 0)
+    await page.close()
+  }
+
+  /* Issue #980: stale cached index shows needs_refresh badge & structured error; invalid library list offers Reset libraries for owner */
+  {
+    let staleRefreshed = false
+    const { page, calls } = await openWithRoutes({
+      viewFn: (c) => {
+        if (c.some((x) => x.method === "POST" && x.path === "/api/plugins/stores/stale/refresh")) staleRefreshed = true
+        return {
+          target: "aarch64-apple-darwin",
+          owner: true,
+          stores: [
+            {
+              id: "stale",
+              name: staleRefreshed ? text("Stale Lib", "已恢复库") : null,
+              checked: staleRefreshed ? Date.now() : null,
+              needs_refresh: !staleRefreshed,
+              official: false,
+              private: false,
+              plugins: [],
+              address: "https://plugins.example.org/steve-store.json",
+              error: staleRefreshed ? null : "the index: missing field `latest`",
+              error_code: staleRefreshed ? null : "stale_index_cache",
+            },
+          ],
+        }
+      },
+    })
+    await page.locator("[data-plugins]").waitFor()
+    await page.locator('[data-plugin-store-failed="stale"]').waitFor()
+    await page.locator('[data-plugins-tab="sources"]').click()
+    const row = page.locator('[data-plugin-store="stale"]')
+    assert.equal(await row.getAttribute("data-store-needs-refresh"), "true")
+    assert.equal(await row.locator("[data-store-needs-refresh-badge]").count(), 1)
+    assert.equal(await row.locator("[data-store-error]").getAttribute("data-store-error-code"), "stale_index_cache")
+    await row.locator("[data-store-refresh]").click()
+    await page.waitForFunction(() => document.querySelector('[data-plugin-store="stale"]')?.getAttribute("data-store-needs-refresh") === "false")
+    assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/plugins/stores/stale/refresh"))
+    await page.close()
+  }
+  {
+    const { page } = await openWithRoutes({
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: false,
+        stores: [
+          {
+            id: "stale-member",
+            name: null,
+            checked: null,
+            needs_refresh: true,
+            error_code: "stale_index_cache",
+            official: false,
+            private: false,
+            plugins: [],
+            failed: true,
+          },
+        ],
+      }),
+    })
+    await page.locator("[data-plugins]").waitFor()
+    await page.locator('[data-plugin-store-failed="stale-member"]').waitFor()
+    await page.locator('[data-plugins-tab="sources"]').click()
+    const row = page.locator('[data-plugin-store="stale-member"]')
+    assert.equal(await row.getAttribute("data-store-needs-refresh"), "true")
+    assert.equal(await row.locator("[data-store-error]").getAttribute("data-store-error-code"), "stale_index_cache")
+    await page.close()
+  }
+  {
+    let resetDone = false
+    const { page, calls } = await openWithRoutes({
+      viewFn: () =>
+        resetDone
+          ? { target: "aarch64-apple-darwin", owner: true, stores: [] }
+          : {
+              target: "aarch64-apple-darwin",
+              owner: true,
+              stores: [],
+              stores_error: { code: "invalid_store_list", detail: "expected `,` or `]` at line 1 column 4" },
+            },
+    })
+    await page.route("**/api/plugins/stores/reset", async (route) => {
+      calls.push({ method: route.request().method(), path: "/api/plugins/stores/reset", search: "" })
+      resetDone = true
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, reset: true }) })
+    })
+    await page.locator("[data-plugins-stores-invalid]").waitFor()
+    assert.equal(await page.locator("[data-plugins-stores-detail]").count(), 1)
+    await page.locator("[data-plugins-reset-stores]").click()
+    await page.locator("[data-plugins-reset-stores-confirm]").click()
+    await page.locator("[data-plugins]").waitFor()
+    assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/plugins/stores/reset"))
+    await page.close()
+  }
+  {
+    const { page } = await openWithRoutes({
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: false,
+        stores: [],
+        stores_error: { code: "invalid_store_list" },
+      }),
+    })
+    await page.locator("[data-plugins-stores-invalid]").waitFor()
+    assert.equal(await page.locator("[data-plugins-stores-detail]").count(), 0)
+    assert.equal(await page.locator("[data-plugins-reset-stores]").count(), 0)
     await page.close()
   }
 

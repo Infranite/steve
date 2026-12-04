@@ -56,12 +56,19 @@ export type Plugin = {
   /** the caller's own */
   connections: PluginInstance[]
 }
-/** `address` and `error` are the owner's to see; anyone else gets `failed` */
+/** Structured cache/sync error code on a plugin library entry. */
+export type PluginStoreErrorCode = "stale_index_cache"
+/** Structured error code when `stores.json` library list itself fails strict parsing. */
+export type PluginStoreListErrorCode = "invalid_store_list"
+export type PluginStoresError = { code: PluginStoreListErrorCode; detail?: string }
+
+/** `address` and `error` are the owner's to see; low-cardinality `error_code` is exposed to all callers, and non-owners also get `failed` */
 export type PluginStore = {
   id: string; name: PluginText | null; updated_at?: number | null; checked: number | null; official: boolean; private?: boolean
-  plugins: Plugin[]; address?: string; error?: string | null; failed?: boolean
+  plugins: Plugin[]; address?: string; error?: string | null; error_code?: PluginStoreErrorCode | null
+  needs_refresh?: boolean; failed?: boolean
 }
-export type PluginsView = { target: string; owner: boolean; stores: PluginStore[] }
+export type PluginsView = { target: string; owner: boolean; stores: PluginStore[]; stores_error?: PluginStoresError | null }
 export type PluginTheme = { store: string; plugin: string; version: string; manifest: unknown }
 
 const e = encodeURIComponent
@@ -71,7 +78,13 @@ export const pluginsApi = {
   addStore: (address: string, auth_token?: string) =>
     modReq<{ id: string; private: boolean }>("POST", "/plugins/stores", auth_token ? { address, auth_token } : { address }),
   /** `error`: the index could not be read this time; what was read before stays */
-  refresh: (store: string) => modReq<{ id: string; checked: number | null; error: string | null }>("POST", `/plugins/stores/${e(store)}/refresh`, {}),
+  refresh: (store: string) =>
+    modReq<{ id: string; checked: number | null; error: string | null; error_code?: PluginStoreErrorCode | null; needs_refresh?: boolean }>(
+      "POST",
+      `/plugins/stores/${e(store)}/refresh`,
+      {},
+    ),
+  resetStores: () => modReq<{ ok: true; reset: true }>("POST", "/plugins/stores/reset", {}),
   removeStore: (store: string) => modReq<{ ok: true }>("DELETE", `/plugins/stores/${e(store)}`),
   /** also the update: installs the latest compatible version (or a specific historical version) */
   install: (store: string, plugin: string, version?: string) =>

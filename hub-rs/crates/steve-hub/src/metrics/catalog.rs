@@ -1498,6 +1498,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "In-memory Vault secret preparations for plugin process starts. Labels: plugin, outcome (ok, error).",
     ),
+    MetricSpec::counter(
+        "steve_plugin_store_cache_discarded_total",
+        Count,
+        "Disposable cached plugin library indexes discarded while reading stores.json. Labels: reason (stale_index_cache).",
+    ),
+    MetricSpec::counter(
+        "steve_plugin_store_list_invalid_total",
+        Count,
+        "Strict plugin library list parse failures when reading stores.json.",
+    ),
     MetricSpec::histogram(
         "steve_plugin_store_sync_seconds",
         Seconds,

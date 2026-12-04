@@ -803,6 +803,7 @@ export default {
       plugin_store_add: "Plugin library added",
       plugin_store_remove: "Plugin library removed",
       plugin_store_refresh: "Plugin library refreshed",
+      plugin_store_reset: "Plugin libraries reset",
       plugin_install: "Plugin installed",
       plugin_upgrade: "Plugin upgraded",
       plugin_rollback: "Plugin rolled back",

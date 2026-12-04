@@ -240,6 +240,9 @@ export function PluginsSettingsPane() {
   }
 
   const { v, mine } = L.data
+  if (v.stores_error) {
+    return <InvalidStoresRecovery v={v} reload={L.reload} />
+  }
   const all = flattenStorePlugins(v)
   const installed = all.filter((e) => Boolean(e.plugin.installed))
   const attention = collectAttentionItems(v)
@@ -366,22 +369,27 @@ export function PluginsSettingsPane() {
               {t(`pages:plugins.state.${companion.state === "waiting" ? "waiting" : "stopped"}`)}
             </Notice>
           ))}
-          {attention.failedStores.map((s) => (
-            <Notice
-              key={s.id}
-              tone="attention"
-              data-plugin-store-failed={s.id}
-              action={
-                tab !== "sources" ? (
-                  <Button size="xs" variant="ghost" onClick={() => setTab("sources")}>
-                    {t("pages:plugins.viewSources")}
-                  </Button>
-                ) : undefined
-              }
-            >
-              {t("pages:plugins.storeFailed", { name: storeName(s) })}
-            </Notice>
-          ))}
+          {attention.failedStores.map((s) => {
+            const isStaleCache = s.error_code === "stale_index_cache"
+            return (
+              <Notice
+                key={s.id}
+                tone="attention"
+                data-plugin-store-failed={s.id}
+                action={
+                  tab !== "sources" ? (
+                    <Button size="xs" variant="ghost" onClick={() => setTab("sources")}>
+                      {t("pages:plugins.viewSources")}
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {t(isStaleCache ? "pages:plugins.storeCacheStale" : "pages:plugins.storeFailed", {
+                  name: storeName(s),
+                })}
+              </Notice>
+            )
+          })}
         </div>
       )}
 
@@ -1363,6 +1371,81 @@ function UnreadStore({ s, owner, reload }: { s: PluginStore; owner: boolean; rel
   )
 }
 
+function InvalidStoresRecovery({ v, reload }: { v: PluginsView; reload: () => Promise<void> }) {
+  const t = useT()
+  const [busy, act] = useBusy()
+  const [confirmOpen, setConfirmOpen] = useState(false)
+
+  const reset = async () => {
+    const done = await act(() => pluginsApi.resetStores(), t("pages:plugins.storesResetDone"))
+    if (done) {
+      setConfirmOpen(false)
+      await reload()
+    }
+  }
+
+  return (
+    <div data-plugins-stores-invalid={v.stores_error?.code ?? "invalid_store_list"} data-plugins-owner={v.owner}>
+      <Empty
+        compact
+        className="bg-muted/50"
+        icon={<PlugIcon />}
+        title={t("pages:plugins.storesInvalidTitle")}
+        sub={
+          <span className="flex flex-col gap-1.5">
+            <span>{t(v.owner ? "pages:plugins.storesInvalidOwner" : "pages:plugins.storesInvalidOther")}</span>
+            {v.owner && v.stores_error?.detail && (
+              <span className="break-words font-mono text-xs text-destructive" data-plugins-stores-detail>
+                {v.stores_error.detail}
+              </span>
+            )}
+          </span>
+        }
+        action={
+          <span className="flex flex-wrap items-center justify-center gap-2">
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void reload()} data-plugins-retry>
+              {t("common:action.retry")}
+            </Button>
+            {v.owner && (
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={busy}
+                onClick={() => setConfirmOpen(true)}
+                data-plugins-reset-stores
+              >
+                {t("pages:plugins.resetStores")}
+              </Button>
+            )}
+          </span>
+        }
+      />
+
+      {v.owner && (
+        <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t("pages:plugins.resetStoresTitle")}</AlertDialogTitle>
+              <AlertDialogDescription>{t("pages:plugins.resetStoresSub")}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={busy}>{t("common:action.cancel")}</AlertDialogCancel>
+              <AlertDialogAction
+                variant="destructive"
+                disabled={busy}
+                onClick={() => void reset()}
+                data-plugins-reset-stores-confirm
+              >
+                {t("pages:plugins.resetStores")}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+    </div>
+  )
+}
+
 /* ═════════ Tab 3: Sources ═════════ */
 
 function SourcesTab({ v, reload }: { v: PluginsView; reload: () => Promise<void> }) {
@@ -1417,7 +1500,12 @@ function StoreRow({ s, owner, reload }: { s: PluginStore; owner: boolean; reload
   }
 
   return (
-    <div data-plugin-store={s.id} data-store-unread={unread} data-store-private={Boolean(s.private)}>
+    <div
+      data-plugin-store={s.id}
+      data-store-unread={unread}
+      data-store-private={Boolean(s.private)}
+      data-store-needs-refresh={Boolean(s.needs_refresh)}
+    >
       <Row
         title={
           <span className="inline-flex flex-wrap items-center gap-1.5" data-store-name>
@@ -1430,6 +1518,11 @@ function StoreRow({ s, owner, reload }: { s: PluginStore; owner: boolean; reload
             {s.private && (
               <Badge variant="secondary" size="sm" icon={<LockIcon className="size-3" />} data-store-private-badge>
                 {t("pages:plugins.privateStore")}
+              </Badge>
+            )}
+            {s.needs_refresh && (
+              <Badge tone="warning" size="sm" data-store-needs-refresh-badge>
+                {t("pages:plugins.needsRefresh")}
               </Badge>
             )}
           </span>
@@ -1448,9 +1541,19 @@ function StoreRow({ s, owner, reload }: { s: PluginStore; owner: boolean; reload
               {!unread && <span>{t("pages:plugins.count", { count: s.plugins.length })}</span>}
               {used > 0 && <span>{t("pages:plugins.installedInStore", { count: used })}</span>}
             </Meta>
-            {(s.error || s.failed) && (
-              <span className="whitespace-pre-wrap break-words text-destructive" data-store-error>
-                {s.error ? t("pages:plugins.readFailed", { error: s.error }) : t("pages:plugins.readFailedBefore")}
+            {(s.error || s.failed || s.error_code) && (
+              <span
+                className="whitespace-pre-wrap break-words text-destructive"
+                data-store-error
+                data-store-error-code={s.error_code ?? undefined}
+              >
+                {s.error_code === "stale_index_cache"
+                  ? s.error
+                    ? t("pages:plugins.cacheStaleOwner", { error: s.error })
+                    : t("pages:plugins.cacheStaleOther")
+                  : s.error
+                    ? t("pages:plugins.readFailed", { error: s.error })
+                    : t("pages:plugins.readFailedBefore")}
               </span>
             )}
           </span>

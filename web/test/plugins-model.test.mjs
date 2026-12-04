@@ -477,3 +477,27 @@ test("pluginsReferenceAnyConnection matches only installed provider plugin conne
   assert.equal(m.pluginsReferenceAnyConnection(view, new Set()), false)
   assert.equal(m.pluginsReferenceAnyConnection(null, new Set(["con_1"])), false)
 })
+
+test("collectAttentionItems and countTabIndicators surface discarded stale store cache", () => {
+  const staleStore = makeStore({
+    id: "stale-lib",
+    name: null,
+    checked: null,
+    plugins: [],
+    error: "the index: missing field `latest`",
+    error_code: "stale_index_cache",
+    needs_refresh: true,
+  })
+  const view = {
+    target: "aarch64-apple-darwin",
+    owner: true,
+    stores: [staleStore],
+  }
+  const attention = m.collectAttentionItems(view)
+  assert.deepEqual(
+    attention.failedStores.map((s) => s.id),
+    ["stale-lib"],
+  )
+  const counts = m.countTabIndicators(view)
+  assert.equal(counts.sourcesTroubles, 1)
+})
