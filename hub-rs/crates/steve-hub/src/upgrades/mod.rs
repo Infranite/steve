@@ -338,6 +338,11 @@ impl Operation {
         self.drain = None;
     }
 }
+
+/// Determine whether an instance-user role holds instance-owner upgrade authority (matching HTTP `/api/updates`).
+pub fn is_instance_owner_role(role: Option<&str>) -> bool {
+    role == Some("owner")
+}
 #[derive(Clone)]
 pub struct Updates {
     pub home: PathBuf,
@@ -1029,6 +1034,30 @@ impl Updates {
             backup,
         })
     }
+
+    /// Return update status scoped to `is_owner`, using one shared redaction rule across HTTP and MCP.
+    pub fn status_for(&self, is_owner: bool) -> Result<UpdateStatus> {
+        let mut v = self.status()?;
+        v.capability.can_execute = self.execution_reason().is_none() && is_owner;
+        v.capability.owner = is_owner;
+        let install = self.install(&self.repo);
+        if is_owner {
+            v.install = InstallView::owner(install);
+        } else {
+            // Paths, backup snapshots, live drain details, and raw diagnostic errors belong to the
+            // instance owner only.
+            v.install = InstallView::redacted(install.kind, install.legacy_service);
+            v.backup = None;
+            v.capability.reason = steve_i18n::t!("hub.upgrade.owner_only_reason");
+            if let Some(op) = v.operation.as_mut() {
+                op.redact_paths();
+            }
+            for op in &mut v.history {
+                op.redact_paths();
+            }
+        }
+        Ok(v)
+    }
     /// `repo`: STEVE_REPO, where release scripts run from.
     pub fn install(&self, repo: &Path) -> install::Install {
         #[cfg(target_os = "macos")]
@@ -1349,10 +1378,10 @@ impl Updates {
             }
         });
     }
-    pub async fn agent(&self, session: &str, args: &Value) -> Result<String> {
+    pub async fn agent(&self, session: &str, args: &Value, is_owner: bool) -> Result<String> {
         let out = match args["action"].as_str() {
             Some("check") => serde_json::to_value(self.check().await?)?,
-            Some("status") => serde_json::to_value(self.status()?)?,
+            Some("status") => serde_json::to_value(self.status_for(is_owner)?)?,
             Some("request") => serde_json::to_value(
                 self.request(
                     args["version"].as_str().context("version required")?,
