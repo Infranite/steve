@@ -266,6 +266,11 @@ impl Calendar {
         }
         Some(err)
     }
+    /// Number of per-connection source error entries currently retained in memory (for tests).
+    #[doc(hidden)]
+    pub fn last_error_count(&self) -> usize {
+        lock(&self.0.last_errors).len()
+    }
     pub fn adapters(&self) -> Vec<String> {
         self.0.sources.keys().cloned().collect()
     }

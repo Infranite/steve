@@ -44,6 +44,12 @@ pub struct Scripted {
     pub get: Mutex<Option<RemoteEvent>>,
     pub calendar_calls: AtomicUsize,
     pub calendar_called: Notify,
+    #[allow(clippy::type_complexity)]
+    pub on_changes: Mutex<
+        Option<
+            Box<dyn Fn(&str, Option<&str>) -> Option<Result<Changes, SourceError>> + Send + Sync>,
+        >,
+    >,
 }
 
 pub struct ScriptedSource(pub Arc<Scripted>);
@@ -92,7 +98,7 @@ impl CalendarSource for ScriptedSource {
     async fn changes(
         &self,
         _: &ConnCx,
-        _: &str,
+        calendar: &str,
         cursor: Option<&str>,
         w: Window,
     ) -> Result<Changes, SourceError> {
@@ -101,6 +107,13 @@ impl CalendarSource for ScriptedSource {
             .lock()
             .unwrap()
             .push(cursor.map(str::to_string));
+        let hook_result = {
+            let guard = self.0.on_changes.lock().unwrap();
+            guard.as_ref().and_then(|f| f(calendar, cursor))
+        };
+        if let Some(res) = hook_result {
+            return res;
+        }
         let mut xs = self.0.changes.lock().unwrap();
         if xs.is_empty() {
             let all = self.0.all.lock().unwrap();

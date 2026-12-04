@@ -1654,3 +1654,131 @@ async fn calendar_source_exposes_missing_permission_and_auth_errors() {
         "reauth"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_errors_prunes_deleted_and_revoked_while_keeping_reauth_and_paused() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+
+    let c_del = h.connect("cal_script", &[]).await;
+    let c_revoked = h.connect("cal_script", &[]).await;
+    let c_reauth = h.connect("cal_script", &[]).await;
+    let c_paused = h.connect("cal_script", &[]).await;
+
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("down".into()));
+    for c in [&c_del, &c_revoked, &c_reauth, &c_paused] {
+        h.cal.sync_connection(WS, c, false).await.unwrap();
+    }
+    assert_eq!(h.cal.last_error_count(), 4);
+
+    // 1) Delete c_del
+    h.conns.disconnect(&me(), &c_del).await.unwrap();
+    // 2) Mark c_revoked as revoked directly in store (as upstream revocation does)
+    h.env
+        .store()
+        .write(|tx| {
+            let mut row = steve_store::Connections(tx)
+                .get(&c_revoked)?
+                .expect("revoked row");
+            row.status = "revoked".into();
+            steve_store::Connections(tx).update(&row, t0)
+        })
+        .unwrap();
+    // 3) Transition c_reauth via Auth error
+    *h.script.fail.lock().unwrap() = Some(SourceError::Auth("token revoked".into()));
+    h.cal.sync_connection(WS, &c_reauth, false).await.unwrap();
+    // 4) Pause c_paused
+    h.conns.patch(&me(), &c_paused, Some(true), None).unwrap();
+
+    // Proactive pruning during tick drops deleted & revoked without touching reauth or paused.
+    h.cal.tick().await;
+
+    assert_eq!(h.cal.last_error_count(), 2);
+    assert!(h.cal.last_source_error(&c_reauth).is_some());
+    assert!(h.cal.last_source_error(&c_paused).is_some());
+    assert!(h.cal.last_source_error(&c_del).is_none());
+    assert!(h.cal.last_source_error(&c_revoked).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_sync_restores_failed_calendar_when_connection_recovers_mid_loop() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+
+    *h.script.calendars.lock().unwrap() = vec![
+        RemoteCalendar {
+            id: "c1".into(),
+            name: "First".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "c2".into(),
+            name: "Second".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+    ];
+    let conn = h.connect("cal_script", &[]).await;
+    let rep = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+
+    // Drive connection into status="error".
+    let conns_cx = h.conns.cx(WS, &conn).unwrap();
+    for _ in 0..3 {
+        conns_cx.report(Health::Failed("temporary".into())).await;
+    }
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::Connections(r).get(&conn))
+            .unwrap()
+            .unwrap()
+            .status,
+        "error"
+    );
+
+    // Calendar 1 fails with Transient; during Calendar 2's changes() call the connection recovers
+    // with Health::Ok and Calendar 2 returns Transient too.
+    let conns_cb = h.conns.clone();
+    let conn_cb = conn.clone();
+    let rt = tokio::runtime::Handle::current();
+    *h.script.on_changes.lock().unwrap() = Some(Box::new(move |cal_id, _| {
+        if cal_id == "c1" {
+            Some(Err(SourceError::Transient("cal1 stale err".into())))
+        } else {
+            let conns = conns_cb.clone();
+            let cid = conn_cb.clone();
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                rt.block_on(async move {
+                    conns.cx(WS, &cid).unwrap().report(Health::Ok).await;
+                });
+            })
+            .join()
+            .unwrap();
+            Some(Err(SourceError::Transient("cal2 stale err".into())))
+        }
+    }));
+
+    let rep = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(
+        rep.skipped,
+        "concurrent recovery must abort stale error: {rep:?}"
+    );
+    assert!(
+        rep.errors.is_empty(),
+        "stale per-calendar errors must be cleared: {rep:?}"
+    );
+    assert!(h.cal.last_source_error(&conn).is_none());
+    for cal in h.calendars(&conn) {
+        assert_eq!(
+            cal.sync_state, "ok",
+            "calendar {} must not retain stale error state after mid-loop recovery",
+            cal.name
+        );
+        assert!(cal.sync_error.is_none());
+    }
+}

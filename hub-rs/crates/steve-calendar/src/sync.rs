@@ -171,6 +171,53 @@ fn record_calendar_sync(
     }
 }
 
+/// Maximum per-connection calendar sync error records retained in memory.
+/// Oldest entries by `(at_ms, connection_id)` are evicted once exceeded so repeated
+/// connect/disconnect churn cannot accumulate unbounded state.
+pub const MAX_LAST_ERRORS: usize = 256;
+
+fn insert_bounded_error(
+    map: &mut HashMap<String, SourceSyncError>,
+    conn: String,
+    err: SourceSyncError,
+    cap: usize,
+) {
+    map.insert(conn.clone(), err);
+    while map.len() > cap {
+        let victim = map
+            .iter()
+            .filter(|(k, _)| *k != &conn)
+            .min_by(|(ka, va), (kb, vb)| va.at_ms.cmp(&vb.at_ms).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone());
+        let Some(victim) = victim else { break };
+        map.remove(&victim);
+    }
+}
+
+struct FailedCalSnapshot {
+    id: String,
+    prev_state: String,
+    prev_error: Option<String>,
+    written_error: String,
+}
+
+#[cfg(test)]
+type BeforeFailReportHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+#[cfg(test)]
+static BEFORE_FAIL_REPORT_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, BeforeFailReportHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+async fn maybe_run_before_fail_report(conn: &str) {
+    let hook = lock(&BEFORE_FAIL_REPORT_HOOKS).remove(conn);
+    if let Some(f) = hook {
+        f().await;
+    }
+}
+
 /// Text kept of an event: title and place, the description's start.
 const TITLE_MAX: usize = 500;
 const EXCERPT_MAX: usize = 500;
@@ -684,19 +731,25 @@ impl Calendar {
                     error = %msg,
                     "calendar source discovery failed"
                 );
-                let cal_count = self.0.m.store.write(|tx| {
+                let failed_snaps = self.0.m.store.write(|tx| {
                     let cals = CalendarRepo::new(tx).of_connection(conn)?;
-                    let count = cals.len();
+                    let mut snaps = Vec::with_capacity(cals.len());
                     for c in cals {
+                        snaps.push(FailedCalSnapshot {
+                            id: c.id.clone(),
+                            prev_state: c.sync_state.clone(),
+                            prev_error: c.sync_error.clone(),
+                            written_error: msg.clone(),
+                        });
                         CalendarRepo::new(tx).set_failed(&c.id, &msg, now)?;
                         tx.emit(steve_types::AutomationEvent::Calendar {
                             id: c.id.into(),
                             ws: ws.into(),
                         });
                     }
-                    Ok::<_, ApiError>(count)
+                    Ok::<_, ApiError>(snaps)
                 })?;
-                if cal_count == 0 {
+                if failed_snaps.is_empty() {
                     tracing::warn!(
                         connection = conn,
                         adapter = cx.adapter(),
@@ -704,9 +757,20 @@ impl Calendar {
                         "calendar source has zero cached calendars and discovery failed: {msg}"
                     );
                 }
+                #[cfg(test)]
+                maybe_run_before_fail_report(conn).await;
                 self.record_source_error(conn, &e, now);
                 cx.report(health(&e)).await;
-                self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch)?;
+                if self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, false)? {
+                    tracing::info!(
+                        connection = conn,
+                        adapter = cx.adapter(),
+                        "calendar source recovered while recording discovery failure; discarding stale error"
+                    );
+                    self.restore_failed_calendars(ws, &failed_snaps)?;
+                    report.skipped = true;
+                    return Ok(report);
+                }
                 report.errors.push((String::new(), msg));
                 record_calendar_sync(source_label, "error", started.elapsed().as_secs_f64(), 0, 0);
                 return Ok(report);
@@ -717,6 +781,8 @@ impl Calendar {
         let w = self.window();
         let mut worst: Option<SourceError> = None;
         let mut touched = Vec::new();
+        let mut failed_snaps: Vec<FailedCalSnapshot> = Vec::new();
+        let mut recovered_mid_loop = false;
         for cal in calendars.iter().filter(|c| c.enabled && !c.gone) {
             let busy = cal.detail == "busy" || cal.role == "free_busy";
             let pulled = if busy && features.has(feature::FREEBUSY) {
@@ -750,7 +816,26 @@ impl Calendar {
                     touched.push(cal.id.clone());
                 }
                 Err(e) => {
+                    if self.conn_recovered_since(ws, conn, pre_sig.as_ref(), pre_epoch)? {
+                        tracing::info!(
+                            connection = conn,
+                            adapter = cx.adapter(),
+                            calendar = %cal.id,
+                            "calendar source recovered while event sync was in flight; discarding stale error"
+                        );
+                        self.restore_failed_calendars(ws, &failed_snaps)?;
+                        report.errors.clear();
+                        report.skipped = true;
+                        recovered_mid_loop = true;
+                        break;
+                    }
                     let msg = source_text(&e);
+                    failed_snaps.push(FailedCalSnapshot {
+                        id: cal.id.clone(),
+                        prev_state: cal.sync_state.clone(),
+                        prev_error: cal.sync_error.clone(),
+                        written_error: msg.clone(),
+                    });
                     self.0.m.store.write(|tx| {
                         CalendarRepo::new(tx).set_failed(&cal.id, &msg, self.now())?;
                         tx.emit(steve_types::AutomationEvent::Calendar {
@@ -776,6 +861,9 @@ impl Calendar {
         if let Some(owner) = calendars.first().map(|c| c.owner_user.clone()) {
             self.rematch(ws, &owner)?;
         }
+        if recovered_mid_loop {
+            return Ok(report);
+        }
         if let Some(err) = worst.as_ref() {
             if self.conn_recovered_since(ws, conn, pre_sig.as_ref(), pre_epoch)? {
                 tracing::info!(
@@ -783,16 +871,31 @@ impl Calendar {
                     adapter = cx.adapter(),
                     "calendar source recovered while event sync was in flight; discarding stale error"
                 );
+                self.restore_failed_calendars(ws, &failed_snaps)?;
+                report.errors.clear();
                 report.skipped = true;
+                return Ok(report);
             } else {
+                #[cfg(test)]
+                maybe_run_before_fail_report(conn).await;
                 self.record_source_error(conn, err, self.now());
                 cx.report(health(err)).await;
-                self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch)?;
+                if self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, false)? {
+                    tracing::info!(
+                        connection = conn,
+                        adapter = cx.adapter(),
+                        "calendar source recovered while recording event sync failure; discarding stale error"
+                    );
+                    self.restore_failed_calendars(ws, &failed_snaps)?;
+                    report.errors.clear();
+                    report.skipped = true;
+                    return Ok(report);
+                }
             }
         } else {
             self.clear_source_error(conn);
             cx.report(Health::Ok).await;
-            self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch)?;
+            let _ = self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, true)?;
             if manual {
                 lock(&self.0.failures).remove(conn);
                 self.0
@@ -1188,6 +1291,7 @@ impl Calendar {
     }
 
     fn reconcile_live_connections(&self, live: &[ConnectionSource]) {
+        self.prune_last_errors();
         self.0
             .deadlines
             .retain_live(live.iter().map(|r| r.id.as_str()));
@@ -1237,22 +1341,37 @@ impl Calendar {
         Ok(reset_reason(pre, &cur).is_some())
     }
 
+    /// Updates `observed[conn]` after reporting health.
+    ///
+    /// When `allow_recovery` is `false` (failure paths) and the connection recovered concurrently
+    /// (`recovery_epoch` advanced or `reset_reason(pre, &post).is_some()`), leaves `observed`
+    /// untouched for `reconcile_live_connections` to execute `clear_backoff` + wake metrics, clears
+    /// `last_errors` for `conn`, and returns `Ok(true)`.
     fn record_post_health_sig(
         &self,
         ws: &str,
         conn: &str,
         pre_sig: Option<&ConnSig>,
         pre_epoch: u64,
-    ) -> ApiResult<()> {
+        allow_recovery: bool,
+    ) -> ApiResult<bool> {
         let Some(pre) = pre_sig else {
-            return Ok(());
+            return Ok(false);
         };
         if self.recovery_epoch(conn) != pre_epoch {
-            return Ok(());
+            if !allow_recovery {
+                self.clear_source_error(conn);
+                return Ok(true);
+            }
+            return Ok(false);
         }
         let Some(post) = self.read_conn_sig(ws, conn)? else {
-            return Ok(());
+            return Ok(false);
         };
+        if !allow_recovery && reset_reason(pre, &post).is_some() {
+            self.clear_source_error(conn);
+            return Ok(true);
+        }
         if pre.revision == post.revision && pre.cal_read == post.cal_read {
             if matches!(post.status.as_str(), "ok" | "error") {
                 lock(&self.0.observed).insert(conn.to_string(), post);
@@ -1260,11 +1379,68 @@ impl Calendar {
                 lock(&self.0.observed).remove(conn);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn restore_failed_calendars(&self, ws: &str, snapshots: &[FailedCalSnapshot]) -> ApiResult<()> {
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+        let now = self.now();
+        self.0.m.store.write(|tx| {
+            for s in snapshots {
+                if CalendarRepo::new(tx).restore_sync_state(
+                    &s.id,
+                    &s.written_error,
+                    &s.prev_state,
+                    s.prev_error.as_deref(),
+                    now,
+                )? {
+                    tx.emit(steve_types::AutomationEvent::Calendar {
+                        id: s.id.clone().into(),
+                        ws: ws.into(),
+                    });
+                }
+            }
+            Ok::<_, ApiError>(())
+        })
+    }
+
+    fn prune_last_errors(&self) {
+        let keys: Vec<String> = {
+            let map = lock(&self.0.last_errors);
+            if map.is_empty() {
+                return;
+            }
+            map.keys().cloned().collect()
+        };
+        let stale: HashSet<String> = match self.0.m.store.read(|r| {
+            let mut dead = HashSet::new();
+            for id in &keys {
+                if steve_store::Connections(r)
+                    .get(id)?
+                    .is_none_or(|row| row.status == "revoked")
+                {
+                    dead.insert(id.clone());
+                }
+            }
+            Ok::<_, steve_store::StoreError>(dead)
+        }) {
+            Ok(dead) => dead,
+            Err(e) => {
+                tracing::debug!("failed to prune stale calendar source errors: {e}");
+                return;
+            }
+        };
+        if !stale.is_empty() {
+            lock(&self.0.last_errors).retain(|id, _| !stale.contains(id));
+        }
     }
 
     fn record_source_error(&self, conn: &str, err: &SourceError, at_ms: i64) {
-        lock(&self.0.last_errors).insert(
+        let mut map = lock(&self.0.last_errors);
+        insert_bounded_error(
+            &mut map,
             conn.to_string(),
             SourceSyncError {
                 kind: err.kind(),
@@ -1272,6 +1448,7 @@ impl Calendar {
                 scope: err.scope().map(str::to_string),
                 at_ms,
             },
+            MAX_LAST_ERRORS,
         );
     }
 
@@ -1308,6 +1485,8 @@ impl Calendar {
             let s = self.settings();
             let res = self.sync_connection(&r.workspace_id, &r.id, false).await;
             if matches!(&res, Ok(rep) if rep.skipped) {
+                let post_live = self.live_calendar_sources()?;
+                self.reconcile_live_connections(&post_live);
                 continue;
             }
             let ok = matches!(&res, Ok(rep) if rep.errors.is_empty());
@@ -1373,6 +1552,8 @@ fn health(e: &SourceError) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use steve_modules::Clock;
 
     #[test]
     fn event_time_normalization_preserves_existing_boundaries() {
@@ -1666,5 +1847,436 @@ mod tests {
         );
         assert!(meeting_link("http://zoom.us/j/1").is_none(), "https only");
         assert!(meeting_link("https://example.com/zoom.us").is_none());
+    }
+
+    #[derive(Default)]
+    struct RaceState {
+        calendars: Mutex<Vec<RemoteCalendar>>,
+        events: Mutex<Vec<RemoteEvent>>,
+        cal_fail: Mutex<Option<SourceError>>,
+        chg_fail: Mutex<Option<SourceError>>,
+    }
+
+    struct RaceSource(Arc<RaceState>);
+
+    #[async_trait::async_trait]
+    impl steve_modules::accounts::connections::ConnectionProvider for RaceSource {
+        fn id(&self) -> &str {
+            "cal_race"
+        }
+        fn system(&self) -> &str {
+            "cal_race"
+        }
+        fn name(&self) -> &str {
+            "RaceSource"
+        }
+        fn caps(&self) -> &[&'static str] {
+            &["cal.read"]
+        }
+        fn auth(&self) -> steve_modules::accounts::connections::AuthKind {
+            steve_modules::accounts::connections::AuthKind::Credential
+        }
+        fn fields(&self) -> &[steve_modules::accounts::connections::FieldDef] {
+            &[]
+        }
+        async fn verify(
+            &self,
+            cx: &ConnCx,
+        ) -> Result<
+            steve_modules::accounts::connections::AccountInfo,
+            steve_modules::accounts::connections::ProviderError,
+        > {
+            Ok(steve_modules::accounts::connections::AccountInfo::new(
+                format!("r:{}", cx.id()),
+                "RaceSource",
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::profile::CalendarSource for RaceSource {
+        fn adapter(&self) -> &str {
+            "cal_race"
+        }
+        async fn features(&self, _: &ConnCx) -> Result<Option<crate::Features>, SourceError> {
+            Ok(Some(crate::Features::of(&["changes"])))
+        }
+        async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
+            if let Some(e) = self.0.cal_fail.lock().unwrap().clone() {
+                return Err(e);
+            }
+            Ok(self.0.calendars.lock().unwrap().clone())
+        }
+        async fn changes(
+            &self,
+            _: &ConnCx,
+            _: &str,
+            _: Option<&str>,
+            _: Window,
+        ) -> Result<Changes, SourceError> {
+            if let Some(e) = self.0.chg_fail.lock().unwrap().clone() {
+                return Err(e);
+            }
+            let events = self.0.events.lock().unwrap().clone();
+            Ok(Changes {
+                events,
+                cursor: Some("c1".into()),
+                full: true,
+                deleted: Vec::new(),
+            })
+        }
+        async fn list(
+            &self,
+            _: &ConnCx,
+            _: &str,
+            _: Window,
+        ) -> Result<Vec<RemoteEvent>, SourceError> {
+            Err(SourceError::Unsupported)
+        }
+        async fn get(
+            &self,
+            _: &ConnCx,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<RemoteEvent>, SourceError> {
+            Ok(None)
+        }
+    }
+
+    async fn race_harness(
+        t0: i64,
+    ) -> (
+        steve_modules::testkit::TestEnv,
+        tempfile::TempDir,
+        steve_modules::accounts::connections::Connections,
+        Calendar,
+        Arc<RaceState>,
+        String,
+    ) {
+        use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+        use steve_modules::testkit::{ME, TestEnv, WS, caller};
+        use steve_modules::vault::{Vault, keystore::FileKeyStore};
+
+        let env = TestEnv::new(steve_modules::accounts::connections::register);
+        env.clock.set(t0);
+        env.store()
+            .write(|w| {
+                steve_store::Systems(w).upsert_declared("cal_race", "RaceSource", "calendar", t0)
+            })
+            .unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let vault = Vault::new(
+            env.store().clone(),
+            Arc::new(FileKeyStore::open(keys.path()).unwrap()),
+        );
+        vault.init(WS, ME).unwrap();
+        let state = Arc::new(RaceState::default());
+        *state.calendars.lock().unwrap() = vec![RemoteCalendar {
+            id: "primary".into(),
+            name: "Primary".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        }];
+        let src = Arc::new(RaceSource(state.clone()));
+        let conns = Connections::builder(
+            env.modules.clone(),
+            vault,
+            ConnectionsConfig::new(vec!["http://127.0.0.1:8441".into()], true, |_| None),
+        )
+        .provider(src.clone())
+        .build();
+        let cal = Calendar::builder(env.modules.clone(), conns.clone())
+            .source(src)
+            .build();
+        let conn = conns
+            .create(
+                &caller(WS, ME),
+                "cal_race",
+                &Default::default(),
+                serde_json::Value::Object(Default::default()),
+            )
+            .await
+            .unwrap()
+            .id;
+        (env, keys, conns, cal, state, conn)
+    }
+
+    struct HookGuard(String);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            lock(&BEFORE_FAIL_REPORT_HOOKS).remove(&self.0);
+        }
+    }
+
+    fn set_before_fail_hook<Fut>(conn: &str, f: impl FnOnce() -> Fut + Send + 'static) -> HookGuard
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        lock(&BEFORE_FAIL_REPORT_HOOKS).insert(conn.to_string(), Box::new(move || Box::pin(f())));
+        HookGuard(conn.to_string())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_failure_does_not_swallow_concurrent_health_ok_recovery() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        // Initial clean sync seeds cached calendar with sync_state="ok".
+        cal.tick().await;
+        assert_eq!(
+            env.store()
+                .read(|r| CalendarRepo::new(r).of_connection(&conn))
+                .unwrap()[0]
+                .sync_state,
+            "ok"
+        );
+
+        // 3 discovery failures transition connection to status="error" with 40m backoff.
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Transient("earlier err".into()));
+        for wait_ms in [5 * 60_000, 10 * 60_000, 20 * 60_000] {
+            env.clock.advance(wait_ms);
+            cal.tick().await;
+        }
+        assert_eq!(
+            env.store()
+                .read(|r| Connections::new(r).source(WS, &conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "error"
+        );
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("error")
+        );
+        let t_backoff = env.clock.now();
+        assert_eq!(cal.sync_deadline(&conn), Some(t_backoff + 40 * 60_000));
+
+        // 4th discovery failure encounters concurrent Health::Ok between set_failed and report.
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Transient("round4 stale err".into()));
+        env.clock.advance(40 * 60_000);
+        let t_race = env.clock.now();
+        let conns_cb = conns.clone();
+        let conn_cb = conn.clone();
+        let state_cb = state.clone();
+        let _guard = set_before_fail_hook(&conn, move || async move {
+            conns_cb.cx(WS, &conn_cb).unwrap().report(Health::Ok).await;
+            *state_cb.cal_fail.lock().unwrap() = None;
+            *state_cb.events.lock().unwrap() = vec![RemoteEvent {
+                id: "ev_recovered".into(),
+                title: Some("Recovered".into()),
+                start: When::at(t_race + 3_600_000),
+                end: When::at(t_race + 7_200_000),
+                ..Default::default()
+            }];
+        });
+
+        cal.tick().await;
+
+        // Recovery must NOT be swallowed into observed="ok" without lifting backoff, nor keep round4 error.
+        assert!(cal.last_source_error(&conn).is_none());
+        let cal_after_race = env
+            .store()
+            .read(|r| CalendarRepo::new(r).of_connection(&conn))
+            .unwrap()
+            .remove(0);
+        assert!(
+            cal_after_race
+                .sync_error
+                .as_deref()
+                .is_some_and(|m| m.contains("earlier err") && !m.contains("round4 stale err")),
+            "unexpected sync_error: {:?}",
+            cal_after_race.sync_error
+        );
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert_eq!(cal.recovery_epoch(&conn), 1);
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("ok")
+        );
+
+        // Next sync runs immediately at the exact same timestamp (0ms clock advance).
+        cal.tick().await;
+        assert_eq!(env.clock.now(), t_race);
+        let cals = env
+            .store()
+            .read(|r| CalendarRepo::new(r).of_connection(&conn))
+            .unwrap();
+        assert_eq!(cals[0].sync_state, "ok");
+        assert!(cals[0].sync_error.is_none());
+        let evs = env
+            .store()
+            .read(|r| CalendarRepo::new(r).events_of(&cals[0].id))
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].title.as_deref(), Some("Recovered"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn manual_discovery_failure_does_not_erase_observed_error_on_concurrent_recovery() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Transient("down".into()));
+        for wait_ms in [0, 10 * 60_000, 20 * 60_000] {
+            env.clock.advance(wait_ms);
+            cal.tick().await;
+        }
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("error")
+        );
+
+        let conns_cb = conns.clone();
+        let conn_cb = conn.clone();
+        let _guard = set_before_fail_hook(&conn, move || async move {
+            conns_cb.cx(WS, &conn_cb).unwrap().report(Health::Ok).await;
+        });
+
+        let report = cal.sync_connection(WS, &conn, true).await.unwrap();
+        assert!(report.skipped);
+        assert!(cal.last_source_error(&conn).is_none());
+        // observed[conn] must remain "error" until reconcile_live_connections lifts backoff!
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("error")
+        );
+
+        let live = cal.live_calendar_sources().unwrap();
+        cal.reconcile_live_connections(&live);
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert_eq!(cal.recovery_epoch(&conn), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_failure_does_not_swallow_concurrent_health_ok_recovery() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        cal.tick().await;
+        // Connection enters status="error" from transport health while calendar still has sync_state="ok".
+        for _ in 0..3 {
+            conns
+                .cx(WS, &conn)
+                .unwrap()
+                .report(Health::Failed("transport down".into()))
+                .await;
+        }
+        let live = cal.live_calendar_sources().unwrap();
+        cal.reconcile_live_connections(&live);
+        assert_eq!(
+            env.store()
+                .read(|r| Connections::new(r).source(WS, &conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "error"
+        );
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("error")
+        );
+
+        *state.chg_fail.lock().unwrap() = Some(SourceError::Transient("event fetch down".into()));
+        env.clock.advance(5 * 60_000);
+        let conns_cb = conns.clone();
+        let conn_cb = conn.clone();
+        let _guard = set_before_fail_hook(&conn, move || async move {
+            conns_cb.cx(WS, &conn_cb).unwrap().report(Health::Ok).await;
+        });
+
+        cal.tick().await;
+
+        assert!(cal.last_source_error(&conn).is_none());
+        let cals = env
+            .store()
+            .read(|r| CalendarRepo::new(r).of_connection(&conn))
+            .unwrap();
+        assert_eq!(cals[0].sync_state, "ok");
+        assert!(cals[0].sync_error.is_none());
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert_eq!(cal.recovery_epoch(&conn), 1);
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("ok")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_sync_updates_observed_without_spurious_reset() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, _conns, cal, state, conn) = race_harness(t0).await;
+
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Transient("down".into()));
+        for wait_ms in [0, 10 * 60_000, 20 * 60_000] {
+            env.clock.advance(wait_ms);
+            cal.tick().await;
+        }
+        assert_eq!(
+            env.store()
+                .read(|r| Connections::new(r).source(WS, &conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "error"
+        );
+
+        *state.cal_fail.lock().unwrap() = None;
+        env.clock.advance(40 * 60_000);
+        cal.tick().await;
+
+        assert_eq!(
+            lock(&cal.0.observed).get(&conn).map(|s| s.status.as_str()),
+            Some("ok")
+        );
+        assert_eq!(cal.recovery_epoch(&conn), 0);
+        let live = cal.live_calendar_sources().unwrap();
+        cal.reconcile_live_connections(&live);
+        assert_eq!(
+            cal.recovery_epoch(&conn),
+            0,
+            "clean self-healing sync must not trigger redundant recovery reset"
+        );
+    }
+
+    #[test]
+    fn insert_bounded_error_evicts_oldest_deterministically() {
+        use crate::profile::SourceErrorKind;
+
+        let mk = |at_ms| SourceSyncError {
+            kind: SourceErrorKind::Transient,
+            message: format!("err@{at_ms}"),
+            scope: None,
+            at_ms,
+        };
+        let mut map = HashMap::new();
+        insert_bounded_error(&mut map, "c2".into(), mk(200), 3);
+        insert_bounded_error(&mut map, "c1".into(), mk(100), 3);
+        insert_bounded_error(&mut map, "c3".into(), mk(300), 3);
+        insert_bounded_error(&mut map, "c4".into(), mk(50), 3);
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key("c1"), "oldest existing entry evicted");
+        assert!(map.contains_key("c4"), "newly inserted entry preserved");
+
+        let mut large = HashMap::new();
+        for i in 0..=MAX_LAST_ERRORS {
+            insert_bounded_error(
+                &mut large,
+                format!("conn_{i:03}"),
+                mk(i as i64),
+                MAX_LAST_ERRORS,
+            );
+        }
+        assert_eq!(large.len(), MAX_LAST_ERRORS);
+        assert!(!large.contains_key("conn_000"));
+        assert!(large.contains_key(&format!("conn_{MAX_LAST_ERRORS:03}")));
     }
 }
