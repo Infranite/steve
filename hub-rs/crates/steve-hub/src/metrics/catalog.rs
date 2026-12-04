@@ -365,7 +365,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_history_sync_messages_total",
         Count,
-        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate).",
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate, canonical_alias, dropped_unexpected_space).",
     ),
     MetricSpec::counter(
         "steve_channel_history_sync_total",
