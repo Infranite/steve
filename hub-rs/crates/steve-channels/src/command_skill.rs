@@ -10,7 +10,7 @@ use steve_modules::Tier;
 use crate::deliver::OutTarget;
 use crate::respond::Plan;
 use crate::rules::{ReplyStyle, Trigger};
-use crate::spaces::{self, Mode};
+use crate::spaces::{self, Mode, SpaceRow};
 use crate::{ChannelResult, Channels};
 
 enum CommandPlan {
@@ -21,7 +21,7 @@ enum CommandPlan {
 fn pending_command_match(
     r: &mut impl steve_store::Read,
     ws: &str,
-    space: &spaces::SpaceRow,
+    space: &SpaceRow,
     conn: &str,
     message_id: &str,
     from_owner: bool,
@@ -48,6 +48,48 @@ fn pending_command_match(
 }
 
 impl Channels {
+    /// Returns `true` when `inbound` is an unanswered, admitted trigger-word command in an active
+    /// DM on `conn` (used to restrict duplicate live member-sync recovery to pending `/a`
+    /// commands). Bare triggers return `false` so they never trigger member-sync recovery.
+    pub(crate) async fn has_pending_dm_command(
+        &self,
+        ws: &str,
+        conn: &str,
+        inbound: &crate::inbound::Inbound,
+    ) -> ChannelResult<bool> {
+        let (ws_owned, conn_owned, space_id, message_id, from_owner) = (
+            ws.to_string(),
+            conn.to_string(),
+            inbound.space_id.clone(),
+            inbound.message_id.clone(),
+            inbound.from_owner,
+        );
+        self.blocking(move |ch| {
+            ch.store().read(|r| {
+                let Some(space) =
+                    steve_store::channel_spaces::rows::get_in_workspace(r, &ws_owned, &space_id)?
+                else {
+                    return Ok(false);
+                };
+                if space.kind != "dm" {
+                    return Ok(false);
+                }
+                Ok(matches!(
+                    pending_command_match(
+                        r,
+                        &ws_owned,
+                        &space,
+                        &conn_owned,
+                        &message_id,
+                        from_owner,
+                    )?,
+                    Some(crate::arbiter::CommandMatch::Admitted(_))
+                ))
+            })
+        })
+        .await
+    }
+
     /// A trigger word received on your own account ([`crate::arbiter::classify_command`]): answered
     /// there, as you, by the conversation with the reply skill ([`turn`]). A bare trigger without
     /// an instruction (unless quote-replying to another message or carrying a content-bearing

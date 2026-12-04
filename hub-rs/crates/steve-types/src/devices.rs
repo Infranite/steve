@@ -597,14 +597,17 @@ pub struct LocalServiceLink {
     pub disk_floor: u64,
 }
 
-/// Typed PID and build version record written by `steve-node --local-node`
+/// Typed PID and build identity record written by `steve-node --local-node`
 /// (`<data>/node/service.pid`).
 ///
-/// Format: line 1 is the decimal PID (> 0), optional line 2 is the binary version.
+/// Format: line 1 is the decimal PID (> 0), optional line 2 is the binary version, and optional
+/// line 3 is the compiled-in Git commit SHA (only written/parsed when line 2 is non-empty so a
+/// commit is never mistaken for a version by older readers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalServicePid {
     pub pid: u32,
     pub version: Option<String>,
+    pub commit: Option<String>,
 }
 
 impl LocalServicePid {
@@ -618,15 +621,57 @@ impl LocalServicePid {
             .next()
             .map(|l| l.trim().to_owned())
             .filter(|v| !v.is_empty());
-        Some(Self { pid, version })
+        let commit = if version.is_some() {
+            lines
+                .next()
+                .map(|l| l.trim().to_owned())
+                .filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        Some(Self {
+            pid,
+            version,
+            commit,
+        })
     }
 
     pub fn format(&self) -> String {
-        match self.version.as_deref().filter(|v| !v.is_empty()) {
-            Some(version) => format!("{}\n{version}\n", self.pid),
-            None => format!("{}\n", self.pid),
+        match (
+            self.version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            self.commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty()),
+        ) {
+            (Some(version), Some(commit)) => format!("{}\n{version}\n{commit}\n", self.pid),
+            (Some(version), None) => format!("{}\n{version}\n", self.pid),
+            (None, _) => format!("{}\n", self.pid),
         }
     }
+}
+
+/// Whether an observed local Node build `(version, commit)` matches the target Hub build
+/// `(target_version, target_commit)`. Mirrors remote-Node `upgrade_build_matches`: when
+/// `target_commit` is absent or blank (a development build without compiled-in release identity),
+/// falls back to version-only matching; when `target_commit` is non-empty, an absent or blank
+/// observed `commit` (for example a legacy two-line `service.pid`) fails closed (`false`).
+pub fn local_build_matches(
+    version: Option<&str>,
+    commit: Option<&str>,
+    target_version: &str,
+    target_commit: Option<&str>,
+) -> bool {
+    if version != Some(target_version) {
+        return false;
+    }
+    let Some(target_commit) = target_commit.map(str::trim).filter(|c| !c.is_empty()) else {
+        return true;
+    };
+    commit.map(str::trim).filter(|c| !c.is_empty()) == Some(target_commit)
 }
 
 /// Status of the colocated local service Node while draining and waiting to replace an older build.
@@ -1648,20 +1693,91 @@ mod login_shell_path_tests {
         let pid_with_ver = LocalServicePid {
             pid: 4242,
             version: Some("0.14.0".into()),
+            commit: None,
         };
         assert_eq!(
             LocalServicePid::parse(&pid_with_ver.format()),
             Some(pid_with_ver)
+        );
+        let commit_a = "a".repeat(40);
+        let commit_b = "b".repeat(40);
+        let pid_with_commit = LocalServicePid {
+            pid: 4242,
+            version: Some("0.25.0".into()),
+            commit: Some(commit_a.clone()),
+        };
+        assert_eq!(
+            pid_with_commit.format(),
+            format!("4242\n0.25.0\n{commit_a}\n")
+        );
+        assert_eq!(
+            LocalServicePid::parse(&pid_with_commit.format()),
+            Some(pid_with_commit)
+        );
+        // Never write commit on line 2 when version is absent.
+        let pid_no_ver = LocalServicePid {
+            pid: 4242,
+            version: None,
+            commit: Some(commit_a.clone()),
+        };
+        assert_eq!(pid_no_ver.format(), "4242\n");
+        assert_eq!(
+            LocalServicePid::parse("4242\n\ncccccccc\n"),
+            Some(LocalServicePid {
+                pid: 4242,
+                version: None,
+                commit: None,
+            })
         );
         assert_eq!(
             LocalServicePid::parse("4242\n"),
             Some(LocalServicePid {
                 pid: 4242,
                 version: None,
+                commit: None,
             })
         );
         assert_eq!(LocalServicePid::parse("0\n0.14.0\n"), None);
         assert_eq!(LocalServicePid::parse(""), None);
+
+        assert!(local_build_matches(
+            Some("0.25.0"),
+            Some(&commit_a),
+            "0.25.0",
+            Some(&commit_a)
+        ));
+        assert!(!local_build_matches(
+            Some("0.25.0"),
+            Some(&commit_a),
+            "0.25.0",
+            Some(&commit_b)
+        ));
+        assert!(!local_build_matches(
+            Some("0.25.0"),
+            None,
+            "0.25.0",
+            Some(&commit_b)
+        ));
+        assert!(!local_build_matches(
+            Some("0.25.0"),
+            Some("   "),
+            "0.25.0",
+            Some(&commit_b)
+        ));
+        assert!(local_build_matches(
+            Some("0.25.0"),
+            Some(&commit_a),
+            "0.25.0",
+            None
+        ));
+        assert!(local_build_matches(
+            Some("0.25.0"),
+            None,
+            "0.25.0",
+            Some("")
+        ));
+        assert!(!local_build_matches(Some("0.24.0"), None, "0.25.0", None));
+        assert!(!local_build_matches(None, None, "0.25.0", None));
     }
 
     #[test]

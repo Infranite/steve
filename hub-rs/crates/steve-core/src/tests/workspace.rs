@@ -731,3 +731,121 @@ async fn hanging_reclaim_and_disk_report_stay_off_core_lock_time_out_and_reset_g
     assert!(hk.reclaim_calls.load(Ordering::SeqCst) >= 3);
     let _ = tokio::time::timeout(Duration::from_secs(2), third_task).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_inspect_requests_skip_sizes_and_reclaim_invalidates_disk_report_cache() {
+    use std::sync::{Arc, Mutex};
+
+    struct InspectRecorder {
+        inspect_reqs: Mutex<Vec<steve_node_api::DiskInspectRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl workspace::NodeHousekeeping for InspectRecorder {
+        async fn disk_inspect(
+            &self,
+            req: steve_node_api::DiskInspectRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
+            self.inspect_reqs.lock().unwrap().push(req);
+            Ok(steve_node_api::DiskInspectResponse {
+                free: Some(100 * workspace::GB),
+                total: Some(500 * workspace::GB),
+                git: Some("2.45".into()),
+                trash: 0,
+                entries: vec![steve_node_api::DiskEntryMeasure {
+                    item: String::new(),
+                    exists: false,
+                    bytes: 0,
+                    cache_bytes: 0,
+                    caches: vec![],
+                    in_use: None,
+                    branch_merged: Some(false),
+                    branch_head: Some("deadbeef".into()),
+                }],
+                scratch: vec![],
+                orphans: vec![],
+            })
+        }
+
+        async fn disk_reclaim(
+            &self,
+            _req: steve_node_api::DiskReclaimRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
+            Ok(steve_node_api::DiskReclaimResponse {
+                free_before: None,
+                free_after: None,
+                freed: vec![],
+                removed: vec![],
+                kept: vec![],
+                deleted_branches: vec![],
+                kept_branches: vec![],
+                branch_delete_failed: vec![],
+                absent_deleted_branches: vec![],
+                absent_branch_delete_failed: vec![],
+            })
+        }
+    }
+
+    let rec = Arc::new(InspectRecorder {
+        inspect_reqs: Mutex::new(Vec::new()),
+    });
+    let k_rec = Kit::with_housekeeping(rec.clone(), |_| {});
+
+    let branch = k_rec
+        .core
+        .inspect_branch_async("/tmp/repo", "steve/b")
+        .await;
+    assert_eq!(branch, Some((false, Some("deadbeef".into()))));
+
+    let _ = k_rec
+        .core
+        .inspect_worktrees_async(vec![steve_node_api::DiskInspectTarget {
+            item: "it_1".into(),
+            path: "/tmp/wt_1".into(),
+            repo: String::new(),
+            branch: String::new(),
+        }])
+        .await
+        .unwrap();
+
+    let _ = k_rec.core.disk_report_async().await.unwrap();
+
+    let reqs = rec.inspect_reqs.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    // 1. inspect_branch_async sets worktrees_root = "", skip_sizes = true, skip_orphans = true.
+    assert!(reqs[0].worktrees_root.is_empty());
+    assert!(reqs[0].skip_sizes && reqs[0].skip_orphans);
+    assert_eq!(reqs[0].entries[0].path, "");
+    // 2. inspect_worktrees_async (backfill) sets worktrees_root = "", skip_sizes = true, skip_orphans = true.
+    assert!(reqs[1].worktrees_root.is_empty());
+    assert!(reqs[1].skip_sizes && reqs[1].skip_orphans);
+    assert_eq!(reqs[1].entries[0].path, "/tmp/wt_1");
+    // 3. disk_report_async sends full inspect with worktrees_root populated and flags false.
+    assert!(!reqs[2].worktrees_root.is_empty());
+    assert!(!reqs[2].skip_sizes && !reqs[2].skip_orphans);
+
+    // Real Node testkit: warm disk_report -> reclaim_workspaces -> disk_report observes reclaim immediately.
+    let k = Kit::new();
+    let (r, p) = project(&k);
+    let (done, _, _) = item_with_caches(&k, &r, &p, "done");
+    let (open, _, _) = item_with_caches(&k, &r, &p, "run");
+
+    let rep1 = k.core.disk_report().unwrap();
+    let rep1_warm = k.core.disk_report().unwrap();
+    for rep in [&rep1, &rep1_warm] {
+        let d = rep.entries.iter().find(|e| e.item == done).unwrap();
+        let o = rep.entries.iter().find(|e| e.item == open).unwrap();
+        assert!(d.exists && d.cache_bytes >= 2 << 20);
+        assert!(o.exists && o.cache_bytes >= 2 << 20);
+    }
+
+    let reclaimed = k.core.reclaim_workspaces().unwrap();
+    assert!(freed_of(&reclaimed, &done) >= 2 << 20);
+    assert!(reclaimed.removed.contains(&done));
+
+    let rep2 = k.core.disk_report().unwrap();
+    let d2 = rep2.entries.iter().find(|e| e.item == done).unwrap();
+    let o2 = rep2.entries.iter().find(|e| e.item == open).unwrap();
+    assert!(!d2.exists && d2.bytes == 0 && d2.cache_bytes == 0 && d2.caches.is_empty());
+    assert!(o2.exists && o2.cache_bytes >= 2 << 20);
+}

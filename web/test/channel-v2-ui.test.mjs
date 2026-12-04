@@ -42,6 +42,7 @@ const contentBlocksMod = loadTs("../src/channels/content-blocks.tsx", {
   react: React,
   "react/jsx-runtime": jsxRuntime,
   "lucide-react": {
+    ChevronDownIcon: iconStub("chevron-down"),
     ExternalLinkIcon: iconStub("ext"),
     FileIcon: iconStub("file"),
     ForwardIcon: iconStub("forward"),
@@ -98,7 +99,7 @@ const messageBodyMod = loadTs("../src/channels/message-body.tsx", {
 
 const { isChannelLiveSpace, routeSpaceLiveEvent, EMPTY_SPACE_LIVE } = liveStateMod
 const { ContentBlocks } = contentBlocksMod
-const { ChannelMessageBody } = messageBodyMod
+const { ChannelMessageBody, isStandaloneCardMessage } = messageBodyMod
 
 test("space live event router isolates channel spaces from main chat and from each other", () => {
   assert.equal(isChannelLiveSpace(undefined), false)
@@ -522,4 +523,236 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   )
   assert.match(recalledLegacySys, /data-message-recalled/)
   assert.doesNotMatch(recalledLegacySys, /data-message-system-notice/)
+})
+
+test("isStandaloneCardMessage detects single-card messages across v2 and legacy shapes", () => {
+  const v2Card = {
+    type: "card",
+    card: { header: { title: "Alert", tone: "danger" }, body: [] },
+  }
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Alert",
+      status: "received",
+      purged: null,
+      content_v2: { blocks: [v2Card], plain_fallback: "Alert", provenance: { fidelity: { kind: "full" } } },
+    }),
+    true,
+  )
+  // Standalone v2 card whose inline image is bound to a rendered media attachment + synthetic legacy card entry.
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Alert",
+      status: "received",
+      purged: null,
+      content_v2: {
+        blocks: [
+          {
+            type: "card",
+            card: {
+              header: { title: "Chart Alert", tone: "info" },
+              body: [
+                {
+                  type: "attachment",
+                  attachment: { asset_id: "img_1", kind: "image", downloadable: true, is_voice_note: false },
+                },
+              ],
+            },
+          },
+        ],
+        plain_fallback: "Chart Alert",
+        provenance: { fidelity: { kind: "full" } },
+      },
+      attachments: [
+        { type: "image", name: "chart.png", url: "/api/chan-messages/m1/resources/0" },
+        { type: "card", actions: [] },
+      ],
+    }),
+    true,
+  )
+  // Extra unbound media renders outside the card -> must keep outer bubble frame.
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Alert",
+      status: "received",
+      purged: null,
+      content_v2: { blocks: [v2Card], plain_fallback: "Alert", provenance: { fidelity: { kind: "full" } } },
+      attachments: [{ type: "image", name: "extra.png", url: "/api/chan-messages/m2/resources/0" }],
+    }),
+    false,
+  )
+  // Multi-block content_v2 is not a standalone card.
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Alert",
+      status: "received",
+      purged: null,
+      content_v2: {
+        blocks: [v2Card, { type: "paragraph", inlines: [{ type: "text", text: "Trailing note" }] }],
+        plain_fallback: "Alert",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+    false,
+  )
+  // Recalled, purged, or system notice are never standalone card frames.
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Alert",
+      status: "recalled",
+      purged: null,
+      content_v2: { blocks: [v2Card], plain_fallback: "Alert", provenance: { fidelity: { kind: "full" } } },
+    }),
+    false,
+  )
+  assert.equal(
+    isStandaloneCardMessage({
+      text: null,
+      status: "received",
+      purged: 1000,
+      content_v2: { blocks: [v2Card], plain_fallback: "Alert", provenance: { fidelity: { kind: "full" } } },
+    }),
+    false,
+  )
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Alert",
+      status: "received",
+      purged: null,
+      kind: "system_notice",
+      content_v2: { blocks: [v2Card], plain_fallback: "Alert", provenance: { fidelity: { kind: "full" } } },
+    }),
+    false,
+  )
+  // Legacy card without extra rendered media vs with rendered media vs plain text.
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Legacy Card",
+      status: "received",
+      purged: null,
+      attachments: [{ type: "card", title: "Legacy" }],
+    }),
+    true,
+  )
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Legacy Card",
+      status: "received",
+      purged: null,
+      attachments: [
+        { type: "card", title: "Legacy" },
+        { type: "file", kind: "file", name: "doc.pdf" },
+      ],
+    }),
+    false,
+  )
+  assert.equal(
+    isStandaloneCardMessage({
+      text: "Plain message",
+      status: "received",
+      purged: null,
+    }),
+    false,
+  )
+})
+
+test("SemanticCardView renders structured tones, fields, actions, footer, and clean SummaryOnly state", () => {
+  const richHtml = renderToStaticMarkup(
+    React.createElement(ContentBlocks, {
+      app: "Feishu",
+      content: {
+        blocks: [
+          {
+            type: "card",
+            card: {
+              header: { title: "Prod Alert", subtitle: "us-east-1 · P1", tone: "danger" },
+              body: [
+                {
+                  type: "paragraph",
+                  inlines: [
+                    { type: "text", text: "Owner: " },
+                    {
+                      type: "mention",
+                      target: {
+                        kind: "user",
+                        principal: { id: "u_1", kind: "human", display_name: "Alice", is_external: false, cross_app_keys: [] },
+                        is_self: false,
+                      },
+                    },
+                  ],
+                },
+                { type: "divider" },
+                { type: "list", ordered: false, start: 1, items: [[{ type: "paragraph", inlines: [{ type: "text", text: "Latency > 2s" }] }]] },
+                { type: "block_quote", blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Auto failover active" }] }] },
+                { type: "code_block", language: "bash", code: "kubectl get pods" },
+              ],
+              fields: [
+                { label: "Service", value: "api-gw", short: true },
+                { label: "Region", value: "us-east-1", short: false },
+              ],
+              actions: [
+                { kind: "link", label: "Runbook", url: "https://ops.example.invalid/rb" },
+                { kind: "button", action_id: "ack", label: "Acknowledge", style: "primary", disabled: false },
+                { kind: "button", action_id: "mute", label: "Mute", style: "danger", disabled: true },
+                { kind: "select", action_id: "pick", placeholder: "Assign to", options: [{ value: "a", label: "Alice" }] },
+              ],
+              footer: [{ type: "text", text: "Updated 22:40" }],
+            },
+          },
+        ],
+        plain_fallback: "Prod Alert",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+  )
+  assert.match(richHtml, /data-v2-card-tone="danger"/)
+  assert.match(richHtml, /Prod Alert/)
+  assert.match(richHtml, /us-east-1 · P1/)
+  assert.match(richHtml, /@Alice/)
+  assert.match(richHtml, /<hr/)
+  assert.match(richHtml, /kubectl get pods/)
+  assert.match(richHtml, /data-v2-card-fields/)
+  assert.match(richHtml, /sm:col-span-2/)
+  assert.match(richHtml, /data-v2-action-style="primary"/)
+  assert.match(richHtml, /data-v2-action-style="danger"/)
+  assert.match(richHtml, /data-icon="chevron-down"/)
+  assert.match(richHtml, /data-v2-card-footer/)
+  assert.match(richHtml, /Updated 22:40/)
+  assert.doesNotMatch(richHtml, /data-v2-card-summary-only/)
+
+  const summaryHtml = renderToStaticMarkup(
+    React.createElement(ContentBlocks, {
+      app: "Feishu",
+      content: {
+        blocks: [{ type: "card", card: { header: { title: "SpaceX 告警事件降级提醒", tone: "neutral" } } }],
+        plain_fallback: "SpaceX 告警事件降级提醒",
+        provenance: { fidelity: { kind: "summary_only" }, native_url: "https://applink.example.invalid/msg/1" },
+      },
+    }),
+  )
+  assert.match(summaryHtml, /SpaceX 告警事件降级提醒/)
+  assert.match(summaryHtml, /data-v2-card-summary-only/)
+  assert.match(summaryHtml, /channels:card\.noContent/)
+  assert.match(summaryHtml, /href="https:\/\/applink\.example\.invalid\/msg\/1"/)
+  assert.doesNotMatch(summaryHtml, /请升级/)
+
+  const headerOnlyFullHtml = renderToStaticMarkup(
+    React.createElement(ContentBlocks, {
+      app: "Feishu",
+      content: {
+        blocks: [{ type: "card", card: { header: { title: "Compact Header Card", tone: "info" } } }],
+        plain_fallback: "Compact Header Card",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+  )
+  assert.match(headerOnlyFullHtml, /Compact Header Card/)
+  assert.doesNotMatch(headerOnlyFullHtml, /data-v2-card-summary-only/)
+})
+
+test("ImRow uses single card frame without outer bubble chrome for standalone cards", () => {
+  const imSrc = readFileSync(new URL("../src/channels/im.tsx", import.meta.url), "utf8")
+  assert.match(imSrc, /isStandaloneCardMessage\(r\)/)
+  assert.match(imSrc, /data-im-card-frame/)
+  assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*cn\("rounded-2xl px-3\.5 py-2"/)
 })
