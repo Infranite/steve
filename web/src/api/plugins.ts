@@ -23,6 +23,7 @@ export type PluginCompanionInfo = {
 }
 export type PluginCapabilityRisk = "read" | "write" | "act_as_user"
 export type PluginCapability = { id: string; risk: PluginCapabilityRisk; label?: PluginText }
+export type PluginUnsupportedReason = "kind" | "protocol_retired" | "protocol_newer" | "min_hub"
 export type PluginVersionSummary = {
   version: string
   released_at?: number | null
@@ -30,6 +31,7 @@ export type PluginVersionSummary = {
   min_hub?: string | null
   changelog?: PluginText | null
   compatible: boolean
+  unsupported?: PluginUnsupportedReason | null
   available: boolean
   has_companion?: boolean
 }
@@ -40,8 +42,8 @@ export type Plugin = {
   homepage: string | null; config: PluginConfigField[]
   /** false: installed, and the library no longer lists it */
   listed: boolean
-  /** this Hub cannot run any listed version: unknown kind, incompatible protocol, or newer min_hub */
-  unsupported: "kind" | "protocol" | "min_hub" | null
+  /** this Hub cannot run any listed version: unknown kind, retired/newer protocol, or newer min_hub */
+  unsupported: PluginUnsupportedReason | null
   /** the library has a build for the Hub's machine (or one for any machine) */
   available: boolean
   installed: {

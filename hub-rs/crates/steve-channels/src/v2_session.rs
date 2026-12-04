@@ -1134,7 +1134,9 @@ async fn run_subscription_loop(
             let mut recoverable_failed = false;
             for env in batch.events {
                 let event_id = env.event_id.as_str().to_owned();
-                match inbound_v2::handle_envelope(ch, ws, bound, env).await {
+                match inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, cfg.call_timeout)
+                    .await
+                {
                     Ok(InboundV2Outcome::StreamGapRequested(gap)) => {
                         clear_connection_membership_verified(ch, connection_id);
                         let _ = backfill_gap_cancellable(
@@ -1393,7 +1395,9 @@ pub async fn backfill_gap_cancellable(
                 };
                 if let Ok(InboundV2Outcome::StoredMessage {
                     duplicate: false, ..
-                }) = inbound_v2::handle_envelope(ch, ws, bound, env).await
+                }) =
+                    inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, cfg.call_timeout)
+                        .await
                 {
                     total_recovered += 1;
                 }

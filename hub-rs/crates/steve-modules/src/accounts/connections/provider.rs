@@ -196,10 +196,6 @@ pub fn fields_shown<P: ConnectionProvider + ?Sized>(p: &P) -> Option<Vec<FieldOu
 pub enum Owner {
     /// The connecting user's “我” (OAuth user tokens, PATs, mailboxes).
     Me,
-    /// The workspace's own organization (app bots, GitHub Apps).
-    SelfOrg,
-    /// A team party.
-    Team(String),
     /// A bot party of its own, named after the account (an app bot is not a person).
     /// Its 负责人 is the person the provider names ([`AccountInfo::steward_hint`], source `sync`),
     /// else the connecting user (source `connect`).
@@ -673,6 +669,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         None
     }
 
+    /// Structured tenant or installation target name owned by this connection itself
+    /// (for example, a GitHub App installation's `account_login`), never inherited from
+    /// another platform's organization party. Default: none.
+    fn integration_tenant(&self, config: &Value) -> Option<String> {
+        let _ = config;
+        None
+    }
+
     /// What a check you asked for (`POST /connections/:id/test`) learned besides health: a patch
     /// merged into `config` (Feishu: the permission check again, after you enabled scopes in the
     /// console). Default: nothing.
@@ -766,6 +770,15 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// [`Self::reauth_question`], and a new authorization stores the current one. Default: 1.
     fn config_version(&self) -> u32 {
         1
+    }
+
+    /// `connections.config` keys that determine this provider's transport endpoint.
+    ///
+    /// On reconnect, these keys are replaced wholesale from the newly verified `config` rather
+    /// than inherited from the previous row, so any key absent or `null` in the new `config` is
+    /// removed. Other keys keep additive merge behaviour. Default: `&[]`.
+    fn transport_config_keys(&self) -> &[&'static str] {
+        &[]
     }
 
     /// Describes before disconnect whether this provider can revoke upstream credentials
