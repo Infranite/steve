@@ -257,8 +257,8 @@ pub struct OutContent {
     /// Idempotency key (the outbound `cm_…`): a retry does not send twice.
     pub uuid: Option<String>,
     /// People to @ at the start, as the provider's per-connection ids (found with
-    /// `steve_store::accounts::connection_mention_handle`). C6 passes the person replied to in a
-    /// group; empty in DMs.
+    /// `steve_store::accounts::connection_mention_handle`). C6 passes the peer replied to in a
+    /// group (both `Mode::Bot` and `Mode::Own` skip self); empty in DMs and self notes.
     pub at: Vec<String>,
     /// The space's provider id when known (for a reply: the space of the replied-to message). It
     /// keys the per-space send rate; without it only the per-connection rate applies.

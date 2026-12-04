@@ -866,6 +866,75 @@ async fn a_withdrawn_grant_fails_the_send_and_asks_for_reauth() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn act_as_user_renders_structured_at_mentions_and_keeps_plain_without_at() {
+    let h = setup().await;
+    let bot = connect_bot(&h).await;
+    let (_, ucon) = authorize_me(&h, &bot).await;
+    let cx = user_cx(&h, &ucon);
+    let user: &dyn ActAsUser = h.user.as_ref();
+
+    let incoming = h
+        .user
+        .send_as_user(&cx, ids::GROUP_CHAT, &UserMessage::text("/a 看下"))
+        .await
+        .expect("seed target");
+    let to_reply = ActTarget::Reply {
+        to: MessageRef::platform(ids::GROUP_CHAT, &incoming.message_id),
+        in_thread: false,
+    };
+
+    let mut with_at = OutContent::text("[AI] 好的，我看一下");
+    with_at.at = vec![ids::ALICE.open_id.to_string()];
+    let sent_at_res = user
+        .send(&cx, &to_reply, &with_at, &SendKey("cm_at_1".into()))
+        .await
+        .expect("send reply with @");
+    let sent_at = h.fake.sent().pop().expect("sent reply");
+    assert_eq!(
+        sent_at.reply_to.as_deref(),
+        Some(incoming.message_id.as_str())
+    );
+    assert_eq!(
+        sent_at.text().as_deref(),
+        Some(
+            format!(
+                "<at user_id=\"{}\"></at> [AI] 好的，我看一下",
+                ids::ALICE.open_id
+            )
+            .as_str()
+        )
+    );
+    let stored_at_id = sent_at_res.ext_id.expect("at message id");
+    h.fake.world(|w| {
+        let m = w
+            .messages
+            .iter()
+            .find(|m| m.message_id == stored_at_id)
+            .expect("stored message with mention");
+        assert_eq!(m.mentions.len(), 1);
+        assert_eq!(m.mentions[0].id, ids::ALICE.open_id);
+        assert_eq!(m.mentions[0].key, "@_user_1");
+    });
+
+    let plain = OutContent::text("[AI] 不带 @");
+    let sent_plain_res = user
+        .send(&cx, &to_reply, &plain, &SendKey("cm_plain_1".into()))
+        .await
+        .expect("send plain reply");
+    let sent_plain = h.fake.sent().pop().expect("sent plain");
+    assert_eq!(sent_plain.text().as_deref(), Some("[AI] 不带 @"));
+    let stored_plain_id = sent_plain_res.ext_id.expect("plain message id");
+    h.fake.world(|w| {
+        let m = w
+            .messages
+            .iter()
+            .find(|m| m.message_id == stored_plain_id)
+            .expect("stored plain message");
+        assert!(m.mentions.is_empty());
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The guard.
 
