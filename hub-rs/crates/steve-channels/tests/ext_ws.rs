@@ -2376,7 +2376,7 @@ async fn ext_ws_send_message_places_mentions_by_mode_and_space_kind() {
             if matches!(inlines.first(), Some(InlineNode::Mention { .. }))
     ));
 
-    // 2) DelegatedUser self handle moves mention to FooterRecipient with `发送给 ` and no `由 Steve 代发`.
+    // 2) DelegatedUser self handle is suppressed completely (neither inline prefix nor footer).
     let mut self_content = OutContent::text("[AI] 收到");
     self_content.at = vec![format!("fake-realm-1:id:{DEFAULT_OWNER_ID}")];
     ActAsUser::send(
@@ -2398,23 +2398,19 @@ async fn ext_ws_send_message_places_mentions_by_mode_and_space_kind() {
     );
     let (para, footer) = extract_block_mentions(&req.content.blocks);
     assert!(
-        para.is_empty(),
-        "self mention must not be prefixed: {para:?}"
+        para.is_empty() && footer.is_empty(),
+        "DelegatedUser self mention must be suppressed everywhere: para={para:?} footer={footer:?}"
     );
-    assert_eq!(
-        footer,
-        vec![ExtractedMention {
-            id: DEFAULT_OWNER_ID.into(),
-            display_name: Some("Owner".into()),
-            is_self: true,
-        }]
+    assert!(
+        !req.content
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Footer { .. })),
+        "DelegatedUser self reply must not emit a footer: {:?}",
+        req.content.blocks
     );
-    assert!(matches!(
-        req.content.blocks.last(),
-        Some(ContentBlock::Footer { inlines })
-            if inlines.iter().any(|n| matches!(n, InlineNode::Text { text } if text.contains("发送给")))
-    ));
     assert!(req.content.plain_fallback.contains("[AI] 收到"));
+    assert!(!req.content.plain_fallback.contains("发送给"));
     assert!(!req.content.plain_fallback.contains("由 Steve 代发"));
 
     // 3) Unresolved sender display name leaves `display_name: None`.
@@ -2986,7 +2982,7 @@ async fn ext_ws_outbox_scopes_mentions_to_realm_id_prefix_and_fails_closed_witho
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ext_ws_e2e_command_reply_mentions_peer_inline_and_owner_in_footer() {
+async fn ext_ws_e2e_command_reply_mentions_peer_inline_and_omits_owner_self() {
     let h = OutboxTestEnv::with_stub(None);
     let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
@@ -3029,7 +3025,7 @@ async fn ext_ws_e2e_command_reply_mentions_peer_inline_and_owner_in_footer() {
     )
     .expect("set /a trigger");
 
-    // 1) Owner sends `/a` in group -> reply quotes owner message and puts @Owner in FooterRecipient.
+    // 1) Owner sends `/a` in group -> reply quotes owner message and omits @Owner everywhere.
     let owner_loc = fake.inject_message(
         RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
         PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
@@ -3055,18 +3051,20 @@ async fn ext_ws_e2e_command_reply_mentions_peer_inline_and_owner_in_footer() {
     );
     let (para, footer) = extract_block_mentions(&owner_req.content.blocks);
     assert!(
-        para.is_empty(),
-        "owner /a reply must not prefix self: {para:?}"
+        para.is_empty() && footer.is_empty(),
+        "owner /a reply must emit no self mention anywhere: para={para:?} footer={footer:?}"
     );
-    assert_eq!(
-        footer,
-        vec![ExtractedMention {
-            id: DEFAULT_OWNER_ID.into(),
-            display_name: Some("Owner".into()),
-            is_self: true,
-        }]
+    assert!(
+        !owner_req
+            .content
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Footer { .. })),
+        "owner /a reply must not emit a footer: {:?}",
+        owner_req.content.blocks
     );
     assert!(owner_req.content.plain_fallback.contains("[AI] "));
+    assert!(!owner_req.content.plain_fallback.contains("发送给"));
     assert!(!owner_req.content.plain_fallback.contains("由 Steve 代发"));
 
     // 2) Peer sends `/a` in group -> reply quotes peer message and puts @Ada in InlinePrefix.

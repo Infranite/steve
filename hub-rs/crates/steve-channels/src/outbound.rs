@@ -1914,8 +1914,8 @@ fn prepare_send(ch: &Channels, row: &OutRow) -> ChannelResult<PreparedSend> {
             Some(t) => t.reply == crate::rules::ReplyStyle::Thread && kind != SpaceKind::Dm,
             None => crate::syntax::reply_in_thread(&adapter, kind, row.thread_key.as_deref()),
         };
-        // @ the person replied to in a group (both Bot and Mode::Own accounts).
-        let at = resolve_reply_mention_handle(ch, r, row, &space, &account, mode, &adapter, kind)?
+        // @ the peer replied to in a group (both Bot and Mode::Own accounts; never @-mention self).
+        let at = resolve_reply_mention_handle(ch, r, row, &space, &account, &adapter, kind)?
             .into_iter()
             .collect();
         Ok(PreparedSend {
@@ -1929,16 +1929,15 @@ fn prepare_send(ch: &Channels, row: &OutRow) -> ChannelResult<PreparedSend> {
     })
 }
 
-/// Resolves the connection-scoped handle for `@`-mentioning the replied-to sender in group spaces.
-/// Bot accounts never mention themselves; `Mode::Own` keeps self handles so `channel.v2` can place
-/// them in the structured recipient footer (`发送给 @Owner`) instead of self-prefixing.
+/// Resolves the connection-scoped handle for `@`-mentioning a peer sender in group spaces.
+/// Neither `Mode::Bot` nor `Mode::Own` mentions itself: returns `Ok(None)` immediately when
+/// `sender == account` before resolving ext_ws realms or looking up connection handles.
 fn resolve_reply_mention_handle(
     ch: &Channels,
     r: &mut impl steve_store::Read,
     row: &OutRow,
     space: &SpaceRow,
     account: &str,
-    mode: Mode,
     adapter: &str,
     kind: SpaceKind,
 ) -> ChannelResult<Option<String>> {
@@ -1961,7 +1960,7 @@ fn resolve_reply_mention_handle(
     let Some(sender) = sender else {
         return Ok(None);
     };
-    if mode == Mode::Bot && sender == account {
+    if sender == account {
         return Ok(None);
     }
     let prefix: Option<String> = if adapter == crate::adapters::ext_ws::ADAPTER

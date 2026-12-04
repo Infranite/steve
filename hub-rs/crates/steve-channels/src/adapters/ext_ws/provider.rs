@@ -621,16 +621,15 @@ fn principal_kind_from_account(raw: &str) -> PrincipalKind {
     }
 }
 
-/// Resolves a mention target into a [`PrincipalRef`] whose `display_name` is either a real
+/// Resolves a peer mention target into a [`PrincipalRef`] whose `display_name` is either a real
 /// human-readable name or `None` (never an empty string or raw `realm:id:...` handle).
 fn resolve_mention_principal(
     store: &steve_store::Store,
     ws: &str,
-    hello: &ChannelHello,
+    realm: &str,
     raw_handle: &str,
     id: PrincipalId,
 ) -> PrincipalRef {
-    let realm = hello.realm.as_str();
     let qualified = format!("{realm}:id:{}", id.as_str());
     let clean_name = |raw: &str| -> Option<String> {
         let trimmed = raw.trim();
@@ -640,50 +639,33 @@ fn resolve_mention_principal(
             && trimmed != qualified)
             .then(|| trimmed.to_owned())
     };
-    let is_self = id == hello.self_principal.id;
-    let mut kind = if is_self {
-        hello.self_principal.kind
-    } else {
-        PrincipalKind::Human
-    };
-    let mut resolved_name = if is_self {
-        hello
-            .self_principal
-            .display_name
-            .as_deref()
-            .and_then(clean_name)
-    } else {
-        None
-    };
+    let mut kind = PrincipalKind::Human;
+    let mut resolved_name = None;
 
-    if resolved_name.is_none()
-        && let Ok(Some((acc_kind, name))) = store.read(|r| -> steve_store::Result<_> {
-            let acc_id = match steve_store::accounts::by_any_handle(r, ws, raw_handle)? {
-                Some(found) => Some(found),
-                None if raw_handle != qualified => {
-                    steve_store::accounts::by_any_handle(r, ws, &qualified)?
-                }
-                None => None,
-            };
-            let Some(acc_id) = acc_id else {
-                return Ok(None);
-            };
-            let Some(acc) = steve_store::Accounts(r).get(&acc_id)? else {
-                return Ok(None);
-            };
-            let name = clean_name(&acc.display_name)
-                .or_else(|| clean_name(&acc.handle_display))
-                .or_else(|| {
-                    steve_store::parties::names(r, &[acc.party_id.as_str()])
-                        .ok()
-                        .and_then(|rows| rows.into_iter().next().and_then(|(_, n)| clean_name(&n)))
-                });
-            Ok(Some((acc.kind, name)))
-        })
-    {
-        if !is_self {
-            kind = principal_kind_from_account(&acc_kind);
-        }
+    if let Ok(Some((acc_kind, name))) = store.read(|r| -> steve_store::Result<_> {
+        let acc_id = match steve_store::accounts::by_any_handle(r, ws, raw_handle)? {
+            Some(found) => Some(found),
+            None if raw_handle != qualified => {
+                steve_store::accounts::by_any_handle(r, ws, &qualified)?
+            }
+            None => None,
+        };
+        let Some(acc_id) = acc_id else {
+            return Ok(None);
+        };
+        let Some(acc) = steve_store::Accounts(r).get(&acc_id)? else {
+            return Ok(None);
+        };
+        let name = clean_name(&acc.display_name)
+            .or_else(|| clean_name(&acc.handle_display))
+            .or_else(|| {
+                steve_store::parties::names(r, &[acc.party_id.as_str()])
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next().and_then(|(_, n)| clean_name(&n)))
+            });
+        Ok(Some((acc.kind, name)))
+    }) {
+        kind = principal_kind_from_account(&acc_kind);
         resolved_name = name;
     }
 
@@ -1478,43 +1460,36 @@ impl ExtWs {
         });
 
         let mut resolved_mentions: Vec<PrincipalRef> = Vec::with_capacity(content.at.len());
-        for raw_handle in &content.at {
-            let Some(id) = strip_realm_principal(&realm, raw_handle) else {
-                continue;
-            };
-            if resolved_mentions.iter().any(|p| p.id == id) {
-                continue;
-            }
-            resolved_mentions.push(resolve_mention_principal(
-                store,
-                cx.ws(),
-                &hello,
-                raw_handle,
-                id,
-            ));
-        }
-        let mut mention_iter = resolved_mentions.into_iter();
-        let requester = mention_iter.next();
-        let extra_mentions: Vec<PrincipalRef> = if matches!(
+        if !matches!(
             resolved_space_kind,
             V2SpaceKind::Direct | V2SpaceKind::SelfNote
         ) {
-            Vec::new()
-        } else {
-            mention_iter
-                .filter(|p| {
-                    !(hello.account_mode == AccountMode::Bot && p.id == hello.self_principal.id)
-                })
-                .collect()
-        };
+            for raw_handle in &content.at {
+                let Some(id) = strip_realm_principal(&realm, raw_handle) else {
+                    continue;
+                };
+                if id == hello.self_principal.id || resolved_mentions.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                resolved_mentions.push(resolve_mention_principal(
+                    store,
+                    cx.ws(),
+                    &realm,
+                    raw_handle,
+                    id,
+                ));
+            }
+        }
+        let mut mention_iter = resolved_mentions.into_iter();
+        let requester = mention_iter.next();
+        let extra_mentions: Vec<PrincipalRef> = mention_iter.collect();
 
         let body = if extra_mentions.is_empty() {
             OutboundBody::Markdown(content.text.clone())
         } else {
             let mut prefix: Vec<InlineNode> = Vec::with_capacity(extra_mentions.len() * 2);
             for p in extra_mentions {
-                let is_self = p.id == hello.self_principal.id;
-                prefix.push(InlineNode::mention_user(p, is_self));
+                prefix.push(InlineNode::mention_user(p, false));
                 prefix.push(InlineNode::Text {
                     text: " ".to_owned(),
                 });

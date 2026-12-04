@@ -67,10 +67,8 @@ impl OutboundAttribution {
 pub enum MentionPlacement {
     /// Prepend `@requester ` at the start of the first chunk (group reply to another person).
     InlinePrefix,
-    /// Include `@requester` inside the structured footer (`发送给 @requester`), e.g. owner's own
-    /// `/bot` trigger in a group on their delegated account.
-    FooterRecipient,
-    /// Do not inject an automatic `@mention` (e.g. 1:1 DM or SelfNote or no requester).
+    /// Do not inject an automatic `@mention` (self-replies for both `Bot` and `DelegatedUser`,
+    /// 1:1 DM, SelfNote, or no requester).
     None,
 }
 
@@ -121,7 +119,7 @@ pub struct OutboundPlan {
 
 /// Determines `@提问人` placement for both `Bot` and `DelegatedUser` (`Mode::Own`) accounts.
 pub fn resolve_mention_placement(
-    mode: AccountMode,
+    _mode: AccountMode,
     space_kind: SpaceKind,
     self_principal_id: &PrincipalId,
     requester: Option<&PrincipalRef>,
@@ -133,14 +131,11 @@ pub fn resolve_mention_placement(
         return MentionPlacement::None;
     }
     if req.id != *self_principal_id {
-        // In group/topic spaces, replying to another person ALWAYS @mentions them — including
+        // In group/topic spaces, replying to another person @mentions them inline — including
         // DelegatedUser (`Mode::Own`), fixing the legacy Bot-only restriction.
         MentionPlacement::InlinePrefix
-    } else if mode == AccountMode::DelegatedUser {
-        // Owner triggered `/bot` on their own delegated account in a group: show recipient
-        // cleanly inside the structured footer (`发送给 @Owner`) instead of self-prefixing.
-        MentionPlacement::FooterRecipient
     } else {
+        // Never @-mention when the replied-to sender IS the replying account (Bot and Own alike).
         MentionPlacement::None
     }
 }
@@ -261,24 +256,19 @@ pub fn plan_outbound(intent: &OutboundIntent, hello: &ChannelHello) -> OutboundP
         intent.requester.as_ref(),
     );
 
-    let mut attribution = intent.attribution.clone();
-    if mention_placement == MentionPlacement::FooterRecipient
-        && attribution.recipient.is_none()
-        && let Some(req) = &intent.requester
-    {
-        attribution.recipient = Some(req.clone());
-    }
-
     let lead_mention = match mention_placement {
-        MentionPlacement::InlinePrefix => intent.requester.as_ref().map(|req| {
-            let is_self = req.id == hello.self_principal.id;
-            InlineNode::mention_user(req.clone(), is_self)
-        }),
-        MentionPlacement::FooterRecipient | MentionPlacement::None => None,
+        MentionPlacement::InlinePrefix => intent
+            .requester
+            .as_ref()
+            .map(|req| InlineNode::mention_user(req.clone(), false)),
+        MentionPlacement::None => None,
     };
 
-    let footer_inlines =
-        build_footer_inlines(hello.account_mode, &hello.self_principal.id, &attribution);
+    let footer_inlines = build_footer_inlines(
+        hello.account_mode,
+        &hello.self_principal.id,
+        &intent.attribution,
+    );
 
     let rich_spec = caps.rich_text.spec();
     let card_spec = match &caps.cards {
@@ -1048,7 +1038,7 @@ mod tests {
                     &self_id,
                     Some(&self_ref),
                 ),
-                MentionPlacement::FooterRecipient
+                MentionPlacement::None
             );
             assert_eq!(
                 resolve_mention_placement(AccountMode::DelegatedUser, group_kind, &self_id, None),
@@ -1088,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn delegated_self_footer_recipient_carries_structured_self_mention_without_ai_signature() {
+    fn delegated_self_reply_omits_mention_and_footer() {
         let hello = test_hello(AccountMode::DelegatedUser, "u_owner");
         let plan = plan_outbound(
             &OutboundIntent {
@@ -1106,12 +1096,20 @@ mod tests {
             },
             &hello,
         );
-        assert_eq!(plan.mention_placement, MentionPlacement::FooterRecipient);
+        assert_eq!(plan.mention_placement, MentionPlacement::None);
         assert_eq!(plan.chunks.len(), 1);
         let chunk = &plan.chunks[0];
-        assert!(chunk.mentions_self());
+        assert!(!chunk.mentions_self());
+        assert!(
+            !chunk
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Footer { .. })),
+            "delegated self reply must not emit a footer: {:?}",
+            chunk.blocks
+        );
         assert!(chunk.plain_fallback.contains("[AI] 收到"));
-        assert!(chunk.plain_fallback.contains("发送给 @Owner"));
+        assert!(!chunk.plain_fallback.contains("发送给"));
         assert!(!chunk.plain_fallback.contains(DEFAULT_AI_SIGNATURE));
     }
 }

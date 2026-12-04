@@ -6779,7 +6779,7 @@ fn set_message_state(h: &H, id: &str, status: &str, sent: Option<i64>, created: 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mode_own_group_replies_mention_peer_and_self_sender_while_dm_omits_at() {
+async fn mode_own_group_replies_mention_peer_and_omit_self_and_dm() {
     let u = Arc::new(AsUser::default());
     let h = setup_with(Some(u.clone())).await;
     checks_pass(&h);
@@ -6806,7 +6806,7 @@ async fn mode_own_group_replies_mention_peer_and_self_sender_while_dm_omits_at()
         "Mode::Own group reply must populate content.at with peer handle"
     );
 
-    // 2) Mode::Own group `/a` quoted trigger reply to owner self (`"upx"`) carries `content.at = ["upx"]`.
+    // 2) Mode::Own group `/a` quoted trigger reply to owner self (`"upx"`) omits `@`-mention.
     push(
         &h,
         &me,
@@ -6829,14 +6829,13 @@ async fn mode_own_group_replies_mention_peer_and_self_sender_while_dm_omits_at()
     assert!(matches!(r.by, By::Trigger { .. }), "{r:?}");
     assert_eq!(u.2.lock().unwrap().len(), 2);
     assert_eq!(u.0.lock().unwrap().last().unwrap().0, "at-self-1");
-    assert_eq!(
-        u.2.lock().unwrap().last(),
-        Some(&vec!["upx".to_string()]),
-        "Mode::Own `/a` quoted reply to owner self must populate content.at"
+    assert!(
+        u.2.lock().unwrap().last().unwrap().is_empty(),
+        "Mode::Own `/a` quoted reply to owner self must omit content.at: {:?}",
+        u.2.lock().unwrap().last()
     );
 
-    // 3) Mode::Own group `/a` trigger reply with `reply: "message"` (no provider `reply_to`, only `chan_reply_sources`)
-    //    must still resolve sender from `chan_reply_sources` + same-space source message.
+    // 3) Mode::Own group `/a` trigger reply with `reply: "message"` to owner self (`"upx"`) omits `@`-mention.
     triggers(
         &h,
         json!({"on": true, "words": ["/a"], "where": ["*"], "who": ["me"], "reply": "message", "mark": true}),
@@ -6853,10 +6852,38 @@ async fn mode_own_group_replies_mention_peer_and_self_sender_while_dm_omits_at()
     assert!(matches!(r.by, By::Trigger { .. }), "{r:?}");
     assert_eq!(u.2.lock().unwrap().len(), 3);
     assert_eq!(u.0.lock().unwrap().last().unwrap().0, "C_OPS");
+    assert!(
+        u.2.lock().unwrap().last().unwrap().is_empty(),
+        "Mode::Own ReplyStyle::Message reply to owner self must omit content.at: {:?}",
+        u.2.lock().unwrap().last()
+    );
+
+    // 3b) Mode::Own group `/a` trigger reply with `reply: "message"` (no provider `reply_to`, only `chan_reply_sources`)
+    //     to a peer (`"ulilei"`) must still resolve peer handle via `chan_reply_sources` + same-space source message.
+    triggers(
+        &h,
+        json!({"on": true, "words": ["/a"], "where": ["*"], "who": ["*"], "reply": "message", "mark": true}),
+    );
+    h.env.gateway.script(
+        "你是一道隐私关卡",
+        r#"{"verdict": "safe", "why": "正常询问"}"#,
+    );
+    h.env.gateway.script(H_SAFETY, REPLY);
+    let r = push(
+        &h,
+        &me,
+        msg("C_OPS", "at-peer-msg", "ulilei", "/a 帮看下状态", false),
+    )
+    .await
+    .response
+    .unwrap();
+    assert!(matches!(r.by, By::Trigger { .. }), "{r:?}");
+    assert_eq!(u.2.lock().unwrap().len(), 4);
+    assert_eq!(u.0.lock().unwrap().last().unwrap().0, "C_OPS");
     assert_eq!(
         u.2.lock().unwrap().last(),
-        Some(&vec!["upx".to_string()]),
-        "ReplyStyle::Message trigger reply without reply_to must resolve sender via chan_reply_sources"
+        Some(&vec!["ulilei".to_string()]),
+        "ReplyStyle::Message trigger reply to peer without reply_to must resolve sender via chan_reply_sources"
     );
 
     // 4) Mode::Own DM omits `content.at`.
@@ -6876,7 +6903,7 @@ async fn mode_own_group_replies_mention_peer_and_self_sender_while_dm_omits_at()
         msg("D_LI", "at-dm-1", "ulilei", "/a 帮我看下", false),
     )
     .await;
-    assert_eq!(u.2.lock().unwrap().len(), 4);
+    assert_eq!(u.2.lock().unwrap().len(), 5);
     assert_eq!(u.0.lock().unwrap().last().unwrap().0, "D_LI");
     assert!(
         u.2.lock().unwrap().last().unwrap().is_empty(),
