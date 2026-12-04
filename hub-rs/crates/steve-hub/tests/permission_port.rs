@@ -77,6 +77,10 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
         "steve_nodes_list",
         "steve_im_thread",
         "steve_im_media",
+        "steve_calendar_agenda",
+        "steve_calendar_search",
+        "steve_calendar_get",
+        "steve_calendar_find_time",
     ];
     let research_const_block = research_prod
         .split("const RESEARCH_READ_ONLY_STEVE_TOOLS: &[&str] = &[")
@@ -89,7 +93,12 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
         parsed_research_tools, expected_research_tools,
         "RESEARCH_READ_ONLY_STEVE_TOOLS must stay strictly limited to Steve's read-only research tools"
     );
-    // Verify every entry matches Hub's read-only research / IM catalogs and never includes write tools.
+    let calendar_tool_names: Vec<String> = steve_calendar::tools::tools()
+        .into_iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(calendar_tool_names, steve_calendar::tools::READ_ONLY);
+    // Verify every entry matches Hub's read-only research / IM / calendar catalogs and never includes write tools.
     let hub_read_only_tools: std::collections::HashSet<String> =
         steve_hub::wire::research_mcp::descriptors()
             .into_iter()
@@ -100,6 +109,7 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
                     .into_iter()
                     .filter_map(|t| t["name"].as_str().map(str::to_owned)),
             )
+            .chain(calendar_tool_names)
             .collect();
     for tool in &parsed_research_tools {
         assert!(

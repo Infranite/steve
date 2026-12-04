@@ -863,6 +863,36 @@ pub async fn call(
         n if steve_channels::im_conv_mcp::handles(n) => {
             im_conv(x, run, n, args).await.map(|a| a.text_only())
         }
+        n if steve_calendar::tools::handles(n) => {
+            let Some(grant) = calendar_grant(x, run).await else {
+                metrics::counter!(
+                    "steve_research_calendar_calls_total",
+                    "outcome" => "refused"
+                )
+                .increment(1);
+                return Err(REFUSED.into());
+            };
+            let cx = steve_modules::contacts::mcp::McpCx {
+                ws,
+                user: grant.user_id,
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: None,
+            };
+            let scope = steve_calendar::tools::CalendarReadScope {
+                allowed_connections: Some(grant.allowed_connections),
+                allow_other_people: false,
+            };
+            let res =
+                steve_calendar::tools::call_scoped(&x.tools.calendar, &cx, &scope, n, args).await;
+            let outcome = if res.is_ok() { "ok" } else { "error" };
+            metrics::counter!(
+                "steve_research_calendar_calls_total",
+                "outcome" => outcome
+            )
+            .increment(1);
+            res
+        }
         SESSIONS_LIST => {
             let (store, all) = (x.store.clone(), args["all"].as_bool().unwrap_or(false));
             let origin = run.origin_message_id.clone();
@@ -948,6 +978,58 @@ fn im_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
         .collect()
 }
 
+/// Live read-only calendar authorization of `run`: `Some` only for the workspace owner's `/a`
+/// command turn on a non-confirmed-external channel space whose connection has `cal.read`.
+async fn calendar_grant(
+    x: &Extra,
+    run: &ThreadTask,
+) -> Option<steve_channels::conversations::CalendarCommandScope> {
+    let (ch, ws, origin) = (
+        x.tools.channels.clone(),
+        run.workspace_id.clone(),
+        run.origin_message_id.clone(),
+    );
+    let scope = tokio::task::spawn_blocking(move || ch.conv_calendar_scope(&ws, &origin))
+        .await
+        .ok()?
+        .map_err(|e| tracing::warn!("research calendar scope not read: {e}"))
+        .ok()
+        .flatten()?;
+    if let Some(ref run_user) = run.user_id
+        && run_user != &scope.user_id
+    {
+        return None;
+    }
+    Some(scope)
+}
+
+fn calendar_tools() -> Vec<Value> {
+    steve_calendar::tools::tools()
+        .into_iter()
+        .map(|mut tool| {
+            tool["annotations"] = json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            });
+            tool
+        })
+        .collect()
+}
+
+fn calendar_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
+    steve_calendar::tools::tools()
+        .into_iter()
+        .map(|t| steve_node_api::ToolDescriptor {
+            name: t["name"].as_str().unwrap_or_default().to_string(),
+            description: t["description"].as_str().unwrap_or_default().to_string(),
+            input_schema: t["inputSchema"].clone(),
+            read_only: true,
+            annotations: serde_json::Value::Null,
+        })
+        .collect()
+}
+
 /// The first meeting is on for `run` (`onboard_mcp::open`), asked off the async workers.
 async fn meeting(x: &Extra, run: &ThreadTask) -> bool {
     let (core, run) = (x.tools.core.clone(), run.clone());
@@ -957,11 +1039,15 @@ async fn meeting(x: &Extra, run: &ThreadTask) -> bool {
 }
 
 /// What `/mcp` lists for `run`: the research tools, the chat read tools in a channel conversation,
-/// and the first meeting's while it is on for it.
+/// the owner's read-only calendar tools on a qualifying `/a` command turn, and the first meeting's
+/// while it is on for it.
 async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
     let mut list = tools();
     if im_scope(x, run).await.is_some() {
         list.extend(steve_channels::im_conv_mcp::tools());
+    }
+    if calendar_grant(x, run).await.is_some() {
+        list.extend(calendar_tools());
     }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::tools());
@@ -985,11 +1071,15 @@ pub fn descriptors() -> Vec<steve_node_api::ToolDescriptor> {
 }
 
 /// The catalog of the research job of `run`: [`descriptors`], the chat read tools in a channel
-/// conversation, and the first meeting's tools while it is on for that run.
+/// conversation, the owner's read-only calendar tools on a qualifying `/a` command turn, and the
+/// first meeting's tools while it is on for that run.
 pub async fn catalog(x: &Extra, run: &ThreadTask) -> Vec<steve_node_api::ToolDescriptor> {
     let mut list = descriptors();
     if im_scope(x, run).await.is_some() {
         list.extend(im_descriptors());
+    }
+    if calendar_grant(x, run).await.is_some() {
+        list.extend(calendar_descriptors());
     }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::descriptors());
@@ -1522,5 +1612,39 @@ mod tests {
         assert_eq!(remote.capacity, None);
         assert_eq!(remote.load.running_sessions, None);
         assert_eq!(remote.tags, vec!["linux"]);
+    }
+
+    #[test]
+    fn the_calendar_read_tools_are_listed_only_per_run() {
+        let fixed: Vec<String> = tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .chain(descriptors().into_iter().map(|d| d.name))
+            .collect();
+        for name in steve_calendar::tools::READ_ONLY {
+            assert!(!fixed.iter().any(|n| n == name), "{name}");
+        }
+        let cal_tools = calendar_tools();
+        assert_eq!(
+            cal_tools
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect::<Vec<_>>(),
+            steve_calendar::tools::READ_ONLY
+        );
+        for t in &cal_tools {
+            assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+            assert_eq!(t["annotations"]["destructiveHint"], false, "{t}");
+            assert_eq!(t["annotations"]["openWorldHint"], false, "{t}");
+        }
+        let cal_descs = calendar_descriptors();
+        assert_eq!(
+            cal_descs
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            steve_calendar::tools::READ_ONLY
+        );
+        assert!(cal_descs.iter().all(|d| d.read_only));
     }
 }

@@ -1791,6 +1791,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
     ),
     MetricSpec::counter(
+        "steve_research_calendar_calls_total",
+        Count,
+        "Read-only calendar MCP tool calls served to owner /a command research runs. Labels: outcome (ok, error, refused).",
+    ),
+    MetricSpec::counter(
         "steve_retention_affected_total",
         Count,
         "Rows retention removed. Labels: entity.",
