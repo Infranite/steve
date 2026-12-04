@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, outStatusText, pendingStatusLabel, pendingUndoSeconds, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -464,4 +464,188 @@ test("isSystemNoticeRecord and imTimeline treat legacy untitled system Unsupport
     items.map((x) => (x.k === "msg" ? `${x.r.id}:${x.head ? "head" : "-"}` : x.k === "system" ? `system:${x.r.id}` : x.k)),
     ["day", "m1:head", "system:sys_legacy", "m2:head"],
   )
+})
+
+test("deriveOlderPagingState drains local pages before remote and stays backwards-compatible", () => {
+  // Legacy payload omitting remote_* / history_end never shows spurious remote/end markers.
+  assert.deepEqual(deriveOlderPagingState({ has_more: false, next: null }), {
+    next: null,
+    remoteMore: false,
+    remoteNext: null,
+    historyEnd: false,
+    remoteStatus: undefined,
+  })
+  // When local records remain, local `next` takes precedence even if remote_more were true.
+  assert.deepEqual(
+    deriveOlderPagingState({
+      has_more: true,
+      next: { before: 100, before_id: "cm_10" },
+      remote_more: true,
+      remote_next: { before_ms: 90, page_token: null },
+      history_end: false,
+      remote_status: "idle",
+    }),
+    {
+      next: { before: 100, before_id: "cm_10" },
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: false,
+      remoteStatus: "idle",
+    },
+  )
+  // Remote tail exposes structured cursor, and exhausted sets historyEnd=true.
+  assert.deepEqual(
+    deriveOlderPagingState({
+      has_more: false,
+      next: null,
+      remote_more: true,
+      remote_next: { before_ms: 500, page_token: "tok_2" },
+      history_end: false,
+      remote_status: "fetched",
+    }),
+    {
+      next: null,
+      remoteMore: true,
+      remoteNext: { before_ms: 500, page_token: "tok_2" },
+      historyEnd: false,
+      remoteStatus: "fetched",
+    },
+  )
+  assert.deepEqual(
+    deriveOlderPagingState({
+      has_more: false,
+      next: null,
+      remote_more: false,
+      remote_next: null,
+      history_end: true,
+      remote_status: "exhausted",
+    }),
+    {
+      next: null,
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: true,
+      remoteStatus: "exhausted",
+    },
+  )
+})
+
+test("mergeOlderRecords and mergeLiveRecordReload preserve older pages and cap memory", () => {
+  const mk = (id, created, text = "hi") => im(id, DAY + created, "ann", { text })
+  const older = mergeOlderRecords([mk("m3", 30), mk("m4", 40)], [mk("m1", 10), mk("m3", 30, "dup"), mk("m2", 20)])
+  assert.equal(older.addedCount, 2)
+  assert.deepEqual(older.records.map((r) => r.id), ["m1", "m2", "m3", "m4"])
+
+  // Live reload delivers newest slice [m3_updated, m4, m5] while preserving older [m1, m2] and historyEnd.
+  const prevState = {
+    records: older.records,
+    next: null,
+    remoteMore: false,
+    remoteNext: null,
+    historyEnd: true,
+    remoteStatus: "exhausted",
+  }
+  const afterLive = mergeLiveRecordReload(prevState, {
+    records: [mk("m3", 30, "updated"), mk("m4", 40), mk("m5", 50)],
+    has_more: true,
+    next: { before: DAY + 30, before_id: "m3" },
+  })
+  assert.deepEqual(afterLive.records.map((r) => r.id), ["m1", "m2", "m3", "m4", "m5"])
+  assert.equal(afterLive.records[2].text, "updated")
+  assert.equal(afterLive.historyEnd, true, "live reload must preserve previously loaded older-history end state")
+  assert.equal(afterLive.next, null)
+
+  // Trimming at bottom (keepOldest=false) resets `next` safely to the oldest kept record instead of claiming historyEnd.
+  const trimmed = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20), mk("m3", 30)] },
+    { records: [mk("m3", 30), mk("m4", 40)], has_more: true, next: { before: DAY + 30, before_id: "m3" } },
+    3,
+    false,
+  )
+  assert.deepEqual(trimmed.records.map((r) => r.id), ["m2", "m3", "m4"])
+  assert.equal(trimmed.historyEnd, false)
+  assert.deepEqual(trimmed.next, { before: DAY + 20, before_id: "m2" })
+  assert.equal(trimmed.newer, null)
+
+  // Trimming while reading older (keepOldest=true) preserves the visible top window and exposes `newer` (OP-3).
+  const trimmedReadingOlder = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20), mk("m3", 30)] },
+    { records: [mk("m3", 30), mk("m4", 40)], has_more: true, next: { before: DAY + 30, before_id: "m3" } },
+    3,
+    true,
+  )
+  assert.deepEqual(trimmedReadingOlder.records.map((r) => r.id), ["m1", "m2", "m3"])
+  assert.equal(trimmedReadingOlder.historyEnd, true)
+  assert.deepEqual(trimmedReadingOlder.newer, { after: DAY + 30, after_id: "m3" })
+
+  // Non-overlapping live reload never stitches a silent gap (OP-4).
+  const gapAtBottom = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20)] },
+    { records: [mk("m5", 50), mk("m6", 60)], has_more: true, next: { before: DAY + 50, before_id: "m5" } },
+    10,
+    false,
+  )
+  assert.deepEqual(gapAtBottom.records.map((r) => r.id), ["m5", "m6"])
+  assert.equal(gapAtBottom.historyEnd, false)
+  assert.deepEqual(gapAtBottom.next, { before: DAY + 50, before_id: "m5" })
+  assert.equal(gapAtBottom.newer, null)
+
+  const gapReadingOlder = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20)] },
+    { records: [mk("m5", 50), mk("m6", 60)], has_more: true, next: { before: DAY + 50, before_id: "m5" } },
+    10,
+    true,
+  )
+  assert.deepEqual(gapReadingOlder.records.map((r) => r.id), ["m1", "m2"])
+  assert.equal(gapReadingOlder.historyEnd, true)
+  assert.deepEqual(gapReadingOlder.newer, { after: DAY + 20, after_id: "m2" })
+
+  // mergeOlderRecords trims newest tail on cap and exposes trimmedNewer; mergeNewerRecords trims oldest head (OP-3).
+  const olderCapped = mergeOlderRecords([mk("m3", 30), mk("m4", 40)], [mk("m1", 10), mk("m2", 20)], 3)
+  assert.deepEqual(olderCapped.records.map((r) => r.id), ["m1", "m2", "m3"])
+  assert.deepEqual(olderCapped.trimmedNewer, { after: DAY + 30, after_id: "m3" })
+
+  const newerCapped = mergeNewerRecords([mk("m1", 10), mk("m2", 20)], [mk("m3", 30), mk("m4", 40)], 3)
+  assert.deepEqual(newerCapped.records.map((r) => r.id), ["m2", "m3", "m4"])
+  assert.deepEqual(newerCapped.trimmedOlder, { before: DAY + 20, before_id: "m2" })
+})
+
+test("shouldAutoLoadOlder gates scroll auto-paging cleanly", () => {
+  const base = {
+    scrollTop: RECORD_SCROLL_TOP_LOAD_PX,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stuckAtBottom: false,
+    scrolledUp: true,
+    hasNext: false,
+    hasRemote: true,
+    loadingOlder: false,
+    olderError: "",
+    emptyAutoAttempts: 0,
+  }
+  assert.equal(shouldAutoLoadOlder(base), true)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrolledUp: false }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollTop: RECORD_SCROLL_TOP_LOAD_PX + 1 }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, stuckAtBottom: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollHeight: 800, clientHeight: 800 }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, loadingOlder: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, olderError: "failed" }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, emptyAutoAttempts: RECORD_REMOTE_AUTO_EMPTY_MAX }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, hasNext: true, emptyAutoAttempts: RECORD_REMOTE_AUTO_EMPTY_MAX }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, hasNext: true, emptyAutoAttempts: 0 }), true)
+  assert.equal(shouldAutoLoadOlder({ ...base, hasNext: false, hasRemote: false }), false)
+})
+
+test("shouldStayPinnedBottom unpins upward scroll before async scroll event without unpinning content shrink", () => {
+  const base = { stuck: true, scrollTop: 1250, lastTop: 1250, scrollHeight: 1754, clientHeight: 504, stickPx: 80 }
+  assert.equal(shouldStayPinnedBottom(base), true)
+  assert.equal(shouldStayPinnedBottom({ ...base, stuck: false }), false)
+  // User jumped/scrolled to top before browser dispatched async `scroll` event -> unpin immediately
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 0 }), false)
+  // Content grew while pinned at bottom -> stay pinned so observer keeps bottom in view
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollHeight: 1900 }), true)
+  // Content shrank causing browser to clamp scrollTop downward while still at bottom (dist < stickPx) -> stay pinned
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 696, scrollHeight: 1200 }), true)
+  // Sub-pixel jitter within 1px -> stay pinned
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 1249.5, scrollHeight: 1900 }), true)
 })

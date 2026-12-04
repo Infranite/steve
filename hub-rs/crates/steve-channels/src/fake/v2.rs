@@ -1310,6 +1310,16 @@ impl FakeChannelDriver {
         locator
     }
 
+    /// Seeds a historical message directly into the fake driver's store without emitting an inbound event.
+    pub fn seed_history_message(&self, event: MessageCreatedEvent) {
+        lock(&self.state).messages.push(StoredMessage {
+            event,
+            deleted: false,
+            edit_count: 0,
+            reactions: Vec::new(),
+        });
+    }
+
     pub fn inject_edit(
         &self,
         target: MessageLocator,
