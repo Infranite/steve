@@ -990,4 +990,225 @@ async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
         6,
         "unverified SpaceOnly audience must run model"
     );
+
+    // 4g. D1: owner trigger with `UntrackedInput::Research` must run step 3 even when all tracked
+    //     KB hits are workspace-public.
+    let res_own = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "查完了，周四下午可以发版。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+                    untracked_inputs: vec![steve_channels::deliver::UntrackedInput::Research],
+                    ..Default::default()
+                }),
+                auth: Auth::Trigger {
+                    source: inbound.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let res_own_id = res_own.message_id().unwrap().to_string();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        7,
+        "Mode::Own trigger with research output must run model"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| basis::of_message(r, WS, &res_own_id))
+            .unwrap()
+            .unwrap()
+            .skipped,
+        None
+    );
+
+    // 4h. D1: `Mode::Bot` reply (`Purpose::Reply`) with `UntrackedInput::Research` must also run
+    //     step 3 (fixes pre-existing Bot gap too).
+    let mut bot_reply_target = OutTarget::reply(&own_plan);
+    bot_reply_target.connection_id = h._bot.clone();
+    bot_reply_target.mode = spaces::Mode::Bot;
+    let _ = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: bot_reply_target,
+                text: "查完了，进度正常。".into(),
+                purpose: Purpose::Reply,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+                    untracked_inputs: vec![steve_channels::deliver::UntrackedInput::Research],
+                    ..Default::default()
+                }),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        8,
+        "Mode::Bot reply with research output must run model"
+    );
+
+    // 4i. D1 deferred `later_of`: owner reply draft (`approve: true`) with a REAL reloadable
+    //     public workspace memory (`complete == true` on reload) plus `Research` enters `checking`,
+    //     persists `untracked_inputs: ["research"]` in `chan_messages.composed`, and runs the
+    //     model when `send_due` runs `check_later`.
+    let pub_mem_id = h
+        .env
+        .store()
+        .write(|w| {
+            steve_store::knowledge::Memories(w)
+                .create(
+                    WS,
+                    &steve_store::base::mems::NewMem {
+                        kind: "fact".into(),
+                        text: "公开进度：周四下午确认发布清单。".into(),
+                        source_type: "manual".into(),
+                        source_id: None,
+                        source_label: "test".into(),
+                        visibility: Visibility::Workspace,
+                        level: Level::Public,
+                        status: "confirmed".into(),
+                        valid_until: None,
+                        writer: "manual".into(),
+                        decision_id: None,
+                        created_by: ME.into(),
+                        pinned: false,
+                        about: Vec::new(),
+                    },
+                )
+                .map(|m| m.id)
+        })
+        .unwrap();
+    let deferred_research = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "好的，周四下午确认。".into(),
+                purpose: Purpose::Reply,
+                approve: true,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    anchors: vec![format!("mem:{pub_mem_id}")],
+                    untracked_inputs: vec![steve_channels::deliver::UntrackedInput::Research],
+                    ..Default::default()
+                }),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let deferred_research_id = match deferred_research {
+        Delivered::Drafted { message_id, .. } => message_id,
+        other => panic!("expected Drafted, got {other:?}"),
+    };
+    let persisted_composed = h
+        .env
+        .store()
+        .read(|r| {
+            steve_store::channel_message_repo::outbound::composer_result(r, &deferred_research_id)
+        })
+        .unwrap();
+    assert_eq!(
+        persisted_composed["untracked_inputs"],
+        serde_json::json!(["research"])
+    );
+    let basis_before = h
+        .env
+        .store()
+        .read(|r| basis::of_message(r, WS, &deferred_research_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(basis_before.verdict, basis::CHECKING);
+    assert_eq!(basis_before.skipped, None);
+    h.outbox.send_due(&h.ch).await.unwrap();
+    steve_runtime::testkit::eventually("deferred research draft runs disclosure model", || async {
+        h.disclosure_gw.calls() == 9
+    })
+    .await;
+    steve_runtime::testkit::eventually("deferred research draft settles without skip", || async {
+        h.env
+            .store()
+            .read(|r| basis::of_message(r, WS, &deferred_research_id))
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.verdict == basis::PASS && b.skipped.is_none())
+    })
+    .await;
+
+    // 4j. D2a + D1 deferred `later_of`: unresolved anchor persists `unresolved_anchor` and runs
+    //     step 3 on deferred check even though the remaining basis entry reloads cleanly.
+    let deferred_missing = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "好的，周四下午再核对。".into(),
+                purpose: Purpose::Reply,
+                approve: true,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    anchors: vec![
+                        format!("mem:{pub_mem_id}"),
+                        "memory_entry:me_missing_anchor".into(),
+                    ],
+                    ..Default::default()
+                }),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let deferred_missing_id = match deferred_missing {
+        Delivered::Drafted { message_id, .. } => message_id,
+        other => panic!("expected Drafted, got {other:?}"),
+    };
+    let persisted_missing = h
+        .env
+        .store()
+        .read(|r| {
+            steve_store::channel_message_repo::outbound::composer_result(r, &deferred_missing_id)
+        })
+        .unwrap();
+    assert_eq!(
+        persisted_missing["untracked_inputs"],
+        serde_json::json!(["unresolved_anchor"])
+    );
+    h.outbox.send_due(&h.ch).await.unwrap();
+    steve_runtime::testkit::eventually("deferred unresolved-anchor draft runs model", || async {
+        h.disclosure_gw.calls() == 10
+    })
+    .await;
+    steve_runtime::testkit::eventually(
+        "deferred unresolved-anchor settles without skip",
+        || async {
+            h.env
+                .store()
+                .read(|r| basis::of_message(r, WS, &deferred_missing_id))
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.verdict == basis::PASS && b.skipped.is_none())
+        },
+    )
+    .await;
 }

@@ -656,14 +656,36 @@ fn source_of_row(
     }
 }
 
+struct ComposedMeta {
+    style_samples: Vec<String>,
+    composed: bool,
+    has_untracked_inputs: bool,
+}
+
+fn has_untracked_inputs_in_json(v: &serde_json::Value) -> bool {
+    match v.get("untracked_inputs") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                return false;
+            }
+            // Deserialize strictly via `UntrackedInput` (with `#[serde(other)] Unknown`) and fail
+            // closed if any element is present or malformed.
+            !serde_json::from_value::<Vec<crate::deliver::UntrackedInput>>(
+                serde_json::Value::Array(items.clone()),
+            )
+            .is_ok_and(|parsed| parsed.is_empty())
+        }
+        Some(_) => true,
+    }
+}
+
 /// What the composer was shown of how you talk, kept with the draft ([`crate::decide::keep_composed`]),
-/// and whether the composer wrote it as its reply.
-fn composed_of(
-    r: &mut impl steve_store::Read,
-    message: &str,
-) -> ChannelResult<(Vec<String>, bool)> {
+/// whether the composer wrote it as its reply, and whether any untracked prompt inputs forbid
+/// skipping step 3 on deferred rechecks.
+fn composed_of(r: &mut impl steve_store::Read, message: &str) -> ChannelResult<ComposedMeta> {
     let v = message_repo::composer_result(r, message)?;
-    let samples = v["style_samples"]
+    let style_samples = v["style_samples"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -671,7 +693,11 @@ fn composed_of(
                 .collect()
         })
         .unwrap_or_default();
-    Ok((samples, v["outcome"] == "reply"))
+    Ok(ComposedMeta {
+        style_samples,
+        composed: v["outcome"] == "reply",
+        has_untracked_inputs: has_untracked_inputs_in_json(&v),
+    })
 }
 
 /// The same choices on initial review, reopening and an asynchronous disclosure result.
@@ -968,7 +994,8 @@ fn later_of(
             Some((id, _)) => seen_of(r, &row.ws, &row.space_id, id, p.mode, now)?,
             None => None,
         };
-        let (samples, composed) = composed_of(r, &row.id)?;
+        let composed_meta = composed_of(r, &row.id)?;
+        let composed = composed_meta.composed;
         let cx = CheckCx {
             ws: row.ws.clone(),
             actor: match (&p.persona, p.mode) {
@@ -979,11 +1006,18 @@ fn later_of(
             draft_model: b.answer_model.clone(),
             audience_said: said,
             audience_seen: seen,
-            style_samples: samples,
+            style_samples: composed_meta.style_samples,
             skip_model: false,
-            // the model may be left out only when all original knowledge reloaded, never for
-            // proxy-on-behalf rows, and on `Mode::Own` only for composer-generated drafts
-            internal_skip: allow_internal_skip_later(complete, p.mode, &row.on_behalf, composed),
+            // the model may be left out only when all original knowledge reloaded, no untracked
+            // prompt inputs were present, never for proxy-on-behalf rows, and on `Mode::Own` only
+            // for composer-generated drafts
+            internal_skip: allow_internal_skip_later(
+                complete,
+                p.mode,
+                &row.on_behalf,
+                composed,
+                composed_meta.has_untracked_inputs,
+            ),
             // a draft waits for you anyway
             patient: true,
         };
@@ -2569,6 +2603,7 @@ struct PreparedDelivery {
     p: Place,
     audience: Audience,
     knowledge: Vec<KnowledgeUse>,
+    anchors_complete: bool,
     cx: CheckCx,
     approve: bool,
     will_draft: bool,
@@ -2604,7 +2639,10 @@ struct DeliveryWrite<'a> {
 /// - an owner-identity reply (`Mode::Own`, `Purpose::Reply`), or
 /// - an owner-account trigger reply (`Mode::Own`, `Purpose::Trigger`).
 pub(crate) fn allow_internal_skip_delivery(mode: Mode, req: &OutRequest) -> bool {
-    if req.generation.is_none() {
+    let Some(g) = req.generation.as_ref() else {
+        return false;
+    };
+    if g.has_untracked_inputs() {
         return false;
     }
     match mode {
@@ -2616,15 +2654,18 @@ pub(crate) fn allow_internal_skip_delivery(mode: Mode, req: &OutRequest) -> bool
 /// Whether a deferred/rechecked draft (`later_of`) may skip step 3 when
 /// [`disclosure::internal_public`] holds.
 ///
-/// Keeps `on_behalf == "proxy"` rows ineligible, requires every original knowledge entry to reload
-/// (`complete`), and for `Mode::Own` requires a recorded composer generation (`composed`).
+/// Keeps `on_behalf == "proxy"` rows and any draft composed with untracked prompt inputs
+/// (`has_untracked_inputs`) ineligible across both `Mode::Bot` and `Mode::Own`, requires every
+/// original knowledge entry to reload (`complete`), and for `Mode::Own` requires a recorded
+/// composer generation (`composed`).
 pub(crate) fn allow_internal_skip_later(
     complete: bool,
     mode: Mode,
     on_behalf: &str,
     composed: bool,
+    has_untracked_inputs: bool,
 ) -> bool {
-    if !complete || on_behalf == "proxy" {
+    if !complete || on_behalf == "proxy" || has_untracked_inputs {
         return false;
     }
     match mode {
@@ -2708,6 +2749,7 @@ fn prepare_delivery(
         p,
         audience,
         knowledge,
+        anchors_complete: loaded.anchors_complete,
         cx,
         approve,
         will_draft,
@@ -3103,7 +3145,13 @@ impl DeliveryWrite<'_> {
         let verdict = self.verdict;
         let leak = res.verdict != Verdict::Pass;
         if let Some(g) = &req.generation {
-            crate::decide::keep_composed(w, &id, g)?;
+            if self.prepared.anchors_complete {
+                crate::decide::keep_composed(w, &id, g)?;
+            } else {
+                let mut persisted = g.clone();
+                persisted.record_untracked_input(crate::deliver::UntrackedInput::UnresolvedAnchor);
+                crate::decide::keep_composed(w, &id, &persisted)?;
+            }
         }
         // a direct one is found again under this authorization if the Hub stops before it is out
         if direct {
@@ -5502,15 +5550,131 @@ mod permission_tests {
             ));
         }
 
-        // Deferred/recheck (`later_of`) matrix.
-        assert!(allow_internal_skip_later(true, Mode::Bot, "none", false));
-        assert!(allow_internal_skip_later(true, Mode::Bot, "persona", false));
-        assert!(!allow_internal_skip_later(true, Mode::Bot, "proxy", true));
-        assert!(!allow_internal_skip_later(false, Mode::Bot, "none", true));
-        assert!(allow_internal_skip_later(true, Mode::Own, "none", true));
-        assert!(!allow_internal_skip_later(true, Mode::Own, "none", false));
-        assert!(!allow_internal_skip_later(true, Mode::Own, "proxy", true));
-        assert!(!allow_internal_skip_later(false, Mode::Own, "none", true));
+        // Untracked prompt inputs (`Research`, `UnresolvedAnchor`, `Unknown`) -> never eligible
+        // for either `Mode::Bot` or `Mode::Own`.
+        for marker in [
+            crate::deliver::UntrackedInput::Research,
+            crate::deliver::UntrackedInput::UnresolvedAnchor,
+            crate::deliver::UntrackedInput::Unknown,
+        ] {
+            for (mode, purpose, auth) in [
+                (Mode::Bot, Purpose::Reply, Auth::None),
+                (Mode::Own, Purpose::Reply, Auth::None),
+                (
+                    Mode::Own,
+                    Purpose::Trigger,
+                    Auth::Trigger {
+                        source: "cm_in".into(),
+                    },
+                ),
+            ] {
+                let mut r = req(mode, purpose, auth, true);
+                r.generation
+                    .as_mut()
+                    .unwrap()
+                    .record_untracked_input(marker);
+                assert!(
+                    !allow_internal_skip_delivery(mode, &r),
+                    "{mode:?} {purpose:?} with {marker:?} must not skip"
+                );
+            }
+        }
+
+        // Deferred/recheck (`later_of`) matrix (including `has_untracked_inputs` for both modes).
+        assert!(allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "none",
+            false,
+            false
+        ));
+        assert!(allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "persona",
+            false,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "none",
+            true,
+            true
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "persona",
+            true,
+            true
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "proxy",
+            true,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            false,
+            Mode::Bot,
+            "none",
+            true,
+            false
+        ));
+        assert!(allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "none",
+            true,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "none",
+            true,
+            true
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "none",
+            false,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "proxy",
+            true,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            false,
+            Mode::Own,
+            "none",
+            true,
+            false
+        ));
+
+        // JSON fail-closed parsing for `chan_messages.composed.untracked_inputs`.
+        assert!(!super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply"})
+        ));
+        assert!(!super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": []})
+        ));
+        assert!(super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": ["research"]})
+        ));
+        assert!(super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": ["future_unknown"]})
+        ));
+        assert!(super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": "corrupt"})
+        ));
     }
 
     #[test]

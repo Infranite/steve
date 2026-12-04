@@ -165,6 +165,26 @@ pub struct TopicReply {
     pub why: String,
 }
 
+/// Typed provenance markers for composer prompt inputs that are NOT fully tracked as
+/// `KnowledgeUse` entries (or carry prompt-level restrictions stronger than workspace `Public`).
+///
+/// Whenever [`Generation::untracked_inputs`] is non-empty, step 3 (the disclosure check model)
+/// MUST run and `internal_skip` is refused on both initial delivery and deferred `later_of`
+/// rechecks, across both `Mode::Own` and `Mode::Bot`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UntrackedInput {
+    /// Read-only research run output / tool outputs (`ComposeOpts::research`).
+    Research,
+    /// An anchor in `Generation::anchors` could not be loaded during initial delivery.
+    UnresolvedAnchor,
+    /// Unrecognized persisted marker from a newer build (fail-closed deserialization).
+    #[serde(other)]
+    Unknown,
+}
+
 /// What the generator said about its text (empty for fixed texts).
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -214,6 +234,24 @@ pub struct Generation {
     /// Empty (the default) means send a single reply (`Reply::text`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<TopicReply>,
+    /// Non-`KnowledgeUse` prompt inputs seen by the composer. Non-empty refuses `internal_skip`
+    /// on both initial delivery and deferred `later_of` rechecks (`Mode::Own` and `Mode::Bot`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_inputs: Vec<UntrackedInput>,
+}
+
+impl Generation {
+    /// Records `input` once while preserving insertion order.
+    pub fn record_untracked_input(&mut self, input: UntrackedInput) {
+        if !self.untracked_inputs.contains(&input) {
+            self.untracked_inputs.push(input);
+        }
+    }
+
+    /// Returns `true` when any untracked prompt input requires step 3 model review.
+    pub fn has_untracked_inputs(&self) -> bool {
+        !self.untracked_inputs.is_empty()
+    }
 }
 
 /// One message to say.
@@ -537,13 +575,22 @@ mod tests {
             draft: "周四可以".into(),
             style_samples: vec!["稍等".into()],
             replies: Vec::new(),
+            untracked_inputs: vec![UntrackedInput::Research],
         };
         let v = serde_json::to_value(&g).unwrap();
         assert_eq!(v["outcome"], "ask_owner");
+        assert_eq!(v["untracked_inputs"], serde_json::json!(["research"]));
         assert_eq!(serde_json::from_value::<Generation>(v).unwrap(), g);
         assert_eq!(
             serde_json::from_value::<Generation>(serde_json::json!({"outcome": "reply"})).unwrap(),
             Generation::default()
         );
+        let future: Generation = serde_json::from_value(serde_json::json!({
+            "outcome": "reply",
+            "untracked_inputs": ["future_tool_output"]
+        }))
+        .unwrap();
+        assert_eq!(future.untracked_inputs, vec![UntrackedInput::Unknown]);
+        assert!(future.has_untracked_inputs());
     }
 }

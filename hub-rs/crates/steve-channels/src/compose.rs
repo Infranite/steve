@@ -1343,6 +1343,9 @@ impl Composer {
         };
         let second = self.generate_once(ch, plan, &again, media).await?;
         let mut r = settle_revised(&first.reply, second.reply, second.style.as_ref());
+        for input in &first.reply.generation.untracked_inputs {
+            r.generation.record_untracked_input(*input);
+        }
         r.generation.revised = found;
         Ok(r)
     }
@@ -1469,6 +1472,11 @@ impl Composer {
             .as_ref()
             .map(crate::voice::Voice::inputs)
             .unwrap_or_default();
+        if layers.research.is_some() {
+            reply
+                .generation
+                .record_untracked_input(crate::deliver::UntrackedInput::Research);
+        }
         Ok(Once {
             reply,
             unreadable: layers.unreadable
