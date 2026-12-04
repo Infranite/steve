@@ -2953,6 +2953,68 @@ fn resolve_persona_name(
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
+const PREVIEW_TEXT_MAX_CHARS: usize = 80;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LastPreview {
+    SystemNotice {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    Unsupported {
+        category: steve_channel_api::UnsupportedCategory,
+        platform_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+}
+
+fn trim_preview_text(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(trimmed.chars().take(PREVIEW_TEXT_MAX_CHARS).collect())
+}
+
+fn single_unsupported_block(
+    content: &steve_channel_api::MessageContent,
+) -> Option<&steve_channel_api::UnsupportedBlock> {
+    match content.blocks.as_slice() {
+        [steve_channel_api::ContentBlock::Unsupported { unsupported }] => Some(unsupported),
+        _ => None,
+    }
+}
+
+fn structured_preview(
+    preview: &steve_store::channel_spaces::conversations::PreviewSource,
+    fallback_text: &str,
+) -> Option<LastPreview> {
+    use steve_store::channel_spaces::conversations::PreviewSource;
+    let PreviewSource::Channel {
+        msg_kind,
+        content_json,
+        ..
+    } = preview
+    else {
+        return None;
+    };
+    let parsed = content_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<steve_channel_api::MessageContent>(s).ok());
+    if msg_kind == "system_notice" {
+        let text = match parsed.as_ref().and_then(single_unsupported_block) {
+            Some(u) => trim_preview_text(u.title.as_deref()),
+            None => trim_preview_text(Some(fallback_text)),
+        };
+        return Some(LastPreview::SystemNotice { text });
+    }
+    let u = parsed.as_ref().and_then(single_unsupported_block)?;
+    Some(LastPreview::Unsupported {
+        category: u.category,
+        platform_type: u.platform_type.clone(),
+        title: trim_preview_text(u.title.as_deref()),
+    })
+}
+
 fn resolve_last_sender(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -2969,7 +3031,13 @@ fn resolve_last_sender(
             sender_account_id,
             on_behalf,
             persona_id,
+            msg_kind,
+            actor_origin,
+            ..
         } => {
+            if msg_kind == "system_notice" || actor_origin == "system" {
+                return Ok((LastAuthor::Other, None));
+            }
             if direction == "out" {
                 let name = if on_behalf == "proxy" {
                     None
@@ -3106,14 +3174,33 @@ pub fn list_page(
             else {
                 continue;
             };
-            let (last_author, last_sender_name) =
+            let (last_author, mut last_sender_name) =
                 resolve_last_sender(r, ws, viewer, &row.id, &row.preview)?;
+            let last_preview = structured_preview(&row.preview, &row.text);
+            if matches!(
+                last_preview,
+                Some(LastPreview::SystemNotice { .. })
+                    | Some(LastPreview::Unsupported {
+                        category: steve_channel_api::UnsupportedCategory::System,
+                        ..
+                    })
+            ) {
+                last_sender_name = None;
+            }
             let mut b = badge(r, &space)?;
             b["count"] = json!(row.count);
             b["last"] = json!(row.last);
-            b["last_text"] = json!(row.text.chars().take(80).collect::<String>());
+            b["last_text"] = json!(
+                row.text
+                    .chars()
+                    .take(PREVIEW_TEXT_MAX_CHARS)
+                    .collect::<String>()
+            );
             b["last_author"] = json!(last_author);
             b["last_sender_name"] = json!(last_sender_name);
+            if let Some(lp) = last_preview {
+                b["last_preview"] = json!(lp);
+            }
             b["closed"] = json!(row.closed);
             b["unread"] = json!(crate::conv_record::unread(
                 r,

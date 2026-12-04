@@ -870,3 +870,248 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
         .expect("row exists");
     assert!(after_purge.content_v2.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_list_projects_structured_previews_for_system_and_unsupported_messages() {
+    use steve_channel_api::{
+        RemoteSpaceId, SystemNoticeEvent, SystemNoticeKind, UnsupportedBlock, UnsupportedCategory,
+    };
+    use steve_channels::conversations::{self, ListQuery};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let viewer = Viewer::bare(WS, ME);
+    let fetch_row = |space_id: &str| {
+        conversations::list_page(
+            h.env.store(),
+            WS,
+            &viewer,
+            &ListQuery::default(),
+            h.ch.now(),
+        )
+        .expect("list_page")
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .unwrap_or_else(|| panic!("conversation row missing for {space_id}"))
+    };
+
+    // 1. Legacy/already-stored MessageCreated carrying untitled UnsupportedCategory::System from a
+    //    system chatter ("系统消息"): emits structured `unsupported/system` and clears `last_sender_name`.
+    let legacy_sys = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "system".into(),
+        category: UnsupportedCategory::System,
+        title: None,
+        summary: Some("Feishu system message".into()),
+        native_url: None,
+    });
+    let InboundV2Outcome::StoredMessage { space_id, .. } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_legacy_sys",
+            now + 100,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_1"),
+                sender: PrincipalRef::human("0", "系统消息"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: legacy_sys,
+                created_at: TimestampMs::new(now + 100),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("legacy sys") else {
+        panic!("expected StoredMessage");
+    };
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], Value::Null);
+    assert_eq!(
+        row["last_preview"],
+        json!({"kind": "unsupported", "category": "system", "platform_type": "system"})
+    );
+
+    // 2. Untitled SystemNotice emits structured `{kind: "system_notice"}` (no raw English fallback text).
+    let untitled_sys = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "feishu_system_99".into(),
+        category: UnsupportedCategory::System,
+        title: None,
+        summary: Some("Feishu system notice (type 99)".into()),
+        native_url: None,
+    });
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_sys_untitled",
+            now + 200,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::Other,
+                actor: None,
+                content: untitled_sys,
+            }),
+        ),
+    )
+    .await
+    .expect("untitled sys notice");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], Value::Null);
+    assert_eq!(row["last_preview"], json!({"kind": "system_notice"}));
+
+    // 3. Resolved SystemNotice preserves real text with null `last_sender_name`.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_sys_resolved",
+            now + 300,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::MemberJoined,
+                actor: Some(PrincipalRef::human("u_alice", "Alice")),
+                content: MessageContent::plain("Alice 邀请 Bob 加入群聊"),
+            }),
+        ),
+    )
+    .await
+    .expect("resolved sys notice");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], Value::Null);
+    assert_eq!(
+        row["last_preview"],
+        json!({"kind": "system_notice", "text": "Alice 邀请 Bob 加入群聊"})
+    );
+
+    // 4. Peer financial unsupported block without title preserves sender name & emits category.
+    let hongbao = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "hongbao".into(),
+        category: UnsupportedCategory::Financial,
+        title: None,
+        summary: Some("Feishu hongbao message".into()),
+        native_url: None,
+    });
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_hongbao",
+            now + 400,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_4"),
+                sender: PrincipalRef::human("u_lilei", "李雷"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: hongbao,
+                created_at: TimestampMs::new(now + 400),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("hongbao");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], "李雷");
+    assert_eq!(
+        row["last_preview"],
+        json!({"kind": "unsupported", "category": "financial", "platform_type": "hongbao"})
+    );
+
+    // 5. Peer unsupported block with real title keeps title in structured `last_preview`.
+    let vote = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "custom_vote".into(),
+        category: UnsupportedCategory::AppObject,
+        title: Some("Team Lunch Poll".into()),
+        summary: Some("3 options".into()),
+        native_url: None,
+    });
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_vote",
+            now + 500,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_5"),
+                sender: PrincipalRef::human("u_lilei", "李雷"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: vote,
+                created_at: TimestampMs::new(now + 500),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("vote");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], "李雷");
+    assert_eq!(
+        row["last_preview"],
+        json!({
+            "kind": "unsupported",
+            "category": "app_object",
+            "platform_type": "custom_vote",
+            "title": "Team Lunch Poll"
+        })
+    );
+
+    // 6. Normal plain message omits `last_preview`.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_plain",
+            now + 600,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_6"),
+                sender: PrincipalRef::human("u_lilei", "李雷"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("正常文本消息"),
+                created_at: TimestampMs::new(now + 600),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("plain");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_text"], "正常文本消息");
+    assert_eq!(row["last_sender_name"], "李雷");
+    assert!(row.get("last_preview").is_none(), "{row}");
+}

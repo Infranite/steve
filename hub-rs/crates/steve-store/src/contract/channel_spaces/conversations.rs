@@ -37,6 +37,9 @@ const LIST: &str =
             pm.sender_account_id AS preview_account_id,
             coalesce(pm.on_behalf, 'none') AS preview_on_behalf,
             pm.persona_id AS preview_persona_id,
+            coalesce(pm.kind, 'message') AS preview_msg_kind,
+            coalesce(pm.actor_origin, 'unknown') AS preview_actor_origin,
+            pm.content_json AS preview_content_json,
             coalesce(mm.text, '') AS msg_text,
             mm.author AS msg_author,
             CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan') = 'object'
@@ -78,6 +81,9 @@ const LIST: &str =
             j.preview_account_id,
             j.preview_on_behalf,
             j.preview_persona_id,
+            j.preview_msg_kind,
+            j.preview_actor_origin,
+            j.preview_content_json,
             j.msg_author,
             j.msg_has_chan,
             j.msg_chan_party
@@ -134,6 +140,9 @@ pub enum PreviewSource {
         sender_account_id: Option<String>,
         on_behalf: String,
         persona_id: Option<String>,
+        msg_kind: String,
+        actor_origin: String,
+        content_json: Option<String>,
     },
     /// Fallback when a conversation has rows only in `messages` and none in `chan_messages`.
     ThreadMessage {
@@ -187,7 +196,8 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
         &format!(
             "{LIST} SELECT id,n,last,closed,coalesce(last_text,''),read_up_to,
                     preview_kind,preview_dir,preview_party_id,preview_account_id,
-                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_has_chan
+                    preview_on_behalf,preview_persona_id,msg_author,msg_chan_party,msg_has_chan,
+                    preview_msg_kind,preview_actor_origin,preview_content_json
                     FROM filtered ORDER BY last DESC,space ASC LIMIT ?5 OFFSET ?6"
         ),
         &Values(args.to_vec()),
@@ -202,6 +212,13 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
                         .get::<Option<String>>(10)?
                         .unwrap_or_else(|| "none".into()),
                     persona_id: row.get(11)?,
+                    msg_kind: row
+                        .get::<Option<String>>(15)?
+                        .unwrap_or_else(|| "message".into()),
+                    actor_origin: row
+                        .get::<Option<String>>(16)?
+                        .unwrap_or_else(|| "unknown".into()),
+                    content_json: row.get(17)?,
                 },
                 "msg" => PreviewSource::ThreadMessage {
                     author: row.get::<Option<String>>(12)?.unwrap_or_default(),

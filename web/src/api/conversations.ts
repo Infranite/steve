@@ -1,4 +1,5 @@
 import type { ChanMessage } from "@/api/channels"
+import type { UnsupportedCategory } from "@/gen/channel-v2"
 /** Steve conversations in channel spaces and their message history. */
 import { modReq, type ConversationMessage } from "@/api"
 
@@ -18,8 +19,12 @@ export type ConvBadge = { space: string; space_id: string; name: string; kind: s
   connection?: string | null }
 /** platform-agnostic authorship of a conversation's latest visible preview message */
 export type LastAuthor = "me" | "steve" | "other"
+/** structured metadata for system notices or single unsupported blocks, localized per viewer locale */
+export type LastPreview =
+  | { kind: "system_notice"; text?: string | null }
+  | { kind: "unsupported"; category: UnsupportedCategory; platform_type: string; title?: string | null }
 /** `unread`: new messages since you last opened it here, counted up to 100 (newer Hubs) */
-export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_author: LastAuthor; last_sender_name?: string | null; closed: boolean; unread?: number }
+export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_preview?: LastPreview | null; last_author: LastAuthor; last_sender_name?: string | null; closed: boolean; unread?: number }
 export type ConvMessage = ConversationMessage & { channel_message?: ChanMessage | null }
 
 /** what Steve did with a received message of the record (#243) */

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel, unsupportedCategoryLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -281,4 +281,78 @@ test("conversationPreview shows real sender attribution for me, steve, group pee
     conversationPreview({ dm: false, name: "研发群", last_text: "   ", last_author: "me", last_sender_name: null }),
     { sender: null, text: "暂无消息摘要" },
   )
+})
+
+test("conversationPreview renders structured system notices and unsupported categories without English fallback prose", () => {
+  // 1. Legacy/stored untitled system UnsupportedBlock suppresses raw "[system] Feishu system message" and "系统消息" sender prefix
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "平台群",
+      last_text: "[system] Feishu system message",
+      last_preview: { kind: "unsupported", category: "system", platform_type: "system", title: null },
+      last_author: "other",
+      last_sender_name: "系统消息",
+    }),
+    { sender: null, text: "系统消息" },
+  )
+
+  // 2. Untitled SystemNotice falls back to localized label
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "平台群",
+      last_text: "[feishu_system_99] Feishu system notice (type 99)",
+      last_preview: { kind: "system_notice", text: null },
+      last_author: "other",
+      last_sender_name: null,
+    }),
+    { sender: null, text: "系统消息" },
+  )
+
+  // 3. Resolved SystemNotice preserves real text cleanly without sender prefix
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "平台群",
+      last_text: "Alice 邀请 Bob 加入群聊",
+      last_preview: { kind: "system_notice", text: "Alice 邀请 Bob 加入群聊" },
+      last_author: "other",
+      last_sender_name: null,
+    }),
+    { sender: null, text: "Alice 邀请 Bob 加入群聊" },
+  )
+
+  // 4. Peer financial unsupported block without title shows localized label and keeps sender name
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "研发群",
+      last_text: "[hongbao] Feishu hongbao message",
+      last_preview: { kind: "unsupported", category: "financial", platform_type: "hongbao", title: null },
+      last_author: "other",
+      last_sender_name: "李雷",
+    }),
+    { sender: "李雷", text: "红包或转账" },
+  )
+
+  // 5. Unsupported block with a real title shows the title cleanly (without `[platform_type]` prefix)
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "研发群",
+      last_text: "[custom_vote] Team Lunch Poll: 3 options",
+      last_preview: { kind: "unsupported", category: "app_object", platform_type: "custom_vote", title: "Team Lunch Poll" },
+      last_author: "other",
+      last_sender_name: "李雷",
+    }),
+    { sender: "李雷", text: "Team Lunch Poll" },
+  )
+
+  assert.equal(unsupportedCategoryLabel("system"), "系统消息")
+  assert.equal(unsupportedCategoryLabel("card"), "卡片消息")
+  assert.equal(unsupportedCategoryLabel("app_object"), "应用消息")
+  assert.equal(unsupportedCategoryLabel("media"), "媒体消息")
+  assert.equal(unsupportedCategoryLabel("financial"), "红包或转账")
+  assert.equal(unsupportedCategoryLabel("other"), "暂不支持的消息")
 })
