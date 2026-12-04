@@ -79,17 +79,73 @@ fn mode_of(
     Ok(mode)
 }
 
+/// Classifies a channel sender's principal kind from their account and party rows.
+///
+/// Defaults to [`steve_channel_api::PrincipalKind::Human`] when neither row carries a
+/// `"bot"` / `"app_bot"` / `"system"` marker.
+pub(crate) fn classify_sender_kind(
+    r: &mut impl Read,
+    account_id: Option<&str>,
+    party_id: Option<&str>,
+) -> ChannelResult<steve_channel_api::PrincipalKind> {
+    let mut resolved_party_id = None;
+    if let Some(aid) = account_id
+        && let Some(acc) = steve_store::Accounts(r).get(aid)?
+    {
+        if matches!(acc.kind.as_str(), "bot" | "app_bot") {
+            return Ok(steve_channel_api::PrincipalKind::Bot);
+        }
+        if acc.kind == "system" {
+            return Ok(steve_channel_api::PrincipalKind::System);
+        }
+        if !acc.party_id.trim().is_empty() {
+            resolved_party_id = Some(acc.party_id);
+        }
+    }
+    let mut contacts = steve_store::Contacts::new(r);
+    let second_party = party_id.filter(|pid| resolved_party_id.as_deref() != Some(*pid));
+    for pid in [resolved_party_id.as_deref(), second_party]
+        .into_iter()
+        .flatten()
+    {
+        let Some(party) = contacts.party(pid)? else {
+            continue;
+        };
+        if party.kind == "bot" || party.contact_kind.as_deref() == Some("bot") {
+            return Ok(steve_channel_api::PrincipalKind::Bot);
+        }
+        if party.kind == "system" || party.contact_kind.as_deref() == Some("system") {
+            return Ok(steve_channel_api::PrincipalKind::System);
+        }
+    }
+    Ok(steve_channel_api::PrincipalKind::Human)
+}
+
 /// Returns `true` when `account_id` is a bot account or belongs to a bot party.
-fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
-    let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+pub(crate) fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
+    Ok(classify_sender_kind(r, Some(account_id), None)? == steve_channel_api::PrincipalKind::Bot)
+}
+
+/// Returns `true` when the optional `(account_id, party_id)` sender resolves to a bot.
+pub(crate) fn is_bot_sender(
+    r: &mut impl Read,
+    account_id: Option<&str>,
+    party_id: Option<&str>,
+) -> ChannelResult<bool> {
+    Ok(classify_sender_kind(r, account_id, party_id)? == steve_channel_api::PrincipalKind::Bot)
+}
+
+/// Returns `true` when `message_id` in `ws` was sent by a bot account or bot party.
+pub(crate) fn is_bot_message_sender(
+    r: &mut impl Read,
+    ws: &str,
+    message_id: &str,
+) -> ChannelResult<bool> {
+    let Some(source) = steve_store::channel_message_repo::ingress::source(r, ws, message_id)?
+    else {
         return Ok(false);
     };
-    if matches!(acc.kind.as_str(), "bot" | "app_bot") {
-        return Ok(true);
-    }
-    Ok(steve_store::Contacts::new(r)
-        .party(&acc.party_id)?
-        .is_some_and(|p| p.kind == "bot" || p.contact_kind.as_deref() == Some("bot")))
+    is_bot_sender(r, source.account.as_deref(), source.party.as_deref())
 }
 
 /// The space's row after an update.

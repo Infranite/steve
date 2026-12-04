@@ -489,6 +489,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
     ),
     MetricSpec::counter(
+        "steve_channel_task_bind_total",
+        Count,
+        "Channel task binding attempts and suppressions for created items. Labels: outcome (bound, skipped), mode (live_turn, thread_append), reason (bot_requester, non_human_requester, no_ack, propose).",
+    ),
+    MetricSpec::counter(
         "steve_channel_thread_append_chunks_total",
         Count,
         "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",

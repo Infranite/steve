@@ -534,7 +534,19 @@ impl Channels {
             && plan.act == Act::Reply
             && self.thread().is_some()
             && self.can_stream_bot_live_turn(&plan.ws, &plan.connection_id, &plan.space_id);
-        if !uses_bot_live_card {
+        let is_proposed_item = matches!(plan.act, Act::CreateItem(crate::rules::ItemMode::Propose));
+        let is_bot_item = matches!(plan.act, Act::CreateItem(_))
+            && self
+                .store()
+                .read(|r| {
+                    crate::membership::is_bot_sender(
+                        r,
+                        plan.sender_account_id.as_deref(),
+                        plan.sender_party_id.as_deref(),
+                    )
+                })
+                .unwrap_or(false);
+        if !uses_bot_live_card && !is_proposed_item && !is_bot_item {
             self.react_ack(&plan.message_id).await;
         }
         let command = plan.trigger.is_some();
