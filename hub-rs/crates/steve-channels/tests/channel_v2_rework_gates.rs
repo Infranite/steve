@@ -2783,11 +2783,17 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
                 let peer_handle = "ou_peer_cal_cmd".to_owned();
                 let owner_v2_handle = format!("fake-realm-1:id:{owner_handle}");
                 let peer_v2_handle = format!("fake-realm-1:id:{peer_handle}");
+                steve_store::Systems(w).upsert_declared(
+                    ext_ws::SYSTEM,
+                    ext_ws::SYSTEM_LABEL,
+                    "ext_ws",
+                    now,
+                )?;
                 let owner_acc = steve_store::Accounts(w).insert(
                     WS,
                     &steve_store::account_rows::NewAccount {
                         system_id: ext_ws::SYSTEM.into(),
-                        family: "ext_ws_user".into(),
+                        family: ext_ws::SYSTEM.into(),
                         party_id: me_party.id.clone(),
                         kind: "personal".into(),
                         handle: owner_v2_handle.clone(),
@@ -2803,7 +2809,7 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
                     WS,
                     &steve_store::account_rows::NewAccount {
                         system_id: ext_ws::SYSTEM.into(),
-                        family: "ext_ws_user".into(),
+                        family: ext_ws::SYSTEM.into(),
                         party_id: peer_party.id,
                         kind: "personal".into(),
                         handle: peer_v2_handle.clone(),
@@ -2855,7 +2861,24 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
                     now,
                 )?;
 
-                let im_acc = ensure_fake_account(w, &me_party.id, "u_im_only_owner", "Owner IM")?;
+                let im_acc = steve_store::Accounts(w)
+                    .insert(
+                        WS,
+                        &steve_store::account_rows::NewAccount {
+                            system_id: FakeChannel::SYSTEM.into(),
+                            family: "slack_user".into(),
+                            party_id: me_party.id.clone(),
+                            kind: "user".into(),
+                            handle: "u_im_only_owner".into(),
+                            handle_display: "Owner IM".into(),
+                            display_name: "Owner IM".into(),
+                            verified: true,
+                            confidence: 1.0,
+                            source: "test".into(),
+                            source_label: "test".into(),
+                        },
+                    )?
+                    .id;
                 let im_only_con = steve_store::uid("con");
                 steve_store::Connections(w).insert(&steve_store::ConnRow {
                     id: im_only_con.clone(),
@@ -2927,7 +2950,7 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
             now + 1,
             InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
                 space_id: remote_dm.clone(),
-                change: SpaceChangeKind::Joined,
+                change: SpaceChangeKind::MetadataChanged,
                 metadata: Some(SpaceMetadata {
                     space_id: remote_dm.clone(),
                     kind: V2SpaceKind::Direct,
@@ -2953,6 +2976,7 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
     let aud = store
         .read(|r| {
             let row = channel_spaces::rows::get(r, &dm_id)?.unwrap();
+            assert_eq!(row.kind, "dm");
             let (acc, _) = steve_channels::bindings::connection_account(r, WS, &own_con).unwrap();
             evaluate_space_audience(r, &row, &acc, ME, now + 2)
         })
@@ -3015,7 +3039,6 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
             user_id: ME.into(),
             connection_id: own_con.clone(),
             allowed_connections: std::collections::HashSet::from([own_con.clone()]),
-            owner_only: false,
         })
     );
     assert!(
@@ -3200,7 +3223,7 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
             now + 9,
             InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
                 space_id: im_remote.clone(),
-                change: SpaceChangeKind::Joined,
+                change: SpaceChangeKind::MetadataChanged,
                 metadata: Some(SpaceMetadata {
                     space_id: im_remote.clone(),
                     kind: V2SpaceKind::Direct,
@@ -3223,6 +3246,11 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
     .expect("im space") else {
         panic!("expected SpaceSynced");
     };
+    let im_row = store
+        .read(|r| channel_spaces::rows::get(r, &im_sp))
+        .unwrap()
+        .unwrap();
+    assert_eq!(im_row.kind, "dm");
     inbound_v2::handle_envelope(
         &ch,
         WS,
@@ -3295,4 +3323,273 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
         )
         .unwrap();
     assert_eq!(ch.conv_calendar_scope(WS, &bot_msg_id).unwrap(), None);
+
+    // 8. Unverified v2 group (`ExternalBoundary::Unknown`, `members_complete = false`) stays
+    //    fail-closed even for the owner's `/a` command.
+    let remote_unverified_group = RemoteSpaceId::new("oc_v2_unverified_grp_cmd");
+    let InboundV2Outcome::SpaceSynced {
+        space_id: unverified_grp_id,
+    } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_unverified_grp_sync",
+            now + 11,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_unverified_group.clone(),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(SpaceMetadata {
+                    space_id: remote_unverified_group.clone(),
+                    kind: V2SpaceKind::Group,
+                    name: "Unverified Internal Group".into(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: None,
+                    human_member_count: None,
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("unverified group")
+    else {
+        panic!("expected SpaceSynced");
+    };
+    let unverified_grp_row = store
+        .read(|r| channel_spaces::rows::get(r, &unverified_grp_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(unverified_grp_row.kind, "group");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_unverified_grp_owner",
+            now + 12,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_unverified_group,
+                    PlatformMessageId::new("om_unverified_grp_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 12),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("unverified group owner /a");
+    let (grp_turn_id, grp_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 5);
+        turns[4].clone()
+    };
+    assert!(
+        !grp_turn.research,
+        "unverified group owner /a must keep research=false"
+    );
+    assert!(!grp_turn.items);
+    assert!(!grp_turn.owner_only);
+    assert_eq!(ch.conv_calendar_scope(WS, &grp_turn_id).unwrap(), None);
+    assert!(
+        !ch.conv_research_context(WS, &format!("chan:{unverified_grp_id}"), &grp_turn_id)
+            .contains(CONV_CALENDAR_TOOLS_NOTE)
+    );
+
+    // 9. Unverified v2 DM with a recorded non-owner human stays fail-closed on owner `/a` AND
+    //    revokes earlier unverified DM calendar scope live.
+    let remote_mixed_dm = RemoteSpaceId::new("oc_v2_mixed_dm_cmd");
+    let InboundV2Outcome::SpaceSynced {
+        space_id: mixed_dm_id,
+    } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_mixed_dm_sync",
+            now + 13,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_mixed_dm.clone(),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: Some(SpaceMetadata {
+                    space_id: remote_mixed_dm.clone(),
+                    kind: V2SpaceKind::Direct,
+                    name: String::new(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: None,
+                    human_member_count: None,
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("mixed dm space")
+    else {
+        panic!("expected SpaceSynced");
+    };
+    let mixed_dm_row = store
+        .read(|r| channel_spaces::rows::get(r, &mixed_dm_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(mixed_dm_row.kind, "dm");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_mixed_dm_before_peer",
+            now + 14,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_mixed_dm.clone(),
+                    PlatformMessageId::new("om_mixed_dm_before_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 14),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dm before peer owner /a");
+    let (mixed_before_turn_id, mixed_before_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 6);
+        turns[5].clone()
+    };
+    assert!(mixed_before_turn.research);
+    assert!(
+        ch.conv_calendar_scope(WS, &mixed_before_turn_id)
+            .unwrap()
+            .is_some()
+    );
+
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_dm_add_peer",
+            now + 15,
+            InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: remote_mixed_dm.clone(),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("ou_peer_cal_cmd", "Colleague"),
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 15)),
+                }],
+                external_boundary: Some(ExternalBoundary::Unknown),
+                member_count: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dm membership added");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_dm_with_peer_owner",
+            now + 16,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_mixed_dm,
+                    PlatformMessageId::new("om_dm_with_peer_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 16),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dm with peer owner /a");
+    let (mixed_dm_turn_id, mixed_dm_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 7);
+        turns[6].clone()
+    };
+    assert!(
+        !mixed_dm_turn.research,
+        "unverified DM with a recorded non-owner human must stay fail-closed"
+    );
+    assert_eq!(ch.conv_calendar_scope(WS, &mixed_dm_turn_id).unwrap(), None);
+    assert_eq!(
+        ch.conv_calendar_scope(WS, &mixed_before_turn_id).unwrap(),
+        None,
+        "recording a non-owner human must immediately revoke existing unverified DM calendar scope"
+    );
+
+    // 10. Mismatched `space.connection_id != chan.connection` is refused even when another owner
+    //     connection holds `cal.read`.
+    let mismatched_conn_msg_id = store
+        .messages()
+        .add(
+            WS,
+            "me",
+            "/a 看下我今天的日程",
+            None,
+            &serde_json::json!({
+                "chan": {
+                    "message": "cm_mismatch_conn",
+                    "space": im_sp,
+                    "connection": own_con,
+                    "mode": "self",
+                    "party": me_party_id,
+                    "start": true,
+                    "owner_only": false,
+                    "command": true
+                }
+            }),
+            &format!("chan:{im_sp}"),
+        )
+        .unwrap();
+    assert_eq!(
+        ch.conv_calendar_scope(WS, &mismatched_conn_msg_id).unwrap(),
+        None
+    );
 }

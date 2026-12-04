@@ -385,13 +385,34 @@ pub struct CalendarCommandScope {
     pub user_id: String,
     pub connection_id: String,
     pub allowed_connections: std::collections::HashSet<String>,
-    pub owner_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SpaceBoundary {
     confirmed_external: bool,
     external_or_unknown: bool,
+}
+
+/// Verified internal spaces (`!external_or_unknown`) always allow an owner's `/a` turn.
+/// Unverified spaces (`external_or_unknown && !confirmed_external`, e.g. `ExternalBoundary::Unknown`
+/// / `members_complete == false`) stay fail-closed for groups and all non-DM spaces, and are
+/// relaxed only for a DM (`space.kind == "dm"`) with zero recorded non-owner humans.
+fn owner_command_boundary_allowed(
+    r: &mut impl steve_store::Read,
+    space: &spaces::SpaceRow,
+    boundary: SpaceBoundary,
+    owner_user: &str,
+) -> ChannelResult<bool> {
+    if !boundary.external_or_unknown {
+        return Ok(true);
+    }
+    if boundary.confirmed_external || space.kind != "dm" || owner_user.is_empty() {
+        return Ok(false);
+    }
+    let people = steve_store::channel_spaces::members::people(r, &space.id)?;
+    Ok(people.iter().all(|member| {
+        member.user.as_deref() == Some(owner_user) && member.role.as_deref() == Some("owner")
+    }))
 }
 
 fn space_boundary(
@@ -1187,7 +1208,7 @@ impl Channels {
             return Ok(None);
         }
         let now = self.now();
-        let (confirmed_external, open, owner_only) =
+        let (open, owner_only, unverified_owner_dm, start, user) =
             self.store().read(|r| -> ChannelResult<_> {
                 let space = steve_store::channel_spaces::rows::get_in_workspace(
                     r,
@@ -1202,36 +1223,48 @@ impl Channels {
                     }
                     _ => false,
                 };
-                Ok((boundary.confirmed_external, open, owner_only))
+                // work starts only when the owner sent it, a /bot command too (any workspace user may send one)
+                let start = sender_is_owner(r, &plan.ws, plan.sender_party_id.as_deref())?;
+                // the owner's own command: what it starts is theirs
+                let user = if command && start {
+                    match plan.sender_party_id.as_deref() {
+                        Some(party) => steve_store::parties::linked_user(r, &plan.ws, party)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let owner_self_command = command && plan.mode == Mode::Own && start;
+                let unverified_owner_dm = if owner_self_command && !open {
+                    match (&space, user.as_deref()) {
+                        (Some(s), Some(sender_user)) if s.connection_id == plan.connection_id => {
+                            let conn_owner =
+                                crate::compose::owner_user(r, &plan.ws, &plan.connection_id).ok();
+                            conn_owner.as_deref() == Some(sender_user)
+                                && owner_command_boundary_allowed(r, s, boundary, sender_user)?
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                Ok((open, owner_only, unverified_owner_dm, start, user))
             })?;
-        // work starts only when the owner sent it, a /bot command too (any workspace user may send one)
-        let start = self
-            .store()
-            .read(|r| sender_is_owner(r, &plan.ws, plan.sender_party_id.as_deref()))?;
         let owner_self_command = command && plan.mode == Mode::Own && start;
         let mut meta = json!({ "chan": chan_meta(self, plan, command)? });
         meta["chan"]["owner_only"] = json!(owner_only);
         meta["chan"]["start"] = json!(start);
         // a trigger word: what is routed is the instruction alone
         let text = turn_text(plan, command);
-        // the owner's own command: what it starts is theirs
-        let user = if command && start {
-            self.store()
-                .read(|r| match plan.sender_party_id.as_deref() {
-                    Some(party) => steve_store::parties::linked_user(r, &plan.ws, party),
-                    None => Ok(None),
-                })?
-        } else {
-            None
-        };
         let turn = Turn {
             space: conv_space(&plan.space_id),
             text,
             meta,
-            // An owner's own `/a` command keeps read-only research enabled on unverified internal/DM
-            // spaces (e.g. `members_incomplete` -> `ExternalBoundary::Unknown`), while non-owner turns,
-            // Bot rule turns, confirmed external chats, `items`, and `owner_only` stay fail-closed.
-            research: open || (owner_self_command && !confirmed_external),
+            // An owner's own `/a` command keeps read-only research enabled on verified internal
+            // spaces or unverified owner-only DMs (`space.kind == "dm"` with zero recorded
+            // non-owner humans), while unverified groups, non-owner turns, Bot rule turns,
+            // confirmed external chats, `items`, and `owner_only` stay fail-closed.
+            research: open || unverified_owner_dm,
             items: open,
             owner_only,
             start,
@@ -1436,7 +1469,6 @@ impl Channels {
         let Some(party_id) = chan["party"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        let now = self.now();
         self.store()
             .read(|r| -> ChannelResult<Option<CalendarCommandScope>> {
                 let Some(space) =
@@ -1444,9 +1476,10 @@ impl Channels {
                 else {
                     return Ok(None);
                 };
-                if space_boundary(r, Some(&space))?.confirmed_external {
+                if space.connection_id != conn_id {
                     return Ok(None);
                 }
+                let boundary = space_boundary(r, Some(&space))?;
                 if !sender_is_owner(r, ws, Some(party_id))? {
                     return Ok(None);
                 }
@@ -1454,6 +1487,9 @@ impl Channels {
                     return Ok(None);
                 };
                 if sender_user.is_empty() {
+                    return Ok(None);
+                }
+                if !owner_command_boundary_allowed(r, &space, boundary, &sender_user)? {
                     return Ok(None);
                 }
                 let Some(conn_row) = steve_store::Connections(r).get(conn_id)? else {
@@ -1473,15 +1509,12 @@ impl Channels {
                 if !self.connections().has_cap(&conn_row, CAL_READ_CAP) {
                     return Ok(None);
                 }
-                let marked = chan["owner_only"] == json!(true);
-                let owner_only = marked && owner_only(r, ws, &space, conn_id, now).unwrap_or(false);
                 let mut allowed_connections = std::collections::HashSet::new();
                 allowed_connections.insert(conn_id.to_string());
                 Ok(Some(CalendarCommandScope {
                     user_id: sender_user,
                     connection_id: conn_id.to_string(),
                     allowed_connections,
-                    owner_only,
                 }))
             })
     }

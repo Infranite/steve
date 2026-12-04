@@ -969,8 +969,25 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(ms[3].meta["research_result"], json!("今天只有一场会"));
 
     // Machine-tool requests still preflight deterministically to `needs_tools` (no research probe).
-    turn(&k, "看下我现在磁盘情况", conv);
+    turn(&k, "看下我现在磁盘情况", conv.clone());
     let ms = settle(&k, SPACE, 6).await;
     assert_eq!(ms[5].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
     assert_eq!(ms[5].meta["error"], json!(true));
+
+    // Plain short question (`det_guard == Some("q")`, not a calendar lookup) in a non-owner-only
+    // space must stay on the lightweight `answer` path rather than escalating to `research`.
+    *res.script.lock().unwrap() = vec![Step::Text("should not run research")];
+    let m4 = turn(&k, "今天天气怎么样？", conv);
+    let ms = settle(&k, SPACE, 8).await;
+    assert_eq!(ms[7].meta["origin"], json!(m4));
+    assert!(
+        ms[7].meta.get("research_result").is_none(),
+        "plain short question in non-owner-only space must not run research: {:?}",
+        ms[7].meta
+    );
+    assert_eq!(
+        host.answered.lock().unwrap().as_slice(),
+        &[m4],
+        "plain short question should use lightweight host.answer"
+    );
 }

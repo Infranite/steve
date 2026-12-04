@@ -1767,232 +1767,341 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
         "Colleague",
     )
     .unwrap();
-    let (peer_party, dm_sp, peer_dm_sp, ext_sp, im_dm_sp) = store
-        .write(
-            |w| -> steve_store::Result<(String, String, String, String, String)> {
-                let mut peer_new = steve_store::NewParty::new("contact", "Colleague", &me_id);
-                peer_new.user_id = Some("u_peer_wired".to_owned());
-                let peer_party = w.contacts().insert("default", &peer_new)?.id;
+    let (peer_party, dm_sp, peer_dm_sp, ext_sp, unverified_grp_sp, im_dm_sp, dm_none_user_sp) =
+        store
+            .write(
+                |w| -> steve_store::Result<(
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                )> {
+                    let mut peer_new = steve_store::NewParty::new("contact", "Colleague", &me_id);
+                    peer_new.user_id = Some("u_peer_wired".to_owned());
+                    let peer_party = w.contacts().insert("default", &peer_new)?.id;
 
-                let other_user = "usr_other_wired";
-                let other_cal_id = "cal_other_wired".to_owned();
-                CalendarRepo::new(w).insert_calendar(
-                    &CalRow {
-                        id: other_cal_id.clone(),
-                        workspace_id: "default".into(),
-                        connection_id: conn_ext.clone(),
-                        owner_user: other_user.into(),
-                        ext_id: "other_ext".into(),
-                        name: "Other User Cal".into(),
-                        color: None,
-                        color_set: false,
-                        kind: "primary".into(),
-                        role: "owner".into(),
-                        share: "private".into(),
-                        party_id: None,
-                        party_set: false,
-                        detail: "full".into(),
-                        enabled: true,
-                        tz: Some("Asia/Shanghai".into()),
-                        sync_cursor: None,
-                        synced_at: Some(now),
-                        full_at: Some(now),
-                        sync_state: "ok".into(),
-                        sync_error: None,
-                        gone: false,
-                    },
-                    now,
-                )?;
-                CalendarRepo::new(w).write_event(
-                    &EventRow {
-                        id: "ev_other_user_wired".into(),
-                        calendar_id: other_cal_id,
-                        workspace_id: "default".into(),
-                        owner_user: other_user.into(),
-                        ext_id: "ext_other".into(),
-                        ical_uid: None,
-                        title: Some("他人私有日程".into()),
-                        start_ms: noon,
-                        end_ms: noon + 1_800_000,
-                        status: "confirmed".into(),
-                        ..Default::default()
-                    },
-                    &[],
-                    now,
-                )?;
-
-                registration::create(
-                    w,
-                    &registration::Space {
-                        ws: "default",
-                        system: "ext_ws",
-                        connection: &conn_ext,
-                        kind: "dm",
-                        external: "oc_wired_dm",
-                        name: "",
-                        member_count: 0,
-                        bot_count: None,
-                        membership_verified_conn: None,
-                        has_external: false,
-                        disclosure: "internal",
-                        muted: false,
-                        platform: Some("feishu"),
+                    let other_user = "usr_other_wired";
+                    let other_cal_id = "cal_other_wired".to_owned();
+                    CalendarRepo::new(w).insert_calendar(
+                        &CalRow {
+                            id: other_cal_id.clone(),
+                            workspace_id: "default".into(),
+                            connection_id: conn_ext.clone(),
+                            owner_user: other_user.into(),
+                            ext_id: "other_ext".into(),
+                            name: "Other User Cal".into(),
+                            color: None,
+                            color_set: false,
+                            kind: "primary".into(),
+                            role: "owner".into(),
+                            share: "private".into(),
+                            party_id: None,
+                            party_set: false,
+                            detail: "full".into(),
+                            enabled: true,
+                            tz: Some("Asia/Shanghai".into()),
+                            sync_cursor: None,
+                            synced_at: Some(now),
+                            full_at: Some(now),
+                            sync_state: "ok".into(),
+                            sync_error: None,
+                            gone: false,
+                        },
                         now,
-                    },
-                )?;
-                let dm_sp =
-                    steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_dm")?
-                        .into_iter()
-                        .find(|s| s.connection_id == conn_ext)
-                        .unwrap()
-                        .id;
-                space_v2::update_meta(
-                    w,
-                    "default",
-                    &dm_sp,
-                    &space_v2::SpaceV2MetaUpdate {
-                        avatar_asset_id: None,
-                        native_url: None,
-                        external_boundary: ExternalBoundary::Unknown,
-                        members_complete: false,
-                        member_count: None,
-                        human_member_count: None,
-                        bot_member_count: None,
-                        verified_conn: None,
-                    },
-                    now,
-                )?;
-
-                registration::create(
-                    w,
-                    &registration::Space {
-                        ws: "default",
-                        system: "ext_ws",
-                        connection: &conn_ext,
-                        kind: "dm",
-                        external: "oc_wired_peer_dm",
-                        name: "",
-                        member_count: 0,
-                        bot_count: None,
-                        membership_verified_conn: None,
-                        has_external: false,
-                        disclosure: "internal",
-                        muted: false,
-                        platform: Some("feishu"),
+                    )?;
+                    CalendarRepo::new(w).write_event(
+                        &EventRow {
+                            id: "ev_other_user_wired".into(),
+                            calendar_id: other_cal_id,
+                            workspace_id: "default".into(),
+                            owner_user: other_user.into(),
+                            ext_id: "ext_other".into(),
+                            ical_uid: None,
+                            title: Some("他人私有日程".into()),
+                            start_ms: noon,
+                            end_ms: noon + 1_800_000,
+                            status: "confirmed".into(),
+                            ..Default::default()
+                        },
+                        &[],
                         now,
-                    },
-                )?;
-                let peer_dm_sp =
-                    steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_peer_dm")?
-                        .into_iter()
-                        .find(|s| s.connection_id == conn_ext)
-                        .unwrap()
-                        .id;
-                space_v2::update_meta(
-                    w,
-                    "default",
-                    &peer_dm_sp,
-                    &space_v2::SpaceV2MetaUpdate {
-                        avatar_asset_id: None,
-                        native_url: None,
-                        external_boundary: ExternalBoundary::Unknown,
-                        members_complete: false,
-                        member_count: None,
-                        human_member_count: None,
-                        bot_member_count: None,
-                        verified_conn: None,
-                    },
-                    now,
-                )?;
+                    )?;
 
-                registration::create(
-                    w,
-                    &registration::Space {
-                        ws: "default",
-                        system: "ext_ws",
-                        connection: &conn_ext,
-                        kind: "group",
-                        external: "oc_wired_ext",
-                        name: "External Group",
-                        member_count: 2,
-                        bot_count: None,
-                        membership_verified_conn: None,
-                        has_external: true,
-                        disclosure: "public",
-                        muted: false,
-                        platform: Some("feishu"),
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_ext,
+                            kind: "dm",
+                            external: "oc_wired_dm",
+                            name: "",
+                            member_count: 0,
+                            bot_count: None,
+                            membership_verified_conn: None,
+                            has_external: false,
+                            disclosure: "internal",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let dm_sp =
+                        steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_dm")?
+                            .into_iter()
+                            .find(|s| s.connection_id == conn_ext)
+                            .unwrap()
+                            .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &dm_sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::Unknown,
+                            members_complete: false,
+                            member_count: None,
+                            human_member_count: None,
+                            bot_member_count: None,
+                            verified_conn: None,
+                        },
                         now,
-                    },
-                )?;
-                let ext_sp =
-                    steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_ext")?
-                        .into_iter()
-                        .find(|s| s.connection_id == conn_ext)
-                        .unwrap()
-                        .id;
-                space_v2::update_meta(
-                    w,
-                    "default",
-                    &ext_sp,
-                    &space_v2::SpaceV2MetaUpdate {
-                        avatar_asset_id: None,
-                        native_url: None,
-                        external_boundary: ExternalBoundary::HasExternal,
-                        members_complete: true,
-                        member_count: Some(2),
-                        human_member_count: Some(2),
-                        bot_member_count: Some(0),
-                        verified_conn: None,
-                    },
-                    now,
-                )?;
+                    )?;
 
-                registration::create(
-                    w,
-                    &registration::Space {
-                        ws: "default",
-                        system: "ext_ws",
-                        connection: &conn_im_only,
-                        kind: "dm",
-                        external: "oc_wired_im_dm",
-                        name: "",
-                        member_count: 0,
-                        bot_count: None,
-                        membership_verified_conn: None,
-                        has_external: false,
-                        disclosure: "internal",
-                        muted: false,
-                        platform: Some("feishu"),
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_ext,
+                            kind: "dm",
+                            external: "oc_wired_peer_dm",
+                            name: "",
+                            member_count: 0,
+                            bot_count: None,
+                            membership_verified_conn: None,
+                            has_external: false,
+                            disclosure: "internal",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let peer_dm_sp = steve_store::channel_spaces::rows::by_chat(
+                        w,
+                        "default",
+                        "oc_wired_peer_dm",
+                    )?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_ext)
+                    .unwrap()
+                    .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &peer_dm_sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::Unknown,
+                            members_complete: false,
+                            member_count: None,
+                            human_member_count: None,
+                            bot_member_count: None,
+                            verified_conn: None,
+                        },
                         now,
-                    },
-                )?;
-                let im_dm_sp =
-                    steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_im_dm")?
-                        .into_iter()
-                        .find(|s| s.connection_id == conn_im_only)
-                        .unwrap()
-                        .id;
-                space_v2::update_meta(
-                    w,
-                    "default",
-                    &im_dm_sp,
-                    &space_v2::SpaceV2MetaUpdate {
-                        avatar_asset_id: None,
-                        native_url: None,
-                        external_boundary: ExternalBoundary::Unknown,
-                        members_complete: false,
-                        member_count: None,
-                        human_member_count: None,
-                        bot_member_count: None,
-                        verified_conn: None,
-                    },
-                    now,
-                )?;
-                let _ = SpaceKind::Direct;
-                Ok((peer_party, dm_sp, peer_dm_sp, ext_sp, im_dm_sp))
-            },
-        )
-        .unwrap();
+                    )?;
+
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_ext,
+                            kind: "group",
+                            external: "oc_wired_ext",
+                            name: "External Group",
+                            member_count: 2,
+                            bot_count: None,
+                            membership_verified_conn: None,
+                            has_external: true,
+                            disclosure: "public",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let ext_sp =
+                        steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_ext")?
+                            .into_iter()
+                            .find(|s| s.connection_id == conn_ext)
+                            .unwrap()
+                            .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &ext_sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::HasExternal,
+                            members_complete: true,
+                            member_count: Some(2),
+                            human_member_count: Some(2),
+                            bot_member_count: Some(0),
+                            verified_conn: None,
+                        },
+                        now,
+                    )?;
+
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_ext,
+                            kind: "group",
+                            external: "oc_wired_unverified_grp",
+                            name: "Unverified Group",
+                            member_count: 0,
+                            bot_count: None,
+                            membership_verified_conn: None,
+                            has_external: false,
+                            disclosure: "internal",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let unverified_grp_sp = steve_store::channel_spaces::rows::by_chat(
+                        w,
+                        "default",
+                        "oc_wired_unverified_grp",
+                    )?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_ext)
+                    .unwrap()
+                    .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &unverified_grp_sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::Unknown,
+                            members_complete: false,
+                            member_count: None,
+                            human_member_count: None,
+                            bot_member_count: None,
+                            verified_conn: None,
+                        },
+                        now,
+                    )?;
+
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_im_only,
+                            kind: "dm",
+                            external: "oc_wired_im_dm",
+                            name: "",
+                            member_count: 0,
+                            bot_count: None,
+                            membership_verified_conn: None,
+                            has_external: false,
+                            disclosure: "internal",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let im_dm_sp =
+                        steve_store::channel_spaces::rows::by_chat(w, "default", "oc_wired_im_dm")?
+                            .into_iter()
+                            .find(|s| s.connection_id == conn_im_only)
+                            .unwrap()
+                            .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &im_dm_sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::Unknown,
+                            members_complete: false,
+                            member_count: None,
+                            human_member_count: None,
+                            bot_member_count: None,
+                            verified_conn: None,
+                        },
+                        now,
+                    )?;
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_ext,
+                            kind: "dm",
+                            external: "oc_wired_owner_dm_none_user",
+                            name: "",
+                            member_count: 0,
+                            bot_count: None,
+                            membership_verified_conn: None,
+                            has_external: false,
+                            disclosure: "internal",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let dm_none_user_sp = steve_store::channel_spaces::rows::by_chat(
+                        w,
+                        "default",
+                        "oc_wired_owner_dm_none_user",
+                    )?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_ext)
+                    .unwrap()
+                    .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &dm_none_user_sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::Unknown,
+                            members_complete: false,
+                            member_count: None,
+                            human_member_count: None,
+                            bot_member_count: None,
+                            verified_conn: None,
+                        },
+                        now,
+                    )?;
+                    let _ = SpaceKind::Direct;
+                    Ok((
+                        peer_party,
+                        dm_sp,
+                        peer_dm_sp,
+                        ext_sp,
+                        unverified_grp_sp,
+                        im_dm_sp,
+                        dm_none_user_sp,
+                    ))
+                },
+            )
+            .unwrap();
 
     // Confirm fail-closed audience scope still reports SpaceOnly / MembersIncomplete / 0.
     let eval_dm = store
@@ -2107,6 +2216,22 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
         true,
         Some(&me_id),
         "tok-ext-space",
+    );
+    seed_cmd_run(
+        &unverified_grp_sp,
+        &conn_ext,
+        &me_party,
+        true,
+        Some(&me_id),
+        "tok-unverified-group",
+    );
+    seed_cmd_run(
+        &dm_none_user_sp,
+        &conn_ext,
+        &me_party,
+        true,
+        None,
+        "tok-none-user",
     );
 
     async fn list_tools(e: &Env, tok: &str) -> Vec<Value> {
@@ -2226,8 +2351,15 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
     let names_back = tool_names(&list_tools(&e, "tok-owner-dm").await);
     assert!(names_back.iter().any(|n| n == "steve_calendar_agenda"));
 
-    // 3) Non-owner `/a`, connection without `cal.read`, and confirmed `HasExternal` stay refused.
-    for tok in ["tok-peer-dm", "tok-im-only", "tok-ext-space"] {
+    // 3) Non-owner `/a`, connection without `cal.read`, confirmed `HasExternal`,
+    //    unverified group (`ExternalBoundary::Unknown`), and `run.user_id = None` stay refused.
+    for tok in [
+        "tok-peer-dm",
+        "tok-im-only",
+        "tok-ext-space",
+        "tok-unverified-group",
+        "tok-none-user",
+    ] {
         let names = tool_names(&list_tools(&e, tok).await);
         for cal_tool in steve_calendar::tools::READ_ONLY {
             assert!(

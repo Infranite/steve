@@ -979,8 +979,9 @@ fn im_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
 }
 
 /// Live read-only calendar authorization of `run`: `Some` only for the workspace owner's `/a`
-/// command turn on a non-confirmed-external channel space whose connection has `cal.read`.
-async fn calendar_grant(
+/// command turn (`run.user_id == Some(scope.user_id)`) on a verified internal channel space or an
+/// unverified DM with zero recorded non-owner humans whose owning connection has `cal.read`.
+pub(super) async fn calendar_grant(
     x: &Extra,
     run: &ThreadTask,
 ) -> Option<steve_channels::conversations::CalendarCommandScope> {
@@ -995,9 +996,7 @@ async fn calendar_grant(
         .map_err(|e| tracing::warn!("research calendar scope not read: {e}"))
         .ok()
         .flatten()?;
-    if let Some(ref run_user) = run.user_id
-        && run_user != &scope.user_id
-    {
+    if run.user_id.as_deref() != Some(scope.user_id.as_str()) {
         return None;
     }
     Some(scope)
