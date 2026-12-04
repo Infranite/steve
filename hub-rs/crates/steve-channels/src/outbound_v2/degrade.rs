@@ -5,8 +5,9 @@
 use steve_channel_api::{
     AccountMode, CapabilityState, CardAction, CardSpec, CardTone, ChannelCapabilities,
     ChannelHello, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode, InlineNode,
-    MentionTarget, MessageContent, MessageLocator, OutboundTarget, PrincipalId, PrincipalRef,
-    RemoteSpaceId, RichTextSpec, SemanticCard, SpaceKind, TextStyleFlags, ThreadTarget,
+    MentionTarget, MessageContent, MessageLocator, OutboundTarget, PrincipalId, PrincipalKind,
+    PrincipalRef, RemoteSpaceId, RichTextSpec, SemanticCard, SpaceKind, TextStyleFlags,
+    ThreadTarget,
 };
 
 use super::chunk::{ChunkInput, chunk_content};
@@ -118,6 +119,9 @@ pub struct OutboundPlan {
 }
 
 /// Determines `@提问人` placement for both `Bot` and `DelegatedUser` (`Mode::Own`) accounts.
+///
+/// Only human requesters other than `self_principal_id` receive an inline mention in group spaces;
+/// bots and system senders are never `@`-mentioned.
 pub fn resolve_mention_placement(
     _mode: AccountMode,
     space_kind: SpaceKind,
@@ -127,6 +131,12 @@ pub fn resolve_mention_placement(
     let Some(req) = requester else {
         return MentionPlacement::None;
     };
+    if !matches!(
+        req.kind,
+        PrincipalKind::Human | PrincipalKind::ExternalGuest
+    ) {
+        return MentionPlacement::None;
+    }
     if matches!(space_kind, SpaceKind::Direct | SpaceKind::SelfNote) {
         return MentionPlacement::None;
     }
@@ -827,8 +837,15 @@ pub(crate) fn build_footer_inlines(
         } else {
             out.push(InlineNode::text("发送给 "));
         }
-        let is_self = rec.id == *self_principal_id;
-        out.push(InlineNode::mention_user(rec.clone(), is_self));
+        if matches!(
+            rec.kind,
+            PrincipalKind::Human | PrincipalKind::ExternalGuest
+        ) {
+            let is_self = rec.id == *self_principal_id;
+            out.push(InlineNode::mention_user(rec.clone(), is_self));
+        } else {
+            out.push(InlineNode::text(rec.readable_label()));
+        }
     }
     Some(out)
 }
@@ -1111,5 +1128,42 @@ mod tests {
         assert!(chunk.plain_fallback.contains("[AI] 收到"));
         assert!(!chunk.plain_fallback.contains("发送给"));
         assert!(!chunk.plain_fallback.contains(DEFAULT_AI_SIGNATURE));
+    }
+
+    #[test]
+    fn non_human_requesters_are_never_at_mentioned_in_body_or_footer() {
+        let self_id = PrincipalId::from("u_self");
+        let bot_ref = PrincipalRef::bot("bot_alarm", "AlarmBot");
+        let sys_ref = PrincipalRef::system("sys_1");
+
+        for group_kind in [SpaceKind::Group, SpaceKind::Channel, SpaceKind::Forum] {
+            for mode in [AccountMode::Bot, AccountMode::DelegatedUser] {
+                assert_eq!(
+                    resolve_mention_placement(mode, group_kind, &self_id, Some(&bot_ref)),
+                    MentionPlacement::None
+                );
+                assert_eq!(
+                    resolve_mention_placement(mode, group_kind, &self_id, Some(&sys_ref)),
+                    MentionPlacement::None
+                );
+            }
+        }
+
+        let footer = build_footer_inlines(
+            AccountMode::Bot,
+            &self_id,
+            &OutboundAttribution {
+                signature: None,
+                recipient: Some(bot_ref),
+                show_ai_mark: false,
+            },
+        )
+        .expect("recipient footer present");
+        assert!(
+            !footer
+                .iter()
+                .any(|node| matches!(node, InlineNode::Mention { .. })),
+            "bot recipient must degrade to plain text instead of @mention: {footer:?}"
+        );
     }
 }
