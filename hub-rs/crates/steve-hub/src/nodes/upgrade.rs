@@ -935,13 +935,28 @@ impl Upgrades {
                         return;
                     }
                     let (store, node_id) = (me.store.clone(), n.node_id.clone());
-                    let Ok(Ok(latest)) = tokio::task::spawn_blocking(move || {
-                        store.read(|c| store_nodes::upgrade_latest(c, &node_id))
-                    })
-                    .await
+                    let Ok(Ok(Some((current_policy, latest)))) =
+                        tokio::task::spawn_blocking(move || {
+                            store.read(|c| {
+                                let Some(node) = store_nodes::get(c, &node_id)? else {
+                                    return Ok::<_, steve_store::StoreError>(None);
+                                };
+                                if node.local || node.state != "active" {
+                                    return Ok(None);
+                                }
+                                let default = store_nodes::upgrade_default(c)?;
+                                let current_policy = node.upgrade_policy.unwrap_or(default);
+                                let latest = store_nodes::upgrade_latest(c, &node_id)?;
+                                Ok(Some((current_policy, latest)))
+                            })
+                        })
+                        .await
                     else {
                         return;
                     };
+                    if current_policy != "auto" {
+                        return;
+                    }
                     if latest.as_ref().is_some_and(|l| {
                         !UPGRADE_DONE.contains(&l.phase.as_str())
                             || store_nodes::upgrade_build_matches(
@@ -2569,7 +2584,7 @@ mod tests {
                         10,
                     ),
                 )?;
-                Ok(())
+                Ok::<_, steve_store::StoreError>(())
             })
             .unwrap();
         f.up.sweep().await;
@@ -2612,7 +2627,7 @@ mod tests {
                         10,
                     ),
                 )?;
-                Ok(())
+                Ok::<_, steve_store::StoreError>(())
             })
             .unwrap();
         f_fail.up.sweep().await;
@@ -2643,6 +2658,65 @@ mod tests {
             "failed same-version build must not be retried automatically"
         );
 
+        // 2b. A prior `failed` same-version attempt on @c blocks retrying @c,
+        //     but does NOT block upgrading to a newer same-version commit @d.
+        let f_after_fail_same = fixture(true, Some(build("0.25.0", 'c')), 1000);
+        f_after_fail_same.node.set_build(Some(build("0.25.0", 'b')));
+        f_after_fail_same
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_failed_c",
+                        "0.25.0",
+                        &"c".repeat(40),
+                        "0.25.0",
+                        "failed",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f_after_fail_same.up.sweep().await;
+        assert!(f_after_fail_same.node.staged_upgrades().is_empty());
+
+        let f_after_fail_new = fixture(true, Some(build("0.25.0", 'd')), 1000);
+        f_after_fail_new.node.set_build(Some(build("0.25.0", 'b')));
+        f_after_fail_new
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_failed_c",
+                        "0.25.0",
+                        &"c".repeat(40),
+                        "0.25.0",
+                        "failed",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f_after_fail_new.up.sweep().await;
+        let promoted = f_after_fail_new
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(promoted.operation_id, "nup_failed_c");
+        assert_eq!(promoted.commit_sha, "d".repeat(40));
+        assert_eq!(
+            ended(&f_after_fail_new, &promoted.operation_id).await.phase,
+            "succeeded"
+        );
+        assert_eq!(f_after_fail_new.node.staged_upgrades().len(), 1);
+
         // 3. Different version -> unchanged auto-upgrade behavior.
         let f_ver = fixture(true, Some(build("0.26.0", 'd')), 1000);
         f_ver.node.set_build(Some(build("0.25.0", 'b')));
@@ -2661,7 +2735,7 @@ mod tests {
                         10,
                     ),
                 )?;
-                Ok(())
+                Ok::<_, steve_store::StoreError>(())
             })
             .unwrap();
         f_ver.up.sweep().await;
@@ -2700,7 +2774,7 @@ mod tests {
                         10,
                     ),
                 )?;
-                Ok(())
+                Ok::<_, steve_store::StoreError>(())
             })
             .unwrap();
         dev_empty_commit.up.sweep().await;

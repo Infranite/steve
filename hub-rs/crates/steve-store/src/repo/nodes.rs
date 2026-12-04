@@ -459,7 +459,7 @@ pub fn upgrade_reconcile_observed(
     commit: &str,
     now: i64,
 ) -> Result<Option<UpgradeRow>> {
-    let Some(latest) = upgrade_latest_on(&tx.conn, node_id)? else {
+    let Some(latest) = upgrade_latest_on(tx.conn, node_id)? else {
         return Ok(None);
     };
     if !matches!(
