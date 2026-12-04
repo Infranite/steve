@@ -948,8 +948,13 @@ fn clear_connection_membership_verified(ch: &Channels, connection_id: &str) {
             w,
             connection_id,
             now,
-        )
+        )?;
+        // Invalidate inside the SQLite write lock (lock order: store.write -> MemberSyncState)
+        // so no pre-reset background member sync can commit a stale snapshot afterward.
+        ch.member_sync_cache().invalidate_connection(connection_id);
+        Ok::<_, steve_store::StoreError>(())
     }) {
+        ch.member_sync_cache().invalidate_connection(connection_id);
         tracing::warn!(
             connection = connection_id,
             "channel.v2 failed to clear membership verification on connection reset: {err}"

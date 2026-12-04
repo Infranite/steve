@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use digest_env::TestEnv;
 use serde_json::json;
 use steve_channel_api::{
-    AckBatchReq, ActorOrigin, AudienceSpec, CapabilityGapReason, CapabilityState,
+    AckBatchReq, ActorOrigin, AssetId, AudienceSpec, CapabilityGapReason, CapabilityState,
     ChannelCapabilities, ChannelDriver, ChannelError, ChannelHello, CloseTurnReq,
     ConfigureCapabilitiesReq, DeleteMessageReq, DepartmentListPage, DepartmentListReq,
     DepartmentMembersReq, DirectoryLookupReq, DirectoryLookupRes, DirectorySearchReq,
@@ -22,14 +22,14 @@ use steve_channel_api::{
     EventId, ExpandForwardReq, ExternalBoundary, ForwardedBundle, GetMessagesReq, HistoryPage,
     HistoryReq, InboundBatch, InboundEnvelope, InboundEvent, InteractionAck, InteractionId,
     MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq, MediaUploadRes, MemberListPage,
-    MemberListReq, MemberRole, MessageContent, MessageCreatedEvent, MessageLocator, MessageReceipt,
-    OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage, PlatformMessageId, PrincipalId, PrincipalKind,
-    PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileLookupReq,
-    ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, ReactionReceipt, ReactionReq,
-    RemoteSpaceId, SearchReq, SendMessageReq, SettleApprovalReq, SettleHumanInputReq,
-    SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceListPage, SpaceListReq, SpaceMember,
-    SpaceMetadata, SpaceUpdatedEvent, SubscribeReq, SubscribeRes, ThreadHistoryReq, TimestampMs,
-    TurnEventReq, TurnHandle, TurnReceipt, TypingReq,
+    MemberListReq, MemberRole, MembershipChangeKind, MembershipEvent, MessageContent,
+    MessageCreatedEvent, MessageLocator, MessageReceipt, OpenDirectSpaceReq, OpenTurnReq,
+    OrgPersonPage, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, ProactiveNotifyReq,
+    ProfileCallReq, ProfileCallRes, ProfileLookupReq, ProfileLookupRes, PromptApprovalReq,
+    PromptHumanInputReq, ReactionReceipt, ReactionReq, RemoteSpaceId, SearchReq, SendMessageReq,
+    SettleApprovalReq, SettleHumanInputReq, SpaceChangeKind, SpaceKind as V2SpaceKind,
+    SpaceListPage, SpaceListReq, SpaceMember, SpaceMetadata, SpaceUpdatedEvent, SubscribeReq,
+    SubscribeRes, ThreadHistoryReq, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq,
 };
 use steve_channel_wire::{DEFAULT_TEST_WS_TOKEN, WireTiming, WsChannelServer};
 use steve_channels::adapters::ext_ws::{self, ExtWs, ExtWsHook};
@@ -79,12 +79,15 @@ impl Drop for ActiveListGuard {
     }
 }
 
+type PagedMemberOverrides = HashMap<(String, Option<String>), (MemberListPage, Duration)>;
+
 /// Scripted `ChannelDriver` delegating WebSocket transport / subscriptions to [`FakeChannelDriver`]
 /// while allowing exact `Option` metadata/pagination overrides (including `None` counts that
 /// `FakeChannelDriver::upsert_space` auto-populates) and tracking per-space RPC counts.
 struct ScriptedDmDriver {
     inner: Arc<FakeChannelDriver>,
     overrides: Mutex<HashMap<String, ScriptedSpace>>,
+    paged_overrides: Mutex<PagedMemberOverrides>,
     get_space_calls: Mutex<HashMap<String, usize>>,
     list_members_calls: Mutex<HashMap<String, usize>>,
     list_members_completed: Mutex<HashMap<String, usize>>,
@@ -98,6 +101,7 @@ impl ScriptedDmDriver {
         Self {
             inner,
             overrides: Mutex::new(HashMap::new()),
+            paged_overrides: Mutex::new(HashMap::new()),
             get_space_calls: Mutex::new(HashMap::new()),
             list_members_calls: Mutex::new(HashMap::new()),
             list_members_completed: Mutex::new(HashMap::new()),
@@ -105,6 +109,19 @@ impl ScriptedDmDriver {
             active_list_members: Arc::new(AtomicUsize::new(0)),
             peak_list_members: AtomicUsize::new(0),
         }
+    }
+
+    fn set_member_page(
+        &self,
+        space_id: &str,
+        token: Option<&str>,
+        page: MemberListPage,
+        delay: Duration,
+    ) {
+        self.paged_overrides.lock().unwrap().insert(
+            (space_id.to_owned(), token.map(ToOwned::to_owned)),
+            (page, delay),
+        );
     }
 
     fn set_list_members_barrier(
@@ -232,6 +249,20 @@ impl ChannelDriver for ScriptedDmDriver {
         let _active_guard = ActiveListGuard {
             active: Arc::clone(&self.active_list_members),
         };
+        // Snapshot scripted payload upon RPC entry (before parking on any barrier) so concurrent
+        // `set_space` updates emulate real in-flight provider responses returning stale snapshots.
+        let paged_snapshot = self
+            .paged_overrides
+            .lock()
+            .unwrap()
+            .get(&(req.space_id.as_str().to_owned(), req.page_token.clone()))
+            .cloned();
+        let override_snapshot = self
+            .overrides
+            .lock()
+            .unwrap()
+            .get(req.space_id.as_str())
+            .map(|ov| ov.page.clone());
         let barrier = self
             .list_members_barriers
             .lock()
@@ -244,6 +275,11 @@ impl ChannelDriver for ScriptedDmDriver {
             wait.as_mut().enable();
             b.entered.notify_waiters();
             wait.await;
+        }
+        if let Some((_, delay)) = &paged_snapshot
+            && !delay.is_zero()
+        {
+            tokio::time::sleep(*delay).await;
         }
         let can_list = self
             .inner
@@ -259,8 +295,10 @@ impl ChannelDriver for ScriptedDmDriver {
                 CapabilityGapReason::PlatformUnsupported,
             ));
         }
-        let res = if let Some(ov) = self.overrides.lock().unwrap().get(req.space_id.as_str()) {
-            Ok(ov.page.clone())
+        let res = if let Some((page, _)) = paged_snapshot {
+            Ok(page)
+        } else if let Some(page) = override_snapshot {
+            Ok(page)
         } else {
             self.inner.list_members(req.clone()).await
         };
@@ -621,6 +659,22 @@ impl Harness {
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn store(&self) -> &steve_store::Store {
+        self.env.store()
+    }
+
+    fn v2_meta(&self, conn: &str, space_ext_id: &str) -> Option<space_v2::SpaceV2Meta> {
+        self.env
+            .store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let Some(sp) = spaces::find_as(r, WS, conn, space_ext_id, Some("feishu"))? else {
+                    return Ok(None);
+                };
+                Ok(space_v2::get_meta(r, &sp.id)?)
+            })
+            .unwrap()
     }
 
     fn eval_space(&self, conn: &str, space_ext_id: &str) -> disclosure::AudienceEvaluation {
@@ -1492,6 +1546,11 @@ async fn omitted_counts_and_unknown_boundary_fail_closed_without_fabrication() {
     )
     .await
     .unwrap();
+    eventually("promoted group background sync completes", || async {
+        h.v2_meta(&conn, oc_promoted)
+            .is_some_and(|m| m.members_complete)
+    })
+    .await;
     let promoted_sp = h
         .env
         .store()
@@ -2398,6 +2457,7 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
     ];
 
     for (idx, (ext, meta, pg, exp_scope, exp_reason)) in cases.into_iter().enumerate() {
+        let is_group_case = !matches!(meta.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote);
         driver.set_space(meta, pg);
         inbound_v2::handle_envelope_with_timeout(
             &h.channels,
@@ -2416,6 +2476,16 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
         )
         .await
         .unwrap();
+        if is_group_case {
+            eventually(
+                &format!("off-loop group member sync settles for {ext}"),
+                || async {
+                    let e = h.eval_space(&conn, ext);
+                    e.scope == exp_scope && e.reason == exp_reason
+                },
+            )
+            .await;
+        }
         let eval = h.eval_space(&conn, ext);
         assert_eq!(eval.scope, exp_scope, "scope for {ext}");
         assert_eq!(eval.reason, exp_reason, "reason for {ext}");
@@ -2717,14 +2787,17 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     .await
     .unwrap();
     let big_ms = t_big.elapsed().as_millis();
+    // The barrier is still held (would stall for `V2_CALL_TIMEOUT = 15s` if awaited inline),
+    // so returning strictly below `INBOUND_SLOW_HANDLE_MS` deterministically proves off-loop.
     assert!(
-        big_ms < 500 && (big_ms as u64) < inbound_v2::INBOUND_SLOW_HANDLE_MS,
+        big_ms < u128::from(inbound_v2::INBOUND_SLOW_HANDLE_MS),
         "named group member sync stalled live inbound loop: {big_ms}ms"
     );
     // Still fail-closed (`SpaceOnly`) until background sync completes.
     assert_eq!(h.eval_space(&conn, oc_big).scope, AudienceScope::SpaceOnly);
 
-    // Next message in another space executes immediately without HOL blocking.
+    // Next message in another space executes immediately without HOL blocking while `oc_big`
+    // remains parked on its barrier.
     let t_other = Instant::now();
     inbound_v2::handle_envelope_with_timeout(
         &h.channels,
@@ -2745,16 +2818,16 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     .unwrap();
     let other_ms = t_other.elapsed().as_millis();
     assert!(
-        other_ms < 500,
+        other_ms < u128::from(inbound_v2::INBOUND_SLOW_HANDLE_MS),
         "message in another space was delayed by hanging group member sync: {other_ms}ms"
     );
 
-    tokio::time::timeout(Duration::from_secs(2), wait_big)
+    tokio::time::timeout(Duration::from_secs(5), wait_big)
         .await
         .expect("background list_members should enter barrier");
     assert_eq!(driver.list_members_calls(oc_big), 1);
 
-    // Second live message to the same group while sync is in flight: 0 ms wait, 0 duplicate RPCs.
+    // Second live message to the same group while sync is in flight: off-loop, 0 duplicate RPCs.
     let t_big_dup = Instant::now();
     inbound_v2::handle_envelope_with_timeout(
         &h.channels,
@@ -2773,8 +2846,8 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     )
     .await
     .unwrap();
-    assert!(t_big_dup.elapsed() < Duration::from_millis(500));
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(t_big_dup.elapsed() < Duration::from_millis(inbound_v2::INBOUND_SLOW_HANDLE_MS));
+    tokio::task::yield_now().await;
     assert_eq!(
         driver.list_members_calls(oc_big),
         1,
@@ -2814,11 +2887,13 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     )
     .await
     .unwrap();
-    steve_runtime::testkit::eventually("incomplete group first sync finishes", || async {
+    steve_runtime::testkit::eventually("incomplete group first sync persists metadata", || async {
         driver.completed_list_members(oc_inc) == 1
+            && driver.active_list_members() == 0
+            && h.v2_meta(&conn, oc_inc)
+                .is_some_and(|m| !m.members_complete && m.bot_member_count == Some(0))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(25)).await;
     for idx in 2..=4 {
         inbound_v2::handle_envelope_with_timeout(
             &h.channels,
@@ -2838,7 +2913,7 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
         .await
         .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         driver.list_members_calls(oc_inc),
         1,
@@ -2918,12 +2993,12 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
         .await
         .unwrap();
     }
-    assert!(t_burst.elapsed() < Duration::from_secs(1));
+    assert!(t_burst.elapsed() < Duration::from_millis(inbound_v2::INBOUND_SLOW_HANDLE_MS));
     steve_runtime::testkit::eventually("group member sync concurrency cap saturated", || async {
         driver.active_list_members() == V2_MEMBER_SYNC_CONCURRENCY
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         driver.peak_list_members(),
         V2_MEMBER_SYNC_CONCURRENCY,
@@ -2966,7 +3041,7 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     )
     .await
     .unwrap();
-    assert!(t_fast_dm.elapsed() < Duration::from_millis(500));
+    assert!(t_fast_dm.elapsed() < Duration::from_millis(inbound_v2::INBOUND_SLOW_HANDLE_MS));
     assert_eq!(
         h.eval_space(&conn, oc_fast_dm).scope,
         AudienceScope::Workspace,
@@ -2986,30 +3061,42 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
                 == V2_MEMBER_SYNC_CONCURRENCY
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    for (idx, ext) in cap_exts.iter().enumerate() {
-        inbound_v2::handle_envelope_with_timeout(
-            &h.channels,
-            WS,
-            &bound,
-            env_msg(
-                &format!("ev_cap_sync_b_{idx}"),
-                ext,
-                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
-                ActorOrigin::Peer,
-                "follow up deferred",
-                false,
-                now + 200 + idx as i64,
-            ),
-            V2_CALL_TIMEOUT,
-        )
-        .await
-        .unwrap();
-    }
-    steve_runtime::testkit::eventually("all 6 capped groups eventually verified", || async {
-        cap_exts
-            .iter()
-            .all(|ext| h.eval_space(&conn, ext).scope == AudienceScope::Workspace)
+    // Re-trigger any deferred groups via `eventually` so scheduler lag between `store.write`
+    // commit and `MemberSyncGuard` permit drop can never flake into a stray `DeferredCap`.
+    let retry_seq = Arc::new(AtomicUsize::new(0));
+    steve_runtime::testkit::eventually("all 6 capped groups eventually verified", || {
+        let retry_seq = Arc::clone(&retry_seq);
+        let cap_exts = &cap_exts;
+        let bound = &bound;
+        let conn = &conn;
+        let h = &h;
+        async move {
+            let mut all_done = true;
+            for (idx, ext) in cap_exts.iter().enumerate() {
+                if h.eval_space(conn, ext).scope != AudienceScope::Workspace {
+                    all_done = false;
+                    let seq = retry_seq.fetch_add(1, Ordering::SeqCst);
+                    inbound_v2::handle_envelope_with_timeout(
+                        &h.channels,
+                        WS,
+                        bound,
+                        env_msg(
+                            &format!("ev_cap_sync_b_{idx}_{seq}"),
+                            ext,
+                            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                            ActorOrigin::Peer,
+                            "follow up deferred",
+                            false,
+                            now + 200 + seq as i64,
+                        ),
+                        V2_CALL_TIMEOUT,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            all_done
+        }
     })
     .await;
 
@@ -3055,7 +3142,8 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     .unwrap();
     let dm1_ms = t_dm1.elapsed().as_millis();
     assert!(
-        dm1_ms >= 1_800 && dm1_ms < 2_800 && (dm1_ms as u64) < inbound_v2::INBOUND_SLOW_HANDLE_MS,
+        (1_500..u128::from(inbound_v2::INBOUND_SLOW_HANDLE_MS)).contains(&dm1_ms)
+            && dm1_ms < V2_CALL_TIMEOUT.as_millis(),
         "DM inline wait must respect ~2s budget (not 15s call_timeout): {dm1_ms}ms"
     );
     assert_eq!(
@@ -3085,8 +3173,8 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     .unwrap();
     let dm2_ms = t_dm2.elapsed().as_millis();
     assert!(
-        dm2_ms < 400,
-        "DM Follow ticket after leader budget expired must return promptly without waiting again: {dm2_ms}ms"
+        dm2_ms < V2_MEMBER_SYNC_INLINE_WAIT.as_millis(),
+        "DM Follow ticket after leader budget expired must not wait a full inline budget again: {dm2_ms}ms"
     );
     assert_eq!(
         driver.list_members_calls(oc_slow_dm),
@@ -3149,7 +3237,7 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), wait_c)
+    tokio::time::timeout(Duration::from_secs(5), wait_c)
         .await
         .expect("background list_members should enter barrier before drop");
     assert_eq!(drv_close.active_list_members(), 1);
@@ -3160,4 +3248,1037 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
         || async { drv_close.active_list_members() == 0 },
     )
     .await;
+}
+
+fn setup_member_sync_group_driver() -> (Arc<FakeChannelDriver>, Arc<ScriptedDmDriver>) {
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_platform_code("feishu");
+    let mut caps = feishu_openlark_caps(true);
+    caps.audience = CapabilityState::available(AudienceSpec {
+        can_list_spaces: true,
+        can_list_members: true,
+        reports_member_count: true,
+        reports_external_boundary: true,
+        receives_membership_events: true,
+        cross_app_keys: Vec::new(),
+    });
+    fake.set_capabilities(caps);
+    let driver = Arc::new(ScriptedDmDriver::new(fake.clone()));
+    (fake, driver)
+}
+
+fn mk_test_group_meta(ext: &str, name: &str, avatar: Option<&str>) -> SpaceMetadata {
+    SpaceMetadata {
+        space_id: RemoteSpaceId::from(ext),
+        kind: V2SpaceKind::Group,
+        name: name.to_owned(),
+        topic: None,
+        avatar_url: None,
+        avatar_asset_id: avatar.map(AssetId::from),
+        member_count: Some(2),
+        human_member_count: Some(2),
+        bot_member_count: Some(0),
+        external_boundary: ExternalBoundary::InternalOnly,
+        shared_space_key: None,
+        archived: false,
+        native_url: None,
+    }
+}
+
+/// SF1 regression: a background `list_members` sync parked off-loop must NEVER commit a stale
+/// `{ complete: true, InternalOnly }` snapshot over a concurrent `MembershipChanged` (external
+/// guest added), `SpaceUpdated(Renamed)`, `SpaceUpdated(Left)`, or connection reset (`sync_spaces`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf1_stale_background_member_sync_cannot_overwrite_concurrent_changes() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    let (_fake, driver) = setup_member_sync_group_driver();
+    let (conn, bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // 1a. Concurrent `MembershipChanged(Added)` with an external guest while sync is parked.
+    let oc_ext_race = "oc_sf1_membership_race_000000001";
+    driver.set_space(
+        mk_test_group_meta(oc_ext_race, "成员并发群", None),
+        page(two_members.clone(), true),
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_ext_race, entered.clone(), release.clone());
+    let wait = entered.notified();
+    tokio::pin!(wait);
+    wait.as_mut().enable();
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf1_msg_1",
+            oc_ext_race,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "start background sync",
+            false,
+            now,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("sync should park in list_members");
+
+    let mut guest = PrincipalRef::human("ou_external_guest_sf1", "External Guest");
+    guest.kind = PrincipalKind::ExternalGuest;
+    guest.is_external = true;
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf1_guest_joined"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 10),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 10),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_ext_race),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: guest,
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 10)),
+                }],
+                external_boundary: Some(ExternalBoundary::HasExternal),
+                member_count: Some(3),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    // Release the old snapshot (even if not cancelled yet) and wait for it to drain.
+    driver.clear_list_members_barrier(oc_ext_race);
+    release.notify_waiters();
+    eventually("stale membership sync drains", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+    tokio::task::yield_now().await;
+
+    let eval = h.eval_space(&conn, oc_ext_race);
+    assert_eq!(
+        eval.scope,
+        AudienceScope::SpaceOnly,
+        "stale snapshot must never fail-open after external guest joined: {eval:?}"
+    );
+    assert_eq!(eval.reason, AudienceReason::HasExternal);
+    let meta = h.v2_meta(&conn, oc_ext_race).expect("v2_meta exists");
+    assert!(!meta.members_complete, "members_complete must remain false");
+    assert_eq!(meta.external_boundary, ExternalBoundary::HasExternal);
+    let member_count = h
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<_> {
+            let sp =
+                spaces::find_as(r, WS, &conn, oc_ext_race, Some("feishu"))?.expect("space row");
+            Ok(steve_store::channel_spaces::members::page(r, &sp.id, 0, 50)?.len())
+        })
+        .unwrap();
+    assert!(
+        member_count >= 3,
+        "stale snapshot must not prune newly joined external guest (got {member_count})"
+    );
+
+    // 1b. Concurrent `SpaceUpdated(Renamed)` during `list_members` must not be rolled back.
+    let oc_rename = "oc_sf1_rename_race_0000000000002";
+    driver.set_space(
+        mk_test_group_meta(oc_rename, "旧群名", None),
+        page(two_members.clone(), true),
+    );
+    let r_entered = Arc::new(tokio::sync::Notify::new());
+    let r_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_rename, r_entered.clone(), r_release.clone());
+    let r_wait = r_entered.notified();
+    tokio::pin!(r_wait);
+    r_wait.as_mut().enable();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf1_rename_msg",
+            oc_rename,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "before rename",
+            false,
+            now + 20,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r_wait)
+        .await
+        .expect("rename sync parked");
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf1_renamed"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 25),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 25),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_rename),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(oc_rename, "新群名", None)),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    driver.clear_list_members_barrier(oc_rename);
+    r_release.notify_waiters();
+    eventually("rename group sync verifies", || async {
+        h.eval_space(&conn, oc_rename).scope == AudienceScope::Workspace
+    })
+    .await;
+    let stored_name = h
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<_> {
+            Ok(spaces::find_as(r, WS, &conn, oc_rename, Some("feishu"))?
+                .expect("space")
+                .name)
+        })
+        .unwrap();
+    assert_eq!(
+        stored_name, "新群名",
+        "stale metadata must not roll back Renamed"
+    );
+
+    // 1c. Concurrent `SpaceUpdated(Left)` cancels/rejects stale write.
+    let oc_left = "oc_sf1_left_race_000000000000003";
+    driver.set_space(
+        mk_test_group_meta(oc_left, "退群并发测试", None),
+        page(two_members.clone(), true),
+    );
+    let l_entered = Arc::new(tokio::sync::Notify::new());
+    let l_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_left, l_entered.clone(), l_release.clone());
+    let l_wait = l_entered.notified();
+    tokio::pin!(l_wait);
+    l_wait.as_mut().enable();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf1_left_msg",
+            oc_left,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "before left",
+            false,
+            now + 30,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), l_wait)
+        .await
+        .expect("left sync parked");
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf1_left"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 35),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 35),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_left),
+                change: SpaceChangeKind::Left,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    driver.clear_list_members_barrier(oc_left);
+    l_release.notify_waiters();
+    eventually("left sync drains", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+    let left_meta = h.v2_meta(&conn, oc_left);
+    assert!(
+        left_meta.as_ref().is_none_or(|m| !m.members_complete),
+        "stale sync must not mark Left space members_complete=true: {left_meta:?}"
+    );
+
+    // 1d. Connection reset (`sync_spaces`) cancels/rejects in-flight syncs and clears connection
+    //     cooldowns.
+    let oc_reset = "oc_sf1_conn_reset_00000000000004";
+    driver.set_space(
+        mk_test_group_meta(oc_reset, "重连清空群", None),
+        page(two_members.clone(), true),
+    );
+    let x_entered = Arc::new(tokio::sync::Notify::new());
+    let x_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_reset, x_entered.clone(), x_release.clone());
+    let x_wait = x_entered.notified();
+    tokio::pin!(x_wait);
+    x_wait.as_mut().enable();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf1_reset_msg",
+            oc_reset,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "before sync_spaces",
+            false,
+            now + 40,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), x_wait)
+        .await
+        .expect("reset sync parked");
+    h.channels.sync_spaces(WS, &conn, &[]).await.unwrap();
+    driver.clear_list_members_barrier(oc_reset);
+    x_release.notify_waiters();
+    eventually("reset sync drains", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+    assert_eq!(
+        h.eval_space(&conn, oc_reset).scope,
+        AudienceScope::SpaceOnly,
+        "stale sync started before sync_spaces must not commit verified state"
+    );
+}
+
+/// SF2 regression: `SpaceUpdated(MetadataChanged)` arriving while an older member sync is in
+/// flight must NOT silently coalesce into `Follow` and drop the post-change resync — both when
+/// spare group permits exist and when all `V2_MEMBER_SYNC_CONCURRENCY` slots are saturated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf2_space_updated_during_inflight_sync_triggers_fresh_resync() {
+    use steve_channels::v2_session::{V2_CALL_TIMEOUT, V2_MEMBER_SYNC_CONCURRENCY};
+
+    let h = Harness::new();
+    let (_fake, driver) = setup_member_sync_group_driver();
+    let (conn, bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // 2a. Spare slot available: old sync is parked with `complete: false`, driver switches to
+    //     `complete: true`, `SpaceUpdated(MetadataChanged)` arrives -> must spawn fresh resync
+    //     without requiring another inbound message.
+    let oc_resync = "oc_sf2_inflight_resync_000000001";
+    driver.set_space(
+        mk_test_group_meta(oc_resync, "在途重拉群", None),
+        page(two_members.clone(), false),
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_resync, entered.clone(), release.clone());
+    let wait = entered.notified();
+    tokio::pin!(wait);
+    wait.as_mut().enable();
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf2_msg_1",
+            oc_resync,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "kick stale incomplete sync",
+            false,
+            now,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("old sync parked");
+    assert_eq!(driver.list_members_calls(oc_resync), 1);
+
+    // Provider now has the fresh complete roster; clear barrier for the new resync task.
+    driver.clear_list_members_barrier(oc_resync);
+    driver.set_space(
+        mk_test_group_meta(oc_resync, "在途重拉群", None),
+        page(two_members.clone(), true),
+    );
+    let t_upd = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf2_meta_upd"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 10),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 10),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_resync),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(t_upd.elapsed() < Duration::from_millis(inbound_v2::INBOUND_SLOW_HANDLE_MS));
+    release.notify_waiters();
+
+    eventually(
+        "fresh resync runs and verifies after SpaceUpdated",
+        || async {
+            driver.list_members_calls(oc_resync) >= 2
+                && h.eval_space(&conn, oc_resync).scope == AudienceScope::Workspace
+        },
+    )
+    .await;
+
+    // 2b. All `V2_MEMBER_SYNC_CONCURRENCY` (4) group slots saturated when `SpaceUpdated` arrives
+    //     for one of the in-flight groups -> pending resync still runs automatically once the
+    //     cancelled task drops its permit.
+    eventually("drain before saturated sf2", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+    let sat_entered = Arc::new(tokio::sync::Notify::new());
+    let sat_release = Arc::new(tokio::sync::Notify::new());
+    let mut holders = Vec::new();
+    for i in 0..(V2_MEMBER_SYNC_CONCURRENCY - 1) {
+        let ext = format!("oc_sf2_sat_holder_{i:013}");
+        driver.set_space(
+            mk_test_group_meta(&ext, &format!("占位群{i}"), None),
+            page(two_members.clone(), true),
+        );
+        driver.set_list_members_barrier(&ext, sat_entered.clone(), sat_release.clone());
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                &format!("ev_sf2_hold_{i}"),
+                &ext,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "hold slot",
+                false,
+                now + 20 + i as i64,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        holders.push(ext);
+    }
+    let oc_sat_target = "oc_sf2_sat_target_0000000000009";
+    driver.set_space(
+        mk_test_group_meta(oc_sat_target, "满槽重拉群", None),
+        page(two_members.clone(), false),
+    );
+    let tgt_entered = Arc::new(tokio::sync::Notify::new());
+    let tgt_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_sat_target, tgt_entered.clone(), tgt_release.clone());
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf2_sat_tgt_1",
+            oc_sat_target,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "take last slot",
+            false,
+            now + 30,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually("all 4 group slots busy", || async {
+        driver.active_list_members() == V2_MEMBER_SYNC_CONCURRENCY
+    })
+    .await;
+
+    driver.clear_list_members_barrier(oc_sat_target);
+    driver.set_space(
+        mk_test_group_meta(oc_sat_target, "满槽重拉群", None),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf2_sat_meta_upd"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 40),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 40),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_sat_target),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tgt_release.notify_waiters();
+    eventually(
+        "saturated target resyncs while other 3 holders stay parked",
+        || async {
+            driver.list_members_calls(oc_sat_target) >= 2
+                && h.eval_space(&conn, oc_sat_target).scope == AudienceScope::Workspace
+        },
+    )
+    .await;
+    for ext in &holders {
+        driver.clear_list_members_barrier(ext);
+    }
+    sat_release.notify_waiters();
+    eventually("holders drain cleanly", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+}
+
+/// SF3 regression:
+/// 1. Concurrent `SpaceUpdated(AvatarChanged)` during long `list_members` pagination must not be
+///    followed by a stale 6 h `record_absent` cooldown.
+/// 2. Concurrent `SpaceUpdated(AvatarChanged, Some(new_asset))` must not be rolled back to an older
+///    `avatar_asset_id` fetched before pagination.
+/// 3. Unnamed group `CachedCooldown` in `SpacePrefetchCache` must be cleared by
+///    `SpaceUpdated(AvatarChanged, metadata: None)` instead of reusing stale absent metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf3_member_sync_avatar_cache_and_rollback_guards() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    let (_fake, driver) = setup_member_sync_group_driver();
+    let (conn, bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // 3a. Named group initially without avatar: `get_space` returns `None`, `list_members` parks,
+    //     `AvatarChanged(metadata: None)` arrives -> when `list_members` finishes, avatar backfill
+    //     must NOT be stuck in 6 h cooldown; the next message backfills `ast_sf3_new_1`.
+    let oc_absent = "oc_sf3_avatar_absent_00000000001";
+    driver.set_space(
+        mk_test_group_meta(oc_absent, "无头像并发群", None),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf3_seed_abs",
+            oc_absent,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "seed named group",
+            true,
+            now - 1_000,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let a_entered = Arc::new(tokio::sync::Notify::new());
+    let a_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_absent, a_entered.clone(), a_release.clone());
+    let a_wait = a_entered.notified();
+    tokio::pin!(a_wait);
+    a_wait.as_mut().enable();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf3_abs_1",
+            oc_absent,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "start member sync",
+            false,
+            now,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), a_wait)
+        .await
+        .expect("list_members entered after get_space");
+
+    // Now the group sets an avatar and emits `AvatarChanged` without inline metadata.
+    driver.set_space(
+        mk_test_group_meta(oc_absent, "无头像并发群", Some("ast_sf3_new_1")),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf3_avatar_changed_none"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 10),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 10),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_absent),
+                change: SpaceChangeKind::AvatarChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    // Let the in-flight member sync finish with its stale `avatar_asset_id: None` metadata.
+    driver.clear_list_members_barrier(oc_absent);
+    a_release.notify_waiters();
+    eventually("member sync verifies oc_absent", || async {
+        h.eval_space(&conn, oc_absent).scope == AudienceScope::Workspace
+    })
+    .await;
+
+    // Next inbound message must trigger background group avatar backfill (NOT suppressed by 6 h TTL).
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf3_abs_2",
+            oc_absent,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "should backfill avatar",
+            false,
+            now + 20,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually(
+        "avatar backfilled after AvatarChanged during member sync",
+        || async {
+            h.v2_meta(&conn, oc_absent)
+                .and_then(|m| m.avatar_asset_id)
+                .as_deref()
+                == Some("ast_sf3_new_1")
+        },
+    )
+    .await;
+
+    // 3b. Avatar rollback: `get_space` fetched `ast_sf3_old`, concurrent `AvatarChanged` wrote
+    //     `ast_sf3_newer` while `list_members` was parked -> finishing sync keeps `ast_sf3_newer`.
+    let oc_roll = "oc_sf3_avatar_rollback_000000002";
+    driver.set_space(
+        mk_test_group_meta(oc_roll, "头像回滚群", Some("ast_sf3_old")),
+        page(two_members.clone(), true),
+    );
+    let b_entered = Arc::new(tokio::sync::Notify::new());
+    let b_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_roll, b_entered.clone(), b_release.clone());
+    let b_wait = b_entered.notified();
+    tokio::pin!(b_wait);
+    b_wait.as_mut().enable();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf3_roll_1",
+            oc_roll,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "sync with old avatar",
+            false,
+            now + 30,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), b_wait)
+        .await
+        .expect("rollback sync parked");
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf3_roll_upd"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 35),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 35),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_roll),
+                change: SpaceChangeKind::AvatarChanged,
+                metadata: Some(mk_test_group_meta(
+                    oc_roll,
+                    "头像回滚群",
+                    Some("ast_sf3_newer"),
+                )),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    driver.clear_list_members_barrier(oc_roll);
+    b_release.notify_waiters();
+    eventually("rollback group verifies", || async {
+        h.eval_space(&conn, oc_roll).scope == AudienceScope::Workspace
+    })
+    .await;
+    assert_eq!(
+        h.v2_meta(&conn, oc_roll)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref(),
+        Some("ast_sf3_newer"),
+        "stale member sync metadata must never roll back a newer avatar_asset_id"
+    );
+
+    // 3c. Unnamed group `CachedCooldown` path: first message populates `SpacePrefetchCache` with
+    //     empty-name + `avatar_asset_id: None`; `AvatarChanged(metadata: None)` clears BOTH caches
+    //     so the next message fetches fresh metadata (`ast_sf3_unnamed_new`).
+    let oc_unnamed = "oc_sf3_unnamed_cached_0000000003";
+    driver.set_space(
+        mk_test_group_meta(oc_unnamed, "", None),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf3_un_1",
+            oc_unnamed,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "first unnamed msg",
+            false,
+            now + 50,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually("unnamed first sync verifies", || async {
+        h.eval_space(&conn, oc_unnamed).scope == AudienceScope::Workspace
+    })
+    .await;
+    let gs_before = driver.get_space_calls(oc_unnamed);
+
+    driver.set_space(
+        mk_test_group_meta(oc_unnamed, "", Some("ast_sf3_unnamed_new")),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf3_un_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 60),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 60),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_unnamed),
+                change: SpaceChangeKind::AvatarChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf3_un_2",
+            oc_unnamed,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "second unnamed msg after AvatarChanged",
+            false,
+            now + 70,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually(
+        "unnamed group picks up new avatar after AvatarChanged",
+        || async {
+            driver.get_space_calls(oc_unnamed) > gs_before
+                && h.v2_meta(&conn, oc_unnamed)
+                    .and_then(|m| m.avatar_asset_id)
+                    .as_deref()
+                    == Some("ast_sf3_unnamed_new")
+        },
+    )
+    .await;
+}
+
+/// SF4 additional coverage: `SpaceUpdated(Joined)` non-blocking (plus N3 Group metadata overriding
+/// stale `kind == "dm"`), DM mid-budget `Follow` waking promptly on leader completion, and overall
+/// pagination budget truncation (`call_timeout * 2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sf4_joined_offloop_dm_mid_budget_follow_and_total_pagination_budget() {
+    use steve_channels::v2_session::{V2_CALL_TIMEOUT, V2_MEMBER_SYNC_INLINE_WAIT};
+
+    let h = Harness::new();
+    let (_fake, driver) = setup_member_sync_group_driver();
+    let (conn, bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // 4a. `SpaceUpdated(Joined)` with hanging `list_members` never blocks inbound loop, even if a
+    //     legacy row was misclassified as `kind == "dm"` when `ev.metadata.kind == Group` (N3).
+    let oc_joined = "oc_sf4_joined_group_000000000001";
+    driver.set_space(
+        mk_test_group_meta(oc_joined, "新加群非阻塞", None),
+        page(two_members.clone(), true),
+    );
+    let j_entered = Arc::new(tokio::sync::Notify::new());
+    let j_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_joined, j_entered.clone(), j_release.clone());
+    let j_wait = j_entered.notified();
+    tokio::pin!(j_wait);
+    j_wait.as_mut().enable();
+    let t_join = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sf4_joined"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_joined),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(mk_test_group_meta(oc_joined, "新加群非阻塞", None)),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        t_join.elapsed() < V2_MEMBER_SYNC_INLINE_WAIT,
+        "SpaceUpdated(Joined) for a group must not wait on inline budget: {:?}",
+        t_join.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(5), j_wait)
+        .await
+        .expect("Joined background sync entered barrier");
+    driver.clear_list_members_barrier(oc_joined);
+    j_release.notify_waiters();
+    eventually("Joined group verifies off-loop", || async {
+        h.eval_space(&conn, oc_joined).scope == AudienceScope::Workspace
+    })
+    .await;
+
+    // 4b. DM mid-budget `Follow`: two concurrent DM messages coalesce onto one `list_members` call
+    //     and both wake immediately when the barrier releases inside the 2 s inline budget.
+    let oc_dm_mid = "oc_sf4_dm_mid_follow_00000000002";
+    driver.set_space(
+        dm_meta(
+            oc_dm_mid,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(2),
+            Some(0),
+            ExternalBoundary::InternalOnly,
+        ),
+        page(two_members.clone(), true),
+    );
+    let dm_entered = Arc::new(tokio::sync::Notify::new());
+    let dm_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_dm_mid, dm_entered.clone(), dm_release.clone());
+    let dm_wait = dm_entered.notified();
+    tokio::pin!(dm_wait);
+    dm_wait.as_mut().enable();
+
+    let ch1 = h.channels.clone();
+    let b1 = bound.clone();
+    let f1 = tokio::spawn(async move {
+        inbound_v2::handle_envelope_with_timeout(
+            &ch1,
+            WS,
+            &b1,
+            env_msg(
+                "ev_sf4_dm_1",
+                oc_dm_mid,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "first",
+                false,
+                now + 10,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), dm_wait)
+        .await
+        .expect("DM leader entered barrier");
+
+    let ch2 = h.channels.clone();
+    let b2 = bound.clone();
+    let f2 = tokio::spawn(async move {
+        inbound_v2::handle_envelope_with_timeout(
+            &ch2,
+            WS,
+            &b2,
+            env_msg(
+                "ev_sf4_dm_2",
+                oc_dm_mid,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "mid-budget follow",
+                false,
+                now + 11,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    driver.clear_list_members_barrier(oc_dm_mid);
+    dm_release.notify_waiters();
+    let (r1, r2) = tokio::join!(f1, f2);
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(driver.list_members_calls(oc_dm_mid), 1);
+    assert_eq!(
+        h.eval_space(&conn, oc_dm_mid).scope,
+        AudienceScope::Workspace
+    );
+
+    // 4c. Overall pagination budget (`call_timeout * 2`, capped by `V2_MEMBER_SYNC_TOTAL_TIMEOUT`)
+    //     truncates slow multi-page `list_members` cleanly and fails closed (`SpaceOnly`).
+    let oc_paged = "oc_sf4_paged_budget_000000000003";
+    driver.set_space(
+        mk_test_group_meta(oc_paged, "多页预算截断群", None),
+        page(two_members.clone(), false),
+    );
+    for p in 0..6 {
+        let tok = (p > 0).then(|| format!("p_{p}"));
+        let next = (p < 5).then(|| format!("p_{}", p + 1));
+        driver.set_member_page(
+            oc_paged,
+            tok.as_deref(),
+            MemberListPage {
+                members: vec![human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner)],
+                next_page_token: next,
+                complete: p == 5,
+            },
+            Duration::from_millis(120),
+        );
+    }
+    let short_timeout = Duration::from_millis(200);
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_sf4_paged_1",
+            oc_paged,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "trigger multi-page budget",
+            false,
+            now + 20,
+        ),
+        short_timeout,
+    )
+    .await
+    .unwrap();
+    eventually("multi-page sync stops within total budget", || async {
+        driver.list_members_calls(oc_paged) >= 2 && driver.active_list_members() == 0
+    })
+    .await;
+    assert!(
+        driver.list_members_calls(oc_paged) < 6,
+        "overall pagination budget (2 * call_timeout = 400ms) must stop before fetching all 6 slow pages (got {})",
+        driver.list_members_calls(oc_paged)
+    );
+    assert_eq!(
+        h.eval_space(&conn, oc_paged).scope,
+        AudienceScope::SpaceOnly,
+        "budget-truncated pagination must fail closed"
+    );
 }

@@ -292,17 +292,21 @@ impl Channels {
         prefetched_meta: Option<steve_channel_api::SpaceMetadata>,
     ) -> ChannelResult<bool> {
         if let Some(bound) = self.drivers().get(conn) {
-            return sync_space_members_v2_with_bound(
-                &self.downgrade(),
-                ws,
-                conn,
-                &bound,
-                space_ext_id,
-                source,
-                call_timeout,
-                prefetched_meta,
-            )
-            .await;
+            return Ok(matches!(
+                sync_space_members_v2_with_bound(
+                    &self.downgrade(),
+                    ws,
+                    conn,
+                    &bound,
+                    space_ext_id,
+                    source,
+                    call_timeout,
+                    prefetched_meta,
+                    None,
+                )
+                .await?,
+                MemberSyncOutcome::Complete
+            ));
         }
         let facts = self.facts(ws, conn)?;
         let now = self.now();
@@ -883,8 +887,9 @@ impl Channels {
             let now = ch.now();
             ch.store().write(|w| {
                 // Re-syncing chats after connect/reconnect invalidates pre-disconnect verification
-                // until each space gets a fresh `space_info` snapshot.
+                // and any in-flight background member syncs until each space gets a fresh snapshot.
                 registration::clear_membership_verified_for_connection(w, &conn, now)?;
+                ch.member_sync_cache().invalidate_connection(&conn);
                 let mode = mode_of(w, &ws, &conn, &facts, now)?;
                 let system = facts_system(w, &facts.account_id)?;
                 let mut n = 0;
@@ -1093,11 +1098,28 @@ fn reconcile_v2_member_snapshot(
     Ok((members_complete, present_accounts.len()))
 }
 
+/// Outcome of a bounded `channel.v2` `get_space` + `list_members` sync pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberSyncOutcome {
+    /// Complete roster reconciled and persisted.
+    Complete,
+    /// Fetch or pagination failed/incomplete; caller should arm the retry cooldown unless stale.
+    Incomplete,
+    /// Local capability/circuit pre-check reported `Unavailable`; do not arm failure cooldown.
+    Unavailable,
+    /// Sync was invalidated, cancelled, or the space disappeared/left before commit; drop silently.
+    Stale,
+}
+
 /// Runs a bounded paginated `channel.v2` `get_space` + `list_members` sync holding only a
 /// [`crate::service::WeakChannels`] handle across `.await` points so dropping the last external
 /// [`Channels`] owner immediately cancels in-flight RPCs via `closed_token()`. Also enforces an
 /// overall wall-clock deadline (`min(call_timeout * 2, V2_MEMBER_SYNC_TOTAL_TIMEOUT)`) across all
 /// `list_members` pages so a slow multi-page group cannot hold a concurrency slot indefinitely.
+///
+/// When `stale_check` is provided, checks it inside the final `store.write` transaction (consistent
+/// lock order: `store.write -> MemberSyncState`) and verifies `space.status == "active"`, aborting
+/// without committing, arming cooldown, or recording failure metrics if invalidated concurrently.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_space_members_v2_with_bound(
     ch_weak: &crate::service::WeakChannels,
@@ -1108,7 +1130,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
     source: &'static str,
     call_timeout: Duration,
     prefetched_meta: Option<steve_channel_api::SpaceMetadata>,
-) -> ChannelResult<bool> {
+    stale_check: Option<&crate::inbound_v2::MemberSyncStaleCheck>,
+) -> ChannelResult<MemberSyncOutcome> {
+    let is_stale = || stale_check.is_some_and(crate::inbound_v2::MemberSyncStaleCheck::is_stale);
     let hello = bound.effective_hello();
     let can_list = hello
         .capabilities
@@ -1116,7 +1140,7 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         .spec()
         .is_some_and(|a| a.can_list_members);
     if !can_list {
-        return Ok(false);
+        return Ok(MemberSyncOutcome::Unavailable);
     }
     let tracks_membership = hello
         .capabilities
@@ -1124,14 +1148,23 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         .spec()
         .is_some_and(|a| a.receives_membership_events);
 
-    let (facts, now, system_id) = {
+    let (facts, system_id, initial_name, initial_avatar, avatar_rev) = {
         let Some(ch) = ch_weak.upgrade() else {
-            return Ok(false);
+            return Ok(MemberSyncOutcome::Stale);
         };
+        let avatar_rev = ch.group_avatar_backfill().revision(conn, space_ext_id);
         let facts = ch.facts(ws, conn)?;
-        let now = ch.now();
-        let system_id = ch.store().read(|r| facts_system(r, &facts.account_id))?;
-        (facts, now, system_id)
+        let (system_id, initial_name, initial_avatar) = ch.store().read(|r| {
+            let sys = facts_system(r, &facts.account_id)?;
+            let existing = spaces::find_as(r, ws, conn, space_ext_id, facts.platform.as_deref())?;
+            let init_name = existing.as_ref().map(|s| s.name.clone());
+            let init_avatar = match existing.as_ref() {
+                Some(s) => space_v2::get_meta(r, &s.id)?.and_then(|m| m.avatar_asset_id),
+                None => None,
+            };
+            Ok::<_, crate::ChannelError>((sys, init_name, init_avatar))
+        })?;
+        (facts, system_id, initial_name, initial_avatar, avatar_rev)
     };
 
     let total_budget = call_timeout
@@ -1151,43 +1184,85 @@ pub(crate) async fn sync_space_members_v2_with_bound(
             )
             .await
             {
-                crate::inbound_v2::SpaceMetaFetch::Ok(m) => *m,
-                crate::inbound_v2::SpaceMetaFetch::Unavailable => return Ok(false),
+                crate::inbound_v2::SpaceMetaFetch::Ok(m) => {
+                    let m = *m;
+                    // Record group avatar presence/absence immediately after our own fresh
+                    // `get_space` using the pre-fetch revision guard (never after up to 30 s of
+                    // `list_members` pagination, and never from caller-reused `prefetched_meta`).
+                    if matches!(
+                        m.kind,
+                        V2SpaceKind::Group | V2SpaceKind::Channel | V2SpaceKind::Forum
+                    ) && let Some(ch) = ch_weak.upgrade()
+                    {
+                        if crate::avatars::sanitize_avatar_asset_id(m.avatar_asset_id.as_ref())
+                            .is_none()
+                        {
+                            ch.group_avatar_backfill().record_absent_if_unchanged(
+                                conn,
+                                space_ext_id,
+                                avatar_rev,
+                            );
+                        } else {
+                            ch.group_avatar_backfill()
+                                .remove_cooldown_only(conn, space_ext_id);
+                        }
+                    }
+                    m
+                }
+                crate::inbound_v2::SpaceMetaFetch::Unavailable => {
+                    return Ok(if is_stale() {
+                        MemberSyncOutcome::Stale
+                    } else {
+                        MemberSyncOutcome::Unavailable
+                    });
+                }
                 crate::inbound_v2::SpaceMetaFetch::Mismatch => {
+                    if is_stale() {
+                        return Ok(MemberSyncOutcome::Stale);
+                    }
                     metrics::counter!(
                         "steve_channel_v2_member_sync_failures_total",
                         "source" => source,
                         "reason" => "space_id_mismatch",
                     )
                     .increment(1);
-                    return Ok(false);
+                    return Ok(MemberSyncOutcome::Incomplete);
                 }
                 crate::inbound_v2::SpaceMetaFetch::Timeout => {
+                    if is_stale() {
+                        return Ok(MemberSyncOutcome::Stale);
+                    }
                     metrics::counter!(
                         "steve_channel_v2_member_sync_failures_total",
                         "source" => source,
                         "reason" => "get_space_timeout",
                     )
                     .increment(1);
-                    return Ok(false);
+                    return Ok(MemberSyncOutcome::Incomplete);
                 }
                 crate::inbound_v2::SpaceMetaFetch::Unsupported => {
+                    if is_stale() {
+                        return Ok(MemberSyncOutcome::Stale);
+                    }
                     metrics::counter!(
                         "steve_channel_v2_member_sync_failures_total",
                         "source" => source,
                         "reason" => "get_space_unsupported",
                     )
                     .increment(1);
-                    return Ok(false);
+                    return Ok(MemberSyncOutcome::Incomplete);
                 }
                 crate::inbound_v2::SpaceMetaFetch::Error => {
+                    if is_stale() {
+                        return Ok(MemberSyncOutcome::Stale);
+                    }
                     metrics::counter!(
                         "steve_channel_v2_member_sync_failures_total",
                         "source" => source,
                         "reason" => "get_space_error",
                     )
                     .increment(1);
-                    return Ok(false);
+                    return Ok(MemberSyncOutcome::Incomplete);
                 }
             }
         }
@@ -1204,6 +1279,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
     let mut complete = false;
     let mut failure_recorded = false;
     for page_idx in 0..V2_MEMBER_SYNC_MAX_PAGES {
+        if is_stale() {
+            return Ok(MemberSyncOutcome::Stale);
+        }
         let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             tracing::warn!(
@@ -1236,6 +1314,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         {
             Ok(Ok(p)) => p,
             Ok(Err(err)) => {
+                if is_stale() {
+                    return Ok(MemberSyncOutcome::Stale);
+                }
                 tracing::warn!(
                     conn,
                     space = space_ext_id,
@@ -1253,6 +1334,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
                 break;
             }
             Err(_) => {
+                if is_stale() {
+                    return Ok(MemberSyncOutcome::Stale);
+                }
                 tracing::warn!(
                     conn,
                     space = space_ext_id,
@@ -1299,6 +1383,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         {
             Some(tok) => {
                 if !seen_tokens.insert(tok.to_owned()) || page_idx + 1 >= V2_MEMBER_SYNC_MAX_PAGES {
+                    if is_stale() {
+                        return Ok(MemberSyncOutcome::Stale);
+                    }
                     tracing::warn!(
                         conn,
                         space = space_ext_id,
@@ -1323,14 +1410,8 @@ pub(crate) async fn sync_space_members_v2_with_bound(
             }
         }
     }
-    if !complete && !failure_recorded {
-        metrics::counter!(
-            "steve_channel_v2_member_sync_failures_total",
-            "source" => source,
-            "reason" => "incomplete",
-        )
-        .increment(1);
-        failure_recorded = true;
+    if is_stale() {
+        return Ok(MemberSyncOutcome::Stale);
     }
     let skipped_self_bots = u32::try_from(seen_self_bots.len()).unwrap_or(u32::MAX);
     let snapshot = MemberSnapshot {
@@ -1339,26 +1420,41 @@ pub(crate) async fn sync_space_members_v2_with_bound(
     };
 
     let Some(ch) = ch_weak.upgrade() else {
-        return Ok(false);
+        return Ok(MemberSyncOutcome::Stale);
     };
-    if matches!(
-        meta.kind,
-        V2SpaceKind::Group | V2SpaceKind::Channel | V2SpaceKind::Forum
-    ) {
-        if crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref()).is_none() {
-            ch.group_avatar_backfill().record_absent(conn, space_ext_id);
-        } else {
-            ch.group_avatar_backfill()
-                .clear_cooldown(conn, space_ext_id);
-        }
-    }
+    let write_now = ch.now();
     let store = ch.store().clone();
     let hooks = ch.party_hooks();
-    let completed = store.write(|w| -> ChannelResult<bool> {
+    let committed = store.write(|w| -> ChannelResult<Option<bool>> {
+        if is_stale() {
+            return Ok(None);
+        }
         let Some(space) = spaces::find_as(w, ws, conn, space_ext_id, facts.platform.as_deref())?
         else {
-            return Ok(false);
+            return Ok(None);
         };
+        if space.status != "active" {
+            return Ok(None);
+        }
+        let mut write_meta = meta.clone();
+        // Preserve any concurrent `SpaceUpdated(Renamed)` that changed `space.name` while this
+        // sync was running off-loop.
+        if initial_name
+            .as_deref()
+            .is_some_and(|orig| space.name != orig)
+        {
+            write_meta.name.clear();
+        }
+        // Preserve any concurrent `SpaceUpdated(AvatarChanged)` update (replacement or clearing)
+        // so stale metadata from before pagination never rolls back `avatar_asset_id`.
+        let cur_avatar = space_v2::get_meta(w, &space.id)?.and_then(|m| m.avatar_asset_id);
+        if ch
+            .group_avatar_backfill()
+            .has_changed_since(conn, space_ext_id, avatar_rev)
+            || (initial_name.is_some() && cur_avatar != initial_avatar)
+        {
+            write_meta.avatar_asset_id = None;
+        }
         let (members_complete, _) = reconcile_v2_member_snapshot(
             w,
             hooks,
@@ -1366,15 +1462,24 @@ pub(crate) async fn sync_space_members_v2_with_bound(
             conn,
             &facts,
             &space,
-            &meta,
+            &write_meta,
             &snapshot,
             tracks_membership,
             false,
             skipped_self_bots,
-            now,
+            write_now,
         )?;
-        Ok(members_complete)
+        Ok(Some(members_complete))
     })?;
+    let Some(completed) = committed else {
+        tracing::debug!(
+            conn,
+            space = space_ext_id,
+            source,
+            "v2 member sync discarded stale snapshot before commit"
+        );
+        return Ok(MemberSyncOutcome::Stale);
+    };
     if !completed && !failure_recorded {
         metrics::counter!(
             "steve_channel_v2_member_sync_failures_total",
@@ -1383,5 +1488,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         )
         .increment(1);
     }
-    Ok(completed)
+    Ok(if completed {
+        MemberSyncOutcome::Complete
+    } else {
+        MemberSyncOutcome::Incomplete
+    })
 }
