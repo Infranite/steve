@@ -1,7 +1,7 @@
 import { HubError, Unauthenticated } from "@/api"
 import { HubHealthSection } from "@/health-settings"
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { readableVersion, updates, updateActive, updateKey, repairKey, sameReleaseVersion, checkStale, committedFailure, operationTitle, restoredVersion, type UpdateBackup, type UpdateCheck, type UpdateState, type UpdateOperation } from "@/updates"
+import { readableVersion, updates, updateActive, updateKey, repairKey, sameReleaseVersion, checkStale, committedFailure, operationTitle, restoredVersion, showUpgradeDrain, summarizeDrainRequests, type UpdateBackup, type UpdateCheck, type UpdateState, type UpdateOperation } from "@/updates"
 import { downloadPercent, enableOneClick, installLabel, serviceCommands, stageIndex, stageLabel, upgradeGuide, upgradeStages, verifyUpgrade, type Health, type Install } from "@/upgrade-guide"
 import { CheckIcon, CircleAlertIcon, CopyIcon, RefreshCwIcon, ServerIcon } from "lucide-react"
 import { Markdown } from "@/components/markdown"
@@ -209,10 +209,10 @@ export function UpgradeSettings() {
         {op.phase === "awaiting_approval" && <><p className="text-muted-foreground">{t("pages:upgrade.requested", { who: op.requested_by })}</p>{canExecute && <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy || !!connection} onClick={() => void action("approve")} data-upgrade-approve>{t("pages:upgrade.approve")}</Button><Button size="sm" variant="outline" disabled={busy || !!connection} onClick={() => void action("reject")} data-upgrade-reject>{t("pages:upgrade.reject")}</Button></div>}</>}
         {op.source !== "terminal_deploy" && (active || op.phase === "succeeded") && stageIndex(op.phase) >= 0 && <UpgradeProgress phase={op.phase} verified={verified === op.id} />}
         {op.progress && <UpgradeActivity op={op} connected={!connection} />}
-        {op.phase === "draining" && op.drain && <UpgradeWaiting drain={op.drain} />}
+        {owner && showUpgradeDrain(op) && op.drain && <UpgradeWaiting drain={op.drain} active={op.phase === "draining"} />}
         {active && op.phase !== "awaiting_approval" && <p className="text-muted-foreground">{t("pages:upgrade.restartNote")}</p>}
         {canExecute && !repair && ["failed", "rolled_back"].includes(op.phase) && check?.status === "available" && !!check.version && sameReleaseVersion(check.version, op.version) && <Button className="self-start" size="sm" variant="outline" disabled={busy || !!connection} onClick={() => void action("retry")} data-upgrade-retry>{t("pages:upgrade.retry")}</Button>}
-        {op.error && <p className="text-destructive break-words">{op.error}</p>}
+        {owner && op.error && <p className="text-destructive break-words">{op.error}</p>}
         {op.phase !== "awaiting_approval" && op.phase !== "succeeded" && <UpgradeRecovery op={op} backup={state.backup ?? null} install={install} />}
         {op.phase === "succeeded" && <UpgradeVerify target={op.version} embedded onResult={done => setVerified(done ? op.id : null)} />}
       </div>}
@@ -225,7 +225,7 @@ export function UpgradeSettings() {
                 {t(item.source === "terminal_deploy" ? "pages:upgrade.record.sourceTerminal" : "pages:upgrade.record.sourceInApp")}
                 {item.updated_at > 0 && <> · {date(item.updated_at, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })}</>}
               </p>
-              {item.error && <p className="break-words text-muted-foreground">{item.error}</p>}
+              {owner && item.error && <p className="break-words text-muted-foreground">{item.error}</p>}
             </li>)}
           </ul>
         </Fold>
@@ -372,10 +372,17 @@ function UpgradeActivity({ op, connected }: { op: UpdateOperation; connected: bo
   </div>
 }
 
-function UpgradeWaiting({ drain }: { drain: NonNullable<UpdateOperation["drain"]> }) {
+function UpgradeWaiting({ drain, active = true }: { drain: NonNullable<UpdateOperation["drain"]>; active?: boolean }) {
   const t = useT()
-  const running = Object.values(drain.running).filter(n => Number.isFinite(n) && n > 0).reduce((sum, n) => sum + n, 0)
   const blockers = drain.blockers ?? []
+  const hasRequests = blockers.some(b => (b.requests?.length ?? 0) > 0)
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    if (!active || !hasRequests) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [active, hasRequests])
+  const running = Object.values(drain.running).filter(n => Number.isFinite(n) && n > 0).reduce((sum, n) => sum + n, 0)
   const nodeStateUnknown = blockers.some(b => b.reason === "node_state_unavailable")
   const unlistedNodes = Math.max(0, drain.node - blockers.filter(b => b.kind === "node_turn" || b.kind === "node_session").length)
   const reason = (b: typeof blockers[number]) => {
@@ -388,12 +395,22 @@ function UpgradeWaiting({ drain }: { drain: NonNullable<UpdateOperation["drain"]
     }
   }
   return <div className="space-y-1.5 type-footnote" data-upgrade-waiting>
-    <p className="font-medium">{t(drain.ready ? "pages:upgrade.drain.ready" : "pages:upgrade.drain.waiting")}</p>
+    <p className="font-medium">{t(drain.ready ? "pages:upgrade.drain.ready" : active ? "pages:upgrade.drain.waiting" : "pages:upgrade.drain.timedOut")}</p>
     {!drain.ready && <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
-      {blockers.length ? <>{blockers.map((b, n) => <li key={`${b.kind}:${b.attempt_id ?? b.session_id ?? n}`}>
-        {b.item_id ? <a href={`#/items/${encodeURIComponent(b.item_id)}`} className="underline underline-offset-4">{b.item_id}</a> : b.session_id ? <a href={`#/sessions/${encodeURIComponent(b.session_id)}`} className="underline underline-offset-4">{b.session_id}</a> : null}
-        {(b.item_id || b.session_id) && " · "}{reason(b)}
-      </li>)}
+      {blockers.length ? <>{blockers.map((b, n) => {
+        const groups = b.kind === "activity" ? summarizeDrainRequests(b.requests, { active, now }) : []
+        return <li key={`${b.kind}:${b.attempt_id ?? b.session_id ?? b.state ?? n}`}>
+          {b.item_id ? <a href={`#/items/${encodeURIComponent(b.item_id)}`} className="underline underline-offset-4">{b.item_id}</a> : b.session_id ? <a href={`#/sessions/${encodeURIComponent(b.session_id)}`} className="underline underline-offset-4">{b.session_id}</a> : null}
+          {(b.item_id || b.session_id) && " · "}{reason(b)}
+          {groups.length > 0 && <ul className="mt-1 space-y-0.5 pl-3 text-muted-foreground" data-upgrade-drain-requests>
+            {groups.map(g => <li key={`${g.method} ${g.route}`} data-upgrade-drain-request={`${g.method} ${g.route}`}>
+              <span className="type-code text-foreground">{g.method} {g.route}</span>{" · "}
+              <span className="tabular-nums">{g.count > 1 ? t("pages:upgrade.drain.requestCountAge", { count: g.count, time: clockDur(g.oldestAgeMs) }) : t("pages:upgrade.drain.requestAge", { time: clockDur(g.oldestAgeMs) })}</span>
+            </li>)}
+            {(b.omitted_requests ?? 0) > 0 && <li>{t("pages:upgrade.drain.omittedRequests", { count: b.omitted_requests! })}</li>}
+          </ul>}
+        </li>
+      })}
         {!nodeStateUnknown && unlistedNodes > 0 && <li>{t("pages:upgrade.drain.unlistedNodes", { count: unlistedNodes, total: drain.node })}</li>}
       </> : <>
         {drain.node > 0 && <li>{t("pages:upgrade.drain.node", { count: drain.node })}</li>}
@@ -404,7 +421,7 @@ function UpgradeWaiting({ drain }: { drain: NonNullable<UpdateOperation["drain"]
       {!drain.blockers?.length && !drain.node && !running && !drain.acp && !drain.source_release_busy && <li>{t("pages:upgrade.drain.confirming")}</li>}
     </ul>}
     {drain.node > 0 && <a href="#/devices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
-    <p className="text-muted-foreground">{t("pages:upgrade.drain.note")}</p>
+    <p className="text-muted-foreground">{t(active ? "pages:upgrade.drain.note" : "pages:upgrade.drain.timedOutNote")}</p>
   </div>
 }
 
