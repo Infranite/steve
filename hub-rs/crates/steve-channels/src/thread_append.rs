@@ -9,10 +9,13 @@
 //!    plus `SemanticReaction::Ack` on the trigger message.
 //! 2. **Milestone / Blocked**: at most one concise sentence per milestone (15s cooldown, content
 //!    hash dedup) or blocked error (5min identical-error cooldown) — never tool/thought spam.
-//! 3. **Terminal** (`Completed` / `Failed` / `Cancelled`): mandatory single-delivery final summary
-//!    beginning with optional `🤖 ` + real `@requester` (`InlineNode::Mention`) followed by
-//!    multi-paragraph plain text (result, cause, fix, evidence links), flipping the trigger
-//!    message reaction from `Ack` to `Done` or `Failed`.
+//! 3. **Terminal** (`Completed` / `Failed` / `Cancelled`): for `Completed` and `Failed`, mandatory
+//!    single-delivery final summary beginning with optional `🤖 ` + real human `@requester`
+//!    (`InlineNode::Mention`) followed by multi-paragraph plain text (result, cause, fix, evidence
+//!    links), flipping the trigger message reaction from `Ack` to `Done` or `Failed`. `Cancelled`
+//!    items deactivate silently without sending any chat message; internal owner-facing
+//!    `item.closed_reason` strings are never relayed to external chats, and non-human requesters
+//!    are never bound or `@`-mentioned.
 //!
 //! Safety guarantees:
 //! - **Withdrawn-root fail-closed**: if the upstream returns `MessageNotFound` or `ThreadNotFound`
@@ -36,8 +39,8 @@ use sha2::{Digest, Sha256};
 use steve_channel_api::{
     ChannelError, ChannelErrorCode, ContentBlock, ContentProvenance, IdempotencyKey, InlineNode,
     MAX_TEXT_CHARS_DEFAULT, MentionTarget, MessageContent, MessageLocator, MessageSourceId,
-    OutboundTarget, PlatformMessageId, PrincipalId, PrincipalRef, RemoteSpaceId, SemanticReaction,
-    SendMessageReq, SpaceKind, ThreadId, ThreadTarget,
+    OutboundTarget, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RemoteSpaceId,
+    SemanticReaction, SendMessageReq, SpaceKind, ThreadId, ThreadTarget,
 };
 use steve_store::channel_message_repo::v2::{SentOutboundV2, record_sent_v2};
 use steve_store::channel_task_bindings::{
@@ -389,6 +392,16 @@ impl ThreadAppendCoordinator {
         let task_mu = self.lock_for(&params.workspace_id, &params.task_id);
         let _serial = task_mu.lock().await;
 
+        // Defense-in-depth: never bind or announce delegated tasks for bot/system senders.
+        if !matches!(
+            params.requester.kind,
+            PrincipalKind::Human | PrincipalKind::ExternalGuest
+        ) {
+            record_append_metrics(TaskStage::Started, "non_human_requester", 0);
+            self.cleanup_task(&params.workspace_id, &params.task_id);
+            return Ok(ThreadAppendOutcome::SkippedInactive);
+        }
+
         // Fail-closed: NEVER start a delegated-user thread append without a thread or root anchor
         // (prevents silent fallback to `ThreadTarget::MainTimeline`).
         if params.existing_thread_id.is_none() && params.trigger_locator.is_none() {
@@ -603,8 +616,13 @@ impl ThreadAppendCoordinator {
                 .unwrap_or(true),
         };
 
-        let Some((remote_space, root_locator, sender_account_id, root_text)) =
-            store.read(|r| resolve_binding_context(r, &binding))?
+        let Some(BindingContext {
+            remote_space,
+            root_locator,
+            sender_account: sender_account_id,
+            root_text,
+            requester_is_bot,
+        }) = store.read(|r| resolve_binding_context(r, &binding))?
         else {
             return Ok(ThreadAppendOutcome::SkippedInactive);
         };
@@ -718,7 +736,7 @@ impl ThreadAppendCoordinator {
                 } else {
                     trimmed
                 };
-                let mention = if mention_requester {
+                let mention = if mention_requester && !requester_is_bot {
                     binding
                         .requester_principal_id
                         .as_deref()
@@ -848,7 +866,7 @@ impl ThreadAppendCoordinator {
                 self.record_sent_stage_hash(ws, task_id, stage, &sum_hash, now_ms);
 
                 if is_terminal {
-                    if let Some(root_loc) = &root_locator {
+                    if !requester_is_bot && let Some(root_loc) = &root_locator {
                         let reaction = match stage {
                             TaskStage::Completed => SemanticReaction::Done,
                             _ => SemanticReaction::Failed,
@@ -908,32 +926,68 @@ impl ThreadAppendCoordinator {
         policy: ThreadAppendPolicy,
         now_ms: i64,
     ) -> ChannelResult<Option<ThreadAppendOutcome>> {
-        let Some((binding, diag_failure)) = store.read(
-            |r| -> steve_store::Result<Option<(TaskChannelBinding, Option<(i64, String)>)>> {
-                let Some(b) = bindings_repo::get(r, ws, item_id)? else {
-                    return Ok(None);
-                };
-                if !b.active || b.reporting_mode != TaskReportingMode::ThreadAppend {
-                    return Ok(None);
-                }
-                let fail = latest_failure_summary(r, item_id, b.last_diag_seq)?;
-                Ok(Some((b, fail)))
-            },
-        )?
+        struct ItemEventBinding {
+            binding: TaskChannelBinding,
+            diag_failure: Option<(i64, String)>,
+            requester_is_bot: bool,
+        }
+
+        let Some(ItemEventBinding {
+            binding,
+            diag_failure,
+            requester_is_bot,
+        }) = store.read(|r| -> ChannelResult<Option<ItemEventBinding>> {
+            let Some(b) = bindings_repo::get(r, ws, item_id)? else {
+                return Ok(None);
+            };
+            if !b.active || b.reporting_mode != TaskReportingMode::ThreadAppend {
+                return Ok(None);
+            }
+            let fail = latest_failure_summary(r, item_id, b.last_diag_seq)?;
+            let is_bot = match b.root_message_id.as_deref() {
+                Some(mid) => crate::membership::is_bot_message_sender(r, ws, mid)?,
+                None => false,
+            };
+            Ok(Some(ItemEventBinding {
+                binding: b,
+                diag_failure: fail,
+                requester_is_bot: is_bot,
+            }))
+        })?
         else {
             return Ok(None);
         };
 
-        let Some(bound) = drivers.get(&binding.connection_id) else {
-            return Ok(None);
-        };
         let Some(item) = store.items().get(item_id)? else {
             return Ok(None);
         };
         let stage = item_stage(&item);
 
+        // Pre-existing/unexpected bot-requester bindings and cancelled items (e.g. owner answered
+        // "不需要" or dropped the item) must deactivate silently without relaying internal state or
+        // owner-facing cancellation reasons into external chats.
+        let silent_reason = if requester_is_bot {
+            Some("bot_requester_suppressed")
+        } else if stage == TaskStage::Cancelled {
+            Some("suppressed_silent")
+        } else {
+            None
+        };
+        if let Some(reason) = silent_reason {
+            let task_mu = self.lock_for(ws, item_id);
+            let _serial = task_mu.lock().await;
+            let _ = store.write(|w| bindings_repo::deactivate(w, ws, item_id, now_ms));
+            self.cleanup_task(ws, item_id);
+            record_append_metrics(stage, reason, 0);
+            return Ok(None);
+        }
+
+        let Some(bound) = drivers.get(&binding.connection_id) else {
+            return Ok(None);
+        };
+
         if stage.is_terminal() {
-            let body = resolve_terminal_body(store, &item, diag_failure.as_ref());
+            let body = resolve_terminal_body(store, &item, stage, diag_failure.as_ref());
             let outcome = self
                 .append_node(
                     store,
@@ -1139,12 +1193,14 @@ pub fn build_append_chunks(
     mention: Option<&PrincipalRef>,
     max_chars: usize,
 ) -> Vec<MessageContent> {
+    let human_mention =
+        mention.filter(|m| matches!(m.kind, PrincipalKind::Human | PrincipalKind::ExternalGuest));
     let prefix_chars = if show_ai_mark {
         AI_MARK_PREFIX.chars().count()
     } else {
         0
     };
-    let mention_chars = mention.map_or(0, |m| {
+    let mention_chars = human_mention.map_or(0, |m| {
         m.readable_label().chars().count() + MENTION_PREFIX_OVERHEAD_CHARS
     });
     let body_budget_single = max_chars
@@ -1166,7 +1222,7 @@ pub fn build_append_chunks(
         .into_iter()
         .enumerate()
         .map(|(idx, piece)| {
-            let chunk_mention = if idx == 0 { mention } else { None };
+            let chunk_mention = if idx == 0 { human_mention } else { None };
             let badge = if total > 1 {
                 Some(format!("({}/{})", idx + 1, total))
             } else {
@@ -1374,7 +1430,9 @@ fn assemble_chunk_content(
     if show_ai_mark {
         lead_inlines.push(InlineNode::text(AI_MARK_PREFIX));
     }
-    if let Some(req) = mention {
+    if let Some(req) =
+        mention.filter(|m| matches!(m.kind, PrincipalKind::Human | PrincipalKind::ExternalGuest))
+    {
         lead_inlines.push(InlineNode::Mention {
             target: MentionTarget::User {
                 principal: req.clone(),
@@ -1588,17 +1646,18 @@ async fn send_locked_chunks(
     Ok((locked_thread, first_cm_id, chunks.len()))
 }
 
+struct BindingContext {
+    remote_space: RemoteSpaceId,
+    root_locator: Option<MessageLocator>,
+    sender_account: Option<String>,
+    root_text: Option<String>,
+    requester_is_bot: bool,
+}
+
 fn resolve_binding_context(
     r: &mut impl Read,
     binding: &TaskChannelBinding,
-) -> steve_store::Result<
-    Option<(
-        RemoteSpaceId,
-        Option<MessageLocator>,
-        Option<String>,
-        Option<String>,
-    )>,
-> {
+) -> ChannelResult<Option<BindingContext>> {
     let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(
         r,
         &binding.workspace_id,
@@ -1609,7 +1668,9 @@ fn resolve_binding_context(
     };
     let remote_space = RemoteSpaceId::new(space.external_id.clone());
     let mut root_text = None;
+    let mut requester_is_bot = false;
     let root_locator = if let Some(mid) = binding.root_message_id.as_deref() {
+        requester_is_bot = crate::membership::is_bot_message_sender(r, &binding.workspace_id, mid)?;
         let ext = steve_store::channel_message_repo::ingress::external_id_in_space(
             r,
             &binding.workspace_id,
@@ -1651,34 +1712,41 @@ fn resolve_binding_context(
         crate::bindings::connection_account(r, &binding.workspace_id, &binding.connection_id)
             .ok()
             .map(|(acc, _)| acc);
-    Ok(Some((
+    Ok(Some(BindingContext {
         remote_space,
         root_locator,
         sender_account,
         root_text,
-    )))
+        requester_is_bot,
+    }))
 }
 
-fn resolve_terminal_body(
+/// Resolves an external-safe terminal body for a closed task.
+///
+/// Intentionally excludes `item.closed_reason` because `steve-core` stores internal owner-facing
+/// lifecycle audit notes there (e.g. proposal rejection or cancellation text addressed to the
+/// owner) that must never be relayed into external IM chats.
+pub(crate) fn resolve_terminal_body(
     store: &Store,
     item: &Item,
+    stage: TaskStage,
     diag_failure: Option<&(i64, String)>,
 ) -> String {
-    store
-        .read(|r| steve_store::decision_repo::delivery_summary(r, &item.id))
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            item.closed_reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| diag_failure.map(|(_, err)| err.clone()))
-        .unwrap_or_else(|| item.title.trim().to_owned())
+    match stage {
+        TaskStage::Completed => store
+            .read(|r| steve_store::decision_repo::delivery_summary(r, &item.id))
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.title.trim().to_owned()),
+        TaskStage::Failed => diag_failure
+            .map(|(_, err)| err.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.title.trim().to_owned()),
+        TaskStage::Cancelled => String::new(),
+        _ => item.title.trim().to_owned(),
+    }
 }
 
 fn item_stage(item: &Item) -> TaskStage {

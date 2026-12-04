@@ -20,6 +20,8 @@ use crate::spaces::{self, Mode, SpaceRow};
 pub const LABEL_OBSERVE: &str = "由这个群的发言身份处理，这里只记录";
 /// … of an automatic reply by another assistant on your account.
 pub const LABEL_AUTOMATED: &str = "看起来是其他助手的自动回复，只记录";
+/// … of a trigger word with no instruction (and not quote-replying to another message).
+pub const LABEL_BARE_TRIGGER: &str = "只有触发词，没有指令，只记录";
 
 /// The text without what Steve adds on the way out (the `[AI]` mark, the proxy mark), whitespace
 /// collapsed: what an echo is compared by.
@@ -145,6 +147,40 @@ pub struct Command {
     pub from_self: bool,
 }
 
+/// Classification of a stored message against the receiving personal connection's trigger rules.
+pub enum CommandMatch {
+    /// A trigger word with an instruction (or a quote-reply / content-bearing attachment on a bare
+    /// trigger), or a follow-up inside an active trigger thread.
+    Admitted(Command),
+    /// A trigger word with nothing left after removing whitespace, Unicode format/variation
+    /// markers, punctuation, standalone emoji, and `@mentions` targeting ourselves, not sent as a
+    /// quote-reply and carrying no content-bearing attachment.
+    BareTrigger,
+}
+
+fn self_mention_names<'a>(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space_id: &str,
+    mentions: &'a [steve_store::channel_message_repo::ingress::StoredMention],
+) -> ChannelResult<Vec<&'a str>> {
+    if mentions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let space_accounts = steve_store::channel_spaces::direct::identity_accounts(r, space_id)?;
+    let mut names = Vec::new();
+    for mention in mentions {
+        let Some(account_id) = mention.account_id.as_deref() else {
+            continue;
+        };
+        let ours = space_accounts.iter().any(|a| a == account_id) || is_yours(r, ws, account_id)?;
+        if ours && !mention.name.trim().is_empty() {
+            names.push(mention.name.as_str());
+        }
+    }
+    Ok(names)
+}
+
 /// Built-in automation markers and the receiving account's extra prefixes. Mentions do not hide
 /// a prefix; this check also applies to follow-ups without a trigger word and at send time.
 pub fn automated(text: &str, mentions: &[String], trigger: &crate::rules::Trigger) -> bool {
@@ -158,17 +194,21 @@ pub fn automated(text: &str, mentions: &[String], trigger: &crate::rules::Trigge
         })
 }
 
-/// The command in a stored message, or a follow-up to one, admitted on the actual receiving
-/// personal connection. Sending reuses this exact check, including the persisted receipt, current
-/// connection settings, author, automation filter, scope and blocked-space boundary. Bot copies,
-/// bot authors and historical messages cannot create a personal-send authorization.
-pub fn command(
+/// Classifies a stored message on the receiving personal connection as an admitted command, a
+/// bare trigger with no instruction, or not a trigger (`None`).
+///
+/// A bare trigger (only whitespace, Unicode format/variation markers, punctuation, standalone
+/// emoji, or `@mentions` of ourselves after the trigger word) is still admitted when:
+/// - sent as a quote-reply to another message (`reply_to` or `reply_to_message_id` present), or
+/// - carrying a content-bearing attachment (image, file, media, or readable card; stickers and
+///   empty cards stay bare).
+pub fn classify_command(
     r: &mut impl steve_store::Read,
     ws: &str,
     space: &SpaceRow,
     conn: &str,
     msg: &str,
-) -> ChannelResult<Option<Command>> {
+) -> ChannelResult<Option<CommandMatch>> {
     let Some(cs) = spaces::channel_settings(r, ws, conn)? else {
         return Ok(None);
     };
@@ -192,23 +232,56 @@ pub fn command(
         return Ok(None);
     }
     let dm = space.kind == crate::channel::SpaceKind::Dm.code();
-    let instruction = match t.instruction(&space.id, dm, &m.text, &m.mention_names) {
-        Some(i) => Some(i),
+    match t.instruction(&space.id, dm, &m.text, &m.mention_names) {
+        Some(instruction) => {
+            let self_names = self_mention_names(r, ws, &space.id, &m.mentions)?;
+            if !m.is_quote_reply()
+                && !crate::decide::has_content_attachment(&m.attachments)
+                && !crate::rules::has_trigger_instruction(&instruction, &self_names)
+            {
+                return Ok(Some(CommandMatch::BareTrigger));
+            }
+            Ok(Some(CommandMatch::Admitted(Command {
+                instruction,
+                sender_account,
+                sender_party,
+                from_self,
+            })))
+        }
         None if t.on
             && t.applies(&space.id, dm)
             && trigger::continues(r, &space.id, msg, conn)? =>
         {
             let said = crate::rules::strip_leading_mentions(&m.text, &m.mention_names).trim();
-            (!said.is_empty()).then(|| said.to_string())
+            Ok((!said.is_empty()).then(|| {
+                CommandMatch::Admitted(Command {
+                    instruction: said.to_string(),
+                    sender_account,
+                    sender_party,
+                    from_self,
+                })
+            }))
         }
-        None => None,
-    };
-    Ok(instruction.map(|instruction| Command {
-        instruction,
-        sender_account,
-        sender_party,
-        from_self,
-    }))
+        None => Ok(None),
+    }
+}
+
+/// The command in a stored message, or a follow-up to one, admitted on the actual receiving
+/// personal connection. Sending reuses this exact check, including the persisted receipt, current
+/// connection settings, author, automation filter, scope, blocked-space boundary, and non-bare
+/// trigger requirement. Bot copies, bot authors and historical messages cannot create a
+/// personal-send authorization.
+pub fn command(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &SpaceRow,
+    conn: &str,
+    msg: &str,
+) -> ChannelResult<Option<Command>> {
+    Ok(match classify_command(r, ws, space, conn, msg)? {
+        Some(CommandMatch::Admitted(command)) => Some(command),
+        Some(CommandMatch::BareTrigger) | None => None,
+    })
 }
 
 /// The mode of a connection (its channel settings; bot when it has none).
