@@ -115,13 +115,26 @@ pub fn admit_for_bound_task(
         return Ok(ProactiveAdmitResult::InvalidSummary);
     }
 
-    let outcome = store.write(|w| -> steve_store::Result<ProactiveAdmitResult> {
+    let outcome = store.write(|w| -> ChannelResult<ProactiveAdmitResult> {
         let Some(binding) = bindings_repo::get(w, &req.workspace_id, &req.task_id)? else {
             return Ok(ProactiveAdmitResult::NotBound);
         };
         if !binding.active {
             return Ok(ProactiveAdmitResult::Inactive);
         }
+        let requester_is_bot = match binding.root_message_id.as_deref() {
+            Some(mid) => crate::membership::is_bot_message_sender(w, &binding.workspace_id, mid)?,
+            None => false,
+        };
+        let (req_principal_id, req_name, mention_requester) = if requester_is_bot {
+            (None, None, false)
+        } else {
+            (
+                binding.requester_principal_id.as_deref(),
+                binding.requester_name.as_deref(),
+                req.mention_requester,
+            )
+        };
         let id = steve_store::uid("po");
         let admitted = outbox_repo::admit(
             w,
@@ -133,11 +146,11 @@ pub fn admit_for_bound_task(
                 task_id: Some(&binding.task_id),
                 thread_key: binding.thread_key.as_deref(),
                 reply_to_message_id: binding.root_message_id.as_deref(),
-                requester_principal_id: binding.requester_principal_id.as_deref(),
-                requester_name: binding.requester_name.as_deref(),
+                requester_principal_id: req_principal_id,
+                requester_name: req_name,
                 kind: req.kind,
                 summary,
-                mention_requester: req.mention_requester,
+                mention_requester,
                 idempotency_key: &req.idempotency_key,
                 now_ms,
             },
@@ -364,8 +377,19 @@ async fn deliver_one_record(
         _ => DeliverError::Retryable(format!("write_gate_blocked: {err}")),
     })?;
 
-    let (remote_space_id, space_kind, reply_locator, sender_account_id) = store
-        .read(|r| resolve_record_target(r, record))
+    let (remote_space_id, space_kind, reply_locator, sender_account_id, requester_is_bot) = store
+        .read(|r| -> ChannelResult<Option<_>> {
+            let Some((rs, sk, rl, sa)) = resolve_record_target(r, record)? else {
+                return Ok(None);
+            };
+            let is_bot = match record.reply_to_message_id.as_deref() {
+                Some(mid) => {
+                    crate::membership::is_bot_message_sender(r, &record.workspace_id, mid)?
+                }
+                None => false,
+            };
+            Ok(Some((rs, sk, rl, sa, is_bot)))
+        })
         .map_err(|e| DeliverError::Retryable(format!("resolve_target_store_error: {e}")))?
         .ok_or_else(|| DeliverError::Permanent("bound_space_missing".to_owned()))?;
 
@@ -381,7 +405,7 @@ async fn deliver_one_record(
         reply_to: reply_locator.clone(),
         broadcast_to_space: false,
     };
-    let mention = if record.mention_requester {
+    let mention = if record.mention_requester && !requester_is_bot {
         record
             .requester_principal_id
             .as_deref()
@@ -697,22 +721,61 @@ async fn handle_bot_terminal(
         return Ok(false);
     }
 
-    let delivery_summary = store
-        .read(|r| steve_store::decision_repo::delivery_summary(r, &item.id))
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let summary_raw = delivery_summary
-        .or_else(|| {
-            item.closed_reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| diag_failure.as_ref().map(|(_, err)| err.clone()))
-        .unwrap_or_else(|| item.title.trim().to_owned());
+    // Cancelled items (e.g. owner answered "不需要" or dropped the item) never admit an outbox
+    // chat message or relay internal `closed_reason`; only an active streaming turn is closed cleanly.
+    if stage == TaskStage::Cancelled {
+        let mut closed_live_turn = false;
+        if let Some(turn_id_str) = binding.active_turn_id.as_deref()
+            && let Some(bound) = drivers.get(&binding.connection_id)
+        {
+            let turn_id = TurnId::new(turn_id_str);
+            if live_turns.cancel_token(&turn_id).is_some() {
+                closed_live_turn = live_turns
+                    .close_bot_turn(
+                        &bound,
+                        Some(store),
+                        &turn_id,
+                        CloseBotTurnParams {
+                            idempotency_key: IdempotencyKey::new(format!(
+                                "item-term-turn:{}:{}",
+                                binding.task_id,
+                                stage.as_str()
+                            )),
+                            status: TurnTerminalStatus::Cancelled,
+                            final_markdown: None,
+                            error: None,
+                            usage: None,
+                            footer: None,
+                        },
+                        now_ms,
+                    )
+                    .await
+                    .is_ok();
+            }
+        }
+        let _ = store.write(|w| {
+            bindings_repo::deactivate(w, &binding.workspace_id, &binding.task_id, now_ms)
+        });
+        metrics::counter!(
+            "steve_channel_proactive_notify_total",
+            "stage" => "terminal",
+            "outcome" => "cancelled_suppressed"
+        )
+        .increment(1);
+        return Ok(closed_live_turn);
+    }
+
+    let resolved =
+        crate::thread_append::resolve_terminal_body(store, item, stage, diag_failure.as_ref());
+    let summary_raw = if resolved.trim().is_empty() {
+        if stage == TaskStage::Completed {
+            "处理已完成。".to_owned()
+        } else {
+            "处理失败。".to_owned()
+        }
+    } else {
+        resolved
+    };
 
     let sum_hash = sha256_hex(&summary_raw);
     let diag_seq = diag_failure.map(|(s, _)| s);
@@ -786,9 +849,22 @@ async fn handle_bot_terminal(
     };
     let summary = bounded_summary(&summary_raw);
     let idem = terminal_idempotency_key(&binding.task_id, stage);
-    let admitted = store.write(|w| {
+    let admitted = store.write(|w| -> ChannelResult<_> {
+        let requester_is_bot = match binding.root_message_id.as_deref() {
+            Some(mid) => crate::membership::is_bot_message_sender(w, &binding.workspace_id, mid)?,
+            None => false,
+        };
+        let (req_principal_id, req_name, mention_requester) = if requester_is_bot {
+            (None, None, false)
+        } else {
+            (
+                binding.requester_principal_id.as_deref(),
+                binding.requester_name.as_deref(),
+                true,
+            )
+        };
         let id = steve_store::uid("po");
-        outbox_repo::admit(
+        Ok(outbox_repo::admit(
             w,
             &AdmitProactiveNotify {
                 id: &id,
@@ -798,16 +874,16 @@ async fn handle_bot_terminal(
                 task_id: Some(&binding.task_id),
                 thread_key: binding.thread_key.as_deref(),
                 reply_to_message_id: binding.root_message_id.as_deref(),
-                requester_principal_id: binding.requester_principal_id.as_deref(),
-                requester_name: binding.requester_name.as_deref(),
+                requester_principal_id: req_principal_id,
+                requester_name: req_name,
                 kind,
                 summary: &summary,
-                mention_requester: true,
+                mention_requester,
                 idempotency_key: &idem,
                 now_ms,
             },
             policy,
-        )
+        )?)
     })?;
 
     match admitted {
@@ -1178,8 +1254,19 @@ pub async fn handle_decision_event(
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "requester".to_owned());
-                let requester =
-                    PrincipalRef::human(req_id, binding.requester_name.clone().unwrap_or_default());
+                let requester_is_bot = binding
+                    .root_message_id
+                    .as_deref()
+                    .and_then(|mid| {
+                        crate::membership::is_bot_message_sender(r, &binding.workspace_id, mid).ok()
+                    })
+                    .unwrap_or(false);
+                let requester_name = binding.requester_name.clone().unwrap_or_default();
+                let requester = if requester_is_bot {
+                    PrincipalRef::bot(req_id, requester_name)
+                } else {
+                    PrincipalRef::human(req_id, requester_name)
+                };
                 let owners = crate::conversations::owner_principal_ids_for_connection(
                     r,
                     &binding.workspace_id,

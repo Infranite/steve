@@ -916,6 +916,64 @@ pub fn strip_leading_mentions<'a>(text: &'a str, names: &[String]) -> &'a str {
     t
 }
 
+static UNICODE_NON_INSTRUCTION_CHAR: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:\p{Cf}|\p{Variation_Selector}|\p{P}|\p{Extended_Pictographic})")
+            .expect("valid Unicode trigger separator regex")
+    });
+
+fn is_trigger_separator(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_whitespace() || c.is_ascii_punctuation();
+    }
+    if c.is_whitespace() || crate::disclosure::is_cjk_punct(c) || crate::decide::is_emoji(c) {
+        return true;
+    }
+    let mut buf = [0u8; 4];
+    UNICODE_NON_INSTRUCTION_CHAR.is_match(c.encode_utf8(&mut buf))
+}
+
+/// Whether the text after a trigger word contains a real instruction.
+///
+/// Whitespace, Unicode format characters (`Cf`, such as soft hyphen `U+00AD`, ZWSP/ZWNJ/ZWJ
+/// `U+200B..=U+200D`, LRM/RLM `U+200E..=U+200F`, bidi controls, word joiner `U+2060`, BOM
+/// `U+FEFF`, and tag characters), variation selectors (`U+FE00..=U+FE0F`, `U+E0100..=U+E01EF`),
+/// ASCII/Unicode/CJK punctuation, standalone Unicode emoji, and `@mentions` targeting only
+/// ourselves (`self_mention_names`) are ignored. Digits (including digit keycap sequences such as
+/// `2️⃣`), mentions of anyone else (e.g. `/a @Alice`), and unrecognised tokens (including
+/// provider-specific text tokens, which Hub must not parse) stay intact as instructions.
+pub fn has_trigger_instruction(instruction: &str, self_mention_names: &[&str]) -> bool {
+    let mut self_names: Vec<&str> = self_mention_names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    self_names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+
+    let mut rest = instruction;
+    while !rest.is_empty() {
+        if let Some(after_at) = rest.strip_prefix('@').or_else(|| rest.strip_prefix('＠'))
+            && let Some(after_name) = self_names.iter().find_map(|name| {
+                let tail = after_at.strip_prefix(name)?;
+                let boundary = tail.chars().next().is_none_or(is_trigger_separator);
+                boundary.then_some(tail)
+            })
+        {
+            rest = after_name;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if is_trigger_separator(c) {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 impl Trigger {
     pub fn from_value(v: &Value) -> Self {
         let list = |k: &str| -> Vec<String> {
@@ -1599,6 +1657,70 @@ mod tests {
         assert_eq!(t.instruction("s", false, "@林知远 请 /bot", &names), None);
         assert_eq!(strip_leading_mentions("＠林知远 /bot", &names), "/bot");
         assert_eq!(strip_leading_mentions("@", &names), "");
+    }
+
+    #[test]
+    fn trigger_instruction_requires_non_separator_content() {
+        let self_names = ["Steve", "Steve Smith", "林知远"];
+        for bare in [
+            "",
+            "   \t\n\u{3000}",
+            "\u{200B}\u{FEFF}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{200E}\u{200F}",
+            "\u{00AD}",
+            "\u{FE0E}\u{FE0F}",
+            "\u{2066}\u{2069}\u{061C}",
+            "!?...,;:",
+            "！？。，、…—（）「」",
+            "👍",
+            "😀",
+            "🙏",
+            "❤️",
+            "❤\u{FE0F}",
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦",
+            "🇨🇳",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            "#\u{FE0F}\u{20E3}",
+            "*\u{FE0F}\u{20E3}",
+            "@",
+            "@林知远",
+            "＠林知远！",
+            "@林知远👍",
+            "@林知远\u{200D}\u{FE0F}",
+            "@Steve Smith @林知远，？",
+            "@Steve@林知远",
+            "，@Steve\u{200B}！",
+        ] {
+            assert!(
+                !has_trigger_instruction(bare, &self_names),
+                "expected bare instruction for {bare:?}"
+            );
+        }
+
+        for real in [
+            "帮我总结",
+            "ok",
+            "1",
+            "0\u{FE0F}\u{20E3}",
+            "2\u{FE0F}\u{20E3}",
+            "9\u{FE0F}\u{20E3}",
+            "①",
+            "[ThumbsUp]",
+            "👍 帮我看看",
+            "@Alice",
+            "@林知远2",
+            "@林知远 帮我看下",
+            "@Steve，回复他同意",
+            "？总结一下",
+        ] {
+            assert!(
+                has_trigger_instruction(real, &self_names),
+                "expected non-bare instruction for {real:?}"
+            );
+        }
     }
 
     #[test]

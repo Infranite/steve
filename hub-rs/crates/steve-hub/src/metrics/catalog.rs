@@ -365,7 +365,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_history_sync_messages_total",
         Count,
-        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate).",
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate, canonical_alias, dropped_unexpected_space).",
     ),
     MetricSpec::counter(
         "steve_channel_history_sync_total",
@@ -489,6 +489,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
     ),
     MetricSpec::counter(
+        "steve_channel_task_bind_total",
+        Count,
+        "Channel task binding attempts and suppressions for created items. Labels: outcome (bound, skipped), mode (live_turn, thread_append), reason (bot_requester, non_human_requester, no_ack, propose).",
+    ),
+    MetricSpec::counter(
         "steve_channel_thread_append_chunks_total",
         Count,
         "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",
@@ -569,7 +574,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_space_metadata_fetch_total",
         Count,
-        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated, on_demand), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",

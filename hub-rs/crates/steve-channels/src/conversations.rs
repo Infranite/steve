@@ -598,7 +598,23 @@ fn resolve_requester_principal(
                 "requester".to_owned()
             }
         });
-    steve_channel_api::PrincipalRef::human(pid, plan.sender_name.clone())
+    let kind = crate::membership::classify_sender_kind(
+        r,
+        plan.sender_account_id.as_deref(),
+        plan.sender_party_id.as_deref(),
+    )
+    .unwrap_or(steve_channel_api::PrincipalKind::Human);
+    match kind {
+        steve_channel_api::PrincipalKind::Bot => {
+            steve_channel_api::PrincipalRef::bot(pid, plan.sender_name.clone())
+        }
+        steve_channel_api::PrincipalKind::System => steve_channel_api::PrincipalRef::system(pid),
+        steve_channel_api::PrincipalKind::Human
+        | steve_channel_api::PrincipalKind::ExternalGuest
+        | steve_channel_api::PrincipalKind::Unknown => {
+            steve_channel_api::PrincipalRef::human(pid, plan.sender_name.clone())
+        }
+    }
 }
 
 fn extract_turn_usage(meta: &Value) -> Option<steve_channel_api::TurnUsage> {
@@ -887,17 +903,56 @@ impl Channels {
                     .ok()
                     .map(|(a, _)| a);
                 let requester = resolve_requester_principal(r, ws, plan, realm.as_str());
+                let is_proposed = steve_store::DecisionRows(r)
+                    .open_for(ws, "item", item_id)?
+                    .is_some_and(|d| d.kind == steve_store::base::DecisionKind::Propose.code());
                 Ok(Some((
                     space,
                     remote_space,
                     trigger_locator,
                     sender_account_id,
                     requester,
+                    is_proposed,
                 )))
             })
             .ok()
             .flatten()?;
-        let (space, remote_space, trigger_locator, sender_account_id, requester) = target_info;
+        let (space, remote_space, trigger_locator, sender_account_id, requester, is_proposed) =
+            target_info;
+
+        if !matches!(
+            requester.kind,
+            steve_channel_api::PrincipalKind::Human
+                | steve_channel_api::PrincipalKind::ExternalGuest
+        ) {
+            tracing::debug!(
+                item_id,
+                space = %plan.space_id,
+                requester_kind = ?requester.kind,
+                "skipping channel task bind for non-human requester"
+            );
+            metrics::counter!(
+                "steve_channel_task_bind_total",
+                "outcome" => "skipped",
+                "reason" => "non_human_requester"
+            )
+            .increment(1);
+            return None;
+        }
+        if is_proposed {
+            tracing::debug!(
+                item_id,
+                space = %plan.space_id,
+                "skipping channel task bind for proposed item"
+            );
+            metrics::counter!(
+                "steve_channel_task_bind_total",
+                "outcome" => "skipped",
+                "reason" => "propose"
+            )
+            .increment(1);
+            return None;
+        }
 
         match hello.account_mode {
             steve_channel_api::AccountMode::Bot => {
@@ -936,6 +991,12 @@ impl Channels {
                     self.live_turns()
                         .bind_task(Some(self.store()), tid, item_id, now);
                 }
+                metrics::counter!(
+                    "steve_channel_task_bind_total",
+                    "outcome" => "bound",
+                    "mode" => "live_turn"
+                )
+                .increment(1);
                 None
             }
             steve_channel_api::AccountMode::DelegatedUser => {
@@ -972,7 +1033,20 @@ impl Channels {
                     )
                     .await
                 {
-                    Ok(outcome) => Some(outcome),
+                    Ok(outcome) => {
+                        if matches!(
+                            outcome,
+                            crate::thread_append::ThreadAppendOutcome::Sent { .. }
+                        ) {
+                            metrics::counter!(
+                                "steve_channel_task_bind_total",
+                                "outcome" => "bound",
+                                "mode" => "thread_append"
+                            )
+                            .increment(1);
+                        }
+                        Some(outcome)
+                    }
                     Err(err) => {
                         tracing::debug!(
                             item_id,

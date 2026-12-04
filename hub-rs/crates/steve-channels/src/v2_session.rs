@@ -166,6 +166,15 @@ pub const V2_SPACE_PREFETCH_TIMEOUT: Duration = Duration::from_secs(3);
 /// timed-out, mismatched, unsupported, or empty-name inbound `get_space` prefetch.
 pub const V2_SPACE_PREFETCH_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Long negative cooldown TTL keyed by `(connection_id, space_id)` after a `get_space` call
+/// succeeds (`Ok`) for a group space that carries no valid `avatar_asset_id`. Cleared immediately
+/// on `SpaceUpdated(AvatarChanged | Joined | MetadataChanged | Unarchived)`.
+pub const V2_GROUP_AVATAR_ABSENT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Maximum concurrent background `channel.v2` group-avatar `get_space` backfill tasks across all
+/// connections so multi-group message bursts cannot queue unbounded RPC fan-out.
+pub const V2_GROUP_AVATAR_BACKFILL_CONCURRENCY: usize = 4;
+
 /// Maximum messages requested per `list_history` page during bounded `StreamGap` backfill.
 pub const V2_GAP_BACKFILL_PAGE_LIMIT: u32 = 50;
 

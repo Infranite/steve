@@ -587,14 +587,40 @@ pub fn answered_since_people(r: &mut impl Read, space: &str, bot: &str) -> Resul
     .is_some())
 }
 
+/// A stored `@mention` entry parsed from `chan_messages.mentions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMention {
+    pub account_id: Option<String>,
+    pub name: String,
+}
+
 /// The message context needed to plan a response.
 pub struct Stored {
     pub external_id: String,
     pub thread_key: Option<String>,
+    pub reply_to: Option<String>,
+    pub reply_to_message_id: Option<String>,
     pub text: String,
     pub sender_name: String,
     pub mention_names: Vec<String>,
+    pub mentions: Vec<StoredMention>,
     pub attachments: Value,
+}
+
+impl Stored {
+    /// Whether this message explicitly quote-replies to another message.
+    ///
+    /// A plain thread membership (`thread_key`) without `reply_to` or `reply_to_message_id` is
+    /// not treated as a quote-reply.
+    pub fn is_quote_reply(&self) -> bool {
+        self.reply_to
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .reply_to_message_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
@@ -603,6 +629,8 @@ pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
             .columns([
                 "external_id",
                 "thread_key",
+                "reply_to",
+                "reply_to_message_id",
                 "text",
                 "sender_account_id",
                 "sender_party_id",
@@ -615,15 +643,28 @@ pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
             Ok((
                 row.get::<Option<String>>(0)?.unwrap_or_default(),
                 row.get::<Option<String>>(1)?,
-                row.get::<Option<String>>(2)?.unwrap_or_default(),
+                row.get::<Option<String>>(2)?,
                 row.get::<Option<String>>(3)?,
-                row.get::<Option<String>>(4)?,
+                row.get::<Option<String>>(4)?.unwrap_or_default(),
                 row.get::<Option<String>>(5)?,
                 row.get::<Option<String>>(6)?,
+                row.get::<Option<String>>(7)?,
+                row.get::<Option<String>>(8)?,
             ))
         },
     )?;
-    let Some((external_id, thread_key, text, account, party, mentions, attachments)) = row else {
+    let Some((
+        external_id,
+        thread_key,
+        reply_to,
+        reply_to_message_id,
+        text,
+        account,
+        party,
+        mentions,
+        attachments,
+    )) = row
+    else {
         return Ok(None);
     };
     let sender_name = match account {
@@ -640,21 +681,29 @@ pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
             .unwrap_or_default(),
         (None, None) => String::new(),
     };
-    let mention_names = mentions
+    let mentions: Vec<StoredMention> = mentions
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
         .unwrap_or_default()
         .iter()
-        .filter_map(|m| m["name"].as_str().map(String::from))
+        .filter_map(|m| {
+            let name = m["name"].as_str()?.to_string();
+            let account_id = m["account_id"].as_str().map(String::from);
+            Some(StoredMention { account_id, name })
+        })
         .collect();
+    let mention_names = mentions.iter().map(|m| m.name.clone()).collect();
     let attachments = attachments
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
     Ok(Some(Stored {
         external_id,
         thread_key,
+        reply_to,
+        reply_to_message_id,
         text,
         sender_name,
         mention_names,
+        mentions,
         attachments,
     }))
 }

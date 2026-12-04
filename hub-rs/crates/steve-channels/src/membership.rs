@@ -8,11 +8,13 @@
 //! falls back to what the event says.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use steve_channel_api::{
     ExternalBoundary, MemberListReq, RemoteSpaceId, SpaceKind as V2SpaceKind, SpaceMetadata,
 };
+use steve_modules::contacts::PartyHooks;
 use steve_store::channel_spaces::{members as member_repo, registration, v2 as space_v2};
 use steve_store::{Read, W};
 
@@ -79,17 +81,73 @@ fn mode_of(
     Ok(mode)
 }
 
+/// Classifies a channel sender's principal kind from their account and party rows.
+///
+/// Defaults to [`steve_channel_api::PrincipalKind::Human`] when neither row carries a
+/// `"bot"` / `"app_bot"` / `"system"` marker.
+pub(crate) fn classify_sender_kind(
+    r: &mut impl Read,
+    account_id: Option<&str>,
+    party_id: Option<&str>,
+) -> ChannelResult<steve_channel_api::PrincipalKind> {
+    let mut resolved_party_id = None;
+    if let Some(aid) = account_id
+        && let Some(acc) = steve_store::Accounts(r).get(aid)?
+    {
+        if matches!(acc.kind.as_str(), "bot" | "app_bot") {
+            return Ok(steve_channel_api::PrincipalKind::Bot);
+        }
+        if acc.kind == "system" {
+            return Ok(steve_channel_api::PrincipalKind::System);
+        }
+        if !acc.party_id.trim().is_empty() {
+            resolved_party_id = Some(acc.party_id);
+        }
+    }
+    let mut contacts = steve_store::Contacts::new(r);
+    let second_party = party_id.filter(|pid| resolved_party_id.as_deref() != Some(*pid));
+    for pid in [resolved_party_id.as_deref(), second_party]
+        .into_iter()
+        .flatten()
+    {
+        let Some(party) = contacts.party(pid)? else {
+            continue;
+        };
+        if party.kind == "bot" || party.contact_kind.as_deref() == Some("bot") {
+            return Ok(steve_channel_api::PrincipalKind::Bot);
+        }
+        if party.kind == "system" || party.contact_kind.as_deref() == Some("system") {
+            return Ok(steve_channel_api::PrincipalKind::System);
+        }
+    }
+    Ok(steve_channel_api::PrincipalKind::Human)
+}
+
 /// Returns `true` when `account_id` is a bot account or belongs to a bot party.
-fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
-    let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+pub(crate) fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
+    Ok(classify_sender_kind(r, Some(account_id), None)? == steve_channel_api::PrincipalKind::Bot)
+}
+
+/// Returns `true` when the optional `(account_id, party_id)` sender resolves to a bot.
+pub(crate) fn is_bot_sender(
+    r: &mut impl Read,
+    account_id: Option<&str>,
+    party_id: Option<&str>,
+) -> ChannelResult<bool> {
+    Ok(classify_sender_kind(r, account_id, party_id)? == steve_channel_api::PrincipalKind::Bot)
+}
+
+/// Returns `true` when `message_id` in `ws` was sent by a bot account or bot party.
+pub(crate) fn is_bot_message_sender(
+    r: &mut impl Read,
+    ws: &str,
+    message_id: &str,
+) -> ChannelResult<bool> {
+    let Some(source) = steve_store::channel_message_repo::ingress::source(r, ws, message_id)?
+    else {
         return Ok(false);
     };
-    if matches!(acc.kind.as_str(), "bot" | "app_bot") {
-        return Ok(true);
-    }
-    Ok(steve_store::Contacts::new(r)
-        .party(&acc.party_id)?
-        .is_some_and(|p| p.kind == "bot" || p.contact_kind.as_deref() == Some("bot")))
+    is_bot_sender(r, source.account.as_deref(), source.party.as_deref())
 }
 
 /// The space's row after an update.
@@ -123,6 +181,7 @@ fn apply_info(
 #[allow(clippy::too_many_arguments)]
 fn add_members(
     w: &mut W<'_>,
+    hooks: &[Arc<dyn PartyHooks>],
     ws: &str,
     conn: &str,
     facts: &ConnFacts,
@@ -149,12 +208,23 @@ fn add_members(
             Some(&m.name),
             &label,
             m.role == "bot",
-        ) && id.account_id != facts.account_id
-            && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
-        {
-            total += 1;
-            if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
-                humans += 1;
+        ) {
+            crate::avatars::persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                actor,
+                conn,
+                &id.account_id,
+                m.avatar_asset_id.as_deref(),
+            );
+            if id.account_id != facts.account_id
+                && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
+            {
+                total += 1;
+                if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
+                    humans += 1;
+                }
             }
         }
     }
@@ -420,6 +490,9 @@ impl Channels {
                                 .principal
                                 .display_name
                                 .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                            avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                                m.principal.avatar_asset_id.as_ref(),
+                            ),
                             role: role.to_owned(),
                             external: sender.external,
                         });
@@ -511,6 +584,7 @@ impl Channels {
             };
 
         let store = self.store().clone();
+        let hooks = self.party_hooks();
         let completed = store.write(|w| -> ChannelResult<bool> {
             let Some(space) =
                 spaces::find_as(w, ws, conn, space_ext_id, facts.platform.as_deref())?
@@ -519,6 +593,7 @@ impl Channels {
             };
             let (members_complete, _) = reconcile_v2_member_snapshot(
                 w,
+                hooks,
                 ws,
                 conn,
                 &facts,
@@ -677,6 +752,7 @@ impl Channels {
                         };
                         let (_, reconciled_count) = reconcile_v2_member_snapshot(
                             w,
+                            ch.party_hooks(),
                             &cx.ws,
                             &cx.conn,
                             &cx.facts,
@@ -779,8 +855,16 @@ impl Channels {
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
                     let is_v2 = v2_meta.is_some()
                         || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
-                    let (n, humans_added) =
-                        add_members(w, &cx.ws, &cx.conn, &cx.facts, s, &members, cx.now)?;
+                    let (n, humans_added) = add_members(
+                        w,
+                        ch.party_hooks(),
+                        &cx.ws,
+                        &cx.conn,
+                        &cx.facts,
+                        s,
+                        &members,
+                        cx.now,
+                    )?;
                     match &info {
                         Some(i) => {
                             // a newcomer of another organization makes it external whatever
@@ -1018,7 +1102,7 @@ impl Channels {
             )?;
         }
         member_repo::add(w, ws, &space.id, &facts.account_id, "bot", now)?;
-        let (n, _) = add_members(w, ws, conn, facts, &space, members, now)?;
+        let (n, _) = add_members(w, self.party_hooks(), ws, conn, facts, &space, members, now)?;
         let space = reload(w, &space.id)?;
         // New bot groups default to silent record (`muted = true`, `configured = false`) and never
         // push a 4-choice ask card into Inbox (#213); users can change the rule with one click on
@@ -1105,6 +1189,7 @@ impl Channels {
 #[allow(clippy::too_many_arguments)]
 fn reconcile_v2_member_snapshot(
     w: &mut W<'_>,
+    hooks: &[Arc<dyn PartyHooks>],
     ws: &str,
     conn: &str,
     facts: &ConnFacts,
@@ -1144,6 +1229,15 @@ fn reconcile_v2_member_snapshot(
             &label,
             m.role == "bot",
         ) {
+            crate::avatars::persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                actor,
+                conn,
+                &id.account_id,
+                m.avatar_asset_id.as_deref(),
+            );
             let member_is_bot = m.role == "bot" || is_bot_account(w, &id.account_id)?;
             if id.account_id != facts.account_id || !member_is_bot {
                 member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?;
