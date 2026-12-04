@@ -102,13 +102,15 @@ async fn maintenance_gate(State(st): State<AppState>, req: Request, next: Next) 
     let Some(modules) = &st.modules else {
         return next.run(req).await;
     };
-    let detail = steve_store::maintenance::ActivityDetail {
-        method: Some(crate::metrics::method_label(req.method()).to_owned()),
-        route: Some(crate::metrics::request_route_template(&req).to_owned()),
-    };
-    let permit = modules
-        .store
-        .try_activity_with("http_mutation", detail.clone());
+    let method = crate::metrics::method_label(req.method());
+    let route = crate::metrics::request_route_template(&req);
+    let permit = modules.store.try_activity_with(
+        "http_mutation",
+        steve_store::maintenance::ActivityDetail {
+            method: Some(method),
+            route: Some(route.to_owned()),
+        },
+    );
     let _permit = match permit {
         Some(p) => p,
         None => {
@@ -128,14 +130,21 @@ async fn maintenance_gate(State(st): State<AppState>, req: Request, next: Next) 
             let answer = card.and_then(|id| {
                 modules.store.continuing_activity_with(
                     "node_permission_answer",
-                    detail.clone(),
+                    steve_store::maintenance::ActivityDetail {
+                        method: Some(method),
+                        route: Some(route.to_owned()),
+                    },
                     || crate::wire::node_runtime::waiting_card(&modules.store, id),
                 )
             });
             let continuation = answer.or_else(|| {
-                modules
-                    .store
-                    .continuing_activity_with("mcp_existing_turn", detail, || {
+                modules.store.continuing_activity_with(
+                    "mcp_existing_turn",
+                    steve_store::maintenance::ActivityDetail {
+                        method: Some(method),
+                        route: Some(route.to_owned()),
+                    },
+                    || {
                         path.starts_with("/mcp")
                             && token.is_some_and(|token| {
                                 modules
@@ -156,7 +165,8 @@ async fn maintenance_gate(State(st): State<AppState>, req: Request, next: Next) 
                                         .flatten()
                                         .is_some()
                             })
-                    })
+                    },
+                )
             });
             let Some(permit) = continuation else {
                 return json_response(

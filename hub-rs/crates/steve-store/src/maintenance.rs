@@ -47,7 +47,7 @@ pub fn clear_persisted(db_path: &Path) -> Result<bool> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ActivityDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub method: Option<String>,
+    pub method: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
 }
@@ -254,34 +254,37 @@ impl Store {
     }
     /// Atomically snapshot active counts alongside oldest-first per-permit metadata.
     pub fn activities_snapshot(&self) -> (BTreeMap<String, usize>, Vec<ActivitySnapshot>) {
-        let g = self
-            .inner
-            .maintenance
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        let mut items: Vec<(std::time::Instant, u64, ActivitySnapshot)> = g
-            .entries
-            .iter()
-            .map(|(id, entry)| {
-                let age_ms = now.saturating_duration_since(entry.started).as_millis() as u64;
-                (
-                    entry.started,
-                    *id,
-                    ActivitySnapshot {
-                        kind: entry.kind.clone(),
-                        method: entry.detail.method.clone(),
-                        route: entry.detail.route.clone(),
-                        started_at: entry.started_at,
-                        age_ms,
-                    },
-                )
-            })
-            .collect();
+        let (running, mut items) = {
+            let g = self
+                .inner
+                .maintenance
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let items: Vec<(std::time::Instant, u64, ActivitySnapshot)> = g
+                .entries
+                .iter()
+                .map(|(id, entry)| {
+                    let age_ms = now.saturating_duration_since(entry.started).as_millis() as u64;
+                    (
+                        entry.started,
+                        *id,
+                        ActivitySnapshot {
+                            kind: entry.kind.clone(),
+                            method: entry.detail.method.map(str::to_owned),
+                            route: entry.detail.route.clone(),
+                            started_at: entry.started_at,
+                            age_ms,
+                        },
+                    )
+                })
+                .collect();
+            (g.running.clone(), items)
+        };
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let details = items.into_iter().map(|(_, _, snap)| snap).collect();
-        (g.running.clone(), details)
+        (running, details)
     }
 }
 
@@ -469,7 +472,7 @@ mod tests {
             .try_activity_with(
                 "http_mutation",
                 ActivityDetail {
-                    method: Some("POST".into()),
+                    method: Some("POST"),
                     route: Some("/api/channels/cleanup/preview".into()),
                 },
             )
@@ -479,7 +482,7 @@ mod tests {
             .continuing_activity_with(
                 "node_permission_answer",
                 ActivityDetail {
-                    method: Some("POST".into()),
+                    method: Some("POST"),
                     route: Some("/api/decisions/{id}".into()),
                 },
                 || true,
@@ -507,7 +510,7 @@ mod tests {
                 .try_activity_with(
                     "http_mutation",
                     ActivityDetail {
-                        method: Some("POST".into()),
+                        method: Some("POST"),
                         route: Some("/api/panic".into()),
                     },
                 )

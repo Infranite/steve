@@ -1367,28 +1367,34 @@ pub fn format_drain_blockers(state: &Value) -> Option<String> {
                             groups.push((method, route, 1, age_ms));
                         }
                     }
-                    let extra_groups = groups.len().saturating_sub(MAX_DRAIN_SUMMARY_GROUPS);
-                    for (method, route, count, oldest_ms) in
-                        groups.into_iter().take(MAX_DRAIN_SUMMARY_GROUPS)
-                    {
-                        if count > 1 {
-                            parts.push(format!(
-                                "{method} {route} (x{count}, oldest {})",
-                                format_age_short(oldest_ms)
-                            ));
+                    let mut omitted_grouped_reqs: u64 = 0;
+                    for (idx, (method, route, count, oldest_ms)) in groups.into_iter().enumerate() {
+                        if idx < MAX_DRAIN_SUMMARY_GROUPS {
+                            if count > 1 {
+                                parts.push(format!(
+                                    "{method} {route} (x{count}, oldest {})",
+                                    format_age_short(oldest_ms)
+                                ));
+                            } else {
+                                parts.push(format!(
+                                    "{method} {route} ({})",
+                                    format_age_short(oldest_ms)
+                                ));
+                            }
                         } else {
-                            parts.push(format!(
-                                "{method} {route} ({})",
-                                format_age_short(oldest_ms)
-                            ));
+                            omitted_grouped_reqs =
+                                omitted_grouped_reqs.saturating_add(count as u64);
                         }
                     }
                     let omitted_reqs = b
                         .get("omitted_requests")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    if extra_groups > 0 || omitted_reqs > 0 {
-                        parts.push(format!("+{} more", extra_groups as u64 + omitted_reqs));
+                    let total_omitted_reqs = omitted_grouped_reqs.saturating_add(omitted_reqs);
+                    if total_omitted_reqs == 1 {
+                        parts.push("+1 more request".into());
+                    } else if total_omitted_reqs > 1 {
+                        parts.push(format!("+{total_omitted_reqs} more requests"));
                     }
                 } else {
                     let act = b.get("state").and_then(Value::as_str).unwrap_or("activity");
@@ -1734,11 +1740,6 @@ fn deploy_with(
             } else {
                 None
             };
-            if let Some(drain_err) = error.downcast_ref::<DrainTimeoutError>()
-                && let Some(drain_state) = &drain_err.last_state
-            {
-                receipt["drain"] = drain_state.clone();
-            }
             let message = format!(
                 "{phase} failed: {error:#}; recovery: {}",
                 outcome.steps.join("; ")
@@ -5647,6 +5648,88 @@ esac
         assert_eq!(
             format_drain_blockers(&a).as_deref(),
             Some("POST /api/channels/cleanup/preview (x2, oldest 12s)")
+        );
+
+        // 10 distinct (method, route) groups exceed MAX_DRAIN_SUMMARY_GROUPS (8); groups 9 and 10
+        // carry 3 + 2 = 5 requests, plus omitted_requests=4 => 9 total requests (not 2 + 4 = 6).
+        let mut ten_group_requests = Vec::new();
+        for idx in 0..8 {
+            ten_group_requests.push(json!({
+                "method": "POST",
+                "route": format!("/api/r/{idx}"),
+                "started_at": 1000 + idx,
+                "age_ms": 10_000,
+            }));
+        }
+        for _ in 0..3 {
+            ten_group_requests.push(json!({
+                "method": "POST",
+                "route": "/api/r/8",
+                "started_at": 2000,
+                "age_ms": 5_000,
+            }));
+        }
+        for _ in 0..2 {
+            ten_group_requests.push(json!({
+                "method": "PATCH",
+                "route": "/api/r/9",
+                "started_at": 2100,
+                "age_ms": 3_000,
+            }));
+        }
+        let many_groups = json!({
+            "blockers": [{
+                "kind": "activity",
+                "state": "http_mutation",
+                "count": 17,
+                "requests": ten_group_requests,
+                "omitted_requests": 4,
+            }]
+        });
+        let formatted_many = format_drain_blockers(&many_groups).unwrap();
+        assert!(
+            formatted_many.ends_with(", +9 more requests"),
+            "unexpected summary: {formatted_many}"
+        );
+        assert!(!formatted_many.contains("+6 more"));
+
+        let single_omitted = json!({
+            "blockers": [{
+                "kind": "activity",
+                "state": "http_mutation",
+                "count": 2,
+                "requests": [{
+                    "method": "POST",
+                    "route": "/api/r/0",
+                    "started_at": 1000,
+                    "age_ms": 2_000,
+                }],
+                "omitted_requests": 1,
+            }]
+        });
+        assert_eq!(
+            format_drain_blockers(&single_omitted).as_deref(),
+            Some("POST /api/r/0 (2s), +1 more request")
+        );
+
+        let overflow_only = json!({
+            "blockers": [{
+                "kind": "activity",
+                "state": "http_mutation",
+                "count": 10,
+                "requests": (0..8)
+                    .map(|idx| json!({"method": "POST", "route": format!("/api/g/{idx}"), "started_at": 1000, "age_ms": 1_000}))
+                    .chain([
+                        json!({"method": "DELETE", "route": "/api/g/8", "started_at": 1100, "age_ms": 1_000}),
+                        json!({"method": "DELETE", "route": "/api/g/8", "started_at": 1200, "age_ms": 1_000}),
+                    ])
+                    .collect::<Vec<_>>(),
+            }]
+        });
+        assert!(
+            format_drain_blockers(&overflow_only)
+                .unwrap()
+                .ends_with(", +2 more requests")
         );
     }
 

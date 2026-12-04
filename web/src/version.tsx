@@ -209,10 +209,10 @@ export function UpgradeSettings() {
         {op.phase === "awaiting_approval" && <><p className="text-muted-foreground">{t("pages:upgrade.requested", { who: op.requested_by })}</p>{canExecute && <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy || !!connection} onClick={() => void action("approve")} data-upgrade-approve>{t("pages:upgrade.approve")}</Button><Button size="sm" variant="outline" disabled={busy || !!connection} onClick={() => void action("reject")} data-upgrade-reject>{t("pages:upgrade.reject")}</Button></div>}</>}
         {op.source !== "terminal_deploy" && (active || op.phase === "succeeded") && stageIndex(op.phase) >= 0 && <UpgradeProgress phase={op.phase} verified={verified === op.id} />}
         {op.progress && <UpgradeActivity op={op} connected={!connection} />}
-        {showUpgradeDrain(op) && op.drain && <UpgradeWaiting drain={op.drain} active={op.phase === "draining"} />}
+        {owner && showUpgradeDrain(op) && op.drain && <UpgradeWaiting drain={op.drain} active={op.phase === "draining"} />}
         {active && op.phase !== "awaiting_approval" && <p className="text-muted-foreground">{t("pages:upgrade.restartNote")}</p>}
         {canExecute && !repair && ["failed", "rolled_back"].includes(op.phase) && check?.status === "available" && !!check.version && sameReleaseVersion(check.version, op.version) && <Button className="self-start" size="sm" variant="outline" disabled={busy || !!connection} onClick={() => void action("retry")} data-upgrade-retry>{t("pages:upgrade.retry")}</Button>}
-        {op.error && <p className="text-destructive break-words">{op.error}</p>}
+        {owner && op.error && <p className="text-destructive break-words">{op.error}</p>}
         {op.phase !== "awaiting_approval" && op.phase !== "succeeded" && <UpgradeRecovery op={op} backup={state.backup ?? null} install={install} />}
         {op.phase === "succeeded" && <UpgradeVerify target={op.version} embedded onResult={done => setVerified(done ? op.id : null)} />}
       </div>}
@@ -225,7 +225,7 @@ export function UpgradeSettings() {
                 {t(item.source === "terminal_deploy" ? "pages:upgrade.record.sourceTerminal" : "pages:upgrade.record.sourceInApp")}
                 {item.updated_at > 0 && <> · {date(item.updated_at, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })}</>}
               </p>
-              {item.error && <p className="break-words text-muted-foreground">{item.error}</p>}
+              {owner && item.error && <p className="break-words text-muted-foreground">{item.error}</p>}
             </li>)}
           </ul>
         </Fold>
