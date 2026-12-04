@@ -3853,10 +3853,19 @@ async fn a_rewrite_is_checked_against_the_retrieved_knowledge_too() {
     nothing_sent(&h);
 }
 
-/// #13: an agent's own text (no generation: nothing tracked) to the workspace's own people is still
-/// checked by the model, on a bot and above all as you; so is a bot's reply on your behalf.
+/// #13 / #1058: in a verified workspace-only space (`WorkspaceComplete`), tracked all-public
+/// workspace knowledge skips the disclosure check model for both a bot's own reply and an
+/// owner-identity reply (`Mode::Own`, `Purpose::Reply`), recording `skipped = all_public` on the
+/// persisted basis and `disclosure_check` step. Untracked text (`generation = None`), owner
+/// non-reply purposes, mixed/non-public knowledge, bot proxy-on-behalf (`Purpose::Trigger` /
+/// `Auth::Trigger`), unverified audiences, and external audiences must still run the model.
 #[tokio::test(flavor = "multi_thread")]
 async fn untracked_or_as_you_text_to_your_own_people_is_checked_by_the_model() {
+    use steve_channels::conversations::{self, Composed, conv_space};
+    use steve_channels::disclosure::{AudienceReason, AudienceScope, evaluate_space_audience};
+    use steve_modules::outbound::ModelSkipReason;
+    use steve_store::base::Viewer;
+
     let h = setup().await;
     checks_pass(&h);
     let asked = |h: &H| {
@@ -3869,20 +3878,51 @@ async fn untracked_or_as_you_text_to_your_own_people_is_checked_by_the_model() {
             .filter(|p| p.starts_with(CHECK_HEAD))
             .count()
     };
+    let basis_of = |h: &H, delivered: &Delivered| match delivered {
+        Delivered::Sent { message_id }
+        | Delivered::Drafted { message_id, .. }
+        | Delivered::Failed { message_id, .. }
+        | Delivered::Blocked { message_id }
+        | Delivered::Queued { message_id } => h
+            .env
+            .store()
+            .read(|r| steve_channels::basis::of_message(r, WS, message_id))
+            .unwrap()
+            .expect("reply_basis saved"),
+        Delivered::Skipped(reason) => panic!("unexpected skipped delivery: {reason:?}"),
+    };
     let me = h.me.clone();
     let plan = recorded(&h, &me, "C_DEV", "d1", "ulilei", "进度怎样").await;
-    let bot = recorded(&h, &h.oncall.clone(), "C_DEV", "o1", "ulilei", "进度怎样").await;
-    // everyone in it is a recorded user of the workspace
+    // Everyone in C_DEV is a recorded active workspace user, non-external, live-verified.
     seed::people::seed_untracked_or_as_you_text_to_your_own_people_is_checked_by_the(h.env.store())
         .unwrap();
+    let eval_space = |space_id: &str| {
+        h.env
+            .store()
+            .read(|r| {
+                let space =
+                    steve_store::channel_spaces::rows::get(r, space_id)?.expect("space row");
+                let (acc, _) = bindings::connection_account(r, WS, &me).unwrap();
+                evaluate_space_audience(r, &space, &acc, ME, h.ch.now())
+            })
+            .unwrap()
+    };
+    let dev_eval = eval_space(&plan.space_id);
+    assert_eq!(dev_eval.scope, AudienceScope::Workspace);
+    assert_eq!(dev_eval.reason, AudienceReason::WorkspaceComplete);
+    assert!(!dev_eval.audience.external);
+    assert!(dev_eval.complete);
+
+    // 1) As you, untracked text (`generation: None`): deferred draft checked by the model.
     let mut r = out(&plan, "我们周四发布。", Auth::None, None);
     r.purpose = Purpose::Source;
     h.outbox.deliver(&h.ch, &r).await.unwrap();
-    // as you, the model looks after the draft is written
     assert_eq!(asked(&h), 0);
     checked(&h).await;
     assert_eq!(asked(&h), 1, "as you, nothing tracked: the model looks");
-    // as you with tracked public knowledge: still the model
+
+    // 2) As you (`Mode::Own`, `Purpose::Reply`) with tracked all-public workspace knowledge in a
+    //    verified own-people space: skips step 3 and records `all_public` on basis and step.
     let mem = h
         .env
         .store()
@@ -3904,7 +3944,8 @@ async fn untracked_or_as_you_text_to_your_own_people_is_checked_by_the_model() {
         })
         .expect("mem")
         .id;
-    h.outbox
+    let own_pub = h
+        .outbox
         .deliver(
             &h.ch,
             &out(&plan, "我们周四发布。", Auth::None, generation(&mem)),
@@ -3912,21 +3953,236 @@ async fn untracked_or_as_you_text_to_your_own_people_is_checked_by_the_model() {
         .await
         .unwrap();
     checked(&h).await;
-    assert_eq!(asked(&h), 2, "as you: the model looks");
-    // the same place on a bot: its own tracked public knowledge skips the model (so the place is the
-    // workspace's own people), an agent's text with nothing tracked does not
-    h.outbox
+    assert_eq!(
+        asked(&h),
+        1,
+        "as you with tracked all-public workspace knowledge to own people: skips model"
+    );
+    assert!(
+        matches!(own_pub, Delivered::Drafted { .. }),
+        "owner reply must remain a draft awaiting approval: {own_pub:?}"
+    );
+    let own_pub_basis = basis_of(&h, &own_pub);
+    assert_eq!(own_pub_basis.verdict, steve_channels::basis::PASS);
+    assert_eq!(own_pub_basis.check_model, None);
+    assert_eq!(own_pub_basis.skipped, Some(ModelSkipReason::AllPublic));
+
+    let conv = conv_space(&plan.space_id);
+    let origin_id = h
+        .env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "me",
+            "进度怎样",
+            None,
+            &json!({"chan": {"message": plan.message_id}}),
+            &conv,
+        )
+        .unwrap();
+    let composed_val = serde_json::to_value(Composed {
+        generation: generation(&mem).unwrap(),
+        text: "我们周四发布。".into(),
+    })
+    .unwrap();
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::records::set_channel_content(
+                w,
+                WS,
+                &origin_id,
+                steve_store::channel_message_repo::records::Content::Generated(&composed_val),
+            )
+        })
+        .unwrap();
+    let reply_id = h
+        .env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "steve",
+            "我们周四发布。",
+            None,
+            &json!({"origin": origin_id}),
+            &conv,
+        )
+        .unwrap();
+    let conv_delivered =
+        h.ch.conv_deliver(WS, &reply_id)
+            .await
+            .unwrap()
+            .expect("owner reply delivered via conv_deliver");
+    assert!(
+        matches!(conv_delivered, Delivered::Drafted { .. }),
+        "owner reply still waits for approval as a draft: {conv_delivered:?}"
+    );
+    checked(&h).await;
+    assert_eq!(
+        asked(&h),
+        1,
+        "conv_deliver owner all-public reply must also skip the check model"
+    );
+    let conv_msgs = conversations::messages_of(&h.ch, WS, &Viewer::bare(WS, ME), &conv).unwrap();
+    let reply_msg = conv_msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == reply_id)
+        .expect("persisted reply message");
+    let disc = reply_msg["meta"]["steps"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "disclosure_check")
+        .expect("disclosure_check step recorded");
+    assert_eq!(
+        disc["description"],
+        json!("verdict=pass skipped=all_public entries=1")
+    );
+    assert_eq!(
+        disc["args"]["brief"],
+        json!("verdict=pass skipped=all_public entries=1")
+    );
+    assert_eq!(disc["result"]["skipped"], json!("all_public"));
+    assert!(disc["result"]["check_model"].is_null());
+
+    // 3) As you, non-reply purpose (`Purpose::Source`) with tracked public knowledge: still checked.
+    let mut own_source = out(&plan, "我们周四发布。", Auth::None, generation(&mem));
+    own_source.purpose = Purpose::Source;
+    let own_source_res = h.outbox.deliver(&h.ch, &own_source).await.unwrap();
+    checked(&h).await;
+    assert_eq!(asked(&h), 2, "as you non-reply purpose: the model looks");
+    assert_eq!(basis_of(&h, &own_source_res).skipped, None);
+
+    // 4) As you, mixed/non-public knowledge (public + narrow-scope `Reasoning`): still checked.
+    let narrow_mem = h
+        .env
+        .store()
+        .write(|tx| {
+            mems::create(
+                tx,
+                WS,
+                &NewMem {
+                    kind: "fact".into(),
+                    text: "仅限其他群讨论的评估".into(),
+                    source_label: "其他群".into(),
+                    visibility: Visibility::Space("spc_other".into()),
+                    level: Level::Reasoning,
+                    status: "confirmed".into(),
+                    created_by: ME.into(),
+                    ..NewMem::default()
+                },
+            )
+        })
+        .expect("narrow mem")
+        .id;
+    let mixed_gen = Some(Generation {
+        model: "smart-1".into(),
+        anchors: vec![format!("mem:{mem}"), format!("mem:{narrow_mem}")],
+        ..Generation::default()
+    });
+    let mixed_res = h
+        .outbox
+        .deliver(&h.ch, &out(&plan, "我们周四发布。", Auth::None, mixed_gen))
+        .await
+        .unwrap();
+    checked(&h).await;
+    assert_eq!(
+        asked(&h),
+        3,
+        "as you mixed/non-public knowledge: the model looks"
+    );
+    assert_eq!(basis_of(&h, &mixed_res).skipped, None);
+
+    // 5) Bot in the same verified own-people space: own tracked public reply skips the model;
+    //    untracked text and proxy-on-behalf (`Purpose::Trigger` / `Auth::Trigger`) still hit it.
+    let bot = recorded(&h, &h.oncall.clone(), "C_DEV", "o1", "ulilei", "进度怎样").await;
+    seed::people::seed_untracked_or_as_you_text_to_your_own_people_is_checked_by_the(h.env.store())
+        .unwrap();
+    let bot_pub = h
+        .outbox
         .deliver(
             &h.ch,
             &out(&bot, "我们周四发布。", rule(&bot), generation(&mem)),
         )
         .await
         .unwrap();
-    assert_eq!(asked(&h), 2, "a bot's tracked public knowledge: no model");
+    assert_eq!(asked(&h), 3, "a bot's tracked public knowledge: no model");
+    assert_eq!(
+        basis_of(&h, &bot_pub).skipped,
+        Some(ModelSkipReason::AllPublic)
+    );
+
     let mut r = out(&bot, "我们周四发布。", rule(&bot), None);
     r.purpose = Purpose::Source;
     h.outbox.deliver(&h.ch, &r).await.unwrap();
-    assert_eq!(asked(&h), 3, "nothing tracked: the model looks");
+    assert_eq!(asked(&h), 4, "bot nothing tracked: the model looks");
+
+    let mut proxy = out(
+        &bot,
+        "我们周四发布。",
+        Auth::Trigger {
+            source: bot.message_id.clone(),
+        },
+        generation(&mem),
+    );
+    proxy.purpose = Purpose::Trigger;
+    let proxy_res = h.outbox.deliver(&h.ch, &proxy).await.unwrap();
+    assert_eq!(asked(&h), 5, "bot proxy-on-behalf: the model looks");
+    assert_eq!(basis_of(&h, &proxy_res).skipped, None);
+
+    // 6) Unverified audience (unlinked non-workspace member) and external audience: still checked
+    //    even with tracked all-public workspace knowledge.
+    h.fake.space(
+        "C_UNVER",
+        "未核验群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷"), ("ucontractor", "未绑定成员")],
+    );
+    let unverified = recorded(&h, &me, "C_UNVER", "u1", "ulilei", "进度怎样").await;
+    assert_eq!(
+        eval_space(&unverified.space_id).scope,
+        AudienceScope::SpaceOnly
+    );
+    let unverified_res = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &out(&unverified, "我们周四发布。", Auth::None, generation(&mem)),
+        )
+        .await
+        .unwrap();
+    checked(&h).await;
+    assert_eq!(asked(&h), 6, "unverified audience: the model looks");
+    assert_eq!(basis_of(&h, &unverified_res).skipped, None);
+
+    h.fake.space(
+        "C_EXT",
+        "外部合作群",
+        SpaceKind::Group,
+        true,
+        &[("ulilei", "李雷"), ("uguest", "外部客户")],
+    );
+    let external = recorded(&h, &me, "C_EXT", "e1", "uguest", "进度怎样").await;
+    assert_eq!(
+        eval_space(&external.space_id).reason,
+        AudienceReason::HasExternal
+    );
+    let external_res = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &out(&external, "我们周四发布。", Auth::None, generation(&mem)),
+        )
+        .await
+        .unwrap();
+    checked(&h).await;
+    assert_eq!(asked(&h), 7, "external audience: the model looks");
+    assert_eq!(basis_of(&h, &external_res).skipped, None);
 }
 
 // Output pipeline acceptance exercises the existing C6 transport, not a test-only sender.

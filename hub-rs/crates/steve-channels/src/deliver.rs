@@ -189,6 +189,10 @@ pub enum UntrackedInput {
     CrossContextItem,
     /// An anchor in `Generation::anchors` could not be loaded during initial delivery.
     UnresolvedAnchor,
+    /// Delivery route/purpose was ineligible for `internal_skip` during initial delivery (e.g.
+    /// `Mode::Own` non-reply/non-trigger purposes `Source`/`Flow`/`Done`/`Item`, or `Mode::Bot`
+    /// proxy-on-behalf trigger sends), preserved so deferred `later_of` rechecks cannot bypass it.
+    IneligibleDelivery,
     /// Unrecognized persisted marker from a newer build (fail-closed deserialization).
     #[serde(other)]
     Unknown,

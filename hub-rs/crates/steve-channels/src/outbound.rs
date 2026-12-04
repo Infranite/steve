@@ -2631,6 +2631,13 @@ struct DeliveryWrite<'a> {
     verdict: &'a str,
 }
 
+fn allow_internal_skip_route(mode: Mode, req: &OutRequest) -> bool {
+    match mode {
+        Mode::Bot => req.purpose != Purpose::Trigger && !matches!(req.auth, Auth::Trigger { .. }),
+        Mode::Own => matches!(req.purpose, Purpose::Reply | Purpose::Trigger),
+    }
+}
+
 /// Whether a delivery may skip step 3 (the disclosure check model) when
 /// [`disclosure::internal_public`] holds. Step 2 local rule checks always run.
 ///
@@ -2645,10 +2652,7 @@ pub(crate) fn allow_internal_skip_delivery(mode: Mode, req: &OutRequest) -> bool
     if g.has_untracked_inputs() {
         return false;
     }
-    match mode {
-        Mode::Bot => req.purpose != Purpose::Trigger && !matches!(req.auth, Auth::Trigger { .. }),
-        Mode::Own => matches!(req.purpose, Purpose::Reply | Purpose::Trigger),
-    }
+    allow_internal_skip_route(mode, req)
 }
 
 /// Whether a deferred/rechecked draft (`later_of`) may skip step 3 when
@@ -3145,13 +3149,18 @@ impl DeliveryWrite<'_> {
         let verdict = self.verdict;
         let leak = res.verdict != Verdict::Pass;
         if let Some(g) = &req.generation {
-            if self.prepared.anchors_complete {
-                crate::decide::keep_composed(w, &id, g)?;
-            } else {
-                let mut persisted = g.clone();
-                persisted.record_untracked_input(crate::deliver::UntrackedInput::UnresolvedAnchor);
-                crate::decide::keep_composed(w, &id, &persisted)?;
+            let mut persisted = None;
+            if !self.prepared.anchors_complete {
+                persisted
+                    .get_or_insert_with(|| g.clone())
+                    .record_untracked_input(crate::deliver::UntrackedInput::UnresolvedAnchor);
             }
+            if !allow_internal_skip_route(self.prepared.p.mode, req) {
+                persisted
+                    .get_or_insert_with(|| g.clone())
+                    .record_untracked_input(crate::deliver::UntrackedInput::IneligibleDelivery);
+            }
+            crate::decide::keep_composed(w, &id, persisted.as_ref().unwrap_or(g))?;
         }
         // a direct one is found again under this authorization if the Hub stops before it is out
         if direct {
@@ -5558,6 +5567,7 @@ mod permission_tests {
             crate::deliver::UntrackedInput::PendingDraft,
             crate::deliver::UntrackedInput::CrossContextItem,
             crate::deliver::UntrackedInput::UnresolvedAnchor,
+            crate::deliver::UntrackedInput::IneligibleDelivery,
             crate::deliver::UntrackedInput::Unknown,
         ] {
             for (mode, purpose, auth) in [
