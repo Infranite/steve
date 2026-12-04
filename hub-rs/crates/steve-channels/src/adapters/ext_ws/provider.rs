@@ -2350,6 +2350,7 @@ impl ChannelAdapter for ExtWs {
                 .map_err(map_channel_err)?;
             for m in page.members {
                 let sender = inbound_v2::principal_to_sender(SYSTEM, realm, &m.principal);
+                let role = inbound_v2::map_principal_member_role(&m.principal, m.role).to_owned();
                 out.push(MemberInfo {
                     handle: sender.handle,
                     aliases: sender.aliases,
@@ -2357,7 +2358,7 @@ impl ChannelAdapter for ExtWs {
                         .principal
                         .display_name
                         .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                    role: inbound_v2::map_member_role(m.role).to_owned(),
+                    role,
                     external: sender.external,
                 });
             }
