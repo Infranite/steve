@@ -1170,24 +1170,26 @@ impl InboundWrite<'_> {
             && info.bot_count.is_some())
         .then_some(info_conn);
         // 1. the space
-        let (mut space, created) = spaces::locate_or_create(
-            w,
-            &NewSpace {
-                ws,
-                system_id: system,
-                connection_id: conn,
-                kind: info.kind,
-                external_id: &msg.space_ext_id,
-                name: &info.name,
-                member_count: info.member_count,
-                bot_count: info.bot_count,
-                membership_verified_conn: verified_conn,
-                has_external: info.has_external,
-                muted: spaces::default_new_space_muted(mode, info.kind),
-                now,
-                platform: facts.platform.as_deref(),
-            },
-        )?;
+        let new_space = NewSpace {
+            ws,
+            system_id: system,
+            connection_id: conn,
+            kind: info.kind,
+            external_id: &msg.space_ext_id,
+            name: &info.name,
+            member_count: info.member_count,
+            bot_count: info.bot_count,
+            membership_verified_conn: verified_conn,
+            has_external: info.has_external,
+            muted: spaces::default_new_space_muted(mode, info.kind),
+            now,
+            platform: facts.platform.as_deref(),
+        };
+        let (mut space, created) = if msg.backfill {
+            spaces::locate_or_create_deferred(w, &new_space)?
+        } else {
+            spaces::locate_or_create(w, &new_space)?
+        };
         let label = if space.name.is_empty() {
             "渠道消息".to_string()
         } else {
@@ -1306,7 +1308,8 @@ impl InboundWrite<'_> {
                 &s.account_id,
                 role,
                 now,
-            )? {
+            )? && !msg.backfill
+            {
                 steve_store::channel_spaces::registration::emit(w, ws, &space.id);
             }
         }

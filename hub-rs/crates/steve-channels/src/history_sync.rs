@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_channel_api::{
-    AuthState, EventId, HistoryOrder, HistoryReq, InboundEnvelope, InboundEvent, RemoteSpaceId,
-    TimestampMs,
+    AuthState, ChannelErrorCode, EventId, HistoryOrder, HistoryReq, InboundEnvelope, InboundEvent,
+    RemoteSpaceId, TimestampMs,
 };
 use steve_modules::{ApiError, ApiResult, Caller};
 use steve_store::base::Viewer;
@@ -114,9 +114,12 @@ impl SpaceBackfillStatus {
 pub struct SingleSpaceBackfill {
     pub status: SpaceBackfillStatus,
     pub pages_fetched: usize,
+    pub rpc_attempts: usize,
     pub recovered: usize,
     pub duplicates: usize,
     pub error: Option<String>,
+    pub error_code: Option<ChannelErrorCode>,
+    pub(crate) space_id: Option<String>,
 }
 
 /// Configurable bounds for [`sync_space_if_stale_with_config`].
@@ -294,19 +297,50 @@ pub async fn backfill_single_space(
         return SingleSpaceBackfill {
             status: SpaceBackfillStatus::Cancelled,
             pages_fetched: 0,
+            rpc_attempts: 0,
             recovered: 0,
             duplicates: 0,
             error: Some("cancelled".to_owned()),
+            error_code: None,
+            space_id: None,
+        };
+    }
+    if bound.hello().auth_state == AuthState::AuthRequired {
+        return SingleSpaceBackfill {
+            status: SpaceBackfillStatus::Failed,
+            pages_fetched: 0,
+            rpc_attempts: 0,
+            recovered: 0,
+            duplicates: 0,
+            error: Some("driver auth required".to_owned()),
+            error_code: Some(ChannelErrorCode::AuthRevoked),
+            space_id: None,
+        };
+    }
+    if !driver_supports_history(bound) {
+        return SingleSpaceBackfill {
+            status: SpaceBackfillStatus::Failed,
+            pages_fetched: 0,
+            rpc_attempts: 0,
+            recovered: 0,
+            duplicates: 0,
+            error: Some("driver does not support space history".to_owned()),
+            error_code: Some(ChannelErrorCode::CapabilityUnsupported),
+            space_id: None,
         };
     }
 
     let mut page_token: Option<String> = None;
     let mut seen_tokens: HashSet<String> = HashSet::new();
     let mut pages_fetched = 0usize;
+    let mut rpc_attempts = 0usize;
     let mut recovered = 0usize;
     let mut duplicates = 0usize;
+    let mut ingest_errors = 0usize;
     let mut status = SpaceBackfillStatus::Ok;
     let mut error: Option<String> = None;
+    let mut error_code: Option<ChannelErrorCode> = None;
+    let mut recovered_space_id: Option<String> = None;
 
     for page_idx in 0..max_pages {
         if cancel.is_cancelled() {
@@ -322,6 +356,7 @@ pub async fn backfill_single_space(
             order,
             page_token: page_token.clone(),
         };
+        rpc_attempts = rpc_attempts.saturating_add(1);
         let page_res = tokio::select! {
             _ = cancel.cancelled() => {
                 status = SpaceBackfillStatus::Cancelled;
@@ -341,6 +376,7 @@ pub async fn backfill_single_space(
                     "channel.v2 history sync list_history failed: {err}"
                 );
                 status = SpaceBackfillStatus::Failed;
+                error_code = Some(err.code);
                 error = Some(err.to_string());
                 break;
             }
@@ -353,6 +389,7 @@ pub async fn backfill_single_space(
                     "channel.v2 history sync list_history timed out"
                 );
                 status = SpaceBackfillStatus::Failed;
+                error_code = Some(ChannelErrorCode::NetworkTimeout);
                 error = Some("timed out".to_owned());
                 break;
             }
@@ -408,8 +445,13 @@ pub async fn backfill_single_space(
             };
             match inbound_v2::handle_envelope(ch, ws, bound, env).await {
                 Ok(InboundV2Outcome::StoredMessage {
-                    duplicate: false, ..
+                    space_id,
+                    duplicate: false,
+                    ..
                 }) => {
+                    if recovered_space_id.is_none() && !space_id.is_empty() {
+                        recovered_space_id = Some(space_id);
+                    }
                     recovered = recovered.saturating_add(1);
                 }
                 Ok(InboundV2Outcome::StoredMessage {
@@ -420,6 +462,7 @@ pub async fn backfill_single_space(
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    ingest_errors = ingest_errors.saturating_add(1);
                     tracing::warn!(
                         connection = connection_id,
                         space = %space_ext_id,
@@ -450,6 +493,10 @@ pub async fn backfill_single_space(
                         page = page_idx,
                         "channel.v2 history sync stopped on duplicate next_page_token"
                     );
+                    if status == SpaceBackfillStatus::Ok {
+                        status = SpaceBackfillStatus::Truncated;
+                        error = Some("duplicate next_page_token".to_owned());
+                    }
                     break;
                 }
                 if page_idx + 1 >= max_pages {
@@ -460,6 +507,16 @@ pub async fn backfill_single_space(
             }
             _ => break,
         }
+    }
+
+    if ingest_errors > 0
+        && matches!(
+            status,
+            SpaceBackfillStatus::Ok | SpaceBackfillStatus::Truncated
+        )
+    {
+        status = SpaceBackfillStatus::Failed;
+        error = Some(format!("{ingest_errors} message ingest failure(s)"));
     }
 
     metrics::histogram!(
@@ -493,13 +550,16 @@ pub async fn backfill_single_space(
     SingleSpaceBackfill {
         status,
         pages_fetched,
+        rpc_attempts,
         recovered,
         duplicates,
         error,
+        error_code,
+        space_id: recovered_space_id,
     }
 }
 
-fn driver_supports_history(bound: &BoundDriver) -> bool {
+pub(crate) fn driver_supports_history(bound: &BoundDriver) -> bool {
     bound.hello().auth_state != AuthState::AuthRequired
         && bound
             .effective_capabilities()
@@ -517,15 +577,18 @@ async fn wait_watch(rx: &mut watch::Receiver<Option<SingleSpaceBackfill>>) -> Si
             return SingleSpaceBackfill {
                 status: SpaceBackfillStatus::Cancelled,
                 pages_fetched: 0,
+                rpc_attempts: 0,
                 recovered: 0,
                 duplicates: 0,
                 error: Some("history sync worker dropped".to_owned()),
+                error_code: None,
+                space_id: None,
             };
         }
     }
 }
 
-fn publish_space_event(ch: &Channels, ws: &str, space_id: &str) {
+pub(crate) fn publish_space_event(ch: &Channels, ws: &str, space_id: &str) {
     ch.store().publish(steve_types::ChannelsEvent::Space {
         ws: ws.into(),
         id: space_id.into(),
@@ -795,7 +858,36 @@ pub async fn sync_space_if_stale_with_config(
             let notify_bg = Arc::clone(&notify_state);
             let cancel = ch.closed_token();
 
+            struct OnDemandSlotGuard {
+                ch: Channels,
+                ws: String,
+                space_id: String,
+                generation: u64,
+                committed: bool,
+            }
+
+            impl Drop for OnDemandSlotGuard {
+                fn drop(&mut self) {
+                    if self.committed {
+                        return;
+                    }
+                    let mut slots = self.ch.history_sync().lock_slots();
+                    if let Some(slot) = slots.get_mut(&(self.ws.clone(), self.space_id.clone()))
+                        && slot.generation == self.generation
+                    {
+                        slot.in_flight = None;
+                    }
+                }
+            }
+
             tokio::spawn(async move {
+                let mut slot_guard = OnDemandSlotGuard {
+                    ch: ch_bg.clone(),
+                    ws: ws_bg.clone(),
+                    space_id: space_id_bg.clone(),
+                    generation,
+                    committed: false,
+                };
                 // Re-verify space identity, status, active binding, and driver before RPC.
                 let still_valid = ch_bg
                     .store()
@@ -817,9 +909,12 @@ pub async fn sync_space_if_stale_with_config(
                     SingleSpaceBackfill {
                         status: SpaceBackfillStatus::Cancelled,
                         pages_fetched: 0,
+                        rpc_attempts: 0,
                         recovered: 0,
                         duplicates: 0,
                         error: Some("space or driver changed before backfill".to_owned()),
+                        error_code: None,
+                        space_id: None,
                     }
                 } else {
                     let remote_id = RemoteSpaceId::new(expected_ext);
@@ -880,6 +975,7 @@ pub async fn sync_space_if_stale_with_config(
                         None
                     }
                 };
+                slot_guard.committed = true;
 
                 if let Some(done_ms) = committed_done_ms
                     && res.status == SpaceBackfillStatus::Ok
@@ -1159,9 +1255,12 @@ pub async fn backfill_connection(
             SingleSpaceBackfill {
                 status: SpaceBackfillStatus::Failed,
                 pages_fetched: 0,
+                rpc_attempts: 0,
                 recovered: 0,
                 duplicates: 0,
                 error: Some("connection session changed during backfill".to_owned()),
+                error_code: None,
+                space_id: None,
             }
         } else {
             let space_still_active = ch
@@ -1180,9 +1279,12 @@ pub async fn backfill_connection(
                 SingleSpaceBackfill {
                     status: SpaceBackfillStatus::Failed,
                     pages_fetched: 0,
+                    rpc_attempts: 0,
                     recovered: 0,
                     duplicates: 0,
                     error: Some("space status or binding changed during backfill".to_owned()),
+                    error_code: None,
+                    space_id: None,
                 }
             } else {
                 let remote = RemoteSpaceId::new(external_id.clone());
@@ -1211,21 +1313,21 @@ pub async fn backfill_connection(
             SpaceBackfillStatus::Ok => {
                 succeeded_spaces = succeeded_spaces.saturating_add(1);
                 let done_now = ch.now();
+                let reconciled_to_ms = req.to_ms.min(done_now);
                 let ch_rec = ch.clone();
                 let ws_check = who.ws.clone();
                 let conn_check = connection_id.to_owned();
                 let sid_check = space_id.clone();
                 let from_ms = req.from_ms;
-                let to_ms = req.to_ms;
                 let full_reconcile = ch
                     .modules()
                     .blocking(move |_| {
                         let existing_reconciled = ch_rec.store().read(|r| {
                             channel_positions::space_reconciled_at(r, &conn_check, &sid_check)
                         })?;
-                        let full = from_ms
-                            <= done_now.saturating_sub(SPACE_HISTORY_MAX_LOOKBACK_MS)
-                            || existing_reconciled.is_some_and(|r| from_ms <= r);
+                        let full = reconciled_to_ms > from_ms
+                            && (from_ms <= done_now.saturating_sub(SPACE_HISTORY_MAX_LOOKBACK_MS)
+                                || existing_reconciled.is_some_and(|r| from_ms <= r));
                         if full {
                             ch_rec.store().write(|w| {
                                 channel_positions::save_space_reconciled_at(
@@ -1233,7 +1335,7 @@ pub async fn backfill_connection(
                                     &ws_check,
                                     &conn_check,
                                     &sid_check,
-                                    to_ms,
+                                    reconciled_to_ms,
                                     done_now,
                                 )
                             })?;
@@ -1249,14 +1351,14 @@ pub async fn backfill_connection(
                         );
                         false
                     });
-                if req.to_ms >= done_now.saturating_sub(stale_ttl_ms) {
+                if reconciled_to_ms >= done_now.saturating_sub(stale_ttl_ms) {
                     ch.history_sync().record_manual_backfill(
                         &who.ws,
                         space_id,
                         connection_id,
                         done_now,
                         stale_ttl_ms,
-                        full_reconcile.then_some(req.to_ms),
+                        full_reconcile.then_some(reconciled_to_ms),
                     );
                 }
             }

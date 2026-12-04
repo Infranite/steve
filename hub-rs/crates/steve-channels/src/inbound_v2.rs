@@ -810,6 +810,7 @@ async fn handle_message_created(
     );
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
+    let is_backfill = ev.is_backfill;
 
     // Persist Layer 1 v2 fields (`content_json`, `reply_to_message_id`, `actor_origin`) and any
     // `deleted` tombstone BEFORE rule evaluation / responder execution so rules always see
@@ -884,7 +885,8 @@ async fn handle_message_created(
                 .ok()
                 .flatten()
                 .is_none_or(|m| !m.members_complete);
-            if needs_member_sync
+            if !is_backfill
+                && needs_member_sync
                 && bound
                     .effective_hello()
                     .capabilities

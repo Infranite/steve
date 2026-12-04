@@ -10,8 +10,9 @@
 mod digest_env;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -20,21 +21,22 @@ use axum::http::Request;
 use digest_env::TestEnv;
 use serde_json::{Value, json};
 use steve_channel_api::{
-    AckBatchReq, ActorOrigin, ChannelCapabilities, ChannelDriver, ChannelError, ChannelErrorCode,
-    ChannelHello, CloseTurnReq, ConfigureCapabilitiesReq, DeleteMessageReq, DepartmentListPage,
-    DepartmentListReq, DepartmentMembersReq, DirectoryLookupReq, DirectoryLookupRes,
-    DirectorySearchReq, DirectorySelfContext, DisconnectReq, DisconnectRes, DriverHealth,
-    EditMessageReq, EditReceipt, ErrorScope, EventId, ExpandForwardReq, ExternalBoundary,
-    ForwardedBundle, GetMessagesReq, HistoryOrder, HistoryPage, HistoryReq, InboundBatch,
-    InteractionAck, InteractionId, MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq,
-    MediaUploadRes, MemberListPage, MemberListReq, MessageContent, MessageCreatedEvent,
-    MessageLocator, MessageReceipt, OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage,
-    PlatformMessageId, PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes,
-    ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, ReactionReceipt,
-    ReactionReq, RemoteSpaceId, RetryDirective, SearchReq, SendMessageReq, SettleApprovalReq,
+    AckBatchReq, ActorOrigin, CapabilityGapReason, CapabilityState, ChannelCapabilities,
+    ChannelDriver, ChannelError, ChannelErrorCode, ChannelHello, CloseTurnReq,
+    ConfigureCapabilitiesReq, DeleteMessageReq, DepartmentListPage, DepartmentListReq,
+    DepartmentMembersReq, DirectoryLookupReq, DirectoryLookupRes, DirectorySearchReq,
+    DirectorySelfContext, DisconnectReq, DisconnectRes, DriverHealth, EditMessageReq, EditReceipt,
+    ErrorScope, EventId, ExpandForwardReq, ExternalBoundary, ForwardedBundle, GapScope,
+    GetMessagesReq, HistoryOrder, HistoryPage, HistoryReq, InboundBatch, InteractionAck,
+    InteractionId, MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq, MediaUploadRes,
+    MemberListPage, MemberListReq, MessageContent, MessageCreatedEvent, MessageLocator,
+    MessageReceipt, OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage, PlatformMessageId,
+    PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileLookupReq,
+    ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, ReactionReceipt, ReactionReq,
+    RemoteSpaceId, RetryDirective, SearchReq, SendMessageReq, SettleApprovalReq,
     SettleHumanInputReq, SpaceKind as V2SpaceKind, SpaceListPage, SpaceListReq, SpaceMetadata,
-    SubscribeReq, SubscribeRes, SyncCursor, ThreadHistoryReq, TimestampMs, TurnEventReq,
-    TurnHandle, TurnReceipt, TypingReq,
+    StreamGapEvent, StreamGapReason, SubscribeReq, SubscribeRes, SyncCursor, ThreadHistoryReq,
+    TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq,
 };
 use steve_channels::conversations::Thread;
 use steve_channels::fake::channel::FakeChannel;
@@ -44,7 +46,7 @@ use steve_channels::history_sync::{
     SpaceHistorySyncConfig, SpaceSyncOutcome,
 };
 use steve_channels::v2_session::{
-    self, V2_CURSOR_CONTAINER, V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS,
+    self, V2_BASELINE_RECONNECT_MIN_GAP, V2_CURSOR_CONTAINER, V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS,
     V2_CURSOR_RESET_MAX_LOOKBACK_MS, V2_CURSOR_RESET_OVERLAP_MS, V2SessionConfig,
     compute_cursor_reset_from_ms,
 };
@@ -89,11 +91,15 @@ struct HistoryTestDriver {
     inner: Arc<FakeChannelDriver>,
     custom_history: Mutex<HashMap<String, Vec<MessageCreatedEvent>>>,
     unfiltered_spaces: Mutex<HashSet<String>>,
+    duplicate_token_spaces: Mutex<HashSet<String>>,
     fail_spaces: Mutex<HashMap<String, ChannelError>>,
     subscribe_errors: Mutex<VecDeque<ChannelError>>,
     history_calls: Mutex<Vec<RecordedHistoryCall>>,
+    acked_seqs: Mutex<Vec<u64>>,
     history_delay: Mutex<Option<Duration>>,
     mid_rpc_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    active_history_calls: AtomicUsize,
+    max_concurrent_history_calls: AtomicUsize,
 }
 
 impl HistoryTestDriver {
@@ -102,11 +108,15 @@ impl HistoryTestDriver {
             inner: Arc::new(FakeChannelDriver::new(profile)),
             custom_history: Mutex::new(HashMap::new()),
             unfiltered_spaces: Mutex::new(HashSet::new()),
+            duplicate_token_spaces: Mutex::new(HashSet::new()),
             fail_spaces: Mutex::new(HashMap::new()),
             subscribe_errors: Mutex::new(VecDeque::new()),
             history_calls: Mutex::new(Vec::new()),
+            acked_seqs: Mutex::new(Vec::new()),
             history_delay: Mutex::new(None),
             mid_rpc_gate: Mutex::new(None),
+            active_history_calls: AtomicUsize::new(0),
+            max_concurrent_history_calls: AtomicUsize::new(0),
         }
     }
 
@@ -126,6 +136,15 @@ impl HistoryTestDriver {
         }
     }
 
+    fn set_duplicate_token_space(&self, space_ext_id: &str, duplicate: bool) {
+        let mut guard = self.duplicate_token_spaces.lock().unwrap();
+        if duplicate {
+            guard.insert(space_ext_id.to_owned());
+        } else {
+            guard.remove(space_ext_id);
+        }
+    }
+
     fn fail_space_history(&self, space_ext_id: &str, err: ChannelError) {
         self.fail_spaces
             .lock()
@@ -139,6 +158,14 @@ impl HistoryTestDriver {
 
     fn history_calls(&self) -> Vec<RecordedHistoryCall> {
         self.history_calls.lock().unwrap().clone()
+    }
+
+    fn acked_seqs(&self) -> Vec<u64> {
+        self.acked_seqs.lock().unwrap().clone()
+    }
+
+    fn max_concurrent_history_calls(&self) -> usize {
+        self.max_concurrent_history_calls.load(Ordering::SeqCst)
     }
 
     fn history_calls_for(
@@ -185,7 +212,11 @@ impl ChannelDriver for HistoryTestDriver {
         self.inner.subscribe(req).await
     }
     async fn ack(&self, req: AckBatchReq) -> Result<(), ChannelError> {
-        self.inner.ack(req).await
+        let res = self.inner.ack(req.clone()).await;
+        if res.is_ok() {
+            self.acked_seqs.lock().unwrap().push(req.seq);
+        }
+        res
     }
     async fn get_space(&self, space_id: &RemoteSpaceId) -> Result<SpaceMetadata, ChannelError> {
         self.inner.get_space(space_id).await
@@ -242,6 +273,27 @@ impl ChannelDriver for HistoryTestDriver {
         self.inner.get_messages(req).await
     }
     async fn list_history(&self, req: HistoryReq) -> Result<HistoryPage, ChannelError> {
+        struct ActiveGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let now_active = self.active_history_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let _active_guard = ActiveGuard(&self.active_history_calls);
+        let mut prev_max = self.max_concurrent_history_calls.load(Ordering::SeqCst);
+        while now_active > prev_max {
+            match self.max_concurrent_history_calls.compare_exchange_weak(
+                prev_max,
+                now_active,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev_max = cur,
+            }
+        }
+
         self.history_calls.lock().unwrap().push((
             req.space_id.as_str().to_owned(),
             req.from_ms.as_i64(),
@@ -251,7 +303,7 @@ impl ChannelDriver for HistoryTestDriver {
         ));
         let gate = self.mid_rpc_gate.lock().unwrap().take();
         if let Some((entered, proceed)) = gate {
-            entered.notify_waiters();
+            entered.notify_one();
             proceed.notified().await;
         }
         let delay = *self.history_delay.lock().unwrap();
@@ -269,6 +321,11 @@ impl ChannelDriver for HistoryTestDriver {
         }
         let ignore_from = self
             .unfiltered_spaces
+            .lock()
+            .unwrap()
+            .contains(req.space_id.as_str());
+        let dup_token = self
+            .duplicate_token_spaces
             .lock()
             .unwrap()
             .contains(req.space_id.as_str());
@@ -299,7 +356,11 @@ impl ChannelDriver for HistoryTestDriver {
                 } else {
                     Vec::new()
                 };
-                let next_page_token = (end < filtered.len()).then(|| format!("off:{end}"));
+                let next_page_token = if dup_token {
+                    Some("stuck_dup_tok".to_owned())
+                } else {
+                    (end < filtered.len()).then(|| format!("off:{end}"))
+                };
                 HistoryPage {
                     messages: page_msgs,
                     next_page_token,
@@ -687,6 +748,7 @@ async fn cursor_reset_recovers_all_36_mixed_oc_and_numeric_spaces_after_90m_outa
         reconnect_base: Duration::from_millis(10),
         reconnect_max: Duration::from_millis(40),
         call_timeout: Duration::from_secs(5),
+        gap_space_pacing: Duration::ZERO,
         ..V2SessionConfig::default()
     };
     let cancel = CancellationToken::new();
@@ -1190,7 +1252,10 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
 async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() {
     let h = setup();
     let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
-    *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(180));
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    *drv.mid_rpc_gate.lock().unwrap() = Some((entered.clone(), proceed.clone()));
+    *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(60));
     v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
         .await
         .unwrap();
@@ -1208,12 +1273,20 @@ async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() 
     );
     drv.set_space_history(
         "oc_od_slow",
-        vec![make_remote_msg(
-            "oc_od_slow",
-            "om_slow_1",
-            "slow history reply",
-            now - 5 * 60_000,
-        )],
+        vec![
+            make_remote_msg(
+                "oc_od_slow",
+                "om_slow_1",
+                "slow history reply 1",
+                now - 5 * 60_000,
+            ),
+            make_remote_msg(
+                "oc_od_slow",
+                "om_slow_2",
+                "slow history reply 2",
+                now - 4 * 60_000,
+            ),
+        ],
     );
     let _ = h.env.take_events();
 
@@ -1223,12 +1296,30 @@ async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() 
             &viewer,
             "spc_od_slow",
             SpaceHistorySyncConfig {
-                open_wait: Duration::from_millis(35),
+                open_wait: Duration::from_millis(30),
                 ..SpaceHistorySyncConfig::default()
             },
         )
         .await;
     assert_eq!(outcome, SpaceSyncOutcome::TimedOutInBackground);
+
+    // Wait while background task is held at `mid_rpc_gate`, then release it; zero premature Space
+    // events may fire while ingesting backfill messages before `slot.in_flight` & cooldown commit.
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let premature = h.env.take_events().into_iter().any(|e| {
+        matches!(
+            e,
+            BusEvent::Domain(steve_types::DomainEvent::Channels(
+                ChannelsEvent::Space { ws, id }
+            )) if ws.as_str() == WS && id.as_str() == "spc_od_slow"
+        )
+    });
+    assert!(
+        !premature,
+        "backfill ingestion must not emit premature ChannelsEvent::Space before tracker commit"
+    );
+    proceed.notify_one();
 
     // Wait for background task to complete and emit ChannelsEvent::Space { ws, id: "spc_od_slow" }.
     let mut saw_space_event = false;
@@ -1251,7 +1342,15 @@ async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() 
         saw_space_event,
         "background completion must emit ChannelsEvent::Space"
     );
-    assert_eq!(count_messages_in_space(h.env.store(), "spc_od_slow"), 1);
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_od_slow"), 2);
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_slow"))
+            .unwrap()
+            .is_some(),
+        "reconciled timestamp must already be persisted when completion Space event fires"
+    );
 
     // Reload triggered by SSE event immediately sees Cooldown (0 extra RPCs).
     assert_eq!(
@@ -1870,5 +1969,837 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
             .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_gap_oc"))
             .unwrap(),
         Some(t_later)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_session_gap_backfill_runs_async_without_blocking_live_receive_and_ack() {
+    let h = setup();
+    let t_now = h.env.clock.now();
+    let t_cursor = t_now - 30 * 60_000;
+    let expired_token = "cur_expired_nonblocking";
+    h.env
+        .store()
+        .write(|w| {
+            channel_positions::save_external_token(
+                w,
+                WS,
+                &h.con,
+                V2_CURSOR_CONTAINER,
+                expired_token,
+                t_cursor,
+            )
+        })
+        .unwrap();
+
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    drv.inner
+        .mark_cursor_too_old(SyncCursor::from(expired_token));
+    drv.inner.set_max_unacked_batches(4);
+
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    *drv.mid_rpc_gate.lock().unwrap() = Some((entered.clone(), proceed.clone()));
+
+    for idx in 0..3usize {
+        let sid = format!("spc_nb_{idx}");
+        let ext = format!("oc_nb_{idx}");
+        seed_space(
+            h.env.store(),
+            WS,
+            &h.con,
+            &sid,
+            "group",
+            &ext,
+            &format!("Nonblock {idx}"),
+            Some(t_cursor - 1_000),
+        );
+        drv.inner.upsert_space(
+            SpaceMetadata {
+                space_id: RemoteSpaceId::from(ext.as_str()),
+                kind: V2SpaceKind::Group,
+                name: format!("Nonblock {idx}"),
+                topic: None,
+                avatar_url: None,
+                avatar_asset_id: None,
+                member_count: Some(3),
+                human_member_count: Some(3),
+                bot_member_count: Some(0),
+                external_boundary: ExternalBoundary::InternalOnly,
+                shared_space_key: None,
+                archived: false,
+                native_url: None,
+            },
+            Vec::new(),
+            true,
+        );
+        drv.set_space_history(
+            &ext,
+            vec![make_remote_msg(
+                &ext,
+                &format!("om_nb_{idx}"),
+                &format!("missed {idx}"),
+                t_cursor + 60_000,
+            )],
+        );
+    }
+
+    let cfg = V2SessionConfig {
+        reconnect_base: Duration::from_millis(10),
+        reconnect_max: Duration::from_millis(40),
+        call_timeout: Duration::from_secs(5),
+        gap_space_pacing: Duration::ZERO,
+        ..V2SessionConfig::default()
+    };
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        cancel.clone(),
+    ));
+
+    // Background `cursor_reset` worker enters `list_history` and holds at `mid_rpc_gate`.
+    entered.notified().await;
+
+    // While `list_history` is still blocked, push a coalescable `StreamGap(GapScope::All)` and 7
+    // live batches (> max_unacked_batches = 4). The live receive/ack loop MUST consume & ack all
+    // 8 batches immediately without deadlocking on the flow-control window.
+    drv.inner.inject_stream_gap(
+        StreamGapReason::BufferOverflow,
+        GapScope::All,
+        TimestampMs::new(t_cursor + 10_000),
+        TimestampMs::new(t_now),
+    );
+    for i in 0..7usize {
+        drv.inner.inject_message(
+            "oc_nb_0",
+            PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+            ActorOrigin::Peer,
+            MessageContent::plain(format!("live while backfilling #{i}")),
+            None,
+            None,
+        );
+    }
+
+    for _ in 0..100 {
+        if drv.acked_seqs().len() >= 8 && total_chan_messages(h.env.store()) >= 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        drv.acked_seqs().len() >= 8,
+        "live ack() loop must not block while background backfill runs: acked={:?}",
+        drv.acked_seqs()
+    );
+    assert!(total_chan_messages(h.env.store()) >= 7);
+    assert_eq!(
+        drv.max_concurrent_history_calls(),
+        1,
+        "coalesced StreamGap must stay strictly single-flight"
+    );
+
+    // Release `list_history` gate and wait for background catch-up to finish.
+    proceed.notify_one();
+    for _ in 0..150 {
+        if count_messages_in_space(h.env.store(), "spc_nb_1") >= 1
+            && count_messages_in_space(h.env.store(), "spc_nb_2") >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_nb_1"), 1);
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_nb_2"), 1);
+    assert_eq!(drv.max_concurrent_history_calls(), 1);
+
+    // Session cancellation aborts an active blocked background `list_history` promptly.
+    let cancel_started = Instant::now();
+    let cancel_gate_entered = Arc::new(Notify::new());
+    let cancel_gate_proceed = Arc::new(Notify::new());
+    *drv.mid_rpc_gate.lock().unwrap() = Some((cancel_gate_entered.clone(), cancel_gate_proceed));
+    drv.inner.inject_stream_gap(
+        StreamGapReason::UpstreamReconnect,
+        GapScope::List {
+            spaces: vec![RemoteSpaceId::from("oc_nb_0")],
+        },
+        TimestampMs::new(t_cursor),
+        TimestampMs::new(t_now),
+    );
+    cancel_gate_entered.notified().await;
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "session cancel must propagate to background gap worker promptly"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gap_backfill_enforces_pacing_budgets_auth_rate_limit_and_preserves_baseline() {
+    // 1. Pacing + total request budget + S1 baseline preservation on budget exhaustion.
+    {
+        let h = setup();
+        let t_now = h.env.clock.now();
+        let t_cursor = t_now - 45 * 60_000;
+        let tok = "cur_budget_1";
+        h.env
+            .store()
+            .write(|w| {
+                channel_positions::save_external_token(
+                    w,
+                    WS,
+                    &h.con,
+                    V2_CURSOR_CONTAINER,
+                    tok,
+                    t_cursor,
+                )
+            })
+            .unwrap();
+        let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+        drv.inner.mark_cursor_too_old(SyncCursor::from(tok));
+        for i in 0..5usize {
+            seed_space(
+                h.env.store(),
+                WS,
+                &h.con,
+                &format!("spc_bud_{i}"),
+                "group",
+                &format!("oc_bud_{i}"),
+                &format!("Budget {i}"),
+                Some(t_cursor - 1_000),
+            );
+            drv.set_space_history(&format!("oc_bud_{i}"), Vec::new());
+        }
+        let cfg = V2SessionConfig {
+            gap_space_pacing: Duration::from_millis(30),
+            gap_max_requests: 3,
+            call_timeout: Duration::from_secs(2),
+            ..V2SessionConfig::default()
+        };
+        let started = Instant::now();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(v2_session::run_v2_session(
+            h.ch.clone(),
+            WS.to_owned(),
+            h.con.clone(),
+            drv.clone(),
+            cfg,
+            cancel.clone(),
+        ));
+        for _ in 0..100 {
+            if drv.history_calls().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pacing_elapsed = started.elapsed();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            drv.history_calls().len(),
+            3,
+            "must cap at gap_max_requests=3"
+        );
+        assert!(
+            pacing_elapsed >= Duration::from_millis(50),
+            "30ms pacing across 3 spaces should take >= 50ms, took {pacing_elapsed:?}"
+        );
+        let cur = h
+            .env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cur.updated, t_cursor,
+            "S1: exhausted request budget must preserve baseline updated={t_cursor}"
+        );
+    }
+
+    // 2. Time budget + S1 preservation.
+    {
+        let h = setup();
+        let t_now = h.env.clock.now();
+        let t_cursor = t_now - 45 * 60_000;
+        let tok = "cur_time_1";
+        h.env
+            .store()
+            .write(|w| {
+                channel_positions::save_external_token(
+                    w,
+                    WS,
+                    &h.con,
+                    V2_CURSOR_CONTAINER,
+                    tok,
+                    t_cursor,
+                )
+            })
+            .unwrap();
+        let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+        drv.inner.mark_cursor_too_old(SyncCursor::from(tok));
+        *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(55));
+        for i in 0..4usize {
+            seed_space(
+                h.env.store(),
+                WS,
+                &h.con,
+                &format!("spc_tbud_{i}"),
+                "group",
+                &format!("oc_tbud_{i}"),
+                &format!("TBud {i}"),
+                Some(t_cursor - 1_000),
+            );
+            drv.set_space_history(&format!("oc_tbud_{i}"), Vec::new());
+        }
+        let cfg = V2SessionConfig {
+            gap_space_pacing: Duration::ZERO,
+            gap_max_duration: Duration::from_millis(90),
+            call_timeout: Duration::from_secs(2),
+            ..V2SessionConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(v2_session::run_v2_session(
+            h.ch.clone(),
+            WS.to_owned(),
+            h.con.clone(),
+            drv.clone(),
+            cfg,
+            cancel.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        assert!(
+            drv.history_calls().len() < 4,
+            "time budget must stop before scanning all 4 slow spaces: {:?}",
+            drv.history_calls()
+        );
+        let cur = h
+            .env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cur.updated, t_cursor);
+    }
+
+    // 3. Auth failure circuit-breaks immediately and preserves baseline.
+    {
+        let h = setup();
+        let t_now = h.env.clock.now();
+        let t_cursor = t_now - 45 * 60_000;
+        let tok = "cur_auth_1";
+        h.env
+            .store()
+            .write(|w| {
+                channel_positions::save_external_token(
+                    w,
+                    WS,
+                    &h.con,
+                    V2_CURSOR_CONTAINER,
+                    tok,
+                    t_cursor,
+                )
+            })
+            .unwrap();
+        let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+        drv.inner.mark_cursor_too_old(SyncCursor::from(tok));
+        for i in 0..3usize {
+            seed_space(
+                h.env.store(),
+                WS,
+                &h.con,
+                &format!("spc_auth_{i}"),
+                "group",
+                &format!("oc_auth_{i}"),
+                &format!("Auth {i}"),
+                Some(t_cursor - (i as i64) * 100),
+            );
+            drv.fail_space_history(
+                &format!("oc_auth_{i}"),
+                ChannelError::simple(
+                    ChannelErrorCode::AuthExpired,
+                    RetryDirective::Never,
+                    ErrorScope::Connection,
+                ),
+            );
+        }
+        let cfg = V2SessionConfig {
+            gap_space_pacing: Duration::ZERO,
+            call_timeout: Duration::from_secs(2),
+            ..V2SessionConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(v2_session::run_v2_session(
+            h.ch.clone(),
+            WS.to_owned(),
+            h.con.clone(),
+            drv.clone(),
+            cfg,
+            cancel.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            drv.history_calls().len(),
+            1,
+            "auth error must abort loop on first failure"
+        );
+        let cur = h
+            .env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cur.updated, t_cursor);
+    }
+
+    // 4. Consecutive RateLimited applies backoff, circuit-breaks, and preserves baseline.
+    {
+        let h = setup();
+        let t_now = h.env.clock.now();
+        let t_cursor = t_now - 45 * 60_000;
+        let tok = "cur_rl_1";
+        h.env
+            .store()
+            .write(|w| {
+                channel_positions::save_external_token(
+                    w,
+                    WS,
+                    &h.con,
+                    V2_CURSOR_CONTAINER,
+                    tok,
+                    t_cursor,
+                )
+            })
+            .unwrap();
+        let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+        drv.inner.mark_cursor_too_old(SyncCursor::from(tok));
+        for i in 0..5usize {
+            seed_space(
+                h.env.store(),
+                WS,
+                &h.con,
+                &format!("spc_rl_{i}"),
+                "group",
+                &format!("oc_rl_{i}"),
+                &format!("RL {i}"),
+                Some(t_cursor - (i as i64) * 100),
+            );
+            drv.fail_space_history(
+                &format!("oc_rl_{i}"),
+                ChannelError::simple(
+                    ChannelErrorCode::RateLimited,
+                    RetryDirective::Backoff,
+                    ErrorScope::TargetSpace,
+                ),
+            );
+        }
+        let cfg = V2SessionConfig {
+            gap_space_pacing: Duration::ZERO,
+            gap_rate_limit_backoff_base: Duration::from_millis(30),
+            gap_rate_limit_backoff_max: Duration::from_millis(120),
+            gap_max_consecutive_rate_limits: 2,
+            call_timeout: Duration::from_secs(2),
+            ..V2SessionConfig::default()
+        };
+        let started = Instant::now();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(v2_session::run_v2_session(
+            h.ch.clone(),
+            WS.to_owned(),
+            h.con.clone(),
+            drv.clone(),
+            cfg,
+            cancel.clone(),
+        ));
+        for _ in 0..100 {
+            if drv.history_calls().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let rl_elapsed = started.elapsed();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            drv.history_calls().len(),
+            2,
+            "rate limit circuit-breaker must stop after 2 consecutive rate limits"
+        );
+        assert!(
+            rl_elapsed >= Duration::from_millis(25),
+            "expected >= 25ms backoff between rate-limited spaces, took {rl_elapsed:?}"
+        );
+        let cur = h
+            .env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cur.updated, t_cursor);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn null_token_baseline_skips_short_reconnect_and_unsupported_driver_skips_history() {
+    let h = setup();
+    let t0 = h.env.clock.now();
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_short_1",
+        "group",
+        "oc_short_1",
+        "Short Reconnect",
+        Some(t0 - 1_000),
+    );
+    drv.set_space_history(
+        "oc_short_1",
+        vec![make_remote_msg(
+            "oc_short_1",
+            "om_short_1",
+            "short msg",
+            t0 + 1_000,
+        )],
+    );
+
+    let cfg = V2SessionConfig {
+        reconnect_base: Duration::from_millis(10),
+        reconnect_max: Duration::from_millis(30),
+        call_timeout: Duration::from_secs(2),
+        gap_space_pacing: Duration::ZERO,
+        ..V2SessionConfig::default()
+    };
+
+    // 1. First session saves initial `NULL`-token baseline at t0.
+    let c1 = CancellationToken::new();
+    let t1 = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        c1.clone(),
+    ));
+    for _ in 0..100 {
+        if drv.inner.subscriber_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c1.cancel();
+    t1.await.unwrap().unwrap();
+
+    // 2. Reconnect after 5s (< V2_BASELINE_RECONNECT_MIN_GAP = 60s): 0 list_history calls, t0 kept.
+    let gap_short_ms = i64::try_from(V2_BASELINE_RECONNECT_MIN_GAP.as_millis()).unwrap() / 12;
+    h.env.clock.advance(gap_short_ms);
+    let c2 = CancellationToken::new();
+    let t2 = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        c2.clone(),
+    ));
+    for _ in 0..100 {
+        if drv.inner.subscriber_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    c2.cancel();
+    t2.await.unwrap().unwrap();
+    assert!(
+        drv.history_calls().is_empty(),
+        "sub-minute NULL-token reconnect must not invoke list_history: {:?}",
+        drv.history_calls()
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .unwrap()
+            .updated,
+        t0
+    );
+
+    // 3. Explicit cleared live token `""` reconnects even after only 2s (< 60s) and DOES recover.
+    let tok_live = "cur_live_then_expired";
+    h.env
+        .store()
+        .write(|w| {
+            channel_positions::save_external_token(w, WS, &h.con, V2_CURSOR_CONTAINER, tok_live, t0)
+        })
+        .unwrap();
+    drv.inner.mark_cursor_too_old(SyncCursor::from(tok_live));
+    let t_cleared_reconnect = h.env.clock.advance(2_000);
+    let c3 = CancellationToken::new();
+    let t3 = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        c3.clone(),
+    ));
+    for _ in 0..100 {
+        if count_messages_in_space(h.env.store(), "spc_short_1") >= 1
+            && h.env
+                .store()
+                .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+                .unwrap()
+                .is_some_and(|c| c.updated == t_cleared_reconnect)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    c3.cancel();
+    t3.await.unwrap().unwrap();
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_short_1"), 1);
+
+    // 4. Driver without `supports_space_history` executes 0 `list_history` calls across
+    //    `cursor_reset`, `stream_gap`, and direct `backfill_single_space`.
+    let h_unsup = setup();
+    let t_u0 = h_unsup.env.clock.now() - 30 * 60_000;
+    let t_u1 = h_unsup.env.clock.now();
+    seed_space(
+        h_unsup.env.store(),
+        WS,
+        &h_unsup.con,
+        "spc_unsup_1",
+        "group",
+        "oc_unsup_1",
+        "Unsupported History Group",
+        Some(t_u0 - 1_000),
+    );
+    h_unsup
+        .env
+        .store()
+        .write(|w| {
+            channel_positions::save_external_token(
+                w,
+                WS,
+                &h_unsup.con,
+                V2_CURSOR_CONTAINER,
+                "cur_unsup_exp",
+                t_u0,
+            )
+        })
+        .unwrap();
+    let drv_unsup = Arc::new(HistoryTestDriver::new(CapabilityProfile::MinimalTextOnly));
+    let mut caps = CapabilityProfile::MinimalTextOnly.capabilities();
+    caps.history = CapabilityState::unavailable(CapabilityGapReason::PlatformUnsupported);
+    drv_unsup.inner.set_capabilities(caps);
+    drv_unsup
+        .inner
+        .mark_cursor_too_old(SyncCursor::from("cur_unsup_exp"));
+    let c_unsup = CancellationToken::new();
+    let t_unsup = tokio::spawn(v2_session::run_v2_session(
+        h_unsup.ch.clone(),
+        WS.to_owned(),
+        h_unsup.con.clone(),
+        drv_unsup.clone(),
+        cfg,
+        c_unsup.clone(),
+    ));
+    for _ in 0..100 {
+        if drv_unsup.inner.subscriber_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drv_unsup.inner.inject_stream_gap(
+        StreamGapReason::BufferOverflow,
+        GapScope::All,
+        TimestampMs::new(t_u0),
+        TimestampMs::new(t_u1),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c_unsup.cancel();
+    t_unsup.await.unwrap().unwrap();
+    assert!(drv_unsup.history_calls().is_empty());
+
+    let bound_unsup = v2_session::register_v2_driver(
+        &h_unsup.ch,
+        WS,
+        &h_unsup.con,
+        drv_unsup.clone(),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    let single = steve_channels::history_sync::backfill_single_space(
+        &h_unsup.ch,
+        WS,
+        &h_unsup.con,
+        &bound_unsup,
+        &RemoteSpaceId::from("oc_unsup_1"),
+        t_u0,
+        t_u1,
+        HistoryOrder::Asc,
+        50,
+        2,
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+        "test",
+    )
+    .await;
+    assert_eq!(single.status, SpaceBackfillStatus::Failed);
+    assert_eq!(
+        single.error_code,
+        Some(ChannelErrorCode::CapabilityUnsupported)
+    );
+    assert!(drv_unsup.history_calls().is_empty());
+
+    let recovered = v2_session::backfill_gap(
+        &h_unsup.ch,
+        WS,
+        &h_unsup.con,
+        &bound_unsup,
+        &StreamGapEvent {
+            reason: StreamGapReason::CursorExpired,
+            affected_spaces: GapScope::All,
+            from_ms: TimestampMs::new(t_u0),
+            to_ms: TimestampMs::new(t_u1),
+        },
+        cfg,
+    )
+    .await;
+    assert_eq!(recovered, 0);
+    assert!(drv_unsup.history_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_page_token_and_future_manual_to_ms_do_not_corrupt_reconciled_at() {
+    let h = setup();
+    let app = channels_api::routes(h.ch.clone()).with_state(h.env.modules.clone());
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let now = h.env.clock.now();
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_dup_tok",
+        "group",
+        "oc_dup_tok",
+        "Dup Token Group",
+        Some(now - 2 * 60 * 60_000),
+    );
+    drv.set_space_history(
+        "oc_dup_tok",
+        (0..3usize)
+            .map(|i| {
+                make_remote_msg(
+                    "oc_dup_tok",
+                    &format!("om_dup_{i}"),
+                    &format!("dup page msg {i}"),
+                    now - 10 * 60_000 + (i as i64) * 1_000,
+                )
+            })
+            .collect(),
+    );
+    drv.set_duplicate_token_space("oc_dup_tok", true);
+
+    // S2: Duplicate `next_page_token` returns Truncated (NOT Ok) and does not save reconciled_at.
+    let viewer = Viewer::bare(WS, ME);
+    let out =
+        h.ch.sync_space_if_stale_with_config(
+            &viewer,
+            "spc_dup_tok",
+            SpaceHistorySyncConfig {
+                page_limit: 2,
+                max_pages: 5,
+                ..SpaceHistorySyncConfig::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            out,
+            SpaceSyncOutcome::Synced {
+                status: SpaceBackfillStatus::Truncated,
+                ..
+            }
+        ),
+        "duplicate next_page_token must downgrade status to Truncated, got {out:?}"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_dup_tok"))
+            .unwrap(),
+        None,
+        "truncated duplicate-token backfill must not persist space_reconciled_at"
+    );
+
+    // S3: Manual backfill with future `to_ms = now + 2d` clamps persisted reconciled timestamp to `<= done_now`.
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_fut_bf",
+        "group",
+        "oc_fut_bf",
+        "Future Bound",
+        Some(now - 30 * 60_000),
+    );
+    drv.set_space_history(
+        "oc_fut_bf",
+        vec![make_remote_msg(
+            "oc_fut_bf",
+            "om_fut_1",
+            "past msg inside wide range",
+            now - 5 * 60_000,
+        )],
+    );
+    let url = format!("/channels/connections/{}/backfill", h.con);
+    let (st, _) = api_call(
+        &app,
+        WS,
+        ME,
+        "POST",
+        &url,
+        Some(json!({
+            "space_ids": ["spc_fut_bf"],
+            "from_ms": now - 25 * 60 * 60_000,
+            "to_ms": now + 2 * 86_400_000,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_fut_bf"))
+            .unwrap(),
+        Some(now),
+        "S3: space_reconciled_at must clamp future req.to_ms to done_now"
+    );
+
+    // Advancing 6 minutes (> STALE_TTL) makes the space stale again instead of masking for 2 days.
+    h.env.clock.advance(6 * 60_000);
+    let follow = h.ch.sync_space_if_stale(&viewer, "spc_fut_bf").await;
+    assert!(
+        matches!(follow, SpaceSyncOutcome::Synced { .. }),
+        "clamped space must sync normally once STALE_TTL elapses, got {follow:?}"
     );
 }
