@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -24,6 +25,7 @@ use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::calendar::{CalRow, CalendarRepo, EventRow};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 pub const DAY: i64 = 86_400_000;
@@ -40,6 +42,8 @@ pub struct Scripted {
     pub all: Mutex<Vec<RemoteEvent>>,
     pub fail: Mutex<Option<SourceError>>,
     pub get: Mutex<Option<RemoteEvent>>,
+    pub calendar_calls: AtomicUsize,
+    pub calendar_called: Notify,
 }
 
 pub struct ScriptedSource(pub Arc<Scripted>);
@@ -78,6 +82,8 @@ impl CalendarSource for ScriptedSource {
         Ok(Some(F::of(&["changes", "instances", "ical_uid"])))
     }
     async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
+        self.0.calendar_calls.fetch_add(1, Ordering::Relaxed);
+        self.0.calendar_called.notify_waiters();
         if let Some(e) = self.0.fail.lock().unwrap().clone() {
             return Err(e);
         }

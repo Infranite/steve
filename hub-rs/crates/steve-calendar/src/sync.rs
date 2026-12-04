@@ -28,13 +28,73 @@ use steve_modules::{ApiError, ApiResult};
 use steve_runtime::tz::Zone;
 
 use crate::profile::{
-    Busy, Changes, RemoteCalendar, RemoteEvent, SourceError, When, Window, feature,
+    Busy, Changes, RemoteCalendar, RemoteEvent, SourceError, SourceSyncError, When, Window, feature,
 };
 use crate::{Calendar, CalendarDetail, CalendarScope, hash, ics, lock, merge, normalize_hex_color};
 use steve_store::calendar::{AttRow, CalRow, CalendarRepo, EventRow, Meeting, Written};
 use steve_store::{
-    Read, StoreError, accounts::Accounts, connections::Connections, parties::Parties,
+    Read, StoreError,
+    accounts::Accounts,
+    connections::{ConnectionSource, Connections},
+    parties::Parties,
 };
+
+/// Snapshot of connection fields whose change should lift backoff and wake calendar sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnSig {
+    status: String,
+    cal_read: bool,
+    revision: i64,
+}
+
+impl ConnSig {
+    fn from_source(row: &ConnectionSource) -> Self {
+        Self {
+            status: row.status.clone(),
+            cal_read: row.caps.iter().any(|c| c == "cal.read"),
+            revision: row.revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeResetReason {
+    Recovery,
+    Reauth,
+    CapEnabled,
+}
+
+impl WakeResetReason {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Recovery => "recovery",
+            Self::Reauth => "reauth",
+            Self::CapEnabled => "cap_enabled",
+        }
+    }
+}
+
+fn reset_reason(prev: &ConnSig, next: &ConnSig) -> Option<WakeResetReason> {
+    if !prev.cal_read && next.cal_read {
+        Some(WakeResetReason::CapEnabled)
+    } else if (prev.cal_read && !next.cal_read) || next.status != "ok" {
+        None
+    } else if prev.revision != next.revision {
+        Some(WakeResetReason::Reauth)
+    } else if prev.status == "error" {
+        Some(WakeResetReason::Recovery)
+    } else {
+        None
+    }
+}
+
+fn record_wake_reset(reason: WakeResetReason) {
+    metrics::counter!(
+        "steve_calendar_sync_wake_reset_total",
+        "reason" => reason.as_label()
+    )
+    .increment(1);
+}
 
 /// Bounded calendar source label for metrics.
 fn calendar_source_label(adapter: &str) -> &'static str {
@@ -568,6 +628,13 @@ impl Calendar {
         let guard = self.running(conn);
         let _held = guard.lock().await;
         let now = self.now();
+        if !manual && self.0.deadlines.not_before(conn).unwrap_or(0) > now {
+            return Ok(SyncReport {
+                source: true,
+                skipped: true,
+                ..Default::default()
+            });
+        }
         if manual {
             let last = self
                 .0
@@ -594,21 +661,52 @@ impl Calendar {
             source: true,
             ..Default::default()
         };
+        let pre_sig = self.read_conn_sig(ws, conn)?;
+        let pre_epoch = self.recovery_epoch(conn);
         let remotes = match src.calendars(&cx).await {
             Ok(r) => r,
             Err(e) => {
+                if self.conn_recovered_since(ws, conn, pre_sig.as_ref(), pre_epoch)? {
+                    tracing::info!(
+                        connection = conn,
+                        adapter = cx.adapter(),
+                        "calendar source recovered while discovery call was in flight; discarding stale failure"
+                    );
+                    report.skipped = true;
+                    return Ok(report);
+                }
                 let msg = source_text(&e);
-                self.0.m.store.write(|tx| {
-                    for c in CalendarRepo::new(tx).of_connection(conn)? {
+                tracing::warn!(
+                    connection = conn,
+                    adapter = cx.adapter(),
+                    error_kind = ?e.kind(),
+                    scope = e.scope(),
+                    error = %msg,
+                    "calendar source discovery failed"
+                );
+                let cal_count = self.0.m.store.write(|tx| {
+                    let cals = CalendarRepo::new(tx).of_connection(conn)?;
+                    let count = cals.len();
+                    for c in cals {
                         CalendarRepo::new(tx).set_failed(&c.id, &msg, now)?;
                         tx.emit(steve_types::AutomationEvent::Calendar {
                             id: c.id.into(),
                             ws: ws.into(),
                         });
                     }
-                    Ok::<_, ApiError>(())
+                    Ok::<_, ApiError>(count)
                 })?;
+                if cal_count == 0 {
+                    tracing::warn!(
+                        connection = conn,
+                        adapter = cx.adapter(),
+                        error_kind = ?e.kind(),
+                        "calendar source has zero cached calendars and discovery failed: {msg}"
+                    );
+                }
+                self.record_source_error(conn, &e, now);
                 cx.report(health(&e)).await;
+                self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch)?;
                 report.errors.push((String::new(), msg));
                 record_calendar_sync(source_label, "error", started.elapsed().as_secs_f64(), 0, 0);
                 return Ok(report);
@@ -666,6 +764,10 @@ impl Calendar {
                         (Some(SourceError::Auth(a)), _) | (_, SourceError::Auth(a)) => {
                             SourceError::Auth(a)
                         }
+                        (Some(SourceError::MissingPermission { scope, message }), _)
+                        | (_, SourceError::MissingPermission { scope, message }) => {
+                            SourceError::MissingPermission { scope, message }
+                        }
                         (_, e) => e,
                     });
                 }
@@ -674,8 +776,30 @@ impl Calendar {
         if let Some(owner) = calendars.first().map(|c| c.owner_user.clone()) {
             self.rematch(ws, &owner)?;
         }
-        cx.report(worst.as_ref().map(health).unwrap_or(Health::Ok))
-            .await;
+        if let Some(err) = worst.as_ref() {
+            if self.conn_recovered_since(ws, conn, pre_sig.as_ref(), pre_epoch)? {
+                tracing::info!(
+                    connection = conn,
+                    adapter = cx.adapter(),
+                    "calendar source recovered while event sync was in flight; discarding stale error"
+                );
+                report.skipped = true;
+            } else {
+                self.record_source_error(conn, err, self.now());
+                cx.report(health(err)).await;
+                self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch)?;
+            }
+        } else {
+            self.clear_source_error(conn);
+            cx.report(Health::Ok).await;
+            self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch)?;
+            if manual {
+                lock(&self.0.failures).remove(conn);
+                self.0
+                    .deadlines
+                    .defer(conn.to_string(), self.now() + self.settings().poll_ms);
+            }
+        }
         if let Err(e) = self.connections().touch_sync(ws, conn) {
             tracing::debug!(connection = conn, "last sync not recorded: {e}");
         }
@@ -998,6 +1122,7 @@ impl Calendar {
     /// The background job as a supervised [`steve_runtime::Task`] driven by [`steve_runtime::due::due_loop`].
     pub fn task(self) -> steve_runtime::Task {
         let clock = self.0.m.clock.clone();
+        let wake = self.0.m.store.commit_wake(&["connections"]);
         let source = Arc::new(CalendarDueSource(self));
         let backoff = steve_runtime::policy::Backoff {
             base: std::time::Duration::from_secs(5),
@@ -1009,12 +1134,7 @@ impl Calendar {
         };
         steve_runtime::spawn(
             "calendar.sync",
-            steve_runtime::due::due_loop(
-                source,
-                clock,
-                Arc::new(tokio::sync::Notify::new()),
-                backoff,
-            ),
+            steve_runtime::due::due_loop(source, clock, wake, backoff),
         )
     }
 
@@ -1026,22 +1146,142 @@ impl Calendar {
         }
     }
 
-    fn next_due_connection(&self) -> Result<Option<i64>, steve_runtime::due::DueError> {
+    /// Current in-memory backoff/poll fence for `conn` (for deterministic tests).
+    #[doc(hidden)]
+    pub fn sync_deadline(&self, conn: &str) -> Option<i64> {
+        self.0.deadlines.not_before(conn)
+    }
+
+    fn live_calendar_sources(&self) -> Result<Vec<ConnectionSource>, steve_runtime::due::DueError> {
         let rows = self
             .0
             .m
             .store
             .read(|r| Connections::new(r).live_sources())
             .map_err(|e| steve_runtime::due::DueError(format!("connections not read: {e}")))?;
-        let live: Vec<_> = rows
+        Ok(rows
             .into_iter()
             .filter(|r| self.0.sources.contains_key(&r.adapter))
-            .collect();
+            .collect())
+    }
+
+    fn read_conn_sig(&self, ws: &str, conn: &str) -> ApiResult<Option<ConnSig>> {
+        let row = self
+            .0
+            .m
+            .store
+            .read(|r| Connections::new(r).source(ws, conn))?;
+        Ok(row.map(|r| ConnSig::from_source(&r)))
+    }
+
+    fn recovery_epoch(&self, conn: &str) -> u64 {
+        lock(&self.0.recovery_epoch).get(conn).copied().unwrap_or(0)
+    }
+
+    fn clear_backoff(&self, conn: &str, reason: WakeResetReason) {
+        lock(&self.0.failures).remove(conn);
+        self.0.deadlines.remove(conn);
+        let mut epochs = lock(&self.0.recovery_epoch);
+        let entry = epochs.entry(conn.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        record_wake_reset(reason);
+    }
+
+    fn reconcile_live_connections(&self, live: &[ConnectionSource]) {
         self.0
             .deadlines
             .retain_live(live.iter().map(|r| r.id.as_str()));
         let live_ids: HashSet<&str> = live.iter().map(|r| r.id.as_str()).collect();
         lock(&self.0.failures).retain(|id, _| live_ids.contains(id.as_str()));
+        lock(&self.0.observed).retain(|id, _| live_ids.contains(id.as_str()));
+        lock(&self.0.recovery_epoch).retain(|id, _| live_ids.contains(id.as_str()));
+
+        for row in live {
+            let next = ConnSig::from_source(row);
+            let reason = {
+                let mut obs = lock(&self.0.observed);
+                match obs.get(&row.id) {
+                    Some(prev) => {
+                        let reason = reset_reason(prev, &next);
+                        obs.insert(row.id.clone(), next);
+                        reason
+                    }
+                    None => {
+                        obs.insert(row.id.clone(), next);
+                        None
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                self.clear_backoff(&row.id, reason);
+            }
+        }
+    }
+
+    fn conn_recovered_since(
+        &self,
+        ws: &str,
+        conn: &str,
+        pre_sig: Option<&ConnSig>,
+        pre_epoch: u64,
+    ) -> ApiResult<bool> {
+        if self.recovery_epoch(conn) != pre_epoch {
+            return Ok(true);
+        }
+        let Some(pre) = pre_sig else {
+            return Ok(false);
+        };
+        let Some(cur) = self.read_conn_sig(ws, conn)? else {
+            return Ok(false);
+        };
+        Ok(reset_reason(pre, &cur).is_some())
+    }
+
+    fn record_post_health_sig(
+        &self,
+        ws: &str,
+        conn: &str,
+        pre_sig: Option<&ConnSig>,
+        pre_epoch: u64,
+    ) -> ApiResult<()> {
+        let Some(pre) = pre_sig else {
+            return Ok(());
+        };
+        if self.recovery_epoch(conn) != pre_epoch {
+            return Ok(());
+        }
+        let Some(post) = self.read_conn_sig(ws, conn)? else {
+            return Ok(());
+        };
+        if pre.revision == post.revision && pre.cal_read == post.cal_read {
+            if matches!(post.status.as_str(), "ok" | "error") {
+                lock(&self.0.observed).insert(conn.to_string(), post);
+            } else {
+                lock(&self.0.observed).remove(conn);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_source_error(&self, conn: &str, err: &SourceError, at_ms: i64) {
+        lock(&self.0.last_errors).insert(
+            conn.to_string(),
+            SourceSyncError {
+                kind: err.kind(),
+                message: source_text(err),
+                scope: err.scope().map(str::to_string),
+                at_ms,
+            },
+        );
+    }
+
+    fn clear_source_error(&self, conn: &str) {
+        lock(&self.0.last_errors).remove(conn);
+    }
+
+    fn next_due_connection(&self) -> Result<Option<i64>, steve_runtime::due::DueError> {
+        let live = self.live_calendar_sources()?;
+        self.reconcile_live_connections(&live);
         let earliest = live
             .iter()
             .map(|r| self.0.deadlines.not_before(&r.id).unwrap_or(0))
@@ -1050,15 +1290,10 @@ impl Calendar {
     }
 
     async fn run_due_connections(&self, now: i64) -> Result<(), steve_runtime::due::DueError> {
-        let rows = self
-            .0
-            .m
-            .store
-            .read(|r| Connections::new(r).live_sources())
-            .map_err(|e| steve_runtime::due::DueError(format!("connections not read: {e}")))?;
-        let mut due: Vec<_> = rows
+        let live = self.live_calendar_sources()?;
+        self.reconcile_live_connections(&live);
+        let mut due: Vec<_> = live
             .into_iter()
-            .filter(|r| self.0.sources.contains_key(&r.adapter))
             .filter_map(|r| {
                 let at = self.0.deadlines.not_before(&r.id).unwrap_or(0);
                 (at <= now).then_some((at, r))
@@ -1066,9 +1301,27 @@ impl Calendar {
             .collect();
         due.sort_by_key(|(at, _)| *at);
         for (_, r) in due {
+            if self.0.deadlines.not_before(&r.id).unwrap_or(0) > self.now() {
+                continue;
+            }
+            let start_epoch = self.recovery_epoch(&r.id);
             let s = self.settings();
             let res = self.sync_connection(&r.workspace_id, &r.id, false).await;
+            if matches!(&res, Ok(rep) if rep.skipped) {
+                continue;
+            }
             let ok = matches!(&res, Ok(rep) if rep.errors.is_empty());
+            if !ok {
+                let post_live = self.live_calendar_sources()?;
+                self.reconcile_live_connections(&post_live);
+                if self.recovery_epoch(&r.id) != start_epoch {
+                    tracing::info!(
+                        connection = %r.id,
+                        "skipping calendar sync backoff deferral after connection recovery"
+                    );
+                    continue;
+                }
+            }
             let fails = {
                 let mut map = lock(&self.0.failures);
                 if ok {

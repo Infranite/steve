@@ -3,14 +3,19 @@
 
 mod support;
 
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
 use chrono::DateTime;
 use serde_json::{Value, json};
 use steve_calendar::profile::{
-    Attendee, Changes, Person, RemoteCalendar, RemoteEvent, SourceError, When,
+    Attendee, Changes, Person, RemoteCalendar, RemoteEvent, SourceError, SourceErrorKind, When,
 };
 use steve_calendar::tools;
+use steve_modules::accounts::connections::Health;
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::testkit::{ME, WS, caller};
+use steve_runtime::testkit::eventually_sync;
 use support::*;
 
 fn at(s: &str) -> i64 {
@@ -1425,4 +1430,227 @@ async fn calendar_agenda_follows_user_timezone_or_hub_never_hardcoded_utc() {
         .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["range"]["tz"], "America/Los_Angeles");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_sync_wakes_and_clears_backoff_on_connection_recovery() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("upstream down".into()));
+    let conn = h.connect("cal_script", &[]).await;
+    let task = h.cal.clone().task();
+
+    // Fail #1 at t0 -> backoff poll_ms * 2 = 10m
+    eventually_sync("first failure sets 10m deadline", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) >= 1
+            && h.cal.sync_deadline(&conn) == Some(t0 + 10 * 60_000)
+    })
+    .await;
+
+    // Fail #2 at t0 + 10m -> backoff poll_ms * 4 = 20m (deadline t0 + 30m)
+    h.env.clock.advance(10 * 60_000);
+    eventually_sync("second failure sets 20m deadline", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) >= 2
+            && h.cal.sync_deadline(&conn) == Some(t0 + 30 * 60_000)
+    })
+    .await;
+
+    // Fail #3 at t0 + 30m -> status becomes "error" and backoff = 40m (deadline t0 + 70m, far > 60s)
+    h.env.clock.advance(20 * 60_000);
+    eventually_sync(
+        "third failure marks connection error with 40m backoff",
+        || {
+            h.script.calendar_calls.load(Ordering::Relaxed) >= 3
+                && h.cal.sync_deadline(&conn) == Some(t0 + 70 * 60_000)
+                && h.env
+                    .store()
+                    .read(|r| steve_store::Connections(r).get(&conn))
+                    .unwrap()
+                    .is_some_and(|r| r.status == "error")
+        },
+    )
+    .await;
+
+    // Recover upstream and report Health::Ok without advancing the clock past 60s.
+    let calls_before = h.script.calendar_calls.load(Ordering::Relaxed);
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "team".into(),
+        name: "Team".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    let recovered_at = h.now();
+    h.conns.cx(WS, &conn).unwrap().report(Health::Ok).await;
+
+    eventually_sync(
+        "calendar sync wakes immediately on Health::Ok recovery",
+        || {
+            h.script.calendar_calls.load(Ordering::Relaxed) > calls_before
+                && !h.calendars(&conn).is_empty()
+                && h.cal.sync_deadline(&conn) == Some(recovered_at + 5 * 60_000)
+        },
+    )
+    .await;
+
+    assert!(
+        h.now() - recovered_at < 60_000,
+        "calendar sync must run within 60s after Health::Ok recovery: elapsed_ms={}",
+        h.now() - recovered_at
+    );
+    assert_eq!(h.calendars(&conn)[0].name, "Team");
+    let (st, src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{src}");
+    assert!(src["last_error"].is_null(), "{src}");
+    task.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_sync_wakes_and_clears_backoff_on_reauth_and_cal_read_enable() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("temp glitch".into()));
+    let conn = h.connect("cal_script", &[]).await;
+    let task = h.cal.clone().task();
+
+    // 1) Backoff fence set to t0 + 10m; turning cal.read off then back on lifts backoff immediately.
+    eventually_sync("initial failure sets 10m backoff", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) >= 1
+            && h.cal.sync_deadline(&conn) == Some(t0 + 10 * 60_000)
+    })
+    .await;
+
+    h.conns.patch(&me(), &conn, None, Some(vec![])).unwrap();
+    let calls_before_cap = h.script.calendar_calls.load(Ordering::Relaxed);
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "work".into(),
+        name: "Work".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    h.conns
+        .patch(&me(), &conn, None, Some(vec!["cal.read".into()]))
+        .unwrap();
+
+    eventually_sync("re-enabling cal.read wakes sync immediately", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) > calls_before_cap
+            && !h.calendars(&conn).is_empty()
+            && h.cal.sync_deadline(&conn) == Some(t0 + 5 * 60_000)
+    })
+    .await;
+    assert_eq!(h.now(), t0, "cap enable must wake without advancing clock");
+
+    // 2) Next poll at +5m fails with backoff = t0 + 15m; put_credential (reauth) lifts it immediately.
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("stale session".into()));
+    h.env.clock.advance(5 * 60_000);
+    let t1 = h.now();
+    eventually_sync("poll failure sets 10m backoff", || {
+        h.cal.sync_deadline(&conn) == Some(t1 + 10 * 60_000)
+    })
+    .await;
+
+    let calls_before_reauth = h.script.calendar_calls.load(Ordering::Relaxed);
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![
+        RemoteCalendar {
+            id: "work".into(),
+            name: "Work".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "reauthed".into(),
+            name: "Reauthed".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+    ];
+    h.conns
+        .put_credential(&me(), &conn, &BTreeMap::new())
+        .await
+        .unwrap();
+
+    eventually_sync("reauth wakes sync immediately", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) > calls_before_reauth
+            && h.calendars(&conn).len() == 2
+            && h.cal.sync_deadline(&conn) == Some(t1 + 5 * 60_000)
+    })
+    .await;
+    assert_eq!(h.now(), t1, "reauth must wake without advancing clock");
+    task.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_source_exposes_missing_permission_and_auth_errors() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+    let conn = h.connect("cal_script", &[]).await;
+
+    *h.script.fail.lock().unwrap() = Some(SourceError::MissingPermission {
+        scope: Some("calendar.read".into()),
+        message: "missing calendar.read scope".into(),
+    });
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert_eq!(r.errors.len(), 1);
+    assert!(h.calendars(&conn).is_empty());
+
+    let (st, list) = h.call("GET", "/calendar/sources", None).await;
+    assert_eq!(st, 200, "{list}");
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["connection_id"] == conn)
+        .unwrap_or_else(|| panic!("missing connection in {list}"));
+    assert_eq!(entry["calendars"], json!([]));
+    assert_eq!(entry["last_error"]["kind"], "missing_permission");
+    assert_eq!(entry["last_error"]["scope"], "calendar.read");
+    assert_eq!(
+        entry["last_error"]["message"],
+        "missing calendar.read scope"
+    );
+    assert_eq!(entry["last_error"]["at_ms"], t0);
+
+    // Succeeding sync clears last_error.
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "primary".into(),
+        name: "Primary".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+    let (st, src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{src}");
+    assert!(src["last_error"].is_null(), "{src}");
+
+    // Auth error preserves SourceErrorKind::Auth while marking connection status="reauth".
+    h.env.clock.advance(2 * 60_000);
+    *h.script.fail.lock().unwrap() = Some(SourceError::Auth("token expired".into()));
+    let (st, sync_res) = h
+        .call("POST", &format!("/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(st, 200, "{sync_res}");
+    assert_eq!(sync_res["report"]["errors"][0][1], "token expired");
+    let err = h.cal.last_source_error(&conn).expect("auth error recorded");
+    assert_eq!(err.kind, SourceErrorKind::Auth);
+    assert_eq!(err.message, "token expired");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::Connections(r).get(&conn))
+            .unwrap()
+            .unwrap()
+            .status,
+        "reauth"
+    );
 }
