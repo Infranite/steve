@@ -13,10 +13,17 @@ use crate::rules::{ReplyStyle, Trigger};
 use crate::spaces::{self, Mode};
 use crate::{ChannelResult, Channels};
 
+enum CommandPlan {
+    Execute { plan: Box<Plan>, from_self: bool },
+    BareTrigger,
+}
+
 impl Channels {
-    /// A trigger word received on your own account ([`crate::arbiter::command`]): answered there,
-    /// as you, by the conversation with the reply skill ([`turn`]). Once per message, also when its
-    /// copy reaches you after another identity stored it. `None`: not one, or already answered.
+    /// A trigger word received on your own account ([`crate::arbiter::classify_command`]): answered
+    /// there, as you, by the conversation with the reply skill ([`turn`]). A bare trigger without
+    /// an instruction (unless quote-replying to another message) is recorded and stopped before
+    /// guard/triage/compose. Once per message, also when its copy reaches you after another
+    /// identity stored it. `None`: not one, or already answered.
     pub(crate) async fn on_command(
         &self,
         ws: &str,
@@ -32,7 +39,7 @@ impl Channels {
         );
         let plan = self
             .blocking(move |ch| {
-                ch.store().read(|r| -> ChannelResult<Option<(Plan, bool)>> {
+                ch.store().read(|r| -> ChannelResult<Option<CommandPlan>> {
                     let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(
                         r, &ws_owned, &space_id,
                     )?
@@ -40,8 +47,13 @@ impl Channels {
                         return Ok(None);
                     };
                     let m = crate::inbound::stored(r, &message_id)?;
-                    let Some(command) =
-                        crate::arbiter::command(r, &ws_owned, &space, &conn_owned, &message_id)?
+                    let Some(matched) = crate::arbiter::classify_command(
+                        r,
+                        &ws_owned,
+                        &space,
+                        &conn_owned,
+                        &message_id,
+                    )?
                     else {
                         return Ok(None);
                     };
@@ -63,9 +75,15 @@ impl Channels {
                     {
                         return Ok(None);
                     }
+                    let command = match matched {
+                        crate::arbiter::CommandMatch::BareTrigger => {
+                            return Ok(Some(CommandPlan::BareTrigger));
+                        }
+                        crate::arbiter::CommandMatch::Admitted(command) => command,
+                    };
                     let set = spaces::settings(r, &space.id)?;
-                    Ok(Some((
-                        Plan {
+                    Ok(Some(CommandPlan::Execute {
+                        plan: Box::new(Plan {
                             ws: ws_owned.clone(),
                             connection_id: conn_owned.clone(),
                             mode: Mode::Own,
@@ -83,14 +101,26 @@ impl Channels {
                             muted: set.muted,
                             trigger: Some(command.instruction),
                             burst_message_ids: Vec::new(),
-                        },
-                        command.from_self,
-                    )))
+                        }),
+                        from_self: command.from_self,
+                    }))
                 })
             })
             .await?;
-        let Some((plan, yours)) = plan else {
-            return Ok(None);
+        let (plan, yours) = match plan {
+            None => return Ok(None),
+            Some(CommandPlan::BareTrigger) => {
+                tracing::info!(
+                    space = inbound.space_id,
+                    message = inbound.message_id,
+                    conn,
+                    "skipping bare trigger message without instruction"
+                );
+                return Ok(Some(crate::respond::Response::skipped(
+                    crate::arbiter::LABEL_BARE_TRIGGER,
+                )));
+            }
+            Some(CommandPlan::Execute { plan, from_self }) => (*plan, from_self),
         };
         // someone else's words: what they ask for is checked first; your own are yours
         if !yours {

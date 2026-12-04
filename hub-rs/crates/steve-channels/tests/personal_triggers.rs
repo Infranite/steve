@@ -303,6 +303,213 @@ async fn a_draft_becomes_sent_only_after_human_approval_and_the_undo_window() {
     assert_eq!(f.sends(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_trigger_without_instruction_is_recorded_except_quote_reply() {
+    let f = Fixture::new().await;
+    f.configure(
+        &f.me,
+        json!({"on":true,"words":["/a","/bot"],"where":["*"],"who":["*"],"mark":true}),
+    );
+    // Even if normal rules would draft someone else's message, a bare trigger must stop before
+    // guard, triage, compose, draft, and reply.
+    f.env
+        .store()
+        .write(|w| {
+            let now = f.ch.now();
+            steve_store::channel_spaces::account_settings::patch(
+                w,
+                &f.me,
+                &steve_store::channel_spaces::account_settings::SettingsPatch {
+                    rules: Some(&json!([{"when":{"kind":"all"},"act":"draft"}])),
+                    ..Default::default()
+                },
+                now,
+            )
+        })
+        .unwrap();
+
+    // Bare cases from the owner: `/a`, configured word `/bot`, punctuation only, self-mentions only,
+    // and plain thread membership without a quote-reply target.
+    let mut mention_after = f.message("bare-self-after", "owner-one", "/a @Fixture Person！？");
+    mention_after.mentions.push(Mention {
+        handle: None,
+        name: "Fixture Person".into(),
+        is_connection: true,
+    });
+    let mut mention_before = f.message("bare-self-before", "owner-one", "@Fixture Person /a");
+    mention_before.mentions.push(Mention {
+        handle: None,
+        name: "Fixture Person".into(),
+        is_connection: true,
+    });
+    let mut plain_thread = f.message("bare-thread", "owner-one", "/a");
+    plain_thread.thread_key = Some("some-thread".into());
+    // Allowed non-owner (`who: ["*"]`) sending bare `/a` with @self (so it would otherwise be
+    // addressed and trigger `guard()` + rule routing).
+    let mut other_bare = f.message("bare-other", "human", "/a @Fixture Person");
+    other_bare.mentions.push(Mention {
+        handle: None,
+        name: "Fixture Person".into(),
+        is_connection: true,
+    });
+
+    let bare_cases = [
+        f.message("bare-slash-a", "owner-one", "/a"),
+        f.message("bare-slash-a-ws", "owner-one", "  /a \t\n\u{3000} "),
+        f.message("bare-word-bot", "owner-one", "/bot"),
+        f.message("bare-punct-ascii", "owner-one", "/a !?...,;:"),
+        f.message("bare-punct-cjk", "owner-one", "/a ！？。，、…"),
+        f.message("bare-punct-attached", "owner-one", "/a！"),
+        mention_after,
+        mention_before,
+        plain_thread,
+        other_bare,
+    ];
+
+    let mut bare_id_for_auth = String::new();
+    for msg in bare_cases {
+        let ext = msg.external_id.clone();
+        let got = f.receive(&f.me, msg).await;
+        if ext == "bare-slash-a" {
+            bare_id_for_auth = got.message_id.clone();
+        }
+        assert!(!trigger(&got), "{ext}: bare trigger must not admit turn");
+        assert!(
+            got.response
+                .as_ref()
+                .and_then(|r| r.decision_id.as_ref())
+                .is_none(),
+            "{ext}: bare trigger must not open a draft/decision"
+        );
+        let h = handling(&f, &got);
+        assert_eq!(h["state"], "recorded", "{ext}: {h}");
+        assert_eq!(h["label"], arbiter::LABEL_BARE_TRIGGER, "{ext}: {h}");
+        let has_turn = f
+            .env
+            .store()
+            .read(|r| {
+                steve_store::channel_message_repo::trigger::has_command_turn(r, WS, &got.message_id)
+            })
+            .unwrap();
+        assert!(
+            !has_turn,
+            "{ext}: bare trigger must not create a command turn"
+        );
+    }
+    assert_eq!(f.sends(), 0);
+    // Bot-first duplicate of a bare `/a` upgrades the recorded label without starting a turn.
+    let bot_first = f
+        .receive(&f.bot, f.message("bare-dup-shared", "owner-one", "/a"))
+        .await;
+    assert!(!trigger(&bot_first));
+    let own_dup = f
+        .receive(&f.me, f.message("bare-dup-shared", "owner-one", "/a"))
+        .await;
+    assert!(own_dup.duplicate && !trigger(&own_dup));
+    assert_eq!(handling(&f, &own_dup)["state"], "recorded");
+    assert_eq!(handling(&f, &own_dup)["label"], arbiter::LABEL_BARE_TRIGGER);
+    assert_eq!(f.sends(), 0);
+    assert!(
+        f.env.gateway.prompts.lock().unwrap().is_empty(),
+        "bare triggers must not invoke guard, triage, compose, or disclosure models"
+    );
+
+    // Send-time `Auth::Trigger` also refuses a bare non-reply trigger message.
+    let bare_plan =
+        steve_channels::flow_actions::plan_of(f.env.store(), WS, &bare_id_for_auth).unwrap();
+    let delivered = f
+        .out
+        .deliver(
+            &f.ch,
+            &OutRequest {
+                target: OutTarget::reply(&bare_plan),
+                text: "Synthetic answer for bare trigger.".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Default::default()),
+                auth: Auth::Trigger {
+                    source: bare_id_for_auth.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        delivered,
+        steve_channels::deliver::Delivered::Drafted { .. }
+    ));
+    assert_eq!(f.sends(), 0);
+
+    // Trigger + real instruction behaves unchanged.
+    let instructed = f
+        .receive(&f.me, f.message("real-cmd", "owner-one", "/a 帮我总结"))
+        .await;
+    assert!(trigger(&instructed));
+    assert_eq!(handling(&f, &instructed)["state"], "answered");
+    assert_eq!(f.sends(), 1);
+
+    // Trigger + @mention of someone else still counts as an instruction.
+    let human_handle = f.message("human-handle-ref", "human", "").sender.handle;
+    let mut mention_other = f.message("mention-other", "owner-one", "/a @Human");
+    mention_other.mentions.push(Mention {
+        handle: Some(human_handle),
+        name: "Human".into(),
+        is_connection: false,
+    });
+    let got_other = f.receive(&f.me, mention_other).await;
+    assert!(trigger(&got_other));
+    assert_eq!(handling(&f, &got_other)["state"], "answered");
+    assert_eq!(f.sends(), 2);
+
+    // Exception: bare `/a` as a quote-reply (`reply_to`) keeps existing behavior.
+    let mut quote_reply = f.message("bare-quote-reply", "owner-one", "/a");
+    quote_reply.reply_to = Some("real-cmd".into());
+    let got_quote = f.receive(&f.me, quote_reply).await;
+    assert!(trigger(&got_quote));
+    assert_eq!(handling(&f, &got_quote)["state"], "answered");
+    assert_eq!(f.sends(), 3);
+
+    // v2 `reply_to_message_id` alone (even when legacy `reply_to` is null) also counts as a
+    // quote-reply.
+    let v2_quote =
+        f.ch.on_inbound(WS, &f.me, f.message("bare-v2-quote", "owner-one", "/a"))
+            .await
+            .unwrap();
+    let plain_a = steve_channel_api::MessageContent::plain("/a");
+    f.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::v2::record_v2_fields(
+                w,
+                WS,
+                &v2_quote.space_id,
+                &v2_quote.message_id,
+                &steve_store::channel_message_repo::v2::V2MessagePatch {
+                    content: &plain_a,
+                    kind: steve_store::channel_message_repo::v2::MessageRowKind::Message,
+                    actor_origin: steve_channel_api::ActorOrigin::SelfManual,
+                    reply_to_message_id: Some(&instructed.message_id),
+                },
+            )
+        })
+        .unwrap();
+    let v2_admitted = f
+        .env
+        .store()
+        .read(|r| {
+            let space =
+                steve_store::channel_spaces::rows::get_in_workspace(r, WS, &v2_quote.space_id)?
+                    .unwrap();
+            arbiter::command(r, WS, &space, &f.me, &v2_quote.message_id)
+        })
+        .unwrap();
+    assert!(
+        v2_admitted.is_some(),
+        "bare trigger with v2 reply_to_message_id must remain admitted"
+    );
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         if !std::thread::panicking() {

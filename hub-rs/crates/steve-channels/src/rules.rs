@@ -916,6 +916,63 @@ pub fn strip_leading_mentions<'a>(text: &'a str, names: &[String]) -> &'a str {
     t
 }
 
+fn is_trigger_separator(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || crate::disclosure::is_cjk_punct(c)
+        || matches!(
+            c as u32,
+            0x00A1
+                | 0x00AB
+                | 0x00B7
+                | 0x00BB
+                | 0x00BF
+                | 0x200B
+                | 0x2060
+                | 0xFE10..=0xFE19
+                | 0xFE30..=0xFE6B
+                | 0xFEFF
+        )
+}
+
+/// Whether the text after a trigger word contains a real instruction.
+///
+/// Whitespace (including invisible zero-width join/space markers left by rich-text editors),
+/// ASCII/CJK punctuation, and `@mentions` targeting only ourselves (`self_mention_names`) are
+/// ignored. Mentions of anyone else and unrecognised `@word` tokens stay intact so messages such
+/// as `/a @Alice` still count as an instruction.
+pub fn has_trigger_instruction(instruction: &str, self_mention_names: &[&str]) -> bool {
+    let mut self_names: Vec<&str> = self_mention_names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    self_names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+
+    let mut rest = instruction;
+    while !rest.is_empty() {
+        if let Some(after_at) = rest.strip_prefix('@').or_else(|| rest.strip_prefix('＠'))
+            && let Some(after_name) = self_names.iter().find_map(|name| {
+                let tail = after_at.strip_prefix(name)?;
+                let boundary = tail.chars().next().is_none_or(is_trigger_separator);
+                boundary.then_some(tail)
+            })
+        {
+            rest = after_name;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if is_trigger_separator(c) {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 impl Trigger {
     pub fn from_value(v: &Value) -> Self {
         let list = |k: &str| -> Vec<String> {
@@ -1599,6 +1656,45 @@ mod tests {
         assert_eq!(t.instruction("s", false, "@林知远 请 /bot", &names), None);
         assert_eq!(strip_leading_mentions("＠林知远 /bot", &names), "/bot");
         assert_eq!(strip_leading_mentions("@", &names), "");
+    }
+
+    #[test]
+    fn trigger_instruction_requires_non_separator_content() {
+        let self_names = ["Steve", "Steve Smith", "林知远"];
+        for bare in [
+            "",
+            "   \t\n\u{3000}",
+            "\u{200B}\u{FEFF}",
+            "!?...,;:",
+            "！？。，、…—（）「」",
+            "@",
+            "@林知远",
+            "＠林知远！",
+            "@Steve Smith @林知远，？",
+            "@Steve@林知远",
+            "，@Steve\u{200B}！",
+        ] {
+            assert!(
+                !has_trigger_instruction(bare, &self_names),
+                "expected bare instruction for {bare:?}"
+            );
+        }
+
+        for real in [
+            "帮我总结",
+            "ok",
+            "1",
+            "@Alice",
+            "@林知远2",
+            "@林知远 帮我看下",
+            "@Steve，回复他同意",
+            "？总结一下",
+        ] {
+            assert!(
+                has_trigger_instruction(real, &self_names),
+                "expected non-bare instruction for {real:?}"
+            );
+        }
     }
 
     #[test]
