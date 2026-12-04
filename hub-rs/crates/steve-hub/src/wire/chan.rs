@@ -363,6 +363,16 @@ async fn conversation_record(
     Path(space): Path<String>,
     Query(query): Query<steve_channels::conv_record::RecordQuery>,
 ) -> ApiResult<Json<Value>> {
+    if query.before.is_none()
+        && query.before_id.is_none()
+        && query.after.is_none()
+        && query.after_id.is_none()
+        && query.around.is_none()
+        && let Some(space_id) = steve_channels::conversations::space_of_conv(&space)
+    {
+        let viewer = ch.modules().viewer(&who)?;
+        let _ = ch.sync_space_if_stale(&viewer, space_id).await;
+    }
     let c2 = ch.clone();
     ch.modules()
         .blocking(move |_| {
