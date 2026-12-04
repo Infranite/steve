@@ -580,4 +580,8 @@ export default {
     madeItem: "建成了事项 {{id}}",
     approve: "在对话里处理",
   },
+  reactions: {
+    nameSeparator: "、",
+    andMore: "{{names}} 及另外 {{count}} 人",
+  },
 }

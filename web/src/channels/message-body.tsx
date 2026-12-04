@@ -124,7 +124,10 @@ function reactionActorDedupKey(r: ChanReaction, index: number): string {
   return `i:${index}`
 }
 
+const MAX_VISIBLE_REACTION_NAMES = 3
+
 function ReactionPills({ reactions }: { reactions?: ChanReaction[] }) {
+  const t = useT()
   if (!reactions?.length) return null
   const grouped = new Map<string, { label: string; names: string[]; actors: Set<string> }>()
   for (let i = 0; i < reactions.length; i += 1) {
@@ -144,12 +147,23 @@ function ReactionPills({ reactions }: { reactions?: ChanReaction[] }) {
   if (!grouped.size) return null
   return (
     <div className="flex flex-wrap gap-1 pt-0.5" data-message-reactions>
-      {[...grouped.entries()].map(([key, { label, names, actors }]) => (
-        <span key={key} title={names.join(", ")} data-reaction-label={label} className="inline-flex items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
-          <span>{label}</span>
-          {actors.size > 1 && <span className="tabular-nums">{actors.size}</span>}
-        </span>
-      ))}
+      {[...grouped.entries()].map(([key, { label, names, actors }]) => {
+        const visible = names.slice(0, MAX_VISIBLE_REACTION_NAMES)
+        const hiddenCount = Math.max(0, actors.size - visible.length)
+        const sep = t("channels:reactions.nameSeparator")
+        const actorSummary = visible.length
+          ? (hiddenCount > 0
+            ? t("channels:reactions.andMore", { names: visible.join(sep), count: hiddenCount })
+            : visible.join(sep))
+          : ""
+        return (
+          <span key={key} title={names.join(", ")} data-reaction-label={label} className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
+            <span>{label}</span>
+            {actorSummary && <span data-reaction-actors className="max-w-[20rem] truncate">{actorSummary}</span>}
+            {actors.size > 1 && <span className="tabular-nums">{actors.size}</span>}
+          </span>
+        )
+      })}
     </div>
   )
 }

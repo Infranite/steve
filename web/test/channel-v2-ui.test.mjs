@@ -795,3 +795,77 @@ test("ImRow uses single card frame without outer bubble chrome for standalone ca
   assert.match(imSrc, /data-im-card-frame/)
   assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*cn\("rounded-2xl px-3\.5 py-2"/)
 })
+
+test("ReactionPills displays actor names visibly and summarizes overflow and unnamed reactors", () => {
+  const mk = (id, name, emoji = "👍") => ({
+    actor: { name, party_id: `p_${id}`, account_id: `acc_${id}` },
+    emoji,
+    emoji_ref: { kind: "unicode", glyph: emoji },
+    origin: "manual",
+    at: 100,
+  })
+
+  // 1 named -> name visible, no >1< count
+  const oneHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: { id: "rx_1", text: "One", status: "received", purged: null, reactions: [mk("a", "Alice")] },
+    }),
+  )
+  assert.match(oneHtml, /data-reaction-actors[^>]*>Alice</)
+  assert.doesNotMatch(oneHtml, />1</)
+
+  // 3 named -> all 3 visible + count 3
+  const threeHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "rx_3",
+        text: "Three",
+        status: "received",
+        purged: null,
+        reactions: [mk("a", "Alice"), mk("b", "Bob"), mk("c", "Carol")],
+      },
+    }),
+  )
+  assert.match(threeHtml, /data-reaction-actors[^>]*>Alicechannels:reactions\.nameSeparatorBobchannels:reactions\.nameSeparatorCarol</)
+  assert.match(threeHtml, />3</)
+
+  // 5 named -> capped to 3 visible + andMore count 2 + full title + total count 5
+  const fiveHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "rx_5",
+        text: "Five",
+        status: "received",
+        purged: null,
+        reactions: [mk("a", "Alice"), mk("b", "Bob"), mk("c", "Carol"), mk("d", "Dave"), mk("e", "Eve")],
+      },
+    }),
+  )
+  assert.match(fiveHtml, /title="Alice, Bob, Carol, Dave, Eve"/)
+  assert.match(fiveHtml, /channels:reactions\.andMore:\{&quot;names&quot;:&quot;Alicechannels:reactions\.nameSeparatorBobchannels:reactions\.nameSeparatorCarol&quot;,&quot;count&quot;:2\}/)
+  assert.match(fiveHtml, />5</)
+
+  // 2 named + 2 unnamed -> 2 named + andMore count 2 + total count 4
+  const mixedHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "rx_mix",
+        text: "Mix",
+        status: "received",
+        purged: null,
+        reactions: [mk("a", "Alice"), mk("b", "Bob"), mk("u1", ""), mk("u2", "")],
+      },
+    }),
+  )
+  assert.match(mixedHtml, /channels:reactions\.andMore:\{&quot;names&quot;:&quot;Alicechannels:reactions\.nameSeparatorBob&quot;,&quot;count&quot;:2\}/)
+  assert.match(mixedHtml, />4</)
+
+  // All unnamed -> no data-reaction-actors, count preserved
+  const unnamedHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: { id: "rx_none", text: "None", status: "received", purged: null, reactions: [mk("u1", ""), mk("u2", "")] },
+    }),
+  )
+  assert.doesNotMatch(unnamedHtml, /data-reaction-actors/)
+  assert.match(unnamedHtml, />2</)
+})
