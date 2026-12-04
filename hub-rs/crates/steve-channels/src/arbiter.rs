@@ -149,11 +149,12 @@ pub struct Command {
 
 /// Classification of a stored message against the receiving personal connection's trigger rules.
 pub enum CommandMatch {
-    /// A trigger word with an instruction (or a quote-reply bare trigger), or a follow-up inside
-    /// an active trigger thread.
+    /// A trigger word with an instruction (or a quote-reply / content-bearing attachment on a bare
+    /// trigger), or a follow-up inside an active trigger thread.
     Admitted(Command),
-    /// A trigger word with nothing left after removing whitespace, punctuation, and `@mentions`
-    /// targeting ourselves, and not sent as a quote-reply to another message.
+    /// A trigger word with nothing left after removing whitespace, Unicode format/variation
+    /// markers, punctuation, standalone emoji, and `@mentions` targeting ourselves, not sent as a
+    /// quote-reply and carrying no content-bearing attachment.
     BareTrigger,
 }
 
@@ -196,9 +197,11 @@ pub fn automated(text: &str, mentions: &[String], trigger: &crate::rules::Trigge
 /// Classifies a stored message on the receiving personal connection as an admitted command, a
 /// bare trigger with no instruction, or not a trigger (`None`).
 ///
-/// A bare trigger (only whitespace, punctuation, or `@mentions` of ourselves after the trigger
-/// word) is still admitted when sent as a quote-reply to another message (`reply_to` or
-/// `reply_to_message_id` present), because the quoted message supplies the instruction.
+/// A bare trigger (only whitespace, Unicode format/variation markers, punctuation, standalone
+/// emoji, or `@mentions` of ourselves after the trigger word) is still admitted when:
+/// - sent as a quote-reply to another message (`reply_to` or `reply_to_message_id` present), or
+/// - carrying a content-bearing attachment (image, file, media, or readable card; stickers and
+///   empty cards stay bare).
 pub fn classify_command(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -233,6 +236,7 @@ pub fn classify_command(
         Some(instruction) => {
             let self_names = self_mention_names(r, ws, &space.id, &m.mentions)?;
             if !m.is_quote_reply()
+                && !crate::decide::has_content_attachment(&m.attachments)
                 && !crate::rules::has_trigger_instruction(&instruction, &self_names)
             {
                 return Ok(Some(CommandMatch::BareTrigger));

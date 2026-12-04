@@ -18,12 +18,42 @@ enum CommandPlan {
     BareTrigger,
 }
 
+fn pending_command_match(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &spaces::SpaceRow,
+    conn: &str,
+    message_id: &str,
+    from_owner: bool,
+) -> ChannelResult<Option<crate::arbiter::CommandMatch>> {
+    let Some(matched) = crate::arbiter::classify_command(r, ws, space, conn, message_id)? else {
+        return Ok(None);
+    };
+    // once per message; and only while your account is still in the chat
+    if steve_store::channel_message_repo::trigger::has_command_turn(r, ws, message_id)?
+        || !steve_store::channel_spaces::is_active_connection(r, &space.id, conn)?
+    {
+        return Ok(None);
+    }
+    // Stop bare triggers before `thread_item` so a bare `/a` in an open handed-off item thread is
+    // recorded rather than forwarded to the item with an ack reaction.
+    if matches!(matched, crate::arbiter::CommandMatch::BareTrigger) {
+        return Ok(Some(matched));
+    }
+    // the thread of an item handed off: what is said there goes to that item
+    if crate::messages::thread_item(r, ws, message_id, from_owner)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(matched))
+}
+
 impl Channels {
     /// A trigger word received on your own account ([`crate::arbiter::classify_command`]): answered
     /// there, as you, by the conversation with the reply skill ([`turn`]). A bare trigger without
-    /// an instruction (unless quote-replying to another message) is recorded and stopped before
-    /// guard/triage/compose. Once per message, also when its copy reaches you after another
-    /// identity stored it. `None`: not one, or already answered.
+    /// an instruction (unless quote-replying to another message or carrying a content-bearing
+    /// attachment) is recorded and stopped before thread-item forwarding, guard, triage, and
+    /// compose. Once per message, also when its copy reaches you after another identity stored it.
+    /// `None`: not one, or already answered.
     pub(crate) async fn on_command(
         &self,
         ws: &str,
@@ -46,41 +76,24 @@ impl Channels {
                     else {
                         return Ok(None);
                     };
-                    let m = crate::inbound::stored(r, &message_id)?;
-                    let Some(matched) = crate::arbiter::classify_command(
+                    let Some(matched) = pending_command_match(
                         r,
                         &ws_owned,
                         &space,
                         &conn_owned,
                         &message_id,
+                        from_owner,
                     )?
                     else {
                         return Ok(None);
                     };
-                    // once per message; and only while your account is still in the chat
-                    if steve_store::channel_message_repo::trigger::has_command_turn(
-                        r,
-                        &ws_owned,
-                        &message_id,
-                    )? || !steve_store::channel_spaces::is_active_connection(
-                        r,
-                        &space.id,
-                        &conn_owned,
-                    )? {
-                        return Ok(None);
-                    }
-                    // the thread of an item handed off: what is said there goes to that item
-                    if crate::messages::thread_item(r, &ws_owned, &message_id, from_owner)?
-                        .is_some()
-                    {
-                        return Ok(None);
-                    }
                     let command = match matched {
                         crate::arbiter::CommandMatch::BareTrigger => {
                             return Ok(Some(CommandPlan::BareTrigger));
                         }
                         crate::arbiter::CommandMatch::Admitted(command) => command,
                     };
+                    let m = crate::inbound::stored(r, &message_id)?;
                     let set = spaces::settings(r, &space.id)?;
                     Ok(Some(CommandPlan::Execute {
                         plan: Box::new(Plan {

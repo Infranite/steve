@@ -353,6 +353,25 @@ async fn bare_trigger_without_instruction_is_recorded_except_quote_reply() {
         is_connection: true,
     });
 
+    let mut bare_sticker = f.message("bare-sticker", "owner-one", "/a");
+    bare_sticker
+        .attachments
+        .push(json!({"type": "sticker", "key": "stk_1"}));
+    let mut bare_file_sticker = f.message("bare-file-sticker", "owner-one", "/a");
+    bare_file_sticker
+        .attachments
+        .push(json!({"type": "file", "kind": "sticker", "key": "stk_2"}));
+    let mut bare_empty_card = f.message("bare-empty-card", "owner-one", "/a");
+    bare_empty_card
+        .attachments
+        .push(json!({"type": "card", "blocks": []}));
+    let mut self_mention_emoji = f.message("bare-self-emoji", "owner-one", "/a @Fixture Person👍");
+    self_mention_emoji.mentions.push(Mention {
+        handle: None,
+        name: "Fixture Person".into(),
+        is_connection: true,
+    });
+
     let bare_cases = [
         f.message("bare-slash-a", "owner-one", "/a"),
         f.message("bare-slash-a-ws", "owner-one", "  /a \t\n\u{3000} "),
@@ -360,6 +379,30 @@ async fn bare_trigger_without_instruction_is_recorded_except_quote_reply() {
         f.message("bare-punct-ascii", "owner-one", "/a !?...,;:"),
         f.message("bare-punct-cjk", "owner-one", "/a ！？。，、…"),
         f.message("bare-punct-attached", "owner-one", "/a！"),
+        // B1: Unicode Cf format characters & variation selectors.
+        f.message("bare-cf-zwnj", "owner-one", "/a\u{200C}"),
+        f.message("bare-cf-zwj", "owner-one", "/a\u{200D}"),
+        f.message(
+            "bare-cf-bidi",
+            "owner-one",
+            "/a \u{200E}\u{200F}\u{2066}\u{2069}",
+        ),
+        f.message("bare-cf-shy", "owner-one", "/a\u{00AD}"),
+        f.message("bare-vs", "owner-one", "/a\u{FE0E}\u{FE0F}"),
+        // B2: standalone Unicode emoji only.
+        f.message("bare-emoji-thumb", "owner-one", "/a 👍"),
+        f.message("bare-emoji-heart", "owner-one", "/a ❤️"),
+        f.message("bare-emoji-pray", "owner-one", "/a 🙏"),
+        f.message(
+            "bare-emoji-zwj",
+            "owner-one",
+            "/a 👨\u{200D}👩\u{200D}👧\u{200D}👦",
+        ),
+        f.message("bare-emoji-flag", "owner-one", "/a 🇨🇳"),
+        self_mention_emoji,
+        bare_sticker,
+        bare_file_sticker,
+        bare_empty_card,
         mention_after,
         mention_before,
         plain_thread,
@@ -508,6 +551,118 @@ async fn bare_trigger_without_instruction_is_recorded_except_quote_reply() {
         v2_admitted.is_some(),
         "bare trigger with v2 reply_to_message_id must remain admitted"
     );
+
+    // B2: digits, digit keycaps (`2️⃣`), and unparsed provider text tokens (`[ThumbsUp]`) stay
+    // admitted as instructions.
+    for (ext, text) in [
+        ("real-digit", "/a 1"),
+        ("real-keycap", "/a 2\u{FE0F}\u{20E3}"),
+        ("real-provider-token", "/a [ThumbsUp]"),
+    ] {
+        let got = f.receive(&f.me, f.message(ext, "owner-one", text)).await;
+        assert!(trigger(&got), "{ext}: expected trigger admission");
+        assert_eq!(handling(&f, &got)["state"], "answered", "{ext}");
+    }
+    assert_eq!(f.sends(), 6);
+
+    // Attachment exception: `/a` with an image or file attachment (and no extra text) counts as
+    // an instruction ("look at this").
+    let mut with_image = f.message("real-img", "owner-one", "/a");
+    with_image
+        .attachments
+        .push(json!({"type": "image", "key": "img_1"}));
+    let got_img = f.receive(&f.me, with_image).await;
+    assert!(trigger(&got_img), "/a + image must be admitted");
+    assert_eq!(handling(&f, &got_img)["state"], "answered");
+
+    let mut with_file = f.message("real-file", "owner-one", "/a");
+    with_file
+        .attachments
+        .push(json!({"type": "file", "kind": "file", "key": "file_1", "name": "report.pdf"}));
+    let got_file = f.receive(&f.me, with_file).await;
+    assert!(trigger(&got_file), "/a + file must be admitted");
+    assert_eq!(handling(&f, &got_file)["state"], "answered");
+    assert_eq!(f.sends(), 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_trigger_in_open_item_thread_is_not_forwarded_and_gets_no_ack() {
+    let f = Fixture::new().await;
+    f.configure(
+        &f.me,
+        json!({"on":true,"words":["/a"],"where":["*"],"who":["*"],"mark":true}),
+    );
+    // Receive a thread root on `f.me` and link it to an active handed-off work item.
+    let mut root = f.message("item-thread-root", "human", "帮忙排查一下告警");
+    root.thread_key = Some("item-thread-1".into());
+    let root_in = f.receive(&f.me, root).await;
+    let item_id = "item-b3".to_string();
+    seed::items::seed_thread_reply_by_the_raiser_goes_to_its_item(f.env.store(), &item_id).unwrap();
+    f.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::ingress::link_item(w, &root_in.message_id, &item_id)
+        })
+        .unwrap();
+
+    let supplements_count = || {
+        f.core
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, steve_flow::testkit::CoreCall::Supplement { .. }))
+            .count()
+    };
+    let reactions_before = f.fake.reactions.lock().unwrap().len();
+    let prompts_before = f.env.gateway.prompts.lock().unwrap().len();
+    let sends_before = f.sends();
+
+    // Bare `/a` and emoji-only `/a 👍` inside the active handed-off item thread must be recorded
+    // as `LABEL_BARE_TRIGGER`, NOT forwarded via `supplement` and with NO ack reaction.
+    for (ext, text) in [
+        ("item-bare-a", "/a"),
+        ("item-bare-emoji", "/a 👍"),
+        ("item-bare-zwj", "/a\u{200D}"),
+    ] {
+        let mut reply = f.message(ext, "owner-one", text);
+        reply.thread_key = Some("item-thread-1".into());
+        let got = f.receive(&f.me, reply).await;
+        assert!(!trigger(&got), "{ext}: bare trigger must not admit turn");
+        assert!(
+            !matches!(
+                got.response.as_ref().map(|r| &r.by),
+                Some(By::Thread { .. })
+            ),
+            "{ext}: bare trigger must not forward to item thread: {:?}",
+            got.response
+        );
+        let h = handling(&f, &got);
+        assert_eq!(h["state"], "recorded", "{ext}: {h}");
+        assert_eq!(h["label"], arbiter::LABEL_BARE_TRIGGER, "{ext}: {h}");
+    }
+    assert_eq!(
+        supplements_count(),
+        0,
+        "bare trigger in item thread must not supplement the item"
+    );
+    assert_eq!(
+        f.fake.reactions.lock().unwrap().len(),
+        reactions_before,
+        "bare trigger in item thread must not add an ack reaction"
+    );
+    assert_eq!(f.env.gateway.prompts.lock().unwrap().len(), prompts_before);
+    assert_eq!(f.sends(), sends_before);
+
+    // Non-bare `/a` with an instruction inside the same item thread still forwards to the item.
+    let mut real = f.message("item-real-a", "owner-one", "/a 补充日志在 /tmp/a");
+    real.thread_key = Some("item-thread-1".into());
+    let got_real = f.receive(&f.me, real).await;
+    assert_eq!(
+        got_real.response.as_ref().map(|r| &r.by),
+        Some(&By::Thread {
+            item: item_id.clone(),
+        })
+    );
+    assert_eq!(supplements_count(), 1);
 }
 
 impl Drop for Fixture {
