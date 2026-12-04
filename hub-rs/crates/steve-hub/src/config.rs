@@ -1019,7 +1019,7 @@ fn parse_command_cross_source_flag(
             "1" | "true" | "on" | "yes" => Ok(true),
             _ => Err(ConfigError::Invalid {
                 var: "STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS",
-                msg: "expected boolean flag (1/true/on or 0/false/off)".into(),
+                msg: "expected boolean flag (1/true/on/yes or 0/false/off/no)".into(),
             }),
         },
     }
@@ -1468,5 +1468,14 @@ mod tests {
                 "expected {falsy} to disable Tier C"
             );
         }
+        let err = parse_command_cross_source_flag(&|k| {
+            (k == "STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS").then(|| "maybe".to_string())
+        })
+        .expect_err("expected invalid flag error");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("yes") && rendered.contains("no"),
+            "error text should list yes/no alongside other boolean literals: {rendered}"
+        );
     }
 }

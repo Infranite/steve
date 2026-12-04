@@ -4326,56 +4326,60 @@ async fn command_im_history_e2e_pages_1050_remote_messages_backfill_and_forwards
     // Backfill must never fire extra trigger/reply turns.
     assert_eq!(thread.turns.lock().unwrap().len(), turns_before);
 
-    // Second backward pass reads directly from SQLite (`stored`) with 0 additional remote RPCs.
+    // Pass 2: under `#1050` OP-1, Pass 1's token-driven exhausted fetch did not poison the shared
+    // `page_token: None` exhausted cache. Interior SQLite pages use 0 RPCs; the oldest-boundary
+    // page uses 1 clean no-token RPC to confirm exhaustion and warm `slot.exhausted`, after which
+    // Pass 3 serves the entire synced range from SQLite with 0 extra RPCs.
     let rpcs_after_pass1 = driver.history_call_count();
-    let mut seen_pass2 = std::collections::BTreeSet::new();
-    let mut before2: Option<String> = None;
-    let mut remote_page_token2: Option<String> = None;
-    for _ in 0..60 {
-        let mut args = serde_json::json!({"limit": 200});
-        if let Some(ref b) = before2 {
-            args["before"] = serde_json::json!(b);
-        }
-        if let Some(ref t) = remote_page_token2 {
-            args["remote_page_token"] = serde_json::json!(t);
-        }
-        let ans = call(&ch, &scope, HISTORY, &args).await.unwrap();
-        for line in ans.text.lines() {
-            if let Some(pos) = line.find("HIST_TAG_") {
-                let idx: usize = line[pos + "HIST_TAG_".len()..pos + "HIST_TAG_".len() + 4]
-                    .parse()
-                    .unwrap();
-                seen_pass2.insert(idx);
-            } else if line.contains("FORWARDED_INLINE_BODY") {
-                seen_pass2.insert(42);
-            } else if line.contains("待展开转发") {
-                seen_pass2.insert(43);
+    for pass in [2u8, 3u8] {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut before_p: Option<String> = None;
+        let mut remote_token_p: Option<String> = None;
+        for _ in 0..60 {
+            let mut args = serde_json::json!({"limit": 200});
+            if let Some(ref b) = before_p {
+                args["before"] = serde_json::json!(b);
             }
+            if let Some(ref t) = remote_token_p {
+                args["remote_page_token"] = serde_json::json!(t);
+            }
+            let ans = call(&ch, &scope, HISTORY, &args).await.unwrap();
+            for line in ans.text.lines() {
+                if let Some(pos) = line.find("HIST_TAG_") {
+                    let code = &line[pos + "HIST_TAG_".len()..pos + "HIST_TAG_".len() + 4];
+                    let idx: usize = code.parse().unwrap();
+                    seen.insert(idx);
+                } else if line.contains("FORWARDED_INLINE_BODY") {
+                    seen.insert(42);
+                } else if line.contains("待展开转发") {
+                    seen.insert(43);
+                }
+            }
+            let next_before = ans
+                .text
+                .split("before=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(str::to_string);
+            let next_token = ans
+                .text
+                .split("remote_page_token=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(str::to_string);
+            if next_before.is_none() || ans.text.contains("已到本会话最早可见消息") {
+                break;
+            }
+            before_p = next_before;
+            remote_token_p = next_token;
         }
-        let next_before = ans
-            .text
-            .split("before=\"")
-            .nth(1)
-            .and_then(|s| s.split('"').next())
-            .map(str::to_string);
-        let next_token = ans
-            .text
-            .split("remote_page_token=\"")
-            .nth(1)
-            .and_then(|s| s.split('"').next())
-            .map(str::to_string);
-        if next_before.is_none() || ans.text.contains("已到本会话最早可见消息") {
-            break;
-        }
-        before2 = next_before;
-        remote_page_token2 = next_token;
+        assert_eq!(seen.len(), total, "pass {pass} missing indices");
+        assert_eq!(
+            driver.history_call_count(),
+            rpcs_after_pass1 + 1,
+            "pass {pass}: OP-1 warms no-token exhausted cache on pass 2 (+1 RPC) and pass 3 must serve from SQLite with 0 extra RPCs"
+        );
     }
-    assert_eq!(seen_pass2.len(), total);
-    assert_eq!(
-        driver.history_call_count(),
-        rpcs_after_pass1,
-        "second pass over synced range must serve from SQLite with 0 extra RPCs"
-    );
 
     // Verify all 1,050+ synced messages are stored locally in `chan_messages` and triggered 0 rules.
     let local_count = store

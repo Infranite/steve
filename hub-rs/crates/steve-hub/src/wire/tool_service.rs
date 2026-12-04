@@ -163,6 +163,61 @@ pub(super) async fn research_registry(
     }
 }
 
+/// Re-authorizes a cached Node ledger `steve_tool_call` built-in target for an `/a` run.
+pub(super) fn authorize_cached_research_builtin(
+    name: &str,
+    args: &Value,
+    scope: &steve_channels::conversations::CommandToolScope,
+    is_main: bool,
+    was_owner_marked: bool,
+    is_own_reader: bool,
+) -> bool {
+    if super::tool_families::canonical(name) != name || SESSION_ONLY_READ_TOOLS.contains(&name) {
+        return false;
+    }
+    let raw = raw_builtin_catalog();
+    let Ok(resolved) = super::tool_families::resolve(name, args, &raw) else {
+        return false;
+    };
+    let target = resolved.as_ref().map(|(n, _)| *n).unwrap_or(name);
+    if !READ_ONLY.contains(&target) || SESSION_ONLY_READ_TOOLS.contains(&target) {
+        return false;
+    }
+    if target == "steve_secret_list" && !scope.owner_only {
+        return false;
+    }
+    if steve_calendar::tools::handles(target) {
+        return false;
+    }
+    if matches!(
+        target,
+        super::research_mcp::SESSIONS_LIST
+            | super::research_mcp::BOTS_LIST
+            | super::research_mcp::NODES_LIST
+    ) {
+        return is_own_reader;
+    }
+    if !is_main
+        && matches!(
+            target,
+            steve_knowledge::tools::SEARCH
+                | steve_knowledge::tools::READ
+                | steve_knowledge::steward::LIST
+        )
+    {
+        return is_own_reader && scope.owner_only;
+    }
+    if !is_main
+        && matches!(
+            target,
+            super::research_mcp::ITEMS_SEARCH | super::research_mcp::ITEM_READ
+        )
+    {
+        return !was_owner_marked || is_own_reader;
+    }
+    true
+}
+
 /// Runs one read-only built-in tool for an owner `/a` research turn through `steve_tool_call`.
 pub(super) async fn call_research_builtin(
     x: &Extra,

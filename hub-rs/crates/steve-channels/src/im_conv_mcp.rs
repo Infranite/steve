@@ -649,6 +649,24 @@ async fn history(ch: &Channels, scope: &Scope, args: &Value) -> ChannelResult<St
     }
 }
 
+fn clamp_remote_before_ms(
+    now_ms: i64,
+    oldest_local_ms: Option<i64>,
+    before_cursor_ms: Option<i64>,
+    has_page_token: bool,
+) -> i64 {
+    let server_ceiling_ms = oldest_local_ms
+        .or(before_cursor_ms)
+        .unwrap_or(now_ms)
+        .min(now_ms);
+    let requested = before_cursor_ms.unwrap_or(server_ceiling_ms);
+    if has_page_token {
+        requested.min(now_ms)
+    } else {
+        requested.min(server_ceiling_ms)
+    }
+}
+
 async fn history_inner(
     ch: &Channels,
     scope: &Scope,
@@ -726,18 +744,12 @@ async fn history_inner(
         && let Some(ref user) = scope.viewer_user
     {
         let viewer = Viewer::bare(&scope.ws, user);
-        let initial_before_ms = if remote_page_token.is_some() {
-            before_cursor
-                .as_ref()
-                .map(|(ms, _)| *ms)
-                .or_else(|| rows.last().map(|r| r.at))
-                .unwrap_or_else(|| ch.now())
-        } else {
-            rows.last()
-                .map(|r| r.at)
-                .or_else(|| before_cursor.as_ref().map(|(ms, _)| *ms))
-                .unwrap_or_else(|| ch.now())
-        };
+        let initial_before_ms = clamp_remote_before_ms(
+            ch.now(),
+            rows.last().map(|r| r.at),
+            before_cursor.as_ref().map(|(ms, _)| *ms),
+            remote_page_token.is_some(),
+        );
         let mut cursor = RemoteBeforeCursor {
             before_ms: initial_before_ms,
             page_token: remote_page_token.take(),
@@ -773,11 +785,25 @@ async fn history_inner(
     let has_more_rows = rows.len() > limit;
     let candidates: Vec<HistoryRow> = rows.into_iter().take(limit).collect();
 
+    let unmasked_ids: std::collections::HashSet<String> = ch.store().read(|db| {
+        Ok::<_, steve_store::StoreError>(
+            candidates
+                .iter()
+                .filter(|row| {
+                    row.status != "recalled"
+                        && crate::media::present(db, &row.id)
+                            .and_then(|(t, _)| t)
+                            .is_some()
+                })
+                .map(|row| row.id.clone())
+                .collect(),
+        )
+    })?;
     let driver = find_forward_expand_driver(ch, scope);
     let mut expand_budget = MAX_FORWARD_EXPANDS_PER_PAGE;
     let mut forward_extras = Vec::with_capacity(candidates.len());
     for row in &candidates {
-        let extra = if row.status == "recalled" {
+        let extra = if !unmasked_ids.contains(&row.id) {
             String::new()
         } else {
             render_content_extras(
@@ -929,9 +955,12 @@ async fn history_inner(
                 .as_deref()
                 .map(|t| format!("、remote_page_token=\"{t}\""))
                 .unwrap_or_default();
+            let next_hint = match before_cursor.as_ref() {
+                Some((ms, id)) if *ms == cur.before_ms && !id.is_empty() => format!("{ms}:{id}"),
+                _ => cur.before_ms.to_string(),
+            };
             out.push_str(&format!(
-                "\n（这一页未命中更早可见消息，可用 before=\"{}\"{token_hint} 继续调用 `steve_im_history`）\n",
-                cur.before_ms
+                "\n（这一页未命中更早可见消息，可用 before=\"{next_hint}\"{token_hint} 继续调用 `steve_im_history`）\n",
             ));
         } else if remote_meta.as_ref().is_some_and(|m| {
             matches!(
@@ -1004,18 +1033,42 @@ async fn thread(ch: &Channels, scope: &Scope, args: &Value) -> ChannelResult<Str
         })?;
     let _ = target;
 
+    let unmasked_ids: std::collections::HashSet<String> = ch.store().read(|db| {
+        let mut ids = std::collections::HashSet::new();
+        let mut is_unmasked = |id: &str, status: &str| {
+            status != "recalled" && crate::media::present(db, id).and_then(|(t, _)| t).is_some()
+        };
+        if is_unmasked(&root.id, &root.status) {
+            ids.insert(root.id.clone());
+        }
+        if let Some(ref qm) = quoted
+            && is_unmasked(&qm.id, &qm.status)
+        {
+            ids.insert(qm.id.clone());
+        }
+        for r in replies.iter().take(POLICY.thread_replies) {
+            if is_unmasked(&r.id, &r.status) {
+                ids.insert(r.id.clone());
+            }
+        }
+        Ok::<_, steve_store::StoreError>(ids)
+    })?;
     let driver = find_forward_expand_driver(ch, scope);
     let mut expand_budget = MAX_FORWARD_EXPANDS_PER_PAGE;
-    let root_fwd = render_content_extras(
-        root.content_json.as_deref(),
-        None,
-        root.external_id.as_deref(),
-        driver.as_ref(),
-        &mut expand_budget,
-    )
-    .await;
+    let root_fwd = if unmasked_ids.contains(&root.id) {
+        render_content_extras(
+            root.content_json.as_deref(),
+            None,
+            root.external_id.as_deref(),
+            driver.as_ref(),
+            &mut expand_budget,
+        )
+        .await
+    } else {
+        String::new()
+    };
     let quoted_fwd = match &quoted {
-        Some(qm) => {
+        Some(qm) if unmasked_ids.contains(&qm.id) => {
             render_content_extras(
                 qm.content_json.as_deref(),
                 None,
@@ -1025,20 +1078,24 @@ async fn thread(ch: &Channels, scope: &Scope, args: &Value) -> ChannelResult<Str
             )
             .await
         }
-        None => String::new(),
+        _ => String::new(),
     };
     let mut reply_fwds = Vec::new();
     for r in replies.iter().take(POLICY.thread_replies) {
-        reply_fwds.push(
-            render_content_extras(
-                r.content_json.as_deref(),
-                None,
-                r.external_id.as_deref(),
-                driver.as_ref(),
-                &mut expand_budget,
-            )
-            .await,
-        );
+        if unmasked_ids.contains(&r.id) {
+            reply_fwds.push(
+                render_content_extras(
+                    r.content_json.as_deref(),
+                    None,
+                    r.external_id.as_deref(),
+                    driver.as_ref(),
+                    &mut expand_budget,
+                )
+                .await,
+            );
+        } else {
+            reply_fwds.push(String::new());
+        }
     }
 
     ch.store().read(|db| -> ChannelResult<String> {
@@ -1140,4 +1197,30 @@ async fn media(ch: &Channels, scope: &Scope, args: &Value) -> ChannelResult<Answ
         text,
         images: piece.images,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_remote_before_ms;
+
+    #[test]
+    fn remote_before_cursor_is_clamped_to_now_and_server_ceiling() {
+        let now_ms = 1_000_000;
+        assert_eq!(
+            clamp_remote_before_ms(now_ms, Some(900_000), Some(9_999_999), false),
+            900_000
+        );
+        assert_eq!(
+            clamp_remote_before_ms(now_ms, None, Some(9_999_999), false),
+            now_ms
+        );
+        assert_eq!(
+            clamp_remote_before_ms(now_ms, Some(900_000), Some(9_999_999), true),
+            now_ms
+        );
+        assert_eq!(
+            clamp_remote_before_ms(now_ms, Some(900_000), Some(850_000), false),
+            850_000
+        );
+    }
 }

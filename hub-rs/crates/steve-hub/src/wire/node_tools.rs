@@ -281,8 +281,13 @@ pub trait Service: Send + Sync {
     /// Re-authorizes reading a cached ledger result for a research tool whose live grant can be
     /// revoked mid-run (`steve_calendar_*`, registry/connector tools, `steve_im_read`, or any tool
     /// when a space flips to `SpaceOnly`).
-    async fn authorize_cached_research(&self, run: &ThreadTask, name: &str) -> bool {
-        let _ = run;
+    async fn authorize_cached_research(
+        &self,
+        run: &ThreadTask,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> bool {
+        let _ = (run, args);
         !(steve_calendar::tools::handles(name)
             || matches!(
                 name,
@@ -337,8 +342,13 @@ impl Service for ToolService {
     ) -> Result<String, String> {
         super::research_mcp::call_tool(&self.extra, run, name, args).await
     }
-    async fn authorize_cached_research(&self, run: &ThreadTask, name: &str) -> bool {
-        super::research_mcp::authorize_cached_tool(&self.extra, run, name).await
+    async fn authorize_cached_research(
+        &self,
+        run: &ThreadTask,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> bool {
+        super::research_mcp::authorize_cached_tool(&self.extra, run, name, args).await
     }
     async fn dispatch_catalog(&self) -> Vec<ToolDescriptor> {
         super::research_mcp::dispatch_descriptors()
@@ -419,16 +429,29 @@ impl NodeTools {
         let (store, node, exec) = (self.store.clone(), self.node.clone(), exec.clone());
         blocking(move || caller(&store, &node, &exec, active)).await
     }
-    async fn authorize_cached_row(&self, current: &Caller, name: &str) -> ApiResult<()> {
+    async fn authorize_cached_row(
+        &self,
+        current: &Caller,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> ApiResult<()> {
         if let Caller::Research(run) = current
-            && !self.service()?.authorize_cached_research(run, name).await
+            && !self
+                .service()?
+                .authorize_cached_research(run, name, args)
+                .await
         {
             return Err(denied());
         }
         Ok(())
     }
     /// What the ledger holds for `key`, for an execution authorized historically.
-    async fn saved(&self, key: &ToolKey, digest: Option<Digest>) -> ApiResult<Option<ToolResult>> {
+    async fn saved(
+        &self,
+        key: &ToolKey,
+        digest: Option<Digest>,
+        args: Option<&serde_json::Value>,
+    ) -> ApiResult<Option<ToolResult>> {
         let (store, node, ledger) = (self.store.clone(), self.node.clone(), self.ledger.clone());
         let (exec, encoded) = (key.execution.clone(), Self::key(key)?);
         let found = blocking(move || {
@@ -446,7 +469,7 @@ impl NodeTools {
         let Some((current, row)) = found else {
             return Ok(None);
         };
-        self.authorize_cached_row(&current, &row.name).await?;
+        self.authorize_cached_row(&current, &row.name, args).await?;
         Ok(Some(row.result))
     }
 }
@@ -480,7 +503,10 @@ impl HubTools for NodeTools {
     async fn call(&self, q: ToolCall) -> ApiResult<ToolResult> {
         let key = q.key();
         let digest = q.args_digest()?;
-        if let Some(r) = self.saved(&key, Some(digest.clone())).await? {
+        if let Some(r) = self
+            .saved(&key, Some(digest.clone()), Some(&q.args))
+            .await?
+        {
             return Ok(r);
         }
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
@@ -518,6 +544,7 @@ impl HubTools for NodeTools {
         let encoded = Self::key(&key)?;
         let operation = OperationId::new(derived_id("tool", &encoded)).map_err(internal)?;
         let status_key = encoded.clone();
+        let fenced_digest = digest.clone();
         let fenced = {
             let (ledger, encoded, operation) =
                 (self.ledger.clone(), encoded.clone(), operation.clone());
@@ -548,7 +575,7 @@ impl HubTools for NodeTools {
         if let Some(r) = fenced {
             if q.name == super::diagnostics::TOOL || matches!(session, Caller::Research(_)) {
                 return self
-                    .saved(&key, None)
+                    .saved(&key, Some(fenced_digest), Some(&q.args))
                     .await?
                     .ok_or_else(|| Error::new(Code::Invalid, "cached receipt disappeared"));
             }
@@ -683,7 +710,7 @@ impl HubTools for NodeTools {
         }
     }
     async fn call_status(&self, key: ToolKey) -> ApiResult<ToolResult> {
-        self.saved(&key, None)
+        self.saved(&key, None, None)
             .await?
             .ok_or_else(|| Error::new(Code::Invalid, "unknown ToolKey"))
     }
@@ -704,7 +731,7 @@ impl HubTools for NodeTools {
             Ok((current, row))
         })
         .await?;
-        self.authorize_cached_row(&current, &row.name).await?;
+        self.authorize_cached_row(&current, &row.name, None).await?;
         blocking(move || {
             ledger.cancel(&encoded, steve_store::now())?;
             Ok(())
@@ -2490,6 +2517,362 @@ pub(crate) mod tests {
             tools.cancel_call(cross_call.key()).await.unwrap_err().code,
             Code::Forbidden
         );
+        w.domain.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn research_dm_cached_toolkey_rechecks_owner_only_on_member_join() {
+        use steve_channel_api::ExternalBoundary;
+        use steve_store::channel_spaces::{members, registration, v2 as space_v2};
+        use steve_store::jobs::{JobKind, NewJob, NewJobAttempt, StartJob};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().to_path_buf();
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:9".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+            ("STEVE_NO_RESUME", "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| vars.get(k).cloned();
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let w = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            ))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = Store::open(cfg.db_path(), steve_store::FnPublisher(|_| {})).unwrap();
+        let home = cfg.data_dir.join("test-sf1-dm-downgrade");
+        let _host = fixture_on(dir, store.clone(), vec![]).await;
+        let tools = NodeTools::open(store.clone(), NodeId::new("local").unwrap(), &home).unwrap();
+        tools.install(w.tool_service.clone()).unwrap();
+
+        let now = steve_store::now();
+        let me_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let (conn_id, me_party_id, sp) = store
+            .write(|tx| -> steve_store::Result<(String, String, String)> {
+                let me_party = tx
+                    .contacts()
+                    .me(steve_store::WS, &me_id)?
+                    .expect("owner party");
+                let acc = steve_store::Accounts(tx).insert(
+                    steve_store::WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws_user".into(),
+                        party_id: me_party.id.clone(),
+                        kind: "personal".into(),
+                        handle: "realm-sf1:id:owner".into(),
+                        handle_display: "realm-sf1:id:owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let conn_id = steve_store::uid("con");
+                steve_store::Connections(tx).insert(&steve_store::ConnRow {
+                    id: conn_id.clone(),
+                    workspace_id: steve_store::WS.into(),
+                    account_id: acc.id.clone(),
+                    adapter: "ext_ws".into(),
+                    auth: "credential".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                    disabled_caps: Vec::new(),
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({"channel_messaging": true}),
+                    last_sync: None,
+                    created_by: me_id.clone(),
+                    revision: 1,
+                    created: now,
+                    updated: now,
+                })?;
+                registration::create(
+                    tx,
+                    &registration::Space {
+                        ws: steve_store::WS,
+                        system: "ext_ws",
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: "oc_sf1_priv_dm",
+                        name: "Owner DM",
+                        member_count: 1,
+                        bot_count: Some(0),
+                        membership_verified_conn: Some(&conn_id),
+                        has_external: false,
+                        disclosure: "internal",
+                        muted: false,
+                        platform: Some("feishu"),
+                        now,
+                    },
+                )?;
+                let sp = steve_store::channel_spaces::rows::by_chat(
+                    tx,
+                    steve_store::WS,
+                    "oc_sf1_priv_dm",
+                )?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .unwrap()
+                .id;
+                members::add(tx, steve_store::WS, &sp, &acc.id, "member", now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(1),
+                        human_member_count: Some(1),
+                        bot_member_count: Some(0),
+                        verified_conn: Some(&conn_id),
+                    },
+                    now,
+                )?;
+                Ok((conn_id, me_party.id, sp))
+            })
+            .unwrap();
+
+        let conv = format!("chan:{sp}");
+        let origin = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "/a 查我的秘钥和机器人",
+                None,
+                &json!({
+                    "chan": {
+                        "message": "cm_sf1_dm",
+                        "space": sp,
+                        "connection": conn_id,
+                        "mode": "self",
+                        "party": me_party_id,
+                        "act": "reply",
+                        "command": true,
+                        "owner_only": true,
+                        "start": true
+                    }
+                }),
+                &conv,
+            )
+            .unwrap();
+        let exec_research = store
+            .write(|tx| -> steve_store::Result<ExecutionRef> {
+                let _ = steve_store::thread::enqueue_revision(
+                    tx,
+                    &steve_store::NewRevisionTask {
+                        ws: steve_store::WS,
+                        space: &conv,
+                        origin_message_id: &origin,
+                        user_id: Some(&me_id),
+                        project_id: None,
+                        conv_json: None,
+                        to_item: None,
+                        to_reply_to: None,
+                        files_json: None,
+                        mentions_json: None,
+                        reply_to_message_id: None,
+                        forced_kind: Some("research"),
+                        route_json: None,
+                        offer_json: None,
+                        prev_receipt_id: None,
+                        read_task_intent_key: None,
+                    },
+                )?;
+                let claimed = steve_store::thread::claim_head(
+                    tx,
+                    steve_store::WS,
+                    &conv,
+                    "lease_sf1_dm",
+                    now,
+                )?
+                .expect("claimed research");
+                let job_id = JobId::new("job_sf1_dm").unwrap();
+                let attempt_id = AttemptId::new("att_sf1_dm").unwrap();
+                let exec = ExecutionRef::Job {
+                    job: job_id.clone(),
+                    attempt: attempt_id.clone(),
+                };
+                let spec = JobSpec {
+                    job: job_id.clone(),
+                    run: RunSpec {
+                        attempt: attempt_id.clone(),
+                        choice: HarnessChoice {
+                            harness: "claude-code".into(),
+                            model: None,
+                            effort: None,
+                        },
+                        directory: RunDirectory::Scratch,
+                        prompt: vec![steve_node_api::Part::Text {
+                            text: "查秘钥和机器人".into(),
+                        }],
+                        policy: ExecutionPolicy {
+                            revision: Revision::new("research").unwrap(),
+                            permissions: PermissionMode::Plan,
+                            sandbox: SandboxRequirement::None,
+                            readable: vec![],
+                            network: NetworkScope::Unrestricted,
+                            tools: GrantId::new(RESEARCH_GRANT).unwrap(),
+                        },
+                        limits: Limits {
+                            deadline: Timestamp(now + 60_000),
+                            offline_until: Timestamp(now + 60_000),
+                            max_output_bytes: 1 << 20,
+                            max_tokens: None,
+                            max_cost: None,
+                        },
+                        continuation: None,
+                    },
+                    work: JobWork::Research(ResearchJob {
+                        cwd: None,
+                        readable: vec![],
+                        budget: ResearchBudget {
+                            max_turns: None,
+                            max_tools: None,
+                            idle_ms: 30_000,
+                        },
+                        steve_tools: true,
+                        earlier: vec![],
+                    }),
+                };
+                steve_store::node_jobs::create_job_in(
+                    tx,
+                    &NewJob {
+                        id: job_id.as_str(),
+                        kind: JobKind::Research,
+                        purpose: "research",
+                        workspace: steve_store::WS,
+                        node: "local",
+                        thread_run: Some(&claimed.id),
+                    },
+                    &NewJobAttempt {
+                        id: attempt_id.as_str(),
+                        ordinal: 0,
+                        model: "m1",
+                        operation: "op_sf1_dm",
+                        execution: &serde_json::to_value(&exec).unwrap(),
+                        spec: &serde_json::to_value(&spec).unwrap(),
+                        digest: "dig_sf1_dm",
+                    },
+                    &StartJob {
+                        request: &json!({}),
+                        digest: "dig_sf1_dm",
+                    },
+                    now,
+                )?;
+                Ok(exec)
+            })
+            .unwrap();
+
+        let cat_on = tools.catalog(exec_research.clone()).await.unwrap();
+        let secret_call = ToolCall {
+            id: CallId::new("sf1_secret").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_tool_call".into(),
+            args: json!({"name": "steve_secret_list", "arguments": {}}),
+            deadline: Timestamp(now + 60_000),
+        };
+        let bots_call = ToolCall {
+            id: CallId::new("sf1_bots").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_bots_list".into(),
+            args: json!({}),
+            deadline: Timestamp(now + 60_000),
+        };
+        let kb_call = ToolCall {
+            id: CallId::new("sf1_kb").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_knowledge_search".into(),
+            args: json!({"query": "test"}),
+            deadline: Timestamp(now + 60_000),
+        };
+        for c in [&secret_call, &bots_call, &kb_call] {
+            let res = tools.call(c.clone()).await.unwrap();
+            assert!(
+                matches!(res, ToolResult::Completed { .. }),
+                "expected Completed for {} before downgrade, got {res:?}",
+                c.name
+            );
+        }
+
+        // Mid-run, a third external member joins: Tier C remains ON (`FullReadOnly`), so `space_only`
+        // stays false, but `owner_only` flips `true -> false`. Cached owner-only ToolKeys MUST fail
+        // with `Code::Forbidden` on replay, status, and cancel.
+        store
+            .write(|tx| {
+                registration::describe(tx, &sp, "", 3, Some(0), true, None, now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::HasExternal,
+                        members_complete: true,
+                        member_count: Some(3),
+                        human_member_count: Some(3),
+                        bot_member_count: Some(0),
+                        verified_conn: None,
+                    },
+                    now,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+
+        for c in [&secret_call, &bots_call, &kb_call] {
+            assert_eq!(
+                tools.call(c.clone()).await.unwrap_err().code,
+                Code::Forbidden,
+                "SF-1 replay must forbid {} after owner_only drops",
+                c.name
+            );
+            assert_eq!(
+                tools.call_status(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "SF-1 status must forbid {} after owner_only drops",
+                c.name
+            );
+            assert_eq!(
+                tools.cancel_call(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "SF-1 cancel must forbid {} after owner_only drops",
+                c.name
+            );
+        }
         w.domain.shutdown().await;
     }
 }

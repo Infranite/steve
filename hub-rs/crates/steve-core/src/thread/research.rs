@@ -1428,9 +1428,16 @@ impl Core {
             format!("{context}\n\n{named}")
         };
         let models = self.models().for_purpose(ws, "research");
-        let resume = self
-            .resume_for(ws, space, mid)?
-            .filter(|res| res.harness.eq(&models.harness));
+        // Channel spaces (`chan:*`) track outbound disclosure per turn on `meta.chan_tool_uses`
+        // and may change audience membership or Tier C policy between turns; never resume or
+        // persist a harness session across channel turns.
+        let allow_resume = space == super::MAIN;
+        let resume = if allow_resume {
+            self.resume_for(ws, space, mid)?
+                .filter(|res| res.harness.eq(&models.harness))
+        } else {
+            None
+        };
         let earlier = self.earlier_files(ws, space, mid, files, resume.as_ref())?;
         let full = own && asked_by_owner(db, task.user_id.as_deref());
         let req = ResearchRequest {
@@ -1651,6 +1658,7 @@ impl Core {
             meta["research_result"] = json!(raw);
         }
 
+        let keep_session = allow_resume.then_some(out.session.as_deref()).flatten();
         let committed = self.commit_inline_reply(
             task,
             lease,
@@ -1660,8 +1668,8 @@ impl Core {
             meta.clone(),
             &info,
             out.model.as_deref(),
-            out.session.as_ref().map(|_| harness.as_str()),
-            out.session.as_deref(),
+            keep_session.map(|_| harness.as_str()),
+            keep_session,
             tools,
             out.turns,
             first,

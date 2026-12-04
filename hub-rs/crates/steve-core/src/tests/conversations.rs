@@ -1119,3 +1119,72 @@ async fn skip_workspace_context_omits_hub_chat_context_for_space_only_research()
         seen[1].context
     );
 }
+
+#[tokio::test]
+async fn must_2_non_owner_channel_space_does_not_reuse_or_persist_resume_session() {
+    use crate::testkit::{FakeResearch, Step};
+
+    let k = Kit::new();
+    let host = Arc::new(Host::default());
+    assert!(k.core.set_conv_host(host));
+    let res = FakeResearch::new(vec![Step::Text("第一轮结论")]);
+    assert!(k.core.set_researcher(res.clone()));
+    router(
+        &k,
+        Arc::new(Mutex::new(vec![])),
+        |_| json!({"kind": "answer", "confidence": 0.95}),
+    );
+
+    let conv = Conv {
+        space: SPACE.into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: true,
+        hands_on: true,
+    };
+    let _m1 = turn(&k, "总结一下这个群里最近1000条消息", conv.clone());
+    let _ = settle(&k, SPACE, 2).await;
+
+    let receipt = k
+        .db()
+        .store()
+        .read(|rd| steve_store::thread::last_resumable_receipt(rd, WS, SPACE))
+        .unwrap();
+    assert!(
+        receipt.is_none(),
+        "MUST-2: non-owner channel space must not persist resumable harness session: {receipt:?}"
+    );
+
+    *res.script.lock().unwrap() = vec![Step::Text("第二轮结论")];
+    let m2 = turn(&k, "总结一下昨天的群聊", conv);
+    let _ = settle(&k, SPACE, 4).await;
+
+    // Main conversation still supports resume_for follow-ups.
+    *res.script.lock().unwrap() = vec![Step::Text("主线第一轮")];
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({"kind": "research", "confidence": 0.95}).to_string())
+        } else {
+            Ok(r#"{"thought":"想","answer":"ok","offers":null}"#.into())
+        }
+    });
+    let _q1 = k.core.say(WS, "主线分析系统架构", &[]).unwrap();
+    let _ = settle(&k, crate::thread::MAIN, 2).await;
+    *res.script.lock().unwrap() = vec![Step::Text("主线第二轮")];
+    let q2 = k.core.say(WS, "继续分析检索模块", &[]).unwrap();
+    let _ = settle(&k, crate::thread::MAIN, 4).await;
+
+    let seen = res.seen.lock().unwrap();
+    let m2_req = seen.iter().find(|r| r.mid == m2).expect("m2 research req");
+    assert!(
+        m2_req.resume.is_none(),
+        "MUST-2: follow-up in non-owner channel space must never resume previous harness session: {:?}",
+        m2_req.resume
+    );
+    let q2_req = seen.iter().find(|r| r.mid == q2).expect("q2 main req");
+    assert!(
+        q2_req.resume.is_some(),
+        "MAIN space follow-up must still resume within window"
+    );
+}

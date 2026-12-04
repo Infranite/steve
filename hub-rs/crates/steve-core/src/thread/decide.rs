@@ -205,7 +205,7 @@ static WORKSPACE_LOOKUP_VERB: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WORKSPACE_LOOKUP_NOUN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(飞书|lark|文档|云文档|wiki|知识库|云盘|多维表格|任务|审批|邮件|邮箱|纪要|逐字稿|会议记录|联系人|通讯录|群消息|聊天记录|谁负责|\b(docs?|wiki|drive|tasks?|approvals?|mail|minutes|contacts?|messages?)\b|\bST-\d+|\b(PR|CI)\b)",
+        r"(?i)(文档|云文档|wiki|知识库|云盘|多维表格|任务|审批|邮件|邮箱|纪要|逐字稿|会议记录|联系人|通讯录|群消息|聊天记录|谁负责|\b(docs?|wiki|drive|tasks?|approvals?|mail|minutes|contacts?|messages?)\b|\bST-\d+|\b(PR|CI)\b)",
     )
     .expect("valid regex")
 });
@@ -671,6 +671,7 @@ mod tests {
         for q in [
             "总结一下这个群里最近1000条消息",
             "回顾今天群里聊了什么",
+            "查下文档里的发布方案",
             "查下飞书文档里的发布方案",
             "看看我今天下午的日程安排",
         ] {
@@ -679,7 +680,14 @@ mod tests {
                 "expected research lookup match for {q:?}"
             );
         }
-        for q in ["今天天气怎么样？", "你好", "谢谢", "收到"] {
+        for q in [
+            "今天天气怎么样？",
+            "你好",
+            "谢谢",
+            "收到",
+            "查下飞书",
+            "check lark",
+        ] {
             assert!(
                 !super::needs_command_context_lookup(q),
                 "expected plain chat for {q:?}"

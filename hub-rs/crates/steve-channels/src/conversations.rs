@@ -391,9 +391,10 @@ const MAX_SPACE_TOOL_KNOWLEDGE_ENTRY_CHARS: usize = 4_000;
 const MAX_SPACE_TOOL_KNOWLEDGE_TOTAL_CHARS: usize = 24_000;
 const MAX_SPACE_TOOL_KNOWLEDGE_ENTRIES: usize = 32;
 const MAX_TOOL_AUDIT_ENTRIES: usize = 128;
+const PRIVATE_TOOL_OMITTED_SENTINEL: &str = "[tool output omitted after disclosure-audit budget]";
 
 /// What an owner `/a` research turn is told in Tier B / Tier C (`FullReadOnly`).
-pub const CONV_REGISTRY_TOOLS_NOTE: &str = "当前回答还开放了只读的跨源工具与飞书/插件连接器只读能力：\
+pub const CONV_REGISTRY_TOOLS_NOTE: &str = "当前回答还开放了只读的跨源工具与已接入连接器只读能力：\
 可用 steve_im_read 读取你有权访问的其他会话消息；用 steve_tools_search 搜索（并配合 steve_tool_call 调用）\
 只读的 Steve 工具和连接器只读操作（搜索消息/会话、文档、Wiki、云盘、任务、会议、纪要、审批、邮件、通讯录、事项与汇报等）。";
 
@@ -502,13 +503,21 @@ struct TurnToolUses {
     private_entries: usize,
     space_entries: usize,
     truncated_count: usize,
+    private_truncated: bool,
 }
 
-fn bound_tool_chars(s: &str, max_chars: usize) -> String {
+fn bound_tool_chars(s: &str, max_chars: usize) -> (String, bool) {
     match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => format!("{}…", &s[..idx]),
-        None => s.to_string(),
+        Some((idx, _)) => (format!("{}…", &s[..idx]), true),
+        None => (s.to_string(), false),
     }
+}
+
+/// Atomic live authorization snapshot for a research run answering a channel turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchToolAuth {
+    pub cmd_scope: Option<CommandToolScope>,
+    pub space_only: bool,
 }
 
 /// Live read-only calendar authorization for a research run answering an owner's `/a` command turn.
@@ -1491,30 +1500,80 @@ impl Channels {
                 e => e.to_string().into(),
             })?;
         let ms = t0.elapsed().as_millis() as i64;
-        if opts.research.is_some()
-            && let Ok(Some(meta)) = self
+        if opts.research.is_some() {
+            let now = self.now();
+            let turn_owner_only = self
+                .store()
+                .read(|db| -> ChannelResult<bool> {
+                    let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(
+                        db,
+                        ws,
+                        &plan.space_id,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    owner_only(db, ws, &space, &plan.connection_id, now)
+                })
+                .unwrap_or(false);
+            let mut force_approval = false;
+            match self
                 .store()
                 .read(|db| steve_store::channel_message_repo::records::message_meta(db, ws, origin))
-            && let Some(raw_uses) = meta.get(CHAN_TOOL_USES)
-            && let Ok(uses) = serde_json::from_value::<TurnToolUses>(raw_uses.clone())
-        {
-            for rec in uses.knowledge {
-                r.generation.hits.push(steve_knowledge::Hit {
-                    n: 0,
-                    obj_type: TOOL_RESULT_SOURCE_TYPE.to_string(),
-                    obj_id: rec.id,
-                    seq: 0,
-                    title: rec.tool,
-                    heading: String::new(),
-                    text: rec.text,
-                    label: rec.source_label,
-                    source_kind: rec.source,
-                    level: rec.level,
-                    visibility: rec.visibility,
-                    score: 0.0,
-                    href: String::new(),
-                    about: Vec::new(),
-                });
+            {
+                Ok(Some(meta)) => {
+                    if let Some(raw_uses) = meta.get(CHAN_TOOL_USES) {
+                        match serde_json::from_value::<TurnToolUses>(raw_uses.clone()) {
+                            Ok(uses) => {
+                                if uses.private_truncated {
+                                    force_approval = true;
+                                }
+                                for rec in uses.knowledge {
+                                    r.generation.hits.push(steve_knowledge::Hit {
+                                        n: 0,
+                                        obj_type: TOOL_RESULT_SOURCE_TYPE.to_string(),
+                                        obj_id: rec.id,
+                                        seq: 0,
+                                        title: rec.tool,
+                                        heading: String::new(),
+                                        text: rec.text,
+                                        label: rec.source_label,
+                                        source_kind: rec.source,
+                                        level: rec.level,
+                                        visibility: rec.visibility,
+                                        score: 0.0,
+                                        href: String::new(),
+                                        about: Vec::new(),
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    origin,
+                                    "failed to deserialize {CHAN_TOOL_USES} during research reply disclosure: {e}"
+                                );
+                                force_approval = true;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        origin,
+                        "missing origin message meta during research reply disclosure"
+                    );
+                    force_approval = true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        origin,
+                        "failed to read origin message meta during research reply disclosure: {e}"
+                    );
+                    force_approval = true;
+                }
+            }
+            if force_approval && !turn_owner_only {
+                r.generation.needs_approval = true;
             }
         }
         let text = match r.generation.outcome {
@@ -1567,18 +1626,30 @@ impl Channels {
         knowledge: Option<NewToolKnowledge>,
     ) -> ChannelResult<()> {
         use steve_store::channel_message_repo::records;
+        let has_private_knowledge = knowledge.as_ref().is_some_and(|k| {
+            !matches!(k.visibility, steve_store::base::Visibility::Space(_))
+                && !k.text.trim().is_empty()
+        });
         self.store().write(|w| -> ChannelResult<()> {
             let Some(meta) = records::message_meta(w, ws, origin)? else {
+                if has_private_knowledge {
+                    return Err(steve_modules::ApiError::not_found("origin message"));
+                }
                 return Ok(());
             };
-            let mut state = meta
-                .get(CHAN_TOOL_USES)
-                .and_then(|v| serde_json::from_value::<TurnToolUses>(v.clone()).ok())
-                .filter(|s| s.run_id == run_id)
-                .unwrap_or_else(|| TurnToolUses {
-                    run_id: run_id.to_string(),
-                    ..Default::default()
-                });
+            let existing = match meta.get(CHAN_TOOL_USES) {
+                Some(v) => Some(serde_json::from_value::<TurnToolUses>(v.clone()).map_err(
+                    |e| steve_modules::ApiError::Internal(format!("corrupt {CHAN_TOOL_USES}: {e}")),
+                )?),
+                None => None,
+            };
+            let mut state =
+                existing
+                    .filter(|s| s.run_id == run_id)
+                    .unwrap_or_else(|| TurnToolUses {
+                        run_id: run_id.to_string(),
+                        ..Default::default()
+                    });
             if state.audit.len() < MAX_TOOL_AUDIT_ENTRIES {
                 state.audit.push(audit);
             }
@@ -1591,7 +1662,10 @@ impl Channels {
                             MAX_SPACE_TOOL_KNOWLEDGE_TOTAL_CHARS.saturating_sub(state.space_chars);
                         if state.space_entries < MAX_SPACE_TOOL_KNOWLEDGE_ENTRIES && remaining > 0 {
                             let cap = remaining.min(MAX_SPACE_TOOL_KNOWLEDGE_ENTRY_CHARS);
-                            let bounded = bound_tool_chars(trimmed, cap);
+                            let (bounded, was_cut) = bound_tool_chars(trimmed, cap);
+                            if was_cut {
+                                state.truncated_count += 1;
+                            }
                             state.space_chars += bounded.chars().count();
                             state.space_entries += 1;
                             let id = format!("{run_id}:{}", state.knowledge.len() + 1);
@@ -1614,7 +1688,11 @@ impl Channels {
                             && remaining > 0
                         {
                             let cap = remaining.min(MAX_PRIVATE_TOOL_KNOWLEDGE_ENTRY_CHARS);
-                            let bounded = bound_tool_chars(trimmed, cap);
+                            let (bounded, was_cut) = bound_tool_chars(trimmed, cap);
+                            if was_cut {
+                                state.truncated_count += 1;
+                                state.private_truncated = true;
+                            }
                             state.private_chars += bounded.chars().count();
                             state.private_entries += 1;
                             let id = format!("{run_id}:{}", state.knowledge.len() + 1);
@@ -1629,9 +1707,9 @@ impl Channels {
                             });
                         } else {
                             state.truncated_count += 1;
+                            state.private_truncated = true;
                             if !state.knowledge.iter().any(|existing| {
-                                existing.text
-                                    == "[tool output omitted after disclosure-audit budget]"
+                                existing.text == PRIVATE_TOOL_OMITTED_SENTINEL
                                     && existing.visibility == k.visibility
                             }) {
                                 let id = format!("{run_id}:{}", state.knowledge.len() + 1);
@@ -1642,8 +1720,7 @@ impl Channels {
                                     source_label: k.source_label,
                                     level: k.level,
                                     visibility: k.visibility,
-                                    text: "[tool output omitted after disclosure-audit budget]"
-                                        .to_string(),
+                                    text: PRIVATE_TOOL_OMITTED_SENTINEL.to_string(),
                                 });
                             }
                         }
@@ -1679,10 +1756,98 @@ impl Channels {
         Ok(state.audit)
     }
 
+    fn eval_command_tool_scope(
+        r: &mut impl steve_store::Read,
+        conns: &steve_modules::accounts::connections::Connections,
+        ws: &str,
+        space: &spaces::SpaceRow,
+        chan: &Value,
+        now: i64,
+        allow_tier_c: bool,
+    ) -> ChannelResult<Option<CommandToolScope>> {
+        if chan["command"] != json!(true)
+            || chan["mode"] != json!("self")
+            || chan["start"] != json!(true)
+        {
+            return Ok(None);
+        }
+        if space.status != "active" {
+            return Ok(None);
+        }
+        let Some(conn_id) = chan["connection"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(party_id) = chan["party"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if !steve_store::channel_spaces::is_active_connection(r, &space.id, conn_id)? {
+            return Ok(None);
+        }
+        let set = spaces::settings(r, &space.id)?;
+        let level = steve_store::base::Level::parse(&set.disclosure)
+            .unwrap_or(steve_store::base::Level::Reasoning);
+        if set.attention == spaces::Attention::Blocked || level == steve_store::base::Level::Never {
+            return Ok(None);
+        }
+        let boundary = space_boundary(r, Some(space))?;
+        if !sender_is_owner(r, ws, Some(party_id))? {
+            return Ok(None);
+        }
+        let Some(sender_user) = steve_store::parties::linked_user(r, ws, party_id)? else {
+            return Ok(None);
+        };
+        if sender_user.is_empty() {
+            return Ok(None);
+        }
+        let Some(conn_row) = steve_store::Connections(r).get(conn_id)? else {
+            return Ok(None);
+        };
+        if conn_row.workspace_id != ws || !matches!(conn_row.status.as_str(), "ok" | "error") {
+            return Ok(None);
+        }
+        let Ok(conn_owner) = crate::compose::owner_user(r, ws, conn_id) else {
+            return Ok(None);
+        };
+        if conn_owner != sender_user {
+            return Ok(None);
+        }
+        let (conn_account, _) = bindings::connection_account(r, ws, conn_id)?;
+        let eval =
+            crate::disclosure::evaluate_space_audience(r, space, &conn_account, &conn_owner, now)?;
+        let cmd_boundary = match eval.scope {
+            crate::disclosure::AudienceScope::Private => CommandBoundary::Private,
+            crate::disclosure::AudienceScope::Workspace => CommandBoundary::Internal,
+            crate::disclosure::AudienceScope::SpaceOnly if boundary.confirmed_external => {
+                CommandBoundary::External
+            }
+            crate::disclosure::AudienceScope::SpaceOnly => CommandBoundary::Unknown,
+        };
+        let is_owner_only = eval.scope == crate::disclosure::AudienceScope::Private;
+        let tier = if !cmd_boundary.is_external_or_unknown() || allow_tier_c {
+            CommandToolTier::FullReadOnly
+        } else {
+            CommandToolTier::SpaceOnly
+        };
+        let has_cal_read = conns.has_cap(&conn_row, CAL_READ_CAP);
+        Ok(Some(CommandToolScope {
+            tier,
+            boundary: cmd_boundary,
+            space_disclosure: level,
+            ws: ws.to_string(),
+            space_id: space.id.clone(),
+            connection_id: conn_id.to_string(),
+            user_id: sender_user,
+            owner_only: is_owner_only,
+            has_cal_read,
+            external_or_unknown: cmd_boundary.is_external_or_unknown(),
+        }))
+    }
+
     /// Authorizes tiered `/a` command research tools for turn `origin`, re-checking live
-    /// workspace, unified audience boundary ([`crate::disclosure::evaluate_space_audience`]),
-    /// attention/disclosure readability, owner sender identity, owning connection state, `cal.read`
-    /// capability, and the workspace-wide Tier C switch.
+    /// workspace, active space status, unified audience boundary
+    /// ([`crate::disclosure::evaluate_space_audience`]), attention/disclosure readability, owner
+    /// sender identity, owning connection state, `cal.read` capability, and the workspace-wide
+    /// Tier C switch.
     pub fn conv_command_tool_scope(
         &self,
         ws: &str,
@@ -1697,19 +1862,6 @@ impl Channels {
         let Some(space_id) = space_of_conv(&m.space) else {
             return Ok(None);
         };
-        let chan = &m.meta["chan"];
-        if chan["command"] != json!(true)
-            || chan["mode"] != json!("self")
-            || chan["start"] != json!(true)
-        {
-            return Ok(None);
-        }
-        let Some(conn_id) = chan["connection"].as_str().filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let Some(party_id) = chan["party"].as_str().filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
         let now = self.now();
         let allow_tier_c = self.allow_external_command_cross_source_tools();
         self.store()
@@ -1719,121 +1871,151 @@ impl Channels {
                 else {
                     return Ok(None);
                 };
-                if !steve_store::channel_spaces::is_active_connection(r, &space.id, conn_id)? {
-                    return Ok(None);
-                }
-                let set = spaces::settings(r, &space.id)?;
-                let level = steve_store::base::Level::parse(&set.disclosure)
-                    .unwrap_or(steve_store::base::Level::Reasoning);
-                if set.attention == spaces::Attention::Blocked
-                    || level == steve_store::base::Level::Never
-                {
-                    return Ok(None);
-                }
-                let boundary = space_boundary(r, Some(&space))?;
-                if !sender_is_owner(r, ws, Some(party_id))? {
-                    return Ok(None);
-                }
-                let Some(sender_user) = steve_store::parties::linked_user(r, ws, party_id)? else {
-                    return Ok(None);
-                };
-                if sender_user.is_empty() {
-                    return Ok(None);
-                }
-                let Some(conn_row) = steve_store::Connections(r).get(conn_id)? else {
-                    return Ok(None);
-                };
-                if conn_row.workspace_id != ws
-                    || !matches!(conn_row.status.as_str(), "ok" | "error")
-                {
-                    return Ok(None);
-                }
-                let Ok(conn_owner) = crate::compose::owner_user(r, ws, conn_id) else {
-                    return Ok(None);
-                };
-                if conn_owner != sender_user {
-                    return Ok(None);
-                }
-                let (conn_account, _) = bindings::connection_account(r, ws, conn_id)?;
-                let eval = crate::disclosure::evaluate_space_audience(
+                Self::eval_command_tool_scope(
                     r,
+                    self.connections(),
+                    ws,
                     &space,
-                    &conn_account,
-                    &conn_owner,
+                    &m.meta["chan"],
                     now,
-                )?;
-                let cmd_boundary = match eval.scope {
-                    crate::disclosure::AudienceScope::Private => CommandBoundary::Private,
-                    crate::disclosure::AudienceScope::Workspace => CommandBoundary::Internal,
-                    crate::disclosure::AudienceScope::SpaceOnly if boundary.confirmed_external => {
-                        CommandBoundary::External
-                    }
-                    crate::disclosure::AudienceScope::SpaceOnly => CommandBoundary::Unknown,
-                };
-                let is_owner_only = eval.scope == crate::disclosure::AudienceScope::Private;
-                let tier = if !cmd_boundary.is_external_or_unknown() || allow_tier_c {
-                    CommandToolTier::FullReadOnly
-                } else {
-                    CommandToolTier::SpaceOnly
-                };
-                let has_cal_read = self.connections().has_cap(&conn_row, CAL_READ_CAP);
-                Ok(Some(CommandToolScope {
-                    tier,
-                    boundary: cmd_boundary,
-                    space_disclosure: level,
-                    ws: ws.to_string(),
-                    space_id: space.id,
-                    connection_id: conn_id.to_string(),
-                    user_id: sender_user,
-                    owner_only: is_owner_only,
-                    has_cal_read,
-                    external_or_unknown: cmd_boundary.is_external_or_unknown(),
-                }))
+                    allow_tier_c,
+                )
             })
+    }
+
+    /// Computes `(cmd_scope, space_only)` in one atomic read snapshot for a research run.
+    /// Rejects `/a` scopes whose `run_user_id` mismatches `scope.user_id` and fails closed to
+    /// `space_only = true` whenever a channel space/origin is missing, inactive, or mismatched.
+    pub fn conv_research_tool_auth(
+        &self,
+        ws: &str,
+        run_space: &str,
+        origin: &str,
+        run_user_id: Option<&str>,
+    ) -> ChannelResult<ResearchToolAuth> {
+        let run_is_channel = space_of_conv(run_space).is_some();
+        let Some(m) = self.store().messages().get(origin)? else {
+            return Ok(ResearchToolAuth {
+                cmd_scope: None,
+                space_only: run_is_channel,
+            });
+        };
+        if m.workspace_id != ws {
+            return Ok(ResearchToolAuth {
+                cmd_scope: None,
+                space_only: run_is_channel,
+            });
+        }
+        let msg_space_id = space_of_conv(&m.space);
+        if m.space != run_space && (run_is_channel || msg_space_id.is_some()) {
+            return Ok(ResearchToolAuth {
+                cmd_scope: None,
+                space_only: true,
+            });
+        }
+        let Some(space_id) = msg_space_id else {
+            return Ok(ResearchToolAuth {
+                cmd_scope: None,
+                space_only: run_is_channel,
+            });
+        };
+        let chan = &m.meta["chan"];
+        let is_owner_cmd = chan["command"] == json!(true)
+            && chan["mode"] == json!("self")
+            && chan["start"] == json!(true);
+        let now = self.now();
+        let allow_tier_c = self.allow_external_command_cross_source_tools();
+        self.store().read(|r| -> ChannelResult<ResearchToolAuth> {
+            let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id)?
+            else {
+                return Ok(ResearchToolAuth {
+                    cmd_scope: None,
+                    space_only: true,
+                });
+            };
+            if space.status != "active" {
+                return Ok(ResearchToolAuth {
+                    cmd_scope: None,
+                    space_only: true,
+                });
+            }
+            if is_owner_cmd {
+                let raw_scope = Self::eval_command_tool_scope(
+                    r,
+                    self.connections(),
+                    ws,
+                    &space,
+                    chan,
+                    now,
+                    allow_tier_c,
+                )?;
+                let matched = raw_scope.filter(|s| run_user_id == Some(s.user_id.as_str()));
+                let space_only = !matched
+                    .as_ref()
+                    .is_some_and(|s| s.tier == CommandToolTier::FullReadOnly);
+                Ok(ResearchToolAuth {
+                    cmd_scope: matched,
+                    space_only,
+                })
+            } else {
+                let boundary = space_boundary(r, Some(&space))?;
+                Ok(ResearchToolAuth {
+                    cmd_scope: None,
+                    space_only: boundary.external_or_unknown,
+                })
+            }
+        })
     }
 
     /// Returns `true` when research answering channel turn `origin` must stay strictly scoped to
     /// that single space's own chat read tools (`steve_im_history`, `steve_im_thread`,
     /// `steve_im_media`) with zero workspace memory/project/cross-source tool exposure. Fail-closed
-    /// when a channel space vanishes or has an external/unverified boundary unless Tier B (verified
-    /// internal or private DM) or Tier C switch authorization holds live.
+    /// when origin/workspace/space is missing, inactive, or has an external/unverified boundary
+    /// unless Tier B (verified internal or private DM) or Tier C switch authorization holds live.
     pub fn conv_is_space_only_research(&self, ws: &str, origin: &str) -> ChannelResult<bool> {
         let Some(m) = self.store().messages().get(origin)? else {
-            return Ok(false);
+            return Ok(true);
         };
         if m.workspace_id != ws {
-            return Ok(false);
+            return Ok(true);
         }
         let Some(space_id) = space_of_conv(&m.space) else {
             return Ok(false);
         };
-        let boundary = self
-            .store()
-            .read(|r| -> ChannelResult<Option<SpaceBoundary>> {
-                let Some(space) =
-                    steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id)?
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(space_boundary(r, Some(&space))?))
-            })?;
-        let Some(boundary) = boundary else {
-            return Ok(true);
-        };
         let chan = &m.meta["chan"];
-        if chan["command"] == json!(true)
+        let is_owner_cmd = chan["command"] == json!(true)
             && chan["mode"] == json!("self")
-            && chan["start"] == json!(true)
-        {
-            return Ok(!matches!(
-                self.conv_command_tool_scope(ws, origin)?,
-                Some(CommandToolScope {
-                    tier: CommandToolTier::FullReadOnly,
-                    ..
-                })
-            ));
-        }
-        Ok(boundary.external_or_unknown)
+            && chan["start"] == json!(true);
+        let now = self.now();
+        let allow_tier_c = self.allow_external_command_cross_source_tools();
+        self.store().read(|r| -> ChannelResult<bool> {
+            let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id)?
+            else {
+                return Ok(true);
+            };
+            if space.status != "active" {
+                return Ok(true);
+            }
+            if is_owner_cmd {
+                let scope = Self::eval_command_tool_scope(
+                    r,
+                    self.connections(),
+                    ws,
+                    &space,
+                    chan,
+                    now,
+                    allow_tier_c,
+                )?;
+                return Ok(!matches!(
+                    scope,
+                    Some(CommandToolScope {
+                        tier: CommandToolTier::FullReadOnly,
+                        ..
+                    })
+                ));
+            }
+            Ok(space_boundary(r, Some(&space))?.external_or_unknown)
+        })
     }
 
     /// Returns `true` when ambient workspace context (`self.chat_context`, which is not tracked in

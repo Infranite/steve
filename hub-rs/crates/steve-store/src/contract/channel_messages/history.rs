@@ -233,7 +233,7 @@ pub fn page_before(
     q.from_as("chan_messages", "m")
         .columns([("m", "id"), ("m", "external_id")])
         .expr(Expr::cust(
-            "(SELECT x.source_id FROM chan_message_seen x JOIN spaces s ON s.id = m.space_id WHERE x.message_id = m.id ORDER BY (x.connection_id = s.connection_id) DESC LIMIT 1)",
+            "(SELECT x.source_id FROM chan_message_seen x JOIN spaces s ON s.id = m.space_id WHERE x.message_id = m.id ORDER BY (x.connection_id = s.connection_id) DESC, x.connection_id ASC LIMIT 1)",
         ))
         .column(("m", "created"))
         .expr(name)

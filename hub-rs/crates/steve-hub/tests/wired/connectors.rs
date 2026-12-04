@@ -2967,3 +2967,414 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
         .channels
         .set_allow_external_command_cross_source_tools(true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn must_1_is_space_only_enforces_user_id_mismatch_and_missing_origin_with_tier_c_on() {
+    use steve_channel_api::ExternalBoundary;
+    use steve_channels::conversations::conv_space;
+    use steve_store::channel_spaces::{registration, v2 as space_v2};
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_plugin_id("must1_ext");
+    fake.set_realm("realm_must1_ext");
+    let server = WsChannelServer::start(TOKEN, fake).await.unwrap();
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (me_id, me_party) = owner(&e).await;
+    let peer_user = steve_store::Store::open(&e.db, steve_store::NoPublisher)
+        .unwrap()
+        .users()
+        .create("peer_must1", "Peer", None, "member")
+        .unwrap();
+
+    let (st, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{created}");
+    let conn_id = created["id"].as_str().unwrap().to_string();
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let now = steve_store::now();
+    let seed_ext_space_task =
+        |ext_chat: &str, missing_origin: bool, uid: Option<&str>, tok: &str| {
+            let sp = store
+                .write(|w| -> steve_store::Result<String> {
+                    registration::create(
+                        w,
+                        &registration::Space {
+                            ws: "default",
+                            system: "ext_ws",
+                            connection: &conn_id,
+                            kind: "group",
+                            external: ext_chat,
+                            name: "MUST-1 Ext Group",
+                            member_count: 3,
+                            bot_count: Some(0),
+                            membership_verified_conn: Some(&conn_id),
+                            has_external: true,
+                            disclosure: "public",
+                            muted: false,
+                            platform: Some("feishu"),
+                            now,
+                        },
+                    )?;
+                    let sp = steve_store::channel_spaces::rows::by_chat(w, "default", ext_chat)?
+                        .into_iter()
+                        .find(|s| s.connection_id == conn_id)
+                        .unwrap()
+                        .id;
+                    space_v2::update_meta(
+                        w,
+                        "default",
+                        &sp,
+                        &space_v2::SpaceV2MetaUpdate {
+                            avatar_asset_id: None,
+                            native_url: None,
+                            external_boundary: ExternalBoundary::HasExternal,
+                            members_complete: true,
+                            member_count: Some(3),
+                            human_member_count: Some(3),
+                            bot_member_count: Some(0),
+                            verified_conn: None,
+                        },
+                        now,
+                    )?;
+                    Ok(sp)
+                })
+                .unwrap();
+
+            let conv = conv_space(&sp);
+            let origin_id = if missing_origin {
+                format!("msg_nonexistent_{tok}")
+            } else {
+                store
+                    .messages()
+                    .add(
+                        "default",
+                        "me",
+                        "/a 查外部群上下文",
+                        None,
+                        &json!({
+                            "chan": {
+                                "message": format!("cm_{tok}"),
+                                "space": sp,
+                                "connection": conn_id,
+                                "mode": "self",
+                                "system": "ext_ws",
+                                "kind": "group",
+                                "sender": "Owner",
+                                "party": me_party,
+                                "act": "reply",
+                                "command": true,
+                                "owner_only": false,
+                                "start": true,
+                            }
+                        }),
+                        &conv,
+                    )
+                    .unwrap()
+            };
+            store
+                .write(|w| {
+                    let _ = steve_store::thread::enqueue_revision(
+                        w,
+                        &steve_store::NewRevisionTask {
+                            ws: "default",
+                            space: &conv,
+                            origin_message_id: &origin_id,
+                            user_id: uid,
+                            project_id: None,
+                            conv_json: None,
+                            to_item: None,
+                            to_reply_to: None,
+                            files_json: None,
+                            mentions_json: None,
+                            reply_to_message_id: None,
+                            forced_kind: Some("research"),
+                            route_json: None,
+                            offer_json: None,
+                            prev_receipt_id: None,
+                            read_task_intent_key: None,
+                        },
+                    )?;
+                    let lease = steve_store::uid("lease");
+                    let claimed =
+                        steve_store::thread::claim_head(w, "default", &conv, &lease, now)?
+                            .expect("claimed research task");
+                    steve_store::thread::set_task_token(
+                        w,
+                        &claimed.id,
+                        &lease,
+                        claimed.generation,
+                        Some(&steve_store::sha(tok)),
+                    )?;
+                    Ok::<_, steve_store::StoreError>(())
+                })
+                .unwrap();
+        };
+
+    seed_ext_space_task("oc_must1_owner", false, Some(&me_id), "tok-must1-owner");
+    seed_ext_space_task("oc_must1_none", false, None, "tok-must1-none-user");
+    seed_ext_space_task(
+        "oc_must1_other",
+        false,
+        Some(&peer_user),
+        "tok-must1-other-user",
+    );
+    seed_ext_space_task(
+        "oc_must1_missing",
+        true,
+        Some(&me_id),
+        "tok-must1-missing-origin",
+    );
+
+    let list_names = |v: Value| -> Vec<String> {
+        v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    // Sanity check: matching owner user_id with Tier C ON still sees workspace builtins & registry.
+    let owner_tools = list_names(
+        rpc(
+            &e,
+            "tok-must1-owner",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await,
+    );
+    assert!(
+        owner_tools.iter().any(|n| n == "steve_knowledge_search"),
+        "{owner_tools:?}"
+    );
+    assert!(
+        owner_tools.iter().any(|n| n == "steve_tools_search"),
+        "{owner_tools:?}"
+    );
+
+    // MUST-1: None user_id, mismatched user_id, and missing origin in a `chan:` space MUST fail closed
+    // to space_only (excluding all default workspace builtins and cross-source tools).
+    for (tok, expect_im) in [
+        ("tok-must1-none-user", true),
+        ("tok-must1-other-user", true),
+        ("tok-must1-missing-origin", false),
+    ] {
+        let names = list_names(
+            rpc(
+                &e,
+                tok,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            )
+            .await,
+        );
+        if expect_im {
+            assert!(
+                names.iter().any(|n| n == "steve_im_history"),
+                "{tok}: {names:?}"
+            );
+        } else {
+            assert!(
+                names.is_empty(),
+                "{tok}: expected empty tools, got {names:?}"
+            );
+        }
+        for forbidden in [
+            "steve_knowledge_search",
+            "steve_knowledge_read",
+            "steve_items_search",
+            "steve_item_read",
+            "steve_debug",
+            "steve_sessions_list",
+            "steve_bots_list",
+            "steve_nodes_list",
+            "steve_tools_search",
+            "steve_tool_call",
+            "steve_im_read",
+            "steve_calendar_agenda",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "MUST-1 leaked {forbidden} to {tok}: {names:?}"
+            );
+        }
+        for (tool, args) in [
+            ("steve_knowledge_search", json!({"query": "secret"})),
+            ("steve_items_search", json!({"query": "test"})),
+            ("steve_debug", json!({})),
+        ] {
+            let denied = rpc(
+                &e,
+                tok,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
+            )
+            .await;
+            assert_eq!(
+                denied["result"]["isError"], true,
+                "MUST-1 must refuse direct call to {tool} for {tok}: {denied}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn must_3_external_tool_audit_persist_failure_refuses_returning_unaudited_output() {
+    use steve_channel_api::ExternalBoundary;
+    use steve_channels::conversations::conv_space;
+    use steve_store::channel_message_repo::records::{self, Content};
+    use steve_store::channel_spaces::{registration, v2 as space_v2};
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_plugin_id("must3_ext");
+    fake.set_realm("realm_must3_ext");
+    let server = WsChannelServer::start(TOKEN, fake).await.unwrap();
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (me_id, me_party) = owner(&e).await;
+
+    let (st, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{created}");
+    let conn_id = created["id"].as_str().unwrap().to_string();
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let now = steve_store::now();
+    let ext_sp = store
+        .write(|w| -> steve_store::Result<String> {
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: "default",
+                    system: "ext_ws",
+                    connection: &conn_id,
+                    kind: "group",
+                    external: "oc_must3_ext_grp",
+                    name: "MUST-3 Ext Group",
+                    member_count: 3,
+                    bot_count: Some(0),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: true,
+                    disclosure: "public",
+                    muted: false,
+                    platform: Some("feishu"),
+                    now,
+                },
+            )?;
+            let sp = steve_store::channel_spaces::rows::by_chat(w, "default", "oc_must3_ext_grp")?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .unwrap()
+                .id;
+            space_v2::update_meta(
+                w,
+                "default",
+                &sp,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::HasExternal,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(3),
+                    bot_member_count: Some(0),
+                    verified_conn: None,
+                },
+                now,
+            )?;
+            Ok(sp)
+        })
+        .unwrap();
+
+    let conv = conv_space(&ext_sp);
+    let origin_id = store
+        .messages()
+        .add(
+            "default",
+            "me",
+            "/a 查外部群知识",
+            None,
+            &json!({
+                "chan": {
+                    "message": "cm_must3_corrupt",
+                    "space": ext_sp,
+                    "connection": conn_id,
+                    "mode": "self",
+                    "system": "ext_ws",
+                    "kind": "group",
+                    "sender": "Owner",
+                    "party": me_party,
+                    "act": "reply",
+                    "command": true,
+                    "owner_only": false,
+                    "start": true,
+                }
+            }),
+            &conv,
+        )
+        .unwrap();
+    store
+        .write(|w| {
+            // Corrupt `meta.chan_tool_uses` on origin so persisting private tool audit MUST fail closed.
+            records::set_channel_content(
+                w,
+                "default",
+                &origin_id,
+                Content::ToolUses(&json!({"run_id": 123, "knowledge": "corrupt_non_array"})),
+            )?;
+            let _ = steve_store::thread::enqueue_revision(
+                w,
+                &steve_store::NewRevisionTask {
+                    ws: "default",
+                    space: &conv,
+                    origin_message_id: &origin_id,
+                    user_id: Some(&me_id),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    files_json: None,
+                    mentions_json: None,
+                    reply_to_message_id: None,
+                    forced_kind: Some("research"),
+                    route_json: None,
+                    offer_json: None,
+                    prev_receipt_id: None,
+                    read_task_intent_key: None,
+                },
+            )?;
+            let lease = steve_store::uid("lease");
+            let claimed = steve_store::thread::claim_head(w, "default", &conv, &lease, now)?
+                .expect("claimed research task");
+            steve_store::thread::set_task_token(
+                w,
+                &claimed.id,
+                &lease,
+                claimed.generation,
+                Some(&steve_store::sha("tok-must3-corrupt")),
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let call_res = rpc(
+        &e,
+        "tok-must3-corrupt",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "steve_knowledge_search", "arguments": {"query": "secret"}}}),
+    )
+    .await;
+    assert_eq!(
+        call_res["result"]["isError"], true,
+        "MUST-3 must fail closed instead of returning unaudited private tool output: {call_res}"
+    );
+}
