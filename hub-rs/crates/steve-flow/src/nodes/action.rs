@@ -731,7 +731,7 @@ fn ci_failure_proposal(
                     .iter()
                     .all(|c| c.conclusion.as_deref() == Some("timed_out"))
             {
-                CiFailureCategory::Timeout
+                CiFailureCategory::Infrastructure
             } else if failed
                 .iter()
                 .any(|c| c.conclusion.as_deref() == Some("failure"))
@@ -746,7 +746,6 @@ fn ci_failure_proposal(
         .and_then(|v| serde_json::from_value::<CiSuggestedAction>(v.clone()).ok())
         .unwrap_or(match category {
             CiFailureCategory::Infrastructure => CiSuggestedAction::RerunFailedJobs,
-            CiFailureCategory::Timeout => CiSuggestedAction::Investigate,
             CiFailureCategory::CodeFailure | CiFailureCategory::Unknown => {
                 CiSuggestedAction::FixCode
             }

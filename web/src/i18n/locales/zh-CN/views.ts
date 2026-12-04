@@ -22,7 +22,6 @@ export default {
     ciFailureCategory: {
       code_failure: "代码或测试失败",
       infrastructure: "基础设施故障",
-      timeout: "执行超时",
       unknown: "未知原因（按真实失败处理）",
     },
     ciSuggestedAction: {

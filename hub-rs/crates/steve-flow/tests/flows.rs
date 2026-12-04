@@ -1580,7 +1580,7 @@ async fn ci_failure_proposal_is_structured_and_keeps_fences_model_only() {
     let parsed: serde_json::Value = serde_json::from_str(pr_draft).expect("pretty JSON detail");
     assert_eq!(parsed["repo"], "acme/widget");
 
-    // 2) Branch CI failure with timed_out conclusion -> Timeout + Investigate.
+    // 2) Branch CI failure with timed_out conclusion -> Infrastructure + RerunFailedJobs.
     let br_req = find_unique("acme/widget · release/1.0 检查失败：macos-build");
     assert!(br_req.propose);
     assert!(br_req.goal.contains(UNTRUSTED_OPEN));
@@ -1599,8 +1599,8 @@ async fn ci_failure_proposal_is_structured_and_keeps_fences_model_only() {
                 conclusion: Some("timed_out".into()),
                 url: Some("https://github.com/acme/widget/runs/100".into()),
             }],
-            category: CiFailureCategory::Timeout,
-            suggested_action: CiSuggestedAction::Investigate,
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
             configured_goal: None,
         })
     );
