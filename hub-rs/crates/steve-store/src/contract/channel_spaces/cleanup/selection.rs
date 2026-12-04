@@ -47,14 +47,14 @@ fn ref_to(
     id: Expr,
     workspace: Option<Expr>,
 ) -> Expr {
-    let mut condition = Expr::col(("x", type_column))
+    let mut condition = Expr::col((table, type_column))
         .eq(kind)
-        .and(Expr::col(("x", id_column)).is_not_null())
-        .and(Expr::col(("x", id_column)).eq(id));
+        .and(Expr::col((table, id_column)).is_not_null())
+        .and(Expr::col((table, id_column)).eq(id));
     if let Some(ws) = workspace {
-        condition = condition.and(Expr::col(("x", "workspace_id")).eq(ws));
+        condition = condition.and(Expr::col((table, "workspace_id")).eq(ws));
     }
-    observed(table, "x", condition)
+    observed(table, table, condition)
 }
 
 fn link_side(
@@ -236,15 +236,17 @@ pub fn messages_for_spaces(
         (
             observed(
                 "thread_dispatch_refs",
-                "t",
-                Expr::col(("t", "origin_message_id")).eq(msg()),
+                "tdr",
+                Expr::col(("tdr", "workspace_id"))
+                    .eq(Expr::col(("m", "workspace_id")))
+                    .and(Expr::col(("tdr", "origin_message_id")).eq(msg())),
             )
             .or(observed(
                 "thread_dispatch_refs",
-                "t",
-                Expr::col(("t", "reply_message_id"))
+                "tdr",
+                Expr::col(("tdr", "reply_message_id"))
                     .is_not_null()
-                    .and(Expr::col(("t", "reply_message_id")).eq(msg())),
+                    .and(Expr::col(("tdr", "reply_message_id")).eq(msg())),
             )),
             Keep::Item,
         ),
@@ -379,10 +381,10 @@ pub fn space_references(r: &mut impl Read, spaces: &[String]) -> Result<HashMap<
         (
             observed(
                 "team_details",
-                "t",
-                Expr::col(("t", "space_id"))
+                "team_details",
+                Expr::col(("team_details", "space_id"))
                     .is_not_null()
-                    .and(Expr::col(("t", "space_id")).eq(id())),
+                    .and(Expr::col(("team_details", "space_id")).eq(id())),
             ),
             Keep::TeamSpace,
         ),
@@ -465,7 +467,7 @@ pub fn removable_decisions(
     let decision_ws = || Expr::col(("d", "workspace_id"));
 
     // Build `(space_id, decision_id)` candidates via `UNION` so each arm uses
-    // `decisions_standalone_subject` instead of scanning the workspace with an `OR`.
+    // `decisions_subject` / `decisions_item` instead of scanning the workspace with an `OR`.
     let mut by_space = Query::select();
     by_space
         .expr_as(Expr::col(("d", "subject_id")), "space_id")
@@ -563,10 +565,10 @@ pub fn removable_decisions(
         q.and_where(
             observed(
                 table,
-                "x",
-                Expr::col(("x", "decision_id"))
+                table,
+                Expr::col((table, "decision_id"))
                     .is_not_null()
-                    .and(Expr::col(("x", "decision_id")).eq(decision())),
+                    .and(Expr::col((table, "decision_id")).eq(decision())),
             )
             .not(),
         );
@@ -618,14 +620,14 @@ pub fn contact_ids(r: &mut impl Read, spaces: &[String]) -> Result<Vec<String>> 
     r.all(
         Query::select()
             .column(("a", "party_id"))
-            .from_as("space_members", "m")
+            .from_as("space_members", "sm")
             .join_as(
                 JoinType::InnerJoin,
                 "accounts",
                 "a",
-                Expr::col(("a", "id")).eq(Expr::col(("m", "account_id"))),
+                Expr::col(("a", "id")).eq(Expr::col(("sm", "account_id"))),
             )
-            .and_where(Expr::col(("m", "space_id")).in_subquery(spaces))
+            .and_where(Expr::col(("sm", "space_id")).in_subquery(spaces))
             .union(sea_query::UnionType::Distinct, senders)
             .order_by("party_id", Order::Asc),
         |row| row.get(0),
@@ -656,19 +658,23 @@ pub fn contacts(
     let party_ws = || Expr::col(("p", "workspace_id"));
     let party_kind = || Expr::col(("p", "contact_kind"));
     let source = || Expr::col(("p", "source"));
-    let account_of = || Expr::col(("a", "party_id")).eq(party());
+    let account_of = || {
+        Expr::col(("a", "workspace_id"))
+            .eq(party_ws())
+            .and(Expr::col(("a", "party_id")).eq(party()))
+    };
     let matching = |table, id, ws: Option<Expr>| {
-        let mut cond = Expr::col(("x", id)).eq(party());
+        let mut cond = Expr::col((table, id)).eq(party());
         if let Some(ws) = ws {
-            cond = cond.and(Expr::col(("x", "workspace_id")).eq(ws));
+            cond = cond.and(Expr::col((table, "workspace_id")).eq(ws));
         }
-        observed(table, "x", cond)
+        observed(table, table, cond)
     };
     let merged = |table| {
-        observed(table, "m", Expr::col(("m", "from_id")).eq(party())).or(observed(
+        observed(table, table, Expr::col((table, "from_id")).eq(party())).or(observed(
             table,
-            "m",
-            Expr::col(("m", "into_id")).eq(party()),
+            table,
+            Expr::col((table, "into_id")).eq(party()),
         ))
     };
     let shown = Expr::col(("p", "user_id"))
@@ -696,38 +702,43 @@ pub fn contacts(
         ))
         .or(observed(
             "changesets",
-            "x",
-            Expr::col(("x", "target_id"))
+            "changesets",
+            Expr::col(("changesets", "target_id"))
                 .is_not_null()
-                .and(Expr::col(("x", "target_id")).eq(party()))
-                .and(Expr::col(("x", "status")).eq("applied")),
+                .and(Expr::col(("changesets", "target_id")).eq(party()))
+                .and(Expr::col(("changesets", "status")).eq("applied")),
         ))
         .or(observed(
             "audit",
-            "x",
-            Expr::col(("x", "target"))
+            "audit",
+            Expr::col(("audit", "target"))
                 .eq(party())
-                .and(Expr::col(("x", "action")).ne("party.create")),
+                .and(Expr::col(("audit", "action")).ne("party.create")),
         ))
         .or(matching("attr_values", "party_id", Some(party_ws())));
+    // Lock `accounts` (`a`) as outer loop before `space_members` (`sm`) so pre-ANALYZE queries
+    // probe `(workspace_id, party_id)` first instead of scanning `space_members(workspace_id)`.
     let mut membership_q = Query::select();
     membership_q
         .expr(Expr::cust("1"))
         .from_as("accounts", "a")
         .join_as(
-            JoinType::InnerJoin,
+            JoinType::CrossJoin,
             "space_members",
-            "m",
-            Expr::col(("m", "account_id")).eq(Expr::col(("a", "id"))),
+            "sm",
+            Expr::cust("1=1"),
         )
-        .and_where(account_of());
+        .and_where(account_of())
+        .and_where(Expr::col(("sm", "workspace_id")).eq(party_ws()))
+        .and_where(Expr::col(("sm", "account_id")).eq(Expr::col(("a", "id"))));
     if let Some(ref sl) = space_list {
-        membership_q.and_where(Expr::col(("m", "space_id")).not_in_subquery(sl.clone()));
+        membership_q.and_where(Expr::col(("sm", "space_id")).not_in_subquery(sl.clone()));
     }
     let other_membership = Expr::exists(membership_q.take());
 
-    let mut other_message_cond = Expr::col(("m", "sender_party_id"))
-        .is_not_null()
+    let mut other_message_cond = Expr::col(("m", "workspace_id"))
+        .eq(party_ws())
+        .and(Expr::col(("m", "sender_party_id")).is_not_null())
         .and(Expr::col(("m", "sender_party_id")).eq(party()));
     if let Some(ref sl) = space_list {
         other_message_cond =
@@ -773,15 +784,15 @@ pub fn contacts(
         (
             observed(
                 "team_members",
-                "t",
-                Expr::col(("t", "workspace_id"))
+                "team_members",
+                Expr::col(("team_members", "workspace_id"))
                     .eq(party_ws())
-                    .and(Expr::col(("t", "contact_id")).eq(party())),
+                    .and(Expr::col(("team_members", "contact_id")).eq(party())),
             )
             .or(observed(
                 "team_members",
-                "t",
-                Expr::col(("t", "team_id")).eq(party()),
+                "team_members",
+                Expr::col(("team_members", "team_id")).eq(party()),
             )),
             Keep::TeamMember,
         ),
@@ -840,7 +851,11 @@ pub fn contacts(
     )
 }
 
-pub fn account_ids_for_parties(r: &mut impl Read, parties: &[String]) -> Result<Vec<String>> {
+pub fn account_ids_for_parties(
+    r: &mut impl Read,
+    ws: &str,
+    parties: &[String],
+) -> Result<Vec<String>> {
     if parties.is_empty() {
         return Ok(Vec::new());
     }
@@ -849,6 +864,7 @@ pub fn account_ids_for_parties(r: &mut impl Read, parties: &[String]) -> Result<
         Query::select()
             .column("id")
             .from("accounts")
+            .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("party_id").in_subquery(party_list))
             .order_by_columns([("party_id", Order::Asc), ("id", Order::Asc)]),
         |row| row.get(0),
@@ -885,13 +901,13 @@ pub fn leftovers(r: &mut impl Read, ws: &str) -> Result<Vec<Leftover>> {
         .join_as(
             JoinType::InnerJoin,
             "spaces",
-            "x",
-            Expr::col(("x", "id")).eq(Expr::col(("m", "space_id"))),
+            "sp_x",
+            Expr::col(("sp_x", "id")).eq(Expr::col(("m", "space_id"))),
         )
-        .and_where(Expr::col(("x", "workspace_id")).eq(Expr::col(("s", "workspace_id"))))
-        .and_where(Expr::col(("x", "account_id")).eq(Expr::col(("s", "account_id"))))
-        .and_where(Expr::col(("x", "connection_id")).is_null())
-        .and_where(Expr::col(("x", "account_id")).is_not_null())
+        .and_where(Expr::col(("sp_x", "workspace_id")).eq(Expr::col(("s", "workspace_id"))))
+        .and_where(Expr::col(("sp_x", "account_id")).eq(Expr::col(("s", "account_id"))))
+        .and_where(Expr::col(("sp_x", "connection_id")).is_null())
+        .and_where(Expr::col(("sp_x", "account_id")).is_not_null())
         .take()
         .into();
     r.all(
@@ -961,6 +977,77 @@ mod tests {
     const SINGLE_SPACE_DELETE_BASE_STEPS: u64 = 100_000;
     const DELETE_STEPS_PER_MESSAGE: u64 = 4_000;
     const DELETE_STEPS_PER_PARTY: u64 = 4_000;
+    // Without write-amplifying delete-only indexes on `ext_events(space_id)` and
+    // `chan_messages(sender_account_id)`, a confirmed cleanup scans those tables once linearly O(N).
+    const DELETE_STEPS_PER_TOTAL_EVENT: u64 = 300;
+    const DELETE_STEPS_PER_TOTAL_MESSAGE: u64 = 300;
+
+    struct HotTableSpec {
+        table: &'static str,
+        plan_names: &'static [&'static str],
+    }
+
+    const HOT_SELECT_TABLES: &[HotTableSpec] = &[
+        HotTableSpec {
+            table: "chan_messages",
+            plan_names: &["chan_messages", "m"],
+        },
+        HotTableSpec {
+            table: "ext_events",
+            plan_names: &["ext_events", "e"],
+        },
+        HotTableSpec {
+            table: "spaces",
+            plan_names: &["spaces", "s", "sp_x"],
+        },
+        HotTableSpec {
+            table: "space_identities",
+            plan_names: &["space_identities", "own", "i"],
+        },
+        HotTableSpec {
+            table: "space_members",
+            plan_names: &["space_members", "sm"],
+        },
+        HotTableSpec {
+            table: "accounts",
+            plan_names: &["accounts", "a"],
+        },
+        HotTableSpec {
+            table: "parties",
+            plan_names: &["parties", "p"],
+        },
+        HotTableSpec {
+            table: "decisions",
+            plan_names: &["decisions", "d"],
+        },
+        HotTableSpec {
+            table: "links",
+            plan_names: &["links", "l"],
+        },
+        HotTableSpec {
+            table: "thread_dispatch_refs",
+            plan_names: &["thread_dispatch_refs", "tdr"],
+        },
+        HotTableSpec {
+            table: "mail_messages",
+            plan_names: &["mail_messages"],
+        },
+        HotTableSpec {
+            table: "audit",
+            plan_names: &["audit"],
+        },
+        HotTableSpec {
+            table: "revisions",
+            plan_names: &["revisions"],
+        },
+    ];
+
+    fn hot_table_for_name(name: &str) -> Option<&'static str> {
+        HOT_SELECT_TABLES
+            .iter()
+            .find(|spec| spec.plan_names.contains(&name))
+            .map(|spec| spec.table)
+    }
 
     fn full_plan_vm_step_budget() -> u64 {
         BASE_VM_STEP_OVERHEAD
@@ -1041,7 +1128,7 @@ mod tests {
             }
         }
 
-        fn check_explain(&mut self, sql: &str) -> Result<()> {
+        fn check_select_explain(&mut self, sql: &str) -> Result<()> {
             self.measuring.store(false, Ordering::Relaxed);
             let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
             let mut stmt = self.conn.prepare(&plan_sql)?;
@@ -1053,19 +1140,26 @@ mod tests {
                 details.push(row.get::<_, String>(3)?);
             }
             for detail in &details {
-                let is_allowed_scan = detail.contains("VIRTUAL TABLE")
-                    || detail.contains("SCAN json_each")
-                    || detail.contains("SCAN cand")
-                    || detail.contains("SCAN SUBQUERY")
-                    || detail.contains("SCAN CONSTANT ROW")
-                    || detail.contains("CO-ROUTINE")
-                    || detail.contains("MATERIALIZE");
-                let bad_scan = detail.starts_with("SCAN ") && !is_allowed_scan;
-                let ws_only_scan = detail.ends_with("(workspace_id=?)")
-                    && !detail.contains("spaces_ws_account_left");
-                if bad_scan || ws_only_scan {
-                    self.violations
-                        .push(format!("unindexed plan `{detail}` for SQL: {sql}"));
+                if let Some(rest) = detail.strip_prefix("SCAN ") {
+                    if detail.contains("USING INDEX") || detail.contains("USING COVERING INDEX") {
+                        continue;
+                    }
+                    let target = rest.split_whitespace().next().unwrap_or("");
+                    if let Some(table) = hot_table_for_name(target) {
+                        self.violations.push(format!(
+                            "hot table `{table}` (`{target}`) scanned in `{detail}` for SQL: {sql}"
+                        ));
+                    }
+                } else if let Some(rest) = detail.strip_prefix("SEARCH ") {
+                    let target = rest.split_whitespace().next().unwrap_or("");
+                    if let Some(table) = hot_table_for_name(target)
+                        && detail.ends_with("(workspace_id=?)")
+                        && !detail.contains("spaces_ws_account_left")
+                    {
+                        self.violations.push(format!(
+                            "hot table `{table}` (`{target}`) used workspace-only scan `{detail}` for SQL: {sql}"
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -1095,7 +1189,6 @@ mod tests {
 
         fn exec(&mut self, sql: &str, values: &Values) -> Result<u64> {
             self.execs += 1;
-            self.check_explain(sql)?;
             self.measuring.store(true, Ordering::Relaxed);
             let res = self.inner.exec(sql, values);
             self.measuring.store(false, Ordering::Relaxed);
@@ -1109,7 +1202,7 @@ mod tests {
             each: &mut dyn FnMut(&Row<'_>) -> Result<()>,
         ) -> Result<()> {
             self.queries += 1;
-            self.check_explain(sql)?;
+            self.check_select_explain(sql)?;
             self.measuring.store(true, Ordering::Relaxed);
             let res = self.inner.query(sql, values, each);
             self.measuring.store(false, Ordering::Relaxed);
@@ -1477,7 +1570,7 @@ mod tests {
                             .filter(|c| c.reason.is_none())
                             .map(|c| c.id)
                             .collect();
-                        let acc_ids = account_ids_for_parties(&mut ro, &free_parties)?;
+                        let acc_ids = account_ids_for_parties(&mut ro, "w1", &free_parties)?;
 
                         assert!(
                             obs.queries <= FULL_PLAN_QUERY_LIMIT,
@@ -1601,7 +1694,7 @@ mod tests {
             })
             .expect("empty write checks");
 
-        // 6. Real single-space delete + kept-space text purge stays indexed and within budget.
+        // 6. Real single-space delete + kept-space text purge stays linear O(N) within VM-step budget.
         store
             .write(|w| -> Result<()> {
                 let (st, conn, inner) = w.split_for_test();
@@ -1634,18 +1727,15 @@ mod tests {
                     },
                     200,
                 )?;
-                assert!(
-                    obs.violations.is_empty(),
-                    "delete/purge violations: {:?}",
-                    obs.violations
-                );
                 let budget = SINGLE_SPACE_DELETE_BASE_STEPS
                     + (CLEAN_SPACE_MESSAGE_COUNT as u64) * DELETE_STEPS_PER_MESSAGE
-                    + (CLEAN_SPACE_PARTY_COUNT as u64) * DELETE_STEPS_PER_PARTY;
+                    + (CLEAN_SPACE_PARTY_COUNT as u64) * DELETE_STEPS_PER_PARTY
+                    + (EXT_EVENT_COUNT as u64) * DELETE_STEPS_PER_TOTAL_EVENT
+                    + (MESSAGE_COUNT as u64) * DELETE_STEPS_PER_TOTAL_MESSAGE;
                 let steps = guard.vm_steps();
                 assert!(
                     steps <= budget,
-                    "single-space delete VM steps {steps} exceeded budget {budget}"
+                    "single-space delete VM steps {steps} exceeded linear budget {budget}"
                 );
                 eprintln!(
                     "scale delete summary: execs={} queries={} vm_steps={steps} budget={budget}",

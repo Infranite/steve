@@ -204,7 +204,7 @@ async fn leftovers_route(
     Ok(Json(
         ch.blocking(move |ch| {
             let v = ch.modules().viewer(&who)?;
-            Ok(ch.store().read(|r| leftovers(r, &v))?)
+            ch.store().read(|r| leftovers(r, &v))
         })
         .await?,
     ))
@@ -460,7 +460,7 @@ fn plan(r: &mut impl Read, v: &Viewer, t: &Target, level: Level) -> ChannelResul
                 }
             }
             if !p.contacts.is_empty() {
-                p.accounts = selection::account_ids_for_parties(r, &p.contacts)?;
+                p.accounts = selection::account_ids_for_parties(r, &v.ws, &p.contacts)?;
             }
         }
     }
@@ -530,8 +530,8 @@ pub async fn run(
             // taking an expensive pre-destructive DB backup.
             let pre = ch.store().read(|r| plan(r, &v, &t, level))?;
             check_decisions(&expected, &pre.decisions)?;
-            if pre.is_empty() {
-                if let Some(s) = ch.store().write(|tx| -> ApiResult<Option<Summary>> {
+            if pre.is_empty()
+                && let Some(s) = ch.store().write(|tx| -> ApiResult<Option<Summary>> {
                     let p = plan(tx, &v, &t, level)?;
                     check_decisions(&expected, &p.decisions)?;
                     if !p.is_empty() {
@@ -540,16 +540,16 @@ pub async fn run(
                     let s = p.summary(level, &t.name);
                     record_cleanup_audit(tx, &v, &t, level, &s, None)?;
                     Ok(Some(s))
-                })? {
-                    tracing::info!(
-                        level = ?level,
-                        spaces = s.spaces,
-                        messages = s.messages,
-                        contacts = s.contacts,
-                        "channels: cleanup done"
-                    );
-                    return Ok(s);
-                }
+                })?
+            {
+                tracing::info!(
+                    level = ?level,
+                    spaces = s.spaces,
+                    messages = s.messages,
+                    contacts = s.contacts,
+                    "channels: cleanup done"
+                );
+                return Ok(s);
             }
 
             let now = ch.now();

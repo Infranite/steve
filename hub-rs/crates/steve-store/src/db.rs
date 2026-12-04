@@ -342,7 +342,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/163.sql"),
     // 164: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
     include_str!("../migrations/164.sql"),
-    // 165: indexes for channel disconnect cleanup preview and deletion (#983).
+    // 165: core indexes for channel disconnect cleanup preview (#983).
     include_str!("../migrations/165.sql"),
 ];
 
