@@ -113,6 +113,28 @@ export function handlingDetail(h: { state: HandlingState; label: string; reason:
   return ""
 }
 
+/** Tick interval for the outbound undo-window countdown display. */
+export const UNDO_TICK_MS = 1_000
+
+/** Remaining whole seconds in an approved message's undo window before `send_at`, or `0` once due/absent. */
+export function pendingUndoSeconds(sendAt?: number | null, nowMs = Date.now()): number {
+  if (sendAt == null || !Number.isFinite(sendAt) || sendAt <= nowMs) return 0
+  return Math.ceil((sendAt - nowMs) / UNDO_TICK_MS)
+}
+
+/** Localized label for a `pending` outbound send: undo countdown while `send_at` is in the future, else `"正在发出"`. */
+export function pendingStatusLabel(sendAt?: number | null, nowMs = Date.now()): string {
+  const seconds = pendingUndoSeconds(sendAt, nowMs)
+  return seconds > 0 ? tr("thread:chanOut.pendingUndo", { seconds }) : tr("thread:chanOut.pending")
+}
+
+/** Localized badge label for a `working` handling state driven strictly by structured `out_status` / `out_send_at`. */
+export function workingHandlingLabel(h: Pick<Handling, "out_status" | "out_send_at">, nowMs = Date.now()): string {
+  if (h.out_status === "checking") return tr("thread:chanOut.checking")
+  if (h.out_status === "pending") return pendingStatusLabel(h.out_send_at, nowMs)
+  return tr("thread:record.working")
+}
+
 /** outbound delivery line text: keeps detail without duplicating the status label when detail already states it */
 export function outStatusText(label: string, error?: string | null): string {
   const detail = error?.trim()
@@ -235,9 +257,9 @@ export const handlingWorthSaying = (state: HandlingState | undefined, mine = fal
   !!state && (NOTABLE.has(state) || (state === "skipped" && (mine || isInterceptionSkip(skip))))
 
 /** whether an in-progress handling in this channel conversation can be stopped here:
- *  outbound sends already handed to the outbox (`pending`) and turns running in the main conversation cannot */
+ *  outbound replies already checking disclosure or handed to the outbox (`checking`/`pending`) and turns in the main conversation cannot */
 export function canStopHandling(h?: Pick<Handling, "state" | "out_status" | "main_turn"> | null): boolean {
-  return h?.state === "working" && h.out_status !== "pending" && !h.main_turn
+  return h?.state === "working" && h.out_status !== "pending" && h.out_status !== "checking" && !h.main_turn
 }
 
 /** Localized label for a structured unsupported block category (never uses English fallback prose). */

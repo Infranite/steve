@@ -56,10 +56,10 @@ export type SkipDetail = {
   source_message_id?: string | null
 }
 /** `main_turn`: your `/bot` command answered in your own conversation (no account of yours may answer in the chat): its turn there */
-export type Handling = { state: HandlingState; label: string; reason: string; error: string | null; item: string | null; decision: string | null; main_turn?: string | null; out_message_id?: string | null; out_status?: string | null; skip?: SkipDetail | null }
+export type Handling = { state: HandlingState; label: string; reason: string; error: string | null; item: string | null; decision: string | null; main_turn?: string | null; out_message_id?: string | null; out_status?: string | null; out_send_at?: number | null; skip?: SkipDetail | null }
 /** one message of a channel conversation's record: received ones say what Steve did with them, sent ones their send state;
  *  `turn`: the conversation message that already shows it */
-export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null } }
+export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null; send_at?: number | null } }
 export type RecordBeforeCursor = { before: number; before_id: string }
 export type RecordAfterCursor = { after: number; after_id: string }
 export type RecordAroundFallback = "missing" | "purged"

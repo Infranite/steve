@@ -11,7 +11,7 @@ import { ConversationAvatar } from "@/channels/space-bits"
 import { sameOriginPartyAvatar } from "@/channels/space-avatar"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState, type RecordAroundFallback } from "@/api/conversations"
 import { partyActor } from "@/actor"
-import { ChannelMessageBody } from "@/channels/message-body"
+import { ChannelMessageBody, isStandaloneCardMessage } from "@/channels/message-body"
 import { activeFocusFallback, isOwnedDraftAnchor, isOwnedDraftRecord } from "@/channels/conversation-link"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
 import { ChatRail, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
@@ -29,8 +29,8 @@ import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { MineButton, useMe } from "@/mine"
 import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
-import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, type ImItem } from "@/thread/channel-record"
-import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation } from "@/thread/conversations"
+import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, pendingStatusLabel, type ImItem } from "@/thread/channel-record"
+import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation, useUndoCountdown } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
 import { Empty, go, SearchField } from "@/ui"
 import { Select } from "@/view-shared"
@@ -656,6 +656,7 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
   const { r, mine, head, asYou } = item
   const name = r.sender.name || t("thread:who.someone")
   const href = openable(r.open_url)
+  const cardFrame = isStandaloneCardMessage(r)
   return (
     <div className={cn("flex min-w-0 flex-col gap-1", head ? "mt-4" : "mt-1", focused && "-mx-2.5 rounded-2xl bg-blue/[0.06] px-2.5 py-2 ring-1 ring-blue/35 transition-colors dark:bg-blue/[0.12] dark:ring-blue/45")}
       data-msg={r.id} data-record={r.direction} data-im-side={mine ? "me" : "them"} data-im-focused={focused ? "true" : undefined}>
@@ -663,15 +664,20 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
         {!mine && <div className="w-8 shrink-0">{head && (r.direction === "out" && !r.sender.party_id
           ? <ActorAvatar actorId="steve" name={name} size={32} />
           : <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: sameOriginPartyAvatar(r.sender.avatar) })} size={32} />)}</div>}
-        <div className={cn("flex min-w-0 max-w-[min(640px,82%)] flex-col gap-1", mine ? "items-end" : "items-start")}>
+        <div className={cn("flex min-w-0 flex-col gap-1", cardFrame ? "w-full max-w-[min(520px,82%)]" : "max-w-[min(640px,82%)]", mine ? "items-end" : "items-start")}>
           {(head || focused) && <div className={cn("flex flex-wrap items-baseline gap-2 px-1 type-footnote", mine && "flex-row-reverse")} data-im-sender>
             {head && !mine && <span className="font-medium text-foreground/80">{name}</span>}
             <time className="tabular-nums text-tertiary" dateTime={new Date(r.created).toISOString()}>{clock(r.created)}</time>
             {r.history && <span className="text-tertiary">{t("thread:record.history")}</span>}
             {focused && <span className="inline-flex items-center rounded-full bg-blue/15 px-1.5 py-0.5 text-[11px] font-medium text-blue" data-im-focus-badge>{t("thread:record.locatedMessage")}</span>}
           </div>}
-          <div className={cn("min-w-0 max-w-full rounded-2xl px-3.5 py-2", mine ? "rounded-tr-md bg-primary/10" : "rounded-tl-md bg-card shadow-[var(--lift)]", !head && (mine ? "rounded-tr-2xl" : "rounded-tl-2xl"))}
-            title={head ? undefined : clock(r.created)} data-im-bubble>
+          <div className={cn(
+            "min-w-0 max-w-full",
+            cardFrame
+              ? "w-full max-w-[520px]"
+              : cn("rounded-2xl px-3.5 py-2", mine ? "rounded-tr-md bg-primary/10" : "rounded-tl-md bg-card shadow-[var(--lift)]", !head && (mine ? "rounded-tr-2xl" : "rounded-tl-2xl")),
+          )}
+            title={head ? undefined : clock(r.created)} data-im-bubble data-im-card-frame={cardFrame ? "" : undefined}>
             <LongFold onExpand={onExpand}><ChannelMessageBody message={r} provider={r.open_provider ?? provider} /></LongFold>
           </div>
         </div>
@@ -701,10 +707,12 @@ function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side:
   useEffect(() => setClosed(false), [out.status, decision])
   /* only a draft can be assumed closed: whatever the Hub says past it wins over a late click */
   const shown = closed && out.status === "draft" ? "discarded" : out.status
+  const now = useUndoCountdown(shown === "pending", out.send_at)
   if (shown === "sent") return null
+  const label = shown === "pending" ? pendingStatusLabel(out.send_at, now) : outStatusLabel(shown)
   const note = (
-    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown}>
-      {outStatusText(outStatusLabel(shown), out.error)}
+    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown} data-chan-out-send-at={shown === "pending" && out.send_at != null ? String(out.send_at) : undefined}>
+      {outStatusText(label, out.error)}
     </span>
   )
   if (!decision || (shown !== "draft" && shown !== "failed" && shown !== "blocked" && shown !== "unknown")) return <div className="px-1">{note}</div>

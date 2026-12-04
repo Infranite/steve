@@ -1010,14 +1010,22 @@ async fn e2e_bot_live_turn_real_inbound_bus_conv_deliver_http_finish_and_fallbac
     };
 
     // Wait for real `converse` + `steve-core` + `conv_reply` + B1 Disclosure + `conv_deliver`
-    // to open AND close the Bot live turn over UDS automatically!
+    // to open AND close the Bot live turn over UDS and persist `chan_out` automatically!
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let done = e.bot_fake.live_turns().iter().any(|t| {
+        let turn_done = e.bot_fake.live_turns().iter().any(|t| {
             t.req.target.reply_to.as_ref() == Some(&inline_trigger_loc)
                 && t.terminal_status == Some(TurnTerminalStatus::Completed)
         });
-        if done {
+        let chan_out_recorded = turn_done
+            && e.store
+                .messages()
+                .list(&e.ws, &conv_space(&space_id), 20)
+                .is_ok_and(|msgs| {
+                    msgs.iter()
+                        .any(|m| m.author == "steve" && m.meta.get("chan_out").is_some())
+                });
+        if chan_out_recorded {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
