@@ -57,6 +57,8 @@ pub const CI_DEDUPE_SCAN_LIMIT: u64 = 200;
 pub const CI_RAW_DETAIL_MAX_CHARS: usize = 16_384;
 /// Maximum recently emitted `github.check_failed` external IDs retained per repo in `poll_state`.
 pub const MAX_EMITTED_CI_FAILURES: usize = 128;
+/// `gh_repos.poll_state` key tracking the canonical failing check-name set last announced per PR.
+const PR_CI_NOTICES_KEY: &str = "pr_ci_notices";
 
 /// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1205,6 +1207,110 @@ pub fn record_emitted_ci_failure(poll_state: &mut Value, external_id: &str) -> b
         arr.drain(..excess);
     }
     true
+}
+
+/// Persisted canonical failing check-name set last announced to the workspace channel for a PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PrCiNoticeState {
+    checks: Vec<String>,
+}
+
+/// Deterministic decision for posting an owned-PR CI-failure chat notice to the Steve channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerNoticeDecision {
+    /// Newly failing check-name set for an open, non-draft, unassigned owned PR (`poll_state` updated).
+    Post,
+    /// PR already has one or more explicit GitHub assignees — suppress chat notice.
+    SuppressedAssigned,
+    /// PR is a draft WIP — suppress chat notice.
+    SuppressedDraft,
+    /// Same canonical set of failing check names was already announced for this PR.
+    SuppressedDuplicate,
+}
+
+impl OwnerNoticeDecision {
+    /// Bounded Prometheus `outcome` label for `steve_github_ci_owner_notice_total`.
+    pub const fn metric_label(self) -> &'static str {
+        match self {
+            Self::Post => "posted",
+            Self::SuppressedAssigned => "suppressed_assigned",
+            Self::SuppressedDraft => "suppressed_draft",
+            Self::SuppressedDuplicate => "suppressed_duplicate",
+        }
+    }
+}
+
+/// Returns the sorted, deduplicated set of failing check names for `(repo, PR)` notice dedupe.
+/// Falls back to external check IDs only when every check name is blank.
+pub fn failing_check_names_set(failing: &[&CheckRow]) -> Vec<String> {
+    let names: BTreeSet<String> = failing
+        .iter()
+        .map(|c| c.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !names.is_empty() {
+        return names.into_iter().collect();
+    }
+    failing
+        .iter()
+        .map(|c| c.ext_id.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Decides whether an owned-PR CI failure should post an `OwnerNotice` to the Steve channel and
+/// updates `poll_state["pr_ci_notices"][pr.id]` when posting so dedupe survives Hub restarts.
+pub fn decide_pr_ci_owner_notice(
+    poll_state: &mut Value,
+    pr: &PrRow,
+    failing: &[&CheckRow],
+) -> (OwnerNoticeDecision, bool) {
+    if pr.draft {
+        return (OwnerNoticeDecision::SuppressedDraft, false);
+    }
+    if !pr_assignees_from_poll_state(poll_state, &pr.id).is_empty() {
+        return (OwnerNoticeDecision::SuppressedAssigned, false);
+    }
+    let checks = failing_check_names_set(failing);
+    let existing = poll_state
+        .get(PR_CI_NOTICES_KEY)
+        .and_then(|m| m.get(&pr.id))
+        .and_then(|v| serde_json::from_value::<PrCiNoticeState>(v.clone()).ok());
+    if existing.is_some_and(|s| s.checks == checks) {
+        return (OwnerNoticeDecision::SuppressedDuplicate, false);
+    }
+    if !poll_state.is_object() {
+        *poll_state = json!({});
+    }
+    if !poll_state[PR_CI_NOTICES_KEY].is_object() {
+        poll_state[PR_CI_NOTICES_KEY] = json!({});
+    }
+    poll_state[PR_CI_NOTICES_KEY][&pr.id] =
+        serde_json::to_value(PrCiNoticeState { checks }).expect("PrCiNoticeState serializes");
+    (OwnerNoticeDecision::Post, true)
+}
+
+/// Clears any persisted PR CI-failure chat notice state once checks pass or the PR closes.
+pub fn clear_pr_ci_notice(poll_state: &mut Value, pr_id: &str) -> bool {
+    let removed = poll_state
+        .get_mut(PR_CI_NOTICES_KEY)
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.remove(pr_id))
+        .is_some();
+    if removed
+        && poll_state
+            .get(PR_CI_NOTICES_KEY)
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        && let Some(root) = poll_state.as_object_mut()
+    {
+        root.remove(PR_CI_NOTICES_KEY);
+    }
+    removed
 }
 
 /// Deterministic owner of a PR whose CI checks failed (Rule ④).
@@ -2824,6 +2930,142 @@ mod tests {
         assert_eq!(
             explicit_cls.suggested_action,
             CiSuggestedAction::Investigate
+        );
+    }
+
+    #[test]
+    fn pr_ci_owner_notice_dedupes_across_order_resets_on_clear_and_suppresses_assigned_and_draft() {
+        let mut pr = sample_pr(1015, "me", None, false);
+        let mut st = json!({});
+
+        // Run 1: fails {A} -> Post and persist sorted failing check names.
+        let a_run1 = check(
+            "PR description",
+            "10",
+            "completed",
+            Some("failure"),
+            Some(1),
+        );
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run1]),
+            (OwnerNoticeDecision::Post, true)
+        );
+        assert_eq!(
+            st[PR_CI_NOTICES_KEY][&pr.id],
+            json!({ "checks": ["PR description"] })
+        );
+
+        // Run 2 (new check_run ext_id, new head SHA, same check-name set) -> SuppressedDuplicate.
+        let a_run2 = check(
+            "PR description",
+            "20",
+            "completed",
+            Some("failure"),
+            Some(2),
+        );
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run2]),
+            (OwnerNoticeDecision::SuppressedDuplicate, false)
+        );
+
+        // Run 3: failing set expands to {B, A} -> Post and update persisted set canonically.
+        let b_run3 = check("rust-test", "21", "completed", Some("failure"), Some(2));
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&b_run3, &a_run2]),
+            (OwnerNoticeDecision::Post, true)
+        );
+        assert_eq!(
+            st[PR_CI_NOTICES_KEY][&pr.id],
+            json!({ "checks": ["PR description", "rust-test"] })
+        );
+
+        // Run 4: same {A, B} set in opposite order -> SuppressedDuplicate.
+        let a_run4 = check(
+            "PR description",
+            "30",
+            "completed",
+            Some("failure"),
+            Some(3),
+        );
+        let b_run4 = check("rust-test", "31", "completed", Some("failure"), Some(3));
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4, &b_run4]),
+            (OwnerNoticeDecision::SuppressedDuplicate, false)
+        );
+
+        // Run 5: failing set shrinks to {A} -> Post new set.
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::Post, true)
+        );
+
+        // Another PR in the same repo is tracked independently.
+        let pr2 = sample_pr(1016, "me", None, false);
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr2, &[&a_run4]),
+            (OwnerNoticeDecision::Post, true)
+        );
+
+        // Clearing PR 1 keeps PR 2 intact; clearing both cleans up the empty object.
+        assert!(clear_pr_ci_notice(&mut st, &pr.id));
+        assert!(!clear_pr_ci_notice(&mut st, &pr.id));
+        assert!(st[PR_CI_NOTICES_KEY].get(&pr2.id).is_some());
+        assert!(clear_pr_ci_notice(&mut st, &pr2.id));
+        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
+
+        // Same {A} failing after a pass/clear re-announces once.
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::Post, true)
+        );
+        assert!(clear_pr_ci_notice(&mut st, &pr.id));
+
+        // Draft WIP PR is suppressed without recording a notice entry; ready_for_review announces once.
+        pr.draft = true;
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::SuppressedDraft, false)
+        );
+        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
+        pr.draft = false;
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::Post, true)
+        );
+        assert!(clear_pr_ci_notice(&mut st, &pr.id));
+
+        // Explicitly assigned PR is suppressed without recording a notice entry; unassign announces once.
+        assert!(update_pr_assignees_in_poll_state(
+            &mut st,
+            &pr.id,
+            true,
+            &["dev".into()]
+        ));
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::SuppressedAssigned, false)
+        );
+        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
+        assert!(update_pr_assignees_in_poll_state(
+            &mut st,
+            &pr.id,
+            true,
+            &[]
+        ));
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::Post, true)
+        );
+
+        // Malformed poll_state["pr_ci_notices"] recovers cleanly.
+        let mut malformed = json!({ PR_CI_NOTICES_KEY: "corrupt" });
+        assert_eq!(
+            decide_pr_ci_owner_notice(&mut malformed, &pr, &[&a_run4]),
+            (OwnerNoticeDecision::Post, true)
+        );
+        assert_eq!(
+            malformed[PR_CI_NOTICES_KEY][&pr.id],
+            json!({ "checks": ["PR description"] })
         );
     }
 }

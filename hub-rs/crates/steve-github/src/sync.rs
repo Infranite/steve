@@ -109,6 +109,8 @@ pub(crate) struct Effects {
     pub(crate) check_metrics: Vec<(&'static str, &'static str)>,
     /// CI failure classification metrics `(scope, category, action)` recorded after commit.
     pub(crate) triage_metrics: Vec<(&'static str, &'static str, &'static str)>,
+    /// PR owner CI-failure chat notice outcomes recorded after commit.
+    pub(crate) notice_metrics: Vec<&'static str>,
 }
 
 /// Structured GitHub check conclusion values (REST API `2022-11-28`).
@@ -620,7 +622,7 @@ impl GitHub {
         let now = self.now();
         let flow = self.flow();
         let mut retries = 0usize;
-        let (out, staged, check_metrics, triage_metrics) = loop {
+        let (out, staged, check_metrics, triage_metrics, notice_metrics) = loop {
             let res = self.store().write(|tx| {
                 // Re-read under the writer lock: a settings change while fetching must win.
                 let Some(repo) = steve_store::github::repo_get(tx, &repo.id)?
@@ -629,6 +631,7 @@ impl GitHub {
                     return Ok((
                         Outcome::ignored(Some(&ws), None, "这个仓库没有关联"),
                         None,
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                     ));
@@ -645,6 +648,7 @@ impl GitHub {
                         staged,
                         Vec::new(),
                         Vec::new(),
+                        Vec::new(),
                     ));
                 }
                 let mut fx = Effects {
@@ -659,7 +663,13 @@ impl GitHub {
                 crate::after::emit(tx, &repo.workspace_id, &repo.connection_id, &mut fx)?;
                 let mut out = Outcome::ok(&ws, Some(&repo.id));
                 out.error = fx.note.clone();
-                Ok::<_, ApplyTxError>((out, staged, fx.check_metrics, fx.triage_metrics))
+                Ok::<_, ApplyTxError>((
+                    out,
+                    staged,
+                    fx.check_metrics,
+                    fx.triage_metrics,
+                    fx.notice_metrics,
+                ))
             });
             match res {
                 Ok(done) => break done,
@@ -695,6 +705,9 @@ impl GitHub {
         }
         for (scope, category, action) in triage_metrics {
             record_ci_triage(scope, category, action);
+        }
+        for outcome in notice_metrics {
+            record_ci_owner_notice(outcome);
         }
         if let (Some(commit), Some(flow)) = (staged, flow.as_ref()) {
             commit.dispatch(flow, &ws);
@@ -1792,22 +1805,28 @@ impl GitHub {
             };
             link::attach(tx, repo, &row, item, Some(&line), now)?;
         }
-        // Persist explicit GitHub PR assignees (Rule ④ owner resolution) when present or cleared.
-        if let Some(arr) = v["assignees"].as_array() {
-            let assignees: Vec<String> = arr
-                .iter()
+        // Persist explicit GitHub PR assignees (Rule ④ owner resolution) and clear notice state on close.
+        let assignees_opt: Option<Vec<String>> = v["assignees"].as_array().map(|arr| {
+            arr.iter()
                 .filter_map(|u| u["login"].as_str().map(String::from))
-                .collect();
+                .collect()
+        });
+        let is_open = row.state == "open";
+        if assignees_opt.is_some() || !is_open {
             let mut repos = steve_store::github::Repositories::new(tx);
-            if let Some(mut st) = repos.poll_state(&repo.id)?
-                && crate::ci_triage::update_pr_assignees_in_poll_state(
-                    &mut st,
-                    &row.id,
-                    row.state == "open",
-                    &assignees,
-                )
-            {
-                repos.set_poll_state(&repo.id, &st)?;
+            if let Some(mut st) = repos.poll_state(&repo.id)? {
+                let mut dirty = false;
+                if let Some(assignees) = assignees_opt.as_deref() {
+                    dirty |= crate::ci_triage::update_pr_assignees_in_poll_state(
+                        &mut st, &row.id, is_open, assignees,
+                    );
+                }
+                if !is_open {
+                    dirty |= crate::ci_triage::clear_pr_ci_notice(&mut st, &row.id);
+                }
+                if dirty {
+                    repos.set_poll_state(&repo.id, &st)?;
+                }
             }
         }
         // Closed: after being open here, or new but closed since the repo was linked.
@@ -2258,12 +2277,12 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
-            cached_default_branch_head, ci_failure_external_id_for_branch,
-            ci_failure_external_id_for_pr, classify_ci_failure, effective_required_checks,
-            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
-            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
-            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
+            CheckEvidence, CiFailureOwner, OwnerNoticeDecision, SignalCheckOutcome,
+            build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
+            ci_failure_external_id_for_pr, classify_ci_failure, clear_pr_ci_notice,
+            decide_pr_ci_owner_notice, effective_required_checks, evaluate_checks_for_signal,
+            evaluate_checks_for_signal_with_context, filter_gate_checks, has_emitted_ci_failure,
+            is_sha_superseded, open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
             record_emitted_ci_failure, resolve_pr_owner, store_required_checks,
             update_default_branch_head,
         };
@@ -2406,18 +2425,23 @@ impl GitHub {
             fx.gh.insert(pr.id.clone());
 
             match after_eval {
-                SignalCheckOutcome::Passed if !before_passed => {
-                    fx.check_metrics.push(("pr", "passed"));
-                    fx.signals.push(self.pr_signal(
-                        repo,
-                        &pr,
-                        "github.check_passed",
-                        format!("checks:{}:{sha}:success", pr.id),
-                        format!("PR #{} 检查通过", pr.number),
-                        None,
-                        now,
-                        json!([]),
-                    ));
+                SignalCheckOutcome::Passed => {
+                    poll_state_dirty |= clear_pr_ci_notice(&mut poll_state, &pr.id);
+                    if !before_passed {
+                        fx.check_metrics.push(("pr", "passed"));
+                        fx.signals.push(self.pr_signal(
+                            repo,
+                            &pr,
+                            "github.check_passed",
+                            format!("checks:{}:{sha}:success", pr.id),
+                            format!("PR #{} 检查通过", pr.number),
+                            None,
+                            now,
+                            json!([]),
+                        ));
+                    } else if non_failing_settled {
+                        fx.check_metrics.push(("pr", "non_failing"));
+                    }
                 }
                 SignalCheckOutcome::Failed { failing } => {
                     let fail_key = fail_key_of(&failing);
@@ -2511,17 +2535,31 @@ impl GitHub {
                                     &fail_key,
                                 )?;
                             } else if notify_owner {
-                                fx.notices.push(crate::after::OwnerNotice {
-                                    external_id: format!("ci_owner:{}:{sha}:{fail_key}", pr.id),
-                                    text: steve_i18n::t!(
-                                        "github.ci.external_owner_notice",
-                                        repo = repo.full_name,
-                                        number = pr.number,
-                                        branch = pr.head_ref,
-                                        checks = names.join("、"),
-                                        owner = owner_name
-                                    ),
-                                });
+                                let (decision, dirty) =
+                                    decide_pr_ci_owner_notice(&mut poll_state, &pr, &failing);
+                                poll_state_dirty |= dirty;
+                                fx.notice_metrics.push(decision.metric_label());
+                                if decision == OwnerNoticeDecision::Post {
+                                    fx.notices.push(crate::after::OwnerNotice {
+                                        external_id: format!("ci_owner:{}:{sha}:{fail_key}", pr.id),
+                                        text: steve_i18n::t!(
+                                            "github.ci.external_owner_notice",
+                                            repo = repo.full_name,
+                                            number = pr.number,
+                                            branch = pr.head_ref,
+                                            checks = names.join("、"),
+                                            owner = owner_name
+                                        ),
+                                    });
+                                } else {
+                                    tracing::debug!(
+                                        repo = %repo.full_name,
+                                        pr = pr.number,
+                                        sha,
+                                        reason = decision.metric_label(),
+                                        "github PR owner CI notice suppressed"
+                                    );
+                                }
                             }
                         }
                         CiFailureOwner::None => {
@@ -2789,6 +2827,14 @@ fn record_ci_triage(scope: &'static str, category: &'static str, action: &'stati
         "scope" => scope,
         "category" => category,
         "action" => action,
+    )
+    .increment(1);
+}
+
+fn record_ci_owner_notice(outcome: &'static str) {
+    metrics::counter!(
+        "steve_github_ci_owner_notice_total",
+        "outcome" => outcome,
     )
     .increment(1);
 }
