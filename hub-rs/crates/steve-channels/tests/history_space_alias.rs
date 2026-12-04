@@ -58,6 +58,7 @@ struct AliasTestDriver {
     history: Mutex<HashMap<String, Vec<MessageCreatedEvent>>>,
     space_meta: Mutex<HashMap<String, Result<SpaceMetadata, ChannelError>>>,
     get_space_calls: Mutex<Vec<String>>,
+    get_space_completed: Mutex<Vec<String>>,
     get_space_delay: Mutex<Option<Duration>>,
 }
 
@@ -68,6 +69,7 @@ impl AliasTestDriver {
             history: Mutex::new(HashMap::new()),
             space_meta: Mutex::new(HashMap::new()),
             get_space_calls: Mutex::new(Vec::new()),
+            get_space_completed: Mutex::new(Vec::new()),
             get_space_delay: Mutex::new(None),
         }
     }
@@ -92,6 +94,10 @@ impl AliasTestDriver {
 
     fn get_space_calls(&self) -> Vec<String> {
         self.get_space_calls.lock().unwrap().clone()
+    }
+
+    fn completed_get_space_calls(&self) -> Vec<String> {
+        self.get_space_completed.lock().unwrap().clone()
     }
 }
 
@@ -139,10 +145,15 @@ impl ChannelDriver for AliasTestDriver {
             .unwrap()
             .get(space_id.as_str())
             .cloned();
-        if let Some(res) = custom {
-            return res;
-        }
-        self.inner.get_space(space_id).await
+        let res = match custom {
+            Some(res) => res,
+            None => self.inner.get_space(space_id).await,
+        };
+        self.get_space_completed
+            .lock()
+            .unwrap()
+            .push(space_id.as_str().to_owned());
+        res
     }
     async fn list_spaces(&self, req: SpaceListReq) -> Result<SpaceListPage, ChannelError> {
         self.inner.list_spaces(req).await
@@ -342,7 +353,7 @@ fn setup() -> Harness {
     }
 }
 
-fn seed_space(store: &Store, con: &str, space_id: &str, ext_id: &str, name: &str) {
+fn seed_space_without_avatar(store: &Store, con: &str, space_id: &str, ext_id: &str, name: &str) {
     steve_store::testkit::channels::seed_space_with_identity(
         store,
         space_id,
@@ -359,6 +370,29 @@ fn seed_space(store: &Store, con: &str, space_id: &str, ext_id: &str, name: &str
         None,
     )
     .expect("seed space");
+}
+
+/// Seeds a named group with a valid `avatar_asset_id` so alias-resolution assertions are isolated
+/// from background group-avatar backfill `get_space` RPCs (covered separately below).
+fn seed_space(store: &Store, con: &str, space_id: &str, ext_id: &str, name: &str) {
+    seed_space_without_avatar(store, con, space_id, ext_id, name);
+    let asset = format!("a.c.{space_id}.v1");
+    let updated = store
+        .write(|w| {
+            steve_store::channel_spaces::v2::update_presentation_meta(
+                w,
+                WS,
+                space_id,
+                Some(&asset),
+                None,
+                1,
+            )
+        })
+        .expect("seed space avatar");
+    assert!(
+        updated,
+        "expected seeded space {space_id} to update presentation meta"
+    );
 }
 
 fn sample_meta(space_id: &str, name: &str, shared_key: Option<&str>) -> SpaceMetadata {
@@ -657,7 +691,7 @@ async fn history_sync_resolves_canonical_space_aliases_and_fails_closed_otherwis
 
     let cancel = CancellationToken::new();
 
-    // Case 1: exact space match -> 0 `get_space` calls.
+    // Case 1: exact space match -> 0 `get_space` calls from alias resolution (when avatar is present).
     let direct = backfill_single_space(
         &h.ch,
         WS,
@@ -678,7 +712,12 @@ async fn history_sync_resolves_canonical_space_aliases_and_fails_closed_otherwis
     assert_eq!(direct.recovered, 2);
     assert_eq!(direct.alias_resolved, 0);
     assert_eq!(direct.dropped_unexpected_space, 0);
+    tokio::task::yield_now().await;
     assert_eq!(drv.get_space_calls().len(), calls_before);
+    assert!(
+        !drv.get_space_calls().iter().any(|s| s == "ext_direct_1"),
+        "exact-match backfill must not trigger get_space when avatar is already present"
+    );
 
     // Case 2: legacy numeric/alternate id resolved via `meta.space_id` (`get_space` called once).
     let alias_res = backfill_single_space(
@@ -878,5 +917,146 @@ async fn history_sync_resolves_canonical_space_aliases_and_fails_closed_otherwis
             .iter()
             .any(|s| s.as_str() == "ext_circuit_req"),
         "unsupported circuit breaker should skip additional get_space RPCs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_sync_exact_match_missing_avatar_backfill_is_bounded_and_cooled_down() {
+    let h = setup();
+    let base_ms = h.env.clock.now() - 600_000;
+    let drv = Arc::new(AliasTestDriver::new());
+
+    seed_space_without_avatar(
+        h.env.store(),
+        &h.con,
+        "spc_direct_no_avatar",
+        "ext_direct_no_avatar",
+        "No Avatar Group",
+    );
+    drv.set_space_meta(
+        "ext_direct_no_avatar",
+        Ok(sample_meta("ext_direct_no_avatar", "No Avatar Group", None)),
+    );
+    drv.set_history(
+        "ext_direct_no_avatar",
+        vec![
+            sample_msg(
+                "ext_direct_no_avatar",
+                "m_dna_1",
+                "no-avatar-1",
+                base_ms + 1_000,
+            ),
+            sample_msg(
+                "ext_direct_no_avatar",
+                "m_dna_2",
+                "no-avatar-2",
+                base_ms + 2_000,
+            ),
+        ],
+    );
+
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(2))
+            .await
+            .expect("register driver");
+    let cancel = CancellationToken::new();
+
+    let pass1 = backfill_single_space(
+        &h.ch,
+        WS,
+        &h.con,
+        &bound,
+        &RemoteSpaceId::from("ext_direct_no_avatar"),
+        base_ms,
+        base_ms + 100_000,
+        HistoryOrder::Asc,
+        50,
+        2,
+        Duration::from_secs(2),
+        &cancel,
+        "cursor_reset",
+    )
+    .await;
+    assert_eq!(pass1.status, SpaceBackfillStatus::Ok);
+    assert_eq!(pass1.recovered, 2);
+    assert_eq!(pass1.alias_resolved, 0);
+    assert_eq!(pass1.dropped_unexpected_space, 0);
+
+    steve_runtime::testkit::eventually(
+        "missing-avatar group backfill get_space completes",
+        || async {
+            drv.completed_get_space_calls()
+                .iter()
+                .filter(|s| s.as_str() == "ext_direct_no_avatar")
+                .count()
+                == 1
+        },
+    )
+    .await;
+    // Allow `run_group_avatar_backfill` to settle `guard.finish(Absent)` before the second pass;
+    // `GroupAvatarBackfillGuard::finish` transitions atomically from `in_flight` to `cooldowns`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        drv.get_space_calls()
+            .iter()
+            .filter(|s| s.as_str() == "ext_direct_no_avatar")
+            .count(),
+        1,
+        "exact-match missing-avatar backfill must issue at most 1 off-loop get_space across a page"
+    );
+
+    drv.set_history(
+        "ext_direct_no_avatar",
+        vec![
+            sample_msg(
+                "ext_direct_no_avatar",
+                "m_dna_1",
+                "no-avatar-1",
+                base_ms + 1_000,
+            ),
+            sample_msg(
+                "ext_direct_no_avatar",
+                "m_dna_2",
+                "no-avatar-2",
+                base_ms + 2_000,
+            ),
+            sample_msg(
+                "ext_direct_no_avatar",
+                "m_dna_3",
+                "no-avatar-3",
+                base_ms + 3_000,
+            ),
+        ],
+    );
+    let pass2 = backfill_single_space(
+        &h.ch,
+        WS,
+        &h.con,
+        &bound,
+        &RemoteSpaceId::from("ext_direct_no_avatar"),
+        base_ms,
+        base_ms + 100_000,
+        HistoryOrder::Asc,
+        50,
+        2,
+        Duration::from_secs(2),
+        &cancel,
+        "cursor_reset",
+    )
+    .await;
+    assert_eq!(pass2.status, SpaceBackfillStatus::Ok);
+    assert_eq!(pass2.recovered, 1);
+    assert_eq!(pass2.duplicates, 2);
+    assert_eq!(pass2.alias_resolved, 0);
+    assert_eq!(pass2.dropped_unexpected_space, 0);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        drv.get_space_calls()
+            .iter()
+            .filter(|s| s.as_str() == "ext_direct_no_avatar")
+            .count(),
+        1,
+        "absent cooldown must keep missing-avatar group backfill bounded to 1 get_space across passes"
     );
 }
