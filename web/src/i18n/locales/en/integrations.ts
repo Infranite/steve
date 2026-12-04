@@ -90,6 +90,8 @@ export default {
     keptChatsAny: "Groups and DMs are marked “left”; their messages stay (unless you choose to delete below)",
     keptRefs: "References in items, decisions and knowledge are unaffected",
     counting: "Counting what will be deleted…",
+    countingProgress: "Counting what will be deleted ({{done}}/{{total}})…",
+    previewTimedOut: "Counting what will be deleted timed out. Please try again.",
     typeToConfirm: "Type “{{name}}” to confirm deletion",
     typeAria: "Type {{name}} to confirm",
     backupFirst: "Steve backs up the database before deleting.",

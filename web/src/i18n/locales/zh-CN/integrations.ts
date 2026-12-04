@@ -78,6 +78,8 @@ export default {
     keptChatsAny: "群和私聊标为“已离开”，消息记录还在（除非下面选了删除）",
     keptRefs: "事项、决定和知识里的引用不受影响",
     counting: "正在统计会删除什么…",
+    countingProgress: "正在统计会删除什么（{{done}}/{{total}}）…",
+    previewTimedOut: "统计将删除的内容超时，请重试。",
     typeToConfirm: "输入“{{name}}”确认删除",
     typeAria: "输入 {{name}} 确认",
     backupFirst: "删除前 Steve 会先备份数据库。",
