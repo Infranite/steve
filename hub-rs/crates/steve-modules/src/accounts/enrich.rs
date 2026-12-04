@@ -109,6 +109,8 @@ pub struct Enriched {
     pub job_filled: bool,
     /// The email became one of their mail accounts.
     pub email_added: bool,
+    /// The party's stored avatar was updated.
+    pub avatar_updated: bool,
     /// The current owner after all of it.
     pub party_id: String,
 }
@@ -446,7 +448,8 @@ impl Enriching<'_, '_> {
         Ok(name)
     }
 
-    fn avatar(&mut self, party: &Party) -> ApiResult<()> {
+    fn avatar(&mut self, party: &Party, out: &mut Enriched) -> ApiResult<()> {
+        let ws = self.ws;
         let tx = &mut *self.tx;
         let e = self.enrichment;
         // 3. avatar: `channel.v2` validated opaque `avatar_asset` is persisted with the same-origin
@@ -463,18 +466,35 @@ impl Enriching<'_, '_> {
                 .filter(|s| !s.is_empty());
             let proxy_url = format!("/api/parties/{}/avatar", party.id);
             let mut av = party.avatar.as_object().cloned().unwrap_or_default();
-            let needs_update = av.get("asset_id").and_then(Value::as_str) != Some(asset_id)
-                || av.get("connection_id").and_then(Value::as_str) != Some(connection_id)
-                || av.get("url").and_then(Value::as_str) != Some(proxy_url.as_str())
+            let cur_asset = av.get("asset_id").and_then(Value::as_str);
+            let cur_conn = av.get("connection_id").and_then(Value::as_str);
+            let cur_url = av.get("url").and_then(Value::as_str);
+            // Keep an active connection when the same `asset_id` arrives from multiple workspace
+            // connections (e.g. dual bot + owner connection) to avoid ping-ponging `connection_id`.
+            let keep_existing_conn = cur_asset == Some(asset_id)
+                && cur_conn.filter(|c| !c.is_empty()).is_some_and(|c| {
+                    c == connection_id
+                        || steve_store::Connections(tx)
+                            .get(c)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|rc| rc.workspace_id == ws && rc.status != "revoked")
+                });
+            let needs_update = cur_asset != Some(asset_id)
+                || !keep_existing_conn
+                || cur_url != Some(proxy_url.as_str())
                 || (space_id.is_some() && av.get("space_id").and_then(Value::as_str) != space_id);
             if needs_update {
                 av.insert("asset_id".into(), json!(asset_id));
-                av.insert("connection_id".into(), json!(connection_id));
+                if !keep_existing_conn {
+                    av.insert("connection_id".into(), json!(connection_id));
+                }
                 if let Some(sid) = space_id {
                     av.insert("space_id".into(), json!(sid));
                 }
                 av.insert("url".into(), json!(proxy_url));
                 tx.contacts().set_avatar(&party.id, &Value::Object(av))?;
+                out.avatar_updated = true;
             }
             return Ok(());
         }
@@ -494,6 +514,7 @@ impl Enriching<'_, '_> {
             let mut av = party.avatar.as_object().cloned().unwrap_or_default();
             av.insert("url".into(), json!(url));
             tx.contacts().set_avatar(&party.id, &Value::Object(av))?;
+            out.avatar_updated = true;
         }
 
         Ok(())
@@ -638,7 +659,7 @@ pub fn enrich(
         party_id: party.id.clone(),
         ..Enriched::default()
     };
-    if party.kind != "contact" || party.status != "active" {
+    if party.status != "active" || !matches!(party.kind.as_str(), "contact" | "bot") {
         return Ok(out);
     }
     let viewer = Viewer::bare(ws, actor);
@@ -653,11 +674,15 @@ pub fn enrich(
         system: &system,
         enrichment: e,
     };
-    run.merge_owners(&mut party, &mut out)?;
-    let name = run.name(&party, &mut out)?;
-    run.avatar(&party)?;
-    run.job(&party, &mut out)?;
-    run.email(&party, &name, &mut out)?;
+    if party.kind == "contact" {
+        run.merge_owners(&mut party, &mut out)?;
+        let name = run.name(&party, &mut out)?;
+        run.avatar(&party, &mut out)?;
+        run.job(&party, &mut out)?;
+        run.email(&party, &name, &mut out)?;
+    } else {
+        run.avatar(&party, &mut out)?;
+    }
 
     if out.renamed
         || out.promoted
@@ -666,6 +691,7 @@ pub fn enrich(
         || out.email_added
         || out.merged_into.is_some()
         || out.account_named
+        || out.avatar_updated
     {
         tx.emit(party_changed(ws, &party.id));
     }
@@ -1205,6 +1231,329 @@ mod tests {
                 assert_eq!(
                     party.avatar.get("connection_id").and_then(|v| v.as_str()),
                     Some("con_v2_1")
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn avatar_updates_emit_party_changed_support_bots_and_avoid_conn_ping_pong() {
+        use super::{AvatarAsset, Enrichment, enrich};
+        use crate::accounts::identify::{Hints, identify};
+        use crate::accounts::ports;
+        use crate::accounts::repo::NewAccount;
+        use crate::accounts::service::{ensure_seeds, party_changed};
+        use crate::contacts::repo::NewParty;
+        use crate::contacts::stewards::new_bot_party;
+        use crate::testkit::{ME, TestEnv, WS, caller};
+        use serde_json::{Value, json};
+        use steve_store::{Accounts, ConnRow, Connections, HealthState, Systems};
+        use steve_types::BusEvent;
+
+        let env = TestEnv::new(|_| {});
+        let store = env.store();
+        let p = ports();
+
+        let (self_acc_a, self_acc_b, peer_acc, contact_bot_acc, legacy_bot_acc, legacy_bot_party) =
+            store
+                .write(|tx| -> crate::ApiResult<_> {
+                    ensure_seeds(tx, WS)?;
+                    Systems(tx).upsert_declared(
+                        "ext_ws",
+                        "Channel",
+                        "channel_v2",
+                        steve_store::now(),
+                    )?;
+                    let owner = crate::contacts::service::ensure_base(tx, &caller(WS, ME))?;
+                    let mk_acc =
+                        |party_id: &str, kind: &str, handle: &str, display_name: &str| NewAccount {
+                            system_id: "ext_ws".into(),
+                            family: "ext_ws".into(),
+                            party_id: party_id.into(),
+                            kind: kind.into(),
+                            handle: handle.into(),
+                            handle_display: handle.into(),
+                            display_name: display_name.into(),
+                            verified: true,
+                            confidence: 1.0,
+                            source: "test".into(),
+                            source_label: "test".into(),
+                        };
+                    let a_self = Accounts(tx).insert(
+                        WS,
+                        &mk_acc(&owner.id, "personal", "tenant-a:id:self_a", "Owner"),
+                    )?;
+                    let b_self = Accounts(tx).insert(
+                        WS,
+                        &mk_acc(&owner.id, "personal", "tenant-a:id:self_b", "Owner B"),
+                    )?;
+                    let c_self = Accounts(tx).insert(
+                        WS,
+                        &mk_acc(&owner.id, "personal", "tenant-a:id:self_rev", "Owner Rev"),
+                    )?;
+                    let mut conns = Connections(tx);
+                    for (cid, aid, status) in [
+                        ("con_v2_a", a_self.id.as_str(), "ok"),
+                        ("con_v2_b", b_self.id.as_str(), "ok"),
+                        ("con_v2_rev", c_self.id.as_str(), "revoked"),
+                    ] {
+                        conns.insert(&ConnRow {
+                            id: cid.into(),
+                            workspace_id: WS.into(),
+                            account_id: aid.into(),
+                            adapter: "ext_ws".into(),
+                            auth: "credential".into(),
+                            granted_scopes: vec![],
+                            caps: vec![],
+                            disabled_caps: vec![],
+                            credential_item: None,
+                            status: status.into(),
+                            health: HealthState::default(),
+                            config: json!({}),
+                            last_sync: Some(1),
+                            created_by: ME.into(),
+                            revision: 1,
+                            created: 1,
+                            updated: 1,
+                        })?;
+                    }
+                    let peer = identify(
+                        tx,
+                        WS,
+                        ME,
+                        "ext_ws",
+                        "tenant-a:id:u_peer",
+                        &Hints {
+                            display_name: Some("Alice".into()),
+                            ..Hints::default()
+                        },
+                    )?;
+                    let c_bot_party = new_bot_party(tx, WS, ME, "Bot One", "test")?;
+                    let c_bot_acc = Accounts(tx).insert(
+                        WS,
+                        &mk_acc(&c_bot_party.id, "app_bot", "tenant-a:id:bot_1", "Bot One"),
+                    )?;
+                    let mut legacy_p = NewParty::new("bot", "Legacy Bot", ME);
+                    legacy_p.source = "test".into();
+                    let legacy_bot_party = tx.contacts().insert(WS, &legacy_p)?;
+                    let l_bot_acc = Accounts(tx).insert(
+                        WS,
+                        &mk_acc(
+                            &legacy_bot_party.id,
+                            "app_bot",
+                            "tenant-a:id:bot_legacy",
+                            "Legacy Bot",
+                        ),
+                    )?;
+                    Ok((
+                        a_self.id,
+                        b_self.id,
+                        peer,
+                        c_bot_acc.id,
+                        l_bot_acc.id,
+                        legacy_bot_party.id,
+                    ))
+                })
+                .unwrap();
+
+        let _ = (self_acc_a, self_acc_b);
+        let _ = env.take_events();
+
+        // 1. Pure avatar update sets `avatar_updated = true` and emits `party_changed`.
+        let res1 = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v1".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(res1.avatar_updated);
+        let events1 = env.take_events();
+        assert!(events1.contains(&BusEvent::Domain(party_changed(WS, &peer_acc.party_id))));
+
+        // 2. Identical repeat AND second active connection with same `asset_id` stay no-ops.
+        let res_repeat = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v1".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(!res_repeat.avatar_updated);
+        let res_other_active = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v1".into(),
+                            connection_id: "con_v2_b".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(!res_other_active.avatar_updated);
+        assert!(env.take_events().is_empty());
+
+        // 3. New `asset_id` switches both `asset_id` and `connection_id`.
+        let res2 = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v2".into(),
+                            connection_id: "con_v2_b".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(res2.avatar_updated);
+        assert!(
+            env.take_events()
+                .contains(&BusEvent::Domain(party_changed(WS, &peer_acc.party_id)))
+        );
+
+        // 4. Switching away from a revoked stored `connection_id` succeeds even with same `asset_id`.
+        let _ = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v3".into(),
+                            connection_id: "con_v2_rev".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        let _ = env.take_events();
+        let res_rebind = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v3".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(res_rebind.avatar_updated);
+
+        // 5. Bot parties (`contact` + `contact_kind = bot`, and legacy `kind = bot`) both receive avatars.
+        let res_c_bot = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &contact_bot_acc,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.bot1.v1".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(res_c_bot.avatar_updated);
+        let res_l_bot = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &legacy_bot_acc,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.bot_legacy.v1".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(res_l_bot.avatar_updated);
+        let events_bots = env.take_events();
+        assert!(events_bots.contains(&BusEvent::Domain(party_changed(WS, &legacy_bot_party))));
+
+        store
+            .read(|r| -> steve_store::Result<()> {
+                let peer_p = r.contacts().party(&peer_acc.party_id)?.unwrap();
+                assert_eq!(
+                    peer_p.avatar.get("connection_id").and_then(Value::as_str),
+                    Some("con_v2_a")
+                );
+                let l_bot_p = r.contacts().party(&legacy_bot_party)?.unwrap();
+                assert_eq!(
+                    l_bot_p.avatar.get("asset_id").and_then(Value::as_str),
+                    Some("a.u.bot_legacy.v1")
+                );
+                assert_eq!(
+                    l_bot_p.avatar.get("url").and_then(Value::as_str),
+                    Some(format!("/api/parties/{legacy_bot_party}/avatar").as_str())
                 );
                 Ok(())
             })

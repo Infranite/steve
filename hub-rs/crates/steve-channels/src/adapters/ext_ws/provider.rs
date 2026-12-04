@@ -2357,6 +2357,9 @@ impl ChannelAdapter for ExtWs {
                         .principal
                         .display_name
                         .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                    avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                        m.principal.avatar_asset_id.as_ref(),
+                    ),
                     role: inbound_v2::map_member_role(m.role).to_owned(),
                     external: sender.external,
                 });

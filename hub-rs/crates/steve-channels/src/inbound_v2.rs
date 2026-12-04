@@ -47,7 +47,7 @@ use crate::channel::{
 };
 use crate::drivers::BoundDriver;
 use crate::ext::MessageIds;
-use crate::inbound::{ConnFacts, facts_system, identify_handle_as};
+use crate::inbound::{ConnFacts, facts_system, identify_handle_as, identify_with_aliases};
 use crate::live_turn::{CloseBotTurnParams, HandledInteraction};
 use crate::spaces::{self, Attention, Mode, NewSpace};
 use crate::{ChannelResult, Channels, incoming_reactions, messages};
@@ -1379,6 +1379,8 @@ async fn handle_message_created(
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
     let is_backfill = ev.is_backfill;
+    let sender_avatar_asset =
+        crate::avatars::sanitize_avatar_asset_id(ev.sender.avatar_asset_id.as_ref());
 
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
@@ -1462,6 +1464,23 @@ async fn handle_message_created(
             }
             Ok(())
         })?;
+    }
+
+    if !inbound.blocked
+        && let (Some(sender_acc), Some(asset_id)) = (
+            inbound.sender_account_id.as_deref(),
+            sender_avatar_asset.as_deref(),
+        )
+    {
+        let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+        crate::avatars::sync_v2_account_avatar_if_changed(
+            ch,
+            ws,
+            owner_actor,
+            conn,
+            sender_acc,
+            Some(asset_id),
+        );
     }
 
     // Owner takeover: manual owner message cancels active Bot live turns on this space.
@@ -1626,6 +1645,13 @@ async fn handle_system_notice(
     let ext_id = format!("sys:{event_id}");
     let created = if occurred_at > 0 { occurred_at } else { now };
     let empty_arr = json!([]);
+    let notice_actor = ev.actor.clone();
+    let notice_actor_avatar = notice_actor
+        .as_ref()
+        .and_then(|a| crate::avatars::sanitize_avatar_asset_id(a.avatar_asset_id.as_ref()));
+    let realm = bound.hello().realm;
+    let hooks = ch.party_hooks();
+    let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
 
     let outcome = ch.store().write(|w| -> ChannelResult<InboundV2Outcome> {
         let system_id = facts_system(w, &facts.account_id)?;
@@ -1650,6 +1676,65 @@ async fn handle_system_notice(
             prefetched_meta,
             now,
         )?;
+        if let (Some(actor_ref), Some(asset_id)) =
+            (notice_actor.as_ref(), notice_actor_avatar.as_deref())
+        {
+            let trimmed_id = actor_ref.id.as_str().trim();
+            if !matches!(actor_ref.kind, PrincipalKind::System)
+                && !trimmed_id.is_empty()
+                && trimmed_id != "0"
+            {
+                let sender = principal_to_sender(&system_id, realm.as_str(), actor_ref);
+                let mut acc_id = None;
+                for h in std::iter::once(&sender.handle.handle)
+                    .chain(sender.aliases.iter().map(|a| &a.handle))
+                {
+                    let trimmed_h = h.trim();
+                    if trimmed_h.is_empty() {
+                        continue;
+                    }
+                    if let Some(found) = steve_store::accounts::by_any_handle(w, ws, trimmed_h)? {
+                        acc_id = Some(found);
+                        break;
+                    }
+                }
+                if acc_id.is_none()
+                    && actor_ref
+                        .display_name
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty())
+                    && matches!(
+                        actor_ref.kind,
+                        PrincipalKind::Human | PrincipalKind::ExternalGuest | PrincipalKind::Bot
+                    )
+                {
+                    let source_label = format!("channel:{}", facts.adapter);
+                    acc_id = identify_with_aliases(
+                        w,
+                        ws,
+                        conn,
+                        &facts.created_by,
+                        &sender.handle,
+                        &sender.aliases,
+                        actor_ref.display_name.as_deref(),
+                        &source_label,
+                        actor_ref.kind == PrincipalKind::Bot,
+                    )
+                    .map(|id| id.account_id);
+                }
+                if let Some(ref account_id) = acc_id {
+                    crate::avatars::persist_v2_account_avatar(
+                        w,
+                        hooks,
+                        ws,
+                        owner_actor,
+                        conn,
+                        account_id,
+                        Some(asset_id),
+                    );
+                }
+            }
+        }
         let bit = steve_store::channel_spaces::identity_bit(w, &space.id, conn)?;
         let inserted = ingress::insert(
             w,
@@ -1743,6 +1828,10 @@ fn handle_reaction_changed(
     }
 
     let realm = bound.hello().realm;
+    let actor_avatar_asset =
+        crate::avatars::sanitize_avatar_asset_id(ev.actor.avatar_asset_id.as_ref());
+    let hooks = ch.party_hooks();
+    let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
     let (space_id, matched) = ch
         .store()
         .write(|w| -> ChannelResult<(Option<String>, bool)> {
@@ -1760,6 +1849,15 @@ fn handle_reaction_changed(
                 actor_is_bot,
             )
             .ok_or_else(|| ApiError::invalid("reaction_actor"))?;
+            crate::avatars::persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                owner_actor,
+                conn,
+                &actor.account_id,
+                actor_avatar_asset.as_deref(),
+            );
 
             let space = spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?;
             let target_id = match &space {
@@ -1846,6 +1944,9 @@ async fn handle_membership_changed(
                             .display_name
                             .clone()
                             .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                        avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                            m.principal.avatar_asset_id.as_ref(),
+                        ),
                         role: map_member_role(m.role).to_owned(),
                         external: sender.external,
                     }
@@ -1926,6 +2027,44 @@ async fn handle_membership_changed(
             },
             now,
         )?;
+        if matches!(ev.change, MembershipChangeKind::RoleChanged) {
+            let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+            let source_label = format!("channel:{}", facts.adapter);
+            for m in &ev.members {
+                if is_self_bot_principal(&hello, &m.principal) {
+                    continue;
+                }
+                let Some(asset_id) =
+                    crate::avatars::sanitize_avatar_asset_id(m.principal.avatar_asset_id.as_ref())
+                else {
+                    continue;
+                };
+                let sender = principal_to_sender(&system_id, realm, &m.principal);
+                let is_bot =
+                    m.principal.kind == PrincipalKind::Bot || map_member_role(m.role) == "bot";
+                if let Some(id) = identify_with_aliases(
+                    w,
+                    ws,
+                    conn,
+                    &facts.created_by,
+                    &sender.handle,
+                    &sender.aliases,
+                    m.principal.display_name.as_deref(),
+                    &source_label,
+                    is_bot,
+                ) {
+                    crate::avatars::persist_v2_account_avatar(
+                        w,
+                        ch.party_hooks(),
+                        ws,
+                        owner_actor,
+                        conn,
+                        &id.account_id,
+                        Some(&asset_id),
+                    );
+                }
+            }
+        }
         Ok(())
     })?;
 

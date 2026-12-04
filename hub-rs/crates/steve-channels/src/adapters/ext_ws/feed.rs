@@ -142,19 +142,28 @@ impl ConnectionHook for ExtWsHook {
 
 impl ExtWsHook {
     async fn name_account(&self, run: &ConnRun, hello: &ChannelHello) {
-        let Some(display) = hello
+        let display = hello
             .self_principal
             .display_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
+            .map(str::to_owned);
+        let avatar_asset =
+            crate::avatars::sanitize_avatar_asset_id(hello.self_principal.avatar_asset_id.as_ref())
+                .map(|asset_id| steve_modules::accounts::AvatarAsset {
+                    asset_id,
+                    connection_id: run.state.id.clone(),
+                    space_id: None,
+                });
+        if display.is_none() && avatar_asset.is_none() {
             return;
-        };
+        }
         let (ws, conn) = (run.state.ws.clone(), run.state.id.clone());
         let conn_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
-            name: Some(display.to_owned()),
+            name: display,
+            avatar_asset,
             ..Default::default()
         };
         let r = self

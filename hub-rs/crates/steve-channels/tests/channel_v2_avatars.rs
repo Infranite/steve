@@ -454,3 +454,543 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
     .expect("disc json");
     assert_eq!(disc_json["reason"], json!("disconnected"));
 }
+
+struct V2AvatarHarness {
+    env: TestEnv,
+    _keys: TempDir,
+    ch: Channels,
+    api: Router,
+    con: String,
+    driver: Arc<FakeChannelDriver>,
+    bound: Arc<steve_channels::drivers::BoundDriver>,
+}
+
+async fn setup_v2_avatar_harness() -> V2AvatarHarness {
+    use steve_channels::adapters::ext_ws;
+    use steve_channels::v2_session;
+
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    env.store()
+        .write(|w| {
+            steve_modules::accounts::service::ensure_seeds(w, WS)?;
+            steve_store::Systems(w).upsert_declared(
+                ext_ws::SYSTEM,
+                ext_ws::SYSTEM_LABEL,
+                "ext_ws",
+                steve_store::now(),
+            )?;
+            let owner = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))?;
+            let owner_acc = steve_store::Accounts(w).insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: ext_ws::SYSTEM.into(),
+                    party_id: owner.id.clone(),
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:u_owner_1".into(),
+                    handle_display: "fake-realm-1:id:u_owner_1".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "test".into(),
+                    source_label: "test".into(),
+                },
+            )?;
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: "con_v2_ava".into(),
+                workspace_id: WS.into(),
+                account_id: owner_acc.id,
+                adapter: ext_ws::ADAPTER.into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec![],
+                disabled_caps: vec![],
+                credential_item: None,
+                status: "ok".into(),
+                health: steve_store::HealthState::default(),
+                config: json!({
+                    "platform": "feishu",
+                    "realm": "fake-realm-1",
+                    "identity": "self",
+                }),
+                last_sync: Some(1),
+                created_by: ME.into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .expect("seed v2 harness");
+
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake.clone())
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+        .adapter(fake)
+        .build();
+    let api = api::routes(ch.clone()).with_state(env.modules.clone());
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    driver.set_platform_code("feishu");
+    let bound = v2_session::register_v2_driver(
+        &ch,
+        WS,
+        "con_v2_ava",
+        driver.clone(),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("register v2 driver");
+
+    V2AvatarHarness {
+        env,
+        _keys: keys,
+        ch,
+        api,
+        con: "con_v2_ava".into(),
+        driver,
+        bound,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sender_and_participant_avatars_persist_and_proxy_across_v2_paths() {
+    use steve_channel_api::{
+        ActorOrigin, EmojiRef, EventId, InboundEnvelope, InboundEvent, MemberRole,
+        MembershipChangeKind, MembershipEvent, MessageContent, MessageCreatedEvent, MessageLocator,
+        PrincipalKind, PrincipalRef, ReactionChangedEvent, ReactionOp, SpaceMember,
+        SystemNoticeEvent, SystemNoticeKind, TimestampMs,
+    };
+    use steve_channels::fake::v2::DEFAULT_GROUP_SPACE;
+    use steve_channels::inbound_v2;
+    use steve_types::{BusEvent, DomainEvent, PeopleEvent};
+
+    let h = setup_v2_avatar_harness().await;
+    let now = h.ch.now();
+    let env_wrap = |id: &str, ts: i64, payload: InboundEvent| InboundEnvelope {
+        event_id: EventId::new(id),
+        cursor: None,
+        occurred_at: TimestampMs::new(ts),
+        time_precision_ms: 1,
+        received_at: TimestampMs::new(ts),
+        payload,
+    };
+
+    let mut alice = PrincipalRef::human("u_sender_alice", "Alice");
+    alice.avatar_url = Some("https://evil.example/alice.png".into());
+    alice.avatar_asset_id = Some(AssetId::new("a.u.alice.v1"));
+
+    // 1. Fresh MessageCreated persists sender avatar_asset_id, ignores raw URL, and proxies PNG bytes.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_sender_fresh",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_ava_1"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: alice.clone(),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("hi with avatar"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("fresh sender msg");
+
+    let party_id_for_handle = |raw_handle: &str| -> String {
+        h.env
+            .store()
+            .read(|r| {
+                let acc_id = steve_store::Accounts(r)
+                    .by_handle(WS, steve_channels::adapters::ext_ws::SYSTEM, raw_handle)?
+                    .expect("account");
+                let acc = steve_store::Accounts(r).get(&acc_id)?.expect("acc row");
+                Ok::<_, StoreError>(acc.party_id)
+            })
+            .expect("read party id")
+    };
+    let alice_party = party_id_for_handle("fake-realm-1:id:u_sender_alice");
+    h.driver
+        .seed_media("a.u.alice.v1", "image/png", SAMPLE_PNG.to_vec());
+    let res = http_get(&h.api, &format!("/parties/{alice_party}/avatar"), WS, ME).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .expect("alice png");
+    assert_eq!(bytes.as_ref(), SAMPLE_PNG);
+    h.env
+        .store()
+        .read(|r| {
+            let p = r.contacts().party(&alice_party)?.unwrap();
+            assert_eq!(
+                p.avatar["url"],
+                json!(format!("/api/parties/{alice_party}/avatar"))
+            );
+            assert_eq!(p.avatar["asset_id"], json!("a.u.alice.v1"));
+            assert_eq!(p.avatar["connection_id"], json!(h.con));
+            Ok::<_, StoreError>(())
+        })
+        .expect("check v1 asset");
+
+    // 2. Duplicate MessageCreated with updated avatar_asset_id updates party & emits party_changed.
+    let _ = h.env.take_events();
+    let mut alice_v2 = alice.clone();
+    alice_v2.avatar_asset_id = Some(AssetId::new("a.u.alice.v2"));
+    let dup = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_sender_dup_resync",
+            now + 1_000,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_ava_1"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: alice_v2,
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("hi with avatar"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dup sender msg");
+    assert!(matches!(
+        dup,
+        inbound_v2::InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let events_dup = h.env.take_events();
+    assert!(events_dup.iter().any(|ev| matches!(
+        ev,
+        BusEvent::Domain(DomainEvent::People(PeopleEvent::Party { id, ws }))
+            if id.as_str() == alice_party && ws.as_str() == WS
+    )));
+    h.env
+        .store()
+        .read(|r| {
+            let p = r.contacts().party(&alice_party)?.unwrap();
+            assert_eq!(p.avatar["asset_id"], json!("a.u.alice.v2"));
+            Ok::<_, StoreError>(())
+        })
+        .expect("check v2 asset");
+
+    // 3. Bot sender persists avatar and serves via proxy.
+    let mut bot_sender = PrincipalRef::bot("u_grp_bot", "AlertBot");
+    bot_sender.avatar_asset_id = Some(AssetId::new("a.u.bot.v1"));
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_sender_bot",
+            now + 2_000,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_ava_bot"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: bot_sender,
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("alert"),
+                created_at: TimestampMs::new(now + 2_000),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("bot msg");
+    let bot_party = party_id_for_handle("fake-realm-1:id:u_grp_bot");
+    h.driver
+        .seed_media("a.u.bot.v1", "image/png", SAMPLE_PNG.to_vec());
+    let bot_res = http_get(&h.api, &format!("/parties/{bot_party}/avatar"), WS, ME).await;
+    assert_eq!(bot_res.status(), StatusCode::OK);
+
+    // 4. ReactionChanged persists actor avatar.
+    let mut carol = PrincipalRef::human("u_rx_carol", "Carol");
+    carol.avatar_asset_id = Some(AssetId::new("a.u.carol.v1"));
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_rx_carol",
+            now + 3_000,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_ava_1"),
+                actor: carol,
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👍"),
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("reaction carol");
+    let carol_party = party_id_for_handle("fake-realm-1:id:u_rx_carol");
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                r.contacts().party(&carol_party)?.unwrap().avatar["asset_id"],
+                json!("a.u.carol.v1")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check carol asset");
+
+    // 5. MembershipAdded (and repeated Added for existing member) + RoleChanged persist member avatars.
+    let mut dave = PrincipalRef::human("u_mem_dave", "Dave");
+    dave.avatar_asset_id = Some(AssetId::new("a.u.dave.v1"));
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_mem_add_dave",
+            now + 4_000,
+            InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: dave.clone(),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                }],
+                member_count: None,
+                external_boundary: None,
+            }),
+        ),
+    )
+    .await
+    .expect("member added");
+    let dave_party = party_id_for_handle("fake-realm-1:id:u_mem_dave");
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                r.contacts().party(&dave_party)?.unwrap().avatar["asset_id"],
+                json!("a.u.dave.v1")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check dave v1");
+
+    dave.avatar_asset_id = Some(AssetId::new("a.u.dave.v1b"));
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_mem_readd_dave",
+            now + 4_500,
+            InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: dave.clone(),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                }],
+                member_count: None,
+                external_boundary: None,
+            }),
+        ),
+    )
+    .await
+    .expect("member re-added");
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                r.contacts().party(&dave_party)?.unwrap().avatar["asset_id"],
+                json!("a.u.dave.v1b")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check dave re-added v1b");
+
+    dave.avatar_asset_id = Some(AssetId::new("a.u.dave.v2"));
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_mem_role_dave",
+            now + 5_000,
+            InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                change: MembershipChangeKind::RoleChanged,
+                members: vec![SpaceMember {
+                    principal: dave,
+                    role: MemberRole::Admin,
+                    joined_at: None,
+                }],
+                member_count: None,
+                external_boundary: None,
+            }),
+        ),
+    )
+    .await
+    .expect("member role changed");
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                r.contacts().party(&dave_party)?.unwrap().avatar["asset_id"],
+                json!("a.u.dave.v2")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check dave v2");
+
+    // 6. `sync_space_members_v2` (list_members -> reconcile_v2_member_snapshot) persists member avatars.
+    let mut eve = PrincipalRef::human("u_sync_eve", "Eve");
+    eve.avatar_asset_id = Some(AssetId::new("a.u.eve.v1"));
+    h.driver.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+            kind: V2SpaceKind::Group,
+            name: "Engineering".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(1),
+            human_member_count: Some(1),
+            bot_member_count: Some(0),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        vec![SpaceMember {
+            principal: eve,
+            role: MemberRole::Member,
+            joined_at: None,
+        }],
+        true,
+    );
+    let synced =
+        h.ch.sync_space_members_v2(WS, &h.con, DEFAULT_GROUP_SPACE)
+            .await
+            .expect("sync_space_members_v2");
+    assert!(synced);
+    let eve_party = party_id_for_handle("fake-realm-1:id:u_sync_eve");
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                r.contacts().party(&eve_party)?.unwrap().avatar["asset_id"],
+                json!("a.u.eve.v1")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check eve synced asset");
+
+    // 7. SystemNotice updates real actor's avatar, while PrincipalKind::System ("0") is ignored.
+    let mut erin = PrincipalRef::human("u_notice_erin", "Erin");
+    erin.avatar_asset_id = Some(AssetId::new("a.u.erin.v1"));
+    let mut sys0 = PrincipalRef::human("0", "System");
+    sys0.kind = PrincipalKind::System;
+    sys0.avatar_asset_id = Some(AssetId::new("a.u.sys0.ignored"));
+
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_sys_erin",
+            now + 6_000,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::MemberJoined,
+                content: MessageContent::plain("Erin joined"),
+                actor: Some(erin),
+            }),
+        ),
+    )
+    .await
+    .expect("sys notice erin");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_wrap(
+            "ev_sys_0",
+            now + 7_000,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::Other,
+                content: MessageContent::plain("System notice"),
+                actor: Some(sys0),
+            }),
+        ),
+    )
+    .await
+    .expect("sys notice 0");
+    let erin_party = party_id_for_handle("fake-realm-1:id:u_notice_erin");
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                r.contacts().party(&erin_party)?.unwrap().avatar["asset_id"],
+                json!("a.u.erin.v1")
+            );
+            assert!(
+                steve_store::Accounts(r)
+                    .by_handle(
+                        WS,
+                        steve_channels::adapters::ext_ws::SYSTEM,
+                        "fake-realm-1:id:0"
+                    )?
+                    .is_none()
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check erin and sys0");
+}
