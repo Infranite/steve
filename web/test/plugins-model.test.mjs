@@ -308,6 +308,18 @@ test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, 
 test("pluginDestination routes strictly by platform-agnostic kind", () => {
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "any-platform" })), {
     kind: "integrations",
+    href: "#/integrations/any-platform",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "acme/chat 1" })), {
+    kind: "integrations",
+    href: "#/integrations/acme%2Fchat%201",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: null })), {
+    kind: "integrations",
+    href: "#/integrations",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "   " })), {
+    kind: "integrations",
     href: "#/integrations",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "theme" })), {

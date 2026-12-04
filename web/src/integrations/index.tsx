@@ -5,6 +5,7 @@
 import { useMemo, useState } from "react"
 import {
   ArrowUpRightIcon,
+  BotIcon,
   CalendarIcon,
   ChevronRightIcon,
   CpuIcon,
@@ -15,6 +16,7 @@ import {
   PlugIcon,
   PlusIcon,
   SearchIcon,
+  UserRoundIcon,
   WebhookIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -59,8 +61,10 @@ import {
 } from "@/api/integrations"
 import {
   buildConnectionsModel,
+  buildProviderIdentityLayout,
   filterAccountConnections,
   filterDomainSections,
+  providersMissingBot,
   shouldShowBrowseControls,
   type DomainSection,
   type ResolvedConnection,
@@ -236,7 +240,13 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
       </>
     )
   }
-  const providerId = id.split("?")[0]
+  const rawProviderId = id.split("?")[0]
+  let providerId = rawProviderId
+  try {
+    providerId = decodeURIComponent(rawProviderId)
+  } catch {
+    providerId = rawProviderId
+  }
   const p = L.data.providers.find((x) => x.id === providerId)
   const platformPlugins = providerPluginsForPlatform(pluginsView, providerId)
   return (
@@ -351,7 +361,7 @@ function ConnectionsOverview({
 
   const openConnect = (sec: DomainSection) => {
     if (sec.connectableProviders.length === 1) {
-      go("#/integrations/" + sec.connectableProviders[0].id)
+      go("#/integrations/" + encodeURIComponent(sec.connectableProviders[0].id))
       return
     }
     if (sec.connectableProviders.length > 1) setPicker(sec)
@@ -467,64 +477,96 @@ function ConnectionsOverview({
 
         {view === "domain" ? (
           <>
-            {filteredDomains.active.map((sec) => (
-              <section key={sec.id} data-domain-section={sec.id}>
-                <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-                  <SectionLabel className="mb-0">
-                    <span className="inline-flex items-center gap-1.5">
-                      <DomainGlyph domain={sec.id} className="size-3.5" />
-                      <span>{domainLabel(sec.id)}</span>
-                      <span className="tabular-nums text-tertiary">{sec.entries.length}</span>
-                    </span>
-                  </SectionLabel>
-                  {sec.connectableProviders.length > 0 && (
-                    <Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" onClick={() => openConnect(sec)} data-domain-add={sec.id}>
-                      <PlusIcon className="size-3.5" />
-                      {t("integrations:view.add")}
-                    </Button>
-                  )}
-                </div>
-                <Group>
-                  {sec.entries.map(({ resolved, linked, attention }) => {
-                    const c = resolved.connection
-                    const name = c.name || c.handle
-                    return (
-                      <Row
-                        key={c.id}
-                        controls
-                        icon={<DomainGlyph domain={sec.id} />}
-                        title={
-                          <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="truncate font-medium">{name}</span>
-                            {c.identity === "bot" && <Badge tone="neutral">{t("integrations:view.botTag")}</Badge>}
-                            <AttentionBadge attention={attention} />
-                          </span>
-                        }
-                        sub={rowSubline(resolved)}
-                        onClick={() => go(connectionHref(c.id, sec.id))}
-                        data-connection-row={c.id}
-                        data-connection-domain={sec.id}
-                      >
-                        <div className="flex items-center gap-2">
-                          {linked && linked.count > 0 && (
-                            <a
-                              href={linked.href}
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 type-footnote text-blue hover:bg-accent"
-                              data-row-linked={sec.id}
-                            >
-                              <span>{formatLinkedCount(linked, t)}</span>
-                              <ArrowUpRightIcon className="size-3" aria-hidden />
-                            </a>
-                          )}
-                          <ChevronRightIcon className="size-4 text-tertiary" aria-hidden />
-                        </div>
-                      </Row>
-                    )
-                  })}
-                </Group>
-              </section>
-            ))}
+            {filteredDomains.active.map((sec) => {
+              const missingBots = !onlyAttention && !query.trim()
+                ? providersMissingBot(sec.connectableProviders, sec.id)
+                : []
+              return (
+                <section key={sec.id} data-domain-section={sec.id}>
+                  <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+                    <SectionLabel className="mb-0">
+                      <span className="inline-flex items-center gap-1.5">
+                        <DomainGlyph domain={sec.id} className="size-3.5" />
+                        <span>{domainLabel(sec.id)}</span>
+                        <span className="tabular-nums text-tertiary">{sec.entries.length}</span>
+                      </span>
+                    </SectionLabel>
+                    {sec.connectableProviders.length > 0 && (
+                      <Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" onClick={() => openConnect(sec)} data-domain-add={sec.id}>
+                        <PlusIcon className="size-3.5" />
+                        {t("integrations:view.add")}
+                      </Button>
+                    )}
+                  </div>
+                  <Group>
+                    {sec.entries.map(({ resolved, linked, attention }) => {
+                      const c = resolved.connection
+                      const name = c.name || c.handle
+                      return (
+                        <Row
+                          key={c.id}
+                          controls
+                          icon={<DomainGlyph domain={sec.id} />}
+                          title={
+                            <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+                              <span className="truncate font-medium">{name}</span>
+                              {c.identity === "bot" && <Badge tone="neutral">{t("integrations:view.botTag")}</Badge>}
+                              <AttentionBadge attention={attention} />
+                            </span>
+                          }
+                          sub={rowSubline(resolved)}
+                          onClick={() => go(connectionHref(c.id, sec.id))}
+                          data-connection-row={c.id}
+                          data-connection-domain={sec.id}
+                        >
+                          <div className="flex items-center gap-2">
+                            {linked && linked.count > 0 && (
+                              <a
+                                href={linked.href}
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 type-footnote text-blue hover:bg-accent"
+                                data-row-linked={sec.id}
+                              >
+                                <span>{formatLinkedCount(linked, t)}</span>
+                                <ArrowUpRightIcon className="size-3" aria-hidden />
+                              </a>
+                            )}
+                            <ChevronRightIcon className="size-4 text-tertiary" aria-hidden />
+                          </div>
+                        </Row>
+                      )
+                    })}
+                    {missingBots.map((provider) => {
+                      const href = `#/integrations/${encodeURIComponent(provider.id)}`
+                      return (
+                        <Row
+                          key={`add-bot-${provider.id}`}
+                          controls
+                          icon={<BotIcon className="size-4" aria-hidden />}
+                          title={<span className="truncate font-medium">{t("integrations:view.addBotTitle", { provider: provider.name })}</span>}
+                          sub={t("integrations:view.addBotSub")}
+                          onClick={() => go(href)}
+                          data-add-bot-provider={provider.id}
+                        >
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              go(href)
+                            }}
+                            data-add-bot-go={provider.id}
+                          >
+                            <PlusIcon className="size-3.5" aria-hidden />
+                            {t("integrations:view.addBotAction")}
+                          </Button>
+                        </Row>
+                      )
+                    })}
+                  </Group>
+                </section>
+              )
+            })}
 
             {visiblePlugins.length > 0 && (
               <InstalledPluginsSection
@@ -672,14 +714,16 @@ function InstalledPluginsSection({
   owner,
   title,
   showManageLink,
+  embedded = false,
   dataAttr,
   onConnect,
   onConfigureCompanion,
 }: {
   entries: PluginEntry[]
   owner: boolean
-  title: string
+  title?: string
   showManageLink?: boolean
+  embedded?: boolean
   dataAttr: "overview" | "provider"
   onConnect: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
@@ -689,27 +733,29 @@ function InstalledPluginsSection({
   const sectionAttr = dataAttr === "overview" ? { "data-integrations-plugins": "" } : { "data-provider-plugins": "" }
   return (
     <section {...sectionAttr}>
-      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-        <SectionLabel className="mb-0">
-          <span className="inline-flex items-center gap-1.5">
-            <PlugIcon className="size-3.5" aria-hidden />
-            <span>{title}</span>
-            <span className="tabular-nums text-tertiary">{entries.length}</span>
-          </span>
-        </SectionLabel>
-        {showManageLink && (
-          <Button
-            size="xs"
-            variant="ghost"
-            className="text-muted-foreground hover:text-foreground"
-            onClick={() => go("#/settings/plugins")}
-            data-integrations-manage-plugins
-          >
-            {t("integrations:plugins.managePlugins")}
-            <ArrowUpRightIcon className="size-3.5" aria-hidden />
-          </Button>
-        )}
-      </div>
+      {!embedded && (
+        <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+          <SectionLabel className="mb-0">
+            <span className="inline-flex items-center gap-1.5">
+              <PlugIcon className="size-3.5" aria-hidden />
+              <span>{title}</span>
+              <span className="tabular-nums text-tertiary">{entries.length}</span>
+            </span>
+          </SectionLabel>
+          {showManageLink && (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => go("#/settings/plugins")}
+              data-integrations-manage-plugins
+            >
+              {t("integrations:plugins.managePlugins")}
+              <ArrowUpRightIcon className="size-3.5" aria-hidden />
+            </Button>
+          )}
+        </div>
+      )}
       <Group>
         {entries.map((entry) => {
           const { store, plugin } = entry
@@ -831,9 +877,10 @@ function ProviderView({
     const domain: "feishu" | "lark" | undefined = raw === "lark" ? "lark" : raw === "feishu" ? "feishu" : undefined
     return { id: c.id, name: c.name || c.handle, domain }
   })
+  const layout = buildProviderIdentityLayout(p, insts, plugins, (entry) => entry.plugin.identities)
   const guide = p.id === "feishu"
-    ? <FeishuGuide adapters={p.adapters} bots={bots} selfDone={p.connections.some((c) => selfIds.includes(c.adapter))} callbackUrls={x.callback_urls} bare={insts.length > 0} />
-    : <WaysIn p={p} onConnect={setDlg} bare={insts.length > 0} />
+    ? <FeishuGuide adapters={p.adapters} bots={bots} selfDone={p.connections.some((c) => selfIds.includes(c.adapter))} callbackUrls={x.callback_urls} bare={layout.split || insts.length > 0} />
+    : <WaysIn p={p} onConnect={setDlg} bare={layout.split || insts.length > 0} />
   return (
     <Page
       title={p.name}
@@ -850,32 +897,110 @@ function ProviderView({
       {dlg && <ConnectDialog adapter={asAdapter(dlg, p.id)} onClose={() => setDlg(null)} done={() => go("#/integrations/" + p.id)} />}
       <div className="flex flex-col gap-8" data-provider-page={p.id}>
         {C.error && <p role="alert" className="type-callout text-destructive">{C.error.message}</p>}
-        {insts.length > 0 && (
-          <section>
-            <SectionLabel>{t("integrations:page.connectedSection", { n: insts.length })}</SectionLabel>
-            <div className="flex flex-col gap-6">
-              {insts.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
-            </div>
-          </section>
+        {layout.split ? (
+          <>
+            <section
+              className="flex flex-col gap-4"
+              data-provider-section="bot"
+              data-bot-expanded={layout.expandBuiltInBotGuide ? "true" : "false"}
+            >
+              <SectionLabel className="mb-0">
+                <span className="inline-flex items-center gap-1.5">
+                  <BotIcon className="size-3.5" aria-hidden />
+                  <span>{t("integrations:page.botSection", { provider: p.name })}</span>
+                </span>
+              </SectionLabel>
+              {layout.botInstallations.length > 0 && (
+                <div className="flex flex-col gap-6">
+                  {layout.botInstallations.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
+                </div>
+              )}
+              {layout.botPlugins.length > 0 && (
+                <InstalledPluginsSection
+                  entries={layout.botPlugins}
+                  owner={pluginOwner}
+                  embedded
+                  dataAttr="provider"
+                  onConnect={onConnectPlugin}
+                  onConfigureCompanion={onConfigureCompanion}
+                />
+              )}
+              {layout.expandBuiltInBotGuide ? guide : (
+                <Disclosure label={t("integrations:page.addAnotherBot")} data-add-another>
+                  <div className="pt-3">{guide}</div>
+                </Disclosure>
+              )}
+            </section>
+            <section className="flex flex-col gap-4" data-provider-section="self">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <SectionLabel className="mb-0">
+                  <span className="inline-flex items-center gap-1.5">
+                    <UserRoundIcon className="size-3.5" aria-hidden />
+                    <span>{t(layout.selfPlugins.length > 0 ? "integrations:page.selfPluginSection" : "integrations:page.selfSection")}</span>
+                  </span>
+                </SectionLabel>
+                {layout.selfPlugins.length > 0 && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => go("#/settings/plugins")}
+                    data-integrations-manage-plugins
+                  >
+                    {t("integrations:plugins.managePlugins")}
+                    <ArrowUpRightIcon className="size-3.5" aria-hidden />
+                  </Button>
+                )}
+              </div>
+              {layout.selfInstallations.length > 0 && (
+                <div className="flex flex-col gap-6">
+                  {layout.selfInstallations.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
+                </div>
+              )}
+              {layout.selfPlugins.length > 0 && (
+                <InstalledPluginsSection
+                  entries={layout.selfPlugins}
+                  owner={pluginOwner}
+                  embedded
+                  dataAttr="provider"
+                  onConnect={onConnectPlugin}
+                  onConfigureCompanion={onConfigureCompanion}
+                />
+              )}
+            </section>
+            <Leftovers p={p} />
+            {!insts.length && <WhatItDoes p={p} />}
+          </>
+        ) : (
+          <>
+            {insts.length > 0 && (
+              <section>
+                <SectionLabel>{t("integrations:page.connectedSection", { n: insts.length })}</SectionLabel>
+                <div className="flex flex-col gap-6">
+                  {insts.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
+                </div>
+              </section>
+            )}
+            <Leftovers p={p} />
+            {plugins.length > 0 && (
+              <InstalledPluginsSection
+                entries={plugins}
+                owner={pluginOwner}
+                title={t("integrations:plugins.providerSection")}
+                showManageLink
+                dataAttr="provider"
+                onConnect={onConnectPlugin}
+                onConfigureCompanion={onConfigureCompanion}
+              />
+            )}
+            {insts.length ? (
+              <Disclosure label={t(p.id === "feishu" ? "integrations:page.addAnotherApp" : "integrations:page.addAnother")} data-add-another>
+                <div className="pt-3">{guide}</div>
+              </Disclosure>
+            ) : guide}
+            {!insts.length && <WhatItDoes p={p} />}
+          </>
         )}
-        <Leftovers p={p} />
-        {plugins.length > 0 && (
-          <InstalledPluginsSection
-            entries={plugins}
-            owner={pluginOwner}
-            title={t("integrations:plugins.providerSection")}
-            showManageLink
-            dataAttr="provider"
-            onConnect={onConnectPlugin}
-            onConfigureCompanion={onConfigureCompanion}
-          />
-        )}
-        {insts.length ? (
-          <Disclosure label={t(p.id === "feishu" ? "integrations:page.addAnotherApp" : "integrations:page.addAnother")} data-add-another>
-            <div className="pt-3">{guide}</div>
-          </Disclosure>
-        ) : guide}
-        {!insts.length && <WhatItDoes p={p} />}
       </div>
     </Page>
   )
