@@ -3,13 +3,29 @@
 //! `/v2/media`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use steve_channel_api::{
-    ActorOrigin, AssetId, AuthState, MessageContent, PrincipalRef, ProfileDecl, RemoteSpaceId,
-    RevokeStatus, WritePolicy,
+    AckBatchReq, ActorOrigin, AssetId, AudienceSpec, AuthState, CapabilityState,
+    ChannelCapabilities, ChannelDriver, ChannelError, ChannelErrorCode, ChannelHello, CloseTurnReq,
+    ConfigureCapabilitiesReq, DeleteMessageReq, DepartmentListPage, DepartmentListReq,
+    DepartmentMembersReq, DirectoryLookupReq, DirectoryLookupRes, DirectorySearchReq,
+    DirectorySelfContext, DisconnectReq, DisconnectRes, DriverHealth, EditMessageReq, EditReceipt,
+    ErrorScope, EventId, ExpandForwardReq, ExternalBoundary, ForwardedBundle, GetMessagesReq,
+    HistoryPage, HistoryReq, InboundBatch, InboundEnvelope, InboundEvent, InteractionAck,
+    InteractionId, MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq, MediaUploadRes,
+    MemberListPage, MemberListReq, MessageContent, MessageCreatedEvent, MessageLocator,
+    MessageReceipt, OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage, PlatformMessageId,
+    PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes, ProfileDecl,
+    ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, ReactionReceipt,
+    ReactionReq, RemoteSpaceId, RetryDirective, RevokeStatus, SearchReq, SendMessageReq,
+    SettleApprovalReq, SettleHumanInputReq, SpaceKind as V2SpaceKind, SpaceListPage, SpaceListReq,
+    SpaceMetadata, SubscribeReq, SubscribeRes, SystemNoticeEvent, SystemNoticeKind,
+    ThreadHistoryReq, TimestampMs, TurnEventReq, TurnHandle, TurnReceipt, TypingReq, WritePolicy,
 };
 #[cfg(unix)]
 use steve_channel_wire::UnixChannelServer;
@@ -18,15 +34,18 @@ use steve_channels::Channels;
 use steve_channels::adapters::ext_ws::{self, ExtWs, ExtWsHook};
 use steve_channels::channel::{
     ActAsUser, ActTarget, ChannelAdapter, HandleRef, MessageRef, OutContent, ProfileAdapter,
-    ProfileQuery, ReactionKind, SendKey,
+    ProfileQuery, ReactionKind, SendKey, SpaceKind,
 };
 use steve_channels::connector::ConnectorTools;
 use steve_channels::fake::v2::{
     CapabilityProfile, DEFAULT_GROUP_SPACE, DEFAULT_PEER_ID, FakeChannelDriver,
 };
 use steve_channels::history::HistoryRead;
+use steve_channels::inbound_v2::{self, InboundV2Outcome};
 use steve_channels::lifecycle::ConnectionRuntime;
 use steve_channels::media::MediaFetch;
+use steve_channels::spaces::{self, NewSpace};
+use steve_channels::v2_session;
 use steve_flow::{FlowSetup, LinearExecutor, testkit::FakeCore};
 use steve_modules::accounts::connections::{
     self, ConnectionProvider, Connections, ConnectionsConfig, Health, ProviderError,
@@ -485,4 +504,1029 @@ fn account_changed_error_maps_to_auth() {
         ProviderError::Auth("test".into()),
         ProviderError::Auth(_)
     ));
+}
+
+fn audience_metadata_only_caps(base: ChannelCapabilities) -> ChannelCapabilities {
+    let mut caps = base;
+    caps.audience = CapabilityState::available(AudienceSpec {
+        can_list_spaces: false,
+        can_list_members: false,
+        reports_member_count: false,
+        reports_external_boundary: false,
+        receives_membership_events: false,
+        cross_app_keys: Vec::new(),
+    });
+    caps
+}
+
+fn space_meta(space_id: &str, kind: V2SpaceKind, name: &str) -> SpaceMetadata {
+    SpaceMetadata {
+        space_id: RemoteSpaceId::from(space_id),
+        kind,
+        name: name.to_owned(),
+        topic: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        member_count: None,
+        human_member_count: None,
+        bot_member_count: None,
+        external_boundary: ExternalBoundary::Unknown,
+        shared_space_key: None,
+        archived: false,
+        native_url: None,
+    }
+}
+
+type MetricKey = (String, BTreeMap<String, String>);
+type MetricMap = Arc<Mutex<BTreeMap<MetricKey, u64>>>;
+
+struct CountingRecorder(MetricMap);
+
+struct CounterHandle {
+    counts: MetricMap,
+    key: MetricKey,
+}
+
+impl metrics::CounterFn for CounterHandle {
+    fn increment(&self, value: u64) {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(self.key.clone())
+            .or_default() += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        self.counts.lock().unwrap().insert(self.key.clone(), value);
+    }
+}
+
+impl metrics::Recorder for CountingRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let labels = key
+            .labels()
+            .map(|l| (l.key().to_owned(), l.value().to_owned()))
+            .collect();
+        metrics::Counter::from_arc(Arc::new(CounterHandle {
+            counts: self.0.clone(),
+            key: (key.name().to_owned(), labels),
+        }))
+    }
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+fn ensure_metric_recorder() -> &'static MetricMap {
+    static COUNTS: OnceLock<MetricMap> = OnceLock::new();
+    COUNTS.get_or_init(|| {
+        let counts: MetricMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let _ = metrics::set_global_recorder(CountingRecorder(counts.clone()));
+        counts
+    })
+}
+
+fn metric_count(counts: &MetricMap, name: &str, labels: &[(&str, &str)]) -> u64 {
+    let map: BTreeMap<String, String> = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    counts
+        .lock()
+        .unwrap()
+        .get(&(name.to_owned(), map))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+enum GetSpaceFault {
+    Delay(Duration),
+    Error,
+    Mismatch,
+    Barrier {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    },
+}
+
+struct FaultySpaceDriver {
+    inner: Arc<FakeChannelDriver>,
+    faults: Mutex<BTreeMap<String, GetSpaceFault>>,
+    fail_list_members: AtomicBool,
+}
+
+impl FaultySpaceDriver {
+    fn new(inner: Arc<FakeChannelDriver>) -> Self {
+        Self {
+            inner,
+            faults: Mutex::new(BTreeMap::new()),
+            fail_list_members: AtomicBool::new(false),
+        }
+    }
+
+    fn set_fault(&self, space_id: &str, fault: GetSpaceFault) {
+        self.faults
+            .lock()
+            .unwrap()
+            .insert(space_id.to_owned(), fault);
+    }
+
+    fn set_fail_list_members(&self, fail: bool) {
+        self.fail_list_members
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ChannelDriver for FaultySpaceDriver {
+    async fn hello(&self) -> Result<ChannelHello, ChannelError> {
+        self.inner.hello().await
+    }
+    async fn ping(&self) -> Result<TimestampMs, ChannelError> {
+        self.inner.ping().await
+    }
+    async fn health(&self) -> Result<DriverHealth, ChannelError> {
+        self.inner.health().await
+    }
+    async fn disconnect(&self, req: DisconnectReq) -> Result<DisconnectRes, ChannelError> {
+        self.inner.disconnect(req).await
+    }
+    async fn configure_capabilities(
+        &self,
+        req: ConfigureCapabilitiesReq,
+    ) -> Result<ChannelCapabilities, ChannelError> {
+        self.inner.configure_capabilities(req).await
+    }
+    async fn subscribe(
+        &self,
+        req: SubscribeReq,
+    ) -> Result<(SubscribeRes, tokio::sync::mpsc::Receiver<InboundBatch>), ChannelError> {
+        self.inner.subscribe(req).await
+    }
+    async fn ack(&self, req: AckBatchReq) -> Result<(), ChannelError> {
+        self.inner.ack(req).await
+    }
+    async fn get_space(&self, space_id: &RemoteSpaceId) -> Result<SpaceMetadata, ChannelError> {
+        let fault = self.faults.lock().unwrap().get(space_id.as_str()).cloned();
+        match fault {
+            Some(GetSpaceFault::Delay(d)) => {
+                tokio::time::sleep(d).await;
+                self.inner.get_space(space_id).await
+            }
+            Some(GetSpaceFault::Error) => Err(ChannelError::simple(
+                ChannelErrorCode::InternalError,
+                RetryDirective::Backoff,
+                ErrorScope::TargetSpace,
+            )),
+            Some(GetSpaceFault::Mismatch) => {
+                let mut meta = self.inner.get_space(space_id).await?;
+                meta.space_id = RemoteSpaceId::from("oc_mismatched_other_9999999999999999");
+                Ok(meta)
+            }
+            Some(GetSpaceFault::Barrier { entered, release }) => {
+                entered.notify_one();
+                release.notified().await;
+                self.inner.get_space(space_id).await
+            }
+            None => self.inner.get_space(space_id).await,
+        }
+    }
+    async fn list_spaces(&self, req: SpaceListReq) -> Result<SpaceListPage, ChannelError> {
+        self.inner.list_spaces(req).await
+    }
+    async fn list_members(&self, req: MemberListReq) -> Result<MemberListPage, ChannelError> {
+        if self
+            .fail_list_members
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ChannelError::simple(
+                ChannelErrorCode::RateLimited,
+                RetryDirective::Backoff,
+                ErrorScope::TargetSpace,
+            ));
+        }
+        self.inner.list_members(req).await
+    }
+    async fn lookup_principals(
+        &self,
+        req: ProfileLookupReq,
+    ) -> Result<ProfileLookupRes, ChannelError> {
+        self.inner.lookup_principals(req).await
+    }
+    async fn open_direct_space(
+        &self,
+        req: OpenDirectSpaceReq,
+    ) -> Result<SpaceMetadata, ChannelError> {
+        self.inner.open_direct_space(req).await
+    }
+    async fn directory_self_context(&self) -> Result<DirectorySelfContext, ChannelError> {
+        self.inner.directory_self_context().await
+    }
+    async fn directory_lookup_people(
+        &self,
+        req: DirectoryLookupReq,
+    ) -> Result<DirectoryLookupRes, ChannelError> {
+        self.inner.directory_lookup_people(req).await
+    }
+    async fn directory_list_departments(
+        &self,
+        req: DepartmentListReq,
+    ) -> Result<DepartmentListPage, ChannelError> {
+        self.inner.directory_list_departments(req).await
+    }
+    async fn directory_list_department_members(
+        &self,
+        req: DepartmentMembersReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        self.inner.directory_list_department_members(req).await
+    }
+    async fn directory_search_people(
+        &self,
+        req: DirectorySearchReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        self.inner.directory_search_people(req).await
+    }
+    async fn get_messages(
+        &self,
+        req: GetMessagesReq,
+    ) -> Result<Vec<Option<MessageCreatedEvent>>, ChannelError> {
+        self.inner.get_messages(req).await
+    }
+    async fn list_history(&self, req: HistoryReq) -> Result<HistoryPage, ChannelError> {
+        self.inner.list_history(req).await
+    }
+    async fn list_thread_messages(
+        &self,
+        req: ThreadHistoryReq,
+    ) -> Result<HistoryPage, ChannelError> {
+        self.inner.list_thread_messages(req).await
+    }
+    async fn expand_forward(&self, req: ExpandForwardReq) -> Result<ForwardedBundle, ChannelError> {
+        self.inner.expand_forward(req).await
+    }
+    async fn search_messages(&self, req: SearchReq) -> Result<HistoryPage, ChannelError> {
+        self.inner.search_messages(req).await
+    }
+    async fn send_message(&self, req: SendMessageReq) -> Result<MessageReceipt, ChannelError> {
+        self.inner.send_message(req).await
+    }
+    async fn edit_message(&self, req: EditMessageReq) -> Result<EditReceipt, ChannelError> {
+        self.inner.edit_message(req).await
+    }
+    async fn delete_message(&self, req: DeleteMessageReq) -> Result<(), ChannelError> {
+        self.inner.delete_message(req).await
+    }
+    async fn mutate_reaction(
+        &self,
+        req: ReactionReq,
+    ) -> Result<Option<ReactionReceipt>, ChannelError> {
+        self.inner.mutate_reaction(req).await
+    }
+    async fn mark_read(&self, req: MarkReadReq) -> Result<(), ChannelError> {
+        self.inner.mark_read(req).await
+    }
+    async fn send_typing(&self, req: TypingReq) -> Result<(), ChannelError> {
+        self.inner.send_typing(req).await
+    }
+    async fn ack_interaction(
+        &self,
+        interaction_id: &InteractionId,
+        ack: InteractionAck,
+    ) -> Result<(), ChannelError> {
+        self.inner.ack_interaction(interaction_id, ack).await
+    }
+    async fn open_turn(&self, req: OpenTurnReq) -> Result<TurnHandle, ChannelError> {
+        self.inner.open_turn(req).await
+    }
+    async fn push_turn_event(&self, req: TurnEventReq) -> Result<(), ChannelError> {
+        self.inner.push_turn_event(req).await
+    }
+    async fn close_turn(&self, req: CloseTurnReq) -> Result<TurnReceipt, ChannelError> {
+        self.inner.close_turn(req).await
+    }
+    async fn prompt_approval(
+        &self,
+        req: PromptApprovalReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.prompt_approval(req).await
+    }
+    async fn settle_approval(&self, req: SettleApprovalReq) -> Result<EditReceipt, ChannelError> {
+        self.inner.settle_approval(req).await
+    }
+    async fn prompt_human_input(
+        &self,
+        req: PromptHumanInputReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.prompt_human_input(req).await
+    }
+    async fn settle_human_input(
+        &self,
+        req: SettleHumanInputReq,
+    ) -> Result<EditReceipt, ChannelError> {
+        self.inner.settle_human_input(req).await
+    }
+    async fn send_proactive_notify(
+        &self,
+        req: ProactiveNotifyReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.send_proactive_notify(req).await
+    }
+    async fn download_media(&self, req: MediaDownloadReq) -> Result<MediaPayload, ChannelError> {
+        self.inner.download_media(req).await
+    }
+    async fn upload_media(&self, req: MediaUploadReq) -> Result<MediaUploadRes, ChannelError> {
+        self.inner.upload_media(req).await
+    }
+    async fn profile_call(&self, req: ProfileCallReq) -> Result<ProfileCallRes, ChannelError> {
+        self.inner.profile_call(req).await
+    }
+}
+
+/// Regression for #992 (production shape): `channel.v2` `MessageCreated` and `SystemNotice` events
+/// carry no space name/kind. When `audience` is usable (even with `can_list_members: false`) across
+/// both `ext_ws` (no `ChannelAdapter`) and `ext_ws.bot`, the very first event must fetch `get_space`
+/// before persisting the space so `name`, `kind`, and `spaces::out` are accurate immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_inbound_v2_event_fetches_space_metadata_without_can_list_members_for_own_and_bot() {
+    // 1. `ext_ws` (own-account, no `.adapter(...)`): `Group`, `Channel`, `Forum`, and `SystemNotice`.
+    let own_h = Harness::new();
+    let own_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    own_fake.set_platform_code("feishu");
+    own_fake.set_capabilities(audience_metadata_only_caps(
+        CapabilityProfile::DelegatedUser.capabilities(),
+    ));
+
+    let oc_group = "oc_01000000000000000000000000000001";
+    let oc_channel = "oc_01000000000000000000000000000002";
+    let oc_forum = "oc_01000000000000000000000000000003";
+    let oc_sys = "oc_01000000000000000000000000000004";
+    own_fake.upsert_space(
+        space_meta(oc_group, V2SpaceKind::Group, "架构评审群"),
+        Vec::new(),
+        false,
+    );
+    own_fake.upsert_space(
+        space_meta(oc_channel, V2SpaceKind::Channel, "发布公告"),
+        Vec::new(),
+        false,
+    );
+    own_fake.upsert_space(
+        space_meta(oc_forum, V2SpaceKind::Forum, "技术论坛"),
+        Vec::new(),
+        false,
+    );
+    own_fake.upsert_space(
+        space_meta(oc_sys, V2SpaceKind::Channel, "系统通知频道"),
+        Vec::new(),
+        false,
+    );
+
+    let own_srv = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, own_fake.clone())
+        .await
+        .expect("start own ws server");
+    let own_conn = own_h
+        .connect_ws(ext_ws::ADAPTER, &own_srv.ws_url(), DEFAULT_TEST_WS_TOKEN)
+        .await;
+    eventually("own ws driver registered and subscribed", || async {
+        own_h.channels.drivers().get(&own_conn).is_some() && own_fake.subscriber_count() > 0
+    })
+    .await;
+
+    own_fake.inject_message(
+        RemoteSpaceId::from(oc_group),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("first group message"),
+        None,
+        None,
+    );
+    own_fake.inject_message(
+        RemoteSpaceId::from(oc_channel),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("first channel message"),
+        None,
+        None,
+    );
+    own_fake.inject_message(
+        RemoteSpaceId::from(oc_forum),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("first forum message"),
+        None,
+        None,
+    );
+    own_fake.inject_system_notice(SystemNoticeEvent {
+        space_id: RemoteSpaceId::from(oc_sys),
+        thread_id: None,
+        notice_kind: SystemNoticeKind::SpaceRenamed,
+        content: MessageContent::plain("channel created notice"),
+        actor: None,
+    });
+
+    eventually("all 4 own ext_ws spaces created with metadata", || async {
+        own_h
+            .env
+            .store()
+            .read(|r| -> steve_channels::ChannelResult<bool> {
+                let mut ready = true;
+                for ext in [oc_group, oc_channel, oc_forum, oc_sys] {
+                    if spaces::find_as(r, WS, &own_conn, ext, Some("feishu"))?.is_none() {
+                        ready = false;
+                    }
+                }
+                Ok(ready)
+            })
+            .unwrap()
+    })
+    .await;
+
+    own_h
+        .env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            for (ext, expected_name, expected_db_kind, expected_out_kind) in [
+                (oc_group, "架构评审群", "group", "group"),
+                (oc_channel, "发布公告", "channel", "topic_group"),
+                (oc_forum, "技术论坛", "channel", "topic_group"),
+                (oc_sys, "系统通知频道", "channel", "topic_group"),
+            ] {
+                let sp = spaces::find_as(r, WS, &own_conn, ext, Some("feishu"))?
+                    .unwrap_or_else(|| panic!("missing space {ext}"));
+                assert_eq!(sp.name, expected_name, "DB name for {ext}");
+                assert_eq!(sp.kind, expected_db_kind, "DB kind for {ext}");
+                let out = spaces::out(r, &sp)?;
+                assert_eq!(out.title, expected_name, "spaces::out title for {ext}");
+                assert_eq!(out.kind, expected_out_kind, "spaces::out kind for {ext}");
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. `ext_ws.bot` (`.adapter(...)`): `Channel` first message + `Group` system notice.
+    let bot_h = Harness::new();
+    let bot_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    bot_fake.set_platform_code("feishu");
+    bot_fake.set_capabilities(audience_metadata_only_caps(
+        CapabilityProfile::FullBot.capabilities(),
+    ));
+
+    let oc_bot_channel = "oc_02000000000000000000000000000001";
+    let oc_bot_sys = "oc_02000000000000000000000000000002";
+    bot_fake.upsert_space(
+        space_meta(oc_bot_channel, V2SpaceKind::Channel, "机器人话题群"),
+        Vec::new(),
+        false,
+    );
+    bot_fake.upsert_space(
+        space_meta(oc_bot_sys, V2SpaceKind::Group, "机器人通知群"),
+        Vec::new(),
+        false,
+    );
+
+    let bot_srv = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, bot_fake.clone())
+        .await
+        .expect("start bot ws server");
+    let bot_conn = bot_h
+        .connect_ws(
+            ext_ws::BOT_ADAPTER,
+            &bot_srv.ws_url(),
+            DEFAULT_TEST_WS_TOKEN,
+        )
+        .await;
+    eventually("bot ws driver registered and subscribed", || async {
+        bot_h.channels.drivers().get(&bot_conn).is_some() && bot_fake.subscriber_count() > 0
+    })
+    .await;
+
+    bot_fake.inject_message(
+        RemoteSpaceId::from(oc_bot_channel),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Bob"),
+        ActorOrigin::Peer,
+        MessageContent::plain("first bot channel msg"),
+        None,
+        None,
+    );
+    bot_fake.inject_system_notice(SystemNoticeEvent {
+        space_id: RemoteSpaceId::from(oc_bot_sys),
+        thread_id: None,
+        notice_kind: SystemNoticeKind::SpaceRenamed,
+        content: MessageContent::plain("bot system notice"),
+        actor: None,
+    });
+
+    eventually("bot ext_ws spaces created with metadata", || async {
+        bot_h
+            .env
+            .store()
+            .read(|r| -> steve_channels::ChannelResult<bool> {
+                let s1 = spaces::find_as(r, WS, &bot_conn, oc_bot_channel, Some("feishu"))?;
+                let s2 = spaces::find_as(r, WS, &bot_conn, oc_bot_sys, Some("feishu"))?;
+                Ok(s1.is_some() && s2.is_some())
+            })
+            .unwrap()
+    })
+    .await;
+
+    bot_h
+        .env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            for (ext, expected_name, expected_db_kind, expected_out_kind) in [
+                (oc_bot_channel, "机器人话题群", "channel", "topic_group"),
+                (oc_bot_sys, "机器人通知群", "group", "group"),
+            ] {
+                let sp = spaces::find_as(r, WS, &bot_conn, ext, Some("feishu"))?
+                    .unwrap_or_else(|| panic!("missing bot space {ext}"));
+                assert_eq!(sp.name, expected_name, "DB name for {ext}");
+                assert_eq!(sp.kind, expected_db_kind, "DB kind for {ext}");
+                let out = spaces::out(r, &sp)?;
+                assert_eq!(out.title, expected_name, "spaces::out title for {ext}");
+                assert_eq!(out.kind, expected_out_kind, "spaces::out kind for {ext}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_v2_empty_space_backfill_cas_timeout_failures_and_metrics() {
+    let counts = ensure_metric_recorder();
+    let h = Harness::new();
+    let inner = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    inner.set_platform_code("feishu");
+    inner.set_capabilities(audience_metadata_only_caps(
+        CapabilityProfile::DelegatedUser.capabilities(),
+    ));
+
+    // Seed connection row without flushing events into `ConnectionRuntime` so `FaultySpaceDriver`
+    // owns the registered `BoundDriver`.
+    let bootstrap_srv = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, inner.clone())
+        .await
+        .expect("start bootstrap ws server");
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        ext_ws::URL.to_string(),
+        Zeroizing::new(bootstrap_srv.ws_url()),
+    );
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create conn")
+        .id;
+    let _ = h.env.take_events();
+    drop(bootstrap_srv);
+
+    let faulty = Arc::new(FaultySpaceDriver::new(inner.clone()));
+    let bound = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &conn,
+        faulty.clone(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("register FaultySpaceDriver");
+    let now = h.channels.now();
+
+    let env_msg = |ev_id: &str, space: &str, text: &str, offset: i64| InboundEnvelope {
+        event_id: EventId::new(ev_id),
+        cursor: None,
+        occurred_at: TimestampMs::new(now + offset),
+        time_precision_ms: 1,
+        received_at: TimestampMs::new(now + offset),
+        payload: InboundEvent::MessageCreated(MessageCreatedEvent {
+            locator: MessageLocator::from_platform(
+                RemoteSpaceId::from(space),
+                PlatformMessageId::new(format!("om_{ev_id}")),
+            ),
+            thread_id: None,
+            root_locator: None,
+            reply_to: None,
+            sender: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            actor_origin: ActorOrigin::Peer,
+            content: MessageContent::plain(text),
+            created_at: TimestampMs::new(now + offset),
+            edited_at: None,
+            mentions_self: false,
+            is_backfill: false,
+            reactions: Vec::new(),
+            deleted: None,
+        }),
+    };
+
+    let seed_empty_space = |ext: &str| {
+        h.env
+            .store()
+            .write(|w| {
+                let (sp, created) = spaces::locate_or_create(
+                    w,
+                    &NewSpace {
+                        ws: WS,
+                        system_id: ext_ws::SYSTEM,
+                        connection_id: &conn,
+                        kind: SpaceKind::Group,
+                        external_id: ext,
+                        name: "",
+                        member_count: 0,
+                        bot_count: None,
+                        has_external: false,
+                        membership_verified_conn: None,
+                        muted: false,
+                        now,
+                        platform: Some("feishu"),
+                    },
+                )?;
+                assert!(created);
+                Ok::<_, steve_modules::ApiError>(sp)
+            })
+            .expect("seed empty space")
+    };
+
+    // a) Existing empty-name space backfills name + kind on MessageCreated (`can_list_members: false`).
+    let oc_backfill_msg = "oc_03000000000000000000000000000001";
+    let _ = seed_empty_space(oc_backfill_msg);
+    inner.upsert_space(
+        space_meta(oc_backfill_msg, V2SpaceKind::Channel, "补齐群名"),
+        Vec::new(),
+        false,
+    );
+    let out = inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg("ev_bf_1", oc_backfill_msg, "hello backfill", 1),
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("message backfill");
+    assert!(matches!(
+        out,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    h.env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp = spaces::find_as(r, WS, &conn, oc_backfill_msg, Some("feishu"))?.unwrap();
+            assert_eq!(sp.name, "补齐群名");
+            assert_eq!(sp.kind, "channel");
+            Ok(())
+        })
+        .unwrap();
+
+    // b) Existing empty-name space backfills name + kind on SystemNotice (`can_list_members: false`).
+    let oc_backfill_sys = "oc_03000000000000000000000000000002";
+    let _ = seed_empty_space(oc_backfill_sys);
+    inner.upsert_space(
+        space_meta(oc_backfill_sys, V2SpaceKind::Forum, "通知补齐群"),
+        Vec::new(),
+        false,
+    );
+    let sys_out = inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_sys_bf_1"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 2),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 2),
+            payload: InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::from(oc_backfill_sys),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::SpaceRenamed,
+                content: MessageContent::plain("notice backfill"),
+                actor: None,
+            }),
+        },
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("system notice backfill");
+    assert!(matches!(sys_out, InboundV2Outcome::SystemNotice { .. }));
+    h.env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp = spaces::find_as(r, WS, &conn, oc_backfill_sys, Some("feishu"))?.unwrap();
+            assert_eq!(sp.name, "通知补齐群");
+            assert_eq!(sp.kind, "channel");
+            Ok(())
+        })
+        .unwrap();
+
+    // c) TOCTOU guard: concurrent `rename_only` while `get_space` is in flight wins cleanly.
+    let oc_cas = "oc_03000000000000000000000000000003";
+    let cas_sp = seed_empty_space(oc_cas);
+    inner.upsert_space(
+        space_meta(oc_cas, V2SpaceKind::Group, "旧群名"),
+        Vec::new(),
+        false,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    faulty.set_fault(
+        oc_cas,
+        GetSpaceFault::Barrier {
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    );
+    let before_stale = metric_count(
+        counts,
+        "steve_channel_v2_space_metadata_fetch_total",
+        &[("source", "message_created"), ("result", "stale")],
+    );
+    let ch_clone = h.channels.clone();
+    let bound_clone = bound.clone();
+    let env_cas = env_msg("ev_cas_1", oc_cas, "msg during concurrent rename", 3);
+    let handle = tokio::spawn(async move {
+        inbound_v2::handle_envelope_with_timeout(
+            &ch_clone,
+            WS,
+            &bound_clone,
+            env_cas,
+            Duration::from_secs(2),
+        )
+        .await
+    });
+    entered.notified().await;
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_spaces::registration::rename_only(
+                w,
+                &cas_sp.id,
+                "并发新群名",
+                cas_sp.updated + 10,
+            )
+        })
+        .expect("concurrent rename_only");
+    release.notify_one();
+    let cas_res = handle.await.expect("join").expect("cas inbound");
+    assert!(matches!(
+        cas_res,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    h.env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp = spaces::find_as(r, WS, &conn, oc_cas, Some("feishu"))?.unwrap();
+            assert_eq!(sp.name, "并发新群名");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_space_metadata_fetch_total",
+            &[("source", "message_created"), ("result", "stale")],
+        ) - before_stale,
+        1
+    );
+
+    // d) Timeout fail-open: slow `get_space` hits `call_timeout` promptly without dropping message.
+    let oc_timeout = "oc_03000000000000000000000000000004";
+    inner.upsert_space(
+        space_meta(oc_timeout, V2SpaceKind::Channel, "超时群名"),
+        Vec::new(),
+        false,
+    );
+    faulty.set_fault(oc_timeout, GetSpaceFault::Delay(Duration::from_millis(250)));
+    let before_timeout = metric_count(
+        counts,
+        "steve_channel_v2_space_metadata_fetch_total",
+        &[("source", "message_created"), ("result", "timeout")],
+    );
+    let t0 = std::time::Instant::now();
+    let to_out = inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg("ev_to_1", oc_timeout, "msg on timeout", 4),
+        Duration::from_millis(50),
+    )
+    .await
+    .expect("timeout inbound");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(matches!(
+        to_out,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    h.env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp = spaces::find_as(r, WS, &conn, oc_timeout, Some("feishu"))?.unwrap();
+            assert_eq!(sp.name, "");
+            assert_eq!(sp.kind, "group");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_space_metadata_fetch_total",
+            &[("source", "message_created"), ("result", "timeout")],
+        ) - before_timeout,
+        1
+    );
+
+    // e) RPC error and mismatched `space_id`: fail-open storage + metric counters.
+    let oc_err = "oc_03000000000000000000000000000005";
+    let oc_mismatch = "oc_03000000000000000000000000000006";
+    inner.upsert_space(
+        space_meta(oc_err, V2SpaceKind::Group, "出错群名"),
+        Vec::new(),
+        false,
+    );
+    inner.upsert_space(
+        space_meta(oc_mismatch, V2SpaceKind::Channel, "串号群名"),
+        Vec::new(),
+        false,
+    );
+    faulty.set_fault(oc_err, GetSpaceFault::Error);
+    faulty.set_fault(oc_mismatch, GetSpaceFault::Mismatch);
+
+    let before_err = metric_count(
+        counts,
+        "steve_channel_v2_space_metadata_fetch_total",
+        &[("source", "message_created"), ("result", "error")],
+    );
+    let before_mismatch = metric_count(
+        counts,
+        "steve_channel_v2_space_metadata_fetch_total",
+        &[("source", "message_created"), ("result", "mismatch")],
+    );
+    let err_out = inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg("ev_err_1", oc_err, "msg on error", 5),
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("err inbound");
+    assert!(matches!(
+        err_out,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    let mm_out = inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg("ev_mm_1", oc_mismatch, "msg on mismatch", 6),
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("mismatch inbound");
+    assert!(matches!(
+        mm_out,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    h.env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp = spaces::find_as(r, WS, &conn, oc_mismatch, Some("feishu"))?.unwrap();
+            assert_eq!(sp.name, "");
+            assert_eq!(sp.kind, "group");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_space_metadata_fetch_total",
+            &[("source", "message_created"), ("result", "error")],
+        ) - before_err,
+        1
+    );
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_space_metadata_fetch_total",
+            &[("source", "message_created"), ("result", "mismatch")],
+        ) - before_mismatch,
+        1
+    );
+
+    // f) Member sync failure: `list_members` errors are logged and counted instead of dropped.
+    let oc_mem_fail = "oc_03000000000000000000000000000007";
+    inner.upsert_space(
+        space_meta(oc_mem_fail, V2SpaceKind::Group, "成员失败群"),
+        Vec::new(),
+        false,
+    );
+    let mut caps_with_members = bound.hello().capabilities;
+    caps_with_members.audience = CapabilityState::available(AudienceSpec {
+        can_list_spaces: false,
+        can_list_members: true,
+        reports_member_count: true,
+        reports_external_boundary: false,
+        receives_membership_events: false,
+        cross_app_keys: Vec::new(),
+    });
+    bound.update_capabilities(caps_with_members.clone());
+    inner.set_capabilities(caps_with_members);
+    faulty.set_fail_list_members(true);
+
+    let before_list_err = metric_count(
+        counts,
+        "steve_channel_v2_member_sync_failures_total",
+        &[("source", "member_sync"), ("reason", "list_members_error")],
+    );
+    let before_incomplete = metric_count(
+        counts,
+        "steve_channel_v2_member_sync_failures_total",
+        &[("source", "message_created"), ("reason", "incomplete")],
+    );
+    let mem_out = inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg("ev_mem_1", oc_mem_fail, "msg with member sync err", 7),
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("member sync err inbound");
+    assert!(matches!(
+        mem_out,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    h.env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<()> {
+            let sp = spaces::find_as(r, WS, &conn, oc_mem_fail, Some("feishu"))?.unwrap();
+            assert_eq!(sp.name, "成员失败群");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_member_sync_failures_total",
+            &[("source", "member_sync"), ("reason", "list_members_error")],
+        ) - before_list_err,
+        1
+    );
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_member_sync_failures_total",
+            &[("source", "message_created"), ("reason", "incomplete")],
+        ) - before_incomplete,
+        1
+    );
 }
