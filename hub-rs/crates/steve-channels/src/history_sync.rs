@@ -820,8 +820,12 @@ pub async fn sync_space_if_stale_with_config(
             )
             .increment(1);
             if SpaceKind::parse(&space.kind).is_some_and(SpaceKind::is_group)
+                && !ch.closed_token().is_cancelled()
                 && bound.effective_hello().capabilities.audience.is_usable()
                 && !bound.is_get_space_unsupported()
+                && !ch
+                    .group_avatar_backfill()
+                    .is_suppressed(&conn_id, &space.external_id)
             {
                 let space_id_bg = space.id.clone();
                 let missing_avatar = ch
@@ -836,35 +840,16 @@ pub async fn sync_space_if_stale_with_config(
                     })
                     .unwrap_or(false);
                 if missing_avatar {
-                    let ch_bg = ch.clone();
-                    let ws_bg = viewer.ws.clone();
-                    let conn_bg = conn_id.clone();
-                    let bound_bg = Arc::clone(&bound);
                     let remote_id = RemoteSpaceId::new(space.external_id.clone());
-                    let call_timeout = cfg.call_timeout;
-                    let cancel = ch.closed_token();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = cancel.cancelled() => {}
-                            res_ava = crate::inbound_v2::backfill_space_avatar_if_missing(
-                                &ch_bg,
-                                &ws_bg,
-                                &conn_bg,
-                                &bound_bg,
-                                &remote_id,
-                                "on_demand",
-                                call_timeout,
-                            ) => {
-                                if let Err(err) = res_ava {
-                                    tracing::debug!(
-                                        space = %remote_id,
-                                        conn = conn_bg,
-                                        "on-demand group avatar backfill failed: {err}"
-                                    );
-                                }
-                            }
-                        }
-                    });
+                    let _ = crate::inbound_v2::spawn_group_avatar_backfill(
+                        ch,
+                        &viewer.ws,
+                        &conn_id,
+                        Arc::clone(&bound),
+                        &remote_id,
+                        "on_demand",
+                        cfg.call_timeout,
+                    );
                 }
             }
             outcome

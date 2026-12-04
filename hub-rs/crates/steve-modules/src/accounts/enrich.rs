@@ -480,7 +480,8 @@ impl Enriching<'_, '_> {
                             .flatten()
                             .is_some_and(|rc| rc.workspace_id == ws && rc.status != "revoked")
                 });
-            let needs_update = cur_asset != Some(asset_id)
+            let asset_changed = cur_asset != Some(asset_id);
+            let needs_update = asset_changed
                 || !keep_existing_conn
                 || cur_url != Some(proxy_url.as_str())
                 || (space_id.is_some() && av.get("space_id").and_then(Value::as_str) != space_id);
@@ -491,6 +492,8 @@ impl Enriching<'_, '_> {
                 }
                 if let Some(sid) = space_id {
                     av.insert("space_id".into(), json!(sid));
+                } else if asset_changed {
+                    av.remove("space_id");
                 }
                 av.insert("url".into(), json!(proxy_url));
                 tx.contacts().set_avatar(&party.id, &Value::Object(av))?;
@@ -1427,7 +1430,61 @@ mod tests {
         assert!(!res_other_active.avatar_updated);
         assert!(env.take_events().is_empty());
 
-        // 3. New `asset_id` switches both `asset_id` and `connection_id`.
+        // 3. New `asset_id` switches both `asset_id` and `connection_id`, and clears stale
+        //    `space_id` when the replacement asset omits `space_id` while keeping `space_id` for
+        //    same-asset updates that omit `space_id`.
+        let res_with_space = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v1".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: Some("sp_old_ctx".into()),
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(res_with_space.avatar_updated);
+        let res_same_asset_no_space = store
+            .write(|tx| {
+                enrich(
+                    tx,
+                    &p.hooks,
+                    WS,
+                    ME,
+                    &peer_acc.account_id,
+                    &Enrichment {
+                        avatar_asset: Some(AvatarAsset {
+                            asset_id: "a.u.71001.v1".into(),
+                            connection_id: "con_v2_a".into(),
+                            space_id: None,
+                        }),
+                        ..Enrichment::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(!res_same_asset_no_space.avatar_updated);
+        store
+            .read(|r| -> steve_store::Result<()> {
+                let p_row = r.contacts().party(&peer_acc.party_id)?.unwrap();
+                assert_eq!(
+                    p_row.avatar.get("space_id").and_then(Value::as_str),
+                    Some("sp_old_ctx")
+                );
+                Ok(())
+            })
+            .unwrap();
+        let _ = env.take_events();
+
         let res2 = store
             .write(|tx| {
                 enrich(
@@ -1448,6 +1505,16 @@ mod tests {
             })
             .unwrap();
         assert!(res2.avatar_updated);
+        store
+            .read(|r| -> steve_store::Result<()> {
+                let p_row = r.contacts().party(&peer_acc.party_id)?.unwrap();
+                assert!(
+                    p_row.avatar.get("space_id").is_none(),
+                    "switching to a new asset without space_id must drop stale space_id"
+                );
+                Ok(())
+            })
+            .unwrap();
         assert!(
             env.take_events()
                 .contains(&BusEvent::Domain(party_changed(WS, &peer_acc.party_id)))
