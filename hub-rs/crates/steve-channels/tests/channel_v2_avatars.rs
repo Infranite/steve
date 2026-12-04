@@ -994,3 +994,334 @@ async fn sender_and_participant_avatars_persist_and_proxy_across_v2_paths() {
         })
         .expect("check erin and sys0");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_avatar_backfill_persists_on_inbound_backfill_and_on_demand_open() {
+    use steve_channel_api::{
+        ActorOrigin, EventId, InboundEnvelope, InboundEvent, MessageContent, MessageCreatedEvent,
+        MessageLocator, PrincipalRef, TimestampMs,
+    };
+    use steve_channels::adapters::ext_ws;
+    use steve_channels::history_sync::{SpaceBackfillStatus, SpaceSyncOutcome};
+    use steve_channels::inbound_v2;
+    use steve_channels::spaces::{self, NewSpace};
+    use steve_store::channel_positions;
+    use steve_store::channel_spaces::v2 as space_v2;
+    use steve_types::{BusEvent, ChannelsEvent, DomainEvent};
+
+    let h = setup_v2_avatar_harness().await;
+    let now = h.ch.now();
+    let viewer = h.ch.modules().viewer(&caller(WS, ME)).expect("viewer");
+
+    let env_msg =
+        |id: &str, space_ext: &str, msg_src: &str, ts: i64, is_backfill: bool| InboundEnvelope {
+            event_id: EventId::new(id),
+            cursor: None,
+            occurred_at: TimestampMs::new(ts),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(ts),
+            payload: InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(space_ext, msg_src),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_grp_peer", "Peer"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("ping"),
+                created_at: TimestampMs::new(ts),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        };
+
+    let seed_space = |kind: SpaceKind, ext: &str, name: &str| -> String {
+        h.env
+            .store()
+            .write(|w| {
+                let (sp, created) = spaces::locate_or_create(
+                    w,
+                    &NewSpace {
+                        ws: WS,
+                        system_id: ext_ws::SYSTEM,
+                        connection_id: &h.con,
+                        kind,
+                        external_id: ext,
+                        name,
+                        member_count: 3,
+                        bot_count: Some(0),
+                        has_external: false,
+                        membership_verified_conn: Some(&h.con),
+                        muted: false,
+                        now,
+                        platform: Some("feishu"),
+                    },
+                )?;
+                assert!(created);
+                space_v2::update_meta(
+                    w,
+                    WS,
+                    &sp.id,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(3),
+                        human_member_count: Some(3),
+                        bot_member_count: Some(0),
+                        verified_conn: Some(&h.con),
+                    },
+                    now,
+                )?;
+                Ok::<_, steve_modules::ApiError>(sp.id)
+            })
+            .expect("seed space")
+    };
+
+    let upsert_space_meta = |ext: &str, kind: V2SpaceKind, name: &str, asset: Option<&str>| {
+        h.driver.upsert_space(
+            SpaceMetadata {
+                space_id: RemoteSpaceId::new(ext),
+                kind,
+                name: name.into(),
+                topic: None,
+                avatar_url: Some("https://evil.example/avatar.png".into()),
+                avatar_asset_id: asset.map(AssetId::new),
+                member_count: Some(3),
+                human_member_count: Some(3),
+                bot_member_count: Some(0),
+                external_boundary: ExternalBoundary::InternalOnly,
+                shared_space_key: None,
+                archived: false,
+                native_url: None,
+            },
+            Vec::new(),
+            false,
+        );
+    };
+
+    // 1. Named existing group with NULL avatar triggers get_space, persists avatar_asset_id, and
+    //    preserves its existing name without overwriting.
+    let named_sp = seed_space(SpaceKind::Group, "oc_named_missing", "已命名老群");
+    upsert_space_meta(
+        "oc_named_missing",
+        V2SpaceKind::Group,
+        "上游返回的不同名",
+        Some("a.c.oc_named_missing.v1"),
+    );
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_msg("ev_named_miss", "oc_named_missing", "src_nm_1", now, false),
+    )
+    .await
+    .expect("named missing avatar msg");
+
+    h.driver
+        .seed_media("a.c.oc_named_missing.v1", "image/png", SAMPLE_PNG.to_vec());
+    h.env
+        .store()
+        .read(|r| {
+            let sp = steve_store::channel_spaces::rows::get(r, &named_sp)?.unwrap();
+            assert_eq!(sp.name, "已命名老群");
+            let meta = space_v2::get_meta(r, &named_sp)?.unwrap();
+            assert_eq!(
+                meta.avatar_asset_id.as_deref(),
+                Some("a.c.oc_named_missing.v1")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check named missing backfill");
+    let res = http_get(&h.api, &format!("/spaces/{named_sp}/avatar"), WS, ME).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 2. Named avatarless group enters cooldown after 1 get_space; immediate retry skips get_space.
+    let cd_sp = seed_space(SpaceKind::Group, "oc_avatarless_cd", "无头像群");
+    upsert_space_meta("oc_avatarless_cd", V2SpaceKind::Group, "无头像群", None);
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_msg("ev_cd_1", "oc_avatarless_cd", "src_cd_1", now + 100, false),
+    )
+    .await
+    .expect("cd msg 1");
+    upsert_space_meta(
+        "oc_avatarless_cd",
+        V2SpaceKind::Group,
+        "无头像群",
+        Some("a.c.oc_avatarless_cd.late"),
+    );
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_msg("ev_cd_2", "oc_avatarless_cd", "src_cd_2", now + 200, false),
+    )
+    .await
+    .expect("cd msg 2");
+    h.env
+        .store()
+        .read(|r| {
+            let meta = space_v2::get_meta(r, &cd_sp)?.unwrap();
+            assert!(
+                meta.avatar_asset_id.is_none(),
+                "cooldown must skip get_space for avatarless group on immediate retry"
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check cd no refetch");
+
+    // 3. Brand-new group created on is_backfill=true (member sync skipped) still persists avatar.
+    upsert_space_meta(
+        "oc_new_bf",
+        V2SpaceKind::Group,
+        "历史新群",
+        Some("a.c.oc_new_bf.v1"),
+    );
+    let out_bf = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_msg("ev_new_bf", "oc_new_bf", "src_bf_1", now + 300, true),
+    )
+    .await
+    .expect("new backfill msg");
+    let inbound_v2::InboundV2Outcome::StoredMessage {
+        space_id: new_bf_sp,
+        ..
+    } = out_bf
+    else {
+        panic!("expected StoredMessage");
+    };
+    h.driver
+        .seed_media("a.c.oc_new_bf.v1", "image/png", SAMPLE_PNG.to_vec());
+    h.env
+        .store()
+        .read(|r| {
+            let meta = space_v2::get_meta(r, &new_bf_sp)?.unwrap();
+            assert_eq!(meta.avatar_asset_id.as_deref(), Some("a.c.oc_new_bf.v1"));
+            Ok::<_, StoreError>(())
+        })
+        .expect("check new bf group avatar");
+    let res_bf = http_get(&h.api, &format!("/spaces/{new_bf_sp}/avatar"), WS, ME).await;
+    assert_eq!(res_bf.status(), StatusCode::OK);
+
+    // 4a. Stale on-demand open with 0 messages backfills missing group avatar synchronously.
+    let stale_sp = seed_space(SpaceKind::Group, "oc_stale_open", "陈旧待打开群");
+    upsert_space_meta(
+        "oc_stale_open",
+        V2SpaceKind::Group,
+        "陈旧待打开群",
+        Some("a.c.oc_stale_open.v1"),
+    );
+    h.driver
+        .seed_media("a.c.oc_stale_open.v1", "image/png", SAMPLE_PNG.to_vec());
+    let sync_stale = h.ch.sync_space_if_stale(&viewer, &stale_sp).await;
+    assert_eq!(
+        sync_stale,
+        SpaceSyncOutcome::Synced {
+            recovered: 0,
+            duplicates: 0,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    h.env
+        .store()
+        .read(|r| {
+            assert_eq!(
+                space_v2::get_meta(r, &stale_sp)?
+                    .unwrap()
+                    .avatar_asset_id
+                    .as_deref(),
+                Some("a.c.oc_stale_open.v1")
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check stale on_demand avatar");
+    assert_eq!(
+        http_get(&h.api, &format!("/spaces/{stale_sp}/avatar"), WS, ME)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 4b. Already-fresh on-demand open returns Fresh immediately & backfills avatar in background.
+    let fresh_sp = seed_space(SpaceKind::Group, "oc_fresh_open", "已同步但缺头像群");
+    h.env
+        .store()
+        .write(|w| channel_positions::save_space_reconciled_at(w, WS, &h.con, &fresh_sp, now, now))
+        .expect("mark fresh");
+    let _ = h.env.take_events();
+    upsert_space_meta(
+        "oc_fresh_open",
+        V2SpaceKind::Group,
+        "已同步但缺头像群",
+        Some("a.c.oc_fresh_open.v1"),
+    );
+    h.driver
+        .seed_media("a.c.oc_fresh_open.v1", "image/png", SAMPLE_PNG.to_vec());
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, &fresh_sp).await,
+        SpaceSyncOutcome::Fresh
+    );
+    steve_runtime::testkit::eventually("fresh open background avatar backfill", || async {
+        h.env
+            .store()
+            .read(|r| {
+                Ok::<_, StoreError>(
+                    space_v2::get_meta(r, &fresh_sp)?
+                        .and_then(|m| m.avatar_asset_id)
+                        .as_deref()
+                        == Some("a.c.oc_fresh_open.v1"),
+                )
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    let fresh_events = h.env.take_events();
+    assert!(fresh_events.iter().any(|ev| matches!(
+        ev,
+        BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { id, ws }))
+            if id.as_str() == fresh_sp && ws.as_str() == WS
+    )));
+    assert_eq!(
+        http_get(&h.api, &format!("/spaces/{fresh_sp}/avatar"), WS, ME)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 4c. DM space without avatar_asset_id must NOT trigger get_space on inbound or on_demand open.
+    let dm_sp = seed_space(SpaceKind::Dm, "dm_no_ava", "李四");
+    upsert_space_meta(
+        "dm_no_ava",
+        V2SpaceKind::Direct,
+        "李四",
+        Some("a.c.dm.should_not_backfill"),
+    );
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        env_msg("ev_dm_no_ava", "dm_no_ava", "src_dm_1", now + 400, false),
+    )
+    .await
+    .expect("dm inbound");
+    let _ = h.ch.sync_space_if_stale(&viewer, &dm_sp).await;
+    h.env
+        .store()
+        .read(|r| {
+            let meta = space_v2::get_meta(r, &dm_sp)?.unwrap();
+            assert!(
+                meta.avatar_asset_id.is_none(),
+                "DM space without avatar must never trigger group get_space backfill"
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("check dm no backfill");
+}

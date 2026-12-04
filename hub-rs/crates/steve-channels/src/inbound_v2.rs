@@ -584,17 +584,22 @@ fn update_presentation_only(
     space_id: &str,
     meta: &SpaceMetadata,
     now: i64,
-) -> ChannelResult<()> {
+) -> ChannelResult<bool> {
     let existing = space_v2::get_meta(w, space_id)?;
+    let prev_avatar = existing.as_ref().and_then(|p| p.avatar_asset_id.clone());
+    let prev_native_url = existing.and_then(|p| p.native_url);
     let avatar_asset_id = crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref())
-        .or_else(|| existing.as_ref().and_then(|p| p.avatar_asset_id.clone()));
+        .or_else(|| prev_avatar.clone());
     let native_url = meta
         .native_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| existing.and_then(|p| p.native_url));
+        .or_else(|| prev_native_url.clone());
+    if avatar_asset_id == prev_avatar && native_url == prev_native_url {
+        return Ok(false);
+    }
     space_v2::update_presentation_meta(
         w,
         ws,
@@ -603,7 +608,7 @@ fn update_presentation_only(
         native_url.as_deref(),
         now,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) enum SpaceMetaFetch {
@@ -924,7 +929,13 @@ async fn prefetch_space_metadata(
         let Some(sp) = existing else {
             return Ok(Lookup::Fetch(None));
         };
-        if !sp.name.trim().is_empty()
+        let is_group = SpaceKind::parse(&sp.kind).is_some_and(SpaceKind::is_group);
+        let missing_avatar = is_group
+            && space_v2::get_meta(r, &sp.id)?
+                .and_then(|m| m.avatar_asset_id)
+                .as_deref()
+                .is_none_or(|id| !crate::avatars::is_valid_avatar_asset_id(id));
+        if (!sp.name.trim().is_empty() && !missing_avatar)
             || spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
         {
             return Ok(Lookup::Skip);
@@ -996,8 +1007,13 @@ async fn prefetch_space_metadata(
             match fetch {
                 SpaceMetaFetch::Ok(meta) => {
                     let meta = *meta;
-                    let empty_name = meta.name.trim().is_empty();
-                    guard.finish(Some(meta.clone()), empty_name);
+                    let incomplete_meta = meta.name.trim().is_empty()
+                        || (map_space_kind(meta.kind).is_group()
+                            && crate::avatars::sanitize_avatar_asset_id(
+                                meta.avatar_asset_id.as_ref(),
+                            )
+                            .is_none());
+                    guard.finish(Some(meta.clone()), incomplete_meta);
                     Ok(PrefetchOutcome::Resolved { snap, meta })
                 }
                 SpaceMetaFetch::Unavailable => {
@@ -1026,38 +1042,70 @@ fn apply_empty_space_metadata(
     meta: &SpaceMetadata,
     source: &'static str,
     now: i64,
-) -> ChannelResult<()> {
-    let outcome = registration::fill_empty_metadata_cas(
-        w,
-        &registration::EmptySpaceMetadataCas {
-            ws,
-            space_id: &snap.id,
-            external_id: &snap.external_id,
-            expected_name: &snap.name,
-            expected_kind: &snap.kind,
-            expected_status: &snap.status,
-            expected_updated: snap.updated,
-            name: &meta.name,
-            kind: map_space_kind(meta.kind).code(),
-            now,
-        },
-    )?;
-    if outcome == registration::EmptySpaceFill::Stale {
-        tracing::warn!(
-            conn,
-            space = %snap.external_id,
-            space_id = %snap.id,
-            source,
-            "channel.v2 space metadata backfill discarded stale snapshot after concurrent update"
-        );
-        metrics::counter!(
-            "steve_channel_v2_space_metadata_fetch_total",
-            "source" => source,
-            "result" => "stale",
-        )
-        .increment(1);
+) -> ChannelResult<bool> {
+    if snap.name.trim().is_empty() {
+        let outcome = registration::fill_empty_metadata_cas(
+            w,
+            &registration::EmptySpaceMetadataCas {
+                ws,
+                space_id: &snap.id,
+                external_id: &snap.external_id,
+                expected_name: &snap.name,
+                expected_kind: &snap.kind,
+                expected_status: &snap.status,
+                expected_updated: snap.updated,
+                name: &meta.name,
+                kind: map_space_kind(meta.kind).code(),
+                now,
+            },
+        )?;
+        if outcome == registration::EmptySpaceFill::Stale {
+            tracing::warn!(
+                conn,
+                space = %snap.external_id,
+                space_id = %snap.id,
+                source,
+                "channel.v2 space metadata backfill discarded stale snapshot after concurrent update"
+            );
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "stale",
+            )
+            .increment(1);
+        }
     }
-    Ok(())
+    update_presentation_only(w, ws, &snap.id, meta, now)
+}
+
+/// Fetches `SpaceMetadata` via bounded single-flight + cooldown `prefetch_space_metadata` and
+/// persists any missing group avatar (`avatar_asset_id`) or empty name when `audience` is usable.
+pub(crate) async fn backfill_space_avatar_if_missing(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_id: &RemoteSpaceId,
+    source: &'static str,
+    call_timeout: Duration,
+) -> ChannelResult<bool> {
+    if !bound.effective_hello().capabilities.audience.is_usable()
+        || bound.is_get_space_unsupported()
+    {
+        return Ok(false);
+    }
+    let facts = ch.facts(ws, conn)?;
+    let PrefetchOutcome::Resolved {
+        snap: Some(snap),
+        meta,
+    } = prefetch_space_metadata(ch, ws, conn, bound, &facts, space_id, source, call_timeout)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let now = ch.now();
+    ch.store()
+        .write(|w| apply_empty_space_metadata(w, ws, conn, &snap, &meta, source, now))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1152,7 +1200,7 @@ async fn handle_space_updated(
             if let Some(meta) = ev.metadata.as_ref() {
                 let space_id = change.space_id.clone();
                 ch.store()
-                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now))?;
+                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now).map(|_| ()))?;
             }
             return Ok(InboundV2Outcome::SpaceSynced {
                 space_id: change.space_id,
@@ -1384,6 +1432,7 @@ async fn handle_message_created(
 
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
+    let mut prefetched_created_new_space = false;
     let mut skip_member_sync = false;
     match prefetch_space_metadata(
         ch,
@@ -1406,7 +1455,10 @@ async fn handle_message_created(
             if let Some(snap) = snap {
                 ch.store().write(|w| {
                     apply_empty_space_metadata(w, ws, conn, &snap, &meta, "message_created", now)
+                        .map(|_| ())
                 })?;
+            } else {
+                prefetched_created_new_space = true;
             }
             prefetched_info =
                 crate::inbound::PrefetchedSpaceInfo::Resolved(space_info_from_v2(&meta));
@@ -1464,6 +1516,16 @@ async fn handle_message_created(
             }
             Ok(())
         })?;
+    }
+
+    if !inbound.blocked
+        && !inbound.space_id.is_empty()
+        && prefetched_created_new_space
+        && let Some(meta) = prefetched_meta.as_ref()
+    {
+        let space_id_pres = inbound.space_id.clone();
+        ch.store()
+            .write(|w| update_presentation_only(w, ws, &space_id_pres, meta, now).map(|_| ()))?;
     }
 
     if !inbound.blocked
@@ -1676,6 +1738,9 @@ async fn handle_system_notice(
             prefetched_meta,
             now,
         )?;
+        if let Some(meta) = prefetched_meta {
+            let _ = update_presentation_only(w, ws, &space.id, meta, now)?;
+        }
         if let (Some(actor_ref), Some(asset_id)) =
             (notice_actor.as_ref(), notice_actor_avatar.as_deref())
         {

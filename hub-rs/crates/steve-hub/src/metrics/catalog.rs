@@ -557,7 +557,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_space_metadata_fetch_total",
         Count,
-        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated, on_demand), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",
