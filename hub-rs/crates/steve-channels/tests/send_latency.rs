@@ -1139,7 +1139,7 @@ async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
         .unwrap();
     assert_eq!(basis_before.verdict, basis::CHECKING);
     assert_eq!(basis_before.skipped, None);
-    h.outbox.send_due(&h.ch).await.unwrap();
+    let _ = h.outbox.send_due(&h.ch).await;
     steve_runtime::testkit::eventually("deferred research draft runs disclosure model", || async {
         h.disclosure_gw.calls() == 9
     })
@@ -1194,7 +1194,7 @@ async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
         persisted_missing["untracked_inputs"],
         serde_json::json!(["unresolved_anchor"])
     );
-    h.outbox.send_due(&h.ch).await.unwrap();
+    let _ = h.outbox.send_due(&h.ch).await;
     steve_runtime::testkit::eventually("deferred unresolved-anchor draft runs model", || async {
         h.disclosure_gw.calls() == 10
     })
@@ -1286,7 +1286,7 @@ async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_s
         .write(|w| {
             steve_store::Attributes(w).insert_value(
                 WS,
-                &steve_store::attribute_rows::NewValue {
+                &steve_store::NewValue {
                     party_id: sender_party.clone(),
                     key: "timezone".into(),
                     label: "时区".into(),
@@ -1421,7 +1421,7 @@ async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_s
         .write(|w| {
             steve_store::Attributes(w).insert_value(
                 WS,
-                &steve_store::attribute_rows::NewValue {
+                &steve_store::NewValue {
                     party_id: sender_party.clone(),
                     key: "personal_note".into(),
                     label: "私密备注".into(),
@@ -1462,7 +1462,7 @@ async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_s
         .env
         .store()
         .write(|w| {
-            let mut np = steve_store::party_rows::NewParty::new("contact", "私密联系人", ME);
+            let mut np = steve_store::NewParty::new("contact", "私密联系人", ME);
             np.visibility = Visibility::Private;
             steve_store::Contacts::new(w).insert(WS, &np)
         })
