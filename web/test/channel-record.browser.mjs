@@ -46,6 +46,7 @@ const page1 = [
   chan("cm_late", now - 2 * min, "out", "值班小运", "收到，稍后回复。", { out: { status: "failed", decision: "dec_2", error: "发到「运维群」的消息没有发出去：飞书暂时不可用" } }),
 ]
 const page0 = [chan("cm_old", now - 26 * 60 * min, "in", "李雷", "上周的值班表发一下", { handling: h("skipped", { label: "不需要回复", reason: "起草器：已经有人回答了" }) })]
+const olderRemote = chan("cm_remote_old", now - 9 * 24 * 60 * min, "in", "韩梅梅", "九天前的归档消息", { handling: h("recorded") })
 const stepOf = (why, toolDesc) => ({ ms: 1000, route: { kind: "answer", title: "", bot: "steve", project: null, tags: [], newTags: [], why, model: null, fallback: false, ms: 100 }, tools: [{ name: "Read", kind: "read", description: toolDesc, status: "ok", ms: 40 }] })
 const messages = [
   { id: "t_short", author: "me", text: "在吗？", created: now - 45 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_short", sender: "李雷", space: "sp_ops" } } },
@@ -75,7 +76,7 @@ try {
   for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, locale: "zh-CN", reducedMotion: "reduce" })
     page.setDefaultTimeout(12000)
-    const errors = [], reads = [], lists = [], promoted = []
+    const errors = [], reads = [], lists = [], promoted = [], recordQueries = []
     page.on("pageerror", (e) => errors.push(e.message))
     await page.route("**/*", async (route) => {
       const req = route.request(), u = new URL(req.url())
@@ -89,8 +90,16 @@ try {
       if (p === "/api/conversations/channels") return route.fulfill({ json: { channels } })
       if (p === "/api/conversations/chan:sp_ops/messages") return route.fulfill({ json: { conversation: badge, messages } })
       if (p === "/api/conversations/chan:sp_ops/record") {
+        recordQueries.push(u.searchParams.toString())
+        if (u.searchParams.get("include_remote") === "true") {
+          return route.fulfill({ json: { records: [olderRemote], has_more: false, next: null, remote_more: false, remote_next: null, history_end: true, remote_status: "exhausted" } })
+        }
         const older = u.searchParams.get("before_id") === "cm_lunch"
-        return route.fulfill({ json: older ? { records: page0, has_more: false, next: null } : { records: page1, has_more: true, next: { before: page1[0].created, before_id: "cm_lunch" } } })
+        return route.fulfill({
+          json: older
+            ? { records: page0, has_more: false, next: null, remote_more: true, remote_next: { before_ms: page0[0].created }, history_end: false, remote_status: "idle" }
+            : { records: page1, has_more: true, next: { before: page1[0].created, before_id: "cm_lunch" } },
+        })
       }
       if (p === "/api/conversations/chan:sp_long/messages") return route.fulfill({ json: { conversation: longBadge, messages: [] } })
       if (p === "/api/conversations/chan:sp_long/record") return route.fulfill({ json: { records: longRecords, has_more: false, next: null } })
@@ -212,11 +221,18 @@ try {
       for (let i = 0; i < 50 && !reads.length; i++) await page.waitForTimeout(20)
       assert.deepEqual(reads, [page1.at(-1).created])
       await fits(); await shot("record")
-      // earlier messages, a page at a time
-      await page.locator("[data-record-older] button").click()
+      // earlier messages, a page at a time: scroll-to-top auto-loads local page, then manual click loads remote >7d page to history end
+      await page.locator("[data-record-older] button").waitFor()
+      await page.evaluate(() => { const s = document.querySelector("[data-chat-scroll]"); if (s) s.scrollTop = 0 })
       await page.locator('[data-msg="cm_old"]').waitFor()
       assert.equal(await page.locator('[data-msg="cm_old"] [data-handling]').count(), 0, "a skip says nothing")
+      await page.locator('[data-record-older="more"] button').waitFor()
+      await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
+      await page.locator('[data-msg="cm_remote_old"]').waitFor()
+      await page.locator("[data-record-history-end]").waitFor()
       assert.equal(await page.locator("[data-record-older]").count(), 0)
+      assert.ok(recordQueries.some((q) => q.includes("before_id=cm_lunch") && !q.includes("include_remote")), `expected local before page query: ${JSON.stringify(recordQueries)}`)
+      assert.ok(recordQueries.some((q) => q.includes("include_remote=true") && q.includes(`remote_before=${page0[0].created}`)), `expected remote cursor query: ${JSON.stringify(recordQueries)}`)
       await page.locator('[data-msg="cm_item"] [data-handling-item="ST-12"]').click()
       await page.waitForFunction(() => location.hash === "#/items/ST-12")
       // the platform tab leads to its account's chats, every time; the identity switch to the other account's

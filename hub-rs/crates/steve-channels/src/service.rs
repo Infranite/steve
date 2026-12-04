@@ -143,6 +143,8 @@ struct Inner {
     thread_appends: Arc<crate::thread_append::ThreadAppendCoordinator>,
     /// Single-flight on-demand history sync tracker keyed by `(workspace_id, space_id)`.
     history_sync: crate::history_sync::SpaceHistorySyncTracker,
+    /// Single-flight backward remote record pager keyed by `(workspace_id, space_id)`.
+    older_pager: crate::history_paging::OlderHistoryPager,
     /// Wake handle for the durable proactive notification outbox worker.
     proactive_wake: Arc<tokio::sync::Notify>,
     /// Where replies' knowledge is searched (the Hub sets the workspace's store; SQLite until then).
@@ -333,6 +335,7 @@ impl ChannelsBuilder {
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
             history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
+            older_pager: crate::history_paging::OlderHistoryPager::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
             knowledge: std::sync::OnceLock::new(),
         }))
@@ -395,6 +398,32 @@ impl Channels {
     /// Single-flight on-demand history sync coordinator.
     pub fn history_sync(&self) -> &crate::history_sync::SpaceHistorySyncTracker {
         &self.0.history_sync
+    }
+
+    /// Single-flight backward remote record pager and exhaustion cache.
+    pub fn older_pager(&self) -> &crate::history_paging::OlderHistoryPager {
+        &self.0.older_pager
+    }
+
+    /// Zero-RPC probe checking whether older provider history may exist for `space_id`.
+    pub async fn older_history_probe(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        anchor_before_ms: Option<i64>,
+    ) -> ChannelResult<crate::history_paging::RemoteHistoryMeta> {
+        crate::history_paging::older_history_probe(self, viewer, space_id, anchor_before_ms).await
+    }
+
+    /// Bounded, single-flight fetch of older provider history before `cursor` for `space_id`.
+    pub async fn older_history_fetch(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        cursor: crate::history_paging::RemoteBeforeCursor,
+        limit: usize,
+    ) -> ChannelResult<crate::history_paging::RemoteHistoryMeta> {
+        crate::history_paging::older_history_fetch(self, viewer, space_id, cursor, limit).await
     }
 
     pub(crate) fn closed_token(&self) -> tokio_util::sync::CancellationToken {

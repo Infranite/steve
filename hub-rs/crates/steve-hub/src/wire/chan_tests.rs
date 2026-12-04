@@ -2146,3 +2146,224 @@ async fn channel_stop_rework_regressions_owner_only_cancelling_guard_scope_and_h
     })
     .await;
 }
+
+async fn get_record(
+    h: &ChannelFixture,
+    who: steve_modules::Caller,
+    conv: &str,
+    query: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let app = super::chan::routes(h.channels.clone(), h.outbox.clone(), h.core.clone())
+        .with_state(h.modules.clone());
+    let uri = if query.is_empty() {
+        format!("/conversations/{conv}/record")
+    } else {
+        format!("/conversations/{conv}/record?{query}")
+    };
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(who);
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, json)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isolates_non_members() {
+    use steve_channel_api::{
+        ActorOrigin, EventId, ExternalBoundary, InboundEnvelope, InboundEvent, MessageContent,
+        MessageCreatedEvent, MessageLocator, PlatformMessageId, PrincipalRef, RemoteSpaceId,
+        SpaceKind as V2SpaceKind, SpaceMetadata, TimestampMs,
+    };
+    use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_PEER_ID, FakeChannelDriver};
+    use steve_channels::{inbound_v2, v2_session};
+    use steve_modules::testkit::{OTHER, WS2};
+
+    let models = Arc::new(Models::default());
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["tool".into()],
+        smart: vec!["tool".into()],
+        models: None,
+    }));
+
+    let (con_bot, _) = FakeChannel::seed_connection(&h.store, &caller(WS, ME), None).unwrap();
+    h.store
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(OTHER, WS, "other", "Member", "member", 1)?;
+            w.members().add(WS, OTHER, "member", 1)
+        })
+        .unwrap();
+
+    let drv = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bound = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &con_bot,
+        drv.clone(),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    drv.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            kind: V2SpaceKind::Group,
+            name: "HTTP Record Paging Group".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(4),
+            human_member_count: Some(3),
+            bot_member_count: Some(1),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        true,
+    );
+    steve_store::testkit::channels::seed_space_with_identity(
+        &h.store,
+        "spc_http_old",
+        WS,
+        FakeChannel::SYSTEM,
+        Some(&con_bot),
+        "group",
+        "ext_http_old",
+        "HTTP Record Paging Group",
+        4,
+        None,
+        None,
+        Some(&con_bot),
+        None,
+    )
+    .unwrap();
+
+    let now = h.channels.now();
+    let local_ms = now - 60_000;
+    let older_9d_ms = now - 9 * 86_400_000;
+
+    let recent_evt = MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from("http_recent_1")),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain("recent local row"),
+        created_at: TimestampMs::new(local_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    };
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("seed:ext_http_old:http_recent_1"),
+            cursor: None,
+            occurred_at: TimestampMs::new(local_ms),
+            time_precision_ms: 1000,
+            received_at: TimestampMs::new(now),
+            payload: InboundEvent::MessageCreated(recent_evt),
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    drv.seed_history_message(MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from("http_old_9d")),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain("archived nine days ago"),
+        created_at: TimestampMs::new(older_9d_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    });
+
+    // 1) Invalid query combinations must fail fast with HTTP 400 before touching history RPCs.
+    let calls_before_validation = drv.history_call_count();
+    for bad_q in [
+        "remote_before=123",
+        "include_remote=true&after=1&after_id=x",
+        "include_remote=true&around=cm_1",
+        "include_remote=true&remote_before=0",
+        "include_remote=true&remote_page_token=%20%20",
+    ] {
+        let (st, _) = get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", bad_q).await;
+        assert_eq!(st, axum::http::StatusCode::BAD_REQUEST, "query: {bad_q}");
+    }
+    assert_eq!(drv.history_call_count(), calls_before_validation);
+
+    // 2) Non-owner regular member opens record (probe reports remote_more=true), then pages >7d.
+    let (st_open, open_body) =
+        get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", "limit=100").await;
+    assert_eq!(st_open, axum::http::StatusCode::OK, "{open_body}");
+    let open_records = open_body["records"].as_array().unwrap();
+    assert_eq!(open_records.len(), 1, "{open_body}");
+    assert_eq!(open_records[0]["text"], "recent local row");
+    assert_eq!(open_body["has_more"], false);
+    assert_eq!(open_body["remote_more"], true);
+    let before = open_records[0]["created"].as_i64().unwrap();
+    let before_id = open_records[0]["id"].as_str().unwrap();
+    let remote_before = open_body["remote_next"]["before_ms"].as_i64().unwrap();
+
+    let calls_before_remote = drv.history_call_count();
+    let remote_q = format!(
+        "limit=100&before={before}&before_id={before_id}&include_remote=true&remote_before={remote_before}"
+    );
+    let (st_remote, remote_body) =
+        get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", &remote_q).await;
+    assert_eq!(st_remote, axum::http::StatusCode::OK, "{remote_body}");
+    let remote_records = remote_body["records"].as_array().unwrap();
+    assert!(
+        remote_records
+            .iter()
+            .any(|r| r["text"] == "archived nine days ago"),
+        "expected >7d remote message in records: {remote_body}"
+    );
+    assert_eq!(remote_body["history_end"], true, "{remote_body}");
+    assert_eq!(remote_body["remote_status"], "exhausted", "{remote_body}");
+    assert_eq!(remote_body["remote_more"], false, "{remote_body}");
+    assert_eq!(drv.history_call_count(), calls_before_remote + 1);
+
+    // 3) Cross-workspace / non-member caller gets HTTP 404 with zero list_history RPCs.
+    let calls_before_foreign = drv.history_call_count();
+    let foreign_q = format!("limit=100&include_remote=true&remote_before={now}");
+    let (st_foreign, _) =
+        get_record(&h, caller(WS2, OTHER), "chan%3Aspc_http_old", &foreign_q).await;
+    assert_eq!(st_foreign, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(drv.history_call_count(), calls_before_foreign);
+}

@@ -747,6 +747,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: None,
             limit: Some(20),
+            ..Default::default()
         },
     )
     .expect("default record page");
@@ -789,6 +790,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: Some(sys_id.clone()),
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("around record page");
@@ -815,6 +817,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: None,
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("before record page");
@@ -837,6 +840,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: Some(msg1_id.clone()),
             around: None,
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("after record page");

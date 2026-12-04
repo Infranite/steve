@@ -232,7 +232,7 @@ pub fn handling(f: &Facts) -> Handling {
 /// - default / `before`+`before_id`: up to `limit` messages strictly before `(before, before_id)`, oldest first;
 /// - `after`+`after_id`: up to `limit` messages strictly after `(after, after_id)`, oldest first;
 /// - `around`: centered window around message `around` (before + target + after, oldest first).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct RecordQuery {
     pub before: Option<i64>,
     pub before_id: Option<String>,
@@ -240,6 +240,72 @@ pub struct RecordQuery {
     pub after_id: Option<String>,
     pub around: Option<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_remote: Option<bool>,
+    pub remote_before: Option<i64>,
+    pub remote_page_token: Option<String>,
+}
+
+impl RecordQuery {
+    pub fn wants_remote(&self) -> bool {
+        self.include_remote == Some(true)
+    }
+
+    pub fn trimmed_remote_page_token(&self) -> Option<String> {
+        self.remote_page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn is_initial_open(&self) -> bool {
+        self.before.is_none()
+            && self.before_id.is_none()
+            && self.after.is_none()
+            && self.after_id.is_none()
+            && self.around.is_none()
+            && !self.wants_remote()
+    }
+
+    /// Validates remote backward-paging parameters without performing I/O.
+    pub fn validate_remote(&self) -> ChannelResult<()> {
+        if (self.remote_before.is_some() || self.remote_page_token.is_some())
+            && !self.wants_remote()
+        {
+            return Err(steve_modules::ApiError::invalid("include_remote"));
+        }
+        if self.wants_remote()
+            && (self.after.is_some() || self.after_id.is_some() || self.around.is_some())
+        {
+            return Err(steve_modules::ApiError::invalid("include_remote"));
+        }
+        if let Some(before_ms) = self.remote_before
+            && before_ms <= 0
+        {
+            return Err(steve_modules::ApiError::invalid("remote_before"));
+        }
+        if let Some(ref raw_token) = self.remote_page_token {
+            let trimmed = raw_token.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > crate::history_paging::REMOTE_PAGE_TOKEN_MAX_BYTES
+            {
+                return Err(steve_modules::ApiError::invalid("remote_page_token"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local SQLite conversation record slice paired with paging facts used by remote fallback.
+pub struct RecordLocalPage {
+    pub body: Value,
+    pub space_id: String,
+    pub has_more: bool,
+    pub is_backward_page: bool,
+    pub record_count: usize,
+    pub limit: usize,
+    pub oldest_local_ms: Option<i64>,
 }
 
 /// The conversation's turns and answers, by the channel messages they stand for; and the turns of the
@@ -585,6 +651,18 @@ pub fn record(
     conv: &str,
     q: &RecordQuery,
 ) -> ChannelResult<Value> {
+    Ok(record_local(store, ws, viewer, conv, q)?.body)
+}
+
+/// Reads the local page and paging metadata for `GET /conversations/:space/record`.
+pub fn record_local(
+    store: &Store,
+    ws: &str,
+    viewer: &Viewer,
+    conv: &str,
+    q: &RecordQuery,
+) -> ChannelResult<RecordLocalPage> {
+    q.validate_remote()?;
     store.read(|r| {
         let space = shown_space(r, ws, viewer, conv)?;
         let limit = q.limit.unwrap_or(RECORD_PAGE);
@@ -668,14 +746,24 @@ pub fn record(
                     } else {
                         None
                     };
-                    return Ok(json!({
-                        "records": out,
-                        "has_more": has_more,
-                        "next": next,
-                        "has_newer": has_newer,
-                        "newer": newer,
-                        "around_found": true,
-                    }));
+                    let record_count = page.len();
+                    let oldest_local_ms = page.first().map(|m| m.created);
+                    return Ok(RecordLocalPage {
+                        body: json!({
+                            "records": out,
+                            "has_more": has_more,
+                            "next": next,
+                            "has_newer": has_newer,
+                            "newer": newer,
+                            "around_found": true,
+                        }),
+                        space_id: space.to_owned(),
+                        has_more,
+                        is_backward_page: false,
+                        record_count,
+                        limit,
+                        oldest_local_ms,
+                    });
                 }
                 Some(_) => {
                     metrics::counter!("steve_channel_record_around_total", "outcome" => "purged")
@@ -699,15 +787,25 @@ pub fn record(
             } else {
                 None
             };
-            return Ok(json!({
-                "records": out,
-                "has_more": has_more,
-                "next": next,
-                "has_newer": false,
-                "newer": null,
-                "around_found": false,
-                "around_reason": fallback_reason,
-            }));
+            let record_count = page.len();
+            let oldest_local_ms = page.first().map(|m| m.created);
+            return Ok(RecordLocalPage {
+                body: json!({
+                    "records": out,
+                    "has_more": has_more,
+                    "next": next,
+                    "has_newer": false,
+                    "newer": null,
+                    "around_found": false,
+                    "around_reason": fallback_reason,
+                }),
+                space_id: space.to_owned(),
+                has_more,
+                is_backward_page: false,
+                record_count,
+                limit,
+                oldest_local_ms,
+            });
         }
 
         if let Some(after_cursor) = after {
@@ -721,13 +819,23 @@ pub fn record(
             } else {
                 None
             };
-            return Ok(json!({
-                "records": out,
-                "has_more": false,
-                "next": null,
-                "has_newer": has_newer,
-                "newer": newer,
-            }));
+            let record_count = page.len();
+            let oldest_local_ms = page.first().map(|m| m.created);
+            return Ok(RecordLocalPage {
+                body: json!({
+                    "records": out,
+                    "has_more": false,
+                    "next": null,
+                    "has_newer": has_newer,
+                    "newer": newer,
+                }),
+                space_id: space.to_owned(),
+                has_more: false,
+                is_backward_page: false,
+                record_count,
+                limit,
+                oldest_local_ms,
+            });
         }
 
         let mut page = messages::page_before_on(r, space, before, limit + 1)?;
@@ -741,13 +849,23 @@ pub fn record(
         } else {
             None
         };
-        Ok(json!({
-            "records": out,
-            "has_more": has_more,
-            "next": next,
-            "has_newer": false,
-            "newer": null,
-        }))
+        let record_count = page.len();
+        let oldest_local_ms = page.first().map(|m| m.created);
+        Ok(RecordLocalPage {
+            body: json!({
+                "records": out,
+                "has_more": has_more,
+                "next": next,
+                "has_newer": false,
+                "newer": null,
+            }),
+            space_id: space.to_owned(),
+            has_more,
+            is_backward_page: true,
+            record_count,
+            limit,
+            oldest_local_ms,
+        })
     })
 }
 
