@@ -165,7 +165,7 @@ pub(crate) fn row_is_failure(c: &CheckRow) -> bool {
         && CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_failure)
 }
 
-fn row_is_passing(c: &CheckRow) -> bool {
+pub(crate) fn row_is_passing(c: &CheckRow) -> bool {
     c.status == "completed"
         && CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_passing)
 }
@@ -2279,10 +2279,11 @@ impl GitHub {
         use crate::ci_triage::{
             CheckEvidence, CiFailureOwner, OwnerNoticeDecision, SignalCheckOutcome,
             build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
-            ci_failure_external_id_for_pr, classify_ci_failure, clear_pr_ci_notice,
-            decide_pr_ci_owner_notice, effective_required_checks, evaluate_checks_for_signal,
+            ci_failure_external_id_for_pr, classify_ci_failure, decide_pr_ci_owner_notice,
+            effective_required_checks, evaluate_checks_for_signal,
             evaluate_checks_for_signal_with_context, filter_gate_checks, has_emitted_ci_failure,
-            is_sha_superseded, open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
+            is_sha_superseded, open_or_merge_ci_rerun_decision, prune_closed_pr_ci_notices,
+            reconcile_pr_ci_notice_passes, record_default_branch_infra_streak,
             record_emitted_ci_failure, resolve_pr_owner, store_required_checks,
             update_default_branch_head,
         };
@@ -2379,6 +2380,9 @@ impl GitHub {
             .into_iter()
             .filter(|p| p.state == "open")
             .collect();
+        if !prs.is_empty() {
+            poll_state_dirty |= prune_closed_pr_ci_notices(tx, &repo.id, &mut poll_state)?;
+        }
         for mut pr in prs.clone() {
             let pr_state = heads.pr_state(pr.number, sha);
             let pr_req =
@@ -2424,9 +2428,18 @@ impl GitHub {
             }
             fx.gh.insert(pr.id.clone());
 
+            let all_settled_passed = matches!(after_eval, SignalCheckOutcome::Passed);
+            poll_state_dirty |= reconcile_pr_ci_notice_passes(
+                &mut poll_state,
+                &pr.id,
+                &after,
+                &pr_req,
+                all_settled_passed,
+                now,
+            );
+
             match after_eval {
                 SignalCheckOutcome::Passed => {
-                    poll_state_dirty |= clear_pr_ci_notice(&mut poll_state, &pr.id);
                     if !before_passed {
                         fx.check_metrics.push(("pr", "passed"));
                         fx.signals.push(self.pr_signal(
@@ -2536,7 +2549,7 @@ impl GitHub {
                                 )?;
                             } else if notify_owner {
                                 let (decision, dirty) =
-                                    decide_pr_ci_owner_notice(&mut poll_state, &pr, &failing);
+                                    decide_pr_ci_owner_notice(&mut poll_state, &pr, &failing, now);
                                 poll_state_dirty |= dirty;
                                 fx.notice_metrics.push(decision.metric_label());
                                 if decision == OwnerNoticeDecision::Post {

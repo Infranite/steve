@@ -1885,12 +1885,12 @@ async fn sync_fake_pr_webhook(
     patch: PrWebhookPatch<'_>,
 ) {
     let pr_json = fake.with(|w| {
-        let now = steve_store::now();
         let pull = w
             .pulls
             .iter_mut()
             .find(|p| p.repo == REPO && p.number == pr_number)
             .expect("pull exists in fake");
+        let now = (steve_store::now() / 1_000).max(pull.updated + 1);
         if let Some(sha) = patch.head_sha {
             pull.head_sha = sha.to_owned();
         }
@@ -1935,6 +1935,77 @@ async fn sync_fake_pr_webhook(
     settle_gh(gh, flow).await;
 }
 
+struct RestartedPrHarness {
+    store: steve_store::Store,
+    flow_core: Arc<FakeCore>,
+    gh: GitHub,
+    flow: Arc<FlowCx>,
+}
+
+async fn restart_pr_harness(h: &H) -> RestartedPrHarness {
+    let store = steve_store::Store::open(
+        h.env.dir.path().join("steve.sqlite3"),
+        steve_store::NoPublisher,
+    )
+    .expect("reopen persisted store");
+    let flow_core = Arc::new(FakeCore::default());
+    *flow_core.store.lock().expect("lock") = Some(store.clone());
+    let setup2 = FlowSetup::new(flow_core.clone())
+        .item_finder(flow::BY, Arc::new(flow::GhPrFinder))
+        .action(Arc::new(flow::GhItemLink));
+    let mut reg2 = steve_modules::Registry::new();
+    connections::register(&mut reg2);
+    setup2.register(&mut reg2);
+    let slot2 = accept::register(&mut reg2);
+    let modules2 = steve_modules::Modules::with_clock(
+        store.clone(),
+        steve_modules::testkit::FakeGateway::new(),
+        reg2,
+        h.env.clock.clone(),
+    );
+    let vault2 = Vault::new(
+        store.clone(),
+        Arc::new(FileKeyStore::open(h._keys.path()).expect("reopen keys")),
+    );
+    let cfg2 = ConnectionsConfig::new(vec![ORIGIN.into()], true, |_| None);
+    let mut b2 = Connections::builder(modules2.clone(), vault2, cfg2);
+    for p in steve_github::providers() {
+        b2 = b2.provider(p);
+    }
+    let conns2 = b2.build();
+    let gh = GitHub::new(
+        conns2.clone(),
+        GitHubEnv {
+            api_base: h.fake.url(),
+            ..Default::default()
+        },
+        Arc::new(steve_runtime::cache::Caches::new(Default::default())),
+    );
+    let flow = setup2
+        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
+        .connections(conns2)
+        .build(modules2, Arc::new(GraphEngine));
+    slot2.bind(&gh);
+    gh.set_flow(flow.clone());
+    gh.set_event_sink(Arc::new(flow::FlowSink(Arc::new(flow.clone()))));
+    let root2: Router = hooks::routes(gh.clone());
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind restarted webhook listener");
+    let addr2 = listener2.local_addr().expect("addr2");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener2, root2).await;
+    });
+    h.fake
+        .set_webhook_target(&format!("http://{addr2}/hooks/github"));
+    RestartedPrHarness {
+        store,
+        flow_core,
+        gh,
+        flow,
+    }
+}
+
 /// Inserts a fresh suite + workflow run of check runs on `(REPO, sha)` with newly allocated IDs so
 /// repeated deliveries on the same SHA mirror real GitHub reruns rather than mutating existing rows.
 fn push_pr_check_run_batch(
@@ -1946,7 +2017,7 @@ fn push_pr_check_run_batch(
     let (suite_id, run_id, jobs) = fake.with(|w| {
         let suite_id = w.id();
         let run_id = w.id();
-        let now = steve_store::now();
+        let now = steve_store::now() / 1_000;
         let mut jobs = Vec::new();
         for &(name, conclusion) in checks {
             let job_id = w.id();
@@ -2135,61 +2206,11 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
     );
 
     // 4) Simulate Hub restart: reopen SQLite store + fresh GitHub, Caches, Connections, FlowCx, Core.
-    let store2 = steve_store::Store::open(
-        h.env.dir.path().join("steve.sqlite3"),
-        steve_store::NoPublisher,
-    )
-    .expect("reopen persisted store");
-    let flow_core2 = Arc::new(FakeCore::default());
-    *flow_core2.store.lock().expect("lock") = Some(store2.clone());
-    let setup2 = FlowSetup::new(flow_core2.clone())
-        .item_finder(flow::BY, Arc::new(flow::GhPrFinder))
-        .action(Arc::new(flow::GhItemLink));
-    let mut reg2 = steve_modules::Registry::new();
-    connections::register(&mut reg2);
-    setup2.register(&mut reg2);
-    let slot2 = accept::register(&mut reg2);
-    let modules2 = steve_modules::Modules::with_clock(
-        store2.clone(),
-        steve_modules::testkit::FakeGateway::new(),
-        reg2,
-        h.env.clock.clone(),
-    );
-    let vault2 = Vault::new(
-        store2.clone(),
-        Arc::new(FileKeyStore::open(h._keys.path()).expect("reopen keys")),
-    );
-    let cfg2 = ConnectionsConfig::new(vec![ORIGIN.into()], true, |_| None);
-    let mut b2 = Connections::builder(modules2.clone(), vault2, cfg2);
-    for p in steve_github::providers() {
-        b2 = b2.provider(p);
-    }
-    let conns2 = b2.build();
-    let gh2 = GitHub::new(
-        conns2.clone(),
-        GitHubEnv {
-            api_base: h.fake.url(),
-            ..Default::default()
-        },
-        Arc::new(steve_runtime::cache::Caches::new(Default::default())),
-    );
-    let flow2 = setup2
-        .action(Arc::new(steve_github::automation::Analyze::new(&gh2)))
-        .connections(conns2)
-        .build(modules2, Arc::new(GraphEngine));
-    slot2.bind(&gh2);
-    gh2.set_flow(flow2.clone());
-    gh2.set_event_sink(Arc::new(flow::FlowSink(Arc::new(flow2.clone()))));
-    let root2: Router = hooks::routes(gh2.clone());
-    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind restarted webhook listener");
-    let addr2 = listener2.local_addr().expect("addr2");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener2, root2).await;
-    });
-    h.fake
-        .set_webhook_target(&format!("http://{addr2}/hooks/github"));
+    let restarted = restart_pr_harness(&h).await;
+    let store2 = restarted.store;
+    let flow_core2 = restarted.flow_core;
+    let gh2 = restarted.gh;
+    let flow2 = restarted.flow;
 
     // 5) Post-restart `sha3` failing ONLY `PR description` -> 0 new messages (survived restart!).
     let sha3 = "c333333333333333333333333333333333333333";
@@ -2254,7 +2275,8 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
     settle_gh(&gh2, &flow2).await;
     assert_eq!(flow_core2.posts().len(), 1);
 
-    // 8) Push `sha5` with `PR description` fixed and only `rust-test` failing -> announces once (post #2).
+    // 8) Push `sha5` with `PR description` fixed and only `rust-test` failing (shrinking set,
+    //    SF1 + SF2): stays quiet AND per-check reconciliation removes `PR description`, retaining `rust-test`.
     let sha5 = "e555555555555555555555555555555555555555";
     sync_fake_pr_webhook(
         &h.fake,
@@ -2277,9 +2299,12 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
     );
     emit_pr_check_suite(&h.fake, pr_no, branch, sha5, suite7, "failure").await;
     settle_gh(&gh2, &flow2).await;
-    assert_eq!(flow_core2.posts().len(), 2);
-    assert!(flow_core2.posts()[1].0.contains("rust-test"));
-    assert!(!flow_core2.posts()[1].0.contains("PR description"));
+    assert_eq!(flow_core2.posts().len(), 1);
+    let after_partial_pass = persisted_poll_state(&store2, &h.repo);
+    assert_eq!(
+        after_partial_pass["pr_ci_notices"][&pr_id]["checks"],
+        json!(["rust-test"])
+    );
 
     // 9) Push `sha6` where checks pass -> no notice posted, and persisted dedupe state is cleared.
     let sha6 = "f666666666666666666666666666666666666666";
@@ -2304,14 +2329,14 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
     );
     emit_pr_check_suite(&h.fake, pr_no, branch, sha6, suite8, "success").await;
     settle_gh(&gh2, &flow2).await;
-    assert_eq!(flow_core2.posts().len(), 2);
+    assert_eq!(flow_core2.posts().len(), 1);
     let after_pass = persisted_poll_state(&store2, &h.repo);
     assert!(
         after_pass.get("pr_ci_notices").is_none(),
         "passing checks must clear pr_ci_notices: {after_pass}"
     );
 
-    // 10) Push `sha7` failing `rust-test` again after passing -> re-announces once (post #3).
+    // 10) Push `sha7` failing `rust-test` again after passing -> re-announces once (post #2).
     let sha7 = "1777777777777777777777777777777777777777";
     sync_fake_pr_webhook(
         &h.fake,
@@ -2329,8 +2354,8 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
     let (_, run9) = push_pr_check_run_batch(&h.fake, sha7, &[("rust-test", "failure")], false);
     emit_pr_workflow_run(&h.fake, pr_no, branch, sha7, run9, "failure").await;
     settle_gh(&gh2, &flow2).await;
-    assert_eq!(flow_core2.posts().len(), 3);
-    assert!(flow_core2.posts()[2].0.contains("rust-test"));
+    assert_eq!(flow_core2.posts().len(), 2);
+    assert!(flow_core2.posts()[1].0.contains("rust-test"));
 
     // 11) Closing the PR clears its pr_ci_notices entry as well.
     sync_fake_pr_webhook(
@@ -2575,4 +2600,510 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     assert_eq!(h.flow_core.posts().len(), 2);
     assert!(h.flow_core.posts()[1].0.contains(&format!("PR #{pr_e}")));
     assert!(h.flow_core.created().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_owner_notice_handles_partial_pass_subset_expansion_required_checks_and_orphan_prune() {
+    // Part 1: Unprotected branch (matching `pre-online`), asynchronous fast vs slow workflows,
+    // restart persistence across partial pass, pending/cancelled, shrinking/expanding sets, and prune.
+    let h = setup().await;
+    connect_pat_for_owner(&h).await;
+
+    let branch = "feat/r2-replay";
+    let sha1 = "3000000000000000000000000000000000000001";
+    let pr_no = h
+        .fake
+        .open_pr(REPO, branch, sha1, "fix: r2 dedupe", "", defaults::USER)
+        .expect("open PR");
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "opened",
+        PrWebhookPatch {
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let pr_id = h
+        .env
+        .store()
+        .read(|r| steve_store::github::pr_by_number(r, &h.repo, pr_no as i64))
+        .expect("read pr")
+        .expect("pr stored")
+        .id;
+
+    // 1) sha1: fail(A) -> 1 post; rerun fail(A) -> quiet.
+    let (suite1, _) = push_pr_check_run_batch(&h.fake, sha1, &[("rust-test", "failure")], false);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha1, suite1, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(h.flow_core.posts().len(), 1);
+
+    let (_, run1_rerun) =
+        push_pr_check_run_batch(&h.fake, sha1, &[("rust-test", "failure")], false);
+    emit_pr_workflow_run(&h.fake, pr_no, branch, sha1, run1_rerun, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(h.flow_core.posts().len(), 1);
+
+    // 2) sha2: fast `PR description` workflow passes before slow `rust-test` creates any row ->
+    //    quiet AND persisted `["rust-test"]` is preserved!
+    let sha2 = "3000000000000000000000000000000000000002";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha2),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (suite2_desc, _) =
+        push_pr_check_run_batch(&h.fake, sha2, &[("PR description", "success")], false);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha2, suite2_desc, "success").await;
+    settle_all(&h).await;
+    assert_eq!(h.flow_core.posts().len(), 1);
+    assert_eq!(
+        persisted_poll_state(h.env.store(), &h.repo)["pr_ci_notices"][&pr_id]["checks"],
+        json!(["rust-test"])
+    );
+
+    // 3) Restart Hub between fast pass and slow `rust-test` failure, then deliver slow `fail(A)`.
+    let restarted = restart_pr_harness(&h).await;
+    let store2 = restarted.store;
+    let flow_core2 = restarted.flow_core;
+    let gh2 = restarted.gh;
+    let flow2 = restarted.flow;
+
+    let (_, run2_slow) = push_pr_check_run_batch(&h.fake, sha2, &[("rust-test", "failure")], false);
+    emit_pr_workflow_run(&h.fake, pr_no, branch, sha2, run2_slow, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert!(
+        flow_core2.posts().is_empty(),
+        "fast pass before slow failure across restart must keep fail(A) quiet: {:?}",
+        flow_core2.posts()
+    );
+
+    // 4) sha3: intermediate pending + cancelled checks never clear ["rust-test"], then fail(A, B) posts once.
+    let sha3 = "3000000000000000000000000000000000000003";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha3),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let pending_id = h.fake.set_check(REPO, sha3, "PR description", None);
+    let pending_suite = h.fake.with(|w| {
+        w.check_runs
+            .iter()
+            .find(|c| c.id == pending_id)
+            .map(|c| c.suite_id)
+            .expect("pending suite")
+    });
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha3, pending_suite, "neutral").await;
+    settle_gh(&gh2, &flow2).await;
+    h.fake
+        .set_check(REPO, sha3, "PR description", Some("cancelled"));
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha3, pending_suite, "cancelled").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(
+        persisted_poll_state(&store2, &h.repo)["pr_ci_notices"][&pr_id]["checks"],
+        json!(["rust-test"])
+    );
+
+    let (suite3_ab, _) = push_pr_check_run_batch(
+        &h.fake,
+        sha3,
+        &[("rust-test", "failure"), ("clippy-lint", "failure")],
+        false,
+    );
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha3, suite3_ab, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 1);
+    assert!(flow_core2.posts()[0].0.contains("clippy-lint"));
+    assert_eq!(
+        persisted_poll_state(&store2, &h.repo)["pr_ci_notices"][&pr_id]["checks"],
+        json!(["clippy-lint", "rust-test"])
+    );
+
+    // 5) sha4: fail(A) arrives alone (B missing, not passed) -> quiet & union stays [B, A];
+    //    then fail(A, B) completes -> still quiet!
+    let sha4 = "3000000000000000000000000000000000000004";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha4),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (_, run4_a) = push_pr_check_run_batch(&h.fake, sha4, &[("rust-test", "failure")], false);
+    emit_pr_workflow_run(&h.fake, pr_no, branch, sha4, run4_a, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 1);
+    assert_eq!(
+        persisted_poll_state(&store2, &h.repo)["pr_ci_notices"][&pr_id]["checks"],
+        json!(["clippy-lint", "rust-test"])
+    );
+
+    let (_, run4_b) = push_pr_check_run_batch(&h.fake, sha4, &[("clippy-lint", "failure")], false);
+    emit_pr_workflow_run(&h.fake, pr_no, branch, sha4, run4_b, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 1);
+
+    // 6) sha5: pass(B) + fail(A) -> quiet (shrinking) & clears B per-check, keeping ["rust-test"].
+    let sha5 = "3000000000000000000000000000000000000005";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha5),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (suite5, _) = push_pr_check_run_batch(
+        &h.fake,
+        sha5,
+        &[("clippy-lint", "success"), ("rust-test", "failure")],
+        false,
+    );
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha5, suite5, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 1);
+    assert_eq!(
+        persisted_poll_state(&store2, &h.repo)["pr_ci_notices"][&pr_id]["checks"],
+        json!(["rust-test"])
+    );
+
+    // 7) sha6: fail(A, C) -> announces once (post #2 on restarted instance).
+    let sha6 = "3000000000000000000000000000000000000006";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha6),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (suite6, _) = push_pr_check_run_batch(
+        &h.fake,
+        sha6,
+        &[("rust-test", "failure"), ("web-typecheck", "failure")],
+        false,
+    );
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha6, suite6, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 2);
+    assert!(flow_core2.posts()[1].0.contains("web-typecheck"));
+    assert_eq!(
+        persisted_poll_state(&store2, &h.repo)["pr_ci_notices"][&pr_id]["checks"],
+        json!(["rust-test", "web-typecheck"])
+    );
+
+    // 8) sha7: all green -> clears pr_ci_notices without posting.
+    let sha7 = "3000000000000000000000000000000000000007";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha7),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (suite7, _) = push_pr_check_run_batch(
+        &h.fake,
+        sha7,
+        &[
+            ("PR description", "success"),
+            ("rust-test", "success"),
+            ("web-typecheck", "success"),
+        ],
+        false,
+    );
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha7, suite7, "success").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 2);
+    assert!(
+        persisted_poll_state(&store2, &h.repo)
+            .get("pr_ci_notices")
+            .is_none()
+    );
+
+    // 9) sha8: fail(A) after all green -> announces once (post #3 on restarted instance).
+    let sha8 = "3000000000000000000000000000000000000008";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha8),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (suite8, _) = push_pr_check_run_batch(&h.fake, sha8, &[("rust-test", "failure")], false);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha8, suite8, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    assert_eq!(flow_core2.posts().len(), 3);
+    assert!(flow_core2.posts()[2].0.contains("rust-test"));
+
+    // 10) SF3: closed/deleted/corrupt entries in `poll_state["pr_ci_notices"]` are pruned by both
+    //     check sync and `poll_repo` while keeping live open `pr_id`.
+    let closed_sha = "3000000000000000000000000000000000000009";
+    let closed_no = h
+        .fake
+        .open_pr(
+            REPO,
+            "feat/closed-pr",
+            closed_sha,
+            "chore: closed",
+            "",
+            defaults::USER,
+        )
+        .expect("open closed PR");
+    sync_fake_pr_webhook(
+        &h.fake,
+        &gh2,
+        &flow2,
+        closed_no,
+        "closed",
+        PrWebhookPatch {
+            closed: Some(true),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let closed_id = store2
+        .read(|r| steve_store::github::pr_by_number(r, &h.repo, closed_no as i64))
+        .expect("read closed pr")
+        .expect("closed pr row")
+        .id;
+    store2
+        .write(|w| {
+            let mut repos = steve_store::github::Repositories::new(w);
+            let mut st = repos.poll_state(&h.repo)?.expect("poll_state");
+            st["pr_ci_notices"][&closed_id] = json!({ "checks": ["rust-test"], "updated_at": 1 });
+            st["pr_ci_notices"]["ghp_deleted_orphan"] =
+                json!({ "checks": ["rust-test"], "updated_at": 1 });
+            st["pr_ci_notices"]["ghp_corrupt"] = json!("bad");
+            repos.set_poll_state(&h.repo, &st)
+        })
+        .expect("seed orphan notices");
+
+    let (_, run8_rerun) =
+        push_pr_check_run_batch(&h.fake, sha8, &[("rust-test", "failure")], false);
+    emit_pr_workflow_run(&h.fake, pr_no, branch, sha8, run8_rerun, "failure").await;
+    settle_gh(&gh2, &flow2).await;
+    let pruned_after_hook = persisted_poll_state(&store2, &h.repo)["pr_ci_notices"]
+        .as_object()
+        .expect("pr_ci_notices map")
+        .clone();
+    assert_eq!(pruned_after_hook.len(), 1);
+    assert!(pruned_after_hook.contains_key(&pr_id));
+
+    store2
+        .write(|w| {
+            let mut repos = steve_store::github::Repositories::new(w);
+            let mut st = repos.poll_state(&h.repo)?.expect("poll_state");
+            st["pr_ci_notices"]["ghp_poll_orphan"] =
+                json!({ "checks": ["rust-test"], "updated_at": 1 });
+            repos.set_poll_state(&h.repo, &st)
+        })
+        .expect("seed poll orphan");
+    gh2.poll_repo(&h.repo).await.expect("poll_repo");
+    let pruned_after_poll = persisted_poll_state(&store2, &h.repo)["pr_ci_notices"]
+        .as_object()
+        .expect("pr_ci_notices map")
+        .clone();
+    assert_eq!(pruned_after_poll.len(), 1);
+    assert!(pruned_after_poll.contains_key(&pr_id));
+    assert_eq!(flow_core2.posts().len(), 3);
+
+    // Part 2: Protected branch with `required_checks = ["PR description", "CI gate"]`.
+    let h_req = setup().await;
+    connect_pat_for_owner(&h_req).await;
+    h_req
+        .fake
+        .set_branch_required_checks(REPO, "main", &["PR description", "CI gate"]);
+
+    let r_branch = "feat/req-checks";
+    let r_sha1 = "4000000000000000000000000000000000000001";
+    let r_pr = h_req
+        .fake
+        .open_pr(
+            REPO,
+            r_branch,
+            r_sha1,
+            "fix: required gate checks",
+            "",
+            defaults::USER,
+        )
+        .expect("open req PR");
+    sync_fake_pr_webhook(
+        &h_req.fake,
+        &h_req.gh,
+        &h_req.flow,
+        r_pr,
+        "opened",
+        PrWebhookPatch {
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let r_pr_id = h_req
+        .env
+        .store()
+        .read(|r| steve_store::github::pr_by_number(r, &h_req.repo, r_pr as i64))
+        .expect("read r_pr")
+        .expect("r_pr stored")
+        .id;
+
+    let (r_suite1, _) = push_pr_check_run_batch(
+        &h_req.fake,
+        r_sha1,
+        &[
+            ("PR description", "success"),
+            ("CI gate", "failure"),
+            ("extra-job", "failure"),
+        ],
+        false,
+    );
+    emit_pr_check_suite(&h_req.fake, r_pr, r_branch, r_sha1, r_suite1, "failure").await;
+    settle_all(&h_req).await;
+    assert_eq!(h_req.flow_core.posts().len(), 1);
+    assert_eq!(
+        persisted_poll_state(h_req.env.store(), &h_req.repo)["pr_ci_notices"][&r_pr_id]["checks"],
+        json!(["CI gate", "extra-job"])
+    );
+
+    // Fast `PR description` passes alone on sha2 before `CI gate` has rows -> quiet & state kept!
+    let r_sha2 = "4000000000000000000000000000000000000002";
+    sync_fake_pr_webhook(
+        &h_req.fake,
+        &h_req.gh,
+        &h_req.flow,
+        r_pr,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(r_sha2),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (r_suite2_desc, _) =
+        push_pr_check_run_batch(&h_req.fake, r_sha2, &[("PR description", "success")], false);
+    emit_pr_check_suite(
+        &h_req.fake,
+        r_pr,
+        r_branch,
+        r_sha2,
+        r_suite2_desc,
+        "success",
+    )
+    .await;
+    settle_all(&h_req).await;
+    assert_eq!(h_req.flow_core.posts().len(), 1);
+    assert_eq!(
+        persisted_poll_state(h_req.env.store(), &h_req.repo)["pr_ci_notices"][&r_pr_id]["checks"],
+        json!(["CI gate", "extra-job"])
+    );
+
+    let (_, r_run2_ci) = push_pr_check_run_batch(
+        &h_req.fake,
+        r_sha2,
+        &[("CI gate", "failure"), ("extra-job", "failure")],
+        false,
+    );
+    emit_pr_workflow_run(&h_req.fake, r_pr, r_branch, r_sha2, r_run2_ci, "failure").await;
+    settle_all(&h_req).await;
+    assert_eq!(h_req.flow_core.posts().len(), 1);
+
+    // sha3: every required check ("PR description" and "CI gate") is present and passing -> clears
+    // even lingering un-re-run "extra-job", so a later regression on sha4 announces once.
+    let r_sha3 = "4000000000000000000000000000000000000003";
+    sync_fake_pr_webhook(
+        &h_req.fake,
+        &h_req.gh,
+        &h_req.flow,
+        r_pr,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(r_sha3),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (r_suite3, _) = push_pr_check_run_batch(
+        &h_req.fake,
+        r_sha3,
+        &[("PR description", "success"), ("CI gate", "success")],
+        false,
+    );
+    emit_pr_check_suite(&h_req.fake, r_pr, r_branch, r_sha3, r_suite3, "success").await;
+    settle_all(&h_req).await;
+    assert_eq!(h_req.flow_core.posts().len(), 1);
+    assert!(
+        persisted_poll_state(h_req.env.store(), &h_req.repo)
+            .get("pr_ci_notices")
+            .is_none()
+    );
+
+    let r_sha4 = "4000000000000000000000000000000000000004";
+    sync_fake_pr_webhook(
+        &h_req.fake,
+        &h_req.gh,
+        &h_req.flow,
+        r_pr,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(r_sha4),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (r_suite4, _) =
+        push_pr_check_run_batch(&h_req.fake, r_sha4, &[("CI gate", "failure")], false);
+    emit_pr_check_suite(&h_req.fake, r_pr, r_branch, r_sha4, r_suite4, "failure").await;
+    settle_all(&h_req).await;
+    assert_eq!(h_req.flow_core.posts().len(), 2);
 }
