@@ -10,13 +10,92 @@ use steve_modules::Tier;
 use crate::deliver::OutTarget;
 use crate::respond::Plan;
 use crate::rules::{ReplyStyle, Trigger};
-use crate::spaces::{self, Mode};
+use crate::spaces::{self, Mode, SpaceRow};
 use crate::{ChannelResult, Channels};
 
+enum CommandPlan {
+    Execute { plan: Box<Plan>, from_self: bool },
+    BareTrigger,
+}
+
+fn pending_command_match(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &SpaceRow,
+    conn: &str,
+    message_id: &str,
+    from_owner: bool,
+) -> ChannelResult<Option<crate::arbiter::CommandMatch>> {
+    let Some(matched) = crate::arbiter::classify_command(r, ws, space, conn, message_id)? else {
+        return Ok(None);
+    };
+    // once per message; and only while your account is still in the chat
+    if steve_store::channel_message_repo::trigger::has_command_turn(r, ws, message_id)?
+        || !steve_store::channel_spaces::is_active_connection(r, &space.id, conn)?
+    {
+        return Ok(None);
+    }
+    // Stop bare triggers before `thread_item` so a bare `/a` in an open handed-off item thread is
+    // recorded rather than forwarded to the item with an ack reaction.
+    if matches!(matched, crate::arbiter::CommandMatch::BareTrigger) {
+        return Ok(Some(matched));
+    }
+    // the thread of an item handed off: what is said there goes to that item
+    if crate::messages::thread_item(r, ws, message_id, from_owner)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(matched))
+}
+
 impl Channels {
-    /// A trigger word received on your own account ([`crate::arbiter::command`]): answered there,
-    /// as you, by the conversation with the reply skill ([`turn`]). Once per message, also when its
-    /// copy reaches you after another identity stored it. `None`: not one, or already answered.
+    /// Returns `true` when `inbound` is an unanswered, admitted trigger-word command in an active
+    /// DM on `conn` (used to restrict duplicate live member-sync recovery to pending `/a`
+    /// commands). Bare triggers return `false` so they never trigger member-sync recovery.
+    pub(crate) async fn has_pending_dm_command(
+        &self,
+        ws: &str,
+        conn: &str,
+        inbound: &crate::inbound::Inbound,
+    ) -> ChannelResult<bool> {
+        let (ws_owned, conn_owned, space_id, message_id, from_owner) = (
+            ws.to_string(),
+            conn.to_string(),
+            inbound.space_id.clone(),
+            inbound.message_id.clone(),
+            inbound.from_owner,
+        );
+        self.blocking(move |ch| {
+            ch.store().read(|r| {
+                let Some(space) =
+                    steve_store::channel_spaces::rows::get_in_workspace(r, &ws_owned, &space_id)?
+                else {
+                    return Ok(false);
+                };
+                if space.kind != "dm" {
+                    return Ok(false);
+                }
+                Ok(matches!(
+                    pending_command_match(
+                        r,
+                        &ws_owned,
+                        &space,
+                        &conn_owned,
+                        &message_id,
+                        from_owner,
+                    )?,
+                    Some(crate::arbiter::CommandMatch::Admitted(_))
+                ))
+            })
+        })
+        .await
+    }
+
+    /// A trigger word received on your own account ([`crate::arbiter::classify_command`]): answered
+    /// there, as you, by the conversation with the reply skill ([`turn`]). A bare trigger without
+    /// an instruction (unless quote-replying to another message or carrying a content-bearing
+    /// attachment) is recorded and stopped before thread-item forwarding, guard, triage, and
+    /// compose. Once per message, also when its copy reaches you after another identity stored it.
+    /// `None`: not one, or already answered.
     pub(crate) async fn on_command(
         &self,
         ws: &str,
@@ -32,40 +111,34 @@ impl Channels {
         );
         let plan = self
             .blocking(move |ch| {
-                ch.store().read(|r| -> ChannelResult<Option<(Plan, bool)>> {
+                ch.store().read(|r| -> ChannelResult<Option<CommandPlan>> {
                     let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(
                         r, &ws_owned, &space_id,
                     )?
                     else {
                         return Ok(None);
                     };
-                    let m = crate::inbound::stored(r, &message_id)?;
-                    let Some(command) =
-                        crate::arbiter::command(r, &ws_owned, &space, &conn_owned, &message_id)?
+                    let Some(matched) = pending_command_match(
+                        r,
+                        &ws_owned,
+                        &space,
+                        &conn_owned,
+                        &message_id,
+                        from_owner,
+                    )?
                     else {
                         return Ok(None);
                     };
-                    // once per message; and only while your account is still in the chat
-                    if steve_store::channel_message_repo::trigger::has_command_turn(
-                        r,
-                        &ws_owned,
-                        &message_id,
-                    )? || !steve_store::channel_spaces::is_active_connection(
-                        r,
-                        &space.id,
-                        &conn_owned,
-                    )? {
-                        return Ok(None);
-                    }
-                    // the thread of an item handed off: what is said there goes to that item
-                    if crate::messages::thread_item(r, &ws_owned, &message_id, from_owner)?
-                        .is_some()
-                    {
-                        return Ok(None);
-                    }
+                    let command = match matched {
+                        crate::arbiter::CommandMatch::BareTrigger => {
+                            return Ok(Some(CommandPlan::BareTrigger));
+                        }
+                        crate::arbiter::CommandMatch::Admitted(command) => command,
+                    };
+                    let m = crate::inbound::stored(r, &message_id)?;
                     let set = spaces::settings(r, &space.id)?;
-                    Ok(Some((
-                        Plan {
+                    Ok(Some(CommandPlan::Execute {
+                        plan: Box::new(Plan {
                             ws: ws_owned.clone(),
                             connection_id: conn_owned.clone(),
                             mode: Mode::Own,
@@ -83,14 +156,26 @@ impl Channels {
                             muted: set.muted,
                             trigger: Some(command.instruction),
                             burst_message_ids: Vec::new(),
-                        },
-                        command.from_self,
-                    )))
+                        }),
+                        from_self: command.from_self,
+                    }))
                 })
             })
             .await?;
-        let Some((plan, yours)) = plan else {
-            return Ok(None);
+        let (plan, yours) = match plan {
+            None => return Ok(None),
+            Some(CommandPlan::BareTrigger) => {
+                tracing::info!(
+                    space = inbound.space_id,
+                    message = inbound.message_id,
+                    conn,
+                    "skipping bare trigger message without instruction"
+                );
+                return Ok(Some(crate::respond::Response::skipped(
+                    crate::arbiter::LABEL_BARE_TRIGGER,
+                )));
+            }
+            Some(CommandPlan::Execute { plan, from_self }) => (*plan, from_self),
         };
         // someone else's words: what they ask for is checked first; your own are yours
         if !yours {

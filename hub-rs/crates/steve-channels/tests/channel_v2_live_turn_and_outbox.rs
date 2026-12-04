@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use steve_channel_api::{
-    ActivityStatus, ApprovalDecisionKind, ApprovalOutcome, ChannelDriver, ChannelError,
-    ChannelErrorCode, DEFAULT_HUMAN_INPUT_TIMEOUT_SECS, DEFAULT_LIVE_TURN_MAX_ANSWER_CHARS,
-    ErrorScope, HumanInputAnswer, HumanInputOption, HumanInputOutcome, HumanInputQuestion,
-    IdempotencyKey, InteractionAck, InteractionAction, InteractionEvent, InteractionId,
-    MessageLocator, NoticeCode, OutboundTarget, PrincipalId, PrincipalRef, ProactiveNotifyKind,
-    PromptRequestId, RemoteSpaceId, RetryDirective, SpaceKind, ThreadId, ThreadTarget,
-    ToolCategory, TurnEvent, TurnFooter, TurnId, TurnPlanStatus, TurnTerminalStatus, TurnUsage,
+    ActivityStatus, ActorOrigin, ApprovalDecisionKind, ApprovalOutcome, ChannelDriver,
+    ChannelError, ChannelErrorCode, DEFAULT_HUMAN_INPUT_TIMEOUT_SECS,
+    DEFAULT_LIVE_TURN_MAX_ANSWER_CHARS, ErrorScope, HumanInputAnswer, HumanInputOption,
+    HumanInputOutcome, HumanInputQuestion, IdempotencyKey, InteractionAck, InteractionAction,
+    InteractionEvent, InteractionId, MessageContent, MessageLocator, NoticeCode, OutboundTarget,
+    PrincipalId, PrincipalRef, ProactiveNotifyKind, PromptRequestId, RemoteSpaceId, RetryDirective,
+    SpaceKind, ThreadId, ThreadTarget, ToolCategory, TurnEvent, TurnFooter, TurnId, TurnPlanStatus,
+    TurnTerminalStatus, TurnUsage,
 };
 use steve_channels::drivers::DriverRegistry;
 use steve_channels::fake::channel::FakeChannel;
@@ -1224,8 +1225,26 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
     );
     assert_eq!(recover_on_startup(&store, now + 1_400).unwrap(), (0, 0));
 
-    // Mark item completed and invoke event-driven `handle_bot_item_event` -> single-delivery
-    // Completion card delivered via Outbox and binding deactivated!
+    // Mark item completed via real `accept` decision (internal `closed_reason` is ignored) and
+    // invoke event-driven `handle_bot_item_event` -> single-delivery Completion card via Outbox!
+    store
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: ws.clone(),
+            kind: "accept".to_owned(),
+            subject_type: "item".to_owned(),
+            subject_id: item_id.clone(),
+            item_id: Some(item_id.clone()),
+            session_id: None,
+            question: "交付验收".to_owned(),
+            question_template: None,
+            draft: Some("Published v0.9.1 cleanly.".to_owned()),
+            options: None,
+            requested_by: "steve".to_owned(),
+            source: None,
+            wait: None,
+        })
+        .unwrap();
     store
         .write(|w| {
             lifecycle_write_in(
@@ -1239,7 +1258,7 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
                     acceptance: None,
                     closing: None,
                     closed_at: Some(now + 1_900),
-                    closed_reason: Some("Published v0.9.1 cleanly.".to_owned()),
+                    closed_reason: Some("owner_finished".to_owned()),
                 },
             )?;
             Ok::<_, StoreError>(())
@@ -1267,6 +1286,12 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
             .0
             .summary
             .contains("Published v0.9.1")
+    );
+    assert!(
+        !fake.proactive_notifies()[1]
+            .0
+            .summary
+            .contains("owner_finished")
     );
 
     // Repeating the terminal event MUST NOT double-send!
@@ -1496,5 +1521,342 @@ async fn r2_s6_origin_mismatch_isolation_and_reconnect_orphan_recovery() {
             .active_turn_id
             .is_none(),
         "active_turn_id cleared only after remote close succeeds"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_bot_item_closes_turn_without_leaking_owner_reason_or_outbox() {
+    let now = 1_796_250_000_000i64;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let trigger_loc = fake.inject_message(
+        steve_channels::fake::v2::DEFAULT_DIRECT_SPACE,
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("帮我看一下报警"),
+        None,
+        None,
+    );
+    let (_env, store, ws, conn_id, dm_space, dm_cm_id) = seed_store_with_space(
+        now,
+        trigger_loc.platform_id.as_ref().unwrap().as_str(),
+        trigger_loc.source_id.as_ref().map(|s| s.as_str()),
+    );
+
+    let registry = DriverRegistry::new();
+    let bound = registry.register(&conn_id, fake.clone(), fake.hello().await.unwrap());
+    let bridge = LiveTurnBridge::new();
+    let policy = ProactiveOutboxPolicy::default();
+
+    // Case A: no open live turn -> deactivates binding and emits 0 proactive notifications.
+    let item_a = store
+        .items()
+        .create(
+            &ws,
+            &NewItem {
+                title: "排查A".to_owned(),
+                goal: "排查A".to_owned(),
+                phase: Some(ItemPhase::Active),
+                ..NewItem::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .write(|w| {
+            bindings_repo::bind(
+                w,
+                &BindTaskChannel {
+                    task_id: &item_a.id,
+                    workspace_id: &ws,
+                    connection_id: &conn_id,
+                    space_id: &dm_space,
+                    thread_key: None,
+                    root_message_id: Some(&dm_cm_id),
+                    status_message_id: None,
+                    reporting_mode: TaskReportingMode::LiveTurn,
+                    requester_principal_id: Some(DEFAULT_OWNER_ID),
+                    requester_name: Some("Owner"),
+                    now_ms: now,
+                },
+            )?;
+            lifecycle_write_in(
+                w,
+                &item_a.id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("cancelled".to_owned()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(now + 100),
+                    closed_reason: Some("你认为不需要".to_owned()),
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let res_a = handle_bot_item_event(
+        &store,
+        &registry,
+        &bridge,
+        &ws,
+        &item_a.id,
+        policy,
+        now + 200,
+    )
+    .await
+    .unwrap();
+    assert!(!res_a);
+    assert!(fake.proactive_notifies().is_empty());
+    assert!(
+        !store
+            .read(|r| bindings_repo::get(r, &ws, &item_a.id))
+            .unwrap()
+            .unwrap()
+            .active
+    );
+
+    // Case B: open live turn -> closes card cleanly as Cancelled with `final_markdown: None`
+    // and ZERO proactive outbox notifications.
+    let item_b = store
+        .items()
+        .create(
+            &ws,
+            &NewItem {
+                title: "排查B".to_owned(),
+                goal: "排查B".to_owned(),
+                phase: Some(ItemPhase::Active),
+                ..NewItem::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let turn_b = TurnId::new("turn_cancel_bot_b");
+    bridge
+        .open_bot_turn(
+            &bound,
+            Some(&store),
+            OpenBotTurnParams {
+                turn_id: turn_b.clone(),
+                idempotency_key: IdempotencyKey::new("open-turn-cancel-b"),
+                workspace_id: ws.clone(),
+                connection_id: conn_id.clone(),
+                hub_space_id: dm_space.clone(),
+                remote_space_id: RemoteSpaceId::new(steve_channels::fake::v2::DEFAULT_DIRECT_SPACE),
+                space_kind: SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: Some(trigger_loc),
+                trigger_message_id: Some(dm_cm_id.clone()),
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: Some(item_b.id.clone()),
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: None,
+            },
+            now + 300,
+        )
+        .await
+        .unwrap();
+    store
+        .write(|w| {
+            bindings_repo::bind(
+                w,
+                &BindTaskChannel {
+                    task_id: &item_b.id,
+                    workspace_id: &ws,
+                    connection_id: &conn_id,
+                    space_id: &dm_space,
+                    thread_key: None,
+                    root_message_id: Some(&dm_cm_id),
+                    status_message_id: None,
+                    reporting_mode: TaskReportingMode::LiveTurn,
+                    requester_principal_id: Some(DEFAULT_OWNER_ID),
+                    requester_name: Some("Owner"),
+                    now_ms: now + 300,
+                },
+            )?;
+            bindings_repo::set_active_turn(
+                w,
+                &ws,
+                &item_b.id,
+                Some(turn_b.as_str()),
+                None,
+                None,
+                now + 300,
+            )?;
+            lifecycle_write_in(
+                w,
+                &item_b.id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("cancelled".to_owned()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(now + 400),
+                    closed_reason: Some("你认为不需要".to_owned()),
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let res_b = handle_bot_item_event(
+        &store,
+        &registry,
+        &bridge,
+        &ws,
+        &item_b.id,
+        policy,
+        now + 500,
+    )
+    .await
+    .unwrap();
+    assert!(res_b);
+    let stored_b = fake.live_turn(&turn_b).unwrap();
+    assert_eq!(
+        stored_b.terminal_status,
+        Some(TurnTerminalStatus::Cancelled)
+    );
+    assert_eq!(stored_b.final_markdown, None);
+    assert!(fake.proactive_notifies().is_empty());
+    assert!(
+        !store
+            .read(|r| bindings_repo::get(r, &ws, &item_b.id))
+            .unwrap()
+            .unwrap()
+            .active
+    );
+}
+
+#[tokio::test]
+async fn proactive_outbox_deliver_one_omits_bot_requester_mention() {
+    let now = 1_796_260_000_000i64;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let trigger_loc = fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        PrincipalRef::bot("bot_alarm", "AlarmBot"),
+        ActorOrigin::Peer,
+        MessageContent::plain("Legacy alert"),
+        None,
+        None,
+    );
+    let (_env, store, ws, conn_id, _dm_space, _dm_cm_id) =
+        seed_store_with_space(now, "ext_unused", None);
+    let (group_space, bot_cm_id) = store
+        .write(|w| {
+            channel_spaces::registration::create(
+                w,
+                &channel_spaces::registration::Space {
+                    ws: &ws,
+                    system: FakeChannel::SYSTEM,
+                    connection: &conn_id,
+                    kind: "group",
+                    external: DEFAULT_GROUP_SPACE,
+                    name: "Bot Mentions Group",
+                    member_count: 3,
+                    bot_count: Some(2),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: false,
+                    disclosure: "internal",
+                    muted: false,
+                    platform: Some("example"),
+                    now,
+                },
+            )?;
+            let sp = channel_spaces::rows::by_chat(w, &ws, DEFAULT_GROUP_SPACE)?
+                .into_iter()
+                .next()
+                .unwrap()
+                .id;
+            let bot_party = w
+                .contacts()
+                .insert(&ws, &steve_store::NewParty::new("bot", "AlarmBot", ME))?;
+            let bot_acc = steve_store::Accounts(w).insert(
+                &ws,
+                &steve_store::account_rows::NewAccount {
+                    system_id: FakeChannel::SYSTEM.into(),
+                    family: "example_bot".into(),
+                    party_id: bot_party.id,
+                    kind: "bot".into(),
+                    handle: "fake-realm-1:id:bot_alarm".into(),
+                    handle_display: "bot_alarm".into(),
+                    display_name: "AlarmBot".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "test".into(),
+                    source_label: "test".into(),
+                },
+            )?;
+            let empty = serde_json::json!([]);
+            let cm = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: &ws,
+                    space_id: &sp,
+                    external_id: trigger_loc.platform_id.as_ref().unwrap().as_str(),
+                    thread_key: None,
+                    reply_to: None,
+                    sender_account_id: Some(&bot_acc.id),
+                    sender_party_id: Some(&bot_acc.party_id),
+                    text: "Legacy alert",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: now,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 1,
+                },
+            )?
+            .unwrap();
+            if let Some(src) = trigger_loc.source_id.as_ref() {
+                ingress::supplied(w, &cm, &conn_id, Some(src.as_str()), false)?;
+            }
+            outbox_repo::admit(
+                w,
+                &outbox_repo::AdmitProactiveNotify {
+                    id: "po_bot_mention_guard",
+                    workspace_id: &ws,
+                    connection_id: &conn_id,
+                    space_id: &sp,
+                    task_id: None,
+                    thread_key: None,
+                    reply_to_message_id: Some(&cm),
+                    requester_principal_id: Some("bot_alarm"),
+                    requester_name: Some("AlarmBot"),
+                    kind: ProactiveNotifyKind::Completion,
+                    summary: "Task done safely.",
+                    mention_requester: true,
+                    idempotency_key: "po-bot-mention-guard",
+                    now_ms: now,
+                },
+                ProactiveOutboxPolicy::default(),
+            )?;
+            Ok::<_, StoreError>((sp, cm))
+        })
+        .unwrap();
+    assert!(!group_space.is_empty() && !bot_cm_id.is_empty());
+
+    let registry = DriverRegistry::new();
+    registry.register(&conn_id, fake.clone(), fake.hello().await.unwrap());
+    let stats = drain_due_once(
+        &store,
+        &registry,
+        ProactiveOutboxPolicy::default(),
+        now + 100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.delivered, 1);
+    assert_eq!(fake.proactive_notifies().len(), 1);
+    assert_eq!(
+        fake.proactive_notifies()[0].0.mention,
+        None,
+        "proactive outbox must never @-mention a bot requester"
     );
 }

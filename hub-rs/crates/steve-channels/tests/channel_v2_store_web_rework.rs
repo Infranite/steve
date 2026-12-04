@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use steve_channel_api::{
     ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardHeader,
     CardTone, ContentBlock, EmojiRef, EventId, InboundEnvelope, InboundEvent, MediaKind,
-    MessageContent, MessageCreatedEvent, MessageLocator, PrincipalRef, ReactionChangedEvent,
-    ReactionOp, SemanticCard, TimestampMs,
+    MessageContent, MessageCreatedEvent, MessageLocator, MessageReactionSummary, PrincipalId,
+    PrincipalRef, ReactionChangedEvent, ReactionOp, SemanticCard, TimestampMs,
 };
 use steve_channels::channel::{HandleRef, InboundMessage, MessageRef};
 use steve_channels::drivers::BoundDriver;
@@ -1139,4 +1139,575 @@ async fn conversation_list_projects_structured_previews_for_system_and_unsupport
     assert_eq!(row["last_text"], "正常文本消息");
     assert_eq!(row["last_sender_name"], "李雷");
     assert!(row.get("last_preview").is_none(), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_reactions_persist_and_monotonic_upsert_prevents_resurrection() {
+    use steve_store::channel_message_repo::v2::{self as cm_v2, UpsertReactionV2};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let loc = MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450235637");
+
+    // 1. Fresh `MessageCreated` carrying `reactions` persists immediately (`count = 1`, 👌).
+    let fresh = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_fresh",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("fresh history message");
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id,
+        duplicate: false,
+    } = fresh
+    else {
+        panic!("expected fresh StoredMessage, got {fresh:?}");
+    };
+    let got1 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got1.reactions.len(), 1);
+    assert_eq!(got1.reactions[0].emoji, "👍");
+
+    // 2. Duplicate re-read (`list_history`) carrying an extra reactor (`u_carol`) ALSO persists.
+    let dup = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_dup",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 2,
+                    reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("duplicate history message");
+    assert!(matches!(
+        dup,
+        InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let got2 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got2.reactions.len(), 2);
+
+    // 3. Live removal at `now + 200` sets `removed = 1`; older history snapshot (`now`) MUST NOT resurrect it.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rx_rem_bob",
+            now + 200,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc.clone(),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👍"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("remove reaction");
+
+    let stale_resync = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_stale",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 2,
+                    reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("stale history resync");
+    assert!(matches!(
+        stale_resync,
+        InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let got3 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        got3.reactions.len(),
+        1,
+        "stale history snapshot must not resurrect removed reaction"
+    );
+
+    // 4. Orphan `upsert_v2_reaction(message_id: None)` at newer timestamp must preserve non-null `message_id`.
+    let carol_acc = got3.reactions[0].actor.account_id.clone().unwrap();
+    h.env
+        .store()
+        .write(|w| {
+            cm_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws: WS,
+                    conn: &h.con,
+                    space_ext_id: DEFAULT_GROUP_SPACE,
+                    message_ext_id: "",
+                    message_source_id: "7715418368450235637",
+                    message_id: None,
+                    actor_account_id: &carol_acc,
+                    emoji: &EmojiRef::unicode("👍"),
+                    origin: "manual",
+                    removed: false,
+                    at: now + 500,
+                    time_source: "provider",
+                    revision: None,
+                },
+            )
+        })
+        .expect("coalesce message_id");
+    let got4 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got4.reactions.len(), 1);
+
+    // 5. `resolve_locator` resolves `source_id`-only locator via `external_id` fallback on another conn.
+    let resolved_other_conn = h
+        .env
+        .store()
+        .read(|r| cm_v2::resolve_locator(r, "con_other", &space_id, &loc))
+        .expect("resolve_locator");
+    assert_eq!(resolved_other_conn.as_deref(), Some(message_id.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
+    use steve_store::channel_message_repo::v2::{self as cm_v2, UpsertReactionV2};
+
+    let h = setup().await;
+    let now = h.ch.now();
+
+    let loc_full = |ext: &str, src: &str| MessageLocator {
+        space_id: steve_channel_api::RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        source_id: Some(steve_channel_api::MessageSourceId::from(src)),
+        platform_id: Some(steve_channel_api::PlatformMessageId::from(ext)),
+    };
+
+    // (a) History (`om_mix_1` + `7715418368450999001`) followed by live source-only removal:
+    //     both locators must converge onto one row so the live removal deletes the reaction.
+    let hist_a = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_a_hist",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_1", "7715418368450999001"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Mixed locator msg A"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("hist A");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_a, ..
+    } = hist_a
+    else {
+        panic!("expected StoredMessage");
+    };
+
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_a_live_rem",
+            now + 200,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999001"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👍"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live remove A");
+
+    assert!(
+        messages::get(h.env.store(), &mid_a)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty(),
+        "source-only remove must tombstoned history om_+source_id reaction"
+    );
+
+    // (b) Reverse order: live source-only reaction arrives BEFORE history (`om_mix_2` + `7715...002`).
+    let live_b = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_b_msg",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999002"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Mixed locator msg B"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live B msg");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_b, ..
+    } = live_b
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_b_live_add",
+            now + 100,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999002"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live B add");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_b_hist_dup",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_2", "7715418368450999002"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Mixed locator msg B"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("hist B dup");
+    let got_b = h
+        .env
+        .store()
+        .read(|r| cm_v2::load_v2_by_ids(r, std::slice::from_ref(&mid_b), -1))
+        .expect("load_v2_by_ids b");
+    assert_eq!(got_b[&mid_b].reactions.len(), 1);
+    assert_eq!(got_b[&mid_b].reactions[0].origin, "manual");
+    assert_eq!(got_b[&mid_b].reactions[0].at, now + 100);
+
+    // (c) Clock skew (`occurred_at = created_at - 500`) in BOTH directions:
+    //     real live removal beats observed history snapshot baseline without resurrection.
+    let hist_c = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_c_hist",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_3", "7715418368450999003"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Skew msg C"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("hist C");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_c, ..
+    } = hist_c
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_c_skew_rem",
+            now - 500,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999003"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("skew remove C");
+    assert!(
+        messages::get(h.env.store(), &mid_c)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty(),
+        "clock-skewed live removal must supersede history baseline"
+    );
+
+    let live_d = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_d_msg",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_4", "7715418368450999004"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Skew msg D"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live D");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_d, ..
+    } = live_d
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_d_skew_rem",
+            now - 500,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999004"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("skew remove D");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_d_stale_hist",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_4", "7715418368450999004"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Skew msg D"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("stale hist D");
+    assert!(
+        messages::get(h.env.store(), &mid_d)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty(),
+        "stale history snapshot must not resurrect clock-skewed removal"
+    );
+
+    // (d) Direct mixed-locator upsert at equal timestamp must keep manual over unknown.
+    let bob_acc = got_b[&mid_b].reactions[0].actor_account_id.clone();
+    h.env
+        .store()
+        .write(|w| {
+            cm_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws: WS,
+                    conn: &h.con,
+                    space_ext_id: DEFAULT_GROUP_SPACE,
+                    message_ext_id: "om_mix_2",
+                    message_source_id: "",
+                    message_id: Some(&mid_b),
+                    actor_account_id: &bob_acc,
+                    emoji: &EmojiRef::unicode("👌"),
+                    origin: "unknown",
+                    removed: false,
+                    at: now + 100,
+                    time_source: "provider",
+                    revision: None,
+                },
+            )
+        })
+        .expect("mixed upsert must preserve manual over unknown");
+    let got_b2 = h
+        .env
+        .store()
+        .read(|r| cm_v2::load_v2_by_ids(r, std::slice::from_ref(&mid_b), -1))
+        .expect("load_v2_by_ids b2");
+    assert_eq!(got_b2[&mid_b].reactions.len(), 1);
+    assert_eq!(got_b2[&mid_b].reactions[0].origin, "manual");
 }

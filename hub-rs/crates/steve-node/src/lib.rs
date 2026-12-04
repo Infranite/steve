@@ -5570,7 +5570,8 @@ mod fit_tests {
                 .disk_inspect(DiskInspectRequest {
                     worktrees_root: dir.path().to_string_lossy().into_owned(),
                     entries: vec![],
-                    scratch: vec![]
+                    scratch: vec![],
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err()

@@ -8,9 +8,13 @@
 //! falls back to what the event says.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use steve_channel_api::{ExternalBoundary, MemberListReq, RemoteSpaceId, SpaceMetadata};
+use steve_channel_api::{
+    ExternalBoundary, MemberListReq, RemoteSpaceId, SpaceKind as V2SpaceKind, SpaceMetadata,
+};
+use steve_modules::contacts::PartyHooks;
 use steve_store::channel_spaces::{members as member_repo, registration, v2 as space_v2};
 use steve_store::{Read, W};
 
@@ -77,17 +81,73 @@ fn mode_of(
     Ok(mode)
 }
 
+/// Classifies a channel sender's principal kind from their account and party rows.
+///
+/// Defaults to [`steve_channel_api::PrincipalKind::Human`] when neither row carries a
+/// `"bot"` / `"app_bot"` / `"system"` marker.
+pub(crate) fn classify_sender_kind(
+    r: &mut impl Read,
+    account_id: Option<&str>,
+    party_id: Option<&str>,
+) -> ChannelResult<steve_channel_api::PrincipalKind> {
+    let mut resolved_party_id = None;
+    if let Some(aid) = account_id
+        && let Some(acc) = steve_store::Accounts(r).get(aid)?
+    {
+        if matches!(acc.kind.as_str(), "bot" | "app_bot") {
+            return Ok(steve_channel_api::PrincipalKind::Bot);
+        }
+        if acc.kind == "system" {
+            return Ok(steve_channel_api::PrincipalKind::System);
+        }
+        if !acc.party_id.trim().is_empty() {
+            resolved_party_id = Some(acc.party_id);
+        }
+    }
+    let mut contacts = steve_store::Contacts::new(r);
+    let second_party = party_id.filter(|pid| resolved_party_id.as_deref() != Some(*pid));
+    for pid in [resolved_party_id.as_deref(), second_party]
+        .into_iter()
+        .flatten()
+    {
+        let Some(party) = contacts.party(pid)? else {
+            continue;
+        };
+        if party.kind == "bot" || party.contact_kind.as_deref() == Some("bot") {
+            return Ok(steve_channel_api::PrincipalKind::Bot);
+        }
+        if party.kind == "system" || party.contact_kind.as_deref() == Some("system") {
+            return Ok(steve_channel_api::PrincipalKind::System);
+        }
+    }
+    Ok(steve_channel_api::PrincipalKind::Human)
+}
+
 /// Returns `true` when `account_id` is a bot account or belongs to a bot party.
-fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
-    let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+pub(crate) fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
+    Ok(classify_sender_kind(r, Some(account_id), None)? == steve_channel_api::PrincipalKind::Bot)
+}
+
+/// Returns `true` when the optional `(account_id, party_id)` sender resolves to a bot.
+pub(crate) fn is_bot_sender(
+    r: &mut impl Read,
+    account_id: Option<&str>,
+    party_id: Option<&str>,
+) -> ChannelResult<bool> {
+    Ok(classify_sender_kind(r, account_id, party_id)? == steve_channel_api::PrincipalKind::Bot)
+}
+
+/// Returns `true` when `message_id` in `ws` was sent by a bot account or bot party.
+pub(crate) fn is_bot_message_sender(
+    r: &mut impl Read,
+    ws: &str,
+    message_id: &str,
+) -> ChannelResult<bool> {
+    let Some(source) = steve_store::channel_message_repo::ingress::source(r, ws, message_id)?
+    else {
         return Ok(false);
     };
-    if matches!(acc.kind.as_str(), "bot" | "app_bot") {
-        return Ok(true);
-    }
-    Ok(steve_store::Contacts::new(r)
-        .party(&acc.party_id)?
-        .is_some_and(|p| p.kind == "bot" || p.contact_kind.as_deref() == Some("bot")))
+    is_bot_sender(r, source.account.as_deref(), source.party.as_deref())
 }
 
 /// The space's row after an update.
@@ -121,6 +181,7 @@ fn apply_info(
 #[allow(clippy::too_many_arguments)]
 fn add_members(
     w: &mut W<'_>,
+    hooks: &[Arc<dyn PartyHooks>],
     ws: &str,
     conn: &str,
     facts: &ConnFacts,
@@ -147,12 +208,23 @@ fn add_members(
             Some(&m.name),
             &label,
             m.role == "bot",
-        ) && id.account_id != facts.account_id
-            && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
-        {
-            total += 1;
-            if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
-                humans += 1;
+        ) {
+            crate::avatars::persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                actor,
+                conn,
+                &id.account_id,
+                m.avatar_asset_id.as_deref(),
+            );
+            if id.account_id != facts.account_id
+                && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
+            {
+                total += 1;
+                if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
+                    humans += 1;
+                }
             }
         }
     }
@@ -277,7 +349,7 @@ impl Channels {
     ) -> ChannelResult<bool> {
         let facts = self.facts(ws, conn)?;
         let now = self.now();
-        let (meta, snapshot, tracks_membership, failure_recorded) =
+        let (meta, snapshot, tracks_membership, skipped_self_bots, failure_recorded) =
             if let Some(bound) = self.drivers().get(conn) {
                 let hello = bound.effective_hello();
                 let can_list = hello
@@ -285,6 +357,9 @@ impl Channels {
                     .audience
                     .spec()
                     .is_some_and(|a| a.can_list_members);
+                if !can_list {
+                    return Ok(false);
+                }
                 let tracks = hello
                     .capabilities
                     .audience
@@ -340,12 +415,10 @@ impl Channels {
                         }
                     },
                 };
-                if !can_list {
-                    return Ok(false);
-                }
                 let system_id = self.store().read(|r| facts_system(r, &facts.account_id))?;
                 let realm = hello.realm.as_str();
                 let mut members_out = Vec::new();
+                let mut seen_self_bots: HashSet<String> = HashSet::new();
                 let mut page_token: Option<String> = None;
                 let mut seen_tokens: HashSet<String> = HashSet::new();
                 // `chat_members.v1` semantics: intermediate pages report `complete: false`; ONLY the
@@ -403,10 +476,13 @@ impl Channels {
                     };
                     for m in page.members {
                         if crate::inbound_v2::is_self_bot_principal(&hello, &m.principal) {
+                            seen_self_bots.insert(m.principal.id.as_str().to_owned());
                             continue;
                         }
                         let sender =
                             crate::inbound_v2::principal_to_sender(&system_id, realm, &m.principal);
+                        let role =
+                            crate::inbound_v2::map_principal_member_role(&m.principal, m.role);
                         members_out.push(MemberInfo {
                             handle: sender.handle,
                             aliases: sender.aliases,
@@ -414,7 +490,10 @@ impl Channels {
                                 .principal
                                 .display_name
                                 .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                            role: crate::inbound_v2::map_member_role(m.role).to_owned(),
+                            avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                                m.principal.avatar_asset_id.as_ref(),
+                            ),
+                            role: role.to_owned(),
                             external: sender.external,
                         });
                     }
@@ -461,6 +540,7 @@ impl Channels {
                     .increment(1);
                     failure_recorded = true;
                 }
+                let skipped_self_bots = u32::try_from(seen_self_bots.len()).unwrap_or(u32::MAX);
                 (
                     meta,
                     MemberSnapshot {
@@ -468,6 +548,7 @@ impl Channels {
                         complete,
                     },
                     tracks,
+                    skipped_self_bots,
                     failure_recorded,
                 )
             } else {
@@ -499,10 +580,11 @@ impl Channels {
                     .increment(1);
                     failure_recorded = true;
                 }
-                (meta, snap, tracks, failure_recorded)
+                (meta, snap, tracks, 0, failure_recorded)
             };
 
         let store = self.store().clone();
+        let hooks = self.party_hooks();
         let completed = store.write(|w| -> ChannelResult<bool> {
             let Some(space) =
                 spaces::find_as(w, ws, conn, space_ext_id, facts.platform.as_deref())?
@@ -511,6 +593,7 @@ impl Channels {
             };
             let (members_complete, _) = reconcile_v2_member_snapshot(
                 w,
+                hooks,
                 ws,
                 conn,
                 &facts,
@@ -519,6 +602,7 @@ impl Channels {
                 &snapshot,
                 tracks_membership,
                 false,
+                skipped_self_bots,
                 now,
             )?;
             Ok(members_complete)
@@ -668,6 +752,7 @@ impl Channels {
                         };
                         let (_, reconciled_count) = reconcile_v2_member_snapshot(
                             w,
+                            ch.party_hooks(),
                             &cx.ws,
                             &cx.conn,
                             &cx.facts,
@@ -676,6 +761,7 @@ impl Channels {
                             &snapshot,
                             tracks_membership,
                             info.has_external,
+                            0,
                             cx.now,
                         )?;
                         let updated = reload(w, &change.space_id)?;
@@ -769,8 +855,16 @@ impl Channels {
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
                     let is_v2 = v2_meta.is_some()
                         || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
-                    let (n, humans_added) =
-                        add_members(w, &cx.ws, &cx.conn, &cx.facts, s, &members, cx.now)?;
+                    let (n, humans_added) = add_members(
+                        w,
+                        ch.party_hooks(),
+                        &cx.ws,
+                        &cx.conn,
+                        &cx.facts,
+                        s,
+                        &members,
+                        cx.now,
+                    )?;
                     match &info {
                         Some(i) => {
                             // a newcomer of another organization makes it external whatever
@@ -1008,7 +1102,7 @@ impl Channels {
             )?;
         }
         member_repo::add(w, ws, &space.id, &facts.account_id, "bot", now)?;
-        let (n, _) = add_members(w, ws, conn, facts, &space, members, now)?;
+        let (n, _) = add_members(w, self.party_hooks(), ws, conn, facts, &space, members, now)?;
         let space = reload(w, &space.id)?;
         // New bot groups default to silent record (`muted = true`, `configured = false`) and never
         // push a 4-choice ask card into Inbox (#213); users can change the rule with one click on
@@ -1083,14 +1177,19 @@ impl Channels {
 ///
 /// Used by BOTH [`Channels::sync_space_members_v2`] and [`Channels::space_joined`] so every v2
 /// roster update applies identical fail-closed guarantees:
-/// - Any member that fails [`identify_with_aliases`] marks the snapshot incomplete (`false`).
+/// - Never fabricates `bot_member_count`, `member_count`, or `InternalOnly` from `None`/`Unknown`.
+/// - Any member that fails [`identify_with_aliases`] (including `PrincipalKind::Unknown` or blank
+///   IDs) marks the snapshot incomplete (`false`).
 /// - Stale member rows absent from the snapshot are pruned ONLY when the snapshot is complete.
-/// - Provider-reported `human_member_count` must not exceed the verified `synced_humans` count.
-/// - `membership_verified_conn` is granted ONLY when `members_complete`, `InternalOnly`, and
-///   either DM or live-tracked with a known `bot_member_count`.
+/// - Distinct humans are deduplicated by `party_id` (falling back to `account_id`), matching
+///   `disclosure::evaluate_space_audience`.
+/// - `membership_verified_conn` is granted ONLY when `members_complete`, `InternalOnly`,
+///   `bot_member_count.is_some()`, and either verified DM (`space.kind == "dm"` and `meta.kind` in
+///   `{Direct, SelfNote}`) or live-tracked (`tracks_membership`).
 #[allow(clippy::too_many_arguments)]
 fn reconcile_v2_member_snapshot(
     w: &mut W<'_>,
+    hooks: &[Arc<dyn PartyHooks>],
     ws: &str,
     conn: &str,
     facts: &ConnFacts,
@@ -1099,6 +1198,7 @@ fn reconcile_v2_member_snapshot(
     snapshot: &MemberSnapshot,
     tracks_membership: bool,
     force_external: bool,
+    skipped_self_bots: u32,
     now: i64,
 ) -> ChannelResult<(bool, usize)> {
     let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
@@ -1108,7 +1208,10 @@ fn reconcile_v2_member_snapshot(
         space.name.clone()
     };
     let mut present_accounts: HashSet<String> = HashSet::new();
+    let mut human_keys: HashSet<String> = HashSet::new();
+    let mut bot_accounts: HashSet<String> = HashSet::new();
     let mut synced_humans: u32 = 0;
+    let mut synced_bots: u32 = 0;
     let mut any_external = force_external;
     let mut unidentified_members = false;
     for m in &snapshot.members {
@@ -1126,12 +1229,33 @@ fn reconcile_v2_member_snapshot(
             &label,
             m.role == "bot",
         ) {
-            present_accounts.insert(id.account_id.clone());
-            if id.account_id != facts.account_id {
+            crate::avatars::persist_v2_account_avatar(
+                w,
+                hooks,
+                ws,
+                actor,
+                conn,
+                &id.account_id,
+                m.avatar_asset_id.as_deref(),
+            );
+            let member_is_bot = m.role == "bot" || is_bot_account(w, &id.account_id)?;
+            if id.account_id != facts.account_id || !member_is_bot {
                 member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?;
             }
-            if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
-                synced_humans = synced_humans.saturating_add(1);
+            present_accounts.insert(id.account_id.clone());
+            if member_is_bot {
+                if bot_accounts.insert(id.account_id) {
+                    synced_bots = synced_bots.saturating_add(1);
+                }
+            } else {
+                let key = if !id.party_id.is_empty() {
+                    format!("p:{}", id.party_id)
+                } else {
+                    format!("a:{}", id.account_id)
+                };
+                if human_keys.insert(key) {
+                    synced_humans = synced_humans.saturating_add(1);
+                }
             }
         } else {
             // Fail closed: an unidentifiable member means our recorded roster is incomplete.
@@ -1168,18 +1292,31 @@ fn reconcile_v2_member_snapshot(
         None
     };
     effective_meta.human_member_count = effective_humans;
-    // Fail closed if provider reports more humans than we received and verified in the snapshot.
-    let counts_consistent = match (snapshot_complete, reported_humans) {
+    let total_synced_bots = synced_bots.saturating_add(skipped_self_bots);
+    // Only tighten a provider-supplied bot count upward; never synthesize `Some(_)` from `None`.
+    effective_meta.bot_member_count = meta.bot_member_count.map(|b| b.max(total_synced_bots));
+    let is_dm =
+        space.kind == "dm" && matches!(meta.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote);
+    // Fail closed if provider reports more humans (or for Mode::Own DMs, more total participants)
+    // than we received and verified in the snapshot.
+    let humans_consistent = match (snapshot_complete, reported_humans) {
         (true, Some(reported)) => synced_humans >= reported,
         (true, None) => true,
         (false, _) => false,
     };
-    let members_complete = snapshot_complete && counts_consistent;
-    let is_dm = space.kind == "dm";
+    let dm_total_consistent = if snapshot_complete && is_dm && facts.owner_user.is_some() {
+        meta.member_count.is_none_or(|reported_total| {
+            u64::from(synced_humans) + u64::from(total_synced_bots) >= reported_total
+        })
+    } else {
+        true
+    };
+    let members_complete = snapshot_complete && humans_consistent && dm_total_consistent;
     let verified_conn = (members_complete
         && effective_boundary == ExternalBoundary::InternalOnly
-        && (is_dm || (tracks_membership && effective_meta.bot_member_count.is_some())))
-    .then_some(conn);
+        && effective_meta.bot_member_count.is_some()
+        && (is_dm || tracks_membership))
+        .then_some(conn);
     if !effective_meta.name.trim().is_empty() {
         registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
     }

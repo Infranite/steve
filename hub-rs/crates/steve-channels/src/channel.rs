@@ -217,6 +217,8 @@ pub struct MemberInfo {
     /// Other platform/email handles for this participant, resolved by the common identity path.
     pub aliases: Vec<HandleRef>,
     pub name: String,
+    /// Validated opaque `channel.v2` avatar asset ID proxied via `/api/parties/{id}/avatar`.
+    pub avatar_asset_id: Option<String>,
     /// `owner | admin | member | bot`
     pub role: String,
     /// Not of the connection's organization (another tenant).

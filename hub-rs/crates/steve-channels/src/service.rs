@@ -137,6 +137,11 @@ struct Inner {
     drivers: crate::drivers::DriverRegistry,
     /// Per-`(connection_id, space_id)` single-flight and negative cooldown cache for `get_space`.
     space_prefetch: crate::inbound_v2::SpacePrefetchCache,
+    /// Bounded concurrency, single-flight, and long-TTL absent cooldown cache for background
+    /// `channel.v2` group avatar `get_space` backfills.
+    group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache,
+    /// Per-`(connection_id, space_id)` single-flight and retry cooldown cache for `list_members`.
+    member_sync: crate::inbound_v2::MemberSyncCache,
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
     live_turns: Arc<crate::live_turn::LiveTurnBridge>,
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
@@ -332,6 +337,8 @@ impl ChannelsBuilder {
             burst_gate: crate::burst::BurstGate::new(self.burst_settle),
             drivers,
             space_prefetch: crate::inbound_v2::SpacePrefetchCache::new(),
+            group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache::new(),
+            member_sync: crate::inbound_v2::MemberSyncCache::new(),
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
             history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
@@ -383,6 +390,17 @@ impl Channels {
     /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `get_space` prefetches.
     pub(crate) fn space_prefetch(&self) -> &crate::inbound_v2::SpacePrefetchCache {
         &self.0.space_prefetch
+    }
+
+    /// Bounded concurrency, single-flight, and long-TTL absent cooldown cache for background
+    /// `channel.v2` group avatar `get_space` backfills.
+    pub(crate) fn group_avatar_backfill(&self) -> &crate::inbound_v2::GroupAvatarBackfillCache {
+        &self.0.group_avatar_backfill
+    }
+
+    /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `list_members` syncs.
+    pub(crate) fn member_sync_cache(&self) -> &crate::inbound_v2::MemberSyncCache {
+        &self.0.member_sync
     }
 
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.

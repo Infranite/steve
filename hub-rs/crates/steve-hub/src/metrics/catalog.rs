@@ -365,7 +365,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_history_sync_messages_total",
         Count,
-        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate).",
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate, canonical_alias, dropped_unexpected_space).",
     ),
     MetricSpec::counter(
         "steve_channel_history_sync_total",
@@ -500,6 +500,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
     ),
     MetricSpec::counter(
+        "steve_channel_task_bind_total",
+        Count,
+        "Channel task binding attempts and suppressions for created items. Labels: outcome (bound, skipped), mode (live_turn, thread_append), reason (bot_requester, non_human_requester, no_ack, propose).",
+    ),
+    MetricSpec::counter(
         "steve_channel_thread_append_chunks_total",
         Count,
         "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",
@@ -533,7 +538,19 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_inbound_events_total",
         Count,
-        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
+        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome, mode (live, backfill).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_handle_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration spent handling one channel.v2 inbound envelope in the Hub. Labels: kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_lag_seconds",
+        Seconds,
+        Buckets::Long,
+        "Per-hop live channel.v2 inbound lag clamped at zero for negative clock skew (backfill and zero timestamps excluded). Labels: hop (source, delivery).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_member_sync_failures_total",
@@ -568,7 +585,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_space_metadata_fetch_total",
         Count,
-        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated, on_demand), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",
@@ -793,7 +810,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_github_ci_owner_notice_total",
         Count,
-        "GitHub owned-PR CI-failure chat notice decisions posted to the Steve thread. Labels: outcome (posted, suppressed_assigned, suppressed_draft, suppressed_duplicate).",
+        "GitHub owned-PR CI-failure chat notice decisions posted to the Steve thread. Labels: outcome (posted, suppressed_owned, suppressed_assigned, suppressed_draft, suppressed_duplicate).",
     ),
     MetricSpec::counter(
         "steve_github_delivery_outcome_total",

@@ -13,6 +13,10 @@ const MINE: &str = "WITH RECURSIVE mine(id) AS (
            JOIN accounts a ON a.id = c.account_id
            JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
         WHERE s.id = ?2
+       UNION SELECT a.party_id FROM space_identities si JOIN connections c ON c.id = si.connection_id
+           JOIN accounts a ON a.id = c.account_id
+           JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
+        WHERE si.space_id = ?2
        UNION SELECT p.id FROM parties p JOIN mine ON p.merged_into = mine.id
         WHERE p.merged_into IS NOT NULL
      ), my_accounts(id) AS MATERIALIZED (
@@ -20,8 +24,9 @@ const MINE: &str = "WITH RECURSIVE mine(id) AS (
         WHERE a.workspace_id = ?1 AND a.party_id IN (SELECT id FROM mine)
      )";
 
-const IS_MINE: &str = "(m.sender_party_id IN (SELECT id FROM mine)
-    OR m.sender_account_id IN (SELECT id FROM my_accounts))";
+const IS_MINE: &str =
+    "((m.sender_party_id IS NOT NULL AND m.sender_party_id IN (SELECT id FROM mine))
+    OR (m.sender_account_id IS NOT NULL AND m.sender_account_id IN (SELECT id FROM my_accounts)))";
 
 pub(super) fn owner_view<T>(
     r: &mut impl Read,

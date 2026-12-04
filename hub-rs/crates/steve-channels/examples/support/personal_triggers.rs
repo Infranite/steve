@@ -18,6 +18,8 @@ use steve_store::channel_spaces::account_settings::{self, SettingsPatch};
 pub struct Fixture {
     pub env: TestEnv,
     _keys: tempfile::TempDir,
+    #[allow(dead_code)] // The integration tests inspect item supplements for thread forwarding.
+    pub core: Arc<FakeCore>,
     pub ch: Channels,
     pub fake: Arc<FakeChannel>,
     #[allow(dead_code)] // The integration tests also exercise approval/queue handling directly.
@@ -109,6 +111,7 @@ impl Fixture {
         let f = Self {
             env,
             _keys: keys,
+            core,
             ch,
             fake,
             out,

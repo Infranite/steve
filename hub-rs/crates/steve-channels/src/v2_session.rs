@@ -166,6 +166,15 @@ pub const V2_SPACE_PREFETCH_TIMEOUT: Duration = Duration::from_secs(3);
 /// timed-out, mismatched, unsupported, or empty-name inbound `get_space` prefetch.
 pub const V2_SPACE_PREFETCH_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Long negative cooldown TTL keyed by `(connection_id, space_id)` after a `get_space` call
+/// succeeds (`Ok`) for a group space that carries no valid `avatar_asset_id`. Cleared immediately
+/// on `SpaceUpdated(AvatarChanged | Joined | MetadataChanged | Unarchived)`.
+pub const V2_GROUP_AVATAR_ABSENT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Maximum concurrent background `channel.v2` group-avatar `get_space` backfill tasks across all
+/// connections so multi-group message bursts cannot queue unbounded RPC fan-out.
+pub const V2_GROUP_AVATAR_BACKFILL_CONCURRENCY: usize = 4;
+
 /// Maximum messages requested per `list_history` page during bounded `StreamGap` backfill.
 pub const V2_GAP_BACKFILL_PAGE_LIMIT: u32 = 50;
 
@@ -1262,6 +1271,7 @@ async fn run_subscription_loop(
         }
 
         let mut stream_reason = "stream_closed";
+        let mut prev_handle_ms: Option<u64> = None;
         loop {
             let maybe_batch = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -1273,11 +1283,25 @@ async fn run_subscription_loop(
 
             let mut auth_revoked = false;
             let mut recoverable_failed = false;
+            let batch_size = batch.events.len();
             for env in batch.events {
                 let event_id = env.event_id.as_str().to_owned();
-                match inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, cfg.call_timeout)
-                    .await
-                {
+                let batch_meta = inbound_v2::InboundBatchMeta {
+                    seq: batch.seq,
+                    size: batch_size,
+                    prev_handle_ms,
+                };
+                let (outcome, handle_ms) = inbound_v2::handle_envelope_with_batch(
+                    ch,
+                    ws,
+                    bound,
+                    env,
+                    cfg.call_timeout,
+                    Some(batch_meta),
+                )
+                .await;
+                prev_handle_ms = Some(handle_ms);
+                match outcome {
                     Ok(InboundV2Outcome::StreamGapRequested(gap)) => {
                         clear_connection_membership_verified(ch, connection_id);
                         gap_worker.enqueue(
