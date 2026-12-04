@@ -43,6 +43,9 @@ pub struct Scripted {
     pub fail: Mutex<Option<SourceError>>,
     pub get: Mutex<Option<RemoteEvent>>,
     pub calendar_calls: AtomicUsize,
+    pub changes_calls: AtomicUsize,
+    pub list_calls: AtomicUsize,
+    pub get_calls: AtomicUsize,
     pub calendar_called: Notify,
     #[allow(clippy::type_complexity)]
     pub on_changes: Mutex<
@@ -84,8 +87,11 @@ impl CalendarSource for ScriptedSource {
     fn adapter(&self) -> &str {
         "cal_script"
     }
-    async fn features(&self, _: &ConnCx) -> Result<Option<Features>, SourceError> {
-        Ok(Some(F::of(&["changes", "instances", "ical_uid"])))
+    fn cached_features(&self, _: &ConnCx) -> Option<Features> {
+        Some(F::of(&["changes", "instances", "ical_uid"]))
+    }
+    async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
+        Ok(self.cached_features(cx))
     }
     async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
         self.0.calendar_calls.fetch_add(1, Ordering::Relaxed);
@@ -102,6 +108,7 @@ impl CalendarSource for ScriptedSource {
         cursor: Option<&str>,
         w: Window,
     ) -> Result<Changes, SourceError> {
+        self.0.changes_calls.fetch_add(1, Ordering::Relaxed);
         self.0
             .cursors
             .lock()
@@ -141,9 +148,11 @@ impl CalendarSource for ScriptedSource {
         Ok(xs.remove(0))
     }
     async fn list(&self, _: &ConnCx, _: &str, _: Window) -> Result<Vec<RemoteEvent>, SourceError> {
+        self.0.list_calls.fetch_add(1, Ordering::Relaxed);
         Err(SourceError::Unsupported)
     }
     async fn get(&self, _: &ConnCx, _: &str, _: &str) -> Result<Option<RemoteEvent>, SourceError> {
+        self.0.get_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.0.get.lock().unwrap().clone())
     }
     async fn freebusy(&self, _: &ConnCx, _: &str, _: Window) -> Result<Vec<Busy>, SourceError> {

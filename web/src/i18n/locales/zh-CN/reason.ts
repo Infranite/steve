@@ -2,6 +2,7 @@
 export default {
   "calendar.free_busy_only": "这个日历在来源那里只给看忙闲，不能保存详情",
   "calendar.not_ics": "只有 ICS 日历能上传 .ics 文件",
+  "calendar.paused": "这个连接已暂停，日历当前为只读状态，恢复连接后再同步或修改",
   "calendar.subscribed": "这个 ICS 日历读的是订阅地址；要改用文件，先断开后重新接入",
   "config.bot_foreign_workspaces": "该 Bot 仍属于你未加入的工作区，不能执行全局删除。",
   "config.bot_heir_outside_workspace": "接手事项的 Bot 必须属于所有受影响的工作区。",

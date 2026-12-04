@@ -379,6 +379,10 @@ export default {
   calendar: {
     title: "Calendars",
     off: "Off, not synced",
+    pausedBanner: "Connection paused. These calendars are read-only, last synced at {{when}}. Resume the connection to keep syncing.",
+    pausedNeverSynced: "Connection paused. No calendars have been synced yet. Resume the connection to start syncing.",
+    pausedAsOf: "Paused · as of {{asOf}}",
+    pausedNotYet: "Paused · not synced yet",
     notYet: "Not synced yet",
     asOf: "As of {{asOf}}",
     failed: "Sync failed: {{error}}",

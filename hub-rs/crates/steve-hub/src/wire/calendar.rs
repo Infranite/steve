@@ -7,8 +7,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use steve_calendar::profile::{Features, JsonSource, PROFILE, ProfileCall, SourceError};
-use steve_channels::ext::{ConnectorTools, ProfileCallError};
+use steve_channels::ext::{ConnectorTools, Manifest, ProfileCallError};
 use steve_modules::accounts::connections::ConnCx;
+
+fn calendar_features_from_manifest(manifest: Option<Manifest>) -> Option<Features> {
+    manifest
+        .and_then(|m| m.profiles.into_iter().find(|p| p.id == PROFILE))
+        .filter(|p| p.caps.is_empty() || p.caps.iter().any(|c| c == "cal.read"))
+        .map(|p| Features(p.features.into_iter().collect()))
+}
 
 /// [`ProfileCall`] over a channel side's connector.
 pub struct ProfileSource(pub Arc<dyn ConnectorTools>);
@@ -38,13 +45,14 @@ impl ProfileCall for ProfileSource {
         self.0.adapter_id()
     }
 
+    fn cached_declared(&self, cx: &ConnCx) -> Option<Features> {
+        calendar_features_from_manifest(self.0.cached_catalog(cx))
+    }
+
     /// The connection's declared `calendar.v1`, when it offers reading through it.
     async fn declared(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
         let manifest = self.0.catalog(cx).await.map_err(map_profile_err)?;
-        Ok(manifest
-            .and_then(|m| m.profiles.into_iter().find(|p| p.id == PROFILE))
-            .filter(|p| p.caps.is_empty() || p.caps.iter().any(|c| c == "cal.read"))
-            .map(|p| Features(p.features.into_iter().collect())))
+        Ok(calendar_features_from_manifest(manifest))
     }
 
     async fn call(&self, cx: &ConnCx, method: &str, args: Value) -> Result<Value, SourceError> {

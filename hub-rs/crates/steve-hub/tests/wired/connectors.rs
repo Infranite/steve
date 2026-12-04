@@ -1100,3 +1100,282 @@ async fn ext_ws_calendar_profile_preserves_missing_permission_unsupported_and_au
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ext_ws_paused_connection_keeps_19_calendars_visible_without_rpc_and_wakes_on_resume() {
+    use std::sync::atomic::AtomicUsize;
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_plugin_id("calpause");
+    fake.declare_extra_profile(ProfileDecl {
+        id: "calendar.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["cal.read".into()],
+    });
+
+    let profile_calls = Arc::new(AtomicUsize::new(0));
+    let add_resumed_event = Arc::new(AtomicBool::new(false));
+    let profile_calls_cb = profile_calls.clone();
+    let add_resumed_cb = add_resumed_event.clone();
+
+    let base_now = steve_store::now();
+    let base_date = jiff::Timestamp::from_millisecond(base_now)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    let query_from = base_date
+        .yesterday()
+        .unwrap()
+        .yesterday()
+        .unwrap()
+        .to_string();
+    let query_to = (0..5)
+        .fold(base_date, |d, _| d.tomorrow().unwrap())
+        .to_string();
+
+    fake.set_profile_handler(move |req| {
+        profile_calls_cb.fetch_add(1, Ordering::SeqCst);
+        match (req.profile.as_str(), req.method.as_str()) {
+            ("calendar.v1", "cal.calendars.list") => {
+                let mut cals = Vec::with_capacity(19);
+                for i in 0..19 {
+                    let (role, name) = match i {
+                        0 => ("owner", "Work".to_string()),
+                        1 => ("owner", "Personal".to_string()),
+                        2..=16 => ("reader", format!("Team Subscribed {}", i - 1)),
+                        _ => ("free_busy", format!("Colleague Busy {}", i - 16)),
+                    };
+                    cals.push(json!({"id": format!("cal_{i}"), "name": name, "role": role}));
+                }
+                Ok(json!({"calendars": cals}))
+            }
+            ("calendar.v1", "cal.events.list") => {
+                let args: Value = serde_json::to_value(&req.arguments).unwrap_or(Value::Null);
+                let cal_id = args["calendar"].as_str().unwrap_or("");
+                let mut evs = Vec::new();
+                if cal_id == "cal_0" {
+                    for i in 0..12 {
+                        let start = base_now + (i + 1) * 1_800_000;
+                        evs.push(json!({
+                            "id": format!("ev_w_{i}"),
+                            "title": format!("Plugin Meeting {i}"),
+                            "start": {"ms": start},
+                            "end": {"ms": start + 1_200_000},
+                        }));
+                    }
+                    if add_resumed_cb.load(Ordering::SeqCst) {
+                        let start = base_now + 36_000_000;
+                        evs.push(json!({
+                            "id": "ev_resumed_checkin",
+                            "title": "Resumed check-in",
+                            "start": {"ms": start},
+                            "end": {"ms": start + 1_800_000},
+                        }));
+                    }
+                } else if cal_id == "cal_2" {
+                    for i in 0..12 {
+                        let start = base_now + (i + 1) * 1_800_000 + 300_000;
+                        evs.push(json!({
+                            "id": format!("ev_s_{i}"),
+                            "title": format!("Subscribed Briefing {i}"),
+                            "start": {"ms": start},
+                            "end": {"ms": start + 1_200_000},
+                        }));
+                    }
+                }
+                Ok(json!({"events": evs}))
+            }
+            _ => Err(ChannelError::invalid_field("method", "unknown")),
+        }
+    });
+
+    let server = WsChannelServer::start(TOKEN, fake.clone()).await.unwrap();
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (status, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let conn = created["id"].as_str().unwrap().to_string();
+
+    // Wait for background sync to cache all 19 calendars and 24 current-week events.
+    let events_path = format!("/api/calendar/events?from={query_from}&to={query_to}");
+    eventually(
+        "ext_ws initial background sync populates 19 calendars and 24 events",
+        || {
+            let e = &e;
+            let conn = conn.clone();
+            let events_path = events_path.clone();
+            async move {
+                let (s, src) = e
+                    .call("GET", &format!("/api/calendar/sources/{conn}"), None)
+                    .await;
+                let ready_cals = s == 200
+                    && src["calendars"].as_array().is_some_and(|cals| {
+                        cals.len() == 19 && cals.iter().all(|c| c["synced_at"].is_i64())
+                    });
+                if !ready_cals {
+                    return false;
+                }
+                let (es, ag) = e.call("GET", &events_path, None).await;
+                es == 200 && ag["events"].as_array().is_some_and(|xs| xs.len() >= 24)
+            }
+        },
+    )
+    .await;
+
+    // Connect a separate IM-only ext_ws connection (distinct self_principal & workspace env)
+    // to confirm paused IM-only connections still do NOT appear in /api/calendar/sources.
+    let im_only = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    im_only.set_plugin_id("imonly");
+    let im_server = WsChannelServer::start(TOKEN, im_only).await.unwrap();
+    let e_im = start().await;
+    assert_eq!(e_im.call("POST", "/api/vault/init", None).await.0, 200);
+    let (st, im_created) = e_im
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":im_server.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{im_created}");
+    let im_conn = im_created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        e_im.call(
+            "PATCH",
+            &format!("/api/connections/{im_conn}"),
+            Some(json!({"paused": true})),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        e_im.call("GET", "/api/calendar/sources", None).await,
+        (200, json!([]))
+    );
+    assert_eq!(
+        e_im.call("GET", &format!("/api/calendar/sources/{im_conn}"), None)
+            .await
+            .0,
+        404
+    );
+
+    // Pause the 19-calendar connection and snapshot external RPC count.
+    let (st, paused_conn) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"paused": true})),
+        )
+        .await;
+    assert_eq!(st, 200, "{paused_conn}");
+    assert_eq!(paused_conn["status"], "paused");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let calls_while_paused = profile_calls.load(Ordering::SeqCst);
+
+    // Paused connection stays visible on /api/calendar/sources* and /api/calendar/events, read-only.
+    let (st, sources) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(st, 200, "{sources}");
+    let src_entry = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["connection_id"] == conn)
+        .unwrap_or_else(|| panic!("paused source missing from {sources}"));
+    assert_eq!(src_entry["status"], "paused");
+    assert_eq!(src_entry["read_only"], true);
+    assert!(src_entry["last_synced_at"].is_i64(), "{src_entry}");
+    assert_eq!(src_entry["calendars"].as_array().unwrap().len(), 19);
+    let sample_cal_id = src_entry["calendars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Work")
+        .expect("Work calendar")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, single) = e
+        .call("GET", &format!("/api/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{single}");
+    assert_eq!(single["status"], "paused");
+    assert_eq!(single["read_only"], true);
+    assert_eq!(single["calendars"].as_array().unwrap().len(), 19);
+
+    let (st, agenda) = e.call("GET", &events_path, None).await;
+    assert_eq!(st, 200, "{agenda}");
+    let event_titles: Vec<&str> = agenda["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["title"].as_str())
+        .collect();
+    assert!(event_titles.contains(&"Plugin Meeting 0"), "{agenda}");
+    assert!(event_titles.contains(&"Subscribed Briefing 11"), "{agenda}");
+
+    // Read-only enforcement while paused (POST /sync & PATCH calendar rejected 409).
+    let (st, sync_err) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(st, 409, "{sync_err}");
+    assert_eq!(sync_err["reason"], "calendar.paused");
+
+    let (st, patch_err) = e
+        .call(
+            "PATCH",
+            &format!("/api/calendar/calendars/{sample_cal_id}"),
+            Some(json!({"color": "#8b5cf6"})),
+        )
+        .await;
+    assert_eq!(st, 409, "{patch_err}");
+    assert_eq!(patch_err["reason"], "calendar.paused");
+
+    assert_eq!(
+        profile_calls.load(Ordering::SeqCst),
+        calls_while_paused,
+        "paused connection must make zero profile RPC calls"
+    );
+
+    // Resume connection -> background calendar.sync wakes immediately and pulls the new event.
+    add_resumed_event.store(true, Ordering::SeqCst);
+    let (st, resumed) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"paused": false})),
+        )
+        .await;
+    assert_eq!(st, 200, "{resumed}");
+    assert_eq!(resumed["status"], "ok");
+
+    eventually("resumed ext_ws connection wakes calendar sync", || {
+        let e = &e;
+        let conn = conn.clone();
+        let events_path = events_path.clone();
+        let profile_calls = profile_calls.clone();
+        async move {
+            if profile_calls.load(Ordering::SeqCst) <= calls_while_paused {
+                return false;
+            }
+            let (s, src) = e
+                .call("GET", &format!("/api/calendar/sources/{conn}"), None)
+                .await;
+            if s != 200 || src["status"] != "ok" || src["read_only"] != false {
+                return false;
+            }
+            let (es, ag) = e.call("GET", &events_path, None).await;
+            es == 200
+                && ag["events"]
+                    .as_array()
+                    .is_some_and(|xs| xs.iter().any(|x| x["title"] == "Resumed check-in"))
+        }
+    })
+    .await;
+}
