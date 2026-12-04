@@ -29,7 +29,7 @@ import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { MineButton, useMe } from "@/mine"
 import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
-import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, pendingStatusLabel, shouldAutoLoadOlder, type ImItem } from "@/thread/channel-record"
+import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, pendingStatusLabel, shouldAutoLoadOlder, shouldStayPinnedBottom, type ImItem } from "@/thread/channel-record"
 import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation, useUndoCountdown } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
 import { Empty, go, SearchField } from "@/ui"
@@ -436,6 +436,22 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
   const pinBottom = useCallback((el: HTMLDivElement) => {
     setProgrammaticScrollTop(el, Math.max(0, el.scrollHeight - el.clientHeight))
   }, [setProgrammaticScrollTop])
+  const shouldStayPinned = useCallback((el: HTMLDivElement): boolean => {
+    if (shouldStayPinnedBottom({
+      stuck: stuck.current,
+      scrollTop: el.scrollTop,
+      lastTop: lastTop.current,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      stickPx: STICK_PX,
+    })) {
+      return true
+    }
+    // Preserve `lastTop.current` here so the deferred async `scroll` event still sees
+    // `top < prevTop - 1` (`scrolledUp = true`) and triggers `shouldAutoLoadOlder`.
+    stuck.current = false
+    return false
+  }, [])
   const hold = useCallback(() => {
     stuck.current = false
     const el = scroller.current
@@ -488,7 +504,8 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
     const anchor = prependAnchor.current
     if (anchor) {
       const curOldest = visibleRecords[0]?.id ?? null
-      const prepended = anchor.oldestId !== null && curOldest !== null && curOldest !== anchor.oldestId
+      const stillHasAnchor = anchor.oldestId !== null && visibleRecords.some((r) => r.id === anchor.oldestId)
+      const prepended = stillHasAnchor && curOldest !== null && curOldest !== anchor.oldestId
       if (prepended) {
         const curRel = anchor.oldestTop !== null ? relativeTopOf(el, anchor.oldestId) : null
         if (curRel !== null && anchor.oldestTop !== null) {
@@ -498,33 +515,40 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
           setProgrammaticScrollTop(el, anchor.scrollTop + delta)
         }
         prependAnchor.current = null
+      } else if (!stillHasAnchor && anchor.oldestId !== null) {
+        prependAnchor.current = null
+        if (shouldStayPinned(el)) pinBottom(el)
       } else if (!loadingOlder) {
         prependAnchor.current = null
       } else {
         anchor.scrollHeight = el.scrollHeight
         anchor.oldestTop = relativeTopOf(el, anchor.oldestId)
       }
-    } else if (stuck.current) pinBottom(el)
-  }, [items, ownedDrafts, hasSpaceLive, pinBottom, setProgrammaticScrollTop, focusKey, focus, data, visibleRecords, loadingOlder])
+    } else if (shouldStayPinned(el)) pinBottom(el)
+  }, [items, ownedDrafts, hasSpaceLive, pinBottom, shouldStayPinned, setProgrammaticScrollTop, focusKey, focus, data, visibleRecords, loadingOlder])
   useEffect(() => {
     scrolledFocus.current = null
     setUnresolvedFallback(null)
-    stuck.current = !focusKey; prependAnchor.current = null; programmaticTop.current = null; lastTop.current = 0; lastHeight.current = 0
     const el = scroller.current, inner = el?.firstElementChild
+    stuck.current = !focusKey
+    prependAnchor.current = null
+    programmaticTop.current = null
+    lastTop.current = el?.scrollTop ?? 0
+    lastHeight.current = el?.scrollHeight ?? 0
     if (!el || !inner) return
     const syncBottom = () => {
-      if (!prependAnchor.current && stuck.current && el.scrollHeight !== lastHeight.current) pinBottom(el)
+      if (!prependAnchor.current && el.scrollHeight !== lastHeight.current && shouldStayPinned(el)) pinBottom(el)
       else if (!stuck.current) lastHeight.current = el.scrollHeight
     }
     const ro = new ResizeObserver(() => {
-      if (!prependAnchor.current && stuck.current) pinBottom(el)
+      if (!prependAnchor.current && shouldStayPinned(el)) pinBottom(el)
       else lastHeight.current = el.scrollHeight
     })
     const mo = new MutationObserver(syncBottom)
     ro.observe(inner); ro.observe(el)
     mo.observe(inner, { childList: true, subtree: true, characterData: true })
     return () => { ro.disconnect(); mo.disconnect() }
-  }, [space, focusKey, pinBottom])
+  }, [space, focusKey, pinBottom, shouldStayPinned])
   const triggerOlder = useCallback((manual: boolean) => {
     const el = scroller.current
     if (!el || loadingOlder) return
@@ -711,7 +735,13 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
             return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
           {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => {
+            prependAnchor.current = null
             stuck.current = true
+            const el = scroller.current
+            if (el) {
+              lastTop.current = el.scrollTop
+              lastHeight.current = el.scrollHeight
+            }
             if (focus) go("#/c/" + encodeURIComponent(space))
             else jumpToLatest()
           }} />}

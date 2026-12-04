@@ -314,7 +314,7 @@ export function conversationPreview(
 
 /** Distance from the top edge (px) at which scrolling up auto-loads older conversation records. */
 export const RECORD_SCROLL_TOP_LOAD_PX = 240
-/** Maximum consecutive empty remote history pages before requiring manual retry. */
+/** Maximum consecutive empty history pages (local or remote) before requiring manual retry. */
 export const RECORD_REMOTE_AUTO_EMPTY_MAX = 2
 /** Maximum number of record rows retained in memory across older/live updates. */
 export const RECORD_MEMORY_MAX = 2000
@@ -510,6 +510,22 @@ export function mergeLiveRecordReload(
     }
   }
   return { records: merged, ...freshPaging, newer: null }
+}
+
+/** True when the scroller should keep pinning to the bottom across layout/content updates.
+ * Returns false once the user has moved upward away from the bottom (even before the async
+ * `scroll` event fires), while still returning true if content shrank and clamped `scrollTop`. */
+export function shouldStayPinnedBottom(args: {
+  stuck: boolean
+  scrollTop: number
+  lastTop: number
+  scrollHeight: number
+  clientHeight: number
+  stickPx: number
+}): boolean {
+  if (!args.stuck) return false
+  const dist = args.scrollHeight - args.scrollTop - args.clientHeight
+  return !(args.scrollTop < args.lastTop - 1 && dist >= args.stickPx)
 }
 
 /** True when an intentional upward scroll near the top edge should trigger automatic older-record loading. */

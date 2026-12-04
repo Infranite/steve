@@ -73,8 +73,12 @@ export function useConversation(
     const id = ++request.current
     if (!space) return
     const reset = !!loadOpts?.reset
+    if (reset) {
+      scopeEpoch.current++
+      olderInFlight.current = false
+    }
     setState(old => old.scope === scope
-      ? { ...old, error: false, loading: true, newer: false, ...(reset ? { olderError: "", emptyAutoAttempts: 0 } : {}) }
+      ? { ...old, error: false, loading: true, newer: false, ...(reset ? { older: false, olderError: "", emptyAutoAttempts: 0 } : {}) }
       : { scope, data: undefined, error: false, loading: true, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
     /* the record only adds to the conversation: when it fails, what was shown of it stays and the turns still load */
     const recordReq = focus
@@ -83,6 +87,7 @@ export function useConversation(
     const record = recordReq.then((r) => ({ ok: true as const, r }), () => ({ ok: false as const }))
     Promise.all([conversationsApi.messages(space), record]).then(([r, rec]) => {
       if (!active(id)) return
+      let bumpedHead = false
       setState(old => {
         const before = !reset && old.scope === scope ? old.data ?? undefined : undefined
         const keepOldest = !reset && readingOlderRef.current?.() === true
@@ -99,6 +104,13 @@ export function useConversation(
           : focus
             ? { records: rec.r?.records ?? [], ...deriveOlderPagingState(rec.r), newer: null }
             : mergeLiveRecordReload(before && before.anchoredTo === focus ? before : undefined, rec.r, undefined, keepOldest)
+        const headChanged = !reset && rec.ok && !!before && (before.records[0]?.id ?? null) !== (merged.records[0]?.id ?? null)
+        if (headChanged && !bumpedHead) {
+          bumpedHead = true
+          scopeEpoch.current++
+          olderInFlight.current = false
+        }
+        const invalidatesOlder = reset || headChanged
         const newer = rec.ok ? (merged.newer ?? (rec.r?.has_newer ? rec.r.newer ?? null : null)) : before?.newer ?? null
         const aroundFallback: RecordAroundFallback | null = !!focus && rec.ok && rec.r?.around_found === false
           ? (rec.r.around_reason === "purged" ? "purged" : "missing")
@@ -123,9 +135,9 @@ export function useConversation(
           data,
           error: false,
           loading: false,
-          older: old.scope === scope ? old.older : false,
-          olderError: old.scope === scope ? old.olderError : "",
-          emptyAutoAttempts: old.scope === scope ? old.emptyAutoAttempts : 0,
+          older: old.scope === scope && !invalidatesOlder ? old.older : false,
+          olderError: old.scope === scope && !invalidatesOlder ? old.olderError : "",
+          emptyAutoAttempts: old.scope === scope && !reset ? old.emptyAutoAttempts : 0,
           newer: false,
         }
       })
@@ -146,6 +158,7 @@ export function useConversation(
     const manual = !!opts?.manual
     const isRemote = !d.next && d.remoteMore
     if (!d.next && !isRemote) return
+    const expectedHeadId = d.records[0]?.id ?? null
     const localBefore = d.next ?? (d.records[0] ? { before: d.records[0].created, before_id: d.records[0].id } : null)
     const remoteCursor: RecordRemoteCursor | undefined = isRemote
       ? (d.remoteNext ?? (d.records[0] ? { before_ms: d.records[0].created, page_token: null } : undefined))
@@ -169,7 +182,9 @@ export function useConversation(
       if (myEpoch !== scopeEpoch.current || !sameScope()) return
       olderInFlight.current = false
       setState(old => {
+        if (myEpoch !== scopeEpoch.current) return old
         if (old.scope !== scope || !old.data) return { ...old, older: false }
+        if ((old.data.records[0]?.id ?? null) !== expectedHeadId) return { ...old, older: false }
         if (isRemote && (rec?.remote_status === "error" || rec?.remote_status === "unavailable")) {
           const { records, trimmedNewer } = mergeOlderRecords(old.data.records, rec?.records ?? [])
           return {
@@ -214,7 +229,9 @@ export function useConversation(
     }).catch(() => {
       if (myEpoch !== scopeEpoch.current || !sameScope()) return
       olderInFlight.current = false
-      setState(old => ({ ...old, older: false, olderError: tr("thread:record.olderFailed") }))
+      setState(old => (myEpoch === scopeEpoch.current && old.scope === scope
+        ? { ...old, older: false, olderError: tr("thread:record.olderFailed") }
+        : old))
     })
   }, [space, scope, sameScope])
   /** the page after the newest record shown when viewing a historical anchored slice */
@@ -227,9 +244,15 @@ export function useConversation(
     conversationsApi.recordAfter(space, d.newer).then((rec) => {
       if (!active(id)) return
       let updatedForRead: Data | null = null
+      let bumpedTrim = false
       setState(old => {
         if (old.scope !== scope || !old.data) return { ...old, newer: false }
         const { records, trimmedOlder } = mergeNewerRecords(old.data.records, rec?.records ?? [])
+        if (trimmedOlder && !bumpedTrim) {
+          bumpedTrim = true
+          scopeEpoch.current++
+          olderInFlight.current = false
+        }
         const nextNewer = rec?.has_newer ? rec.newer ?? null : null
         const nextData: Data = {
           ...old.data,
@@ -244,7 +267,7 @@ export function useConversation(
           } : {}),
         }
         if (!nextNewer) updatedForRead = nextData
-        return { ...old, newer: false, data: nextData }
+        return { ...old, newer: false, ...(trimmedOlder ? { older: false } : {}), data: nextData }
       })
       if (updatedForRead) markRead(updatedForRead)
     }).catch(() => { if (active(id)) setState(old => ({ ...old, newer: false })) })

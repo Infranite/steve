@@ -65,6 +65,10 @@ const longRecords = [
   chan("cm_long_big", now - 2 * min, "in", "韩梅梅", longText, { space_id: "sp_long" }),
 ]
 const offBadge = { ...badge, space: "chan:sp_off", space_id: "sp_off", name: "已断开群", connection: null, open_url: null }
+const pinRaceBadge = { ...badge, space: "chan:sp_pin_race", space_id: "sp_pin_race", name: "置底竞态群" }
+const pinRaceRecords = Array.from({ length: 16 }, (_, i) => chan(`cm_pr_${i}`, now - (30 - i) * min, "in", "李雷", `第 ${i} 行消息\n第二行撑开高度用于测试向上滚动`, { space_id: "sp_pin_race" }))
+const pinRaceOld = chan("cm_pr_old", now - 100 * min, "in", "韩梅梅", "早期旧消息", { space_id: "sp_pin_race" })
+const jumpRaceBadge = { ...badge, space: "chan:sp_jump_race", space_id: "sp_jump_race", name: "跳回最新群" }
 const channels = [
   { connection: "con_bot", name: "值班小运", provider: "飞书", mode: "bot", status: "ok", conversations: 3, unread: 2 },
   { connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 12, unread: 1 },
@@ -77,6 +81,13 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 900 }, locale: "zh-CN", reducedMotion: "reduce" })
     page.setDefaultTimeout(12000)
     const errors = [], reads = [], lists = [], promoted = [], recordQueries = []
+    let jumpRecordCalls = 0
+    let staleOlderRequested = false
+    let releaseStaleOlder
+    const staleOlderGate = new Promise((resolve) => { releaseStaleOlder = resolve })
+    let markStaleOlderFulfilled
+    const staleOlderFulfilled = new Promise((resolve) => { markStaleOlderFulfilled = resolve })
+    let postResetOlderQueries = 0
     page.on("pageerror", (e) => errors.push(e.message))
     await page.route("**/*", async (route) => {
       const req = route.request(), u = new URL(req.url())
@@ -103,6 +114,74 @@ try {
       }
       if (p === "/api/conversations/chan:sp_long/messages") return route.fulfill({ json: { conversation: longBadge, messages: [] } })
       if (p === "/api/conversations/chan:sp_long/record") return route.fulfill({ json: { records: longRecords, has_more: false, next: null } })
+      if (p === "/api/conversations/chan:sp_pin_race/messages") return route.fulfill({ json: { conversation: pinRaceBadge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_pin_race/record") {
+        const isOlder = u.searchParams.get("before_id") === "cm_pr_0"
+        return route.fulfill({
+          json: isOlder
+            ? { records: [pinRaceOld], has_more: false, next: null, history_end: true }
+            : { records: pinRaceRecords, has_more: true, next: { before: pinRaceRecords[0].created, before_id: "cm_pr_0" } },
+        })
+      }
+      if (p === "/api/conversations/chan:sp_jump_race/messages") return route.fulfill({ json: { conversation: jumpRaceBadge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_jump_race/record") {
+        const beforeId = u.searchParams.get("before_id")
+        if (beforeId === "cm_jr_2") {
+          staleOlderRequested = true
+          await staleOlderGate
+          await route.fulfill({
+            json: {
+              records: [chan("cm_jr_old_stale", now - 200 * min, "in", "韩梅梅", "不应该出现的中途断层消息", { space_id: "sp_jump_race" })],
+              has_more: false,
+              next: null,
+              remote_more: false,
+              remote_next: null,
+              history_end: true,
+              remote_status: "exhausted",
+            },
+          })
+          markStaleOlderFulfilled()
+          return
+        }
+        if (beforeId === "cm_jr_501") {
+          postResetOlderQueries++
+          return route.fulfill({
+            json: {
+              records: [chan("cm_jr_500", now - 3 * min, "in", "李雷", "重置后的正常上一页", { space_id: "sp_jump_race" })],
+              has_more: false,
+              next: null,
+              history_end: true,
+            },
+          })
+        }
+        jumpRecordCalls++
+        if (jumpRecordCalls === 1) {
+          return route.fulfill({
+            json: {
+              records: [
+                chan("cm_jr_2", now - 20 * min, "in", "李雷", "旧锚点窗口 1", { space_id: "sp_jump_race" }),
+                chan("cm_jr_3", now - 19 * min, "in", "韩梅梅", "旧锚点窗口 2", { space_id: "sp_jump_race" }),
+              ],
+              has_more: true,
+              next: { before: now - 20 * min, before_id: "cm_jr_2" },
+              has_newer: true,
+              newer: { after: now - 19 * min, after_id: "cm_jr_3" },
+            },
+          })
+        }
+        return route.fulfill({
+          json: {
+            records: [
+              chan("cm_jr_501", now - 2 * min, "in", "李雷", "最新窗口 1", { space_id: "sp_jump_race" }),
+              chan("cm_jr_502", now - min, "in", "韩梅梅", "最新窗口 2", { space_id: "sp_jump_race" }),
+            ],
+            has_more: true,
+            next: { before: now - 2 * min, before_id: "cm_jr_501" },
+            has_newer: false,
+            newer: null,
+          },
+        })
+      }
       if (p === "/api/conversations/chan:sp_off/messages") return route.fulfill({ json: { conversation: offBadge, messages: [] } })
       if (p === "/api/conversations/chan:sp_off/record") {
         return route.fulfill({
@@ -200,9 +279,12 @@ try {
       assert.match(await skipPanel.locator("[data-skip-spans]").innerText(), /内部配置细节/)
       assert.match(await skipPanel.locator("[data-skip-draft]").innerText(), /这是仅在 Steve 可见的原草稿/)
       await fits()
+      const beforeDraftQueries = recordQueries.length
       await skipPanel.locator('[data-skip-action="draft_for_approval"]').click()
-      for (let i = 0; i < 40 && !promoted.length; i++) await page.waitForTimeout(25)
+      for (let i = 0; i < 40 && (!promoted.length || recordQueries.length === beforeDraftQueries); i++) await page.waitForTimeout(25)
       assert.deepEqual(promoted, ["cm_skip_disc"])
+      assert.ok(recordQueries.length > beforeDraftQueries, "draft_for_approval must trigger its post-promote reload")
+      await skipPanel.locator('[data-skip-action="draft_for_approval"]').waitFor({ state: "detached" })
       // what Steve did, only where it changes something: the failed trigger word says why and leads to your conversation,
       // a handoff links its item, a card waits; recording a message and an answer given in the chat say nothing
       const ai = page.locator('[data-msg="cm_ai"] [data-handling="failed"]')
@@ -308,6 +390,53 @@ try {
       })
       assert.ok(afterExpand.bubbleTop >= afterExpand.scrollerTop - 4, `expanding long fold yanked top out of view: ${afterExpand.bubbleTop} < ${afterExpand.scrollerTop}`)
       await fits(); await shot("list")
+      // #OP-R1: setting scrollTop = 0 right before a DOM/layout mutation must not let syncBottom snap back to bottom before scroll fires
+      await page.evaluate(() => { location.hash = "#/c/chan:sp_pin_race" })
+      await page.locator('[data-msg="cm_pr_15"]').waitFor()
+      await page.waitForFunction(() => {
+        const s = document.querySelector("[data-chat-scroll]")
+        return !!s && s.scrollHeight > s.clientHeight + 200 && s.scrollTop > 100
+      })
+      const pinRace = await page.evaluate(() => {
+        const s = document.querySelector("[data-chat-scroll]")
+        const timeline = document.querySelector("[data-im-timeline]")
+        if (!s || !timeline) return null
+        const before = s.scrollTop
+        const maxBottom = s.scrollHeight - s.clientHeight
+        s.scrollTop = 0
+        const probe = document.createElement("div")
+        probe.style.height = "80px"
+        probe.textContent = "race probe"
+        timeline.appendChild(probe)
+        return { before, maxBottom }
+      })
+      assert.ok(pinRace && pinRace.before > 100)
+      await page.locator('[data-msg="cm_pr_old"]').waitFor()
+      const pinRaceAfterTop = await page.evaluate(() => document.querySelector("[data-chat-scroll]")?.scrollTop ?? -1)
+      assert.ok(pinRaceAfterTop < pinRace.maxBottom - 80, `OP-R1: MutationObserver snapped scrollTop back to bottom: after=${pinRaceAfterTop}, before=${pinRace.before}`)
+      // #OP-R2: an in-flight older() response resolving after jumpToLatest() must be discarded cleanly (no silent gap, no fake history_end)
+      await page.evaluate(() => { location.hash = "#/c/chan:sp_jump_race" })
+      await page.locator('[data-msg="cm_jr_2"]').waitFor()
+      await page.locator('[data-record-older="more"] button').waitFor()
+      await page.locator("[data-jump-latest]").waitFor()
+      await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
+      for (let i = 0; i < 40 && !staleOlderRequested; i++) await page.waitForTimeout(25)
+      assert.equal(staleOlderRequested, true, "stale older() request must be in flight")
+      await page.locator("[data-jump-latest]").click()
+      await page.locator('[data-msg="cm_jr_501"]').waitFor()
+      await page.locator('[data-msg="cm_jr_502"]').waitFor()
+      await page.locator('[data-record-older="more"] button').waitFor()
+      releaseStaleOlder()
+      await staleOlderFulfilled
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const idsAfterJump = await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
+      assert.deepEqual(idsAfterJump, ["cm_jr_501", "cm_jr_502"], "OP-R2: stale older() must not prepend onto reset latest window")
+      assert.equal(await page.locator("[data-record-history-end]").count(), 0, "OP-R2: stale history_end must not overwrite reset window")
+      assert.equal(await page.locator('[data-record-older="more"] button').count(), 1)
+      await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
+      await page.locator('[data-msg="cm_jr_500"]').waitFor()
+      await page.locator("[data-record-history-end]").waitFor()
+      assert.equal(postResetOlderQueries, 1)
       assert.deepEqual(errors, [])
       checks++
     } catch (e) { if (shots) await page.screenshot({ path: `${shots}/channel-record-failure-${width}.png`, fullPage: true }); console.error(errors); throw e } finally { await page.close() }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -634,4 +634,18 @@ test("shouldAutoLoadOlder gates scroll auto-paging cleanly", () => {
   assert.equal(shouldAutoLoadOlder({ ...base, hasNext: true, emptyAutoAttempts: RECORD_REMOTE_AUTO_EMPTY_MAX }), false)
   assert.equal(shouldAutoLoadOlder({ ...base, hasNext: true, emptyAutoAttempts: 0 }), true)
   assert.equal(shouldAutoLoadOlder({ ...base, hasNext: false, hasRemote: false }), false)
+})
+
+test("shouldStayPinnedBottom unpins upward scroll before async scroll event without unpinning content shrink", () => {
+  const base = { stuck: true, scrollTop: 1250, lastTop: 1250, scrollHeight: 1754, clientHeight: 504, stickPx: 80 }
+  assert.equal(shouldStayPinnedBottom(base), true)
+  assert.equal(shouldStayPinnedBottom({ ...base, stuck: false }), false)
+  // User jumped/scrolled to top before browser dispatched async `scroll` event -> unpin immediately
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 0 }), false)
+  // Content grew while pinned at bottom -> stay pinned so observer keeps bottom in view
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollHeight: 1900 }), true)
+  // Content shrank causing browser to clamp scrollTop downward while still at bottom (dist < stickPx) -> stay pinned
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 696, scrollHeight: 1200 }), true)
+  // Sub-pixel jitter within 1px -> stay pinned
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 1249.5, scrollHeight: 1900 }), true)
 })
