@@ -349,17 +349,20 @@ fn measure_dir_cached(
     stats: &mut WalkStats,
 ) -> (u64, Option<TreeStamp>, bool) {
     let now = Instant::now();
-    let stale_prev = {
+    let cached = {
         let guard = dir_size_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(dir) {
-            if now.saturating_duration_since(entry.cached_at) < ttl && entry.stamp.matches(dir) {
-                stats.cache_hits += 1;
-                return (entry.bytes, Some(entry.stamp.clone()), true);
-            }
-            Some(entry.bytes)
-        } else {
-            None
+        guard.get(dir).map(|entry| {
+            let fresh = now.saturating_duration_since(entry.cached_at) < ttl;
+            (entry.bytes, fresh.then(|| entry.stamp.clone()))
+        })
+    };
+    let stale_prev = match cached {
+        Some((bytes, Some(stamp))) if stamp.matches(dir) => {
+            stats.cache_hits += 1;
+            return (bytes, Some(stamp), true);
         }
+        Some((bytes, _)) => Some(bytes),
+        None => None,
     };
 
     stats.cache_misses += 1;
@@ -448,22 +451,24 @@ fn measure_worktree_cached(
     stats: &mut WalkStats,
 ) -> (u64, u64, Vec<String>) {
     let now = Instant::now();
-    let stale_prev = {
+    let cached = {
         let guard = worktree_size_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(wt) {
-            if entry.in_scratch == in_scratch
-                && now.saturating_duration_since(entry.cached_at) < ttl
-                && entry.stamp.matches(wt)
-            {
-                stats.cache_hits += 1;
-                return (entry.bytes, entry.cache_bytes, entry.caches.clone());
-            }
-            (entry.in_scratch == in_scratch).then(|| entry.clone())
-        } else {
-            None
+        guard.get(wt).and_then(|entry| {
+            (entry.in_scratch == in_scratch).then(|| {
+                let fresh = now.saturating_duration_since(entry.cached_at) < ttl;
+                (fresh, entry.clone())
+            })
+        })
+    };
+    let stale_prev = match cached {
+        Some((true, entry)) if entry.stamp.matches(wt) => {
+            stats.cache_hits += 1;
+            return (entry.bytes, entry.cache_bytes, entry.caches);
         }
+        Some((_, entry)) => Some(entry),
+        None => None,
     };
 
     stats.cache_misses += 1;
