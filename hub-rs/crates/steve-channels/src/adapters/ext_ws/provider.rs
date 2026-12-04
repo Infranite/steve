@@ -52,6 +52,9 @@ pub const URL: &str = FIELD_URL;
 pub const TOKEN: &str = FIELD_TOKEN;
 pub const PIN: &str = FIELD_PIN;
 
+/// `connections.config` keys that define the `ext_ws` wire transport ([`URL`], [`PIN`]).
+pub const TRANSPORT_CONFIG_KEYS: &[&str] = &[URL, PIN];
+
 /// `connections.config` keys populated by `verify` / reconnect.
 pub const REALM: &str = "realm";
 pub const ME: &str = "me";
@@ -971,6 +974,10 @@ impl ConnectionProvider for ExtWs {
 
     fn auth(&self) -> AuthKind {
         AuthKind::Credential
+    }
+
+    fn transport_config_keys(&self) -> &[&'static str] {
+        TRANSPORT_CONFIG_KEYS
     }
 
     fn fields(&self) -> &[FieldDef] {
@@ -2197,6 +2204,8 @@ mod tests {
             validate_user_config(&json!({ URL: "ws://remote.example/ws" })),
             Err(ProviderError::Rejected(_))
         ));
+        assert_eq!(ExtWs::new().transport_config_keys(), &[URL, PIN]);
+        assert_eq!(ExtWs::bot().transport_config_keys(), &[URL, PIN]);
     }
 
     #[test]
