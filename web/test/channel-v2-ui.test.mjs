@@ -751,6 +751,8 @@ test("SemanticCardView renders structured tones, fields, actions, footer, and cl
   assert.match(richHtml, /<hr/)
   assert.match(richHtml, /kubectl get pods/)
   assert.match(richHtml, /data-v2-card-fields/)
+  assert.match(richHtml, /border-b border-border\/60 pb-3/)
+  assert.ok(richHtml.indexOf("data-v2-card-fields") < richHtml.indexOf("Owner:"), "fields must render before card body")
   assert.match(richHtml, /sm:col-span-2/)
   assert.match(richHtml, /data-v2-action-style="primary"/)
   assert.match(richHtml, /data-v2-action-style="danger"/)
@@ -794,4 +796,54 @@ test("ImRow uses single card frame without outer bubble chrome for standalone ca
   assert.match(imSrc, /isStandaloneCardMessage\(r\)/)
   assert.match(imSrc, /data-im-card-frame/)
   assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*cn\("rounded-2xl px-3\.5 py-2"/)
+})
+
+test("Inline card links wrap naturally and heading/note/blockquote hierarchy stays distinct", () => {
+  const { ContentBlocks } = contentBlocksMod
+  const html = renderToStaticMarkup(
+    React.createElement(ContentBlocks, {
+      app: "Feishu",
+      content: {
+        blocks: [
+          {
+            type: "card",
+            card: {
+              header: { title: "Metric Alert", subtitle: "edge-cluster · P1", tone: "danger" },
+              body: [
+                { type: "heading", level: 1, inlines: [{ type: "text", text: "Overview" }] },
+                { type: "heading", level: 3, inlines: [{ type: "text", text: "Metric Image" }] },
+                { type: "heading", level: 4, inlines: [{ type: "text", text: "Collapsed Section" }] },
+                {
+                  type: "paragraph",
+                  inlines: [
+                    { type: "text", text: "Policy: " },
+                    {
+                      type: "link",
+                      url: "https://ops.example.invalid/runbooks/1",
+                      label: [{ type: "text", text: "[P1][RS] Long Alert Policy Link Label Spanning Lines" }],
+                    },
+                  ],
+                },
+                {
+                  type: "block_quote",
+                  blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Panel detail" }] }],
+                },
+                { type: "footer", inlines: [{ type: "text", text: "Inline note caption" }] },
+              ],
+            },
+          },
+        ],
+        plain_fallback: "Metric Alert",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+  )
+  assert.match(html, /class="[^"]*\binline break-words\b/)
+  assert.doesNotMatch(html, /href="https:\/\/ops\.example\.invalid\/runbooks\/1"[^>]*inline-flex/)
+  assert.match(html, />\[P1\]\[RS\] Long Alert Policy Link Label Spanning Lines<\/a>/)
+  assert.doesNotMatch(html, /\]\(https:\/\//)
+  assert.match(html, /type-title/)
+  assert.match(html, /type-callout/)
+  assert.match(html, /bg-muted\/30/)
+  assert.match(html, /data-v2-note/)
 })
