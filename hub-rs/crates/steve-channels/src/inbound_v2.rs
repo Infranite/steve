@@ -28,10 +28,10 @@ use steve_channel_api::{
     ActorOrigin, AuthState, ChannelErrorCode, CommandEvent, ContentBlock, ExternalBoundary,
     IdempotencyKey, IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck,
     InteractionEvent, MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget,
-    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind,
-    PrincipalRef, ReactionChangedEvent, ReactionOp, RemoteSpaceId, SpaceChangeKind,
-    SpaceKind as V2SpaceKind, SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent,
-    TurnTerminalStatus,
+    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, MessageLocator,
+    MessageReactionSummary, NoticeCode, PrincipalKind, PrincipalRef, ReactionChangedEvent,
+    ReactionOp, RemoteSpaceId, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
+    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
 };
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::{
@@ -47,13 +47,201 @@ use crate::channel::{
 };
 use crate::drivers::BoundDriver;
 use crate::ext::MessageIds;
-use crate::inbound::{ConnFacts, facts_system, identify_handle_as};
+use crate::inbound::{ConnFacts, facts_system, identify_handle_as, identify_with_aliases};
 use crate::live_turn::{CloseBotTurnParams, HandledInteraction};
 use crate::spaces::{self, Attention, Mode, NewSpace};
 use crate::{ChannelResult, Channels, incoming_reactions, messages};
 
 /// Maximum length accepted for `external_id` / `source_id` / `space_ext_id` in v2 ingress.
 const MAX_V2_ID_LEN: usize = 500;
+
+/// Total live inbound lag threshold (`hub_now - occurred_at`, 30 s) above which the Hub emits
+/// `WARN channel inbound late` (after adding [`INBOUND_LAG_CLOCK_SKEW_MS`] and the envelope's
+/// `time_precision_ms`).
+pub const INBOUND_LATE_WARN_MS: i64 = 30_000;
+
+/// Modest host/NTP clock-skew tolerance (5 s) added on top of [`INBOUND_LATE_WARN_MS`] and
+/// `time_precision_ms` so slight provider clock drift or coarse timestamps do not trigger false
+/// alarms. Intentionally smaller than [`crate::inbound::CLOCK_SKEW_MS`] (120 s), which guards the
+/// 30-minute history cutoff and would otherwise hide 30–150 s live lag.
+pub const INBOUND_LAG_CLOCK_SKEW_MS: i64 = 5_000;
+
+/// Single-envelope live handling duration threshold (5 s) above which the Hub emits
+/// `WARN channel inbound slow handling`.
+pub const INBOUND_SLOW_HANDLE_MS: u64 = 5_000;
+
+/// Live session batch context attached when `v2_session` dispatches an envelope sequentially.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InboundBatchMeta {
+    pub seq: u64,
+    pub size: usize,
+    pub prev_handle_ms: Option<u64>,
+}
+
+/// Per-hop lag snapshot captured when the Hub takes an envelope for handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InboundLag {
+    pub source_lag_ms: Option<i64>,
+    pub delivery_lag_ms: Option<i64>,
+    pub total_lag_ms: Option<i64>,
+    pub threshold_ms: i64,
+}
+
+impl InboundLag {
+    pub(crate) const fn is_late(self) -> bool {
+        match self.total_lag_ms {
+            Some(lag) => lag > self.threshold_ms,
+            None => false,
+        }
+    }
+}
+
+/// Computes `source_lag = received_at - occurred_at`, `delivery_lag = hub_now - received_at`,
+/// and `total_lag = hub_now - occurred_at`, plus the precision- and skew-adjusted warning
+/// threshold. Missing/zero (`<= 0`) timestamps are ignored (`None`).
+pub(crate) fn compute_inbound_lag(
+    occurred_at: i64,
+    received_at: i64,
+    hub_now: i64,
+    time_precision_ms: u32,
+) -> InboundLag {
+    let threshold_ms = INBOUND_LATE_WARN_MS
+        .saturating_add(INBOUND_LAG_CLOCK_SKEW_MS)
+        .saturating_add(i64::from(time_precision_ms));
+    if occurred_at <= 0 || received_at <= 0 || hub_now <= 0 {
+        return InboundLag {
+            source_lag_ms: None,
+            delivery_lag_ms: None,
+            total_lag_ms: None,
+            threshold_ms,
+        };
+    }
+    InboundLag {
+        source_lag_ms: Some(received_at.saturating_sub(occurred_at)),
+        delivery_lag_ms: Some(hub_now.saturating_sub(received_at)),
+        total_lag_ms: Some(hub_now.saturating_sub(occurred_at)),
+        threshold_ms,
+    }
+}
+
+/// Cheap per-step monotonic timings (`ms`) collected while handling one envelope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepTimings {
+    pub prefetch_ms: u64,
+    pub store_ms: u64,
+    pub member_sync_ms: u64,
+    pub respond_ms: u64,
+}
+
+impl StepTimings {
+    pub(crate) const fn slowest_step(self) -> &'static str {
+        let mut best_ms = 0u64;
+        let mut best = "dispatch";
+        if self.prefetch_ms > best_ms {
+            best_ms = self.prefetch_ms;
+            best = "prefetch";
+        }
+        if self.store_ms > best_ms {
+            best_ms = self.store_ms;
+            best = "store";
+        }
+        if self.member_sync_ms > best_ms {
+            best_ms = self.member_sync_ms;
+            best = "member_sync";
+        }
+        if self.respond_ms > best_ms {
+            best = "respond";
+        }
+        best
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+const fn is_backfill_envelope(ev: &InboundEvent) -> bool {
+    matches!(ev, InboundEvent::MessageCreated(m) if m.is_backfill)
+}
+
+fn lag_ms_to_histogram_secs(lag_ms: i64) -> f64 {
+    lag_ms.max(0) as f64 / 1000.0
+}
+
+fn record_inbound_lag_metrics(lag: InboundLag) {
+    if let Some(source_ms) = lag.source_lag_ms {
+        metrics::histogram!(
+            "steve_channel_v2_inbound_lag_seconds",
+            "hop" => "source",
+        )
+        .record(lag_ms_to_histogram_secs(source_ms));
+    }
+    if let Some(delivery_ms) = lag.delivery_lag_ms {
+        metrics::histogram!(
+            "steve_channel_v2_inbound_lag_seconds",
+            "hop" => "delivery",
+        )
+        .record(lag_ms_to_histogram_secs(delivery_ms));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_warn_inbound_late(
+    conn: &str,
+    kind: &'static str,
+    event_id: &str,
+    space_id: Option<&str>,
+    lag: InboundLag,
+    time_precision_ms: u32,
+    batch: Option<InboundBatchMeta>,
+    is_backfill: bool,
+) {
+    if is_backfill || !lag.is_late() {
+        return;
+    }
+    tracing::warn!(
+        connection = conn,
+        kind,
+        event_id,
+        space_id = space_id.unwrap_or(""),
+        total_lag_ms = lag.total_lag_ms,
+        source_lag_ms = lag.source_lag_ms,
+        delivery_lag_ms = lag.delivery_lag_ms,
+        time_precision_ms,
+        threshold_ms = lag.threshold_ms,
+        batch_seq = batch.map(|b| b.seq),
+        batch_size = batch.map(|b| b.size),
+        prev_handle_ms = batch.and_then(|b| b.prev_handle_ms),
+        "channel inbound late"
+    );
+}
+
+fn maybe_warn_inbound_slow(
+    conn: &str,
+    kind: &'static str,
+    event_id: &str,
+    space_id: Option<&str>,
+    handle_ms: u64,
+    timings: StepTimings,
+    is_backfill: bool,
+) {
+    if is_backfill || handle_ms <= INBOUND_SLOW_HANDLE_MS {
+        return;
+    }
+    tracing::warn!(
+        connection = conn,
+        kind,
+        event_id,
+        space_id = space_id.unwrap_or(""),
+        handle_ms,
+        slowest_step = timings.slowest_step(),
+        prefetch_ms = timings.prefetch_ms,
+        store_ms = timings.store_ms,
+        member_sync_ms = timings.member_sync_ms,
+        respond_ms = timings.respond_ms,
+        "channel inbound slow handling"
+    );
+}
 
 /// Structured outcome of dispatching one [`InboundEnvelope`] through [`handle_envelope`].
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +303,25 @@ impl InboundV2Outcome {
             Self::AuthStateUpdated(_) => "auth_state_updated",
             Self::Ignored(_) => "ignored",
         }
+    }
+
+    fn space_id(&self) -> Option<&str> {
+        let id = match self {
+            Self::StoredMessage { space_id, .. }
+            | Self::Edited { space_id, .. }
+            | Self::Deleted { space_id, .. }
+            | Self::SystemNotice { space_id, .. }
+            | Self::SpaceSynced { space_id }
+            | Self::MembershipUpdated { space_id } => Some(space_id.as_str()),
+            Self::ReactionRecorded { space_id, .. } => space_id.as_deref(),
+            Self::InteractionHandled(_)
+            | Self::CommandAcked
+            | Self::StreamGapRequested(_)
+            | Self::CapabilitiesUpdated
+            | Self::AuthStateUpdated(_)
+            | Self::Ignored(_) => None,
+        };
+        id.filter(|s| !s.is_empty())
     }
 }
 
@@ -195,19 +402,83 @@ pub async fn handle_envelope_with_timeout(
     env: InboundEnvelope,
     call_timeout: Duration,
 ) -> ChannelResult<InboundV2Outcome> {
+    handle_envelope_with_batch(ch, ws, bound, env, call_timeout, None)
+        .await
+        .0
+}
+
+/// Same as [`handle_envelope_with_timeout`], attaching sequential session batch metadata and
+/// returning the measured `handle_ms` for the next envelope's `prev_handle_ms` field.
+pub(crate) async fn handle_envelope_with_batch(
+    ch: &Channels,
+    ws: &str,
+    bound: &BoundDriver,
+    env: InboundEnvelope,
+    call_timeout: Duration,
+    batch: Option<InboundBatchMeta>,
+) -> (ChannelResult<InboundV2Outcome>, u64) {
+    let conn = bound.connection_id().to_owned();
     let kind = event_kind_label(&env.payload);
-    let result = dispatch_envelope(ch, ws, bound, env, call_timeout).await;
+    let event_id = env.event_id.as_str().to_owned();
+    let is_backfill = is_backfill_envelope(&env.payload);
+    let mode = if is_backfill { "backfill" } else { "live" };
+    let time_precision_ms = env.time_precision_ms;
+    let taken_at_ms = ch.now();
+    let lag = compute_inbound_lag(
+        env.occurred_at.as_i64(),
+        env.received_at.as_i64(),
+        taken_at_ms,
+        time_precision_ms,
+    );
+    if !is_backfill {
+        record_inbound_lag_metrics(lag);
+    }
+
+    let started = Instant::now();
+    let mut timings = StepTimings::default();
+    let result =
+        dispatch_envelope(ch, ws, bound, env, taken_at_ms, call_timeout, &mut timings).await;
+    let elapsed = started.elapsed();
+    let handle_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let space_id = result.as_ref().ok().and_then(InboundV2Outcome::space_id);
+
+    maybe_warn_inbound_late(
+        &conn,
+        kind,
+        &event_id,
+        space_id,
+        lag,
+        time_precision_ms,
+        batch,
+        is_backfill,
+    );
+    maybe_warn_inbound_slow(
+        &conn,
+        kind,
+        &event_id,
+        space_id,
+        handle_ms,
+        timings,
+        is_backfill,
+    );
+
     let outcome = match &result {
         Ok(out) => out.metric_label(),
         Err(_) => "error",
     };
+    metrics::histogram!(
+        "steve_channel_v2_inbound_handle_seconds",
+        "kind" => kind,
+    )
+    .record(elapsed.as_secs_f64());
     metrics::counter!(
         "steve_channel_v2_inbound_events_total",
         "kind" => kind,
         "outcome" => outcome,
+        "mode" => mode,
     )
     .increment(1);
-    result
+    (result, handle_ms)
 }
 
 async fn dispatch_envelope(
@@ -215,16 +486,28 @@ async fn dispatch_envelope(
     ws: &str,
     bound: &BoundDriver,
     env: InboundEnvelope,
+    now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let conn = bound.connection_id();
-    let now = ch.now();
     let event_id = env.event_id.as_str().to_owned();
     let occurred_at = env.occurred_at.as_i64();
 
     match env.payload {
         InboundEvent::MessageCreated(ev) => {
-            handle_message_created(ch, ws, conn, bound, &event_id, ev, now, call_timeout).await
+            handle_message_created(
+                ch,
+                ws,
+                conn,
+                bound,
+                &event_id,
+                ev,
+                now,
+                call_timeout,
+                timings,
+            )
+            .await
         }
         InboundEvent::MessageEdited(ev) => handle_message_edited(ch, ws, conn, ev),
         InboundEvent::MessageDeleted(ev) => handle_message_deleted(ch, ws, conn, ev),
@@ -234,7 +517,7 @@ async fn dispatch_envelope(
         InboundEvent::ReadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("read_updated")),
         InboundEvent::PinChanged(_ev) => Ok(InboundV2Outcome::Ignored("pin_changed")),
         InboundEvent::SpaceUpdated(ev) => {
-            handle_space_updated(ch, ws, conn, bound, ev, now, call_timeout).await
+            handle_space_updated(ch, ws, conn, bound, ev, now, call_timeout, timings).await
         }
         InboundEvent::MembershipChanged(ev) => {
             handle_membership_changed(ch, ws, conn, bound, ev, now).await
@@ -251,6 +534,7 @@ async fn dispatch_envelope(
                 occurred_at,
                 now,
                 call_timeout,
+                timings,
             )
             .await
         }
@@ -294,7 +578,7 @@ pub(crate) fn map_space_kind(kind: V2SpaceKind) -> SpaceKind {
     }
 }
 
-pub(crate) fn map_member_role(role: MemberRole) -> &'static str {
+fn map_member_role(role: MemberRole) -> &'static str {
     match role {
         MemberRole::Owner => "owner",
         MemberRole::Admin => "admin",
@@ -302,6 +586,25 @@ pub(crate) fn map_member_role(role: MemberRole) -> &'static str {
         MemberRole::Guest => "guest",
         MemberRole::Bot => "bot",
     }
+}
+
+/// Projects a `channel.v2` principal + membership role into the persisted `space_members.role`
+/// string. [`PrincipalKind::Bot`] always takes precedence over `Owner`/`Admin`/`Member` so a bot
+/// with elevated role is never misclassified as a human member.
+pub(crate) fn map_principal_member_role(
+    principal: &PrincipalRef,
+    role: MemberRole,
+) -> &'static str {
+    if principal.kind == PrincipalKind::Bot {
+        "bot"
+    } else {
+        map_member_role(role)
+    }
+}
+
+/// Returns `true` when the provider failed to supply a verified identity for `principal`.
+pub(crate) fn is_unidentified_principal(principal: &PrincipalRef) -> bool {
+    principal.kind == PrincipalKind::Unknown || principal.id.as_str().trim().is_empty()
 }
 
 pub(crate) fn format_v2_handle(system: &str, realm: &str, id: &str) -> String {
@@ -325,6 +628,9 @@ pub(crate) fn principal_to_handle(
     realm: &str,
     principal: &PrincipalRef,
 ) -> HandleRef {
+    if is_unidentified_principal(principal) {
+        return HandleRef::new(system, "");
+    }
     let mut handle = HandleRef::new(
         system,
         format_v2_handle(system, realm, principal.id.as_str()),
@@ -344,6 +650,13 @@ pub(crate) fn principal_to_handle(
 }
 
 pub(crate) fn principal_to_sender(system: &str, realm: &str, principal: &PrincipalRef) -> Sender {
+    if is_unidentified_principal(principal) {
+        let mut sender = Sender::new(HandleRef::new(system, "")).external(principal.is_external);
+        if let Some(name) = principal.display_name.as_deref() {
+            sender = sender.display_name(name);
+        }
+        return sender;
+    }
     let mut sender = Sender::new(principal_to_handle(system, realm, principal))
         .bot(principal.kind == PrincipalKind::Bot)
         .external(principal.is_external || principal.kind == PrincipalKind::ExternalGuest);
@@ -620,9 +933,22 @@ const V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES: usize = 4_096;
 
 type PrefetchWatchTx = Arc<watch::Sender<Option<Option<SpaceMetadata>>>>;
 
+/// Differentiates cached metadata cooldowns (empty-name spaces and named/unnamed unverified DMs)
+/// from failed/timed-out/unsupported `get_space` lookups so subsequent messages reuse cached
+/// metadata without re-polling `get_space` on every event.
+enum CooldownKind {
+    Cached(Box<SpaceMetadata>),
+    Failure,
+}
+
+struct CooldownEntry {
+    until: Instant,
+    kind: CooldownKind,
+}
+
 #[derive(Default)]
 struct SpacePrefetchState {
-    cooldowns: HashMap<(String, String), Instant>,
+    cooldowns: HashMap<(String, String), CooldownEntry>,
     in_flight: HashMap<(String, String), PrefetchWatchTx>,
 }
 
@@ -659,9 +985,12 @@ impl SpacePrefetchCache {
         if let Some(tx) = st.in_flight.get(&key) {
             return PrefetchTicket::Follow(tx.subscribe());
         }
-        if let Some(&until) = st.cooldowns.get(&key) {
-            if until > now {
-                return PrefetchTicket::Cooldown;
+        if let Some(entry) = st.cooldowns.get(&key) {
+            if entry.until > now {
+                return match &entry.kind {
+                    CooldownKind::Cached(meta) => PrefetchTicket::CachedCooldown((**meta).clone()),
+                    CooldownKind::Failure => PrefetchTicket::Cooldown,
+                };
             }
             st.cooldowns.remove(&key);
         }
@@ -689,8 +1018,146 @@ impl SpacePrefetchCache {
 
 enum PrefetchTicket {
     Cooldown,
+    CachedCooldown(SpaceMetadata),
     Follow(watch::Receiver<Option<Option<SpaceMetadata>>>),
     Lead(InFlightGuard),
+}
+
+type MemberSyncWatchTx = Arc<watch::Sender<Option<bool>>>;
+
+#[derive(Default)]
+struct MemberSyncState {
+    cooldowns: HashMap<(String, String), Instant>,
+    in_flight: HashMap<(String, String), MemberSyncWatchTx>,
+}
+
+/// Coordinates per-`(connection_id, space_id)` single-flight deduplication and retry cooldowns for
+/// failed or incomplete `channel.v2` `list_members` syncs so unverified spaces never amplify RPCs.
+#[derive(Clone)]
+pub(crate) struct MemberSyncCache {
+    state: Arc<Mutex<MemberSyncState>>,
+    cooldown_ttl: Duration,
+}
+
+impl Default for MemberSyncCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemberSyncCache {
+    pub(crate) fn new() -> Self {
+        Self::with_cooldown_ttl(crate::v2_session::V2_SPACE_PREFETCH_COOLDOWN)
+    }
+
+    fn with_cooldown_ttl(cooldown_ttl: Duration) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MemberSyncState::default())),
+            cooldown_ttl,
+        }
+    }
+
+    fn begin_or_join(&self, conn: &str, space_id: &str) -> MemberSyncTicket {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = st.in_flight.get(&key) {
+            return MemberSyncTicket::Follow(tx.subscribe());
+        }
+        if let Some(&until) = st.cooldowns.get(&key) {
+            if until > now {
+                return MemberSyncTicket::Cooldown;
+            }
+            st.cooldowns.remove(&key);
+        }
+        let (tx, _rx) = watch::channel(None);
+        let tx = Arc::new(tx);
+        st.in_flight.insert(key.clone(), Arc::clone(&tx));
+        MemberSyncTicket::Lead(MemberSyncGuard {
+            state: Arc::clone(&self.state),
+            cooldown_ttl: self.cooldown_ttl,
+            key,
+            tx,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
+        let key = (conn.to_owned(), space_id.to_owned());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cooldowns
+            .remove(&key);
+    }
+}
+
+enum MemberSyncTicket {
+    Cooldown,
+    Follow(watch::Receiver<Option<bool>>),
+    Lead(MemberSyncGuard),
+}
+
+struct MemberSyncGuard {
+    state: Arc<Mutex<MemberSyncState>>,
+    cooldown_ttl: Duration,
+    key: (String, String),
+    tx: MemberSyncWatchTx,
+    finished: bool,
+}
+
+impl MemberSyncGuard {
+    fn finish(mut self, completed: bool, arm_cooldown: bool) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+            {
+                st.in_flight.remove(&self.key);
+            }
+            if arm_cooldown && !self.cooldown_ttl.is_zero() {
+                let now = Instant::now();
+                let until = now + self.cooldown_ttl;
+                if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+                    && !st.cooldowns.contains_key(&self.key)
+                {
+                    st.cooldowns.retain(|_, expiry| *expiry > now);
+                    if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
+                        && let Some(oldest_key) = st
+                            .cooldowns
+                            .iter()
+                            .min_by_key(|(_, expiry)| *expiry)
+                            .map(|(k, _)| k.clone())
+                    {
+                        st.cooldowns.remove(&oldest_key);
+                    }
+                }
+                st.cooldowns.insert(self.key.clone(), until);
+            } else {
+                st.cooldowns.remove(&self.key);
+            }
+            self.finished = true;
+        }
+        let _ = self.tx.send(Some(completed));
+    }
+}
+
+impl Drop for MemberSyncGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+        {
+            st.in_flight.remove(&self.key);
+        }
+    }
 }
 
 struct InFlightGuard {
@@ -702,7 +1169,7 @@ struct InFlightGuard {
 }
 
 impl InFlightGuard {
-    fn finish(mut self, result: Option<SpaceMetadata>, record_cooldown: bool) {
+    fn finish(mut self, result: Option<SpaceMetadata>, cooldown: Option<CooldownKind>) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st
@@ -712,24 +1179,27 @@ impl InFlightGuard {
             {
                 st.in_flight.remove(&self.key);
             }
-            if record_cooldown && !self.cooldown_ttl.is_zero() {
+            if let Some(kind) = cooldown
+                && !self.cooldown_ttl.is_zero()
+            {
                 let now = Instant::now();
                 let until = now + self.cooldown_ttl;
                 if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
                     && !st.cooldowns.contains_key(&self.key)
                 {
-                    st.cooldowns.retain(|_, exp| *exp > now);
+                    st.cooldowns.retain(|_, entry| entry.until > now);
                     if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
                         && let Some(oldest_key) = st
                             .cooldowns
                             .iter()
-                            .min_by_key(|(_, exp)| *exp)
+                            .min_by_key(|(_, entry)| entry.until)
                             .map(|(k, _)| k.clone())
                     {
                         st.cooldowns.remove(&oldest_key);
                     }
                 }
-                st.cooldowns.insert(self.key.clone(), until);
+                st.cooldowns
+                    .insert(self.key.clone(), CooldownEntry { until, kind });
             } else {
                 st.cooldowns.remove(&self.key);
             }
@@ -890,6 +1360,7 @@ enum PrefetchOutcome {
         snap: Option<EmptySpaceSnapshot>,
         meta: SpaceMetadata,
     },
+    CachedCooldown(SpaceMetadata),
     SuppressedOrFailed,
 }
 
@@ -924,7 +1395,14 @@ async fn prefetch_space_metadata(
         let Some(sp) = existing else {
             return Ok(Lookup::Fetch(None));
         };
-        if !sp.name.trim().is_empty()
+        let is_dm = sp.kind == "dm";
+        let dm_verified = is_dm
+            && sp.bot_count.is_some()
+            && space_v2::get_meta(r, &sp.id)?.is_some_and(|m| {
+                m.members_complete && m.external_boundary != ExternalBoundary::Unknown
+            });
+        if (!is_dm && !sp.name.trim().is_empty())
+            || dm_verified
             || spaces::settings(r, &sp.id).is_ok_and(|s| s.attention == Attention::Blocked)
         {
             return Ok(Lookup::Skip);
@@ -965,6 +1443,15 @@ async fn prefetch_space_metadata(
             .increment(1);
             Ok(PrefetchOutcome::SuppressedOrFailed)
         }
+        PrefetchTicket::CachedCooldown(meta) => {
+            metrics::counter!(
+                "steve_channel_v2_space_metadata_fetch_total",
+                "source" => source,
+                "result" => "cooldown",
+            )
+            .increment(1);
+            Ok(PrefetchOutcome::CachedCooldown(meta))
+        }
         PrefetchTicket::Follow(mut rx) => {
             match tokio::time::timeout(prefetch_timeout, rx.wait_for(Option::is_some)).await {
                 Ok(Ok(val)) => {
@@ -996,21 +1483,25 @@ async fn prefetch_space_metadata(
             match fetch {
                 SpaceMetaFetch::Ok(meta) => {
                     let meta = *meta;
-                    let empty_name = meta.name.trim().is_empty();
-                    guard.finish(Some(meta.clone()), empty_name);
+                    let is_dm_meta =
+                        matches!(meta.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote)
+                            || snap.as_ref().is_some_and(|s| s.kind == "dm");
+                    let cooldown = (meta.name.trim().is_empty() || is_dm_meta)
+                        .then(|| CooldownKind::Cached(Box::new(meta.clone())));
+                    guard.finish(Some(meta.clone()), cooldown);
                     Ok(PrefetchOutcome::Resolved { snap, meta })
                 }
                 SpaceMetaFetch::Unavailable => {
                     // Capability toggles can enable `audience` without restarting the session, and
                     // the check is already a local in-memory read.
-                    guard.finish(None, false);
+                    guard.finish(None, None);
                     Ok(PrefetchOutcome::SuppressedOrFailed)
                 }
                 SpaceMetaFetch::Unsupported
                 | SpaceMetaFetch::Mismatch
                 | SpaceMetaFetch::Timeout
                 | SpaceMetaFetch::Error => {
-                    guard.finish(None, true);
+                    guard.finish(None, Some(CooldownKind::Failure));
                     Ok(PrefetchOutcome::SuppressedOrFailed)
                 }
             }
@@ -1080,6 +1571,22 @@ async fn run_member_sync_v2(
     {
         return;
     }
+    let guard = match ch.member_sync_cache().begin_or_join(conn, space_ext) {
+        MemberSyncTicket::Cooldown => {
+            tracing::debug!(
+                conn,
+                space = space_ext,
+                source,
+                "channel.v2 member sync suppressed by cooldown"
+            );
+            return;
+        }
+        MemberSyncTicket::Follow(mut rx) => {
+            let _ = tokio::time::timeout(call_timeout, rx.wait_for(Option::is_some)).await;
+            return;
+        }
+        MemberSyncTicket::Lead(guard) => guard,
+    };
     match ch
         .sync_space_members_v2_with_timeout(
             ws,
@@ -1091,7 +1598,7 @@ async fn run_member_sync_v2(
         )
         .await
     {
-        Ok(true) => {}
+        Ok(true) => guard.finish(true, false),
         Ok(false) => {
             // Specific failure/incomplete metric was already recorded inside
             // `sync_space_members_v2_with_timeout` so one failure never double-counts.
@@ -1101,6 +1608,7 @@ async fn run_member_sync_v2(
                 source,
                 "channel.v2 member sync did not complete"
             );
+            guard.finish(false, true);
         }
         Err(err) => {
             tracing::warn!(
@@ -1115,10 +1623,74 @@ async fn run_member_sync_v2(
                 "reason" => "error",
             )
             .increment(1);
+            guard.finish(false, true);
         }
     }
 }
 
+/// Triggers a bounded, single-flight `run_member_sync_v2` pass before rules/disclosure when an
+/// inbound live message touches a v2 space whose membership is unverified (or a DM whose
+/// `ExternalBoundary` or `bot_member_count` is newly reported as known).
+#[allow(clippy::too_many_arguments)]
+async fn maybe_sync_space_members_v2(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_id: &str,
+    space_ext: &str,
+    is_backfill: bool,
+    skip_member_sync: bool,
+    dm_only: bool,
+    call_timeout: Duration,
+    prefetched_meta: Option<SpaceMetadata>,
+    timings: &mut StepTimings,
+) {
+    if is_backfill || skip_member_sync || space_id.is_empty() {
+        return;
+    }
+    let Ok((space_row, v2_meta)) = ch.store().read(|r| {
+        let row = steve_store::channel_spaces::rows::get(r, space_id)?;
+        let meta = space_v2::get_meta(r, space_id)?;
+        Ok::<_, steve_store::StoreError>((row, meta))
+    }) else {
+        return;
+    };
+    let is_dm = space_row.as_ref().is_some_and(|s| s.kind == "dm")
+        && prefetched_meta
+            .as_ref()
+            .is_none_or(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
+    if dm_only && !is_dm {
+        return;
+    }
+    let bot_count = space_row.as_ref().and_then(|s| s.bot_count);
+    let needs_sync = v2_meta.as_ref().is_none_or(|m| {
+        !m.members_complete
+            || (is_dm
+                && prefetched_meta.as_ref().is_some_and(|pm| {
+                    (m.external_boundary == ExternalBoundary::Unknown
+                        && pm.external_boundary != ExternalBoundary::Unknown)
+                        || (bot_count.is_none() && pm.bot_member_count.is_some())
+                }))
+    });
+    if needs_sync {
+        let t_sync = Instant::now();
+        run_member_sync_v2(
+            ch,
+            ws,
+            conn,
+            bound,
+            space_ext,
+            "message_created",
+            call_timeout,
+            prefetched_meta,
+        )
+        .await;
+        timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_space_updated(
     ch: &Channels,
     ws: &str,
@@ -1127,6 +1699,7 @@ async fn handle_space_updated(
     ev: SpaceUpdatedEvent,
     now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let ext = ev.space_id.as_str();
     if ext.is_empty() || ext.len() > MAX_V2_ID_LEN {
@@ -1188,8 +1761,12 @@ async fn handle_space_updated(
                         )
                     })?;
                 }
+                ch.space_prefetch().clear_cooldown(conn, ext);
+                ch.member_sync_cache().clear_cooldown(conn, ext);
+                let t_sync = Instant::now();
                 run_member_sync_v2(ch, ws, conn, bound, ext, "space_joined", call_timeout, None)
                     .await;
+                timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
                 });
@@ -1283,6 +1860,12 @@ async fn handle_space_updated(
         .metadata
         .as_ref()
         .is_some_and(|m| !m.name.trim().is_empty())
+        || matches!(
+            ev.change,
+            SpaceChangeKind::Unarchived
+                | SpaceChangeKind::ExternalBoundaryChanged
+                | SpaceChangeKind::MetadataChanged
+        )
     {
         ch.space_prefetch().clear_cooldown(conn, ext);
     }
@@ -1293,6 +1876,8 @@ async fn handle_space_updated(
             | SpaceChangeKind::ExternalBoundaryChanged
             | SpaceChangeKind::MetadataChanged
     ) {
+        ch.member_sync_cache().clear_cooldown(conn, ext);
+        let t_sync = Instant::now();
         run_member_sync_v2(
             ch,
             ws,
@@ -1304,6 +1889,7 @@ async fn handle_space_updated(
             None,
         )
         .await;
+        timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
     }
 
     Ok(InboundV2Outcome::SpaceSynced { space_id })
@@ -1319,6 +1905,7 @@ async fn handle_message_created(
     ev: MessageCreatedEvent,
     now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let space_ext_owned = ev.locator.space_id.as_str().to_owned();
     let space_ext = space_ext_owned.as_str();
@@ -1379,11 +1966,15 @@ async fn handle_message_created(
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
     let is_backfill = ev.is_backfill;
+    let created_at_ms = ev.created_at.as_i64();
+    let realm_owned = hello.realm.as_str().to_owned();
+    let self_principal_id = hello.self_principal.id.as_str().to_owned();
 
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
     let mut skip_member_sync = false;
-    match prefetch_space_metadata(
+    let t_prefetch = Instant::now();
+    let prefetch_outcome = prefetch_space_metadata(
         ch,
         ws,
         conn,
@@ -1393,21 +1984,29 @@ async fn handle_message_created(
         "message_created",
         call_timeout,
     )
-    .await?
-    {
+    .await?;
+    timings.prefetch_ms = timings.prefetch_ms.saturating_add(elapsed_ms(t_prefetch));
+    match prefetch_outcome {
         PrefetchOutcome::Resolved { snap, meta } => {
             msg.space_kind = Some(map_space_kind(meta.kind));
             let trimmed = meta.name.trim();
             if !trimmed.is_empty() {
                 msg.space_name = Some(trimmed.to_owned());
             }
-            if let Some(snap) = snap {
+            if let Some(snap) = snap
+                && snap.name.trim().is_empty()
+            {
                 ch.store().write(|w| {
                     apply_empty_space_metadata(w, ws, conn, &snap, &meta, "message_created", now)
                 })?;
             }
             prefetched_info =
                 crate::inbound::PrefetchedSpaceInfo::Resolved(space_info_from_v2(&meta));
+            prefetched_meta = Some(meta);
+        }
+        PrefetchOutcome::CachedCooldown(meta) => {
+            msg.space_kind = Some(map_space_kind(meta.kind));
+            prefetched_info = crate::inbound::PrefetchedSpaceInfo::SkippedOrFailed;
             prefetched_meta = Some(meta);
         }
         PrefetchOutcome::SuppressedOrFailed => {
@@ -1420,48 +2019,89 @@ async fn handle_message_created(
     // Persist Layer 1 v2 fields (`content_json`, `reply_to_message_id`, `actor_origin`) and any
     // `deleted` tombstone BEFORE rule evaluation / responder execution so rules always see
     // structured v2 metadata and deleted inbound messages never trigger rules.
+    let t_store = Instant::now();
     let mut inbound = ch
         .on_inbound_with_prefetched_space(ws, conn, msg, prefetched_info)
         .await?;
+    timings.store_ms = timings.store_ms.saturating_add(elapsed_ms(t_store));
 
-    if !inbound.blocked && !inbound.message_id.is_empty() && !inbound.duplicate {
+    if !inbound.blocked
+        && !inbound.message_id.is_empty()
+        && (!inbound.duplicate || !ev.reactions.is_empty())
+    {
         let space_id = inbound.space_id.clone();
         let msg_id = inbound.message_id.clone();
+        let duplicate = inbound.duplicate;
+        let reactions = ev.reactions;
         let content = ev.content;
         let actor_origin = ev.actor_origin;
         let reply_to = ev.reply_to;
         let deleted = ev.deleted;
         let locator = ev.locator;
-        ch.store().write(|w| -> ChannelResult<()> {
-            let reply_to_message_id = match reply_to.as_ref() {
-                Some(loc) => msg_v2::resolve_locator(w, conn, &space_id, loc)?,
-                None => None,
-            };
-            msg_v2::record_v2_fields(
-                w,
-                ws,
-                &space_id,
-                &msg_id,
-                &V2MessagePatch {
-                    content: &content,
-                    kind: MessageRowKind::Message,
-                    actor_origin,
-                    reply_to_message_id: reply_to_message_id.as_deref(),
-                },
-            )?;
-            if let Some(del) = deleted {
-                msg_v2::apply_delete(
-                    w,
-                    ws,
-                    conn,
-                    &space_id,
-                    &locator,
-                    del.deleted_at.as_i64(),
-                    del.reason,
-                )?;
-            }
-            Ok(())
-        })?;
+        let (history_rx_origins, history_superseded, should_cancel_handoffs) =
+            ch.store()
+                .write(|w| -> ChannelResult<(Vec<&'static str>, usize, bool)> {
+                    if !duplicate {
+                        let reply_to_message_id = match reply_to.as_ref() {
+                            Some(loc) => msg_v2::resolve_locator(w, conn, &space_id, loc)?,
+                            None => None,
+                        };
+                        msg_v2::record_v2_fields(
+                            w,
+                            ws,
+                            &space_id,
+                            &msg_id,
+                            &V2MessagePatch {
+                                content: &content,
+                                kind: MessageRowKind::Message,
+                                actor_origin,
+                                reply_to_message_id: reply_to_message_id.as_deref(),
+                            },
+                        )?;
+                        if let Some(del) = deleted {
+                            msg_v2::apply_delete(
+                                w,
+                                ws,
+                                conn,
+                                &space_id,
+                                &locator,
+                                del.deleted_at.as_i64(),
+                                del.reason,
+                            )?;
+                        }
+                    }
+                    if !reactions.is_empty() {
+                        persist_v2_history_reactions(
+                            w,
+                            ws,
+                            conn,
+                            &facts,
+                            &system_id,
+                            &realm_owned,
+                            &self_principal_id,
+                            &space_id,
+                            &msg_id,
+                            &locator,
+                            &reactions,
+                            created_at_ms,
+                        )
+                    } else {
+                        Ok((Vec::new(), 0, false))
+                    }
+                })?;
+        for rx_origin in history_rx_origins {
+            metrics::counter!(
+                "steve_channel_incoming_reactions_total",
+                "change" => "created",
+                "origin" => rx_origin,
+                "matched" => "yes",
+                "superseded" => if history_superseded > 0 { "yes" } else { "no" },
+            )
+            .increment(1);
+        }
+        if should_cancel_handoffs {
+            let _ = ch.cancel_in_flight_handoffs(ws, &space_id, Some(&msg_id));
+        }
     }
 
     // Owner takeover: manual owner message cancels active Bot live turns on this space.
@@ -1475,7 +2115,26 @@ async fn handle_message_created(
                 && !inbound.message_id.is_empty()
                 && inbound.next != crate::Next::Record(crate::inbound::LABEL_ECHO)
             {
+                if !is_backfill && ch.has_pending_dm_command(ws, conn, &inbound).await? {
+                    maybe_sync_space_members_v2(
+                        ch,
+                        ws,
+                        conn,
+                        bound,
+                        &inbound.space_id,
+                        space_ext,
+                        is_backfill,
+                        skip_member_sync,
+                        true,
+                        call_timeout,
+                        prefetched_meta,
+                        timings,
+                    )
+                    .await;
+                }
+                let t_respond = Instant::now();
                 inbound.response = ch.on_command(ws, conn, &inbound).await?;
+                timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
                 if let Some(r) = &inbound.response {
                     ch.store().write(|tx| {
                         crate::respond::mark_message_event(tx, &inbound.message_id, r)
@@ -1486,26 +2145,24 @@ async fn handle_message_created(
             // Ensure newly discovered or unverified v2 spaces attempt a full member sync before
             // rules/disclosure run so verified internal DMs/groups are not permanently stuck at
             // `SpaceOnly`.
-            let needs_member_sync = ch
-                .store()
-                .read(|r| space_v2::get_meta(r, &inbound.space_id))
-                .ok()
-                .flatten()
-                .is_none_or(|m| !m.members_complete);
-            if !is_backfill && needs_member_sync && !skip_member_sync {
-                run_member_sync_v2(
-                    ch,
-                    ws,
-                    conn,
-                    bound,
-                    space_ext,
-                    "message_created",
-                    call_timeout,
-                    prefetched_meta,
-                )
-                .await;
-            }
+            maybe_sync_space_members_v2(
+                ch,
+                ws,
+                conn,
+                bound,
+                &inbound.space_id,
+                space_ext,
+                is_backfill,
+                skip_member_sync,
+                false,
+                call_timeout,
+                prefetched_meta,
+                timings,
+            )
+            .await;
+            let t_respond = Instant::now();
             let r = ch.respond(ws, conn, &inbound).await?;
+            timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
             inbound.response = Some(r);
         }
     }
@@ -1606,12 +2263,14 @@ async fn handle_system_notice(
     occurred_at: i64,
     now: i64,
     call_timeout: Duration,
+    timings: &mut StepTimings,
 ) -> ChannelResult<InboundV2Outcome> {
     let space_ext = ev.space_id.as_str();
     if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
         return Err(ApiError::invalid("space_id"));
     }
     let facts = ch.facts(ws, conn)?;
+    let t_prefetch = Instant::now();
     let prefetched = prefetch_space_metadata(
         ch,
         ws,
@@ -1623,21 +2282,26 @@ async fn handle_system_notice(
         call_timeout,
     )
     .await?;
+    timings.prefetch_ms = timings.prefetch_ms.saturating_add(elapsed_ms(t_prefetch));
     let ext_id = format!("sys:{event_id}");
     let created = if occurred_at > 0 { occurred_at } else { now };
     let empty_arr = json!([]);
 
+    let t_store = Instant::now();
     let outcome = ch.store().write(|w| -> ChannelResult<InboundV2Outcome> {
         let system_id = facts_system(w, &facts.account_id)?;
         if let PrefetchOutcome::Resolved {
             snap: Some(snap),
             meta,
         } = &prefetched
+            && snap.name.trim().is_empty()
         {
             apply_empty_space_metadata(w, ws, conn, snap, meta, "system_notice", now)?;
         }
         let prefetched_meta = match &prefetched {
-            PrefetchOutcome::Resolved { meta, .. } => Some(meta),
+            PrefetchOutcome::Resolved { meta, .. } | PrefetchOutcome::CachedCooldown(meta) => {
+                Some(meta)
+            }
             PrefetchOutcome::Skipped | PrefetchOutcome::SuppressedOrFailed => None,
         };
         let space = ensure_space_row(
@@ -1691,7 +2355,164 @@ async fn handle_system_notice(
             message_id,
         })
     })?;
+    timings.store_ms = timings.store_ms.saturating_add(elapsed_ms(t_store));
     Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_reaction_actor_account(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    conn: &str,
+    facts: &ConnFacts,
+    system_id: &str,
+    realm: &str,
+    actor: &PrincipalRef,
+    actor_is_bot: bool,
+    is_self_mode: bool,
+    is_self_actor: bool,
+) -> ChannelResult<String> {
+    if is_self_mode && !actor_is_bot && is_self_actor {
+        return Ok(facts.account_id.clone());
+    }
+    let sender = principal_to_sender(system_id, realm, actor);
+    let source_label = format!("channel:{}", facts.adapter);
+    identify_with_aliases(
+        w,
+        ws,
+        conn,
+        &facts.created_by,
+        &sender.handle,
+        &sender.aliases,
+        actor.display_name.as_deref(),
+        &source_label,
+        actor_is_bot,
+    )
+    .map(|id| id.account_id)
+    .ok_or_else(|| ApiError::invalid("reaction_actor"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_v2_history_reactions(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    conn: &str,
+    facts: &ConnFacts,
+    system_id: &str,
+    realm: &str,
+    self_principal_id: &str,
+    space_id: &str,
+    message_id: &str,
+    locator: &MessageLocator,
+    reactions: &[MessageReactionSummary],
+    created_at_ms: i64,
+) -> ChannelResult<(Vec<&'static str>, usize, bool)> {
+    let is_self_mode = spaces::channel_settings(w, ws, conn)?
+        .map_or(facts.owner_user.is_some(), |s| s.mode == Mode::Own);
+    let space_ext = locator.space_id.as_str();
+    let msg_ext = locator
+        .platform_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .unwrap_or("");
+    let msg_src = locator.source_id.as_ref().map(|s| s.as_str()).unwrap_or("");
+    let source_label = format!("channel:{}", facts.adapter);
+    let mut origins = Vec::new();
+
+    for summary in reactions {
+        let emoji_key = msg_v2::emoji_storage_key(&summary.emoji);
+        let mut wrote_self = false;
+        for reactor_id in &summary.reactors {
+            let is_self_principal =
+                !self_principal_id.is_empty() && reactor_id.as_str() == self_principal_id;
+            let actor_account_id = if is_self_mode && is_self_principal {
+                wrote_self = true;
+                facts.account_id.clone()
+            } else {
+                let handle = HandleRef::new(
+                    system_id,
+                    format_v2_handle(system_id, realm, reactor_id.as_str()),
+                );
+                let Some(id) = identify_handle_as(
+                    w,
+                    ws,
+                    conn,
+                    &facts.created_by,
+                    &handle,
+                    None,
+                    &source_label,
+                    false,
+                ) else {
+                    continue;
+                };
+                if id.account_id == facts.account_id {
+                    wrote_self = true;
+                }
+                id.account_id
+            };
+            let origin = if actor_account_id == facts.account_id
+                && rx_repo::is_our_outgoing_reaction(w, message_id, &emoji_key)?
+            {
+                ReactionOrigin::Automated.code()
+            } else {
+                ReactionOrigin::Unknown.code()
+            };
+            msg_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws,
+                    conn,
+                    space_ext_id: space_ext,
+                    message_ext_id: msg_ext,
+                    message_source_id: msg_src,
+                    message_id: Some(message_id),
+                    actor_account_id: &actor_account_id,
+                    emoji: &summary.emoji,
+                    origin,
+                    removed: false,
+                    at: created_at_ms,
+                    time_source: ReactionTimeSource::Observed.code(),
+                    revision: None,
+                },
+            )?;
+            origins.push(origin);
+        }
+        if summary.includes_self && !wrote_self && is_self_mode {
+            let origin = if rx_repo::is_our_outgoing_reaction(w, message_id, &emoji_key)? {
+                ReactionOrigin::Automated.code()
+            } else {
+                ReactionOrigin::Unknown.code()
+            };
+            msg_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws,
+                    conn,
+                    space_ext_id: space_ext,
+                    message_ext_id: msg_ext,
+                    message_source_id: msg_src,
+                    message_id: Some(message_id),
+                    actor_account_id: &facts.account_id,
+                    emoji: &summary.emoji,
+                    origin,
+                    removed: false,
+                    at: created_at_ms,
+                    time_source: ReactionTimeSource::Observed.code(),
+                    revision: None,
+                },
+            )?;
+            origins.push(origin);
+        }
+    }
+
+    if origins.is_empty() {
+        return Ok((origins, 0, false));
+    }
+    let closed = incoming_reactions::supersede(w, ws, message_id)?;
+    let should_cancel = incoming_reactions::owner_reacted(w, ws, message_id)?.is_some()
+        && spaces::speaks_as_you(w, ws, space_id, None)?;
+    steve_store::channel_message_repo::emit(w, ws, space_id, message_id);
+    Ok((origins, closed, should_cancel))
 }
 
 fn handle_reaction_changed(
@@ -1742,29 +2563,59 @@ fn handle_reaction_changed(
         return Err(ApiError::invalid("reaction_target"));
     }
 
-    let realm = bound.hello().realm;
-    let (space_id, matched) = ch
+    let hello = bound.hello();
+    let realm = hello.realm;
+    let is_self_actor = matches!(
+        ev.actor_origin,
+        ActorOrigin::SelfManual | ActorOrigin::SelfViaPlugin { .. }
+    ) || (!hello.self_principal.id.as_str().is_empty()
+        && ev.actor.id == hello.self_principal.id);
+    struct ReactionChangedWrite {
+        space_id: Option<String>,
+        matched: bool,
+        closed: usize,
+        cancel_msg_id: Option<String>,
+        effective_origin: &'static str,
+    }
+    let ReactionChangedWrite {
+        space_id,
+        matched,
+        closed,
+        cancel_msg_id,
+        effective_origin,
+    } = ch
         .store()
-        .write(|w| -> ChannelResult<(Option<String>, bool)> {
+        .write(|w| -> ChannelResult<ReactionChangedWrite> {
             let system_id = facts_system(w, &facts.account_id)?;
-            let actor_handle = principal_to_handle(&system_id, realm.as_str(), &ev.actor);
-            let source_label = format!("channel:{}", facts.adapter);
-            let actor = identify_handle_as(
+            let is_self_mode = spaces::channel_settings(w, ws, conn)?
+                .map_or(facts.owner_user.is_some(), |s| s.mode == Mode::Own);
+            let actor_account_id = resolve_reaction_actor_account(
                 w,
                 ws,
                 conn,
-                &facts.created_by,
-                &actor_handle,
-                ev.actor.display_name.as_deref(),
-                &source_label,
+                &facts,
+                &system_id,
+                realm.as_str(),
+                &ev.actor,
                 actor_is_bot,
-            )
-            .ok_or_else(|| ApiError::invalid("reaction_actor"))?;
+                is_self_mode,
+                is_self_actor,
+            )?;
 
             let space = spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?;
             let target_id = match &space {
                 Some(sp) => msg_v2::resolve_locator(w, conn, &sp.id, &ev.target)?,
                 None => rx_repo::resolve_target(w, ws, conn, space_ext, msg_ext, msg_src)?,
+            };
+            let emoji_key = msg_v2::emoji_storage_key(&ev.emoji);
+            let effective_origin = if let Some(ref tid) = target_id
+                && actor_account_id == facts.account_id
+                && matches!(origin, ReactionOrigin::Unknown)
+                && rx_repo::is_our_outgoing_reaction(w, tid, &emoji_key)?
+            {
+                ReactionOrigin::Automated
+            } else {
+                origin
             };
             msg_v2::upsert_v2_reaction(
                 w,
@@ -1775,9 +2626,9 @@ fn handle_reaction_changed(
                     message_ext_id: msg_ext,
                     message_source_id: msg_src,
                     message_id: target_id.as_deref(),
-                    actor_account_id: &actor.account_id,
+                    actor_account_id: &actor_account_id,
                     emoji: &ev.emoji,
-                    origin: origin.code(),
+                    origin: effective_origin.code(),
                     removed,
                     at,
                     time_source: time_source.code(),
@@ -1785,17 +2636,50 @@ fn handle_reaction_changed(
                 },
             )?;
             if let Some(id) = target_id {
-                let _ = incoming_reactions::supersede(w, ws, &id)?;
+                let closed = incoming_reactions::supersede(w, ws, &id)?;
                 let sp_id = steve_store::channel_message_repo::space_of(w, ws, &id)?
                     .or_else(|| space.map(|s| s.id));
+                let cancel_id = if let Some(ref sp) = sp_id
+                    && !removed
+                    && incoming_reactions::owner_reacted(w, ws, &id)?.is_some()
+                    && spaces::speaks_as_you(w, ws, sp, None)?
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                };
                 if let Some(ref sp) = sp_id {
                     steve_store::channel_message_repo::emit(w, ws, sp, &id);
                 }
-                Ok((sp_id, true))
+                Ok(ReactionChangedWrite {
+                    space_id: sp_id,
+                    matched: true,
+                    closed,
+                    cancel_msg_id: cancel_id,
+                    effective_origin: effective_origin.code(),
+                })
             } else {
-                Ok((space.map(|s| s.id), false))
+                Ok(ReactionChangedWrite {
+                    space_id: space.map(|s| s.id),
+                    matched: false,
+                    closed: 0,
+                    cancel_msg_id: None,
+                    effective_origin: effective_origin.code(),
+                })
             }
         })?;
+
+    metrics::counter!(
+        "steve_channel_incoming_reactions_total",
+        "change" => if removed { "removed" } else { "created" },
+        "origin" => effective_origin,
+        "matched" => if matched { "yes" } else { "pending" },
+        "superseded" => if closed > 0 { "yes" } else { "no" },
+    )
+    .increment(1);
+    if let (Some(sp), Some(mid)) = (&space_id, &cancel_msg_id) {
+        let _ = ch.cancel_in_flight_handoffs(ws, sp, Some(mid));
+    }
 
     Ok(InboundV2Outcome::ReactionRecorded { space_id, matched })
 }
@@ -1846,7 +2730,7 @@ async fn handle_membership_changed(
                             .display_name
                             .clone()
                             .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                        role: map_member_role(m.role).to_owned(),
+                        role: map_principal_member_role(&m.principal, m.role).to_owned(),
                         external: sender.external,
                     }
                 })
@@ -1928,6 +2812,9 @@ async fn handle_membership_changed(
         )?;
         Ok(())
     })?;
+
+    ch.space_prefetch().clear_cooldown(conn, space_ext);
+    ch.member_sync_cache().clear_cooldown(conn, space_ext);
 
     Ok(InboundV2Outcome::MembershipUpdated { space_id })
 }
@@ -2483,5 +3370,399 @@ mod tests {
             panic!("after leader drop, subsequent caller must be able to lead");
         };
         drop(next_guard);
+    }
+
+    #[derive(Clone, Debug)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: BTreeMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct CaptureSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    struct FieldVisitor(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.insert(field.name().into(), value.to_string());
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().into(), value.to_string());
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().into(), value.into());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() <= &tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = FieldVisitor(BTreeMap::new());
+            event.record(&mut visitor);
+            self.events.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields: visitor.0,
+            });
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warns(f: impl FnOnce()) -> Vec<CapturedEvent> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: events.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, f);
+        let guard = events.lock().unwrap();
+        guard.clone()
+    }
+
+    #[test]
+    fn inbound_lag_thresholds_precision_and_zero_timestamps() {
+        let base = 1_750_000_000_000_i64;
+        // Precision = 1 ms -> threshold = 30_000 + 5_000 + 1 = 35_001 ms.
+        let at_limit = compute_inbound_lag(base, base + 20_000, base + 35_001, 1);
+        assert_eq!(at_limit.source_lag_ms, Some(20_000));
+        assert_eq!(at_limit.delivery_lag_ms, Some(15_001));
+        assert_eq!(at_limit.total_lag_ms, Some(35_001));
+        assert_eq!(at_limit.threshold_ms, 35_001);
+        assert!(!at_limit.is_late());
+
+        let over_limit = compute_inbound_lag(base, base + 25_000, base + 35_002, 1);
+        assert!(over_limit.is_late());
+
+        let batch = Some(InboundBatchMeta {
+            seq: 42,
+            size: 3,
+            prev_handle_ms: Some(1_234),
+        });
+        let captured = capture_warns(|| {
+            maybe_warn_inbound_late(
+                "con_1",
+                "message_created",
+                "ev_ok",
+                Some("spc_1"),
+                at_limit,
+                1,
+                batch,
+                false,
+            );
+            maybe_warn_inbound_late(
+                "con_1",
+                "message_created",
+                "ev_late",
+                Some("spc_1"),
+                over_limit,
+                1,
+                batch,
+                false,
+            );
+        });
+        assert_eq!(captured.len(), 1);
+        let ev = &captured[0];
+        assert_eq!(ev.level, tracing::Level::WARN);
+        assert_eq!(
+            ev.fields.get("message").map(String::as_str),
+            Some("channel inbound late")
+        );
+        assert_eq!(
+            ev.fields.get("connection").map(String::as_str),
+            Some("con_1")
+        );
+        assert_eq!(
+            ev.fields.get("kind").map(String::as_str),
+            Some("message_created")
+        );
+        assert_eq!(
+            ev.fields.get("event_id").map(String::as_str),
+            Some("ev_late")
+        );
+        assert_eq!(ev.fields.get("space_id").map(String::as_str), Some("spc_1"));
+        assert_eq!(
+            ev.fields.get("source_lag_ms").map(String::as_str),
+            Some("25000")
+        );
+        assert_eq!(
+            ev.fields.get("delivery_lag_ms").map(String::as_str),
+            Some("10002")
+        );
+        assert_eq!(ev.fields.get("batch_seq").map(String::as_str), Some("42"));
+        assert_eq!(ev.fields.get("batch_size").map(String::as_str), Some("3"));
+        assert_eq!(
+            ev.fields.get("prev_handle_ms").map(String::as_str),
+            Some("1234")
+        );
+        assert!(!ev.fields.contains_key("text"));
+        assert!(!ev.fields.contains_key("sender_name"));
+
+        // Coarse provider clock (minute precision) does not false-alarm at 59 s lag.
+        let coarse_ok = compute_inbound_lag(base, base + 59_000, base + 59_000, 60_000);
+        assert_eq!(coarse_ok.threshold_ms, 95_000);
+        assert!(!coarse_ok.is_late());
+        let coarse_late = compute_inbound_lag(base, base + 95_001, base + 95_001, 60_000);
+        assert!(coarse_late.is_late());
+
+        // Negative clock skew never false-alarms and clamps histogram seconds to 0.0.
+        let skewed = compute_inbound_lag(base + 3_000, base, base + 50, 1);
+        assert_eq!(skewed.source_lag_ms, Some(-3_000));
+        assert!(!skewed.is_late());
+        assert_eq!(lag_ms_to_histogram_secs(-3_000), 0.0);
+
+        // Zero or negative timestamps are ignored without warning.
+        for (occ, rec) in [(0, base), (base, 0), (0, 0), (-1, base)] {
+            let ignored = compute_inbound_lag(occ, rec, base + 120_000, 1);
+            assert_eq!(ignored.source_lag_ms, None);
+            assert_eq!(ignored.delivery_lag_ms, None);
+            assert_eq!(ignored.total_lag_ms, None);
+            assert!(!ignored.is_late());
+            let warns = capture_warns(|| {
+                maybe_warn_inbound_late(
+                    "con_1",
+                    "message_created",
+                    "ev_zero",
+                    None,
+                    ignored,
+                    1,
+                    None,
+                    false,
+                );
+            });
+            assert!(warns.is_empty());
+        }
+    }
+
+    #[test]
+    fn inbound_lag_and_slow_warns_exclude_backfill_and_report_slowest_step() {
+        let base = 1_750_000_000_000_i64;
+        let very_late = compute_inbound_lag(base, base + 3_600_000, base + 3_600_500, 1);
+        assert!(very_late.is_late());
+
+        let mut msg_ev = MessageCreatedEvent {
+            locator: steve_channel_api::MessageLocator::from_source("sp_ext", "m_1"),
+            thread_id: None,
+            root_locator: None,
+            reply_to: None,
+            sender: PrincipalRef::human("u_1", "Alice"),
+            actor_origin: ActorOrigin::Peer,
+            content: steve_channel_api::MessageContent::plain("secret message body"),
+            created_at: steve_channel_api::TimestampMs::new(base),
+            edited_at: None,
+            mentions_self: false,
+            is_backfill: true,
+            reactions: vec![],
+            deleted: None,
+        };
+        assert!(is_backfill_envelope(&InboundEvent::MessageCreated(
+            msg_ev.clone()
+        )));
+        msg_ev.is_backfill = false;
+        assert!(!is_backfill_envelope(&InboundEvent::MessageCreated(msg_ev)));
+
+        let backfill_warns = capture_warns(|| {
+            maybe_warn_inbound_late(
+                "con_1",
+                "message_created",
+                "ev_bf",
+                Some("spc_1"),
+                very_late,
+                1,
+                None,
+                true,
+            );
+            maybe_warn_inbound_slow(
+                "con_1",
+                "message_created",
+                "ev_bf",
+                Some("spc_1"),
+                INBOUND_SLOW_HANDLE_MS + 500,
+                StepTimings {
+                    prefetch_ms: 5_500,
+                    ..StepTimings::default()
+                },
+                true,
+            );
+        });
+        assert!(backfill_warns.is_empty());
+
+        let timings = StepTimings {
+            prefetch_ms: 120,
+            store_ms: 40,
+            member_sync_ms: 4_700,
+            respond_ms: 141,
+        };
+        assert_eq!(timings.slowest_step(), "member_sync");
+        assert_eq!(StepTimings::default().slowest_step(), "dispatch");
+        assert_eq!(
+            StepTimings {
+                respond_ms: 10,
+                ..StepTimings::default()
+            }
+            .slowest_step(),
+            "respond"
+        );
+
+        let slow_warns = capture_warns(|| {
+            // Exactly at threshold does not warn.
+            maybe_warn_inbound_slow(
+                "con_1",
+                "message_created",
+                "ev_edge",
+                Some("spc_1"),
+                INBOUND_SLOW_HANDLE_MS,
+                timings,
+                false,
+            );
+            // Above threshold warns with step breakdown.
+            maybe_warn_inbound_slow(
+                "con_1",
+                "message_created",
+                "ev_slow",
+                Some("spc_1"),
+                INBOUND_SLOW_HANDLE_MS + 1,
+                timings,
+                false,
+            );
+        });
+        assert_eq!(slow_warns.len(), 1);
+        let ev = &slow_warns[0];
+        assert_eq!(ev.level, tracing::Level::WARN);
+        assert_eq!(
+            ev.fields.get("message").map(String::as_str),
+            Some("channel inbound slow handling")
+        );
+        assert_eq!(
+            ev.fields.get("event_id").map(String::as_str),
+            Some("ev_slow")
+        );
+        assert_eq!(ev.fields.get("handle_ms").map(String::as_str), Some("5001"));
+        assert_eq!(
+            ev.fields.get("slowest_step").map(String::as_str),
+            Some("member_sync")
+        );
+        assert_eq!(
+            ev.fields.get("member_sync_ms").map(String::as_str),
+            Some("4700")
+        );
+        assert_eq!(
+            ev.fields.get("prefetch_ms").map(String::as_str),
+            Some("120")
+        );
+        assert_eq!(ev.fields.get("respond_ms").map(String::as_str), Some("141"));
+    }
+
+    #[test]
+    fn cached_cooldown_preserves_metadata_while_failure_cooldown_fails_closed() {
+        let cache = SpacePrefetchCache::with_cooldown_ttl(Duration::from_secs(30));
+
+        let PrefetchTicket::Lead(empty_guard) = cache.begin_or_join("c1", "dm_empty") else {
+            panic!("expected lead ticket for dm_empty");
+        };
+        let meta = SpaceMetadata {
+            space_id: RemoteSpaceId::from("oc_dm_empty"),
+            kind: V2SpaceKind::Direct,
+            name: String::new(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(1),
+            human_member_count: Some(1),
+            bot_member_count: Some(0),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        };
+        empty_guard.finish(
+            Some(meta.clone()),
+            Some(CooldownKind::Cached(Box::new(meta.clone()))),
+        );
+        match cache.begin_or_join("c1", "dm_empty") {
+            PrefetchTicket::CachedCooldown(cached) => assert_eq!(cached, meta),
+            _ => panic!("expected CachedCooldown carrying cached metadata"),
+        }
+        cache.clear_cooldown("c1", "dm_empty");
+        assert!(matches!(
+            cache.begin_or_join("c1", "dm_empty"),
+            PrefetchTicket::Lead(_)
+        ));
+
+        let PrefetchTicket::Lead(fail_guard) = cache.begin_or_join("c1", "sp_fail") else {
+            panic!("expected lead ticket for sp_fail");
+        };
+        fail_guard.finish(None, Some(CooldownKind::Failure));
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp_fail"),
+            PrefetchTicket::Cooldown
+        ));
+        cache.clear_cooldown("c1", "sp_fail");
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp_fail"),
+            PrefetchTicket::Lead(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn member_sync_cache_coalesces_inflight_and_cools_down_incomplete_syncs() {
+        let cache = MemberSyncCache::with_cooldown_ttl(Duration::from_secs(30));
+
+        let MemberSyncTicket::Lead(lead) = cache.begin_or_join("c1", "sp1") else {
+            panic!("expected lead ticket");
+        };
+        let MemberSyncTicket::Follow(mut rx) = cache.begin_or_join("c1", "sp1") else {
+            panic!("expected follower ticket while leader is in flight");
+        };
+        lead.finish(false, true);
+        let res = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*res, Some(false));
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp1"),
+            MemberSyncTicket::Cooldown
+        ));
+        cache.clear_cooldown("c1", "sp1");
+
+        let MemberSyncTicket::Lead(ok_lead) = cache.begin_or_join("c1", "sp1") else {
+            panic!("expected lead ticket after cooldown clear");
+        };
+        ok_lead.finish(true, false);
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp1"),
+            MemberSyncTicket::Lead(_)
+        ));
+
+        // Dropping an unfinished leader wakes followers and clears in-flight entry.
+        let MemberSyncTicket::Lead(drop_lead) = cache.begin_or_join("c1", "sp2") else {
+            panic!("expected lead ticket for sp2");
+        };
+        let MemberSyncTicket::Follow(mut rx2) = cache.begin_or_join("c1", "sp2") else {
+            panic!("expected follower for sp2");
+        };
+        drop(drop_lead);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx2.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(
+            cache.begin_or_join("c1", "sp2"),
+            MemberSyncTicket::Lead(_)
+        ));
     }
 }

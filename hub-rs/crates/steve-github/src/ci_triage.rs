@@ -1476,6 +1476,8 @@ struct PrCiNoticeState {
 pub enum OwnerNoticeDecision {
     /// At least one unannounced failing check name on an open, non-draft, unassigned owned PR (`poll_state` updated).
     Post,
+    /// PR already has a resolved owner — suppress chat notice.
+    SuppressedOwned,
     /// PR already has one or more explicit GitHub assignees — suppress chat notice.
     SuppressedAssigned,
     /// PR is a draft WIP — suppress chat notice.
@@ -1489,6 +1491,7 @@ impl OwnerNoticeDecision {
     pub const fn metric_label(self) -> &'static str {
         match self {
             Self::Post => "posted",
+            Self::SuppressedOwned => "suppressed_owned",
             Self::SuppressedAssigned => "suppressed_assigned",
             Self::SuppressedDraft => "suppressed_draft",
             Self::SuppressedDuplicate => "suppressed_duplicate",
@@ -1608,6 +1611,21 @@ pub fn failing_check_names_set(failing: &[&CheckRow]) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Classifies why a non-rerun CI failure chat notice on an owned (`CiFailureOwner::External`)
+/// PR is suppressed. Owned PRs never post `github.ci.external_owner_notice` to chat.
+pub fn classify_owned_pr_ci_notice_suppression(
+    poll_state: &Value,
+    pr: &PrRow,
+) -> OwnerNoticeDecision {
+    if pr.draft {
+        return OwnerNoticeDecision::SuppressedDraft;
+    }
+    if !pr_assignees_from_poll_state(poll_state, &pr.id).is_empty() {
+        return OwnerNoticeDecision::SuppressedAssigned;
+    }
+    OwnerNoticeDecision::SuppressedOwned
 }
 
 /// Decides whether an owned-PR CI failure should post an `OwnerNotice` to the Steve channel.
@@ -4778,6 +4796,37 @@ mod tests {
         assert_eq!(
             malformed[PR_CI_NOTICES_KEY][&pr.id],
             json!({ "checks": ["PR description"], "updated_at": 1200 })
+        );
+    }
+
+    #[test]
+    fn classify_owned_pr_ci_notice_suppression_maps_draft_assigned_and_owned() {
+        let mut st = json!({});
+        let mut pr = sample_pr(1010, "me", None, false);
+        assert_eq!(
+            classify_owned_pr_ci_notice_suppression(&st, &pr),
+            OwnerNoticeDecision::SuppressedOwned
+        );
+        assert_eq!(
+            classify_owned_pr_ci_notice_suppression(&st, &pr).metric_label(),
+            "suppressed_owned"
+        );
+
+        assert!(update_pr_assignees_in_poll_state(
+            &mut st,
+            &pr.id,
+            true,
+            &["owner-handle".into()]
+        ));
+        assert_eq!(
+            classify_owned_pr_ci_notice_suppression(&st, &pr).metric_label(),
+            "suppressed_assigned"
+        );
+
+        pr.draft = true;
+        assert_eq!(
+            classify_owned_pr_ci_notice_suppression(&st, &pr).metric_label(),
+            "suppressed_draft"
         );
     }
 

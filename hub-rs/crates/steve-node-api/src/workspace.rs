@@ -886,13 +886,21 @@ pub struct DiskInspectTarget {
     pub branch: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInspectRequest {
     pub worktrees_root: String,
     #[serde(default)]
     pub entries: Vec<DiskInspectTarget>,
     #[serde(default)]
     pub scratch: Vec<DiskInspectTarget>,
+    /// Skip cache discovery and recursive byte-size walks; return only existence, `in_use`, and
+    /// branch fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_sizes: bool,
+    /// Skip `worktrees_root` orphan enumeration, `.trash` measurement, `git --version`, and
+    /// volume space query.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_orphans: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
