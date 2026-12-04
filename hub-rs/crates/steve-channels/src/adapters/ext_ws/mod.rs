@@ -19,7 +19,7 @@ pub mod wire;
 pub use feed::{CURSOR, ExtWsHook};
 pub use provider::{
     CHANNEL_MESSAGING, ExtWs, ME, PIN, PLATFORM, PLUGIN_ID, REALM, REVOKE_HINT, SOCK,
-    SUPPORTS_REVOKE, TOKEN, URL,
+    SUPPORTS_REVOKE, TOKEN, TRANSPORT_CONFIG_KEYS, URL,
 };
 pub(crate) use provider::{WRITE_POLICY, WRITE_POLICY_AT, write_policy_name};
 pub use steve_channel_wire::WireTiming as Timing;
