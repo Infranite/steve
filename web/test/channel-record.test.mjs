@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel, unsupportedCategoryLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, outStatusText, pendingStatusLabel, pendingUndoSeconds, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -195,9 +195,10 @@ test("typed skip details render localized interception headlines without leaking
   assert.equal(skipConnectionHref(""), "#/channels")
 })
 
-test("canStopHandling allows stopping active channel work but excludes outbox-pending and main-thread turns", () => {
+test("canStopHandling allows stopping active channel work but excludes checking, outbox-pending and main-thread turns", () => {
   assert.equal(canStopHandling({ state: "working" }), true)
   assert.equal(canStopHandling({ state: "working", out_status: null, main_turn: null }), true)
+  assert.equal(canStopHandling({ state: "working", out_status: "checking" }), false)
   assert.equal(canStopHandling({ state: "working", out_status: "pending" }), false)
   assert.equal(canStopHandling({ state: "working", main_turn: "m_main_1" }), false)
   for (const state of ["answered", "drafted", "blocked", "unknown", "recalled", "local", "waiting", "item", "failed", "skipped", "decided", "recorded", "none"]) {
@@ -205,6 +206,26 @@ test("canStopHandling allows stopping active channel work but excludes outbox-pe
   }
   assert.equal(canStopHandling(null), false)
   assert.equal(canStopHandling(undefined), false)
+})
+
+test("structured checking and pending send_at drive status and undo countdown labels", () => {
+  const now = 1_700_000_000_000
+  assert.equal(pendingUndoSeconds(null, now), 0)
+  assert.equal(pendingUndoSeconds(undefined, now), 0)
+  assert.equal(pendingUndoSeconds(Number.NaN, now), 0)
+  assert.equal(pendingUndoSeconds(now, now), 0)
+  assert.equal(pendingUndoSeconds(now - 500, now), 0)
+  assert.equal(pendingUndoSeconds(now + 9_100, now), 10)
+  assert.equal(pendingUndoSeconds(now + 10 * UNDO_TICK_MS, now), 10)
+
+  assert.equal(pendingStatusLabel(now + 10 * UNDO_TICK_MS, now), "待发送 · 10 秒内可撤回")
+  assert.equal(pendingStatusLabel(now, now), "正在发出")
+  assert.equal(pendingStatusLabel(null, now), "正在发出")
+
+  assert.equal(workingHandlingLabel({ out_status: "checking" }, now), "检查中")
+  assert.equal(workingHandlingLabel({ out_status: "pending", out_send_at: now + 4_200 }, now), "待发送 · 5 秒内可撤回")
+  assert.equal(workingHandlingLabel({ out_status: "pending", out_send_at: null }, now), "正在发出")
+  assert.equal(workingHandlingLabel({ out_status: null }, now), "处理中")
 })
 
 test("system_notice renders as a centered system timeline entry and resets adjacent sender runs (B4)", () => {

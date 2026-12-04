@@ -19,14 +19,16 @@
 //! Visibility is the conversation list's: the space must be one the viewer sees
 //! ([`crate::spaces::own`]). Everything here is read-only but the viewer's own read marker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_store::Store;
 use steve_store::base::Viewer;
 
-use crate::conversations::{MAIN_CONV, NO_REPLY, conv_space, out_state, shown_space};
+use crate::conversations::{
+    MAIN_CONV, NO_REPLY, conv_space, out_pending_send_at, out_state, shown_space,
+};
 use crate::skip::{SkipAction, SkipDetail, SkipReason};
 use crate::{ChannelResult, Channels, messages, spaces};
 
@@ -165,6 +167,8 @@ pub struct Facts {
     pub turn_answered_in_main: bool,
     /// The turn's Steve reply has a terminal `chan_out.status = "skipped"` record.
     pub turn_skipped: bool,
+    /// Outbound delivery ref is currently claimed and running pre-send checks without `chan_out`.
+    pub turn_checking: bool,
 }
 
 /// A retained outbound result decides delivery. Without one, processing failures, handoffs and
@@ -209,7 +213,7 @@ pub fn handling(f: &Facts) -> Handling {
     if f.turn_answered_in_main {
         return Handling::Local;
     }
-    if f.reaction.as_deref() == Some("ack") || f.turn_open {
+    if f.reaction.as_deref() == Some("ack") || f.turn_open || f.turn_checking {
         return Handling::Working;
     }
     if f.turn {
@@ -251,7 +255,11 @@ struct Turns {
     /// turn → the error its answer was
     failed: HashMap<String, String>,
     /// turns Steve said something to
-    answered: std::collections::HashSet<String>,
+    answered: HashSet<String>,
+    /// turns whose channel Steve reply already recorded `chan_out` or `out`
+    has_chan_out: HashSet<String>,
+    /// turns currently claimed in `thread_delivery_refs` without an outbound `chan_messages` row
+    checking: HashSet<String>,
     /// turn → the item its answer handed it to
     item_of: HashMap<String, String>,
     /// turn → terminal structured skip detail from `messages.meta.chan_out`
@@ -277,6 +285,9 @@ impl Turns {
             if r.author == "steve" {
                 if let Some(o) = &r.origin {
                     self.answered.insert(o.clone());
+                    if !main && (r.chan_out.is_some() || r.out.is_some()) {
+                        self.has_chan_out.insert(o.clone());
+                    }
                     if let Some(i) = &r.item {
                         self.item_of.entry(o.clone()).or_insert_with(|| i.clone());
                     }
@@ -307,6 +318,7 @@ fn turns(r: &mut impl steve_store::Read, ws: &str, space: &str) -> ChannelResult
     let mut turns = Turns::default();
     turns.add(repo::channel_turns(r, ws, &conv_space(space))?, false);
     turns.add(repo::web_turns(r, ws, MAIN_CONV, space)?, true);
+    turns.checking = steve_store::thread::pending_checking_origins(r, ws, &conv_space(space))?;
     Ok(turns)
 }
 
@@ -428,6 +440,13 @@ fn received(
     } else {
         turn_skip.or(ev_skip)
     };
+    let turn_checking = answer.is_none()
+        && turn_error.is_none()
+        && skip_detail.is_none()
+        && item.is_none()
+        && open.is_none()
+        && main_turn.is_none_or(|mt| turn != Some(mt))
+        && turn.is_some_and(|x| t.checking.contains(x) && !t.has_chan_out.contains(x));
     let facts = Facts {
         outcome,
         label: raw_label.clone(),
@@ -441,6 +460,7 @@ fn received(
         turn_open: turn.is_some_and(|x| !t.answered.contains(x)),
         turn_answered_in_main: main_turn.is_some_and(|x| t.answered.contains(x)),
         turn_skipped: skip_detail.is_some(),
+        turn_checking,
     };
     let state = handling(&facts);
     let error = if matches!(
@@ -487,6 +507,14 @@ fn received(
     } else {
         (raw_label, raw_reason, None)
     };
+    let out_status = answer
+        .as_ref()
+        .map(|(status, _)| status.as_str())
+        .or(turn_checking.then_some("checking"));
+    let out_send_at = match (&answer_id, &answer) {
+        (Some(id), Some((status, _))) if status == "pending" => out_pending_send_at(r, ws, id)?,
+        _ => None,
+    };
     Ok(json!({
         "state": state,
         "label": label,
@@ -496,7 +524,8 @@ fn received(
         "decision": open,
         "main_turn": main_turn,
         "out_message_id": answer_id,
-        "out_status": answer.as_ref().map(|(status, _)| status),
+        "out_status": out_status,
+        "out_send_at": out_send_at,
         "skip": skip,
     }))
 }
@@ -533,7 +562,13 @@ fn hydrate_records(
             } else {
                 None
             };
-            v["out"] = json!({"status": status, "decision": decision, "error": error});
+            let send_at = if status == "pending" && m.sent.is_none() {
+                out_pending_send_at(r, ws, &m.id)?
+            } else {
+                None
+            };
+            v["out"] =
+                json!({"status": status, "decision": decision, "error": error, "send_at": send_at});
         }
         out.push(v);
     }
@@ -883,6 +918,14 @@ mod tests {
         assert_eq!(
             handling(&Facts {
                 turn_open: true,
+                ..f()
+            }),
+            Handling::Working
+        );
+        assert_eq!(
+            handling(&Facts {
+                turn: true,
+                turn_checking: true,
                 ..f()
             }),
             Handling::Working

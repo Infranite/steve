@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon, SquareIcon } from "lucide-react"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordAroundFallback, type RecordBeforeCursor, type SkipDetail } from "@/api/conversations"
-import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref } from "@/thread/channel-record"
+import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref, UNDO_TICK_MS, workingHandlingLabel } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -177,7 +177,24 @@ export function useChannels() {
 }
 
 /* a chan_out status from the Hub to its label; an unknown status shows as it is */
-const CHAN_OUT = { sent: "thread:chanOut.sent", pending: "thread:chanOut.pending", draft: "thread:chanOut.draft", failed: "thread:chanOut.failed", blocked: "thread:chanOut.blocked", unknown: "thread:chanOut.unknown", discarded: "thread:chanOut.discarded", disconnected: "thread:chanOut.disconnected", skipped: "thread:chanOut.notSent" } as const
+const CHAN_OUT = { sent: "thread:chanOut.sent", checking: "thread:chanOut.checking", pending: "thread:chanOut.pending", draft: "thread:chanOut.draft", failed: "thread:chanOut.failed", blocked: "thread:chanOut.blocked", unknown: "thread:chanOut.unknown", discarded: "thread:chanOut.discarded", disconnected: "thread:chanOut.disconnected", skipped: "thread:chanOut.notSent" } as const
+
+/** Keeps wall-clock `now` fresh once per second only while an approved outbound `send_at` countdown is active. */
+export function useUndoCountdown(active: boolean, sendAt?: number | null): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const start = Date.now()
+    setNow(start)
+    if (!active || sendAt == null || !Number.isFinite(sendAt) || sendAt <= start) return
+    const id = window.setInterval(() => {
+      const tick = Date.now()
+      setNow(tick)
+      if (tick >= sendAt) window.clearInterval(id)
+    }, UNDO_TICK_MS)
+    return () => window.clearInterval(id)
+  }, [active, sendAt])
+  return now
+}
 
 /** Open channel reply drafts living directly inside the conversation (#213, #268 multi-topic splits).
  *  Shows every open `tier === "draft"` decision for this space with recipient/speaker/why/disclosure context,
@@ -260,12 +277,14 @@ export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload,
 }) {
   const t = useT()
   const [open, setOpen] = useState(false)
+  const now = useUndoCountdown(h?.state === "working" && h.out_status === "pending", h?.out_send_at)
   if (!h || h.state === "none") return null
   const tone = handlingTone(h.state, h.skip) ?? "neutral", detail = handlingDetail(h)
   const skip = h.state === "skipped" && hasSkipDetails(h.skip) ? h.skip! : null
+  const badgeLabel = h.state === "working" ? workingHandlingLabel(h, now) : t(HANDLING[h.state] as "thread:record.answered")
   const row = (
-    <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state}>
-      <Badge tone={tone} dot live={h.state === "working"}>{t(HANDLING[h.state] as "thread:record.answered")}</Badge>
+    <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state} data-handling-out-status={h.out_status ?? undefined}>
+      <Badge tone={tone} dot live={h.state === "working"}>{badgeLabel}</Badge>
       {h.state === "working" && onStop && (
         <Button size="xs" variant="outline" className="shrink-0 whitespace-nowrap" disabled={stopping} onClick={onStop} data-handling-stop>
           {stopping ? <Spinner className="size-3" /> : <SquareIcon className="size-3" />}
