@@ -1,0 +1,1838 @@
+//! Production-shaped integration tests for incremental history recovery:
+//! - Cursor-based `cursor_reset` lookback (`compute_cursor_reset_from_ms`) and `V2_GAP_BACKFILL_MAX_SPACES` (500)
+//! - Empty-cursor `NULL` token baseline persistence & recovery on reconnect
+//! - On-demand `sync_space_if_stale` (stale/empty fetch, fresh/cooldown skip, single-flight coalescing,
+//!   generation mismatch rejection, background timeout continuation + `ChannelsEvent::Space`)
+//! - Owner-only `POST /api/channels/connections/{id}/backfill` (authz, validation bounds, partial failure,
+//!   durable `channel.backfill` audit log, no re-triggered automation)
+
+#[path = "support/digest_env.rs"]
+mod digest_env;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
+use digest_env::TestEnv;
+use serde_json::{Value, json};
+use steve_channel_api::{
+    AckBatchReq, ActorOrigin, ChannelCapabilities, ChannelDriver, ChannelError, ChannelErrorCode,
+    ChannelHello, CloseTurnReq, ConfigureCapabilitiesReq, DeleteMessageReq, DepartmentListPage,
+    DepartmentListReq, DepartmentMembersReq, DirectoryLookupReq, DirectoryLookupRes,
+    DirectorySearchReq, DirectorySelfContext, DisconnectReq, DisconnectRes, DriverHealth,
+    EditMessageReq, EditReceipt, ErrorScope, EventId, ExpandForwardReq, ExternalBoundary,
+    ForwardedBundle, GetMessagesReq, HistoryOrder, HistoryPage, HistoryReq, InboundBatch,
+    InteractionAck, InteractionId, MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq,
+    MediaUploadRes, MemberListPage, MemberListReq, MessageContent, MessageCreatedEvent,
+    MessageLocator, MessageReceipt, OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage,
+    PlatformMessageId, PrincipalRef, ProactiveNotifyReq, ProfileCallReq, ProfileCallRes,
+    ProfileLookupReq, ProfileLookupRes, PromptApprovalReq, PromptHumanInputReq, ReactionReceipt,
+    ReactionReq, RemoteSpaceId, RetryDirective, SearchReq, SendMessageReq, SettleApprovalReq,
+    SettleHumanInputReq, SpaceKind as V2SpaceKind, SpaceListPage, SpaceListReq, SpaceMetadata,
+    SubscribeReq, SubscribeRes, SyncCursor, ThreadHistoryReq, TimestampMs, TurnEventReq,
+    TurnHandle, TurnReceipt, TypingReq,
+};
+use steve_channels::conversations::Thread;
+use steve_channels::fake::channel::FakeChannel;
+use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_PEER_ID, FakeChannelDriver};
+use steve_channels::history_sync::{
+    BACKFILL_MAX_PAGES, BACKFILL_MAX_RANGE_MS, BACKFILL_MAX_SPACES, SpaceBackfillStatus,
+    SpaceHistorySyncConfig, SpaceSyncOutcome,
+};
+use steve_channels::v2_session::{
+    self, V2_CURSOR_CONTAINER, V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS,
+    V2_CURSOR_RESET_MAX_LOOKBACK_MS, V2_CURSOR_RESET_OVERLAP_MS, V2SessionConfig,
+    compute_cursor_reset_from_ms,
+};
+use steve_channels::{Channels, channels_api, messages};
+use steve_flow::testkit::FakeCore;
+use steve_flow::{FlowSetup, LinearExecutor};
+use steve_modules::Clock;
+use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+use steve_modules::testkit::{ME, OTHER, WS, WS2, caller};
+use steve_modules::vault::Vault;
+use steve_modules::vault::keystore::FileKeyStore;
+use steve_store::base::Viewer;
+use steve_store::channel_positions::{self, ExternalCursor};
+use steve_store::{BusEvent, Store, StoreError};
+use steve_types::ChannelsEvent;
+use tempfile::TempDir;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct RecordingThread {
+    said: Mutex<Vec<String>>,
+}
+
+impl RecordingThread {
+    fn said_count(&self) -> usize {
+        self.said.lock().unwrap().len()
+    }
+}
+
+impl Thread for RecordingThread {
+    fn say(&self, _ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+        self.said.lock().unwrap().push(turn.space);
+        Ok("m_unexpected".to_owned())
+    }
+}
+
+type RecordedHistoryCall = (String, i64, i64, HistoryOrder, Option<String>);
+
+struct HistoryTestDriver {
+    inner: Arc<FakeChannelDriver>,
+    custom_history: Mutex<HashMap<String, Vec<MessageCreatedEvent>>>,
+    fail_spaces: Mutex<HashMap<String, ChannelError>>,
+    subscribe_errors: Mutex<VecDeque<ChannelError>>,
+    history_calls: Mutex<Vec<RecordedHistoryCall>>,
+    history_delay: Mutex<Option<Duration>>,
+    mid_rpc_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+}
+
+impl HistoryTestDriver {
+    fn new(profile: CapabilityProfile) -> Self {
+        Self {
+            inner: Arc::new(FakeChannelDriver::new(profile)),
+            custom_history: Mutex::new(HashMap::new()),
+            fail_spaces: Mutex::new(HashMap::new()),
+            subscribe_errors: Mutex::new(VecDeque::new()),
+            history_calls: Mutex::new(Vec::new()),
+            history_delay: Mutex::new(None),
+            mid_rpc_gate: Mutex::new(None),
+        }
+    }
+
+    fn set_space_history(&self, space_ext_id: &str, msgs: Vec<MessageCreatedEvent>) {
+        self.custom_history
+            .lock()
+            .unwrap()
+            .insert(space_ext_id.to_owned(), msgs);
+    }
+
+    fn fail_space_history(&self, space_ext_id: &str, err: ChannelError) {
+        self.fail_spaces
+            .lock()
+            .unwrap()
+            .insert(space_ext_id.to_owned(), err);
+    }
+
+    fn push_subscribe_error(&self, err: ChannelError) {
+        self.subscribe_errors.lock().unwrap().push_back(err);
+    }
+
+    fn history_calls(&self) -> Vec<RecordedHistoryCall> {
+        self.history_calls.lock().unwrap().clone()
+    }
+
+    fn history_calls_for(
+        &self,
+        space_ext_id: &str,
+    ) -> Vec<(i64, i64, HistoryOrder, Option<String>)> {
+        self.history_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _, _, _, _)| s == space_ext_id)
+            .map(|(_, f, t, ord, p)| (*f, *t, *ord, p.clone()))
+            .collect()
+    }
+}
+
+#[async_trait]
+impl ChannelDriver for HistoryTestDriver {
+    async fn hello(&self) -> Result<ChannelHello, ChannelError> {
+        self.inner.hello().await
+    }
+    async fn ping(&self) -> Result<TimestampMs, ChannelError> {
+        self.inner.ping().await
+    }
+    async fn health(&self) -> Result<DriverHealth, ChannelError> {
+        self.inner.health().await
+    }
+    async fn disconnect(&self, req: DisconnectReq) -> Result<DisconnectRes, ChannelError> {
+        self.inner.disconnect(req).await
+    }
+    async fn configure_capabilities(
+        &self,
+        req: ConfigureCapabilitiesReq,
+    ) -> Result<ChannelCapabilities, ChannelError> {
+        self.inner.configure_capabilities(req).await
+    }
+    async fn subscribe(
+        &self,
+        req: SubscribeReq,
+    ) -> Result<(SubscribeRes, mpsc::Receiver<InboundBatch>), ChannelError> {
+        if let Some(err) = self.subscribe_errors.lock().unwrap().pop_front() {
+            return Err(err);
+        }
+        self.inner.subscribe(req).await
+    }
+    async fn ack(&self, req: AckBatchReq) -> Result<(), ChannelError> {
+        self.inner.ack(req).await
+    }
+    async fn get_space(&self, space_id: &RemoteSpaceId) -> Result<SpaceMetadata, ChannelError> {
+        self.inner.get_space(space_id).await
+    }
+    async fn list_spaces(&self, req: SpaceListReq) -> Result<SpaceListPage, ChannelError> {
+        self.inner.list_spaces(req).await
+    }
+    async fn list_members(&self, req: MemberListReq) -> Result<MemberListPage, ChannelError> {
+        self.inner.list_members(req).await
+    }
+    async fn lookup_principals(
+        &self,
+        req: ProfileLookupReq,
+    ) -> Result<ProfileLookupRes, ChannelError> {
+        self.inner.lookup_principals(req).await
+    }
+    async fn open_direct_space(
+        &self,
+        req: OpenDirectSpaceReq,
+    ) -> Result<SpaceMetadata, ChannelError> {
+        self.inner.open_direct_space(req).await
+    }
+    async fn directory_self_context(&self) -> Result<DirectorySelfContext, ChannelError> {
+        self.inner.directory_self_context().await
+    }
+    async fn directory_lookup_people(
+        &self,
+        req: DirectoryLookupReq,
+    ) -> Result<DirectoryLookupRes, ChannelError> {
+        self.inner.directory_lookup_people(req).await
+    }
+    async fn directory_list_departments(
+        &self,
+        req: DepartmentListReq,
+    ) -> Result<DepartmentListPage, ChannelError> {
+        self.inner.directory_list_departments(req).await
+    }
+    async fn directory_list_department_members(
+        &self,
+        req: DepartmentMembersReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        self.inner.directory_list_department_members(req).await
+    }
+    async fn directory_search_people(
+        &self,
+        req: DirectorySearchReq,
+    ) -> Result<OrgPersonPage, ChannelError> {
+        self.inner.directory_search_people(req).await
+    }
+    async fn get_messages(
+        &self,
+        req: GetMessagesReq,
+    ) -> Result<Vec<Option<MessageCreatedEvent>>, ChannelError> {
+        self.inner.get_messages(req).await
+    }
+    async fn list_history(&self, req: HistoryReq) -> Result<HistoryPage, ChannelError> {
+        self.history_calls.lock().unwrap().push((
+            req.space_id.as_str().to_owned(),
+            req.from_ms.as_i64(),
+            req.to_ms.as_i64(),
+            req.order,
+            req.page_token.clone(),
+        ));
+        let gate = self.mid_rpc_gate.lock().unwrap().take();
+        if let Some((entered, proceed)) = gate {
+            entered.notify_waiters();
+            proceed.notified().await;
+        }
+        let delay = *self.history_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let fail_err = self
+            .fail_spaces
+            .lock()
+            .unwrap()
+            .get(req.space_id.as_str())
+            .cloned();
+        if let Some(err) = fail_err {
+            return Err(err);
+        }
+        let custom_page = {
+            let custom = self.custom_history.lock().unwrap();
+            custom.get(req.space_id.as_str()).map(|all| {
+                let mut filtered: Vec<MessageCreatedEvent> = all
+                    .iter()
+                    .filter(|m| m.created_at >= req.from_ms && m.created_at < req.to_ms)
+                    .cloned()
+                    .collect();
+                filtered.sort_by_key(|m| m.created_at);
+                if req.order == HistoryOrder::Desc {
+                    filtered.reverse();
+                }
+                let offset = req
+                    .page_token
+                    .as_deref()
+                    .and_then(|t| t.strip_prefix("off:"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let lim = req.limit.max(1) as usize;
+                let end = offset.saturating_add(lim).min(filtered.len());
+                let page_msgs = if offset < filtered.len() {
+                    filtered[offset..end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let next_page_token = (end < filtered.len()).then(|| format!("off:{end}"));
+                HistoryPage {
+                    messages: page_msgs,
+                    next_page_token,
+                    complete: true,
+                }
+            })
+        };
+        if let Some(page) = custom_page {
+            return Ok(page);
+        }
+        self.inner.list_history(req).await
+    }
+    async fn list_thread_messages(
+        &self,
+        req: ThreadHistoryReq,
+    ) -> Result<HistoryPage, ChannelError> {
+        self.inner.list_thread_messages(req).await
+    }
+    async fn expand_forward(&self, req: ExpandForwardReq) -> Result<ForwardedBundle, ChannelError> {
+        self.inner.expand_forward(req).await
+    }
+    async fn search_messages(&self, req: SearchReq) -> Result<HistoryPage, ChannelError> {
+        self.inner.search_messages(req).await
+    }
+    async fn send_message(&self, req: SendMessageReq) -> Result<MessageReceipt, ChannelError> {
+        self.inner.send_message(req).await
+    }
+    async fn edit_message(&self, req: EditMessageReq) -> Result<EditReceipt, ChannelError> {
+        self.inner.edit_message(req).await
+    }
+    async fn delete_message(&self, req: DeleteMessageReq) -> Result<(), ChannelError> {
+        self.inner.delete_message(req).await
+    }
+    async fn mutate_reaction(
+        &self,
+        req: ReactionReq,
+    ) -> Result<Option<ReactionReceipt>, ChannelError> {
+        self.inner.mutate_reaction(req).await
+    }
+    async fn mark_read(&self, req: MarkReadReq) -> Result<(), ChannelError> {
+        self.inner.mark_read(req).await
+    }
+    async fn send_typing(&self, req: TypingReq) -> Result<(), ChannelError> {
+        self.inner.send_typing(req).await
+    }
+    async fn ack_interaction(
+        &self,
+        id: &InteractionId,
+        ack: InteractionAck,
+    ) -> Result<(), ChannelError> {
+        self.inner.ack_interaction(id, ack).await
+    }
+    async fn open_turn(&self, req: OpenTurnReq) -> Result<TurnHandle, ChannelError> {
+        self.inner.open_turn(req).await
+    }
+    async fn push_turn_event(&self, req: TurnEventReq) -> Result<(), ChannelError> {
+        self.inner.push_turn_event(req).await
+    }
+    async fn close_turn(&self, req: CloseTurnReq) -> Result<TurnReceipt, ChannelError> {
+        self.inner.close_turn(req).await
+    }
+    async fn prompt_approval(
+        &self,
+        req: PromptApprovalReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.prompt_approval(req).await
+    }
+    async fn settle_approval(&self, req: SettleApprovalReq) -> Result<EditReceipt, ChannelError> {
+        self.inner.settle_approval(req).await
+    }
+    async fn prompt_human_input(
+        &self,
+        req: PromptHumanInputReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.prompt_human_input(req).await
+    }
+    async fn settle_human_input(
+        &self,
+        req: SettleHumanInputReq,
+    ) -> Result<EditReceipt, ChannelError> {
+        self.inner.settle_human_input(req).await
+    }
+    async fn send_proactive_notify(
+        &self,
+        req: ProactiveNotifyReq,
+    ) -> Result<MessageReceipt, ChannelError> {
+        self.inner.send_proactive_notify(req).await
+    }
+    async fn download_media(&self, req: MediaDownloadReq) -> Result<MediaPayload, ChannelError> {
+        self.inner.download_media(req).await
+    }
+    async fn upload_media(&self, req: MediaUploadReq) -> Result<MediaUploadRes, ChannelError> {
+        self.inner.upload_media(req).await
+    }
+    async fn profile_call(&self, req: ProfileCallReq) -> Result<ProfileCallRes, ChannelError> {
+        self.inner.profile_call(req).await
+    }
+}
+
+struct Harness {
+    env: TestEnv,
+    _keys: TempDir,
+    ch: Channels,
+    core: Arc<FakeCore>,
+    thread: Arc<RecordingThread>,
+    con: String,
+}
+
+fn setup() -> Harness {
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core.clone());
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake.clone())
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    let thread = Arc::new(RecordingThread::default());
+    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+        .adapter(fake)
+        .thread(thread.clone())
+        .build();
+    let (con, _bot_acc) =
+        FakeChannel::seed_connection(env.store(), &caller(WS, ME), None).expect("connection");
+    Harness {
+        env,
+        _keys: keys,
+        ch,
+        core,
+        thread,
+        con,
+    }
+}
+
+fn make_remote_msg(space_ext: &str, msg_ext: &str, text: &str, at_ms: i64) -> MessageCreatedEvent {
+    MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from(space_ext),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from(msg_ext)),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain(text),
+        created_at: TimestampMs::new(at_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_space(
+    store: &Store,
+    ws: &str,
+    con: &str,
+    space_id: &str,
+    kind: &str,
+    ext_id: &str,
+    name: &str,
+    last_message_at: Option<i64>,
+) {
+    steve_store::testkit::channels::seed_space_with_identity(
+        store,
+        space_id,
+        ws,
+        FakeChannel::SYSTEM,
+        Some(con),
+        kind,
+        ext_id,
+        name,
+        4,
+        None,
+        None,
+        Some(con),
+        None,
+    )
+    .expect("seed space");
+    if let Some(at) = last_message_at {
+        store
+            .write(|w| steve_store::channel_spaces::touch(w, space_id, at, false))
+            .expect("touch last_message");
+    }
+}
+
+fn all_messages_in_space(store: &Store, space_id: &str) -> Vec<messages::ChanMessage> {
+    let mut all = Vec::new();
+    let mut cursor: Option<(i64, String)> = None;
+    loop {
+        let batch = messages::page_before(
+            store,
+            space_id,
+            ME,
+            cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+            100,
+        )
+        .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        cursor = batch.last().map(|m| (m.created, m.id.clone()));
+        all.extend(batch);
+    }
+    all
+}
+
+fn count_messages_in_space(store: &Store, space_id: &str) -> i64 {
+    all_messages_in_space(store, space_id).len() as i64
+}
+
+fn count_non_history_messages_in_space(store: &Store, space_id: &str) -> i64 {
+    all_messages_in_space(store, space_id)
+        .into_iter()
+        .filter(|m| m.history.is_none())
+        .count() as i64
+}
+
+fn total_chan_messages(store: &Store) -> i64 {
+    steve_store::channel_message_repo::fixtures::total_messages(store).unwrap()
+}
+
+async fn api_call(
+    app: &Router,
+    ws: &str,
+    me: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    let bytes = match body {
+        Some(v) => {
+            builder = builder.header("content-type", "application/json");
+            serde_json::to_vec(&v).unwrap()
+        }
+        None => Vec::new(),
+    };
+    let mut req = builder.body(Body::from(bytes)).unwrap();
+    req.extensions_mut().insert(caller(ws, me));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed = if raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&raw)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()))
+    };
+    (status, parsed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cursor_reset_recovers_all_36_mixed_oc_and_numeric_spaces_after_90m_outage() {
+    let h = setup();
+    let t_now = h.env.clock.now();
+    let t_cursor = t_now - 90 * 60_000;
+
+    // Seed an expired cursor persisted 90 minutes ago before the outage.
+    let expired_token = "cur_expired_90m";
+    h.env
+        .store()
+        .write(|w| {
+            channel_positions::save_external_token(
+                w,
+                WS,
+                &h.con,
+                V2_CURSOR_CONTAINER,
+                expired_token,
+                t_cursor,
+            )
+        })
+        .unwrap();
+
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    drv.inner
+        .mark_cursor_too_old(SyncCursor::from(expired_token));
+
+    // Production-shaped mix (>20 spaces): 18 oc_ groups + 8 oc_ channels + 10 19-digit DMs = 36.
+    let mut expected_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for idx in 0..36usize {
+        let (space_id, kind, ext_id, name) = if idx < 18 {
+            (
+                format!("spc_grp_{idx:02}"),
+                "group",
+                format!("oc_group_prod_{idx:02}"),
+                format!("Group {idx}"),
+            )
+        } else if idx < 26 {
+            let c_idx = idx - 18;
+            (
+                format!("spc_chan_{c_idx:02}"),
+                "channel",
+                format!("oc_topic_prod_{c_idx:02}"),
+                format!("Topic {c_idx}"),
+            )
+        } else {
+            let d_idx = idx - 26;
+            (
+                format!("spc_dm_{d_idx:02}"),
+                "dm",
+                format!("73000000000000000{d_idx:02}"),
+                format!("DM {d_idx}"),
+            )
+        };
+        // Rank order descending by last_message so ranks 20..35 sit beyond the old 20-space cap.
+        let last_seen = t_cursor - (idx as i64) * 10_000;
+        seed_space(
+            h.env.store(),
+            WS,
+            &h.con,
+            &space_id,
+            kind,
+            &ext_id,
+            &name,
+            Some(last_seen),
+        );
+        drv.inner.upsert_space(
+            SpaceMetadata {
+                space_id: RemoteSpaceId::from(ext_id.as_str()),
+                kind: match kind {
+                    "dm" => V2SpaceKind::Direct,
+                    "channel" => V2SpaceKind::Channel,
+                    _ => V2SpaceKind::Group,
+                },
+                name: name.clone(),
+                topic: None,
+                avatar_url: None,
+                avatar_asset_id: None,
+                member_count: Some(4),
+                human_member_count: Some(4),
+                bot_member_count: Some(0),
+                external_boundary: ExternalBoundary::InternalOnly,
+                shared_space_key: None,
+                archived: false,
+                native_url: None,
+            },
+            Vec::new(),
+            true,
+        );
+
+        // Include multi-page volume (125 messages = 3 pages at page_limit 50) on busy space #25
+        // (rank 26, strictly beyond old cap=20), and 3..5 msgs across the remaining 35 spaces.
+        let msg_count = if idx == 25 { 125 } else { 3 + (idx % 3) };
+        let mut msgs = Vec::with_capacity(msg_count);
+        for m in 0..msg_count {
+            let at = t_cursor + 60_000 + (m as i64) * 30_000;
+            msgs.push(make_remote_msg(
+                &ext_id,
+                &format!("om_{idx:02}_{m:03}"),
+                &format!("missed {idx}:{m}"),
+                at,
+            ));
+        }
+        drv.set_space_history(&ext_id, msgs);
+        expected_counts.insert(space_id, msg_count);
+    }
+    let expected_total: usize = expected_counts.values().sum();
+    assert!(
+        expected_total > 200,
+        "fixture must exceed 200 missed messages, got {expected_total}"
+    );
+
+    let cfg = V2SessionConfig {
+        reconnect_base: Duration::from_millis(10),
+        reconnect_max: Duration::from_millis(40),
+        call_timeout: Duration::from_secs(5),
+        ..V2SessionConfig::default()
+    };
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        cancel.clone(),
+    ));
+
+    // Wait until all 36 spaces recover AND `advance_external_baseline` commits `updated = t_now`.
+    for _ in 0..200 {
+        let msgs_done = total_chan_messages(h.env.store()) as usize >= expected_total;
+        let baseline_done = h
+            .env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .is_some_and(|c| c.updated == t_now);
+        if msgs_done && baseline_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+
+    for (space_id, want) in &expected_counts {
+        assert_eq!(
+            count_messages_in_space(h.env.store(), space_id) as usize,
+            *want,
+            "space {space_id} missed messages after 90m cursor_reset"
+        );
+        assert_eq!(
+            count_non_history_messages_in_space(h.env.store(), space_id),
+            0,
+            "all recovered messages in {space_id} must carry non-null history marker"
+        );
+    }
+    assert_eq!(total_chan_messages(h.env.store()) as usize, expected_total);
+    assert_eq!(
+        h.thread.said_count(),
+        0,
+        "backfill must never trigger thread automation"
+    );
+    assert!(
+        h.core.calls().is_empty(),
+        "backfill must never trigger steve-core runs: {:?}",
+        h.core.calls()
+    );
+
+    // Expired cursor token is cleared to "", while baseline `updated` advanced to t_now.
+    let after_cur = h
+        .env
+        .store()
+        .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+        .unwrap()
+        .expect("cursor row remains");
+    assert_eq!(after_cur.token.as_deref(), Some(""));
+    assert_eq!(after_cur.updated, t_now);
+
+    // Idempotency check: re-running same gap writes 0 duplicates.
+    let drv_bound =
+        h.ch.drivers()
+            .register(&h.con, drv.clone(), drv.hello().await.unwrap());
+    let again = v2_session::backfill_gap(
+        &h.ch,
+        WS,
+        &h.con,
+        &drv_bound,
+        &steve_channel_api::StreamGapEvent {
+            reason: steve_channel_api::StreamGapReason::CursorExpired,
+            affected_spaces: steve_channel_api::GapScope::All,
+            from_ms: TimestampMs::new(t_cursor - V2_CURSOR_RESET_OVERLAP_MS),
+            to_ms: TimestampMs::new(t_now),
+        },
+        cfg,
+    )
+    .await;
+    assert_eq!(again, 0);
+    assert_eq!(total_chan_messages(h.env.store()) as usize, expected_total);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_cursor_writes_null_token_baseline_and_recovers_on_subsequent_reconnect() {
+    let h = setup();
+    let t0 = h.env.clock.now();
+
+    // Unit bounds for compute_cursor_reset_from_ms.
+    assert_eq!(
+        compute_cursor_reset_from_ms(Some(t0 - 90 * 60_000), t0),
+        t0 - 90 * 60_000 - V2_CURSOR_RESET_OVERLAP_MS
+    );
+    assert_eq!(
+        compute_cursor_reset_from_ms(Some(t0 - 10 * 86_400_000), t0),
+        t0 - V2_CURSOR_RESET_MAX_LOOKBACK_MS
+    );
+    assert_eq!(
+        compute_cursor_reset_from_ms(None, t0),
+        t0 - V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS
+    );
+    assert_eq!(
+        compute_cursor_reset_from_ms(Some(t0 + 10_000), t0),
+        t0 - V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS
+    );
+
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_base_oc",
+        "group",
+        "oc_base_grp",
+        "Baseline Group",
+        Some(t0 - 1_000),
+    );
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_base_dm",
+        "dm",
+        "7399999999999999001",
+        "Baseline DM",
+        Some(t0 - 2_000),
+    );
+
+    // 1. Fresh connection with no persisted cursor subscribes from Now and saves NULL-token baseline.
+    let cancel1 = CancellationToken::new();
+    let cfg = V2SessionConfig {
+        reconnect_base: Duration::from_millis(10),
+        reconnect_max: Duration::from_millis(30),
+        call_timeout: Duration::from_secs(5),
+        ..V2SessionConfig::default()
+    };
+    let task1 = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        cancel1.clone(),
+    ));
+    for _ in 0..100 {
+        if h.env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel1.cancel();
+    task1.await.unwrap().unwrap();
+
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::external_token(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap(),
+        None,
+        "initial subscribe must keep external_token() == None"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap(),
+        Some(ExternalCursor {
+            token: None,
+            updated: t0,
+        })
+    );
+
+    // 2. Simulate 75-minute disconnect with missed messages across oc_ and numeric DM spaces.
+    let t1 = h.env.clock.advance(75 * 60_000);
+    drv.set_space_history(
+        "oc_base_grp",
+        vec![make_remote_msg(
+            "oc_base_grp",
+            "om_base_1",
+            "during 75m outage grp",
+            t0 + 40 * 60_000,
+        )],
+    );
+    drv.set_space_history(
+        "7399999999999999001",
+        vec![make_remote_msg(
+            "7399999999999999001",
+            "om_base_2",
+            "during 75m outage dm",
+            t0 + 50 * 60_000,
+        )],
+    );
+
+    // Failed fallback subscribe(Now) leaves baseline `updated = t0` untouched; next retry succeeds.
+    drv.push_subscribe_error(ChannelError::simple(
+        ChannelErrorCode::UpstreamUnavailable,
+        RetryDirective::Backoff,
+        ErrorScope::Connection,
+    ));
+
+    let cancel2 = CancellationToken::new();
+    let task2 = tokio::spawn(v2_session::run_v2_session(
+        h.ch.clone(),
+        WS.to_owned(),
+        h.con.clone(),
+        drv.clone(),
+        cfg,
+        cancel2.clone(),
+    ));
+    // Wait until both missed messages recover AND `advance_external_baseline` commits `updated = t1`.
+    for _ in 0..150 {
+        let msgs_done = total_chan_messages(h.env.store()) >= 2;
+        let baseline_done = h
+            .env
+            .store()
+            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .is_some_and(|c| c.updated == t1);
+        if msgs_done && baseline_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel2.cancel();
+    task2.await.unwrap().unwrap();
+
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_base_oc"), 1);
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_base_dm"), 1);
+    let after = h
+        .env
+        .store()
+        .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.updated, t1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_cooldown() {
+    let h = setup();
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let viewer = Viewer::bare(WS, ME);
+    let now = h.env.clock.now();
+
+    // 1. Stale oc_ space (last_message = now - 10m, unreconciled).
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_od_stale",
+        "group",
+        "oc_od_stale",
+        "Stale Group",
+        Some(now - 10 * 60_000),
+    );
+    drv.set_space_history(
+        "oc_od_stale",
+        vec![make_remote_msg(
+            "oc_od_stale",
+            "om_od_1",
+            "fetched on open",
+            now - 8 * 60_000,
+        )],
+    );
+
+    // 2. Empty 19-digit DM (last_message = None, unreconciled).
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_od_empty",
+        "dm",
+        "7388888888888888001",
+        "Empty DM",
+        None,
+    );
+    drv.set_space_history(
+        "7388888888888888001",
+        vec![make_remote_msg(
+            "7388888888888888001",
+            "om_od_dm_1",
+            "missed dm",
+            now - 2 * 60 * 60_000,
+        )],
+    );
+
+    // 3. Space with very recent `last_message = now - 30s` but NO per-space reconciliation marker
+    // yet must still reconcile once on open, then stay Fresh across in-memory tracker resets.
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_od_fresh",
+        "group",
+        "oc_od_fresh",
+        "Fresh Group",
+        Some(now - 30_000),
+    );
+    drv.set_space_history("oc_od_fresh", Vec::new());
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_od_fresh").await,
+        SpaceSyncOutcome::Synced {
+            recovered: 0,
+            duplicates: 0,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    assert_eq!(drv.history_calls_for("oc_od_fresh").len(), 1);
+    assert_eq!(
+        drv.history_calls_for("oc_od_fresh")[0].2,
+        HistoryOrder::Desc
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_fresh"))
+            .unwrap(),
+        Some(now)
+    );
+    // Simulate Hub restart (in-memory tracker wiped) + reopen 30s later (< 5m TTL): Fresh via SQLite!
+    h.ch.history_sync().invalidate(WS, "spc_od_fresh");
+    let t1 = h.env.clock.advance(30_000);
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_od_fresh").await,
+        SpaceSyncOutcome::Fresh
+    );
+    assert_eq!(drv.history_calls_for("oc_od_fresh").len(), 1);
+
+    let out_stale = h.ch.sync_space_if_stale(&viewer, "spc_od_stale").await;
+    assert_eq!(
+        out_stale,
+        SpaceSyncOutcome::Synced {
+            recovered: 1,
+            duplicates: 0,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_od_stale"), 1);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_stale"))
+            .unwrap(),
+        Some(t1)
+    );
+
+    let out_empty = h.ch.sync_space_if_stale(&viewer, "spc_od_empty").await;
+    assert_eq!(
+        out_empty,
+        SpaceSyncOutcome::Synced {
+            recovered: 1,
+            duplicates: 0,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_od_empty"), 1);
+
+    // Advance 60s (< 5m cooldown): repeated opens hit Cooldown with 0 RPC calls.
+    h.env.clock.advance(60_000);
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_od_stale").await,
+        SpaceSyncOutcome::Cooldown
+    );
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_od_empty").await,
+        SpaceSyncOutcome::Cooldown
+    );
+    assert_eq!(drv.history_calls_for("oc_od_stale").len(), 1);
+    assert_eq!(drv.history_calls_for("7388888888888888001").len(), 1);
+
+    // Advance +6m past TTL & add newer message: incremental Desc window uses reconciled `t1` - 60s.
+    let later = h.env.clock.advance(6 * 60_000);
+    drv.set_space_history(
+        "oc_od_stale",
+        vec![
+            make_remote_msg(
+                "oc_od_stale",
+                "om_od_1",
+                "fetched on open",
+                now - 8 * 60_000,
+            ),
+            make_remote_msg("oc_od_stale", "om_od_2", "newer after ttl", later - 10_000),
+        ],
+    );
+    // Test 5 concurrent opens coalesce into 1 RPC call. Hold list_history briefly so all
+    // concurrent tasks overlap on `slot.in_flight` even across thread wakeup scheduling.
+    *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let (r1, r2, r3, r4, r5) = tokio::join!(
+        h.ch.sync_space_if_stale(&viewer, "spc_od_stale"),
+        h.ch.sync_space_if_stale(&viewer, "spc_od_stale"),
+        h.ch.sync_space_if_stale(&viewer, "spc_od_stale"),
+        h.ch.sync_space_if_stale(&viewer, "spc_od_stale"),
+        h.ch.sync_space_if_stale(&viewer, "spc_od_stale"),
+    );
+    *drv.history_delay.lock().unwrap() = None;
+    let results = [r1, r2, r3, r4, r5];
+    let synced_cnt = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                SpaceSyncOutcome::Synced {
+                    recovered: 1,
+                    status: SpaceBackfillStatus::Ok,
+                    ..
+                }
+            )
+        })
+        .count();
+    let coalesced_cnt = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                SpaceSyncOutcome::Coalesced {
+                    recovered: 1,
+                    status: SpaceBackfillStatus::Ok,
+                    ..
+                }
+            )
+        })
+        .count();
+    let cooldown_cnt = results
+        .iter()
+        .filter(|r| matches!(r, SpaceSyncOutcome::Cooldown))
+        .count();
+    assert_eq!(synced_cnt, 1, "expected 1 leader Synced: {results:?}");
+    assert!(
+        coalesced_cnt >= 1,
+        "expected concurrent followers to coalesce: {results:?}"
+    );
+    assert_eq!(
+        synced_cnt + coalesced_cnt + cooldown_cnt,
+        5,
+        "unexpected outcomes: {results:?}"
+    );
+    let calls = drv.history_calls_for("oc_od_stale");
+    assert_eq!(calls.len(), 2, "5 concurrent opens must issue only 1 RPC");
+    assert_eq!(calls[1].0, t1 - 60_000);
+    assert_eq!(calls[1].1, later);
+    assert_eq!(calls[1].2, HistoryOrder::Desc);
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_od_stale"), 2);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_stale"))
+            .unwrap(),
+        Some(later)
+    );
+
+    // Out-of-lock generation mismatch check: invalidate() mid-flight rejects stale writeback
+    // (both in-memory cooldown and durable SQLite reconciliation timestamp).
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    *drv.mid_rpc_gate.lock().unwrap() = Some((entered.clone(), proceed.clone()));
+    h.env.clock.advance(6 * 60_000);
+    let ch_clone = h.ch.clone();
+    let v_clone = viewer.clone();
+    let fut = tokio::spawn(async move {
+        ch_clone
+            .sync_space_if_stale_with_config(
+                &v_clone,
+                "spc_od_stale",
+                SpaceHistorySyncConfig::default(),
+            )
+            .await
+    });
+    entered.notified().await;
+    h.ch.history_sync().invalidate(WS, "spc_od_stale");
+    proceed.notify_waiters();
+    let _ = fut.await.unwrap();
+    // Since the superseded worker's writeback was rejected, neither cooldown nor `later` advanced.
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_stale"))
+            .unwrap(),
+        Some(later)
+    );
+    let calls_before = drv.history_calls_for("oc_od_stale").len();
+    let next_out = h.ch.sync_space_if_stale(&viewer, "spc_od_stale").await;
+    assert!(
+        matches!(next_out, SpaceSyncOutcome::Synced { .. }),
+        "expected fresh Synced after invalidate(), got {next_out:?}"
+    );
+    assert_eq!(drv.history_calls_for("oc_od_stale").len(), calls_before + 1);
+    assert_eq!(h.thread.said_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() {
+    let h = setup();
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(180));
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let now = h.env.clock.now();
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_od_slow",
+        "group",
+        "oc_od_slow",
+        "Slow Group",
+        Some(now - 20 * 60_000),
+    );
+    drv.set_space_history(
+        "oc_od_slow",
+        vec![make_remote_msg(
+            "oc_od_slow",
+            "om_slow_1",
+            "slow history reply",
+            now - 5 * 60_000,
+        )],
+    );
+    let _ = h.env.take_events();
+
+    let viewer = Viewer::bare(WS, ME);
+    let outcome =
+        h.ch.sync_space_if_stale_with_config(
+            &viewer,
+            "spc_od_slow",
+            SpaceHistorySyncConfig {
+                open_wait: Duration::from_millis(35),
+                ..SpaceHistorySyncConfig::default()
+            },
+        )
+        .await;
+    assert_eq!(outcome, SpaceSyncOutcome::TimedOutInBackground);
+
+    // Wait for background task to complete and emit ChannelsEvent::Space { ws, id: "spc_od_slow" }.
+    let mut saw_space_event = false;
+    for _ in 0..100 {
+        let evs = h.env.take_events();
+        if evs.iter().any(|e| {
+            matches!(
+                e,
+                BusEvent::Domain(steve_types::DomainEvent::Channels(
+                    ChannelsEvent::Space { ws, id }
+                )) if ws.as_str() == WS && id.as_str() == "spc_od_slow"
+            )
+        }) {
+            saw_space_event = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_space_event,
+        "background completion must emit ChannelsEvent::Space"
+    );
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_od_slow"), 1);
+
+    // Reload triggered by SSE event immediately sees Cooldown (0 extra RPCs).
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_od_slow").await,
+        SpaceSyncOutcome::Cooldown
+    );
+    assert_eq!(drv.history_calls_for("oc_od_slow").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_backfill_endpoint_enforces_owner_only_bounds_audit_and_partial_failure() {
+    let h = setup();
+    let app = channels_api::routes(h.ch.clone()).with_state(h.env.modules.clone());
+    let now = h.env.clock.now();
+    let from_ms = now - 2 * 60 * 60_000;
+    let to_ms = now;
+
+    // Additional workspace owner & other member & private connection for fail-closed auth checks.
+    let (con_other_personal, _) =
+        FakeChannel::seed_connection(h.env.store(), &caller(WS, OTHER), Some("other_user_handle"))
+            .unwrap();
+    let (con_other_con, _) =
+        FakeChannel::seed_bot_connection(h.env.store(), &caller(WS, ME), "bot_b", "Bot B").unwrap();
+
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_bf_ok",
+        "group",
+        "oc_bf_ok",
+        "BF OK",
+        Some(from_ms - 10_000),
+    );
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_bf_dm",
+        "dm",
+        "7377777777777777001",
+        "BF DM",
+        Some(from_ms - 10_000),
+    );
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_bf_trunc",
+        "group",
+        "oc_bf_trunc",
+        "BF Trunc",
+        Some(from_ms - 10_000),
+    );
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_bf_fail",
+        "group",
+        "oc_bf_fail",
+        "BF Fail",
+        Some(from_ms - 10_000),
+    );
+    seed_space(
+        h.env.store(),
+        WS,
+        &con_other_con,
+        "spc_other_con",
+        "group",
+        "oc_other_con",
+        "Other Con Space",
+        None,
+    );
+
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    drv.set_space_history(
+        "oc_bf_ok",
+        vec![
+            make_remote_msg("oc_bf_ok", "om_bf_1", "bf ok 1", from_ms + 1_000),
+            make_remote_msg("oc_bf_ok", "om_bf_2", "bf ok 2", from_ms + 2_000),
+        ],
+    );
+    drv.set_space_history(
+        "7377777777777777001",
+        vec![make_remote_msg(
+            "7377777777777777001",
+            "om_bf_dm_1",
+            "bf dm 1",
+            from_ms + 3_000,
+        )],
+    );
+    // 110 messages at page_limit=50 with max_pages=2 recovers 100 and leaves status=truncated.
+    let trunc_msgs: Vec<_> = (0..110usize)
+        .map(|i| {
+            make_remote_msg(
+                "oc_bf_trunc",
+                &format!("om_trunc_{i:03}"),
+                &format!("t{i}"),
+                from_ms + 1_000 + (i as i64) * 100,
+            )
+        })
+        .collect();
+    drv.set_space_history("oc_bf_trunc", trunc_msgs);
+    drv.fail_space_history(
+        "oc_bf_fail",
+        ChannelError::simple(
+            ChannelErrorCode::UpstreamUnavailable,
+            RetryDirective::Backoff,
+            ErrorScope::TargetSpace,
+        ),
+    );
+
+    let url = format!("/channels/connections/{}/backfill", h.con);
+
+    // 1. Offline connection -> 409 Conflict before RPC.
+    let valid_body = json!({
+        "space_ids": ["spc_bf_ok", "spc_bf_dm"],
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+    });
+    let (st, _) = api_call(&app, WS, ME, "POST", &url, Some(valid_body.clone())).await;
+    assert_eq!(st, 409, "offline connection must return 409 Conflict");
+
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // 2. Authorization checks: member, service principal, cross-workspace, other's personal con.
+    let (st, _) = api_call(&app, WS, OTHER, "POST", &url, Some(valid_body.clone())).await;
+    assert_eq!(st, 403, "workspace member must get 403");
+    let (st, _) = api_call(
+        &app,
+        WS,
+        "svc:worker",
+        "POST",
+        &url,
+        Some(valid_body.clone()),
+    )
+    .await;
+    assert_eq!(st, 403, "service principal must get 403");
+    let (st, _) = api_call(&app, WS2, ME, "POST", &url, Some(valid_body.clone())).await;
+    assert_eq!(st, 404, "cross-workspace owner must get 404");
+    let (st, _) = api_call(
+        &app,
+        WS,
+        ME,
+        "POST",
+        &format!("/channels/connections/{con_other_personal}/backfill"),
+        Some(json!({"space_ids": ["spc_bf_ok"], "from_ms": from_ms, "to_ms": to_ms})),
+    )
+    .await;
+    assert_eq!(st, 404, "another user's personal connection must get 404");
+
+    // 3. Structural validation checks (all fail before any list_history call).
+    let too_many: Vec<String> = (0..=BACKFILL_MAX_SPACES)
+        .map(|i| format!("spc_{i}"))
+        .collect();
+    let bad_payloads = [
+        json!({"space_ids": [], "from_ms": from_ms, "to_ms": to_ms}),
+        json!({"space_ids": too_many, "from_ms": from_ms, "to_ms": to_ms}),
+        json!({"space_ids": ["spc_bf_ok"], "from_ms": -1, "to_ms": to_ms}),
+        json!({"space_ids": ["spc_bf_ok"], "from_ms": to_ms, "to_ms": to_ms}),
+        json!({"space_ids": ["spc_bf_ok"], "from_ms": to_ms - BACKFILL_MAX_RANGE_MS - 1, "to_ms": to_ms}),
+        json!({"space_ids": ["spc_bf_ok"], "from_ms": from_ms, "to_ms": to_ms, "max_pages": 0}),
+        json!({"space_ids": ["spc_bf_ok"], "from_ms": from_ms, "to_ms": to_ms, "max_pages": BACKFILL_MAX_PAGES + 1}),
+        json!({"space_ids": ["spc_other_con"], "from_ms": from_ms, "to_ms": to_ms}),
+        json!({"space_ids": ["spc_does_not_exist"], "from_ms": from_ms, "to_ms": to_ms}),
+        json!({"space_ids": ["spc_bf_ok"], "from_ms": from_ms, "to_ms": to_ms, "unexpected": true}),
+    ];
+    for body in bad_payloads {
+        let (st, resp) = api_call(&app, WS, ME, "POST", &url, Some(body)).await;
+        assert!(
+            matches!(st, 400 | 404 | 422),
+            "expected 4xx on invalid request, got {st}: {resp}"
+        );
+    }
+    assert!(
+        drv.history_calls().is_empty(),
+        "rejected requests must never invoke list_history"
+    );
+
+    // 4. Historical backfill far in the past (> stale_ttl ago) must NOT suppress on-demand recent sync.
+    let hist_to = now - 2 * 60 * 60_000;
+    let hist_from = hist_to - 60_000;
+    let (st, _) = api_call(
+        &app,
+        WS,
+        ME,
+        "POST",
+        &url,
+        Some(json!({
+            "space_ids": ["spc_bf_ok"],
+            "from_ms": hist_from,
+            "to_ms": hist_to,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        matches!(
+            h.ch.sync_space_if_stale(&Viewer::bare(WS, ME), "spc_bf_ok")
+                .await,
+            SpaceSyncOutcome::Synced { .. }
+        ),
+        "historical manual backfill must not put recent window into cooldown"
+    );
+    h.ch.history_sync().invalidate(WS, "spc_bf_ok");
+    drv.set_space_history(
+        "oc_bf_ok",
+        vec![
+            make_remote_msg("oc_bf_ok", "om_bf_1", "bf ok 1", from_ms + 1_000),
+            make_remote_msg("oc_bf_ok", "om_bf_2", "bf ok 2", from_ms + 2_000),
+            make_remote_msg("oc_bf_ok", "om_bf_3", "bf ok 3", from_ms + 2_500),
+        ],
+    );
+
+    // 5. Recent backfill across mixed oc_ + 19-digit DM + truncated + failed spaces.
+    let _ = h.env.take_events();
+    let (st, body) = api_call(
+        &app,
+        WS,
+        ME,
+        "POST",
+        &url,
+        Some(json!({
+            "space_ids": ["spc_bf_ok", "spc_bf_dm", "spc_bf_trunc", "spc_bf_fail", "spc_bf_ok"],
+            "from_ms": from_ms,
+            "to_ms": to_ms,
+            "max_pages": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "manual backfill failed: {body}");
+    assert_eq!(body["total_spaces"], 4);
+    assert_eq!(body["succeeded_spaces"], 2);
+    assert_eq!(body["truncated_spaces"], 1);
+    assert_eq!(body["failed_spaces"], 1);
+    assert_eq!(body["recovered"], 102);
+    assert_eq!(body["duplicates"], 2);
+
+    // Recent manual backfill places succeeded `spc_bf_ok` / `spc_bf_dm` into cooldown,
+    // without marking an unreconciled narrow manual backfill (`spc_bf_dm`) as full-reconciled.
+    assert_eq!(
+        h.ch.sync_space_if_stale(&Viewer::bare(WS, ME), "spc_bf_ok")
+            .await,
+        SpaceSyncOutcome::Cooldown
+    );
+    assert_eq!(
+        h.ch.sync_space_if_stale(&Viewer::bare(WS, ME), "spc_bf_dm")
+            .await,
+        SpaceSyncOutcome::Cooldown
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_bf_dm"))
+            .unwrap(),
+        None
+    );
+
+    // Durable audit log written with incomplete_spaces trace (`audit_page` returns newest first).
+    let audit_entries: Vec<_> = h
+        .env
+        .store()
+        .audit_page(WS, ME, None, 50)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter(|e| e.action == "channel.backfill")
+        .collect();
+    assert_eq!(audit_entries.len(), 2);
+    let latest_audit = &audit_entries[0];
+    assert_eq!(latest_audit.actor, ME);
+    assert_eq!(latest_audit.target, h.con);
+    assert_eq!(latest_audit.detail["succeeded_spaces"], 2);
+    assert_eq!(latest_audit.detail["truncated_spaces"], 1);
+    assert_eq!(latest_audit.detail["failed_spaces"], 1);
+    assert_eq!(
+        latest_audit.detail["incomplete_spaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // ChannelsEvent::Space emitted for spaces that recovered messages.
+    let evs = h.env.take_events();
+    let space_ev_ids: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| match e {
+            BusEvent::Domain(steve_types::DomainEvent::Channels(ChannelsEvent::Space {
+                id,
+                ..
+            })) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(space_ev_ids.contains(&"spc_bf_ok"));
+    assert!(space_ev_ids.contains(&"spc_bf_dm"));
+    assert!(space_ev_ids.contains(&"spc_bf_trunc"));
+    assert!(!space_ev_ids.contains(&"spc_bf_fail"));
+    assert_eq!(h.thread.said_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_messages() {
+    use steve_channel_api::{InboundEnvelope, InboundEvent};
+    use steve_channels::inbound_v2::{self, InboundV2Outcome};
+
+    let h = setup();
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let bound = h.ch.drivers().get(&h.con).expect("bound driver");
+    let viewer = Viewer::bare(WS, ME);
+    let now = h.env.clock.now();
+
+    let ingest_live = |msg: MessageCreatedEvent| {
+        let ch = h.ch.clone();
+        let b = bound.clone();
+        async move {
+            let msg_ext = msg
+                .locator
+                .platform_id
+                .as_ref()
+                .expect("platform id")
+                .as_str()
+                .to_owned();
+            let env = InboundEnvelope {
+                event_id: EventId::new(format!("live:{msg_ext}")),
+                cursor: None,
+                occurred_at: msg.created_at,
+                time_precision_ms: 1000,
+                received_at: msg.created_at,
+                payload: InboundEvent::MessageCreated(msg),
+            };
+            let out = inbound_v2::handle_envelope(&ch, WS, &b, env).await.unwrap();
+            assert!(
+                matches!(
+                    out,
+                    InboundV2Outcome::StoredMessage {
+                        duplicate: false,
+                        ..
+                    }
+                ),
+                "unexpected live ingest outcome: {out:?}"
+            );
+        }
+    };
+
+    // Subcase A: unreconciled oc_ group with local messages < T0 AND 55 live messages > T2
+    // (page 1 in Desc order is 100% duplicates, and spaces.last_message = now - 30s), while
+    // [T0..T2] has 30 missing messages locally.
+    let oc_ext = "oc_gap_prod_01";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_gap_oc",
+        "group",
+        oc_ext,
+        "Gap Prod Group",
+        None,
+    );
+    let mut oc_remote = Vec::new();
+    for i in 0..5usize {
+        let msg = make_remote_msg(
+            oc_ext,
+            &format!("om_pre_{i:02}"),
+            &format!("before T0 #{i}"),
+            now - 3 * 60 * 60_000 + (i as i64) * 60_000,
+        );
+        oc_remote.push(msg.clone());
+        ingest_live(msg).await;
+    }
+    for i in 0..30usize {
+        oc_remote.push(make_remote_msg(
+            oc_ext,
+            &format!("om_gap_{i:02}"),
+            &format!("hole T0..T2 #{i}"),
+            now - 2 * 60 * 60_000 + (i as i64) * 2 * 60_000,
+        ));
+    }
+    for i in 0..55usize {
+        let ts = now - 5 * 60_000 + (i as i64) * 5_000;
+        let msg = make_remote_msg(
+            oc_ext,
+            &format!("om_live_{i:02}"),
+            &format!("after T2 #{i}"),
+            ts,
+        );
+        oc_remote.push(msg.clone());
+        ingest_live(msg).await;
+    }
+    drv.set_space_history(oc_ext, oc_remote.clone());
+
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_gap_oc"), 60);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| {
+                Ok::<_, StoreError>((
+                    channel_positions::space_reconciled_at(r, &h.con, "spc_gap_oc")?,
+                    steve_store::channel_spaces::rows::get_in_workspace(r, WS, "spc_gap_oc")?
+                        .and_then(|s| s.last_message),
+                ))
+            })
+            .unwrap(),
+        (None, Some(now))
+    );
+
+    let non_history_before = count_non_history_messages_in_space(h.env.store(), "spc_gap_oc");
+    assert_eq!(non_history_before, 55);
+    let said_before = h.thread.said_count();
+    let core_before = h.core.calls().len();
+    let out_oc = h.ch.sync_space_if_stale(&viewer, "spc_gap_oc").await;
+    assert_eq!(
+        out_oc,
+        SpaceSyncOutcome::Synced {
+            recovered: 30,
+            duplicates: 60,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    let oc_calls = drv.history_calls_for(oc_ext);
+    assert_eq!(
+        oc_calls.len(),
+        2,
+        "must walk backwards past duplicate page 1"
+    );
+    assert!(oc_calls.iter().all(|c| c.2 == HistoryOrder::Desc));
+    let oc_msgs = all_messages_in_space(h.env.store(), "spc_gap_oc");
+    assert_eq!(oc_msgs.len(), 90);
+    let recovered_gap_msgs: Vec<_> = oc_msgs
+        .iter()
+        .filter(|m| {
+            m.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("hole T0..T2 #"))
+        })
+        .collect();
+    assert_eq!(recovered_gap_msgs.len(), 30);
+    assert!(recovered_gap_msgs.iter().all(|m| m.history.is_some()));
+    assert_eq!(
+        count_non_history_messages_in_space(h.env.store(), "spc_gap_oc"),
+        non_history_before
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::channel_spaces::rows::get_in_workspace(r, WS, "spc_gap_oc"))
+            .unwrap()
+            .and_then(|s| s.last_message),
+        Some(now),
+        "last_message must not regress to recovered gap timestamps"
+    );
+    assert_eq!(h.thread.said_count(), said_before);
+    assert_eq!(h.core.calls().len(), core_before);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_gap_oc"))
+            .unwrap(),
+        Some(now)
+    );
+
+    // Clearing in-memory tracker (simulated restart) within STALE_TTL keeps Fresh via SQLite marker.
+    h.ch.history_sync().invalidate(WS, "spc_gap_oc");
+    let t_dm = h.env.clock.advance(60_000);
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_gap_oc").await,
+        SpaceSyncOutcome::Fresh
+    );
+    assert_eq!(drv.history_calls_for(oc_ext).len(), 2);
+
+    // Subcase B: unreconciled 19-digit numeric DM with local < T0 + fresh live > T2 (now + 45s).
+    let dm_ext = "7366666666666666001";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_gap_dm",
+        "dm",
+        dm_ext,
+        "Gap Prod DM",
+        None,
+    );
+    let mut dm_remote = Vec::new();
+    for i in 0..2usize {
+        let msg = make_remote_msg(
+            dm_ext,
+            &format!("om_dm_pre_{i}"),
+            &format!("dm pre #{i}"),
+            now - 3 * 60 * 60_000 + (i as i64) * 60_000,
+        );
+        dm_remote.push(msg.clone());
+        ingest_live(msg).await;
+    }
+    for i in 0..5usize {
+        dm_remote.push(make_remote_msg(
+            dm_ext,
+            &format!("om_dm_gap_{i}"),
+            &format!("dm gap #{i}"),
+            now - 60 * 60_000 + (i as i64) * 60_000,
+        ));
+    }
+    let dm_live = make_remote_msg(dm_ext, "om_dm_live_0", "dm live after T2", t_dm - 15_000);
+    dm_remote.push(dm_live.clone());
+    ingest_live(dm_live).await;
+    drv.set_space_history(dm_ext, dm_remote);
+
+    let non_history_dm_before = count_non_history_messages_in_space(h.env.store(), "spc_gap_dm");
+    assert_eq!(non_history_dm_before, 1);
+    let said_dm_before = h.thread.said_count();
+    let core_dm_before = h.core.calls().len();
+    let out_dm = h.ch.sync_space_if_stale(&viewer, "spc_gap_dm").await;
+    assert_eq!(
+        out_dm,
+        SpaceSyncOutcome::Synced {
+            recovered: 5,
+            duplicates: 3,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    let dm_msgs = all_messages_in_space(h.env.store(), "spc_gap_dm");
+    assert_eq!(dm_msgs.len(), 8);
+    assert_eq!(
+        dm_msgs
+            .iter()
+            .filter(
+                |m| m.text.as_deref().is_some_and(|t| t.starts_with("dm gap #"))
+                    && m.history.is_some()
+            )
+            .count(),
+        5
+    );
+    assert_eq!(
+        count_non_history_messages_in_space(h.env.store(), "spc_gap_dm"),
+        non_history_dm_before
+    );
+    assert_eq!(h.thread.said_count(), said_dm_before);
+    assert_eq!(h.core.calls().len(), core_dm_before);
+
+    // Subcase C: already-reconciled space (`r_prev = now`) suffers a silent hole in `(r_prev, T2)`
+    // followed by 5 post-T2 live messages. Walking Desc with a multi-page lookback window skips
+    // past the > r_prev live duplicates, recovers the 10 missed messages, then stops on the first
+    // local overlap <= r_prev (Page 1 of 3) without fetching older pages.
+    let t_later = h.env.clock.advance(9 * 60_000);
+    assert_eq!(t_later, now + 10 * 60_000);
+    for i in 0..10usize {
+        oc_remote.push(make_remote_msg(
+            oc_ext,
+            &format!("om_gap2_{i:02}"),
+            &format!("second hole #{i}"),
+            now + 60_000 + (i as i64) * 20_000,
+        ));
+    }
+    for i in 0..5usize {
+        let msg = make_remote_msg(
+            oc_ext,
+            &format!("om_live2_{i:02}"),
+            &format!("live after second hole #{i}"),
+            t_later - 30_000 + (i as i64) * 5_000,
+        );
+        oc_remote.push(msg.clone());
+        ingest_live(msg).await;
+    }
+    drv.set_space_history(oc_ext, oc_remote);
+
+    let cfg = SpaceHistorySyncConfig {
+        overlap_ms: 4 * 60 * 60_000,
+        ..SpaceHistorySyncConfig::default()
+    };
+    let out_overlap =
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_gap_oc", cfg)
+            .await;
+    assert_eq!(
+        out_overlap,
+        SpaceSyncOutcome::Synced {
+            recovered: 10,
+            duplicates: 40,
+            status: SpaceBackfillStatus::Ok,
+        }
+    );
+    let oc_calls_after = drv.history_calls_for(oc_ext);
+    assert_eq!(
+        oc_calls_after.len(),
+        3,
+        "must issue 1 Desc page and stop early on <= r_prev overlap: {oc_calls_after:?}"
+    );
+    assert_eq!(oc_calls_after[2].2, HistoryOrder::Desc);
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_gap_oc"), 105);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_gap_oc"))
+            .unwrap(),
+        Some(t_later)
+    );
+}

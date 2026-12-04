@@ -139,6 +139,8 @@ struct Inner {
     live_turns: Arc<crate::live_turn::LiveTurnBridge>,
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     thread_appends: Arc<crate::thread_append::ThreadAppendCoordinator>,
+    /// Single-flight on-demand history sync tracker keyed by `(workspace_id, space_id)`.
+    history_sync: crate::history_sync::SpaceHistorySyncTracker,
     /// Wake handle for the durable proactive notification outbox worker.
     proactive_wake: Arc<tokio::sync::Notify>,
     /// Where replies' knowledge is searched (the Hub sets the workspace's store; SQLite until then).
@@ -327,6 +329,7 @@ impl ChannelsBuilder {
             drivers,
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
+            history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
             knowledge: std::sync::OnceLock::new(),
         }))
@@ -379,6 +382,40 @@ impl Channels {
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     pub fn thread_appends(&self) -> &Arc<crate::thread_append::ThreadAppendCoordinator> {
         &self.0.thread_appends
+    }
+
+    /// Single-flight on-demand history sync coordinator.
+    pub fn history_sync(&self) -> &crate::history_sync::SpaceHistorySyncTracker {
+        &self.0.history_sync
+    }
+
+    pub(crate) fn closed_token(&self) -> tokio_util::sync::CancellationToken {
+        self.0.closed.clone()
+    }
+
+    /// Synchronizes one visible space from its live `channel.v2` driver when local history is
+    /// missing or stale past [`crate::history_sync::SPACE_HISTORY_STALE_TTL`].
+    pub async fn sync_space_if_stale(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+    ) -> crate::history_sync::SpaceSyncOutcome {
+        self.sync_space_if_stale_with_config(
+            viewer,
+            space_id,
+            crate::history_sync::SpaceHistorySyncConfig::default(),
+        )
+        .await
+    }
+
+    /// Variant of [`Self::sync_space_if_stale`] with caller-supplied configuration bounds.
+    pub async fn sync_space_if_stale_with_config(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        cfg: crate::history_sync::SpaceHistorySyncConfig,
+    ) -> crate::history_sync::SpaceSyncOutcome {
+        crate::history_sync::sync_space_if_stale_with_config(self, viewer, space_id, cfg).await
     }
 
     /// Wakes the durable proactive notification outbox worker immediately after admission.

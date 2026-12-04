@@ -9,17 +9,16 @@
 //!   [`steve_store::connections::v2::save_state`]; an [`AccountModeConflict`] fails closed
 //!   immediately without subscribing or registering the driver.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use steve_channel_api::{
     AccountMode, AckBatchReq, AuthState, CapabilityKey, ChannelDriver, ChannelError,
-    ChannelErrorCode, ChannelHello, ConfigureCapabilitiesReq, DepartmentRef, EventId, GapScope,
-    HistoryOrder, HistoryReq, IdentityKeyKind, InboundEnvelope, InboundEvent, MAX_DEPT_CHAIN_DEPTH,
-    MAX_DIRECT_REPORTS_SEED, MAX_REPORTING_CHAIN_HOPS, OrgMemberProfile, OrgPersonRecord,
-    RemoteSpaceId, StreamGapEvent, SubscribeFrom, SubscribeReq, SyncCursor, TenantInfo, TenantKind,
-    TimestampMs,
+    ChannelErrorCode, ChannelHello, ConfigureCapabilitiesReq, DepartmentRef, GapScope,
+    IdentityKeyKind, MAX_DEPT_CHAIN_DEPTH, MAX_DIRECT_REPORTS_SEED, MAX_REPORTING_CHAIN_HOPS,
+    OrgMemberProfile, OrgPersonRecord, RemoteSpaceId, StreamGapEvent, SubscribeFrom, SubscribeReq,
+    SyncCursor, TenantInfo, TenantKind, TimestampMs,
 };
 use steve_modules::accounts::{
     AvatarAsset, CHANNEL_TENANT_SYSTEM, Enrichment, ExtraHandle, TenantHint, enrich,
@@ -46,8 +45,6 @@ pub const V2_DIRECTORY_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 const HTTP_SERVER_ERROR_MIN: u16 = 500;
 /// HTTP status for rate limiting, treated as transient/recoverable for inbound delivery.
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
-/// Timestamp precision (1 second) assigned to synthetic envelopes recovered via history backfill.
-const BACKFILL_TIME_PRECISION_MS: u32 = 1000;
 
 static LAST_DIRECTORY_SYNC: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -167,11 +164,38 @@ pub const V2_GAP_BACKFILL_PAGE_LIMIT: u32 = 50;
 /// Maximum `list_history` pages fetched per space per `StreamGap` event.
 pub const V2_GAP_BACKFILL_MAX_PAGES: usize = 5;
 
-/// Maximum spaces backfilled for a single `GapScope::All` stream gap event.
-pub const V2_GAP_BACKFILL_MAX_SPACES: usize = 20;
+/// Maximum spaces backfilled for a single `GapScope::All` stream gap or `cursor_reset` event.
+/// Sized at 500 so personal accounts with 200–300+ active groups/DMs are all covered rather than
+/// truncating past the 20th most recent space.
+pub const V2_GAP_BACKFILL_MAX_SPACES: usize = 500;
 
-/// Default lookback window used when `subscribe(Resume)` fails with `CursorUnknown`/`CursorTooOld`.
-pub const V2_CURSOR_RESET_LOOKBACK_MS: i64 = 15 * 60_000;
+/// Fallback lookback window used when `subscribe(Resume)` fails with `CursorUnknown`/`CursorTooOld`
+/// and no prior `chan_cursors.updated` baseline exists (15 minutes).
+pub const V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS: i64 = 15 * 60_000;
+
+/// Safety overlap subtracted from `chan_cursors.updated` on `cursor_reset` backfill (60 seconds)
+/// to absorb clock skew and event-delivery boundaries.
+pub const V2_CURSOR_RESET_OVERLAP_MS: i64 = 60_000;
+
+/// Hard upper bound on `cursor_reset` lookback depth (24 hours) so long-dormant connections
+/// bound reconnect backfill work while relying on on-demand space sync for older openings.
+pub const V2_CURSOR_RESET_MAX_LOOKBACK_MS: i64 = 24 * 60 * 60_000;
+
+/// Computes the inclusive start timestamp (`from_ms`) for `cursor_reset` gap backfill from the
+/// persisted cursor's previous `updated` timestamp, bounded by [`V2_CURSOR_RESET_MAX_LOOKBACK_MS`].
+pub fn compute_cursor_reset_from_ms(last_cursor_updated_ms: Option<i64>, now_ms: i64) -> i64 {
+    let floor = now_ms
+        .saturating_sub(V2_CURSOR_RESET_MAX_LOOKBACK_MS)
+        .max(0);
+    match last_cursor_updated_ms {
+        Some(ts) if ts > 0 && ts <= now_ms => {
+            ts.saturating_sub(V2_CURSOR_RESET_OVERLAP_MS).max(floor)
+        }
+        _ => now_ms
+            .saturating_sub(V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS)
+            .max(floor),
+    }
+}
 
 /// Tunable bounds for [`run_v2_session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -987,17 +1011,23 @@ async fn run_subscription_loop(
 
         let saved_cursor = ch
             .store()
-            .read(|r| channel_positions::external_token(r, connection_id, V2_CURSOR_CONTAINER))?;
+            .read(|r| channel_positions::external_cursor(r, connection_id, V2_CURSOR_CONTAINER))?;
+        let resume_token = saved_cursor
+            .as_ref()
+            .and_then(|c| c.token.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
         let req = SubscribeReq {
-            from: match saved_cursor {
-                Some(ref raw) if !raw.trim().is_empty() => SubscribeFrom::Resume {
-                    cursor: SyncCursor::new(raw.clone()),
+            from: match resume_token {
+                Some(ref tok) => SubscribeFrom::Resume {
+                    cursor: SyncCursor::new(tok.clone()),
                 },
-                _ => SubscribeFrom::Now,
+                None => SubscribeFrom::Now,
             },
         };
 
-        let mut cursor_reset = false;
+        let mut backfill_baseline: Option<i64> = None;
         let sub_res = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             res = tokio::time::timeout(cfg.call_timeout, bound.driver().subscribe(req)) => res,
@@ -1006,6 +1036,26 @@ async fn run_subscription_loop(
         let (sub, mut rx) = match sub_res {
             Ok(Ok(pair)) => {
                 backoff = cfg.reconnect_base;
+                if resume_token.is_none() {
+                    match saved_cursor {
+                        None => {
+                            let now = ch.now();
+                            let _ = ch.store().write(|w| {
+                                channel_positions::save_external_baseline(
+                                    w,
+                                    ws,
+                                    connection_id,
+                                    V2_CURSOR_CONTAINER,
+                                    now,
+                                )
+                            });
+                        }
+                        Some(ref cur) if cur.updated > 0 && ch.now() > cur.updated => {
+                            backfill_baseline = Some(cur.updated);
+                        }
+                        Some(_) => {}
+                    }
+                }
                 pair
             }
             Ok(Err(err))
@@ -1019,21 +1069,26 @@ async fn run_subscription_loop(
                     "reason" => "cursor_reset",
                 )
                 .increment(1);
-                // S6: Invalidate membership verification and clear the expired cursor immediately
-                // so a subsequent disconnect/restart does not keep looping on the same stale token.
+                // S6: Invalidate membership verification and clear the expired token (via CAS) while
+                // preserving `chan_cursors.updated` so interrupted retries still know when live
+                // streaming last succeeded.
                 clear_connection_membership_verified(ch, connection_id);
-                let now = ch.now();
-                let _ = ch.store().write(|w| {
-                    channel_positions::save_external_token(
-                        w,
-                        ws,
-                        connection_id,
-                        V2_CURSOR_CONTAINER,
-                        "",
-                        now,
-                    )
-                });
-                cursor_reset = true;
+                let prior_updated = saved_cursor.as_ref().map(|c| c.updated).unwrap_or(0);
+                if let Some(ref stale) = resume_token
+                    && let Ok(false) = ch.store().write(|w| {
+                        channel_positions::clear_external_token_preserving_updated(
+                            w,
+                            connection_id,
+                            V2_CURSOR_CONTAINER,
+                            stale,
+                        )
+                    })
+                {
+                    tracing::debug!(
+                        connection = connection_id,
+                        "channel.v2 cursor clear CAS skipped because cursor row changed concurrently"
+                    );
+                }
                 let fallback_res = tokio::select! {
                     _ = cancel.cancelled() => return Ok(()),
                     res = tokio::time::timeout(
@@ -1046,6 +1101,7 @@ async fn run_subscription_loop(
                 match fallback_res {
                     Ok(Ok(pair)) => {
                         backoff = cfg.reconnect_base;
+                        backfill_baseline = Some(prior_updated);
                         pair
                     }
                     Ok(Err(e)) => {
@@ -1109,15 +1165,40 @@ async fn run_subscription_loop(
             }
         };
 
-        if cursor_reset {
+        if let Some(baseline_ts) = backfill_baseline {
             let now = ch.now();
+            let prior = (baseline_ts > 0).then_some(baseline_ts);
+            let from_ms = compute_cursor_reset_from_ms(prior, now);
+            metrics::histogram!("steve_channel_v2_cursor_reset_lookback_seconds")
+                .record(now.saturating_sub(from_ms) as f64 / 1000.0);
             let gap = StreamGapEvent {
                 reason: steve_channel_api::StreamGapReason::CursorExpired,
                 affected_spaces: GapScope::All,
-                from_ms: TimestampMs::new(now.saturating_sub(V2_CURSOR_RESET_LOOKBACK_MS)),
+                from_ms: TimestampMs::new(from_ms),
                 to_ms: TimestampMs::new(now),
             };
-            let _ = backfill_gap_cancellable(ch, ws, connection_id, bound, &gap, cfg, cancel).await;
+            let _ = backfill_gap_with_source(
+                ch,
+                ws,
+                connection_id,
+                bound,
+                &gap,
+                cfg,
+                cancel,
+                "cursor_reset",
+            )
+            .await;
+            if !cancel.is_cancelled() && baseline_ts > 0 && now > baseline_ts {
+                let _ = ch.store().write(|w| {
+                    channel_positions::advance_external_baseline(
+                        w,
+                        connection_id,
+                        V2_CURSOR_CONTAINER,
+                        baseline_ts,
+                        now,
+                    )
+                });
+            }
         }
 
         let mut stream_reason = "stream_closed";
@@ -1298,6 +1379,20 @@ pub async fn backfill_gap_cancellable(
     cfg: V2SessionConfig,
     cancel: &CancellationToken,
 ) -> usize {
+    backfill_gap_with_source(ch, ws, connection_id, bound, gap, cfg, cancel, "stream_gap").await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn backfill_gap_with_source(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    bound: &BoundDriver,
+    gap: &StreamGapEvent,
+    cfg: V2SessionConfig,
+    cancel: &CancellationToken,
+    source: &'static str,
+) -> usize {
     if cancel.is_cancelled() {
         return 0;
     }
@@ -1320,101 +1415,52 @@ pub async fn backfill_gap_cancellable(
     };
 
     let mut total_recovered = 0usize;
-    for space_id in target_spaces {
+    let mut failed_spaces = 0usize;
+    let mut truncated_spaces = 0usize;
+    for space_id in &target_spaces {
         if cancel.is_cancelled() {
             break;
         }
-        let mut page_token: Option<String> = None;
-        let mut seen_tokens: HashSet<String> = HashSet::new();
-        for page_idx in 0..cfg.gap_max_pages {
-            if cancel.is_cancelled() {
-                break;
+        let outcome = crate::history_sync::backfill_single_space(
+            ch,
+            ws,
+            connection_id,
+            bound,
+            space_id,
+            gap.from_ms.as_i64(),
+            gap.to_ms.as_i64(),
+            steve_channel_api::HistoryOrder::Asc,
+            None,
+            cfg.gap_page_limit,
+            cfg.gap_max_pages,
+            cfg.call_timeout,
+            cancel,
+            source,
+        )
+        .await;
+        total_recovered = total_recovered.saturating_add(outcome.recovered);
+        match outcome.status {
+            crate::history_sync::SpaceBackfillStatus::Ok => {}
+            crate::history_sync::SpaceBackfillStatus::Truncated => {
+                truncated_spaces = truncated_spaces.saturating_add(1);
             }
-            let req = HistoryReq {
-                space_id: space_id.clone(),
-                from_ms: gap.from_ms,
-                to_ms: gap.to_ms,
-                limit: cfg.gap_page_limit,
-                order: HistoryOrder::Asc,
-                page_token: page_token.clone(),
-            };
-            let page_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = tokio::time::timeout(cfg.call_timeout, bound.driver().list_history(req)) => res,
-            };
-            let page = match page_res {
-                Ok(Ok(p)) => p,
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        connection = connection_id,
-                        space = %space_id,
-                        page = page_idx,
-                        "channel.v2 gap backfill list_history failed: {err}"
-                    );
-                    break;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        connection = connection_id,
-                        space = %space_id,
-                        page = page_idx,
-                        "channel.v2 gap backfill list_history timed out"
-                    );
-                    break;
-                }
-            };
-
-            let received_at = TimestampMs::new(ch.now());
-            for (idx, mut msg) in page.messages.into_iter().enumerate() {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                msg.is_backfill = true;
-                let occurred_at = msg.created_at;
-                let eid = msg
-                    .locator
-                    .platform_id
-                    .as_ref()
-                    .map(|p| format!("gap:{}:{}", space_id.as_str(), p.as_str()))
-                    .or_else(|| {
-                        msg.locator
-                            .source_id
-                            .as_ref()
-                            .map(|s| format!("gap:{}:{}", space_id.as_str(), s.as_str()))
-                    })
-                    .unwrap_or_else(|| format!("gap:{}:{page_idx}:{idx}", space_id.as_str()));
-                let env = InboundEnvelope {
-                    event_id: EventId::new(eid),
-                    cursor: None,
-                    occurred_at,
-                    time_precision_ms: BACKFILL_TIME_PRECISION_MS,
-                    received_at,
-                    payload: InboundEvent::MessageCreated(msg),
-                };
-                if let Ok(InboundV2Outcome::StoredMessage {
-                    duplicate: false, ..
-                }) = inbound_v2::handle_envelope(ch, ws, bound, env).await
-                {
-                    total_recovered += 1;
-                }
-            }
-
-            match page.next_page_token {
-                Some(tok) if !tok.trim().is_empty() => {
-                    if !seen_tokens.insert(tok.clone()) {
-                        tracing::warn!(
-                            connection = connection_id,
-                            space = %space_id,
-                            page = page_idx,
-                            "channel.v2 gap backfill stopped on duplicate next_page_token"
-                        );
-                        break;
-                    }
-                    page_token = Some(tok);
-                }
-                _ => break,
+            crate::history_sync::SpaceBackfillStatus::Failed
+            | crate::history_sync::SpaceBackfillStatus::Cancelled => {
+                failed_spaces = failed_spaces.saturating_add(1);
             }
         }
+    }
+
+    if failed_spaces > 0 || truncated_spaces > 0 {
+        tracing::warn!(
+            connection = connection_id,
+            source,
+            spaces = target_spaces.len(),
+            recovered = total_recovered,
+            failed = failed_spaces,
+            truncated = truncated_spaces,
+            "channel.v2 gap backfill finished with incomplete spaces"
+        );
     }
 
     if total_recovered > 0 {
