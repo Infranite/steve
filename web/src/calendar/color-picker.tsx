@@ -29,7 +29,7 @@ export function CalendarColorPicker({
   const [open, setOpen] = useState(false)
   const active = color.toLowerCase()
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open && !disabled} onOpenChange={(next) => { if (!disabled) setOpen(next) }}>
       <PopoverTrigger
         render={
           <button

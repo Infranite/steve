@@ -60,12 +60,13 @@ function events() {
   xs.push(ev(21, 10, 0, 12, 0, "羽毛球", { cal: "cal_home" }))
   return xs
 }
+const PAUSED_AT = at(18, 9, 52)
 const detail = (e) => ({ ...e, attendees: e.id === "ev_yf" ? [
   { party_id: "p_me", email: "morgan@example.com", name: "Morgan", ext_ref: null, rsvp: "accepted", organizer: true, optional: false, is_self: true },
   { party_id: "p_zhou", email: "zhou@partner.example", name: "周可", ext_ref: null, rsvp: "accepted", organizer: false, optional: false, is_self: false },
   { party_id: null, email: "xu@partner.example", name: "许岚", ext_ref: null, rsvp: "tentative", organizer: false, optional: false, is_self: false },
   { party_id: "p_lin", email: null, name: "林舟", ext_ref: null, rsvp: "needs_action", organizer: false, optional: true, is_self: false },
-] : [], excerpt: e.id === "ev_yf" ? "议程：\n1. Q3 收入口径\n2. 下一轮时间表" : undefined, as_of: local(NOW - 2 * 60_000) })
+] : [], excerpt: e.id === "ev_yf" ? "议程：\n1. Q3 收入口径\n2. 下一轮时间表" : undefined, as_of: local(e.id.startsWith("ev_p_") ? PAUSED_AT : NOW - 2 * 60_000) })
 
 let n = 0
 const todo = (text, extra = {}) => ({ id: "td_" + ++n, text, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null, source: "you", writer: "reader", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra })
@@ -77,9 +78,107 @@ const todos = () => { n = 0; return [
 ] }
 
 const errors = []
-/* mode: "full" (the fixture above), "none" (no source yet), "fail" (calendar API returns 404) */
+function paused19Sources() {
+  const cals = [
+    cal("cal_p_work", "工作 · 平台组", { connection_id: "con_plugin_cal", synced_at: PAUSED_AT }),
+    cal("cal_p_home", "个人日程", { connection_id: "con_plugin_cal", synced_at: PAUSED_AT }),
+  ]
+  for (let i = 1; i <= 15; i++) {
+    cals.push(
+      cal(`cal_p_sub_${i}`, `共享日历 ${i}`, {
+        connection_id: "con_plugin_cal",
+        color: i % 2 === 0 ? "#8b5cf6" : "#10b981",
+        kind: "subscribed",
+        role: "reader",
+        party_id: null,
+        party_name: null,
+        party_set: false,
+        mine: false,
+        scope: "subscribed",
+        detail: "full",
+        synced_at: PAUSED_AT,
+      }),
+    )
+  }
+  cals.push(
+    cal("cal_p_chen", "陈默 · 工作", {
+      connection_id: "con_plugin_cal",
+      party_id: "p_chen",
+      party_name: "陈默",
+      mine: false,
+      scope: "person",
+      detail: "busy",
+      role: "free_busy",
+      synced_at: PAUSED_AT,
+    }),
+    cal("cal_p_unassigned", "未关联忙闲日历", {
+      connection_id: "con_plugin_cal",
+      party_id: null,
+      party_name: null,
+      party_set: false,
+      mine: false,
+      scope: "unassigned",
+      detail: "busy",
+      role: "free_busy",
+      synced_at: PAUSED_AT,
+    }),
+  )
+  return [
+    {
+      connection_id: "con_plugin_cal",
+      adapter: "ext_ws",
+      status: "paused",
+      read_only: true,
+      last_synced_at: PAUSED_AT,
+      features: ["instances", "ical_uid"],
+      ics: null,
+      calendars: cals,
+    },
+  ]
+}
+function paused19Events() {
+  const xs = []
+  const meta = {
+    cal_p_work: { name: "工作 · 平台组", scope: "mine", color: null },
+    cal_p_home: { name: "个人日程", scope: "mine", color: null },
+    cal_p_sub_1: { name: "共享日历 1", scope: "subscribed", color: "#10b981" },
+    cal_p_sub_2: { name: "共享日历 2", scope: "subscribed", color: "#8b5cf6" },
+  }
+  for (let i = 0; i < 24; i++) {
+    const day = 18 + (i % 5)
+    const hour = 9 + Math.floor(i / 5) * 2
+    const cid = i % 4 === 0 ? "cal_p_work" : i % 4 === 1 ? "cal_p_home" : i % 4 === 2 ? "cal_p_sub_1" : "cal_p_sub_2"
+    const s = at(day, hour, 0), e = at(day, hour + 1, 0)
+    xs.push({
+      id: `ev_p_${i}`,
+      meeting_id: null,
+      calendar: { id: cid, ...meta[cid] },
+      title: `暂停缓存日程 ${i + 1}`,
+      all_day: false,
+      start_ms: s,
+      end_ms: e,
+      start: local(s),
+      end: local(e),
+      status: "confirmed",
+      busy_only: false,
+      version: 1,
+    })
+  }
+  return xs
+}
+
+/* mode: "full" (the fixture above), "none" (no source yet), "fail" (calendar API returns 404),
+ * "paused19" (one paused IM+calendar connection with 19 calendars & 24 events),
+ * "partialPaused" (one active ICS connection + one paused 19-calendar connection) */
 async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ, rangeTz = TZ, extraEvents = [], holdEventsFor = null, failEventsFor = null, delayDetailFor = null } = {}) {
-  const m = { calls: [], sources: sources(), events: [...events(), ...extraEvents], todos: todos() }
+  const isPaused19 = mode === "paused19"
+  const partialPaused = () => paused19Sources().map((s) => ({
+    ...s,
+    calendars: s.calendars.map((c) => (c.id === "cal_p_work" ? { ...c, sync_state: "error", sync_error: "stale before pause" } : c)),
+  }))
+  const initSources = isPaused19 ? paused19Sources() : mode === "partialPaused" ? [sources()[0], ...partialPaused()] : sources()
+  const initEvents = isPaused19 ? paused19Events() : mode === "partialPaused" ? [...events(), ...paused19Events()] : [...events(), ...extraEvents]
+  const m = { calls: [], sources: initSources, events: initEvents, todos: todos() }
   let markEventsRequested = () => {}
   let releaseEvents = () => {}
   let eventsRequested = Promise.resolve()
@@ -108,13 +207,18 @@ async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang 
       if (mode === "fail") return json({}, 404)
       if (path === "/api/calendar/sources") return json(mode === "none" ? [] : m.sources)
       const sync = /^\/api\/calendar\/sources\/([^/]+)\/sync$/.exec(path)
-      if (sync) return json(m.sources.find((s) => s.connection_id === sync[1]))
+      if (sync) {
+        const hit = m.sources.find((s) => s.connection_id === sync[1])
+        if (hit && (hit.status === "paused" || hit.read_only)) return json({ error: "connection paused", reason: "calendar.paused" }, 409)
+        return json(hit)
+      }
       const editCal = /^\/api\/calendar\/calendars\/([^/]+)$/.exec(path)
       if (editCal && method === "PATCH") {
         const cid = decodeURIComponent(editCal[1])
         for (const s of m.sources) {
           const hit = s.calendars.find((c) => c.id === cid)
           if (hit) {
+            if (s.status === "paused" || s.read_only) return json({ error: "connection paused", reason: "calendar.paused" }, 409)
             if ("color" in (body ?? {})) {
               hit.color = body.color
               hit.color_set = body.color != null
@@ -496,6 +600,77 @@ try {
     await page.goto(base + "/#/calendar?view=day")
     await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-sum-head]').waitFor()
     assert.equal(await page.locator("[data-cal-sum-head]").innerText(), "7 meetings, 1 conflict, 1 invitation to answer, 1 todo due, 1 overdue.")
+    await page.close()
+  }
+
+  /* Paused 19-calendar connection: keeps calendars & events visible read-only with paused banner + last sync time, skips /sync */
+  {
+    const { page, m } = await open({ theme: "light", width: 1280, hash: "/#/calendar?view=week", mode: "paused19" })
+    await page.locator('[data-cal-view="week"][data-cal-ready="true"] [data-cal-grid="7"]').waitFor()
+    assert.equal(await page.locator('[data-calendar="connected"]').count(), 1)
+    assert.equal(await page.locator("[data-calendar-prompt]").count(), 0)
+    const banner = page.locator("[data-cal-paused-banner]")
+    await banner.waitFor()
+    assert.equal(await banner.getAttribute("data-cal-paused-scope"), "all")
+    assert.match(await banner.innerText(), /已暂停/)
+    assert.match(await banner.innerText(), /09:52/)
+    assert.equal(await page.locator("[data-cal-paused-action]").getAttribute("href"), "#/integrations/connections/con_plugin_cal?focus=calendar")
+    assert.equal(await page.locator("[data-cal-fresh-paused]").innerText(), "已暂停 · 只读")
+    assert.equal(await page.locator("[data-cal-source]").count(), 19)
+    assert.equal(await page.locator('[data-cal-source][data-cal-source-paused="true"][data-cal-source-readonly="true"]').count(), 19)
+    assert.equal(await page.locator('[data-cal-source-state="paused"]').count(), 19)
+    assert.ok((await page.locator("[data-cal-event]").count()) > 0, "current-week events remain visible while paused")
+    assert.equal(await page.locator("[data-cal-color-trigger]").count(), 0, "color picker hidden when paused")
+    assert.equal(m.calls.filter((c) => c.method === "POST" && c.path.includes("/sync")).length, 0, "opening paused calendar must not call /sync")
+    /* local show/hide checkbox continues to filter cached events cleanly without backend requests */
+    const workCount = await page.locator('[data-cal-event]').filter({ hasText: "暂停缓存日程 1" }).count()
+    assert.ok(workCount > 0)
+    await page.locator('[data-cal-source-toggle="cal_p_work"]').click()
+    await page.waitForFunction(() => ![...document.querySelectorAll('[data-cal-event]')].some((el) => el.dataset.calEvent === "ev_p_0"))
+    await page.locator('[data-cal-source-toggle="cal_p_work"]').click()
+    await page.locator('[data-cal-event="ev_p_0"]').waitFor()
+    assert.equal(m.calls.filter((c) => c.method === "PATCH").length, 0)
+    await shot(page, "calendar-paused-19-week-1280-light")
+    await page.locator('[data-seg="day"]').click()
+    await page.locator('[data-cal-view="day"][data-cal-ready="true"] [data-cal-grid="1"]').waitFor()
+    await shot(page, "calendar-paused-19-day-1280-light")
+    await page.close()
+  }
+  {
+    const { page, m } = await open({ theme: "dark", width: 390, mode: "paused19" })
+    await page.locator('[data-cal-view="agenda"][data-cal-ready="true"] [data-cal-agenda]').waitFor()
+    assert.equal(await page.locator('[data-calendar="connected"]').count(), 1)
+    assert.equal(await page.locator("[data-calendar-prompt]").count(), 0)
+    const banner = page.locator("[data-cal-paused-banner]")
+    await banner.waitFor()
+    assert.match(await banner.innerText(), /已暂停/)
+    assert.match(await banner.innerText(), /09:52/)
+    assert.ok((await page.locator("[data-cal-agenda-event]").count()) >= 24, "all 24 week events remain visible in agenda")
+    assert.equal(m.calls.filter((c) => c.method === "POST" && c.path.includes("/sync")).length, 0, "phone paused calendar must not call /sync")
+    await shot(page, "calendar-paused-19-agenda-390-dark")
+    await page.locator('[data-cal-agenda-event="ev_p_0"]').click()
+    await page.locator('[data-cal-detail="ev_p_0"]').waitFor()
+    assert.match(await page.locator("[data-cal-detail-paused]").innerText(), /连接已暂停/)
+    await shot(page, "calendar-paused-19-event-390-dark")
+    await page.close()
+  }
+  {
+    const { page, m } = await open({ lang: "en", theme: "light", width: 1280, hash: "/#/calendar?view=week", mode: "paused19" })
+    await page.locator('[data-cal-view="week"][data-cal-ready="true"] [data-cal-grid="7"]').waitFor()
+    const banner = page.locator("[data-cal-paused-banner]")
+    assert.match(await banner.innerText(), /Connection paused/)
+    assert.match(await banner.innerText(), /09:52/)
+    assert.equal(await page.locator('[data-cal-source-state="paused"]').first().innerText(), "Paused")
+    assert.equal(m.calls.filter((c) => c.method === "POST" && c.path.includes("/sync")).length, 0)
+    await page.close()
+  }
+  {
+    const { page, m } = await open({ theme: "light", width: 1280, hash: "/#/calendar?view=week", mode: "partialPaused" })
+    await page.locator('[data-cal-view="week"][data-cal-ready="true"] [data-cal-grid="7"]').waitFor()
+    assert.equal(await page.locator("[data-cal-paused-banner]").getAttribute("data-cal-paused-scope"), "partial")
+    assert.equal(await page.locator("[data-cal-fresh-failed]").count(), 0, "header failed count excludes paused error calendars")
+    assert.ok(m.calls.some((c) => c.method === "POST" && c.path === "/api/calendar/sources/conn_ics/sync"), "active source still syncs on open")
+    assert.equal(m.calls.some((c) => c.method === "POST" && c.path === "/api/calendar/sources/con_plugin_cal/sync"), false, "paused source skips sync on open")
     await page.close()
   }
   assert.deepEqual(errors, [])

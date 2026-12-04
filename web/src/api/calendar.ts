@@ -26,6 +26,10 @@ export type CalSourceError = {
 }
 export type CalSource = {
   connection_id: string; adapter: string; status: string; features: string[]; calendars: CalCalendar[]
+  /** true when the connection is paused and its cached calendars are read-only */
+  read_only?: boolean
+  /** latest calendar sync timestamp (Unix ms) across this source's non-gone calendars, or null before first sync */
+  last_synced_at?: number | null
   /** an ICS source: reads a subscription address, or the uploaded file (its name) */
   ics: { subscribed: boolean; file: string | null } | null
   last_error?: CalSourceError | null

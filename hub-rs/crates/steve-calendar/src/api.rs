@@ -17,13 +17,13 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use steve_modules::{ApiError, ApiResult, Body, Caller, Modules};
 
-use crate::profile::Features;
+use crate::profile::{Features, SourceSyncError};
 use crate::query::{self, Range};
 use crate::sources::IcsSource;
-use crate::sync::api;
+use crate::sync::{SourceAccess, SyncReport, api};
 use crate::{Calendar, CalendarDetail, CalendarScope, ics, normalize_hex_color};
 use steve_store::calendar::{CalRow, CalendarRepo, CalendarSettings};
 use steve_store::{Read, connections::Connections, parties::Parties};
@@ -73,9 +73,43 @@ fn cal_view(c: &mut impl Read, me: Option<&str>, x: &CalRow) -> ApiResult<Calend
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct IcsView {
+    subscribed: bool,
+    file: Option<String>,
+}
+
+/// Strongly typed calendar source view emitted by `/calendar/sources*`.
+#[derive(Debug, Clone, Serialize)]
+struct SourceView {
+    connection_id: String,
+    adapter: String,
+    status: String,
+    read_only: bool,
+    last_synced_at: Option<i64>,
+    features: Features,
+    calendars: Vec<CalendarView>,
+    ics: Option<IcsView>,
+    last_error: Option<SourceSyncError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<SyncReport>,
+}
+
+fn paused_error() -> ApiError {
+    ApiError::typed(steve_types::CalendarReason::paused(
+        "This connection is paused; its calendars are read-only until you resume it",
+    ))
+}
+
 impl Calendar {
     /// The caller's connection `conn` as a calendar source, or 404.
-    async fn source_view(&self, who: &Caller, conn: &str, features: Features) -> ApiResult<Value> {
+    async fn source_view(
+        &self,
+        who: &Caller,
+        conn: &str,
+        features: Features,
+        report: Option<SyncReport>,
+    ) -> ApiResult<SourceView> {
         let out = self.connections().get(who, conn).map_err(api)?;
         let ics = if out.adapter == IcsSource::ID {
             let file: Option<String> = self.modules().store.read(|c| {
@@ -83,7 +117,7 @@ impl Calendar {
             })?;
             let cx = self.connections().cx(&who.ws, conn).map_err(api)?;
             let subscribed = IcsSource::subscribed_cx(&cx).await;
-            Some(json!({"subscribed": subscribed, "file": file}))
+            Some(IcsView { subscribed, file })
         } else {
             None
         };
@@ -98,14 +132,28 @@ impl Calendar {
                 .map(|x| cal_view(c, mep.as_deref(), x))
                 .collect::<ApiResult<Vec<_>>>()
         })?;
+        let last_synced_at = calendars
+            .iter()
+            .filter(|c| !c.row.gone)
+            .filter_map(|c| c.row.synced_at)
+            .max();
         let last_error = self.last_source_error(&out.id);
-        Ok(
-            json!({"connection_id": out.id, "adapter": out.adapter, "status": out.status,
-            "features": features, "calendars": calendars, "ics": ics, "last_error": last_error}),
-        )
+        let read_only = out.status == "paused";
+        Ok(SourceView {
+            connection_id: out.id,
+            adapter: out.adapter,
+            status: out.status,
+            read_only,
+            last_synced_at,
+            features,
+            calendars,
+            ics,
+            last_error,
+            report,
+        })
     }
 
-    async fn own_source(&self, who: &Caller, conn: &str) -> ApiResult<Features> {
+    async fn own_source(&self, who: &Caller, conn: &str) -> ApiResult<SourceAccess> {
         // visible to the caller and theirs
         let out = self.connections().get(who, conn).map_err(api)?;
         let mine = self.modules().store.read(|r| {
@@ -118,43 +166,60 @@ impl Calendar {
         if !mine {
             return Err(ApiError::not_found("日历来源"));
         }
-        match self.is_source(&who.ws, &out.id).await? {
-            Some((_, f)) => Ok(f),
+        match self.visible_source(&who.ws, &out.id, &who.me).await? {
+            Some(access) => Ok(access),
             None => Err(ApiError::not_found("日历来源")),
+        }
+    }
+
+    async fn own_live_source(&self, who: &Caller, conn: &str) -> ApiResult<Features> {
+        match self.own_source(who, conn).await? {
+            SourceAccess::Live(f) => Ok(f),
+            SourceAccess::Paused(_) => {
+                tracing::debug!(
+                    connection = conn,
+                    "rejected calendar sync/edit on paused connection"
+                );
+                Err(paused_error())
+            }
         }
     }
 }
 
-async fn sources(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<Value>> {
+async fn sources(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<Vec<SourceView>>> {
     let conns = cal.connections().list(&who).map_err(api)?;
     let mut out = Vec::new();
     for c in conns.iter().filter(|c| cal.source(&c.adapter).is_some()) {
-        if let Ok(f) = cal.own_source(&who, &c.id).await {
-            out.push(cal.source_view(&who, &c.id, f).await?);
+        if let Ok(access) = cal.own_source(&who, &c.id).await {
+            out.push(
+                cal.source_view(&who, &c.id, access.features(), None)
+                    .await?,
+            );
         }
     }
-    Ok(Json(json!(out)))
+    Ok(Json(out))
 }
 
 async fn source(
     State(cal): State<Calendar>,
     who: Caller,
     Path(conn): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let f = cal.own_source(&who, &conn).await?;
-    Ok(Json(cal.source_view(&who, &conn, f).await?))
+) -> ApiResult<Json<SourceView>> {
+    let access = cal.own_source(&who, &conn).await?;
+    Ok(Json(
+        cal.source_view(&who, &conn, access.features(), None)
+            .await?,
+    ))
 }
 
 async fn sync_now(
     State(cal): State<Calendar>,
     who: Caller,
     Path(conn): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let f = cal.own_source(&who, &conn).await?;
+) -> ApiResult<Json<SourceView>> {
+    let f = cal.own_live_source(&who, &conn).await?;
     let report = cal.sync_connection(&who.ws, &conn, true).await?;
-    let mut v = cal.source_view(&who, &conn, f).await?;
-    v["report"] = serde_json::to_value(&report)?;
-    Ok(Json(v))
+    Ok(Json(cal.source_view(&who, &conn, f, Some(report)).await?))
 }
 
 #[derive(Deserialize)]
@@ -170,8 +235,8 @@ async fn upload(
     who: Caller,
     Path(conn): Path<String>,
     Body(b): Body<Upload>,
-) -> ApiResult<Json<Value>> {
-    let f = cal.own_source(&who, &conn).await?;
+) -> ApiResult<Json<SourceView>> {
+    let f = cal.own_live_source(&who, &conn).await?;
     let out = cal.connections().get(&who, &conn).map_err(api)?;
     if out.adapter != IcsSource::ID {
         return Err(ApiError::typed(steve_types::CalendarReason::not_ics(
@@ -195,13 +260,16 @@ async fn upload(
         .unwrap_or_else(|| "calendar.ics".into());
     let now = cal.modules().clock.now();
     cal.modules().store.write(|tx| {
+        match Connections::new(tx).source(&who.ws, &conn)? {
+            Some(c) if c.status == "paused" => return Err(paused_error()),
+            Some(c) if matches!(c.status.as_str(), "ok" | "error") => {}
+            _ => return Err(ApiError::not_found("日历来源")),
+        }
         CalendarRepo::new(tx).put_ics_file(&who.ws, &conn, &name, &b.text, now)?;
         Ok::<_, ApiError>(())
     })?;
     let report = cal.sync_connection(&who.ws, &conn, false).await?;
-    let mut v = cal.source_view(&who, &conn, f).await?;
-    v["report"] = serde_json::to_value(&report)?;
-    Ok(Json(v))
+    Ok(Json(cal.source_view(&who, &conn, f, Some(report)).await?))
 }
 
 async fn calendars(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<Vec<CalendarView>>> {
@@ -278,6 +346,12 @@ impl Calendar {
                         .calendar(&id2)?
                         .filter(|c| c.workspace_id == who2.ws && c.owner_user == who2.me)
                         .ok_or_else(|| ApiError::not_found("日历"))?;
+                    if Connections::new(tx)
+                        .source(&who2.ws, &cur.connection_id)?
+                        .is_some_and(|c| c.status == "paused")
+                    {
+                        return Err(paused_error());
+                    }
                     let me = Parties::new(tx).active_user(&who2.ws, &who2.me)?;
                     let cur_scope =
                         CalendarScope::classify(cur.party_id.as_deref(), me.as_deref(), &cur.role);

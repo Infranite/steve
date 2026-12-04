@@ -1782,3 +1782,283 @@ async fn event_sync_restores_failed_calendar_when_connection_recovers_mid_loop()
         assert!(cal.sync_error.is_none());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_source_keeps_19_calendars_and_events_read_only_and_resumes_immediately() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T10:00:00+08:00");
+    h.env.clock.set(t0);
+
+    // Production-shaped fixture: 19 calendars (2 owner, 15 reader, 2 free/busy) and 24 current-week events.
+    let mut remote_cals = Vec::with_capacity(19);
+    for i in 0..19 {
+        let (role, name) = match i {
+            0 => ("owner", "Work".to_string()),
+            1 => ("owner", "Personal".to_string()),
+            2..=16 => ("reader", format!("Team Calendar {}", i - 1)),
+            _ => ("free_busy", format!("Colleague Busy {}", i - 16)),
+        };
+        remote_cals.push(RemoteCalendar {
+            id: format!("rcal_{i}"),
+            name,
+            role: Some(role.into()),
+            ..Default::default()
+        });
+    }
+    *h.script.calendars.lock().unwrap() = remote_cals;
+
+    let mut week_events = Vec::with_capacity(24);
+    for i in 0..24 {
+        let day_offset = i64::from(i % 5);
+        let hour = 9 + i64::from(i / 5) * 2;
+        let start_ms = at("2026-11-16T00:00:00+08:00") + day_offset * DAY + hour * 3_600_000;
+        week_events.push(RemoteEvent {
+            id: format!("rev_{i}"),
+            title: Some(format!("Weekly Event {i}")),
+            start: When::at(start_ms),
+            end: When::at(start_ms + 3_600_000),
+            ..Default::default()
+        });
+    }
+    *h.script.all.lock().unwrap() = week_events;
+
+    let conn = h.connect("cal_script", &[]).await;
+    let disabled_cal_conn = h.connect("cal_script", &[]).await;
+    h.conns
+        .patch(&me(), &disabled_cal_conn, None, Some(vec![]))
+        .unwrap();
+    let ics_conn = h.connect("ics", &[]).await;
+
+    let task = h.cal.clone().task();
+    eventually_sync("initial 19-calendar sync finishes", || {
+        h.calendars(&conn).len() == 19
+            && h.cal.sync_deadline(&conn) == Some(t0 + 5 * 60_000)
+            && !h
+                .calendars(&conn)
+                .iter()
+                .any(|c| h.events(&c.id).is_empty())
+    })
+    .await;
+
+    let cals = h.calendars(&conn);
+    assert_eq!(cals.len(), 19);
+    let sample_cal_id = cals
+        .iter()
+        .find(|c| c.name == "Work")
+        .expect("Work calendar")
+        .id
+        .clone();
+    let sample_ev_id = h.events(&sample_cal_id)[0].id.clone();
+    let first_cal_calls = h.script.calendar_calls.load(Ordering::Relaxed);
+    let first_chg_calls = h.script.changes_calls.load(Ordering::Relaxed);
+    let first_list_calls = h.script.list_calls.load(Ordering::Relaxed);
+    let first_get_calls = h.script.get_calls.load(Ordering::Relaxed);
+
+    // Pause both connections (plus keep cal.read off on disabled_cal_conn); advance clock 30m and tick.
+    h.conns.patch(&me(), &conn, Some(true), None).unwrap();
+    h.conns
+        .patch(&me(), &disabled_cal_conn, Some(true), None)
+        .unwrap();
+    h.conns.patch(&me(), &ics_conn, Some(true), None).unwrap();
+    h.env.clock.advance(30 * 60_000);
+    h.cal.tick().await;
+    let t_paused = h.now();
+
+    assert_eq!(
+        (
+            h.script.calendar_calls.load(Ordering::Relaxed),
+            h.script.changes_calls.load(Ordering::Relaxed),
+            h.script.list_calls.load(Ordering::Relaxed),
+            h.script.get_calls.load(Ordering::Relaxed),
+        ),
+        (
+            first_cal_calls,
+            first_chg_calls,
+            first_list_calls,
+            first_get_calls
+        ),
+        "paused connections must trigger zero external calls"
+    );
+
+    // GET /calendar/sources still lists paused connections (19 calendars + last_synced_at),
+    // while explicitly cal.read-disabled connections stay excluded.
+    let (st, list) = h.call("GET", "/calendar/sources", None).await;
+    assert_eq!(st, 200, "{list}");
+    let arr = list.as_array().unwrap();
+    assert!(
+        !arr.iter().any(|x| x["connection_id"] == disabled_cal_conn),
+        "paused connection with cal.read disabled must stay hidden: {list}"
+    );
+    let paused_src = arr
+        .iter()
+        .find(|x| x["connection_id"] == conn)
+        .unwrap_or_else(|| panic!("paused source missing from {list}"));
+    assert_eq!(paused_src["status"], "paused");
+    assert_eq!(paused_src["read_only"], true);
+    assert_eq!(paused_src["last_synced_at"], t0);
+    assert_eq!(paused_src["calendars"].as_array().unwrap().len(), 19);
+
+    let (st, single) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{single}");
+    assert_eq!(single["status"], "paused");
+    assert_eq!(single["read_only"], true);
+    assert_eq!(single["last_synced_at"], t0);
+    assert_eq!(single["calendars"].as_array().unwrap().len(), 19);
+
+    let (st, all_cals) = h.call("GET", "/calendar/calendars", None).await;
+    assert_eq!(st, 200, "{all_cals}");
+    assert_eq!(all_cals.as_array().unwrap().len(), 19);
+
+    let (st, agenda) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-16&to=2026-11-22",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{agenda}");
+    let agenda_titles = titles(&agenda);
+    for i in 0..24 {
+        let want = format!("Weekly Event {i}");
+        assert!(
+            agenda_titles.contains(&want),
+            "missing cached event {want} while paused"
+        );
+    }
+
+    // tools::GET answers from cache with zero live RPC calls.
+    let cx = McpCx {
+        ws: WS.into(),
+        user: ME.into(),
+        bot_id: "agent".into(),
+        item_id: None,
+        session_id: Some("s_paused".into()),
+    };
+    let tool_ev: Value = serde_json::from_str(
+        &tools::call(&h.cal, &cx, tools::GET, &json!({"event": sample_ev_id}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tool_ev["live"], false);
+
+    // Paused connection enforces strict read-only (POST /sync, PATCH calendar, PUT /ics rejected 409).
+    let (st, sync_err) = h
+        .call("POST", &format!("/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(st, 409, "{sync_err}");
+    assert_eq!(sync_err["reason"], "calendar.paused");
+
+    for payload in [
+        json!({"color": "#8b5cf6"}),
+        json!({"enabled": false}),
+        json!({"detail": "busy"}),
+    ] {
+        let (st, edit_err) = h
+            .call(
+                "PATCH",
+                &format!("/calendar/calendars/{sample_cal_id}"),
+                Some(payload),
+            )
+            .await;
+        assert_eq!(st, 409, "{edit_err}");
+        assert_eq!(edit_err["reason"], "calendar.paused");
+    }
+    let work_after = h
+        .calendars(&conn)
+        .into_iter()
+        .find(|c| c.id == sample_cal_id)
+        .expect("Work calendar after rejected PATCHes");
+    assert!(work_after.enabled);
+    assert_eq!(work_after.detail, "full");
+    assert!(!work_after.color_set);
+
+    let (st, ics_src) = h
+        .call("GET", &format!("/calendar/sources/{ics_conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{ics_src}");
+    assert_eq!(ics_src["status"], "paused");
+    assert_eq!(ics_src["read_only"], true);
+    assert!(ics_src["last_synced_at"].is_null());
+
+    let (st, upload_err) = h
+        .call(
+            "PUT",
+            &format!("/calendar/sources/{ics_conn}/ics"),
+            Some(json!({"name": "a.ics", "text": "BEGIN:VCALENDAR\nEND:VCALENDAR\n"})),
+        )
+        .await;
+    assert_eq!(st, 409, "{upload_err}");
+    assert_eq!(upload_err["reason"], "calendar.paused");
+
+    // Verify still zero external calls across all paused API & tool interactions.
+    assert_eq!(
+        (
+            h.script.calendar_calls.load(Ordering::Relaxed),
+            h.script.changes_calls.load(Ordering::Relaxed),
+            h.script.list_calls.load(Ordering::Relaxed),
+            h.script.get_calls.load(Ordering::Relaxed),
+        ),
+        (
+            first_cal_calls,
+            first_chg_calls,
+            first_list_calls,
+            first_get_calls
+        ),
+        "paused read/write attempts must never touch external provider"
+    );
+
+    // Resume wakes calendar sync immediately (without advancing FakeClock) and pulls new events.
+    let resume_start = at("2026-11-18T15:00:00+08:00");
+    *h.script.on_changes.lock().unwrap() = Some(Box::new(move |cal_id, _| {
+        (cal_id == "rcal_0").then(|| {
+            Ok(Changes {
+                events: vec![RemoteEvent {
+                    id: "rev_post_resume".into(),
+                    title: Some("Post-resume sync".into()),
+                    start: When::at(resume_start),
+                    end: When::at(resume_start + 3_600_000),
+                    ..Default::default()
+                }],
+                cursor: Some("resumed".into()),
+                ..Default::default()
+            })
+        })
+    }));
+    h.conns.patch(&me(), &conn, Some(false), None).unwrap();
+
+    eventually_sync("resumed connection wakes and syncs immediately", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) > first_cal_calls
+            && h.events(&sample_cal_id)
+                .iter()
+                .any(|e| e.title.as_deref() == Some("Post-resume sync"))
+            && h.cal.sync_deadline(&conn) == Some(t_paused + 5 * 60_000)
+    })
+    .await;
+
+    assert_eq!(
+        h.now(),
+        t_paused,
+        "resuming a paused connection must wake sync without advancing the clock"
+    );
+    let (st, resumed_src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{resumed_src}");
+    assert_eq!(resumed_src["status"], "ok");
+    assert_eq!(resumed_src["read_only"], false);
+    assert_eq!(resumed_src["last_synced_at"], t_paused);
+
+    let (st, resumed_agenda) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-16&to=2026-11-22",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{resumed_agenda}");
+    assert!(titles(&resumed_agenda).contains(&"Post-resume sync".to_string()));
+    task.stop();
+}

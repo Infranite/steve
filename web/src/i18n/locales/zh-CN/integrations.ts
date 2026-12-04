@@ -370,6 +370,10 @@ export default {
   calendar: {
     title: "日历",
     off: "已关闭，不同步",
+    pausedBanner: "连接已暂停，以下日历为只读缓存，最后同步于 {{when}}。恢复连接后会自动继续同步。",
+    pausedNeverSynced: "连接已暂停，暂未同步过日历。恢复连接后会开始同步。",
+    pausedAsOf: "已暂停 · 数据截至 {{asOf}}",
+    pausedNotYet: "已暂停 · 还没同步",
     notYet: "还没同步",
     asOf: "数据截至 {{asOf}}",
     failed: "同步失败：{{error}}",
