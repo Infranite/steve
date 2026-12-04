@@ -6,6 +6,7 @@
 //! `effective = manifest ∩ runtime (hello / CapabilitiesChanged) ∩ hub_policy ∩ user_toggles`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use steve_channel_api::{
@@ -29,6 +30,8 @@ pub struct BoundDriver {
     /// Optional user-level capability allowlist (from `connections.caps` / UI switches).
     /// `None` means all runtime-advertised capabilities are enabled.
     enabled_caps: RwLock<Option<BTreeSet<CapabilityKey>>>,
+    /// Session-scoped circuit breaker tripped when `get_space` returns `CapabilityUnsupported`.
+    get_space_unsupported: AtomicBool,
 }
 
 impl BoundDriver {
@@ -42,6 +45,7 @@ impl BoundDriver {
             driver,
             hello: RwLock::new(hello),
             enabled_caps: RwLock::new(None),
+            get_space_unsupported: AtomicBool::new(false),
         }
     }
 
@@ -57,8 +61,18 @@ impl BoundDriver {
         read_lock(&self.hello).clone()
     }
 
+    pub fn is_get_space_unsupported(&self) -> bool {
+        self.get_space_unsupported.load(Ordering::Acquire)
+    }
+
+    pub fn mark_get_space_unsupported(&self) {
+        self.get_space_unsupported.store(true, Ordering::Release);
+    }
+
     pub fn update_capabilities(&self, capabilities: ChannelCapabilities) {
         write_lock(&self.hello).capabilities = capabilities;
+        // Runtime capability renegotiation may enable `get_space` on the same session.
+        self.get_space_unsupported.store(false, Ordering::Release);
     }
 
     pub fn update_auth_state(&self, auth_state: AuthState) {
