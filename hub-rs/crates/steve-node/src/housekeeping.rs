@@ -2039,8 +2039,20 @@ mod tests {
             r_after.entries[0].bytes,
             naive_dir_walk(Path::new(&req.entries[0].path)).0
         );
-        // Trash was purged too.
-        assert_eq!(r_after.trash, 0);
+        // Trash was purged too: `.trash` itself remains as an empty directory (whose own
+        // `st_blocks * 512` is 0 on APFS and 4096 on ext4), and its cached size is invalidated.
+        let trash_path = trash_dir(&root);
+        assert!(
+            fs::read_dir(&trash_path).unwrap().next().is_none(),
+            "expected .trash to contain no entries after purge"
+        );
+        assert!(
+            r_after.trash < r_full.trash,
+            "expected cached trash bytes to drop after purge: before={}, after={}",
+            r_full.trash,
+            r_after.trash
+        );
+        assert_eq!(r_after.trash, naive_dir_walk(&trash_path).0);
         // Unchanged it_1..it_3 stayed cached.
         assert!(s_after.cache_hits > 0);
     }
