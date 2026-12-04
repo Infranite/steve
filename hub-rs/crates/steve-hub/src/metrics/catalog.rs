@@ -591,6 +591,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Connections integration overview queries handled. Labels: result (ok, error).",
     ),
     MetricSpec::counter(
+        "steve_connections_stale_live_health_skipped_total",
+        Count,
+        "Stale background live-connection health reports skipped because the connection left ok/error. Labels: status (reauth, other).",
+    ),
+    MetricSpec::counter(
         "steve_connections_transport_keys_cleared_total",
         Count,
         "Stale provider-declared transport config keys removed during connection reconnect. Labels: adapter.",

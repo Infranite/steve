@@ -202,17 +202,30 @@ struct FailedCalSnapshot {
 }
 
 #[cfg(test)]
-type BeforeFailReportHook =
+type TestAsyncHook =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 #[cfg(test)]
 static BEFORE_FAIL_REPORT_HOOKS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, BeforeFailReportHook>>,
+    std::sync::Mutex<HashMap<String, TestAsyncHook>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 #[cfg(test)]
-async fn maybe_run_before_fail_report(conn: &str) {
-    let hook = lock(&BEFORE_FAIL_REPORT_HOOKS).remove(conn);
+static AFTER_FAIL_REPORT_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, TestAsyncHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static AFTER_SYNC_CONNECTION_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, TestAsyncHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+async fn maybe_run_hook(
+    hooks: &std::sync::LazyLock<std::sync::Mutex<HashMap<String, TestAsyncHook>>>,
+    conn: &str,
+) {
+    let hook = lock(hooks).remove(conn);
     if let Some(f) = hook {
         f().await;
     }
@@ -232,6 +245,14 @@ pub(crate) fn api(e: VaultError) -> ApiError {
     }
 }
 
+/// Outcome shape passed to `record_post_health_sig` after reporting connection health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostHealthMode {
+    CleanOk,
+    NonAuthFailure,
+    AuthFailure,
+}
+
 /// What one sync did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
@@ -245,6 +266,9 @@ pub struct SyncReport {
     pub errors: Vec<(String, String)>,
     /// A sync asked for by hand right after another: nothing was pulled.
     pub skipped: bool,
+    /// Internal flag: this sync reported `Health::Auth` (expecting `status = "reauth"`).
+    #[serde(skip)]
+    pub(crate) reported_auth: bool,
 }
 
 /// A meeting link in text: the hosts of the common video meeting services, https only.
@@ -831,10 +855,18 @@ impl Calendar {
                     );
                 }
                 #[cfg(test)]
-                maybe_run_before_fail_report(conn).await;
+                maybe_run_hook(&BEFORE_FAIL_REPORT_HOOKS, conn).await;
+                let reported_auth = matches!(e, SourceError::Auth(_));
+                let mode = if reported_auth {
+                    PostHealthMode::AuthFailure
+                } else {
+                    PostHealthMode::NonAuthFailure
+                };
                 self.record_source_error(conn, &e, now);
                 cx.report(health(&e)).await;
-                if self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, false)? {
+                #[cfg(test)]
+                maybe_run_hook(&AFTER_FAIL_REPORT_HOOKS, conn).await;
+                if self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, mode)? {
                     tracing::info!(
                         connection = conn,
                         adapter = cx.adapter(),
@@ -844,6 +876,7 @@ impl Calendar {
                     report.skipped = true;
                     return Ok(report);
                 }
+                report.reported_auth = reported_auth;
                 report.errors.push((String::new(), msg));
                 record_calendar_sync(source_label, "error", started.elapsed().as_secs_f64(), 0, 0);
                 return Ok(report);
@@ -950,10 +983,18 @@ impl Calendar {
                 return Ok(report);
             } else {
                 #[cfg(test)]
-                maybe_run_before_fail_report(conn).await;
+                maybe_run_hook(&BEFORE_FAIL_REPORT_HOOKS, conn).await;
+                let reported_auth = matches!(err, SourceError::Auth(_));
+                let mode = if reported_auth {
+                    PostHealthMode::AuthFailure
+                } else {
+                    PostHealthMode::NonAuthFailure
+                };
                 self.record_source_error(conn, err, self.now());
                 cx.report(health(err)).await;
-                if self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, false)? {
+                #[cfg(test)]
+                maybe_run_hook(&AFTER_FAIL_REPORT_HOOKS, conn).await;
+                if self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, mode)? {
                     tracing::info!(
                         connection = conn,
                         adapter = cx.adapter(),
@@ -964,11 +1005,18 @@ impl Calendar {
                     report.skipped = true;
                     return Ok(report);
                 }
+                report.reported_auth = reported_auth;
             }
         } else {
             self.clear_source_error(conn);
             cx.report(Health::Ok).await;
-            let _ = self.record_post_health_sig(ws, conn, pre_sig.as_ref(), pre_epoch, true)?;
+            let _ = self.record_post_health_sig(
+                ws,
+                conn,
+                pre_sig.as_ref(),
+                pre_epoch,
+                PostHealthMode::CleanOk,
+            )?;
             if manual {
                 lock(&self.0.failures).remove(conn);
                 self.0
@@ -1416,23 +1464,23 @@ impl Calendar {
 
     /// Updates `observed[conn]` after reporting health.
     ///
-    /// When `allow_recovery` is `false` (failure paths) and the connection recovered concurrently
-    /// (`recovery_epoch` advanced or `reset_reason(pre, &post).is_some()`), leaves `observed`
-    /// untouched for `reconcile_live_connections` to execute `clear_backoff` + wake metrics, clears
-    /// `last_errors` for `conn`, and returns `Ok(true)`.
+    /// When `mode` is a failure and the connection recovered concurrently (`recovery_epoch`
+    /// advanced, `reset_reason(pre, &post).is_some()`, or `AuthFailure` sees `post.status == "ok"`
+    /// after an `ok -> reauth -> ok` edge), clears `last_errors` for `conn` and returns `Ok(true)`.
     fn record_post_health_sig(
         &self,
         ws: &str,
         conn: &str,
         pre_sig: Option<&ConnSig>,
         pre_epoch: u64,
-        allow_recovery: bool,
+        mode: PostHealthMode,
     ) -> ApiResult<bool> {
         let Some(pre) = pre_sig else {
             return Ok(false);
         };
+        let is_failure = !matches!(mode, PostHealthMode::CleanOk);
         if self.recovery_epoch(conn) != pre_epoch {
-            if !allow_recovery {
+            if is_failure {
                 self.clear_source_error(conn);
                 return Ok(true);
             }
@@ -1441,8 +1489,15 @@ impl Calendar {
         let Some(post) = self.read_conn_sig(ws, conn)? else {
             return Ok(false);
         };
-        if !allow_recovery && reset_reason(pre, &post).is_some() {
+        if is_failure && reset_reason(pre, &post).is_some() {
             self.clear_source_error(conn);
+            return Ok(true);
+        }
+        if mode == PostHealthMode::AuthFailure && post.status == "ok" {
+            // `Health::Auth` should have left status="reauth"; seeing "ok" here means a
+            // concurrent recovery flipped `ok -> reauth -> ok` before `observed` saw `reauth`.
+            self.clear_source_error(conn);
+            self.clear_backoff(conn, WakeResetReason::Recovery);
             return Ok(true);
         }
         if pre.revision == post.revision && pre.cal_read == post.cal_read {
@@ -1557,15 +1612,23 @@ impl Calendar {
             let start_epoch = self.recovery_epoch(&r.id);
             let s = self.settings();
             let res = self.sync_connection(&r.workspace_id, &r.id, false).await;
+            #[cfg(test)]
+            maybe_run_hook(&AFTER_SYNC_CONNECTION_HOOKS, &r.id).await;
             if matches!(&res, Ok(rep) if rep.skipped) {
                 let post_live = self.live_calendar_sources()?;
                 self.reconcile_live_connections(&post_live);
                 continue;
             }
             let ok = matches!(&res, Ok(rep) if rep.errors.is_empty());
+            let reported_auth = matches!(&res, Ok(rep) if rep.reported_auth);
             if !ok {
                 let post_live = self.live_calendar_sources()?;
                 self.reconcile_live_connections(&post_live);
+                let Some(live_row) = post_live.iter().find(|row| row.id == r.id) else {
+                    // Connection is no longer live (e.g. `reauth`, `paused`, `revoked`): never
+                    // record a stale failure count or deferred deadline.
+                    continue;
+                };
                 if self.recovery_epoch(&r.id) != start_epoch {
                     tracing::info!(
                         connection = %r.id,
@@ -1573,6 +1636,32 @@ impl Calendar {
                     );
                     continue;
                 }
+                if reported_auth {
+                    // Auth failure should have moved the connection to `reauth` (non-live); seeing
+                    // it live here means it recovered between `record_post_health_sig` and `post_live`.
+                    let reason = if live_row.revision != r.revision {
+                        WakeResetReason::Reauth
+                    } else {
+                        WakeResetReason::Recovery
+                    };
+                    self.clear_source_error(&r.id);
+                    self.clear_backoff(&r.id, reason);
+                    tracing::info!(
+                        connection = %r.id,
+                        "skipping calendar sync backoff deferral after auth recovery"
+                    );
+                    continue;
+                }
+            } else if !self
+                .read_conn_sig(&r.workspace_id, &r.id)
+                .map_err(|e| {
+                    steve_runtime::due::DueError(format!("connection signature not read: {e}"))
+                })?
+                .is_some_and(|sig| matches!(sig.status.as_str(), "ok" | "error"))
+            {
+                let post_live = self.live_calendar_sources()?;
+                self.reconcile_live_connections(&post_live);
+                continue;
             }
             let fails = {
                 let mut map = lock(&self.0.failures);
@@ -2077,10 +2166,28 @@ mod tests {
         (env, keys, conns, cal, state, conn)
     }
 
-    struct HookGuard(String);
+    struct HookGuard {
+        conn: String,
+        hooks: &'static std::sync::LazyLock<std::sync::Mutex<HashMap<String, TestAsyncHook>>>,
+    }
     impl Drop for HookGuard {
         fn drop(&mut self) {
-            lock(&BEFORE_FAIL_REPORT_HOOKS).remove(&self.0);
+            lock(self.hooks).remove(&self.conn);
+        }
+    }
+
+    fn set_sync_hook<Fut>(
+        hooks: &'static std::sync::LazyLock<std::sync::Mutex<HashMap<String, TestAsyncHook>>>,
+        conn: &str,
+        f: impl FnOnce() -> Fut + Send + 'static,
+    ) -> HookGuard
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        lock(hooks).insert(conn.to_string(), Box::new(move || Box::pin(f())));
+        HookGuard {
+            conn: conn.to_string(),
+            hooks,
         }
     }
 
@@ -2088,8 +2195,27 @@ mod tests {
     where
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        lock(&BEFORE_FAIL_REPORT_HOOKS).insert(conn.to_string(), Box::new(move || Box::pin(f())));
-        HookGuard(conn.to_string())
+        set_sync_hook(&BEFORE_FAIL_REPORT_HOOKS, conn, f)
+    }
+
+    fn set_after_fail_report_hook<Fut>(
+        conn: &str,
+        f: impl FnOnce() -> Fut + Send + 'static,
+    ) -> HookGuard
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        set_sync_hook(&AFTER_FAIL_REPORT_HOOKS, conn, f)
+    }
+
+    fn set_after_sync_connection_hook<Fut>(
+        conn: &str,
+        f: impl FnOnce() -> Fut + Send + 'static,
+    ) -> HookGuard
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        set_sync_hook(&AFTER_SYNC_CONNECTION_HOOKS, conn, f)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2354,5 +2480,198 @@ mod tests {
         assert_eq!(large.len(), MAX_LAST_ERRORS);
         assert!(!large.contains_key("conn_000"));
         assert!(large.contains_key(&format!("conn_{MAX_LAST_ERRORS:03}")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auth_failure_leaves_no_stale_backoff_deadline_for_fast_recovery() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        cal.tick().await;
+        assert_eq!(
+            env.store()
+                .read(|r| CalendarRepo::new(r).of_connection(&conn))
+                .unwrap()[0]
+                .sync_state,
+            "ok"
+        );
+
+        // Discovery Auth failure moves connection to `reauth` (non-live); Window 2a must NOT leave
+        // behind a failure count or 10-minute deadline after removing it from `post_live`.
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Auth("token revoked".into()));
+        env.clock.advance(5 * 60_000);
+        cal.tick().await;
+
+        assert_eq!(
+            env.store()
+                .read(|r| steve_store::Connections(r).get(&conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "reauth"
+        );
+        assert_eq!(
+            cal.last_source_error(&conn).map(|e| e.kind),
+            Some(crate::SourceErrorKind::Auth)
+        );
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert!(!lock(&cal.0.failures).contains_key(&conn));
+
+        // Fast recovery (`reauth -> ok`) wakes immediately on next due check (0ms advance).
+        *state.cal_fail.lock().unwrap() = None;
+        conns.cx(WS, &conn).unwrap().report(Health::Ok).await;
+        assert_eq!(cal.next_due_connection().unwrap(), Some(0));
+
+        cal.tick().await;
+        assert!(cal.last_source_error(&conn).is_none());
+        assert_eq!(
+            env.store()
+                .read(|r| CalendarRepo::new(r).of_connection(&conn))
+                .unwrap()[0]
+                .sync_state,
+            "ok"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auth_failure_with_concurrent_health_ok_before_post_sig_retries_immediately() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        cal.tick().await;
+        assert_eq!(
+            env.store()
+                .read(|r| CalendarRepo::new(r).of_connection(&conn))
+                .unwrap()[0]
+                .sync_state,
+            "ok"
+        );
+
+        // Window 2b: stale `Health::Ok` flips `reauth -> ok` between `cx.report(Health::Auth)`
+        // and `record_post_health_sig`.
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Auth("revoked".into()));
+        env.clock.advance(5 * 60_000);
+        let conns_cb = conns.clone();
+        let conn_cb = conn.clone();
+        let _guard = set_after_fail_report_hook(&conn, move || async move {
+            conns_cb.cx(WS, &conn_cb).unwrap().report(Health::Ok).await;
+        });
+
+        cal.tick().await;
+
+        assert_eq!(
+            env.store()
+                .read(|r| Connections::new(r).source(WS, &conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "ok"
+        );
+        assert!(cal.last_source_error(&conn).is_none());
+        assert_eq!(
+            env.store()
+                .read(|r| CalendarRepo::new(r).of_connection(&conn))
+                .unwrap()[0]
+                .sync_state,
+            "ok"
+        );
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert_eq!(cal.recovery_epoch(&conn), 1);
+        assert_eq!(cal.next_due_connection().unwrap(), Some(0));
+
+        // Second tick at exact same timestamp retries immediately and persists `reauth`.
+        cal.tick().await;
+        assert_eq!(
+            env.store()
+                .read(|r| steve_store::Connections(r).get(&conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "reauth"
+        );
+        assert_eq!(
+            cal.last_source_error(&conn).map(|e| e.kind),
+            Some(crate::SourceErrorKind::Auth)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_auth_failure_with_concurrent_health_ok_before_post_sig_retries_immediately() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        cal.tick().await;
+        *state.chg_fail.lock().unwrap() = Some(SourceError::Auth("revoked".into()));
+        env.clock.advance(5 * 60_000);
+        let conns_cb = conns.clone();
+        let conn_cb = conn.clone();
+        let _guard = set_after_fail_report_hook(&conn, move || async move {
+            conns_cb.cx(WS, &conn_cb).unwrap().report(Health::Ok).await;
+        });
+
+        cal.tick().await;
+
+        assert!(cal.last_source_error(&conn).is_none());
+        let cals = env
+            .store()
+            .read(|r| CalendarRepo::new(r).of_connection(&conn))
+            .unwrap();
+        assert_eq!(cals[0].sync_state, "ok");
+        assert!(cals[0].sync_error.is_none());
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert_eq!(cal.recovery_epoch(&conn), 1);
+        assert_eq!(cal.next_due_connection().unwrap(), Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auth_failure_with_concurrent_health_ok_before_post_live_retries_immediately() {
+        use steve_modules::testkit::WS;
+
+        let t0 = 1_763_431_200_000_i64;
+        let (env, _keys, conns, cal, state, conn) = race_harness(t0).await;
+
+        // Window 2c: stale `Health::Ok` flips `reauth -> ok` after `sync_connection` returned
+        // `record_post_health_sig(reauth)` and before `run_due_connections` reads `post_live`.
+        *state.cal_fail.lock().unwrap() = Some(SourceError::Auth("revoked".into()));
+        let conns_cb = conns.clone();
+        let conn_cb = conn.clone();
+        let _guard = set_after_sync_connection_hook(&conn, move || async move {
+            conns_cb.cx(WS, &conn_cb).unwrap().report(Health::Ok).await;
+        });
+
+        cal.tick().await;
+
+        assert_eq!(
+            env.store()
+                .read(|r| Connections::new(r).source(WS, &conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "ok"
+        );
+        assert!(cal.last_source_error(&conn).is_none());
+        assert_eq!(cal.sync_deadline(&conn), None);
+        assert_eq!(cal.recovery_epoch(&conn), 1);
+        assert_eq!(cal.next_due_connection().unwrap(), Some(0));
+
+        cal.tick().await;
+        assert_eq!(
+            env.store()
+                .read(|r| steve_store::Connections(r).get(&conn))
+                .unwrap()
+                .unwrap()
+                .status,
+            "reauth"
+        );
+        assert_eq!(
+            cal.last_source_error(&conn).map(|e| e.kind),
+            Some(crate::SourceErrorKind::Auth)
+        );
     }
 }

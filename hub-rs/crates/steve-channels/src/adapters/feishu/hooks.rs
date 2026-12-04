@@ -78,7 +78,7 @@ impl ConnectionHook for BotHook {
                     if !was_up {
                         clear_verified();
                     }
-                    cx.report(Health::Ok).await;
+                    let _ = cx.report_while_live(Health::Ok).await;
                 } else if was_up {
                     clear_verified();
                 }
