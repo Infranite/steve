@@ -3,12 +3,15 @@ import { test } from "node:test"
 import {
   areaAvailableCodes,
   buildConnectionsModel,
+  buildProviderIdentityLayout,
   connectionAttention,
   connectionSubline,
   displayableHandle,
   domainsOfConnection,
   filterAccountConnections,
   filterDomainSections,
+  isActiveBotConnection,
+  providersMissingBot,
   shouldShowBrowseControls,
   toggleSingleCap,
 } from "../src/integrations/connections-model.ts"
@@ -379,4 +382,110 @@ test("connectionSubline and search isolate connection tenant_name from unrelated
     ),
     ["con_gh_1", "con_gh_2"],
   )
+})
+
+test("providersMissingBot and buildProviderIdentityLayout split bot and self strictly from structured fields", () => {
+  const selfConn = {
+    id: "con_self_plugin",
+    account_id: "acc_self",
+    adapter: "ext_ws",
+    adapter_name: "External",
+    provider: "chat-acme",
+    provider_name: "Chat Acme",
+    plugin_id: "acme-plugin",
+    identity: "self",
+    name: "User",
+    handle: "acme-1:id:u_1",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: 1000,
+    capabilities: [{ area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] }],
+  }
+  const activeBot = {
+    ...selfConn,
+    id: "con_bot_active",
+    adapter: "acme_bot",
+    adapter_name: "Bot",
+    identity: "bot",
+    name: "Duty Bot",
+  }
+  const revokedBot = { ...activeBot, id: "con_bot_revoked", status: "revoked" }
+  const uninstalledBot = { ...activeBot, id: "con_bot_uninstalled", installed: false }
+
+  assert.equal(isActiveBotConnection(activeBot), true)
+  assert.equal(isActiveBotConnection(revokedBot), false)
+  assert.equal(isActiveBotConnection(uninstalledBot), false)
+  assert.equal(isActiveBotConnection(selfConn), false)
+
+  const chatProviderNoBot = {
+    id: "chat-acme",
+    name: "Chat Acme",
+    status: "supported",
+    adapters: [
+      { id: "acme_bot", name: "Bot", identity: "bot", auth: "credential", device: false, capabilities: [], pairing: null, channel: null },
+      { id: "acme_self", name: "Self", identity: "self", auth: "oauth", device: true, capabilities: [], pairing: null, channel: null },
+    ],
+    areas: [{ area: "channel", state: "supported" }],
+    connections: [selfConn, revokedBot, uninstalledBot],
+  }
+  const genericExtWs = {
+    id: "ext_ws",
+    name: "Generic",
+    status: "supported",
+    adapters: [{ id: "ext_ws.bot", name: "Bot", identity: "bot", auth: "credential", device: false, capabilities: [], pairing: null, channel: null }],
+    areas: [{ area: "channel", state: "supported" }],
+    connections: [],
+  }
+  const codeProvider = {
+    id: "code-host",
+    name: "Code Host",
+    status: "supported",
+    adapters: [{ id: "code_app", name: "App", identity: "app", auth: "managed", device: false, capabilities: [], pairing: null, channel: null }],
+    areas: [{ area: "repo", state: "supported" }],
+    connections: [],
+  }
+
+  assert.deepEqual(providersMissingBot([chatProviderNoBot, genericExtWs, codeProvider], "im").map((p) => p.id), ["chat-acme"])
+  assert.deepEqual(providersMissingBot([chatProviderNoBot, genericExtWs, codeProvider], "calendar"), [])
+
+  const chatProviderWithBot = { ...chatProviderNoBot, connections: [selfConn, activeBot] }
+  assert.deepEqual(providersMissingBot([chatProviderWithBot], "im"), [])
+
+  const selfPlugin = { id: "acme-plugin", identities: ["self"] }
+  const botOnlyPlugin = { id: "acme-bot-plugin", identities: ["bot"] }
+  const dualPlugin = { id: "acme-dual-plugin", identities: ["self", "bot"] }
+  const selfInst = { id: "inst_self", provider: "chat-acme", provider_name: "Chat Acme", name: "User", status: "ok", missing: 0, identities: [{ kind: "you", connection: selfConn }] }
+  const botInst = { id: "inst_bot", provider: "chat-acme", provider_name: "Chat Acme", name: "Duty Bot", status: "ok", missing: 0, identities: [{ kind: "steve", connection: activeBot }] }
+
+  const layoutNoBot = buildProviderIdentityLayout(
+    chatProviderNoBot,
+    [selfInst],
+    [selfPlugin, botOnlyPlugin],
+    (p) => p.identities,
+  )
+  assert.equal(layoutNoBot.split, true)
+  assert.equal(layoutNoBot.hasBuiltInBotAdapter, true)
+  assert.equal(layoutNoBot.hasActiveBot, false)
+  assert.equal(layoutNoBot.expandBuiltInBotGuide, true)
+  assert.deepEqual(layoutNoBot.botInstallations, [])
+  assert.deepEqual(layoutNoBot.selfInstallations.map((i) => i.id), ["inst_self"])
+  assert.deepEqual(layoutNoBot.botPlugins.map((p) => p.id), ["acme-bot-plugin"])
+  assert.deepEqual(layoutNoBot.selfPlugins.map((p) => p.id), ["acme-plugin"])
+
+  const layoutWithBot = buildProviderIdentityLayout(
+    chatProviderWithBot,
+    [botInst, selfInst],
+    [selfPlugin, dualPlugin],
+    (p) => p.identities,
+  )
+  assert.equal(layoutWithBot.split, true)
+  assert.equal(layoutWithBot.hasActiveBot, true)
+  assert.equal(layoutWithBot.expandBuiltInBotGuide, false)
+  assert.deepEqual(layoutWithBot.botInstallations.map((i) => i.id), ["inst_bot"])
+  assert.deepEqual(layoutWithBot.selfInstallations.map((i) => i.id), ["inst_self"])
+  assert.deepEqual(layoutWithBot.selfPlugins.map((p) => p.id), ["acme-plugin", "acme-dual-plugin"])
+
+  const layoutNoBotAdapter = buildProviderIdentityLayout(codeProvider, [], [selfPlugin], (p) => p.identities)
+  assert.equal(layoutNoBotAdapter.split, false)
 })

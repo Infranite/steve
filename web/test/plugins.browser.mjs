@@ -311,13 +311,25 @@ try {
       "active connection row routes to #/integrations/connections/:id",
     )
 
+    assert.equal(
+      await im.locator('[data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
+      "#/integrations/feishu",
+    )
     const calendar = page.locator('[data-plugins-installed] [data-plugin="calendar"]')
     assert.equal(await calendar.locator('[data-plugin-destination="integrations"]').count(), 1)
+    assert.equal(
+      await calendar.locator('[data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
+      "#/integrations/calendar",
+    )
 
     /* B1 + S3-1 + S3-4: Detail sheet single companion CTA, directional version switch (install vs rollback), and single-overlay uninstall */
     await im.locator("[data-plugin-detail]").click()
     const sheet = page.locator('[data-plugin-detail-sheet="example-im"]')
     await sheet.waitFor()
+    assert.equal(
+      await sheet.locator('[data-plugin-detail-destination="integrations"]').getAttribute("data-plugin-detail-destination-href"),
+      "#/integrations/feishu",
+    )
     assert.equal(await sheet.locator("[data-plugin-detail-enable-companion]").count(), 1)
     assert.equal(await sheet.locator('[data-plugin-detail-companion] button').count(), 0, "S3-1: no duplicate enable button inside companion panel")
     assert.equal(await sheet.locator('[data-plugin-detail-connection="c1"]').count(), 1)
@@ -516,9 +528,15 @@ try {
       await page.locator("[data-plugin-install], [data-plugin-more], [data-plugin-companion-configure], [data-plugin-connect]").count(),
       0,
     )
-    assert.equal(await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').count(), 1)
+    assert.equal(
+      await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
+      "#/integrations/calendar",
+    )
     await page.locator('[data-plugins-tab="sources"]').click()
     assert.equal(await page.locator("[data-plugin-add], [data-store-refresh], [data-store-remove], [data-store-address]").count(), 0)
+    await page.locator('[data-plugins-tab="installed"]').click()
+    await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').click()
+    assert.equal(await page.evaluate(() => location.hash), "#/integrations/calendar")
     await page.close()
   }
 

@@ -331,6 +331,9 @@ export function PluginsSettingsPane() {
         <div className="flex flex-col gap-2" data-plugins-attention>
           {attention.downConnections.map(({ plugin, connection }) => {
             const acct = accountOf(mine, connection.connection)
+            const href = connection.connection
+              ? connectionDetailHref(connection.connection)
+              : pluginDestination(plugin)?.href ?? "#/integrations"
             return (
               <Notice
                 key={connection.instance}
@@ -340,8 +343,8 @@ export function PluginsSettingsPane() {
                   <Button
                     size="xs"
                     variant="ghost"
-                    onClick={() => go(connectionDetailHref(connection.connection))}
-                    data-plugin-down-link={connectionDetailHref(connection.connection)}
+                    onClick={() => go(href)}
+                    data-plugin-down-link={href}
                   >
                     {t(connection.connection ? "pages:plugins.toConnection" : "pages:plugins.toIntegrations")}
                   </Button>
@@ -863,13 +866,20 @@ function CompanionRow({
 
 function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
   const t = useT()
+  const destHref = pluginDestination(p)?.href ?? "#/integrations"
   if (!p.connections.length) {
     return (
       <IntegrationRow
         title={t("pages:plugins.noActiveConnections")}
         data-plugin-connections="0"
       >
-        <Button size="sm" variant="outline" onClick={() => go("#/integrations")} data-plugin-destination="integrations">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => go(destHref)}
+          data-plugin-destination="integrations"
+          data-plugin-destination-href={destHref}
+        >
           {t("pages:plugins.toIntegrations")}
           <ArrowUpRightIcon className="size-3.5" aria-hidden />
         </Button>
@@ -930,7 +940,14 @@ function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
         )
       })}
       <IntegrationRow title={t("pages:plugins.manageInIntegrations")}>
-        <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => go("#/integrations")} data-plugin-destination="integrations">
+        <Button
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          onClick={() => go(destHref)}
+          data-plugin-destination="integrations"
+          data-plugin-destination-href={destHref}
+        >
           {t("pages:plugins.toIntegrations")}
           <ArrowUpRightIcon className="size-3.5" aria-hidden />
         </Button>
@@ -1983,6 +2000,7 @@ function PluginDetailSheet({
                       go(dest.href)
                     }}
                     data-plugin-detail-destination={dest.kind}
+                    data-plugin-detail-destination-href={dest.href}
                   >
                     {t(
                       dest.kind === "integrations"
@@ -2405,7 +2423,7 @@ function UninstallDialog({
                   variant="ghost"
                   onClick={() => {
                     onClose()
-                    go("#/integrations")
+                    go(pluginDestination(p)?.href ?? "#/integrations")
                   }}
                 >
                   {t("pages:plugins.toIntegrations")}

@@ -56,7 +56,7 @@ export type UninstallImpact = {
 }
 
 export type PluginDestination =
-  | { kind: "integrations"; href: "#/integrations" }
+  | { kind: "integrations"; href: string }
   | { kind: "appearance"; href: "#/settings/look" }
   | { kind: "data"; href: "#/settings/data" }
   | null
@@ -680,7 +680,13 @@ export function summarizeUninstallImpact(plugin: Plugin): UninstallImpact | null
 
 /** Platform-agnostic destination route for managing or using an installed plugin. */
 export function pluginDestination(plugin: Plugin): PluginDestination {
-  if (plugin.kind === "provider") return { kind: "integrations", href: "#/integrations" }
+  if (plugin.kind === "provider") {
+    const platform = plugin.platform?.trim()
+    return {
+      kind: "integrations",
+      href: platform ? `#/integrations/${encodeURIComponent(platform)}` : "#/integrations",
+    }
+  }
   if (plugin.kind === "theme") return { kind: "appearance", href: "#/settings/look" }
   if (plugin.kind === "driver") return { kind: "data", href: "#/settings/data" }
   return null
