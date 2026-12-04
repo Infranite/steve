@@ -23,9 +23,10 @@ name: CI
 # `main` and `pre-online` pushes never cancel each other; within a branch, one running and at most one pending
 # run stay queued (`cancel-in-progress: false`). Merge queue runs stay independent.
 # cut-release.py releases the newest main commit whose own push run passed, with its release notes on top,
-# so nothing reaches a release untested on macOS. Branch rules on main and pre-online
+# so nothing reaches a release untested on macOS. Branch rules on main
 # require the `CI gate` check, by that name, and the `PR description` check of pr-description.yml
 # (the title and description lint, the only check an edited description re-runs). `merge_group` lets GitHub's own merge queue run it too.
+# pre-online has no branch rule; the coordinator merges into it only after a PR's CI passes.
 on:
   pull_request:
     branches: [main, pre-online]

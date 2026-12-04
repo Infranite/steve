@@ -2,8 +2,9 @@ name: PR description
 # The pull request's title and description (Conventional Commits title, issue link, release note,
 # upgrade trailers), checked by `ops/cut-release.py lint`. It is the only check that runs when a
 # description is edited, so fixing a description re-runs seconds of linting instead of the whole
-# CI workflow. Branch rules on main and pre-online require the `PR description` check, by that name, next to
+# CI workflow. Branch rules on main require the `PR description` check, by that name, next to
 # `CI gate`. A merge queue run has no description to check and passes.
+# pre-online has no branch rule; the coordinator merges into it only after a PR's CI passes.
 on:
   pull_request:
     branches: [main, pre-online]
