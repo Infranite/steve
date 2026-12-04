@@ -772,6 +772,15 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         1
     }
 
+    /// `connections.config` keys that determine this provider's transport endpoint.
+    ///
+    /// On reconnect, these keys are replaced wholesale from the newly verified `config` rather
+    /// than inherited from the previous row, so any key absent or `null` in the new `config` is
+    /// removed. Other keys keep additive merge behaviour. Default: `&[]`.
+    fn transport_config_keys(&self) -> &[&'static str] {
+        &[]
+    }
+
     /// Describes before disconnect whether this provider can revoke upstream credentials
     /// automatically and any copyable manual revocation hint.
     fn upstream_credential_info(&self, _config: &Value) -> UpstreamCredentialInfo {

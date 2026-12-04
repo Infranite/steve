@@ -1600,3 +1600,193 @@ async fn non_disconnect_lifecycle_paths_never_revoke_upstream() {
         fp.calls()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_replaces_provider_transport_config_keys_wholesale_and_preserves_other_keys() {
+    use steve_modules::accounts::connections::ConnCx;
+
+    struct TransportProvider {
+        id: &'static str,
+        system: &'static str,
+        account_handle: &'static str,
+        transport_keys: &'static [&'static str],
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionProvider for TransportProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn system(&self) -> &str {
+            self.system
+        }
+        fn name(&self) -> &str {
+            "Transport Test"
+        }
+        fn auth(&self) -> steve_modules::accounts::connections::AuthKind {
+            steve_modules::accounts::connections::AuthKind::Credential
+        }
+        fn caps(&self) -> &[&'static str] {
+            &["msg.receive"]
+        }
+        fn transport_config_keys(&self) -> &[&'static str] {
+            self.transport_keys
+        }
+        async fn verify(&self, _cx: &ConnCx) -> Result<AccountInfo, ProviderError> {
+            Ok(AccountInfo::new(self.account_handle, "Test Account"))
+        }
+    }
+
+    let declared = Arc::new(TransportProvider {
+        id: "transport_declared",
+        system: "ext_ws",
+        account_handle: "acct_declared",
+        transport_keys: &["url", "pin"],
+    });
+    let default_merge = Arc::new(TransportProvider {
+        id: "transport_default",
+        system: "fake",
+        account_handle: "acct_default",
+        transport_keys: &[],
+    });
+
+    let h = setup(vec![
+        declared as Arc<dyn ConnectionProvider>,
+        default_merge as Arc<dyn ConnectionProvider>,
+    ]);
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "其他聊天工具", "ext_ws", 1)?;
+            steve_store::Systems(w).upsert_declared("fake", "Fake", "fake", 1)
+        })
+        .unwrap();
+    let me = caller(WS, ME);
+
+    let load_cfg = |conn_id: &str| -> Value {
+        h.env
+            .store()
+            .read(|r| steve_store::Connections(r).get(conn_id))
+            .unwrap()
+            .expect("connection row")
+            .config
+    };
+
+    // 1. Initial WebSocket config with url + pin + unrelated key.
+    let first = h
+        .conns
+        .connect(
+            &me,
+            "transport_declared",
+            vec![("token".into(), Zeroizing::new("tok-1".into()))],
+            json!({
+                "url": "ws://127.0.0.1:18701/ws",
+                "pin": "sha256:oldpin",
+                "custom_keep": "stay"
+            }),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let conn_id = first.connection_id;
+
+    // 2. Reconnect without url/pin clears both stale transport keys while keeping custom_keep.
+    let second = h
+        .conns
+        .connect(
+            &me,
+            "transport_declared",
+            vec![("socket_path".into(), Zeroizing::new("/tmp/p.sock".into()))],
+            json!({"plugin_id": "openlark"}),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(second.reconnected);
+    assert_eq!(second.connection_id, conn_id);
+    let cfg2 = load_cfg(&conn_id);
+    assert_eq!(cfg2.get("url"), None, "stale url must be cleared: {cfg2}");
+    assert_eq!(cfg2.get("pin"), None, "stale pin must be cleared: {cfg2}");
+    assert_eq!(cfg2.get("plugin_id"), Some(&json!("openlark")));
+    assert_eq!(cfg2.get("custom_keep"), Some(&json!("stay")));
+
+    // 3. Reconnect with new url+pin, then reconnect with new url only -> pin is removed.
+    h.conns
+        .connect(
+            &me,
+            "transport_declared",
+            vec![("token".into(), Zeroizing::new("tok-2".into()))],
+            json!({"url": "ws://127.0.0.1:19999/ws", "pin": "sha256:newpin"}),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    h.conns
+        .connect(
+            &me,
+            "transport_declared",
+            vec![("token".into(), Zeroizing::new("tok-3".into()))],
+            json!({"url": "ws://127.0.0.1:20000/ws"}),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let cfg3 = load_cfg(&conn_id);
+    assert_eq!(cfg3.get("url"), Some(&json!("ws://127.0.0.1:20000/ws")));
+    assert_eq!(cfg3.get("pin"), None, "omitted pin must be removed: {cfg3}");
+
+    // 4. Explicit null also removes transport keys cleanly instead of persisting JSON null.
+    h.conns
+        .connect(
+            &me,
+            "transport_declared",
+            vec![("socket_path".into(), Zeroizing::new("/tmp/p2.sock".into()))],
+            json!({"url": null, "pin": null}),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let cfg4 = load_cfg(&conn_id);
+    assert_eq!(cfg4.get("url"), None);
+    assert_eq!(cfg4.get("pin"), None);
+
+    // 5. Default provider (`transport_config_keys() == &[]`) preserves additive merge for all keys.
+    let def_first = h
+        .conns
+        .connect(
+            &me,
+            "transport_default",
+            vec![("k".into(), Zeroizing::new("v1".into()))],
+            json!({"url": "https://keep.example", "extra": 1}),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    h.conns
+        .connect(
+            &me,
+            "transport_default",
+            vec![("k".into(), Zeroizing::new("v2".into()))],
+            json!({"extra": 2}),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let def_cfg = load_cfg(&def_first.connection_id);
+    assert_eq!(def_cfg.get("url"), Some(&json!("https://keep.example")));
+    assert_eq!(def_cfg.get("extra"), Some(&json!(2)));
+}

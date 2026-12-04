@@ -510,6 +510,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Connections integration overview queries handled. Labels: result (ok, error).",
     ),
     MetricSpec::counter(
+        "steve_connections_transport_keys_cleared_total",
+        Count,
+        "Stale provider-declared transport config keys removed during connection reconnect. Labels: adapter.",
+    ),
+    MetricSpec::counter(
         "steve_coordinator_self_executions_total",
         Count,
         "Items taken over by the coordinator (Steve) when no executor Bot was eligible. Label: source (card, setting).",

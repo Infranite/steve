@@ -6064,3 +6064,410 @@ async fn sync_one_ignores_superseded_slow_autosync_success_and_error() {
     srv.abort();
     p.stop_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconnect_old_websocket_ext_ws_via_plugins_connect_uses_unix_transport() {
+    use steve_channels::adapters::ext_ws;
+    use steve_channels::fake::v2::{CapabilityProfile, FakeChannelDriver};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+
+    struct NoGateway;
+    #[async_trait::async_trait]
+    impl steve_modules::Gateway for NoGateway {
+        async fn run(
+            &self,
+            _: steve_modules::Tier,
+            _: &str,
+            _: Duration,
+        ) -> std::result::Result<steve_modules::GatewayOut, steve_modules::gateway::GatewayError>
+        {
+            Err(steve_modules::gateway::GatewayError::Other(
+                "no gateway in plugin unit test".into(),
+            ))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    store
+        .write(|w| {
+            steve_store::UserRows(w).insert(&caller.me, &caller.ws, "u1", "Owner", "owner", 1)?;
+            w.members().add(&caller.ws, &caller.me, "owner", 1)
+        })
+        .unwrap();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    let mut reg = steve_modules::Registry::new();
+    steve_modules::accounts::connections::register(&mut reg);
+    let modules = Modules::new(store.clone(), Arc::new(NoGateway), reg);
+    let (_viewer, me_party) = steve_modules::accounts::service::start(&modules, &caller).unwrap();
+    store
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared(
+                ext_ws::SYSTEM,
+                ext_ws::SYSTEM_LABEL,
+                "ext_ws",
+                steve_store::now(),
+            )
+        })
+        .unwrap();
+
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .usage(p.usage_hook())
+    .provider(Arc::new(ext_ws::ExtWs::new()))
+    .build();
+
+    // Seed a pre-v2 WebSocket `ext_ws` connection matching production state before upgrading to
+    // openlark 0.3.0: Vault holds (`url`, `token`) and `connections.config` carries stale
+    // `url` + `pin` alongside `plugin_id`, identity metadata, and an unrelated field.
+    let old_cred_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "其他聊天工具 连接",
+            None,
+            vec![
+                (
+                    "url".into(),
+                    Zeroizing::new("ws://127.0.0.1:18701/ws".into()),
+                ),
+                (
+                    "token".into(),
+                    Zeroizing::new("old-v1-token-0123456789abcdef".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    let ts = steve_store::now();
+    let old_pin = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let account = store
+        .write(|w| {
+            steve_store::Accounts(w).insert(
+                &caller.ws,
+                &steve_store::account_rows::NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: "ext_ws".into(),
+                    party_id: me_party.id.clone(),
+                    kind: "personal".into(),
+                    handle: "feishu-tenant-prod:id:ou_owner_1".into(),
+                    handle_display: "feishu-tenant-prod:id:ou_owner_1".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: "connect".into(),
+                },
+            )
+        })
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: "con_v1_ws_prod".into(),
+                workspace_id: caller.ws.clone(),
+                account_id: account.id.clone(),
+                adapter: ext_ws::ADAPTER.into(),
+                auth: "credential".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                disabled_caps: Vec::new(),
+                credential_item: Some(old_cred_id.clone()),
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({
+                    "url": "ws://127.0.0.1:18701/ws",
+                    "pin": old_pin,
+                    "plugin_id": "openlark",
+                    "platform": "feishu",
+                    "realm": "feishu-tenant-prod",
+                    "me": "ou_owner_1",
+                    "identity": "self",
+                    "custom_keep": "preserved",
+                }),
+                last_sync: None,
+                created_by: caller.me.clone(),
+                revision: 1,
+                created: ts,
+                updated: ts,
+            })
+        })
+        .unwrap();
+
+    // Build a local v2 openlark 0.3.0 library speaking `channel.v2` NDJSON `hello` on
+    // `STEVE_PLUGIN_SOCK`, logging every accepted socket dial to `dials.txt`.
+    let mut sample_hello = steve_channel_api::ChannelDriver::hello(&FakeChannelDriver::new(
+        CapabilityProfile::DelegatedUser,
+    ))
+    .await
+    .unwrap();
+    sample_hello.plugin_id = steve_channel_api::PluginId::from("openlark");
+    sample_hello.plugin_version = "0.3.0".to_string();
+    sample_hello.platform_code = steve_channel_api::PlatformCode::from("feishu");
+    sample_hello.realm = steve_channel_api::RealmId::from("feishu-tenant-prod");
+    sample_hello.self_principal.id = steve_channel_api::PrincipalId::from("ou_owner_1");
+    sample_hello.profiles.push(steve_channel_api::ProfileDecl {
+        id: "calendar.v1".to_string(),
+        spec_version: 1,
+        capabilities: vec!["cal.read".to_string()],
+    });
+    sample_hello.time_ms = steve_channel_api::TimestampMs::now_utc();
+    sample_hello.validate().unwrap();
+    let hello_json = serde_json::to_string(&sample_hello).unwrap();
+    assert!(!hello_json.contains('\''));
+    let script = format!(
+        r#"#!/bin/sh
+exec python3 -c '
+import json, os, signal, socket, time
+sock_path = os.environ["STEVE_PLUGIN_SOCK"]
+dials_path = os.path.join(os.environ["STEVE_PLUGIN_DATA"], "dials.txt")
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+os.chmod(sock_path, 0o600)
+s.listen(16)
+hello_tpl = json.loads({hello_lit})
+stopping = False
+def on_term(_sig, _frame):
+    global stopping
+    stopping = True
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+s.settimeout(0.05)
+while not stopping:
+    try:
+        conn, _ = s.accept()
+    except socket.timeout:
+        continue
+    except Exception:
+        break
+    with open(dials_path, "a") as df:
+        df.write("1\n")
+    try:
+        conn.settimeout(0.05)
+        buf = b""
+        while not stopping:
+            try:
+                chunk = conn.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                req = json.loads(line.decode("utf-8"))
+                method = req.get("method")
+                if method == "hello":
+                    hello = dict(hello_tpl)
+                    hello["time_ms"] = int(time.time() * 1000)
+                    resp = {{"jsonrpc": "2.0", "id": req.get("id", 1), "result": hello}}
+                else:
+                    resp = {{"jsonrpc": "2.0", "id": req.get("id", 1), "result": {{}}}}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+s.close()
+'
+"#,
+        hello_lit = serde_json::to_string(&hello_json).unwrap(),
+    );
+
+    let lib_dir = home.path().join("openlark-lib");
+    std::fs::create_dir_all(lib_dir.join("dist")).unwrap();
+    let archive_rel = "dist/openlark-0.3.0.tar.gz";
+    let sha = install::tests::archive(
+        &lib_dir.join(archive_rel),
+        &[
+            ("bin/openlark", 0o755, script.as_bytes()),
+            ("VERSION", 0o644, b"0.3.0"),
+        ],
+    );
+    let size_bytes = std::fs::metadata(lib_dir.join(archive_rel)).unwrap().len();
+    let mut artifacts = serde_json::Map::new();
+    artifacts.insert(
+        env!("STEVE_BUILD_TARGET").into(),
+        json!({"url": archive_rel, "sha256": sha, "size_bytes": size_bytes}),
+    );
+    let lib_index = json!({
+        "store": index::STORE_FORMAT,
+        "name": {"en": "OpenLark Test", "zh-CN": "飞书测试库"},
+        "updated_at": 1796140800000u64,
+        "plugins": [{
+            "id": "openlark",
+            "kind": index::KIND_PROVIDER,
+            "platform": "feishu",
+            "platform_name": {"en": "Feishu", "zh-CN": "飞书"},
+            "identities": ["self"],
+            "name": "OpenLark",
+            "summary": "Feishu channel plugin",
+            "latest": "0.3.0",
+            "versions": [{
+                "version": "0.3.0",
+                "released_at": 1796140800000u64,
+                "protocol": index::PROVIDER_PROTOCOL,
+                "entry": "bin/openlark",
+                "config": [],
+                "artifacts": artifacts,
+            }],
+        }]
+    });
+    std::fs::write(
+        lib_dir.join(index::INDEX_FILE),
+        serde_json::to_vec(&lib_index).unwrap(),
+    )
+    .unwrap();
+
+    let added = p
+        .add_store(&caller, lib_dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&caller, &added.id, "openlark", None)
+        .await
+        .unwrap();
+
+    let connect_res = p
+        .connect(
+            &conns,
+            &caller,
+            true,
+            &added.id,
+            "openlark",
+            Some(Identity::Self_),
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+
+    let dials_file = connect_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v["instance"].as_str())
+        .map(|inst_id| p.instance_dir(inst_id).join("data").join("dials.txt"));
+    let dials_before_test = dials_file
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    let test_res = if connect_res.is_ok() {
+        Some(conns.test(&caller, "con_v1_ws_prod").await)
+    } else {
+        None
+    };
+    let dials_after_test = dials_file
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    let inst_socket = connect_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v["instance"].as_str())
+        .and_then(|inst_id| {
+            std::fs::read(p.instance_dir(inst_id).join("instance.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Instance>(&raw).ok())
+                .map(|inst| inst.socket)
+        });
+
+    p.stop_all().await;
+
+    let connected = connect_res.unwrap();
+    assert_eq!(
+        connected["connection"], "con_v1_ws_prod",
+        "plugins.connect must reconnect the existing account row: {connected}"
+    );
+
+    let row = store
+        .read(|r| steve_store::Connections(r).get("con_v1_ws_prod"))
+        .unwrap()
+        .expect("reconnected row");
+    assert_eq!(
+        row.config.get("url"),
+        None,
+        "stale url must be removed on reconnect: {}",
+        row.config
+    );
+    assert_eq!(
+        row.config.get("pin"),
+        None,
+        "stale pin must be removed on reconnect: {}",
+        row.config
+    );
+    assert_eq!(row.config["plugin_id"], "openlark");
+    assert_eq!(row.config["platform"], "feishu");
+    assert_eq!(row.config["custom_keep"], "preserved");
+
+    let new_cred_id = row
+        .credential_item
+        .as_deref()
+        .expect("new vault credential")
+        .to_owned();
+    assert_ne!(
+        new_cred_id, old_cred_id,
+        "reconnect must bind the new plugin vault item"
+    );
+    let (sock_val, token_val) = vault
+        .with_credential(&caller.ws, &new_cred_id, "test", "test", |c| {
+            (
+                c.text(ext_ws::SOCK).map(str::to_owned),
+                c.text("token").map(str::to_owned),
+            )
+        })
+        .unwrap();
+    assert_eq!(sock_val.as_deref(), inst_socket.as_deref());
+    assert!(
+        sock_val.as_deref().is_some_and(|s| !s.is_empty()),
+        "new vault credential must hold socket_path"
+    );
+    assert_eq!(
+        token_val, None,
+        "socket vault credential must not contain token"
+    );
+
+    let old_item = store
+        .read(|r| steve_store::vault_items::VaultItems(r).item(&old_cred_id))
+        .unwrap()
+        .expect("old vault item row remains tombstone");
+    assert_eq!(
+        old_item.status, "deleted",
+        "old v1 vault item must be destroyed after reconnect"
+    );
+
+    let test_out = test_res.expect("test ran").unwrap();
+    assert_eq!(test_out.status, "ok", "{test_out:?}");
+    assert!(test_out.health.last_ok > 0, "{test_out:?}");
+    assert!(
+        test_out.health.last_error.is_empty(),
+        "Unix socket health test must succeed without missing-token error: {:?}",
+        test_out.health
+    );
+    assert!(
+        dials_after_test > dials_before_test,
+        "conns.test must dial the Unix socket using persisted config+credential (before={dials_before_test}, after={dials_after_test})"
+    );
+}

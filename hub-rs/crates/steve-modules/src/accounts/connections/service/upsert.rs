@@ -270,6 +270,21 @@ impl Upserting<'_, '_> {
         c.status = "ok".into();
         c.granted_scopes = u.scopes.clone();
         merge(&mut c.config, &config);
+        let cleared_transport =
+            replace_transport_keys(&mut c.config, &config, p.transport_config_keys());
+        if !cleared_transport.is_empty() {
+            metrics::counter!(
+                "steve_connections_transport_keys_cleared_total",
+                "adapter" => c.adapter.clone(),
+            )
+            .increment(cleared_transport.len() as u64);
+            tracing::info!(
+                connection = %c.id,
+                adapter = %c.adapter,
+                cleared = ?cleared_transport,
+                "connection reconnect cleared stale transport config keys"
+            );
+        }
         put_key(&mut c.config, PAIR_KEY, pair);
         put_key(&mut c.config, CONFIG_VERSION_KEY, version);
         let available = p.available_caps_for(&c.granted_scopes, &c.config);
