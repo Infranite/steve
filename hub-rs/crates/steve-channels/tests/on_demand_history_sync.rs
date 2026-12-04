@@ -42,8 +42,8 @@ use steve_channels::conversations::Thread;
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_PEER_ID, FakeChannelDriver};
 use steve_channels::history_sync::{
-    BACKFILL_MAX_PAGES, BACKFILL_MAX_RANGE_MS, BACKFILL_MAX_SPACES, SpaceBackfillStatus,
-    SpaceHistorySyncConfig, SpaceSyncOutcome,
+    BACKFILL_MAX_PAGES, BACKFILL_MAX_RANGE_MS, BACKFILL_MAX_SPACES, SPACE_HISTORY_MAX_LOOKBACK_MS,
+    SPACE_HISTORY_OVERLAP_MS, SpaceBackfillStatus, SpaceHistorySyncConfig, SpaceSyncOutcome,
 };
 use steve_channels::v2_session::{
     self, V2_BASELINE_RECONNECT_MIN_GAP, V2_CURSOR_CONTAINER, V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS,
@@ -59,7 +59,7 @@ use steve_modules::testkit::{ME, OTHER, WS, WS2, caller};
 use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::base::Viewer;
-use steve_store::channel_positions::{self, ExternalCursor};
+use steve_store::channel_positions::{self, ExternalCursor, SpaceSyncState, SpaceSyncTail};
 use steve_store::{BusEvent, Store, StoreError};
 use steve_types::ChannelsEvent;
 use tempfile::TempDir;
@@ -599,6 +599,37 @@ fn count_non_history_messages_in_space(store: &Store, space_id: &str) -> i64 {
 
 fn total_chan_messages(store: &Store) -> i64 {
     steve_store::channel_message_repo::fixtures::total_messages(store).unwrap()
+}
+
+async fn wait_for_space_event(env: &TestEnv, space_id: &str) {
+    for _ in 0..100 {
+        let evs = env.take_events();
+        if evs.iter().any(|e| {
+            matches!(
+                e,
+                BusEvent::Domain(steve_types::DomainEvent::Channels(
+                    ChannelsEvent::Space { ws, id }
+                )) if ws.as_str() == WS && id.as_str() == space_id
+            )
+        }) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for ChannelsEvent::Space {{ ws: {WS}, id: {space_id} }}");
+}
+
+async fn wait_until<F>(desc: &str, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    for _ in 0..100 {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for: {desc}");
 }
 
 async fn api_call(
@@ -1143,8 +1174,9 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
             make_remote_msg("oc_od_stale", "om_od_2", "newer after ttl", later - 10_000),
         ],
     );
-    // Test 5 concurrent opens coalesce into 1 RPC call. Hold list_history briefly so all
-    // concurrent tasks overlap on `slot.in_flight` even across thread wakeup scheduling.
+    // Space already has 1 local row (`om_od_1`), so 5 concurrent opens return StartedInBackground
+    // (or Cooldown once finished) without waiting, while coalescing into 1 background RPC.
+    let _ = h.env.take_events();
     *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(80));
     let (r1, r2, r3, r4, r5) = tokio::join!(
         h.ch.sync_space_if_stale(&viewer, "spc_od_stale"),
@@ -1155,46 +1187,20 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
     );
     *drv.history_delay.lock().unwrap() = None;
     let results = [r1, r2, r3, r4, r5];
-    let synced_cnt = results
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                SpaceSyncOutcome::Synced {
-                    recovered: 1,
-                    status: SpaceBackfillStatus::Ok,
-                    ..
-                }
-            )
-        })
-        .count();
-    let coalesced_cnt = results
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                SpaceSyncOutcome::Coalesced {
-                    recovered: 1,
-                    status: SpaceBackfillStatus::Ok,
-                    ..
-                }
-            )
-        })
-        .count();
-    let cooldown_cnt = results
-        .iter()
-        .filter(|r| matches!(r, SpaceSyncOutcome::Cooldown))
-        .count();
-    assert_eq!(synced_cnt, 1, "expected 1 leader Synced: {results:?}");
     assert!(
-        coalesced_cnt >= 1,
-        "expected concurrent followers to coalesce: {results:?}"
+        results
+            .iter()
+            .any(|r| matches!(r, SpaceSyncOutcome::StartedInBackground)),
+        "expected populated concurrent opens to return StartedInBackground: {results:?}"
     );
-    assert_eq!(
-        synced_cnt + coalesced_cnt + cooldown_cnt,
-        5,
-        "unexpected outcomes: {results:?}"
+    assert!(
+        results.iter().all(|r| matches!(
+            r,
+            SpaceSyncOutcome::StartedInBackground | SpaceSyncOutcome::Cooldown
+        )),
+        "unexpected outcomes for populated space: {results:?}"
     );
+    wait_for_space_event(&h.env, "spc_od_stale").await;
     let calls = drv.history_calls_for("oc_od_stale");
     assert_eq!(calls.len(), 2, "5 concurrent opens must issue only 1 RPC");
     assert_eq!(calls[1].0, t1 - 60_000);
@@ -1214,7 +1220,7 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
     let entered = Arc::new(Notify::new());
     let proceed = Arc::new(Notify::new());
     *drv.mid_rpc_gate.lock().unwrap() = Some((entered.clone(), proceed.clone()));
-    h.env.clock.advance(6 * 60_000);
+    let t_superseded = h.env.clock.advance(6 * 60_000);
     let ch_clone = h.ch.clone();
     let v_clone = viewer.clone();
     let fut = tokio::spawn(async move {
@@ -1226,10 +1232,16 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
             )
             .await
     });
+    assert_eq!(fut.await.unwrap(), SpaceSyncOutcome::StartedInBackground);
     entered.notified().await;
     h.ch.history_sync().invalidate(WS, "spc_od_stale");
     proceed.notify_waiters();
-    let _ = fut.await.unwrap();
+    wait_until("superseded list_history RPC exits", || {
+        drv.active_history_calls.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    // Allow post-RPC generation check to run before probing the store/slot.
+    tokio::time::sleep(Duration::from_millis(30)).await;
     // Since the superseded worker's writeback was rejected, neither cooldown nor `later` advanced.
     assert_eq!(
         h.env
@@ -1240,11 +1252,23 @@ async fn on_demand_sync_fetches_stale_and_empty_dedups_concurrent_and_respects_c
     );
     let calls_before = drv.history_calls_for("oc_od_stale").len();
     let next_out = h.ch.sync_space_if_stale(&viewer, "spc_od_stale").await;
-    assert!(
-        matches!(next_out, SpaceSyncOutcome::Synced { .. }),
-        "expected fresh Synced after invalidate(), got {next_out:?}"
+    assert_eq!(
+        next_out,
+        SpaceSyncOutcome::StartedInBackground,
+        "expected fresh background sync after invalidate(), got {next_out:?}"
     );
-    assert_eq!(drv.history_calls_for("oc_od_stale").len(), calls_before + 1);
+    wait_until(
+        "post-invalidate background sync persists reconciled_at",
+        || {
+            drv.history_calls_for("oc_od_stale").len() == calls_before + 1
+                && h.env
+                    .store()
+                    .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_stale"))
+                    .unwrap()
+                    == Some(t_superseded)
+        },
+    )
+    .await;
     assert_eq!(h.thread.said_count(), 0);
 }
 
@@ -1768,15 +1792,10 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
     assert_eq!(non_history_before, 55);
     let said_before = h.thread.said_count();
     let core_before = h.core.calls().len();
+    let _ = h.env.take_events();
     let out_oc = h.ch.sync_space_if_stale(&viewer, "spc_gap_oc").await;
-    assert_eq!(
-        out_oc,
-        SpaceSyncOutcome::Synced {
-            recovered: 30,
-            duplicates: 60,
-            status: SpaceBackfillStatus::Ok,
-        }
-    );
+    assert_eq!(out_oc, SpaceSyncOutcome::StartedInBackground);
+    wait_for_space_event(&h.env, "spc_gap_oc").await;
     let oc_calls = drv.history_calls_for(oc_ext);
     assert_eq!(
         oc_calls.len(),
@@ -1868,15 +1887,10 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
     assert_eq!(non_history_dm_before, 1);
     let said_dm_before = h.thread.said_count();
     let core_dm_before = h.core.calls().len();
+    let _ = h.env.take_events();
     let out_dm = h.ch.sync_space_if_stale(&viewer, "spc_gap_dm").await;
-    assert_eq!(
-        out_dm,
-        SpaceSyncOutcome::Synced {
-            recovered: 5,
-            duplicates: 3,
-            status: SpaceBackfillStatus::Ok,
-        }
-    );
+    assert_eq!(out_dm, SpaceSyncOutcome::StartedInBackground);
+    wait_for_space_event(&h.env, "spc_gap_dm").await;
     let dm_msgs = all_messages_in_space(h.env.store(), "spc_gap_dm");
     assert_eq!(dm_msgs.len(), 8);
     assert_eq!(
@@ -1936,17 +1950,12 @@ async fn on_demand_sync_fills_middle_gap_between_t0_and_t2_despite_recent_live_m
         overlap_ms: 4 * 60_000,
         ..SpaceHistorySyncConfig::default()
     };
+    let _ = h.env.take_events();
     let out_overlap =
         h.ch.sync_space_if_stale_with_config(&viewer, "spc_gap_oc", cfg)
             .await;
-    assert_eq!(
-        out_overlap,
-        SpaceSyncOutcome::Synced {
-            recovered: 11,
-            duplicates: 48,
-            status: SpaceBackfillStatus::Ok,
-        }
-    );
+    assert_eq!(out_overlap, SpaceSyncOutcome::StartedInBackground);
+    wait_for_space_event(&h.env, "spc_gap_oc").await;
     let oc_calls_after = drv.history_calls_for(oc_ext);
     assert_eq!(
         oc_calls_after.len(),
@@ -2745,10 +2754,10 @@ async fn duplicate_page_token_and_future_manual_to_ms_do_not_corrupt_reconciled_
     assert_eq!(
         h.env
             .store()
-            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_dup_tok"))
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_dup_tok"))
             .unwrap(),
-        None,
-        "truncated duplicate-token backfill must not persist space_reconciled_at"
+        SpaceSyncState::default(),
+        "truncated duplicate-token backfill must not persist reconciled_at or tail"
     );
 
     // S3: Manual backfill with future `to_ms = now + 2d` clamps persisted reconciled timestamp to `<= done_now`.
@@ -2795,11 +2804,539 @@ async fn duplicate_page_token_and_future_manual_to_ms_do_not_corrupt_reconciled_
         "S3: space_reconciled_at must clamp future req.to_ms to done_now"
     );
 
-    // Advancing 6 minutes (> STALE_TTL) makes the space stale again instead of masking for 2 days.
-    h.env.clock.advance(6 * 60_000);
+    // Advancing 6 minutes (> STALE_TTL) makes the populated space stale again instead of masking for 2 days.
+    let follow_now = h.env.clock.advance(6 * 60_000);
     let follow = h.ch.sync_space_if_stale(&viewer, "spc_fut_bf").await;
-    assert!(
-        matches!(follow, SpaceSyncOutcome::Synced { .. }),
-        "clamped space must sync normally once STALE_TTL elapses, got {follow:?}"
+    assert_eq!(
+        follow,
+        SpaceSyncOutcome::StartedInBackground,
+        "clamped populated space must start background sync once STALE_TTL elapses, got {follow:?}"
     );
+    wait_until("spc_fut_bf follow-up advances space_reconciled_at", || {
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_fut_bf"))
+            .unwrap()
+            == Some(follow_now)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconciled_and_reopens_incrementally()
+ {
+    let h = setup();
+    let app = channels_api::routes(h.ch.clone()).with_state(h.env.modules.clone());
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let viewer = Viewer::bare(WS, ME);
+    let t0 = h.env.clock.now();
+
+    // Part A: Unreconciled busy group with 600 messages inside the 24h lookback (> 10 pages × 50).
+    let busy_ext = "oc_busy_trunc_01";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_busy_trunc",
+        "group",
+        busy_ext,
+        "Busy Truncated Group",
+        Some(t0 - 10_000),
+    );
+    let mut remote_msgs = Vec::with_capacity(600);
+    for i in 0..600usize {
+        let ts = t0 - 10 * 60 * 60_000 + (i as i64) * 50_000;
+        remote_msgs.push(make_remote_msg(
+            busy_ext,
+            &format!("om_busy_{i:04}"),
+            &format!("busy msg {i}"),
+            ts,
+        ));
+    }
+    let oldest_500_ms = remote_msgs[100].created_at.as_i64();
+    drv.set_space_history(busy_ext, remote_msgs.clone());
+
+    // Open #1 (empty locally): allow debug-mode ingestion of 500 messages to settle within test
+    // bounds; hits max_pages=10 (500 msgs), returns Truncated, records tail `[oldest_500_ms + 1, t0)`
+    // without claiming `reconciled_at`.
+    let out_1 =
+        h.ch.sync_space_if_stale_with_config(
+            &viewer,
+            "spc_busy_trunc",
+            SpaceHistorySyncConfig {
+                open_wait: Duration::from_secs(30),
+                ..SpaceHistorySyncConfig::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        out_1,
+        SpaceSyncOutcome::Synced {
+            recovered: 500,
+            duplicates: 0,
+            status: SpaceBackfillStatus::Truncated,
+        }
+    );
+    assert_eq!(drv.history_calls_for(busy_ext).len(), 10);
+    assert_eq!(
+        count_messages_in_space(h.env.store(), "spc_busy_trunc"),
+        500
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_busy_trunc"))
+            .unwrap(),
+        SpaceSyncState {
+            reconciled_at: None,
+            tail: Some(SpaceSyncTail {
+                from_ms: oldest_500_ms + 1,
+                to_ms: t0,
+            }),
+        }
+    );
+
+    // Restart simulation (`invalidate`) + reopen 30s later (< STALE_TTL): SQLite `tail` keeps it Fresh.
+    h.ch.history_sync().invalidate(WS, "spc_busy_trunc");
+    h.env.clock.advance(30_000);
+    assert_eq!(
+        h.ch.sync_space_if_stale(&viewer, "spc_busy_trunc").await,
+        SpaceSyncOutcome::Fresh
+    );
+    assert_eq!(drv.history_calls_for(busy_ext).len(), 10);
+
+    // Advance past TTL (+6m total from t0) and append 2 new messages; reopen must run only 1
+    // incremental RPC anchored at `t0 - OVERLAP` rather than re-walking 10 pages from `now - 24h`.
+    let t2 = h.env.clock.advance(5 * 60_000 + 30_000);
+    assert_eq!(t2, t0 + 6 * 60_000);
+    remote_msgs.push(make_remote_msg(
+        busy_ext,
+        "om_busy_new_1",
+        "busy new 1",
+        t2 - 20_000,
+    ));
+    remote_msgs.push(make_remote_msg(
+        busy_ext,
+        "om_busy_new_2",
+        "busy new 2",
+        t2 - 10_000,
+    ));
+    drv.set_space_history(busy_ext, remote_msgs);
+
+    let _ = h.env.take_events();
+    let out_2 = h.ch.sync_space_if_stale(&viewer, "spc_busy_trunc").await;
+    assert_eq!(out_2, SpaceSyncOutcome::StartedInBackground);
+    wait_for_space_event(&h.env, "spc_busy_trunc").await;
+
+    let calls_after_reopen = drv.history_calls_for(busy_ext);
+    assert_eq!(
+        calls_after_reopen.len(),
+        11,
+        "truncated reopen must run 1 incremental RPC instead of 10 duplicate pages: {calls_after_reopen:?}"
+    );
+    assert_eq!(calls_after_reopen[10].0, t0 - SPACE_HISTORY_OVERLAP_MS);
+    assert_eq!(calls_after_reopen[10].1, t2);
+    assert_eq!(calls_after_reopen[10].2, HistoryOrder::Desc);
+    assert_eq!(
+        count_messages_in_space(h.env.store(), "spc_busy_trunc"),
+        502
+    );
+    // Older 100-message gap before `oldest_500_ms + 1` must remain unreconciled (`reconciled_at == None`).
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_busy_trunc"))
+            .unwrap(),
+        SpaceSyncState {
+            reconciled_at: None,
+            tail: Some(SpaceSyncTail {
+                from_ms: oldest_500_ms + 1,
+                to_ms: t2,
+            }),
+        }
+    );
+
+    // Narrow manual backfill covering `[t0 - 11h, oldest_500_ms + 60s)` heals the older 100
+    // messages (`count == 602`) without reaching the full lookback horizon, so `reconciled_at`
+    // stays `None` and `tail` remains anchored.
+    let bf_url = format!("/channels/connections/{}/backfill", h.con);
+    let (st, _) = api_call(
+        &app,
+        WS,
+        ME,
+        "POST",
+        &bf_url,
+        Some(json!({
+            "space_ids": ["spc_busy_trunc"],
+            "from_ms": t0 - 11 * 60 * 60_000,
+            "to_ms": oldest_500_ms + 60_000,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        count_messages_in_space(h.env.store(), "spc_busy_trunc"),
+        602
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_busy_trunc"))
+            .unwrap(),
+        SpaceSyncState {
+            reconciled_at: None,
+            tail: Some(SpaceSyncTail {
+                from_ms: oldest_500_ms + 1,
+                to_ms: t2,
+            }),
+        }
+    );
+
+    // Full-horizon manual backfill (`from_ms <= done_now - SPACE_HISTORY_MAX_LOOKBACK_MS`) covering
+    // up to `tail.from_ms` promotes `reconciled_at = Some(t2)` and clears `tail`.
+    let (st, _) = api_call(
+        &app,
+        WS,
+        ME,
+        "POST",
+        &bf_url,
+        Some(json!({
+            "space_ids": ["spc_busy_trunc"],
+            "from_ms": t0 - SPACE_HISTORY_MAX_LOOKBACK_MS - 60_000,
+            "to_ms": oldest_500_ms + 60_000,
+            "max_pages": 5,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        count_messages_in_space(h.env.store(), "spc_busy_trunc"),
+        602
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_busy_trunc"))
+            .unwrap(),
+        SpaceSyncState {
+            reconciled_at: Some(t2),
+            tail: None,
+        }
+    );
+
+    // Part B: Previously reconciled group experiences a burst (> page_limit * max_pages) past TTL.
+    let burst_ext = "oc_burst_trunc_01";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_burst_trunc",
+        "group",
+        burst_ext,
+        "Burst Group",
+        Some(t2 - 30 * 60_000),
+    );
+    let r_prev = t2;
+    h.env
+        .store()
+        .write(|w| {
+            channel_positions::save_space_reconciled_at(
+                w,
+                WS,
+                &h.con,
+                "spc_burst_trunc",
+                r_prev,
+                r_prev,
+            )
+        })
+        .unwrap();
+
+    let t_burst = h.env.clock.advance(10 * 60_000);
+    let mut burst_msgs: Vec<_> = (0..120usize)
+        .map(|i| {
+            make_remote_msg(
+                burst_ext,
+                &format!("om_burst_{i:03}"),
+                &format!("burst {i}"),
+                r_prev + 1_000 + (i as i64) * 4_000,
+            )
+        })
+        .collect();
+    let oldest_60_ms = burst_msgs[60].created_at.as_i64();
+    drv.set_space_history(burst_ext, burst_msgs.clone());
+
+    let burst_cfg = SpaceHistorySyncConfig {
+        page_limit: 20,
+        max_pages: 3,
+        ..SpaceHistorySyncConfig::default()
+    };
+    let b1 =
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_burst_trunc", burst_cfg)
+            .await;
+    assert_eq!(
+        b1,
+        SpaceSyncOutcome::Synced {
+            recovered: 60,
+            duplicates: 0,
+            status: SpaceBackfillStatus::Truncated,
+        }
+    );
+    assert_eq!(drv.history_calls_for(burst_ext).len(), 3);
+    // `reconciled_at` remains pinned at `r_prev` while `tail` anchors the recovered upper edge.
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_burst_trunc"))
+            .unwrap(),
+        SpaceSyncState {
+            reconciled_at: Some(r_prev),
+            tail: Some(SpaceSyncTail {
+                from_ms: oldest_60_ms + 1,
+                to_ms: t_burst,
+            }),
+        }
+    );
+
+    let t_burst_reopen = h.env.clock.advance(6 * 60_000);
+    burst_msgs.push(make_remote_msg(
+        burst_ext,
+        "om_burst_after",
+        "burst followup",
+        t_burst_reopen - 5_000,
+    ));
+    drv.set_space_history(burst_ext, burst_msgs);
+
+    let _ = h.env.take_events();
+    let b2 =
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_burst_trunc", burst_cfg)
+            .await;
+    assert_eq!(b2, SpaceSyncOutcome::StartedInBackground);
+    wait_for_space_event(&h.env, "spc_burst_trunc").await;
+
+    let burst_calls = drv.history_calls_for(burst_ext);
+    assert_eq!(
+        burst_calls.len(),
+        4,
+        "reopen after burst must use 1 incremental RPC"
+    );
+    assert_eq!(burst_calls[3].0, t_burst - SPACE_HISTORY_OVERLAP_MS);
+    assert_eq!(burst_calls[3].1, t_burst_reopen);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| channel_positions::space_sync_state(r, &h.con, "spc_burst_trunc"))
+            .unwrap(),
+        SpaceSyncState {
+            reconciled_at: Some(r_prev),
+            tail: Some(SpaceSyncTail {
+                from_ms: oldest_60_ms + 1,
+                to_ms: t_burst_reopen,
+            }),
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_open_with_local_records_returns_immediately_while_empty_space_waits_bounded() {
+    use steve_channel_api::{InboundEnvelope, InboundEvent};
+    use steve_channels::inbound_v2::{self, InboundV2Outcome};
+
+    let h = setup();
+    let drv = Arc::new(HistoryTestDriver::new(CapabilityProfile::DelegatedUser));
+    v2_session::register_v2_driver(&h.ch, WS, &h.con, drv.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let bound = h.ch.drivers().get(&h.con).expect("bound driver");
+    let viewer = Viewer::bare(WS, ME);
+    let now = h.env.clock.now();
+
+    // 1. Populated space (has 1 row in `chan_messages`): open returns StartedInBackground without
+    //    waiting on a slow RPC, coalesces concurrent callers, and emits ChannelsEvent::Space when new
+    //    messages arrive.
+    let pop_ext = "oc_open_populated";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_open_pop",
+        "group",
+        pop_ext,
+        "Populated Group",
+        Some(now - 20 * 60_000),
+    );
+    let local_msg = make_remote_msg(pop_ext, "om_pop_0", "already local", now - 20 * 60_000);
+    let out_live = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("live:om_pop_0"),
+            cursor: None,
+            occurred_at: local_msg.created_at,
+            time_precision_ms: 1000,
+            received_at: local_msg.created_at,
+            payload: InboundEvent::MessageCreated(local_msg.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_live,
+        InboundV2Outcome::StoredMessage {
+            duplicate: false,
+            ..
+        }
+    ));
+    let remote_new = make_remote_msg(pop_ext, "om_pop_1", "new in background", now - 60_000);
+    drv.set_space_history(pop_ext, vec![local_msg.clone(), remote_new.clone()]);
+
+    let _ = h.env.take_events();
+    *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(250));
+    let slow_cfg = SpaceHistorySyncConfig {
+        open_wait: Duration::from_secs(2),
+        ..SpaceHistorySyncConfig::default()
+    };
+    let t0_wall = Instant::now();
+    let (o1, o2) = tokio::join!(
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_open_pop", slow_cfg),
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_open_pop", slow_cfg),
+    );
+    let elapsed_pop = t0_wall.elapsed();
+
+    assert!(
+        matches!(o1, SpaceSyncOutcome::StartedInBackground)
+            && matches!(o2, SpaceSyncOutcome::StartedInBackground),
+        "populated space open must return StartedInBackground: o1={o1:?} o2={o2:?}"
+    );
+    assert!(
+        elapsed_pop < Duration::from_millis(180),
+        "populated space open blocked {elapsed_pop:?} instead of returning immediately"
+    );
+    wait_for_space_event(&h.env, "spc_open_pop").await;
+    *drv.history_delay.lock().unwrap() = None;
+    assert_eq!(drv.history_calls_for(pop_ext).len(), 1);
+    assert_eq!(count_messages_in_space(h.env.store(), "spc_open_pop"), 2);
+
+    // 2. Reopen populated space past TTL when 0 new messages exist: returns immediately and emits 0
+    //    spurious ChannelsEvent::Space events.
+    let later = h.env.clock.advance(6 * 60_000);
+    let _ = h.env.take_events();
+    let o3 =
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_open_pop", slow_cfg)
+            .await;
+    assert_eq!(o3, SpaceSyncOutcome::StartedInBackground);
+    wait_until("reconciled_at advances with 0 recovered messages", || {
+        h.env
+            .store()
+            .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_open_pop"))
+            .unwrap()
+            == Some(later)
+    })
+    .await;
+    let spurious = h.env.take_events().into_iter().any(|e| {
+        matches!(
+            e,
+            BusEvent::Domain(steve_types::DomainEvent::Channels(
+                ChannelsEvent::Space { ws, id }
+            )) if ws.as_str() == WS && id.as_str() == "spc_open_pop"
+        )
+    });
+    assert!(
+        !spurious,
+        "0-recovered background sync on populated space must not emit ChannelsEvent::Space"
+    );
+
+    // 3. Empty space (0 rows in `chan_messages`, even with `spaces.last_message` metadata present):
+    //    still waits bounded up to `open_wait` and coalesces concurrent callers.
+    let empty_fast_ext = "oc_open_empty_fast";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_open_empty_fast",
+        "group",
+        empty_fast_ext,
+        "Empty Fast Group",
+        Some(later - 20 * 60_000),
+    );
+    drv.set_space_history(
+        empty_fast_ext,
+        vec![make_remote_msg(
+            empty_fast_ext,
+            "om_ef_1",
+            "empty recovered",
+            later - 60_000,
+        )],
+    );
+    *drv.history_delay.lock().unwrap() = Some(Duration::from_millis(40));
+    let empty_cfg = SpaceHistorySyncConfig {
+        open_wait: Duration::from_secs(1),
+        ..SpaceHistorySyncConfig::default()
+    };
+    let (e1, e2, e3) = tokio::join!(
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_open_empty_fast", empty_cfg),
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_open_empty_fast", empty_cfg),
+        h.ch.sync_space_if_stale_with_config(&viewer, "spc_open_empty_fast", empty_cfg),
+    );
+    *drv.history_delay.lock().unwrap() = None;
+    let empty_res = [e1, e2, e3];
+    assert_eq!(
+        empty_res
+            .iter()
+            .filter(|r| matches!(r, SpaceSyncOutcome::Synced { recovered: 1, .. }))
+            .count(),
+        1,
+        "{empty_res:?}"
+    );
+    assert_eq!(
+        empty_res
+            .iter()
+            .filter(|r| matches!(r, SpaceSyncOutcome::Coalesced { recovered: 1, .. }))
+            .count(),
+        2,
+        "{empty_res:?}"
+    );
+    assert_eq!(drv.history_calls_for(empty_fast_ext).len(), 1);
+
+    // 4. Empty space whose RPC exceeds `open_wait` waits bounded and returns TimedOutInBackground,
+    //    then emits ChannelsEvent::Space when background finishes.
+    let empty_slow_ext = "oc_open_empty_slow";
+    seed_space(
+        h.env.store(),
+        WS,
+        &h.con,
+        "spc_open_empty_slow",
+        "group",
+        empty_slow_ext,
+        "Empty Slow Group",
+        Some(later - 20 * 60_000),
+    );
+    drv.set_space_history(empty_slow_ext, Vec::new());
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    *drv.mid_rpc_gate.lock().unwrap() = Some((entered.clone(), proceed.clone()));
+    let _ = h.env.take_events();
+    let t_empty_wall = Instant::now();
+    let slow_empty =
+        h.ch.sync_space_if_stale_with_config(
+            &viewer,
+            "spc_open_empty_slow",
+            SpaceHistorySyncConfig {
+                open_wait: Duration::from_millis(60),
+                ..SpaceHistorySyncConfig::default()
+            },
+        )
+        .await;
+    let waited = t_empty_wall.elapsed();
+    assert_eq!(slow_empty, SpaceSyncOutcome::TimedOutInBackground);
+    assert!(
+        waited >= Duration::from_millis(50) && waited < Duration::from_millis(500),
+        "empty slow open should wait bounded near 60ms, got {waited:?}"
+    );
+    entered.notified().await;
+    proceed.notify_waiters();
+    wait_for_space_event(&h.env, "spc_open_empty_slow").await;
 }

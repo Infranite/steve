@@ -111,6 +111,19 @@ pub fn get_in_space(r: &mut impl Read, space: &str, id: &str) -> Result<Option<M
     )
 }
 
+/// Returns `true` when `space` already has at least one stored message row in `chan_messages`.
+pub fn has_any_in_space(r: &mut impl Read, space: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("id")
+            .from("chan_messages")
+            .and_where(Expr::col("space_id").eq(space))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
 pub fn page(
     r: &mut impl Read,
     space: &str,
