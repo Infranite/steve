@@ -889,7 +889,7 @@ async fn disclose(a: &Args, scratch: &Path) {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|e| e["source_type"] != "span")
+            .filter(|e| !matches!(e["source_type"].as_str(), Some("span" | "skip")))
             .cloned()
             .collect();
         let (knowledge, complete) = steve_store::Store::read_file(Path::new(&db), |c| {
