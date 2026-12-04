@@ -493,6 +493,12 @@ impl<T: steve_calendar::CalendarSource> steve_calendar::CalendarSource for Local
     fn adapter(&self) -> &str {
         self.inner.adapter()
     }
+    fn cached_features(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Option<steve_calendar::Features> {
+        self.inner.cached_features(cx)
+    }
     async fn features(
         &self,
         cx: &steve_modules::accounts::connections::ConnCx,

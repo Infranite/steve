@@ -23,7 +23,7 @@ import { knownTz, loadSources, useAgenda, useSources } from "./data"
 import { ME_TIMEZONE_HREF } from "@/timezone"
 import { EventBody } from "./event"
 import { daysLabel, monthLabel, syncTimeLabel } from "./format"
-import { browserTz, colorOf, dayIn, sameClock, daysOf, isDay, isSourcePaused, isSourceReadOnly, lastSyncedAtOf, nextMeeting, onDay, step, summarize, todoDay, type CalEvent, type View } from "./model"
+import { browserTz, colorOf, countLiveFailedCalendars, dayIn, sameClock, daysOf, isDay, isSourcePaused, isSourceReadOnly, lastSyncedAtOf, nextMeeting, onDay, step, summarize, todoDay, type CalEvent, type View } from "./model"
 import { AgendaList, Legend, MiniMonth, MonthGrid, SourcesRail, TimeGrid, WeekStrip, type Colors, type Nav } from "./parts"
 import { DayCard, DueList, NextCard } from "./side"
 import { Unconnected } from "./unconnected"
@@ -110,10 +110,10 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   )
   const back: [string, string] = [href(view, d), t("calendar:title")]
 
-  /* how fresh the copy is: the oldest of your visible (managed + subscribed) calendars, and how many failed */
+  /* how fresh the copy is: the oldest of your visible (managed + subscribed) calendars, and live failures */
   const visibleCals = (sources ?? []).flatMap((s) => s.calendars).filter((c) => c.enabled && !c.gone && (c.scope === "mine" || c.scope === "subscribed"))
   const synced = visibleCals.map((c) => c.synced_at).filter((x): x is number => x != null)
-  const failed = visibleCals.filter((c) => c.sync_state === "error").length
+  const failed = countLiveFailedCalendars(sources ?? [])
   const sub = connected ? (
     <span className="flex flex-wrap items-center gap-x-2 gap-y-1" data-cal-fresh>
       <span>{synced.length ? t("calendar:fresh.asOf", { ago: ago(Math.min(...synced), { now }) }) : t(allPaused ? "calendar:fresh.notSyncedPaused" : "calendar:fresh.notYet")}</span>

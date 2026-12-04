@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, isSourcePaused, isSourceReadOnly, lastOfMonth, lastSyncedAtOf, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
+  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, countLiveFailedCalendars, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, isSourcePaused, isSourceReadOnly, lastOfMonth, lastSyncedAtOf, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
   minutesOn, mondayOf, MONTH_CELL_MAX_ROWS, sameClock, monthGrid, monthWeeks, nextMeeting, plusDays, plusMonths, rangeOf, safeUrl, step, summarize, todoDay, tzOffsetForRange, tzOffsetLabel, colorOf,
 } from "../src/calendar/model.ts"
 
@@ -385,4 +385,35 @@ test("structured source status helpers detect paused and read-only without inspe
     2500,
   )
   assert.equal(lastSyncedAtOf([{ status: "paused", calendars: [{ synced_at: null }, { synced_at: 9999, gone: true }] }]), null)
+
+  assert.equal(
+    countLiveFailedCalendars([
+      {
+        status: "paused",
+        calendars: [
+          { enabled: true, gone: false, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: false, scope: "subscribed", sync_state: "error" },
+        ],
+      },
+      {
+        status: "ok",
+        calendars: [
+          { enabled: true, gone: false, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: false, scope: "subscribed", sync_state: "error" },
+          { enabled: false, gone: false, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: true, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: false, scope: "person", sync_state: "error" },
+          { enabled: true, gone: false, scope: "unassigned", sync_state: "error" },
+          { enabled: true, gone: false, scope: "mine", sync_state: "ok" },
+        ],
+      },
+      {
+        status: "error",
+        calendars: [
+          { enabled: true, gone: false, scope: "subscribed", sync_state: "error" },
+        ],
+      },
+    ]),
+    3,
+  )
 })

@@ -1379,3 +1379,250 @@ async fn ext_ws_paused_connection_keeps_19_calendars_visible_without_rpc_and_wak
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_builtin_ics_and_demo_sources_keep_features_and_reject_writes_through_hub_wrappers()
+{
+    let e = start_with(&[("STEVE_CALENDAR_DEMO", "1".into())]).await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+
+    // 1) Unsynced paused built-in ICS connection (wrapped in LocalizedCalendar<IcsSource>).
+    let (st, created_ics) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter": "ics", "fields": {}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{created_ics}");
+    let ics_conn = created_ics["id"].as_str().unwrap().to_string();
+
+    let (st, paused_ics) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{ics_conn}"),
+            Some(json!({"paused": true})),
+        )
+        .await;
+    assert_eq!(st, 200, "{paused_ics}");
+    assert_eq!(paused_ics["status"], "paused");
+
+    let expected_ics_features = json!(["ical_uid", "instances"]);
+    let (st, sources) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(st, 200, "{sources}");
+    let ics_entry = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["connection_id"] == ics_conn)
+        .unwrap_or_else(|| panic!("paused unsynced ics source missing from {sources}"));
+    assert_eq!(ics_entry["status"], "paused");
+    assert_eq!(ics_entry["read_only"], true);
+    assert!(ics_entry["last_synced_at"].is_null(), "{ics_entry}");
+    assert_eq!(ics_entry["calendars"], json!([]));
+    assert_eq!(ics_entry["features"], expected_ics_features);
+
+    let (st, single_ics) = e
+        .call("GET", &format!("/api/calendar/sources/{ics_conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{single_ics}");
+    assert_eq!(single_ics["status"], "paused");
+    assert_eq!(single_ics["read_only"], true);
+    assert_eq!(single_ics["features"], expected_ics_features);
+
+    let (st, sync_err) = e
+        .call(
+            "POST",
+            &format!("/api/calendar/sources/{ics_conn}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(st, 409, "{sync_err}");
+    assert_eq!(sync_err["reason"], "calendar.paused");
+
+    let empty_ics = "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR\n";
+    let (st, put_err) = e
+        .call(
+            "PUT",
+            &format!("/api/calendar/sources/{ics_conn}/ics"),
+            Some(json!({"name": "a.ics", "text": empty_ics})),
+        )
+        .await;
+    assert_eq!(st, 409, "{put_err}");
+    assert_eq!(put_err["reason"], "calendar.paused");
+
+    // 2) Resume, upload a real ICS file so a cached calendar exists, then pause again.
+    let (st, resumed_ics) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{ics_conn}"),
+            Some(json!({"paused": false})),
+        )
+        .await;
+    assert_eq!(st, 200, "{resumed_ics}");
+
+    let today_utc = jiff::Timestamp::from_millisecond(steve_store::now())
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    let ymd = format!(
+        "{:04}{:02}{:02}",
+        today_utc.year(),
+        today_utc.month(),
+        today_utc.day()
+    );
+    let sample_ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Steve//Test//EN\r\nBEGIN:VEVENT\r\nUID:wrapped-1@example.test\r\nDTSTART:{ymd}T090000Z\r\nDTEND:{ymd}T100000Z\r\nSUMMARY:Wrapped ICS Event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let (st, uploaded) = e
+        .call(
+            "PUT",
+            &format!("/api/calendar/sources/{ics_conn}/ics"),
+            Some(json!({"name": "wrapped.ics", "text": sample_ics})),
+        )
+        .await;
+    assert_eq!(st, 200, "{uploaded}");
+    let uploaded = if uploaded["calendars"].as_array().unwrap().is_empty() {
+        let (st, synced) = e
+            .call(
+                "POST",
+                &format!("/api/calendar/sources/{ics_conn}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(st, 200, "{synced}");
+        synced
+    } else {
+        uploaded
+    };
+    let ics_cals = uploaded["calendars"].as_array().unwrap();
+    assert_eq!(ics_cals.len(), 1, "{uploaded}");
+    let ics_cal_id = ics_cals[0]["id"].as_str().unwrap().to_string();
+
+    let (st, repaused_ics) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{ics_conn}"),
+            Some(json!({"paused": true})),
+        )
+        .await;
+    assert_eq!(st, 200, "{repaused_ics}");
+
+    let (st, single_synced_ics) = e
+        .call("GET", &format!("/api/calendar/sources/{ics_conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{single_synced_ics}");
+    assert_eq!(single_synced_ics["status"], "paused");
+    assert_eq!(single_synced_ics["read_only"], true);
+    assert!(
+        single_synced_ics["last_synced_at"].is_i64(),
+        "{single_synced_ics}"
+    );
+    assert_eq!(single_synced_ics["calendars"].as_array().unwrap().len(), 1);
+    assert_eq!(single_synced_ics["features"], expected_ics_features);
+
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/api/calendar/sources/{ics_conn}/sync"),
+            None,
+        ),
+        (
+            "PUT",
+            format!("/api/calendar/sources/{ics_conn}/ics"),
+            Some(json!({"name": "b.ics", "text": empty_ics})),
+        ),
+        (
+            "PATCH",
+            format!("/api/calendar/calendars/{ics_cal_id}"),
+            Some(json!({"color": "#8b5cf6"})),
+        ),
+    ] {
+        let (st, err) = e.call(method, &path, body).await;
+        assert_eq!(st, 409, "{method} {path}: {err}");
+        assert_eq!(err["reason"], "calendar.paused");
+    }
+
+    // 3) Synced paused built-in cal_demo connection (wrapped in LocalizedCalendar<DemoSource>).
+    let (st, created_demo) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter": "cal_demo", "fields": {}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{created_demo}");
+    let demo_conn = created_demo["id"].as_str().unwrap().to_string();
+
+    eventually("wrapped cal_demo completes initial background sync", || {
+        let e = &e;
+        let demo_conn = demo_conn.clone();
+        async move {
+            let (st, src) = e
+                .call("GET", &format!("/api/calendar/sources/{demo_conn}"), None)
+                .await;
+            st == 200
+                && src["calendars"].as_array().is_some_and(|cals| {
+                    !cals.is_empty() && cals.iter().all(|c| c["synced_at"].is_i64())
+                })
+        }
+    })
+    .await;
+
+    let (st, paused_demo) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{demo_conn}"),
+            Some(json!({"paused": true})),
+        )
+        .await;
+    assert_eq!(st, 200, "{paused_demo}");
+    assert_eq!(paused_demo["status"], "paused");
+
+    let expected_demo_features = json!(["freebusy", "ical_uid", "instances"]);
+    let (st, all_sources) = e.call("GET", "/api/calendar/sources", None).await;
+    assert_eq!(st, 200, "{all_sources}");
+    let demo_list_entry = all_sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["connection_id"] == demo_conn)
+        .unwrap_or_else(|| panic!("paused cal_demo source missing from {all_sources}"));
+    assert_eq!(demo_list_entry["status"], "paused");
+    assert_eq!(demo_list_entry["read_only"], true);
+    assert!(
+        demo_list_entry["last_synced_at"].is_i64(),
+        "{demo_list_entry}"
+    );
+    assert_eq!(demo_list_entry["features"], expected_demo_features);
+
+    let (st, demo_single) = e
+        .call("GET", &format!("/api/calendar/sources/{demo_conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{demo_single}");
+    assert_eq!(demo_single["status"], "paused");
+    assert_eq!(demo_single["read_only"], true);
+    assert!(demo_single["last_synced_at"].is_i64(), "{demo_single}");
+    assert_eq!(demo_single["features"], expected_demo_features);
+    let demo_cal_id = demo_single["calendars"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/api/calendar/sources/{demo_conn}/sync"),
+            None,
+        ),
+        (
+            "PATCH",
+            format!("/api/calendar/calendars/{demo_cal_id}"),
+            Some(json!({"color": "#8b5cf6"})),
+        ),
+    ] {
+        let (st, err) = e.call(method, &path, body).await;
+        assert_eq!(st, 409, "{method} {path}: {err}");
+        assert_eq!(err["reason"], "calendar.paused");
+    }
+}

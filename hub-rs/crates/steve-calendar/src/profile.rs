@@ -271,9 +271,7 @@ pub trait CalendarSource: Send + Sync {
     fn adapter(&self) -> &str;
     /// Features known locally from static adapter capabilities or stored connection config.
     /// Must never perform network I/O or open a remote session; used for paused connections.
-    fn cached_features(&self, _cx: &ConnCx) -> Option<Features> {
-        None
-    }
+    fn cached_features(&self, cx: &ConnCx) -> Option<Features>;
     /// The features of this connection's calendar side; `None`: the connection is no calendar source
     /// (a connector without the profile).
     async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError>;
@@ -320,9 +318,7 @@ pub trait CalendarSource: Send + Sync {
 pub trait ProfileCall: Send + Sync {
     fn adapter(&self) -> &str;
     /// Stored `calendar.v1` features read locally without network I/O.
-    fn cached_declared(&self, _cx: &ConnCx) -> Option<Features> {
-        None
-    }
+    fn cached_declared(&self, cx: &ConnCx) -> Option<Features>;
     /// The `features` of the connection's `calendar.v1` declaration; `None` when it has none.
     async fn declared(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError>;
     async fn call(&self, cx: &ConnCx, method: &str, args: Value) -> Result<Value, SourceError>;

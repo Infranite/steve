@@ -172,7 +172,11 @@ function paused19Events() {
  * "partialPaused" (one active ICS connection + one paused 19-calendar connection) */
 async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ, rangeTz = TZ, extraEvents = [], holdEventsFor = null, failEventsFor = null, delayDetailFor = null } = {}) {
   const isPaused19 = mode === "paused19"
-  const initSources = isPaused19 ? paused19Sources() : mode === "partialPaused" ? [sources()[0], ...paused19Sources()] : sources()
+  const partialPaused = () => paused19Sources().map((s) => ({
+    ...s,
+    calendars: s.calendars.map((c) => (c.id === "cal_p_work" ? { ...c, sync_state: "error", sync_error: "stale before pause" } : c)),
+  }))
+  const initSources = isPaused19 ? paused19Sources() : mode === "partialPaused" ? [sources()[0], ...partialPaused()] : sources()
   const initEvents = isPaused19 ? paused19Events() : mode === "partialPaused" ? [...events(), ...paused19Events()] : [...events(), ...extraEvents]
   const m = { calls: [], sources: initSources, events: initEvents, todos: todos() }
   let markEventsRequested = () => {}
@@ -664,6 +668,7 @@ try {
     const { page, m } = await open({ theme: "light", width: 1280, hash: "/#/calendar?view=week", mode: "partialPaused" })
     await page.locator('[data-cal-view="week"][data-cal-ready="true"] [data-cal-grid="7"]').waitFor()
     assert.equal(await page.locator("[data-cal-paused-banner]").getAttribute("data-cal-paused-scope"), "partial")
+    assert.equal(await page.locator("[data-cal-fresh-failed]").count(), 0, "header failed count excludes paused error calendars")
     assert.ok(m.calls.some((c) => c.method === "POST" && c.path === "/api/calendar/sources/conn_ics/sync"), "active source still syncs on open")
     assert.equal(m.calls.some((c) => c.method === "POST" && c.path === "/api/calendar/sources/con_plugin_cal/sync"), false, "paused source skips sync on open")
     await page.close()

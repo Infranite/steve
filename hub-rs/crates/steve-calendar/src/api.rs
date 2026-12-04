@@ -260,6 +260,11 @@ async fn upload(
         .unwrap_or_else(|| "calendar.ics".into());
     let now = cal.modules().clock.now();
     cal.modules().store.write(|tx| {
+        match Connections::new(tx).source(&who.ws, &conn)? {
+            Some(c) if c.status == "paused" => return Err(paused_error()),
+            Some(c) if matches!(c.status.as_str(), "ok" | "error") => {}
+            _ => return Err(ApiError::not_found("日历来源")),
+        }
         CalendarRepo::new(tx).put_ics_file(&who.ws, &conn, &name, &b.text, now)?;
         Ok::<_, ApiError>(())
     })?;

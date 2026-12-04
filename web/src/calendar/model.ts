@@ -598,6 +598,23 @@ export function isSourceReadOnly(source: Pick<CalSourceStateLike, "status" | "re
   return source.read_only === true || source.status === "paused"
 }
 
+export type CalSourceErrorCountLike = {
+  status: string
+  calendars?: ReadonlyArray<{ enabled: boolean; gone?: boolean; scope: string; sync_state: string }>
+}
+
+/** Counts visible managed/subscribed calendars in error state across live (non-paused) sources only. */
+export function countLiveFailedCalendars(sources: ReadonlyArray<CalSourceErrorCountLike>): number {
+  let n = 0
+  for (const s of sources) {
+    if (isSourcePaused(s)) continue
+    for (const c of s.calendars ?? []) {
+      if (c.enabled && !c.gone && (c.scope === "mine" || c.scope === "subscribed") && c.sync_state === "error") n++
+    }
+  }
+  return n
+}
+
 /** Latest known sync timestamp (Unix ms) across the given sources, or null if none have synced. */
 export function lastSyncedAtOf(sources: ReadonlyArray<CalSourceStateLike>): number | null {
   let latest: number | null = null

@@ -1971,8 +1971,11 @@ mod tests {
         fn adapter(&self) -> &str {
             "cal_race"
         }
-        async fn features(&self, _: &ConnCx) -> Result<Option<crate::Features>, SourceError> {
-            Ok(Some(crate::Features::of(&["changes"])))
+        fn cached_features(&self, _: &ConnCx) -> Option<crate::Features> {
+            Some(crate::Features::of(&["changes"]))
+        }
+        async fn features(&self, cx: &ConnCx) -> Result<Option<crate::Features>, SourceError> {
+            Ok(self.cached_features(cx))
         }
         async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
             if let Some(e) = self.0.cal_fail.lock().unwrap().clone() {
