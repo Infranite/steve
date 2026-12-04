@@ -14,6 +14,7 @@ import type { SemanticCard } from "@/gen/channel-v2/SemanticCard"
 import type { SharedObject } from "@/gen/channel-v2/SharedObject"
 import type { UnsupportedBlock } from "@/gen/channel-v2/UnsupportedBlock"
 import { useT } from "@/i18n"
+import { unsupportedCategoryLabel } from "@/thread/channel-record"
 import { Disclosure } from "@/ui"
 
 const MAX_BLOCK_DEPTH = 12
@@ -303,12 +304,13 @@ function SharedObjectView({ object }: { object: SharedObject }) {
 
 function UnsupportedView({ unsupported, app }: { unsupported: UnsupportedBlock; app: string }) {
   const t = useT()
+  const untitledSystem = !unsupported.title?.trim() && unsupported.category === "system"
   return (
     <div className="flex flex-col gap-0.5 rounded-lg bg-muted/50 px-3 py-2 text-muted-foreground" data-v2-unsupported={unsupported.platform_type}>
       <div className="break-words type-footnote font-medium text-foreground/80">
-        {unsupported.title?.trim() || t("channels:body.unsupported", { type: unsupported.platform_type })}
+        {unsupported.title?.trim() || (untitledSystem ? unsupportedCategoryLabel("system") : t("channels:body.unsupported", { type: unsupported.platform_type }))}
       </div>
-      {unsupported.summary && <div className="whitespace-pre-wrap break-words type-footnote">{unsupported.summary}</div>}
+      {!untitledSystem && unsupported.summary && <div className="whitespace-pre-wrap break-words type-footnote">{unsupported.summary}</div>}
       <div className="flex items-center gap-2 type-footnote text-tertiary">
         <span>{t("channels:card.doInApp", { app })}</span>
         {unsupported.native_url && (

@@ -91,7 +91,10 @@ const LIST_NOSEARCH_PAGE: &str =
          THEN nullif(json_extract(mm.meta, '$.chan.party'), '') END AS msg_chan_party,
        CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan') = 'object'
          THEN 1 ELSE 0 END AS msg_has_chan,
-       wp.total_rows
+       wp.total_rows,
+       coalesce(pm.kind, 'message') AS preview_msg_kind,
+       coalesce(pm.actor_origin, 'unknown') AS preview_actor_origin,
+       pm.content_json AS preview_content_json
      FROM with_preview wp
      LEFT JOIN chan_messages pm ON pm.id = wp.preview_id
      LEFT JOIN messages mm ON mm.id = wp.msg_preview_id
@@ -179,7 +182,10 @@ const LIST_SEARCH_CTE: &str =
          CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan.party') = 'text'
            THEN nullif(json_extract(mm.meta, '$.chan.party'), '') END AS msg_chan_party,
          CASE WHEN json_valid(mm.meta) AND json_type(mm.meta, '$.chan') = 'object'
-           THEN 1 ELSE 0 END AS msg_has_chan
+           THEN 1 ELSE 0 END AS msg_has_chan,
+         coalesce(pm.kind, 'message') AS preview_msg_kind,
+         coalesce(pm.actor_origin, 'unknown') AS preview_actor_origin,
+         pm.content_json AS preview_content_json
        FROM active a
        LEFT JOIN chan_messages pm ON pm.id = a.preview_id
        LEFT JOIN messages mm ON mm.id = a.msg_preview_id
@@ -187,7 +193,8 @@ const LIST_SEARCH_CTE: &str =
      ), filtered AS MATERIALIZED (
        SELECT id, space, n, last, closed, last_text, read_up_to,
          preview_kind, preview_dir, preview_party_id, preview_account_id,
-         preview_on_behalf, preview_persona_id, msg_author, msg_chan_party, msg_has_chan
+         preview_on_behalf, preview_persona_id, msg_author, msg_chan_party, msg_has_chan,
+         preview_msg_kind, preview_actor_origin, preview_content_json
        FROM resolved
        WHERE (
          ?4 = ''
@@ -238,6 +245,9 @@ pub enum PreviewSource {
         sender_account_id: Option<String>,
         on_behalf: String,
         persona_id: Option<String>,
+        msg_kind: String,
+        actor_origin: String,
+        content_json: Option<String>,
     },
     /// Fallback when a conversation has rows only in `messages` and none in `chan_messages`.
     ThreadMessage {
@@ -279,6 +289,13 @@ fn decode_conversation_row(row: &Row<'_>) -> Result<(Conversation, i64)> {
                 .get::<Option<String>>(10)?
                 .unwrap_or_else(|| "none".into()),
             persona_id: row.get(11)?,
+            msg_kind: row
+                .get::<Option<String>>(16)?
+                .unwrap_or_else(|| "message".into()),
+            actor_origin: row
+                .get::<Option<String>>(17)?
+                .unwrap_or_else(|| "unknown".into()),
+            content_json: row.get(18)?,
         },
         "msg" => PreviewSource::ThreadMessage {
             author: row.get::<Option<String>>(12)?.unwrap_or_default(),
@@ -331,7 +348,8 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
                  SELECT id, n, last, closed, coalesce(last_text, ''), read_up_to,
                    preview_kind, preview_dir, preview_party_id, preview_account_id,
                    preview_on_behalf, preview_persona_id, msg_author, msg_chan_party,
-                   msg_has_chan, count(*) OVER() AS total_rows
+                   msg_has_chan, count(*) OVER() AS total_rows,
+                   preview_msg_kind, preview_actor_origin, preview_content_json
                  FROM filtered
                  ORDER BY last DESC, space ASC
                  LIMIT ?5 OFFSET ?6"

@@ -230,6 +230,14 @@ export default {
     edited: "已编辑",
     forwarded: "合并转发（{{count}} 条消息）",
     unsupported: "暂不支持完整展示的消息类型（{{type}}）",
+    unsupportedCategory: {
+      system: "系统消息",
+      card: "卡片消息",
+      app_object: "应用消息",
+      media: "媒体消息",
+      financial: "红包或转账",
+      other: "暂不支持的消息",
+    },
     stopLive: "停止",
     placeholders: {
       image: "图片",

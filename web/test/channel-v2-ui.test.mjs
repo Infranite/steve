@@ -34,6 +34,10 @@ const cardLinkMod = loadTs("../src/channels/card-link.ts", {})
 
 const iconStub = (name) => () => React.createElement("span", { "data-icon": name })
 
+const channelRecordMod = loadTs("../src/thread/channel-record.ts", {
+  "../i18n/index.ts": { t: (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k) },
+})
+
 const contentBlocksMod = loadTs("../src/channels/content-blocks.tsx", {
   react: React,
   "react/jsx-runtime": jsxRuntime,
@@ -45,6 +49,7 @@ const contentBlocksMod = loadTs("../src/channels/content-blocks.tsx", {
     Share2Icon: iconStub("share"),
   },
   "@/channels/card-link": cardLinkMod,
+  "@/thread/channel-record": channelRecordMod,
   "@/i18n": { useT: () => (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k) },
   "@/ui": {
     Disclosure: ({ label, children }) =>
@@ -86,6 +91,7 @@ const messageBodyMod = loadTs("../src/channels/message-body.tsx", {
   },
   "@/channels/rich-text": { formatRichText: (s) => s, isRichText: () => false },
   "@/components/image-viewer": { ImageViewer: () => null },
+  "@/thread/channel-record": channelRecordMod,
   "@/i18n": { useT: () => (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k) },
   "@/ui": { Disclosure: ({ children }) => React.createElement("div", null, children) },
 })
@@ -388,4 +394,132 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   assert.doesNotMatch(html, /Legacy Card Should Not Win/)
   assert.match(html, /channels:word\.sourceApp/)
   assert.doesNotMatch(html, /channels:word\.feishu/)
+
+  const untitledSysNotice = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_sys_unsup",
+        text: "[feishu_system_99] Feishu system notice (type 99)",
+        status: "received",
+        purged: null,
+        kind: "system_notice",
+        content_v2: {
+          blocks: [
+            {
+              type: "unsupported",
+              unsupported: {
+                platform_type: "feishu_system_99",
+                category: "system",
+                summary: "Feishu system notice (type 99)",
+              },
+            },
+          ],
+          plain_fallback: "[feishu_system_99] Feishu system notice (type 99)",
+          provenance: { fidelity: { kind: "summary_only" } },
+        },
+      },
+    }),
+  )
+  assert.match(untitledSysNotice, /data-message-system-notice/)
+  assert.match(untitledSysNotice, /channels:body\.unsupportedCategory\.system/)
+  assert.doesNotMatch(untitledSysNotice, /Feishu system notice/)
+  assert.doesNotMatch(untitledSysNotice, /data-v2-unsupported/)
+
+  const legacySysMsg = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_msg_sys_unsup",
+        text: "[system] Feishu system message",
+        status: "received",
+        purged: null,
+        kind: "message",
+        content_v2: {
+          blocks: [
+            {
+              type: "unsupported",
+              unsupported: {
+                platform_type: "system",
+                category: "system",
+                summary: "Feishu system message",
+              },
+            },
+          ],
+          plain_fallback: "[system] Feishu system message",
+          provenance: { fidelity: { kind: "summary_only" } },
+        },
+      },
+    }),
+  )
+  assert.match(legacySysMsg, /data-message-system-notice/)
+  assert.match(legacySysMsg, /channels:body\.unsupportedCategory\.system/)
+  assert.doesNotMatch(legacySysMsg, /Feishu system message/)
+  assert.doesNotMatch(legacySysMsg, /data-v2-unsupported/)
+
+  const titledSysMsg = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_msg_sys_titled",
+        text: "[system] Group Rule",
+        status: "received",
+        purged: null,
+        kind: "message",
+        content_v2: {
+          blocks: [
+            {
+              type: "unsupported",
+              unsupported: {
+                platform_type: "system",
+                category: "system",
+                title: "Group Rule",
+                summary: "Updated group rules",
+              },
+            },
+          ],
+          plain_fallback: "[system] Group Rule",
+          provenance: { fidelity: { kind: "summary_only" } },
+        },
+      },
+    }),
+  )
+  assert.match(titledSysMsg, /data-v2-unsupported="system"/)
+  assert.match(titledSysMsg, /Group Rule/)
+  assert.doesNotMatch(titledSysMsg, /data-message-system-notice/)
+
+  const finMsg = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_msg_fin",
+        text: "[hongbao]",
+        status: "received",
+        purged: null,
+        kind: "message",
+        content_v2: {
+          blocks: [{ type: "unsupported", unsupported: { platform_type: "hongbao", category: "financial" } }],
+          plain_fallback: "[hongbao]",
+          provenance: { fidelity: { kind: "summary_only" } },
+        },
+      },
+    }),
+  )
+  assert.match(finMsg, /data-v2-unsupported="hongbao"/)
+  assert.doesNotMatch(finMsg, /data-message-system-notice/)
+
+  const recalledLegacySys = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_msg_sys_recalled",
+        text: "[system] Feishu system message",
+        status: "recalled",
+        purged: null,
+        kind: "message",
+        content_v2: {
+          blocks: [{ type: "unsupported", unsupported: { platform_type: "system", category: "system" } }],
+          plain_fallback: "[system] Feishu system message",
+          provenance: { fidelity: { kind: "summary_only" } },
+        },
+      },
+    }),
+  )
+  assert.match(recalledLegacySys, /data-message-recalled/)
+  assert.doesNotMatch(recalledLegacySys, /data-message-system-notice/)
 })

@@ -23,6 +23,7 @@ import { BasisView } from "@/channels/basis"
 import { partyActor } from "@/actor"
 import { sameOriginPartyAvatar } from "@/channels/space-avatar"
 import { ActorAvatar } from "@/components/actor-avatar"
+import { isSystemNoticeRecord } from "@/thread/channel-record"
 import { useT } from "@/i18n"
 
 /** how many recent messages the page shows before “全部 N 条” */
@@ -161,7 +162,7 @@ export function SpaceView({ id }: { id: string }) {
 
 function Msg({ m, spaceId, provider, bot, me }: { m: ChanMessage; spaceId: string; provider?: string | null; bot?: string; me: boolean }) {
   const t = useT()
-  if (m.kind === "system_notice") {
+  if (isSystemNoticeRecord(m)) {
     return (
       <div className="my-1.5 flex items-center justify-center gap-1.5 rounded-full bg-muted/45 px-3 py-1 text-center type-footnote text-muted-foreground" data-msg={m.id} data-space-system-notice>
         <ChannelMessageBody message={m} provider={provider} />
