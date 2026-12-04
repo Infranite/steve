@@ -515,6 +515,11 @@ pub fn advance_read(w: &mut W<'_>, ws: &str, user: &str, space: &str, at: i64) -
     Ok(())
 }
 
+/// Post-watermark `chan_messages.history` codes that still count as unseen/unread: gap-repair
+/// backfill (`"backfill"`) and delayed delivery (`"late"`). Pre-watermark history (`"before"`)
+/// and any unknown non-live marker stay excluded.
+const UNSEEN_HISTORY_CODES: [&str; 2] = ["backfill", "late"];
+
 fn unseen(space: &str, user: &str, since: i64) -> sea_query::SelectStatement {
     let own = Query::select()
         .column("id")
@@ -526,7 +531,11 @@ fn unseen(space: &str, user: &str, since: i64) -> sea_query::SelectStatement {
         .from_as("chan_messages", "m")
         .and_where(Expr::col(("m", "space_id")).eq(space))
         .and_where(Expr::col(("m", "direction")).eq("in"))
-        .and_where(Expr::col(("m", "history")).is_null())
+        .and_where(
+            Expr::col(("m", "history"))
+                .is_null()
+                .or(Expr::col(("m", "history")).is_in(UNSEEN_HISTORY_CODES)),
+        )
         .and_where(Expr::col(("m", "created")).gt(since))
         .and_where(Expr::exists(own).not())
         .take()

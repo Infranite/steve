@@ -276,6 +276,28 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Number of inbound messages grouped into one reply burst.",
     ),
     MetricSpec::histogram(
+        "steve_channel_cleanup_preview_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel disconnect cleanup preview planning. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_preview_total",
+        Count,
+        "Channel disconnect cleanup preview requests. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_run_seconds",
+        Seconds,
+        Buckets::Long,
+        "Duration of confirmed channel disconnect cleanup runs including backup. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_run_total",
+        Count,
+        "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",
         Seconds,
         Buckets::Default,
@@ -454,6 +476,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_member_sync_failures_total",
+        Count,
+        "Failed or incomplete channel.v2 space membership sync attempts. Labels: source (member_sync, message_created, space_joined, space_updated), reason (space_id_mismatch, get_space_timeout, get_space_unsupported, get_space_error, list_members_error, list_members_timeout, truncated, describe_unavailable, incomplete, error).",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_member_sync_total",
         Count,
         "channel.v2 space membership and external-boundary completeness sync attempts. Labels: result.",
@@ -477,6 +504,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_session_reconnects_total",
         Count,
         "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_space_metadata_fetch_total",
+        Count,
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync), result (ok, unavailable, unsupported, mismatch, timeout, error, stale).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",

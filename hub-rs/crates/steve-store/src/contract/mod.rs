@@ -343,6 +343,20 @@ impl<'a> W<'a> {
         self.conn
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_with_backend(
+        store: &'a Store,
+        conn: &'a Connection,
+        db: &'a mut dyn Backend,
+    ) -> Self {
+        Self { db, store, conn }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_for_test(&mut self) -> (&Store, &Connection, &mut dyn Backend) {
+        (self.store, self.conn, self.db)
+    }
+
     /// Published after the commit; dropped if this write, or the scope it is in, rolls back.
     pub fn emit(&mut self, e: impl Into<BusEvent>) {
         self.store.emit_event(e.into());

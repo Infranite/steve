@@ -268,7 +268,7 @@ impl ConnectionProvider for FakeChannel {
     async fn verify(&self, _: &ConnCx) -> Result<AccountInfo, ProviderError> {
         let mut a = AccountInfo::new(Self::BOT, "测试机器人");
         a.kind = "app_bot".into();
-        a.owner = Owner::SelfOrg;
+        a.owner = Owner::Bot;
         Ok(a)
     }
 }
