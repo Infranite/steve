@@ -616,18 +616,38 @@ async fn call_owned_inner(
     out
 }
 
+/// Instance-owner authority for MCP upgrade operations: the workspace must belong solely to an
+/// instance owner (transcripts are workspace-visible), and any user principal must carry `owner`.
+fn is_upgrade_owner(r: &mut impl steve_store::Read, cx: &mcp::McpCx) -> bool {
+    if !steve_store::Workspaces(r)
+        .sole_instance_owner(&cx.ws)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match super::principal::Principal::parse(&cx.user) {
+        super::principal::Principal::Svc(ws) => ws == cx.ws,
+        super::principal::Principal::User(uid) => steve_store::UserRows(r)
+            .role(&uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            .is_some_and(|role| crate::upgrades::is_instance_owner_role(Some(role))),
+    }
+}
+
 /// Enforce the workspace's upgrade authority before consulting the assembled updater.
 async fn call_upgrade(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
-    let ws = cx.ws.clone();
+    let check_cx = cx.clone();
     let store = x.store.clone();
-    let may_request = tokio::task::spawn_blocking(move || {
+    let is_owner = tokio::task::spawn_blocking(move || {
         store
-            .read(|r| steve_store::Workspaces(r).sole_instance_owner(&ws))
+            .read(|r| Ok::<_, steve_store::StoreError>(is_upgrade_owner(r, &check_cx)))
             .unwrap_or(false)
     })
     .await
     .unwrap_or(false);
-    if args["action"] == "request" && !may_request {
+    if args["action"] == "request" && !is_owner {
         Err(
             "共享工作空间或非实例管理员的工作空间目前只能检查/查看升级；请实例管理员从设置发起升级"
                 .into(),
@@ -635,7 +655,11 @@ async fn call_upgrade(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String
     } else {
         match crate::upgrades::Updates::new(&x.cfg).map_err(|e| e.to_string()) {
             Ok(u) => u
-                .agent(cx.session_id.as_deref().unwrap_or_default(), &args)
+                .agent(
+                    cx.session_id.as_deref().unwrap_or_default(),
+                    &args,
+                    is_owner,
+                )
                 .await
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
@@ -1045,5 +1069,341 @@ mod upgrade_tests {
             assert_eq!(saved.idempotency_key, "assembled-home");
             wired.domain.shutdown().await;
         });
+    }
+
+    #[tokio::test]
+    async fn mcp_upgrade_status_redacts_drain_and_error_outside_sole_owner_workspace() {
+        use crate::upgrades::{Operation, OperationSource, Updates, runner};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("hub");
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", dir.path().display().to_string()),
+            ("STEVE_HOME", home.display().to_string()),
+            ("STEVE_PORT", "0".into()),
+            ("STEVE_VERSION", "0.24.0".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("STEVE_NO_RESUME", "1".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_BACKUP", "off".into()),
+            (
+                "STEVE_REPO",
+                dir.path().join("no-repo").display().to_string(),
+            ),
+            (
+                "STEVE_WEB_DIR",
+                dir.path().join("no-web").display().to_string(),
+            ),
+            ("CODEX_HOME", dir.path().join("codex").display().to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| {
+            vars.get(k).cloned().or_else(|| {
+                k.starts_with("STEVE_ADAPTER_")
+                    .then(|| "/usr/bin/false".into())
+            })
+        };
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for path in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let wired = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(cfg.cache))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = &wired.tool_service.extra.store;
+        store.ensure_workspace().unwrap();
+        let owner_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let member_id = store
+            .users()
+            .create("member", "Member", None, "member")
+            .unwrap();
+        let ws_owner = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Owner only".into(),
+                    ..Default::default()
+                },
+                &owner_id,
+            )
+            .unwrap()
+            .id;
+        let ws_member = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Member only".into(),
+                    ..Default::default()
+                },
+                &member_id,
+            )
+            .unwrap()
+            .id;
+
+        let cur_id = "11111111-1111-4111-8111-111111111111";
+        let hist_id = "22222222-2222-4222-8222-222222222222";
+        let snap: crate::backup::SnapshotId =
+            serde_json::from_value(json!("a".repeat(64))).unwrap();
+        let updates = Updates::new(&cfg).unwrap();
+        let home_str = home.display().to_string();
+        updates
+            .save(&Operation {
+                id: cur_id.into(),
+                idempotency_key: "web-upgrade:Infranite/steve:0.24.2".into(),
+                version: "0.24.2".into(),
+                phase: "failed".into(),
+                created_at: 2_000,
+                updated_at: 2_500,
+                requested_by: "owner".into(),
+                approved_by: Some("owner".into()),
+                approved_at: Some(2_100),
+                error: Some(
+                    "drain failed (120s); blocking: POST /api/test/hang/{id} (x2, oldest 2m), node:ST-23"
+                        .into(),
+                ),
+                error_code: None,
+                failed_phase: Some("drain".into()),
+                previous: Some(format!("{home_str}/releases/0.24.0")),
+                previous_version: Some("0.24.0".into()),
+                target: Some(format!("{home_str}/releases/0.24.2")),
+                source: OperationSource::InApp,
+                runner: Some(runner::Spec {
+                    kind: "release_bundle".into(),
+                    source: "https://github.com/Infranite/steve.git".into(),
+                    commit: Some("deadbeef".into()),
+                    log: Some(format!("{home_str}/logs/upgrade-current.log")),
+                    launched_at: Some(2_200),
+                }),
+                backup_snapshot: Some(snap.clone()),
+                progress: None,
+                drain: Some(json!({
+                    "maintenance": true,
+                    "ready": false,
+                    "blockers": [
+                        {
+                            "kind": "activity",
+                            "state": "http_mutation",
+                            "count": 2,
+                            "requests": [{"method": "POST", "route": "/api/test/hang/{id}", "started_at": 1000, "age_ms": 120_000}]
+                        },
+                        {
+                            "kind": "node_turn",
+                            "item_id": "ST-23",
+                            "state": "running"
+                        }
+                    ]
+                })),
+            })
+            .unwrap();
+        updates
+            .save(&Operation {
+                id: hist_id.into(),
+                idempotency_key: "web-upgrade:Infranite/steve:0.24.1".into(),
+                version: "0.24.1".into(),
+                phase: "failed".into(),
+                created_at: 1_000,
+                updated_at: 1_500,
+                requested_by: "owner".into(),
+                approved_by: Some("owner".into()),
+                approved_at: Some(1_100),
+                error: Some(
+                    "drain failed (120s); blocking: POST /api/old/route (1m), node:ST-11".into(),
+                ),
+                error_code: None,
+                failed_phase: Some("drain".into()),
+                previous: Some(format!("{home_str}/releases/0.23.9")),
+                previous_version: Some("0.23.9".into()),
+                target: Some(format!("{home_str}/releases/0.24.1")),
+                source: OperationSource::InApp,
+                runner: Some(runner::Spec {
+                    kind: "release_bundle".into(),
+                    source: "https://github.com/Infranite/steve.git".into(),
+                    commit: Some("cafebabe".into()),
+                    log: Some(format!("{home_str}/logs/upgrade-hist.log")),
+                    launched_at: Some(1_200),
+                }),
+                backup_snapshot: Some(snap),
+                progress: None,
+                drain: Some(json!({
+                    "maintenance": true,
+                    "ready": false,
+                    "blockers": [{"kind": "node_turn", "item_id": "ST-11", "state": "running"}]
+                })),
+            })
+            .unwrap();
+
+        let owner_expected = serde_json::to_value(updates.status_for(true).unwrap()).unwrap();
+        let member_expected = serde_json::to_value(updates.status_for(false).unwrap()).unwrap();
+
+        // 1. Sole instance owner (both user principal and workspace service principal) keeps full details.
+        let owner_session = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: ws_owner.clone(),
+                harness: "fixture".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let via_service = wired
+            .tool_service
+            .call(owner_session, "steve_upgrade", json!({"action": "status"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&via_service).unwrap(),
+            owner_expected
+        );
+
+        let owner_personal = call_upgrade(
+            &wired.tool_service.extra,
+            &mcp::McpCx {
+                ws: ws_owner.clone(),
+                user: owner_id.clone(),
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: Some("sess-owner".into()),
+            },
+            &json!({"action": "status"}),
+        )
+        .await
+        .unwrap();
+        let owner_val: Value = serde_json::from_str(&owner_personal).unwrap();
+        assert_eq!(owner_val, owner_expected);
+        assert_eq!(owner_val["capability"]["owner"], true);
+        assert!(owner_val["operation"]["drain"].is_object());
+        assert!(
+            owner_val["operation"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("POST /api/test/hang/{id}")
+        );
+        assert!(
+            owner_val["operation"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("node:ST-23")
+        );
+
+        // 2. Non-owner workspace (including via real ToolService dispatch) gets the redacted member view.
+        let member_session = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: ws_member.clone(),
+                harness: "fixture".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let member_via_service = wired
+            .tool_service
+            .call(member_session, "steve_upgrade", json!({"action": "status"}))
+            .await
+            .unwrap();
+        let assert_redacted = |raw: &str, label: &str| {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                v, member_expected,
+                "{label} must match HTTP member redaction"
+            );
+            assert_eq!(v["capability"]["owner"], false, "{label}: owner flag");
+            assert_eq!(
+                v["capability"]["can_execute"], false,
+                "{label}: can_execute"
+            );
+            assert!(v["backup"].is_null(), "{label}: backup");
+            assert!(v["install"]["home"].is_null(), "{label}: install.home");
+            assert_eq!(v["operation"]["phase"], "failed", "{label}: phase");
+            assert_eq!(v["operation"]["version"], "0.24.2", "{label}: version");
+            assert!(
+                v["operation"]["drain"].is_null(),
+                "{label}: operation.drain"
+            );
+            assert!(
+                v["operation"]["error"].is_null(),
+                "{label}: operation.error"
+            );
+            assert!(v["history"][0]["drain"].is_null(), "{label}: history.drain");
+            assert!(v["history"][0]["error"].is_null(), "{label}: history.error");
+            for leaked in [
+                "/api/test/hang",
+                "/api/old/route",
+                "ST-23",
+                "ST-11",
+                "upgrade-current.log",
+                "upgrade-hist.log",
+            ] {
+                assert!(!raw.contains(leaked), "{label} leaked `{leaked}`: {raw}");
+            }
+        };
+        assert_redacted(&member_via_service, "member workspace session");
+
+        let member_personal = call_upgrade(
+            &wired.tool_service.extra,
+            &mcp::McpCx {
+                ws: ws_member,
+                user: member_id.clone(),
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: Some("sess-member".into()),
+            },
+            &json!({"action": "status"}),
+        )
+        .await
+        .unwrap();
+        assert_redacted(&member_personal, "member workspace personal");
+
+        // 3. Shared workspace (`default` holds both `owner` and `member`) redacts for everyone.
+        for (label, user) in [
+            ("shared workspace owner", owner_id),
+            (
+                "shared workspace service",
+                format!("svc:{}", steve_store::WS),
+            ),
+        ] {
+            let raw = call_upgrade(
+                &wired.tool_service.extra,
+                &mcp::McpCx {
+                    ws: steve_store::WS.into(),
+                    user,
+                    bot_id: "steve".into(),
+                    item_id: None,
+                    session_id: Some("sess-shared".into()),
+                },
+                &json!({"action": "status"}),
+            )
+            .await
+            .unwrap();
+            assert_redacted(&raw, label);
+        }
+
+        // 4. Spoofed non-owner or foreign service principal inside `ws_owner` still gets redacted.
+        for (label, user) in [
+            ("spoofed member in owner ws", member_id),
+            ("spoofed foreign svc in owner ws", "svc:other".into()),
+        ] {
+            let raw = call_upgrade(
+                &wired.tool_service.extra,
+                &mcp::McpCx {
+                    ws: ws_owner.clone(),
+                    user,
+                    bot_id: "steve".into(),
+                    item_id: None,
+                    session_id: Some("sess-spoof".into()),
+                },
+                &json!({"action": "status"}),
+            )
+            .await
+            .unwrap();
+            assert_redacted(&raw, label);
+        }
+
+        wired.domain.shutdown().await;
     }
 }

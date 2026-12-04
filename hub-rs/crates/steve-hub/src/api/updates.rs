@@ -13,7 +13,7 @@ fn err(e: impl std::fmt::Display) -> ApiError {
     ApiError::bad_request(e.to_string())
 }
 fn owner(cx: &Ctx) -> Result<(), ApiError> {
-    if cx.user.get("role").and_then(Value::as_str) == Some("owner") {
+    if crate::upgrades::is_instance_owner_role(cx.user.get("role").and_then(Value::as_str)) {
         Ok(())
     } else {
         Err(ApiError::Json(
@@ -28,25 +28,7 @@ pub async fn status(
 ) -> Result<Json<crate::upgrades::UpdateStatus>, ApiError> {
     let u = service(&st)?;
     let is_owner = owner(&cx).is_ok();
-    let mut v = u.status().map_err(err)?;
-    v.capability.can_execute = u.execution_reason().is_none() && is_owner;
-    v.capability.owner = is_owner;
-    let install = u.install(&st.cfg.steve_repo);
-    if is_owner {
-        v.install = crate::upgrades::InstallView::owner(install);
-    } else {
-        // paths on this machine are the instance manager's
-        v.install = crate::upgrades::InstallView::redacted(install.kind, install.legacy_service);
-        v.backup = None;
-        v.capability.reason = steve_i18n::t!("hub.upgrade.owner_only_reason");
-        if let Some(op) = v.operation.as_mut() {
-            op.redact_paths();
-        }
-        for op in &mut v.history {
-            op.redact_paths();
-        }
-    }
-    Ok(Json(v))
+    Ok(Json(u.status_for(is_owner).map_err(err)?))
 }
 /// Owner only: a check spends the instance's share of GitHub's unauthenticated rate limit.
 pub async fn check(
