@@ -461,6 +461,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Conversation record jumps anchored to a target message. Labels: outcome (hit, miss, purged).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_record_older_remote_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of backward remote list_history paging requests for older conversation records.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_record_older_remote_total",
+        Count,
+        "Backward remote conversation record paging outcomes. Labels: outcome (fetched, coalesced, exhausted, unsupported, unavailable, error, timeout).",
+    ),
     MetricSpec::counter(
         "steve_channel_reply_splits_total",
         Count,
