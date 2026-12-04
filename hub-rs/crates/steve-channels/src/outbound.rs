@@ -700,6 +700,41 @@ fn composed_of(r: &mut impl steve_store::Read, message: &str) -> ChannelResult<C
     })
 }
 
+fn merge_untracked_input_into_json(
+    mut v: Value,
+    input: crate::deliver::UntrackedInput,
+) -> ChannelResult<Option<Value>> {
+    if v.is_null() {
+        v = json!({});
+    }
+    let Some(obj) = v.as_object_mut() else {
+        // Non-null non-object `composed` already fails closed in `has_untracked_inputs_in_json`.
+        return Ok(None);
+    };
+    let marker = serde_json::to_value(input)?;
+    let entry = obj.entry("untracked_inputs").or_insert_with(|| json!([]));
+    let Some(arr) = entry.as_array_mut() else {
+        // Malformed non-array `untracked_inputs` already fails closed in `has_untracked_inputs_in_json`.
+        return Ok(None);
+    };
+    if !arr.contains(&marker) {
+        arr.push(marker);
+    }
+    Ok(Some(v))
+}
+
+fn record_composed_untracked_input(
+    w: &mut W<'_>,
+    message: &str,
+    input: crate::deliver::UntrackedInput,
+) -> ChannelResult<()> {
+    let cur = message_repo::composer_result(w, message)?;
+    if let Some(updated) = merge_untracked_input_into_json(cur, input)? {
+        message_repo::store_composer_result(w, message, &updated)?;
+    }
+    Ok(())
+}
+
 /// The same choices on initial review, reopening and an asynchronous disclosure result.
 fn approval_options(
     r: &mut impl steve_store::Read,
@@ -1271,9 +1306,14 @@ async fn rewrite_draft(
             Ok(Some((l, recovering, review, edited)))
         },
     )?;
-    let Some((l, recovering, review, edited)) = loaded else {
+    let Some((mut l, recovering, review, edited)) = loaded else {
         return Ok(());
     };
+    let is_edited = edited.is_some();
+    if is_edited {
+        // Hand-edited replacement text is not backed by composer-tracked knowledge; force step 3.
+        l.cx.internal_skip = false;
+    }
     let row = &l.row;
     let spans: Vec<steve_modules::outbound::Span> =
         serde_json::from_value(l.b.spans.clone()).unwrap_or_default();
@@ -1359,6 +1399,13 @@ async fn rewrite_draft(
                     q.push_str("（已改写）");
                     q.push_str(&check_note(r));
                     message_repo::update_draft_text(w, &row.id, t)?;
+                    if is_edited {
+                        record_composed_untracked_input(
+                            w,
+                            &row.id,
+                            crate::deliver::UntrackedInput::EditedDraft,
+                        )?;
+                    }
                     let again = r.verdict == Verdict::Leak && !disclosure::not_run(r);
                     open_approval(w, &row.ws, &row.id, q, t, again)?;
                     t.clone()
@@ -2633,7 +2680,7 @@ struct DeliveryWrite<'a> {
 
 fn allow_internal_skip_route(mode: Mode, req: &OutRequest) -> bool {
     match mode {
-        Mode::Bot => req.purpose != Purpose::Trigger && !matches!(req.auth, Auth::Trigger { .. }),
+        Mode::Bot => req.purpose == Purpose::Reply && !matches!(req.auth, Auth::Trigger { .. }),
         Mode::Own => matches!(req.purpose, Purpose::Reply | Purpose::Trigger),
     }
 }
@@ -2642,7 +2689,7 @@ fn allow_internal_skip_route(mode: Mode, req: &OutRequest) -> bool {
 /// [`disclosure::internal_public`] holds. Step 2 local rule checks always run.
 ///
 /// Eligible when knowledge was tracked (`req.generation.is_some()`) for:
-/// - a bot's own reply (`Mode::Bot`, excluding proxy-on-behalf `Purpose::Trigger` / `Auth::Trigger`),
+/// - a bot's own reply (`Mode::Bot`, `Purpose::Reply`, excluding proxy-on-behalf `Auth::Trigger`),
 /// - an owner-identity reply (`Mode::Own`, `Purpose::Reply`), or
 /// - an owner-account trigger reply (`Mode::Own`, `Purpose::Trigger`).
 pub(crate) fn allow_internal_skip_delivery(mode: Mode, req: &OutRequest) -> bool {
@@ -5540,11 +5587,15 @@ mod permission_tests {
             Mode::Own,
             &req(Mode::Own, Purpose::Trigger, trig_auth.clone(), true)
         ));
-        // Owner non-reply/non-trigger purposes (agent updates, flows, done notes) -> ineligible.
+        // Owner and bot non-reply/non-trigger purposes (agent updates, flows, done notes, items) -> ineligible.
         for purpose in [Purpose::Source, Purpose::Flow, Purpose::Done, Purpose::Item] {
             assert!(!allow_internal_skip_delivery(
                 Mode::Own,
                 &req(Mode::Own, purpose, Auth::None, true)
+            ));
+            assert!(!allow_internal_skip_delivery(
+                Mode::Bot,
+                &req(Mode::Bot, purpose, Auth::None, true)
             ));
         }
         // Untracked text (`generation = None`) -> never eligible regardless of mode/purpose.
@@ -5559,8 +5610,7 @@ mod permission_tests {
             ));
         }
 
-        // Untracked prompt inputs (`Research`, `UnresolvedAnchor`, `Unknown`) -> never eligible
-        // for either `Mode::Bot` or `Mode::Own`.
+        // Untracked prompt inputs (every variant) -> never eligible for `Mode::Bot` or `Mode::Own`.
         for marker in [
             crate::deliver::UntrackedInput::Research,
             crate::deliver::UntrackedInput::ContactCardAttr,
@@ -5568,6 +5618,7 @@ mod permission_tests {
             crate::deliver::UntrackedInput::CrossContextItem,
             crate::deliver::UntrackedInput::UnresolvedAnchor,
             crate::deliver::UntrackedInput::IneligibleDelivery,
+            crate::deliver::UntrackedInput::EditedDraft,
             crate::deliver::UntrackedInput::Unknown,
         ] {
             for (mode, purpose, auth) in [
@@ -5688,6 +5739,55 @@ mod permission_tests {
         assert!(super::has_untracked_inputs_in_json(
             &serde_json::json!({"outcome": "reply", "untracked_inputs": "corrupt"})
         ));
+
+        // `merge_untracked_input_into_json` creates/appends idempotently while preserving metadata,
+        // and leaves malformed non-object/non-array payloads untouched so fail-closed holds.
+        let from_null = super::merge_untracked_input_into_json(
+            serde_json::Value::Null,
+            crate::deliver::UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("null composed initializes object");
+        assert_eq!(
+            from_null,
+            serde_json::json!({"untracked_inputs": ["edited_draft"]})
+        );
+
+        let preserved = super::merge_untracked_input_into_json(
+            serde_json::json!({
+                "outcome": "reply",
+                "style_samples": ["sample 1"],
+                "untracked_inputs": ["research"]
+            }),
+            crate::deliver::UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("object composed appends EditedDraft");
+        assert_eq!(preserved["outcome"], "reply");
+        assert_eq!(preserved["style_samples"], serde_json::json!(["sample 1"]));
+        assert_eq!(
+            preserved["untracked_inputs"],
+            serde_json::json!(["research", "edited_draft"])
+        );
+
+        let deduped = super::merge_untracked_input_into_json(
+            preserved,
+            crate::deliver::UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("duplicate append remains valid");
+        assert_eq!(
+            deduped["untracked_inputs"],
+            serde_json::json!(["research", "edited_draft"])
+        );
+        assert!(
+            super::merge_untracked_input_into_json(
+                serde_json::json!({"outcome": "reply", "untracked_inputs": "corrupt"}),
+                crate::deliver::UntrackedInput::EditedDraft,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]

@@ -7239,3 +7239,303 @@ async fn mode_bot_group_replies_mention_peer_and_suppress_self_sender() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_flow_purpose_with_public_knowledge_is_checked_by_model_and_marks_ineligible() {
+    use steve_channels::disclosure::{AudienceReason, AudienceScope, evaluate_space_audience};
+    use steve_modules::outbound::ModelSkipReason;
+
+    let h = setup().await;
+    checks_pass(&h);
+    let asked = |h: &H| {
+        h.env
+            .gateway
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with(CHECK_HEAD))
+            .count()
+    };
+    let msg_id_of = |d: &Delivered| match d {
+        Delivered::Sent { message_id }
+        | Delivered::Drafted { message_id, .. }
+        | Delivered::Failed { message_id, .. }
+        | Delivered::Blocked { message_id }
+        | Delivered::Queued { message_id } => message_id.clone(),
+        Delivered::Skipped(reason) => panic!("unexpected skipped delivery: {reason:?}"),
+    };
+
+    let bot = recorded(
+        &h,
+        &h.oncall.clone(),
+        "C_DEV",
+        "g1-src",
+        "ulilei",
+        "流程触发",
+    )
+    .await;
+    seed::people::seed_untracked_or_as_you_text_to_your_own_people_is_checked_by_the(h.env.store())
+        .unwrap();
+    let eval = h
+        .env
+        .store()
+        .read(|r| {
+            let space =
+                steve_store::channel_spaces::rows::get(r, &bot.space_id)?.expect("space row");
+            let (acc, _) = bindings::connection_account(r, WS, &h.oncall).unwrap();
+            evaluate_space_audience(r, &space, &acc, ME, h.ch.now())
+        })
+        .unwrap();
+    assert_eq!(eval.scope, AudienceScope::Workspace);
+    assert_eq!(eval.reason, AudienceReason::WorkspaceComplete);
+
+    let mem = h
+        .env
+        .store()
+        .write(|tx| {
+            mems::create(
+                tx,
+                WS,
+                &NewMem {
+                    kind: "fact".into(),
+                    text: "我们周四发布".into(),
+                    source_label: "发布安排".into(),
+                    visibility: Visibility::Workspace,
+                    level: Level::Public,
+                    status: "confirmed".into(),
+                    created_by: ME.into(),
+                    ..NewMem::default()
+                },
+            )
+        })
+        .expect("mem")
+        .id;
+
+    // Baseline: Mode::Bot + Purpose::Reply skips with all_public.
+    let mut reply_req = out(&bot, "普通机器人回复。", rule(&bot), generation(&mem));
+    reply_req.approve = true;
+    let reply_del = h.outbox.deliver(&h.ch, &reply_req).await.unwrap();
+    checked(&h).await;
+    assert_eq!(asked(&h), 0);
+    assert_eq!(
+        basis_of(&h, &msg_id_of(&reply_del)).skipped,
+        Some(ModelSkipReason::AllPublic)
+    );
+
+    // G1: Mode::Bot + Purpose::Flow with tracked public knowledge MUST run the check model
+    // because Flow instruction rendering carries untracked upstream step data, AND must persist
+    // `ineligible_delivery` so deferred `later_of` rechecks cannot bypass even on mode fallback.
+    let mut flow_req = out(
+        &bot,
+        "流程节点草稿正文：我们周四发布。",
+        Auth::None,
+        generation(&mem),
+    );
+    flow_req.purpose = Purpose::Flow;
+    flow_req.approve = true;
+    let flow_del = h.outbox.deliver(&h.ch, &flow_req).await.unwrap();
+    checked(&h).await;
+    let flow_msg_id = msg_id_of(&flow_del);
+    assert_eq!(
+        asked(&h),
+        1,
+        "Mode::Bot Purpose::Flow must ask the check model instead of skipping"
+    );
+    let last_prompt = h
+        .env
+        .gateway
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|p| p.starts_with(CHECK_HEAD))
+        .cloned()
+        .expect("CHECK_HEAD prompt recorded");
+    assert!(
+        last_prompt.contains("流程节点草稿正文"),
+        "expected CHECK_HEAD prompt to include flow text: {last_prompt}"
+    );
+    let flow_basis = basis_of(&h, &flow_msg_id);
+    assert_eq!(flow_basis.skipped, None);
+    assert!(flow_basis.check_model.is_some());
+    let composed = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_message_repo::outbound::composer_result(r, &flow_msg_id))
+        .unwrap();
+    let untracked = composed["untracked_inputs"]
+        .as_array()
+        .expect("untracked_inputs persisted for Purpose::Flow");
+    assert!(
+        untracked.iter().any(|v| v == "ineligible_delivery"),
+        "expected persisted ineligible_delivery marker, got: {composed}"
+    );
+
+    // Confirm a leak flagged by the check model blocks Purpose::Flow on Mode::Bot.
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict":"leak","spans":[{"text":"流程敏感片段","reason":"bot flow untracked"}]}"#,
+    );
+    let mut flow_leak = out(&bot, "包含流程敏感片段的更新", Auth::None, generation(&mem));
+    flow_leak.purpose = Purpose::Flow;
+    flow_leak.approve = true;
+    let leak_del = h.outbox.deliver(&h.ch, &flow_leak).await.unwrap();
+    checked(&h).await;
+    let leak_id = msg_id_of(&leak_del);
+    assert_eq!(asked(&h), 2);
+    let leak_basis = basis_of(&h, &leak_id);
+    assert_eq!(leak_basis.verdict, steve_channels::basis::DRAFTED);
+    assert_eq!(leak_basis.skipped, None);
+    assert!(
+        !leak_basis.spans.as_array().unwrap().is_empty(),
+        "expected leak spans recorded for blocked bot flow draft"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_card_hand_edited_rewrite_runs_model_on_rewrite_and_review_retry() {
+    use steve_modules::outbound::ModelSkipReason;
+
+    let h = setup().await;
+    checks_pass(&h);
+    let asked = |h: &H| {
+        h.env
+            .gateway
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with(CHECK_HEAD))
+            .count()
+    };
+
+    let me = h.me.clone();
+    let plan = recorded(&h, &me, "C_DEV", "g2-src", "ulilei", "进度怎样").await;
+    seed::people::seed_untracked_or_as_you_text_to_your_own_people_is_checked_by_the(h.env.store())
+        .unwrap();
+    let mem = h
+        .env
+        .store()
+        .write(|tx| {
+            mems::create(
+                tx,
+                WS,
+                &NewMem {
+                    kind: "fact".into(),
+                    text: "我们周四发布".into(),
+                    source_label: "发布安排".into(),
+                    visibility: Visibility::Workspace,
+                    level: Level::Public,
+                    status: "confirmed".into(),
+                    created_by: ME.into(),
+                    ..NewMem::default()
+                },
+            )
+        })
+        .expect("mem")
+        .id;
+
+    let Delivered::Drafted {
+        message_id: old_msg,
+        decision_id: approve_card,
+    } = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &out(&plan, "我们周四发布。", Auth::None, generation(&mem)),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected initial owner draft")
+    };
+    checked(&h).await;
+    assert_eq!(asked(&h), 0, "initial all-public owner draft skips model");
+    let init_basis = basis_of(&h, &old_msg);
+    assert_eq!(init_basis.skipped, Some(ModelSkipReason::AllPublic));
+
+    // Force provider send failure to open a `kind == "fail"` recovery card.
+    *h.fake.block_target_send.lock().unwrap() = Some("ext_ws target_forbidden (-32016)".into());
+    decide(&h, &approve_card, "yes", "").unwrap();
+    h.env.clock.advance(11_000);
+    h.outbox.send_due(&h.ch).await;
+    assert_eq!(status(&h, &old_msg), "failed");
+    let fail_card = decision_of(&h, &old_msg);
+    *h.fake.block_target_send.lock().unwrap() = None;
+
+    // G2 (step 1 — rewrite_draft): user replaces draft text on the fail card.
+    // Must check the replacement text with `internal_skip = false` AND persist `edited_draft`.
+    let edited_text = "手改替换正文：附带未追踪说明";
+    let (recovery_msg, review_card) = recovered_draft(&h, &old_msg, &fail_card, edited_text).await;
+    assert_eq!(
+        asked(&h),
+        1,
+        "fail-card hand-edited rewrite must run check model with internal_skip=false"
+    );
+    let rewrite_prompt = h
+        .env
+        .gateway
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|p| p.starts_with(CHECK_HEAD))
+        .cloned()
+        .expect("CHECK_HEAD prompt recorded on hand-edited rewrite");
+    assert!(
+        rewrite_prompt.contains(edited_text),
+        "expected CHECK_HEAD prompt to include edited body: {rewrite_prompt}"
+    );
+    let recovery_basis = basis_of(&h, &recovery_msg);
+    assert_eq!(recovery_basis.skipped, None);
+    assert!(recovery_basis.check_model.is_some());
+
+    let recovery_composed = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_message_repo::outbound::composer_result(r, &recovery_msg))
+        .unwrap();
+    assert_eq!(recovery_composed["outcome"], json!("reply"));
+    let untracked = recovery_composed["untracked_inputs"]
+        .as_array()
+        .expect("untracked_inputs persisted on edited recovery draft");
+    assert!(
+        untracked.iter().any(|v| v == "edited_draft"),
+        "expected persisted edited_draft marker, got: {recovery_composed}"
+    );
+
+    // G2 (step 2 — SendAttempt::review_retry via `later_of`): approving recovery_review must NOT
+    // skip the check model using the stale pre-edit tracked knowledge.
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict":"leak","spans":[{"text":"未追踪说明","reason":"untracked edit"}]}"#,
+    );
+    decide(&h, &review_card, "yes", "").unwrap();
+    h.env.clock.advance(11_000);
+    h.outbox.send_due(&h.ch).await;
+    assert_eq!(
+        asked(&h),
+        2,
+        "review_retry after hand-edited rewrite must run check model via later_of"
+    );
+    assert_eq!(status(&h, &recovery_msg), "draft");
+    nothing_sent(&h);
+    let retry_basis = basis_of(&h, &recovery_msg);
+    assert_eq!(retry_basis.skipped, None);
+    assert!(retry_basis.check_model.is_some());
+    assert!(
+        retry_basis
+            .spans
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["text"] == "未追踪说明"),
+        "expected leak span from check model, got: {:?}",
+        retry_basis.spans
+    );
+}

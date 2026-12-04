@@ -191,8 +191,12 @@ pub enum UntrackedInput {
     UnresolvedAnchor,
     /// Delivery route/purpose was ineligible for `internal_skip` during initial delivery (e.g.
     /// `Mode::Own` non-reply/non-trigger purposes `Source`/`Flow`/`Done`/`Item`, or `Mode::Bot`
-    /// proxy-on-behalf trigger sends), preserved so deferred `later_of` rechecks cannot bypass it.
+    /// non-`Reply` / proxy-on-behalf trigger sends), preserved so deferred `later_of` rechecks
+    /// cannot bypass it.
     IneligibleDelivery,
+    /// Draft text was replaced by a hand-edited body (e.g. a `fail` card `rewrite` with custom
+    /// text), so the replacement is not backed solely by composer-tracked `KnowledgeUse`.
+    EditedDraft,
     /// Unrecognized persisted marker from a newer build (fail-closed deserialization).
     #[serde(other)]
     Unknown,
