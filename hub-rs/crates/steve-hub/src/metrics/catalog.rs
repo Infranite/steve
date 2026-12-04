@@ -303,6 +303,18 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Buckets::Default,
         "Time spent assembling deterministic conversation context for a channel reply.",
     ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_rows",
+        Count,
+        Buckets::Count,
+        "Conversation rows returned per GET /api/conversations page. Labels: state (all, open, closed, replied).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_seconds",
+        Seconds,
+        Buckets::Default,
+        "End-to-end duration of GET /api/conversations page reads. Labels: state (all, open, closed, replied), has_search (true, false).",
+    ),
     MetricSpec::counter(
         "steve_channel_cross_context_hits_total",
         Count,

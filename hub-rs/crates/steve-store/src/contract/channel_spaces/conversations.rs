@@ -515,10 +515,24 @@ pub fn advance_read(w: &mut W<'_>, ws: &str, user: &str, space: &str, at: i64) -
     Ok(())
 }
 
-/// Post-watermark `chan_messages.history` codes that still count as unseen/unread: gap-repair
-/// backfill (`"backfill"`) and delayed delivery (`"late"`). Pre-watermark history (`"before"`)
-/// and any unknown non-live marker stay excluded.
-const UNSEEN_HISTORY_CODES: [&str; 2] = ["backfill", "late"];
+/// Shared SQL literal predicate defining which `chan_messages` rows (aliased `m`) count as
+/// unseen/unread: live inbound (`history IS NULL`), gap-repair backfill (`'backfill'`), and
+/// delayed delivery (`'late'`). Pre-watermark `'before'` imports and unknown non-live markers
+/// stay excluded.
+///
+/// Emitted as SQL literals (never bound `?` parameters) with the exact value order of migration
+/// 168's partial covering index `chan_messages_space_in_unseen` so SQLite's planner matches the
+/// partial index `WHERE` clause across `count_unseen`, `latest_unseen`, and `count_unseen_batch`.
+macro_rules! unseen_predicate_m {
+    () => {
+        "m.direction = 'in' AND (m.history IS NULL OR m.history IN ('backfill', 'late'))"
+    };
+}
+
+/// Shared literal predicate exposed under `testkit` so index tests can verify `sqlite_master` DDL
+/// matches production unseen queries without drift.
+#[cfg(feature = "testkit")]
+pub const UNSEEN_PREDICATE_M_SQL: &str = unseen_predicate_m!();
 
 fn unseen(space: &str, user: &str, since: i64) -> sea_query::SelectStatement {
     let own = Query::select()
@@ -530,14 +544,20 @@ fn unseen(space: &str, user: &str, since: i64) -> sea_query::SelectStatement {
     Query::select()
         .from_as("chan_messages", "m")
         .and_where(Expr::col(("m", "space_id")).eq(space))
-        .and_where(Expr::col(("m", "direction")).eq("in"))
-        .and_where(
-            Expr::col(("m", "history"))
-                .is_null()
-                .or(Expr::col(("m", "history")).is_in(UNSEEN_HISTORY_CODES)),
-        )
+        .and_where(Expr::cust(unseen_predicate_m!()))
         .and_where(Expr::col(("m", "created")).gt(since))
         .and_where(Expr::exists(own).not())
+        .take()
+}
+
+fn count_unseen_stmt(space: &str, user: &str, since: i64, cap: u64) -> sea_query::SelectStatement {
+    let limited = unseen(space, user, since)
+        .column(("m", "id"))
+        .limit(cap)
+        .take();
+    Query::select()
+        .expr(Func::count(Expr::col(("limited", "id"))))
+        .from_subquery(limited, "limited")
         .take()
 }
 
@@ -548,21 +568,40 @@ pub fn count_unseen(
     since: i64,
     cap: u64,
 ) -> Result<i64> {
-    let limited = unseen(space, user, since)
-        .column(("m", "id"))
-        .limit(cap)
-        .take();
-    Ok(r.one(
-        Query::select()
-            .expr(Func::count(Expr::col(("limited", "id"))))
-            .from_subquery(limited, "limited"),
-        |row| row.get(0),
-    )?
+    Ok(r.one(&count_unseen_stmt(space, user, since, cap), |row| {
+        row.get(0)
+    })?
     .unwrap_or_default())
 }
 
-/// Counts live incoming messages from other senders newer than each target space's `since`
-/// watermark, capped independently at `cap` per space, in a single batched query.
+const COUNT_UNSEEN_BATCH_SQL: &str = concat!(
+    "WITH own_parties AS MATERIALIZED (
+           SELECT id FROM parties
+           WHERE workspace_id = ?2 AND user_id = ?3
+         ), targets AS (
+           SELECT json_extract(value, '$.id') AS space_id,
+                  json_extract(value, '$.since') AS since
+           FROM json_each(?1)
+         )
+         SELECT t.space_id,
+           (SELECT count(*) FROM (
+             SELECT 1 FROM chan_messages m
+             WHERE m.space_id = t.space_id
+               AND ",
+    unseen_predicate_m!(),
+    "
+               AND m.created > t.since
+               AND (m.sender_party_id IS NULL
+                    OR NOT EXISTS (SELECT 1 FROM own_parties op WHERE op.id = m.sender_party_id))
+             LIMIT ?4
+           )) AS unread
+         FROM targets t"
+);
+
+/// Counts eligible incoming unseen messages (live `history IS NULL`, gap-repair `'backfill'`, and
+/// `'late'` arrivals, excluding pre-watermark `'before'` imports) from other senders newer than
+/// each target space's `since` watermark, capped independently at `cap` per space, in a single
+/// batched query.
 ///
 /// NOTE: Uses SQLite `json_each`; keep aligned with the raw SQLite query pattern in [`list`].
 pub fn count_unseen_batch(
@@ -583,26 +622,7 @@ pub fn count_unseen_batch(
     let cap_i64 = i64::try_from(cap).unwrap_or(i64::MAX);
     let mut out = HashMap::with_capacity(targets.len());
     r.db().query(
-        "WITH own_parties AS MATERIALIZED (
-           SELECT id FROM parties
-           WHERE workspace_id = ?2 AND user_id = ?3
-         ), targets AS (
-           SELECT json_extract(value, '$.id') AS space_id,
-                  json_extract(value, '$.since') AS since
-           FROM json_each(?1)
-         )
-         SELECT t.space_id,
-           (SELECT count(*) FROM (
-             SELECT 1 FROM chan_messages m
-             WHERE m.space_id = t.space_id
-               AND m.direction = 'in'
-               AND m.history IS NULL
-               AND m.created > t.since
-               AND (m.sender_party_id IS NULL
-                    OR NOT EXISTS (SELECT 1 FROM own_parties op WHERE op.id = m.sender_party_id))
-             LIMIT ?4
-           )) AS unread
-         FROM targets t",
+        COUNT_UNSEEN_BATCH_SQL,
         &Values(vec![encoded.into(), ws.into(), user.into(), cap_i64.into()]),
         &mut |row| {
             let space_id: String = row.get(0)?;
@@ -614,19 +634,38 @@ pub fn count_unseen_batch(
     Ok(out)
 }
 
+fn latest_unseen_stmt(space: &str, user: &str, since: i64) -> sea_query::SelectStatement {
+    unseen(space, user, since)
+        .columns([("m", "id"), ("m", "created")])
+        .order_by_columns([(("m", "created"), Order::Desc), (("m", "id"), Order::Desc)])
+        .limit(1)
+        .take()
+}
+
 pub fn latest_unseen(
     r: &mut impl Read,
     space: &str,
     user: &str,
     since: i64,
 ) -> Result<Option<(String, i64)>> {
-    r.one(
-        unseen(space, user, since)
-            .columns([("m", "id"), ("m", "created")])
-            .order_by_columns([(("m", "created"), Order::Desc), (("m", "id"), Order::Desc)])
-            .limit(1),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
+    r.one(&latest_unseen_stmt(space, user, since), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+}
+
+/// Returns `(count_unseen_sql, latest_unseen_sql, count_unseen_batch_sql)` exactly as rendered
+/// for SQLite by [`count_unseen`], [`latest_unseen`], and [`count_unseen_batch`].
+#[cfg(feature = "testkit")]
+pub fn unseen_queries_sql_for_test() -> (String, String, &'static str) {
+    use crate::contract::backend::Dialect;
+
+    let (count_sql, _) = Dialect::Sqlite
+        .render(&count_unseen_stmt("sp", "usr", 0, 100))
+        .expect("render count_unseen");
+    let (latest_sql, _) = Dialect::Sqlite
+        .render(&latest_unseen_stmt("sp", "usr", 0))
+        .expect("render latest_unseen");
+    (count_sql, latest_sql, COUNT_UNSEEN_BATCH_SQL)
 }
 
 #[cfg(test)]
@@ -968,8 +1007,10 @@ mod tests {
                     [],
                 )?;
 
-                // sp_unseen: 1 before watermark, 1 equal watermark, 1 own, 1 backfill, 1 out,
-                // plus 1 NULL-party + 2 other-party newer than 1000 => 3 unseen.
+                // sp_unseen: 1 before watermark, 1 equal watermark, 1 own NULL, 1 backfill, 1 out,
+                // 1 NULL-party, 2 other-party NULL, 1 late, 1 pre-watermark before (excluded),
+                // 1 unknown marker (excluded), plus 2 own backfill/late (excluded)
+                // => 5 unseen (`m4`, `m6`, `m7`, `m8`, `m9`) with `latest_unseen == m9`.
                 for (id, dir, party, history, created) in [
                     ("m1", "in", Some("p_other"), None, 900_i64),
                     ("m2", "in", Some("p_other"), None, 1000),
@@ -979,6 +1020,11 @@ mod tests {
                     ("m6", "in", None, None, 1400),
                     ("m7", "in", Some("p_other"), None, 1500),
                     ("m8", "in", Some("p_other"), None, 1600),
+                    ("m9", "in", Some("p_other"), Some("late"), 1700),
+                    ("m10", "in", Some("p_other"), Some("before"), 1800),
+                    ("m11", "in", Some("p_other"), Some("sync"), 1900),
+                    ("m12", "in", Some("p_me"), Some("backfill"), 2000),
+                    ("m13", "in", Some("p_me"), Some("late"), 2100),
                 ] {
                     tx.execute(
                         "INSERT INTO chan_messages (id, workspace_id, space_id, external_id, direction, sender_party_id, history, text, status, created) VALUES (?1, 'w1', 'sp_unseen', ?1, ?2, ?3, ?4, ?1, CASE WHEN ?2='in' THEN 'received' ELSE 'discarded' END, ?5)",
@@ -1071,10 +1117,46 @@ mod tests {
                     drop(ro);
                     assert_eq!(obs.queries, 1);
                     assert!(obs.violations.is_empty(), "{:?}", obs.violations);
+                    assert!(
+                        obs.plans
+                            .iter()
+                            .flatten()
+                            .any(|line| line.contains("COVERING INDEX chan_messages_space_in_unseen")),
+                        "count_unseen_batch missing covering index: {:?}",
+                        obs.plans
+                    );
+                    eprintln!("AFTER count_unseen_batch plans={:?}", obs.plans);
                     batched
                 };
+                {
+                    let mut obs = ObservingBackend::new(conn, inner, &guard);
+                    let mut ro = R::test_with_backend(conn, &mut obs);
+                    let single_cnt = count_unseen(&mut ro, "sp_unseen", "u_me", 1000, UNREAD_CAP)?;
+                    let single_latest = latest_unseen(&mut ro, "sp_unseen", "u_me", 1000)?;
+                    drop(ro);
+                    assert_eq!(obs.queries, 2);
+                    assert!(obs.violations.is_empty(), "{:?}", obs.violations);
+                    assert_eq!(single_cnt, 5);
+                    assert_eq!(single_latest, Some(("m9".to_string(), 1700)));
+                    for (idx, label) in [(0, "count_unseen"), (1, "latest_unseen")] {
+                        assert!(
+                            obs.plans[idx]
+                                .iter()
+                                .any(|line| line.contains("COVERING INDEX chan_messages_space_in_unseen")),
+                            "{label} missing covering index: {:?}",
+                            obs.plans[idx]
+                        );
+                    }
+                    assert!(
+                        !obs.plans[1].iter().any(|line| line.contains("TEMP B-TREE")),
+                        "latest_unseen should use index order without temp B-tree: {:?}",
+                        obs.plans[1]
+                    );
+                    eprintln!("AFTER count_unseen plan={:?}", obs.plans[0]);
+                    eprintln!("AFTER latest_unseen plan={:?}", obs.plans[1]);
+                }
                 let mut ro = R::test_with_backend(conn, inner);
-                assert_eq!(batched["sp_unseen"], 3);
+                assert_eq!(batched["sp_unseen"], 5);
                 assert_eq!(batched["sp_cap"], 100);
                 assert_eq!(batched["sp_msg_only"], 0);
                 assert_eq!(batched["sp_tie_a"], 0);
@@ -1221,6 +1303,100 @@ mod tests {
                 Ok(())
             })
             .expect("read edge checks");
+
+        // Isolated per-`history` parity and cap=2 checks across NULL / backfill / late / before / unknown.
+        store
+            .write_locked(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                for (sid, hist, expected) in [
+                    ("sp_hist_null", None, 1_i64),
+                    ("sp_hist_backfill", Some("backfill"), 1),
+                    ("sp_hist_late", Some("late"), 1),
+                    ("sp_hist_before", Some("before"), 0),
+                    ("sp_hist_unknown", Some("sync"), 0),
+                ] {
+                    tx.execute(
+                        "INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, created, updated) VALUES (?1, 'w1', 'feishu', 'c_cfg', 'group', ?1, ?1, 1, 1)",
+                        [sid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO chan_messages (id, workspace_id, space_id, external_id, direction, sender_party_id, history, text, status, created) VALUES (?1, 'w1', ?2, ?1, 'in', 'p_other', ?3, 'h', 'received', 2000)",
+                        rusqlite::params![format!("hm_{sid}_{expected}"), sid, hist],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, created, updated) VALUES ('sp_hist_cap', 'w1', 'feishu', 'c_cfg', 'group', 'sp_hist_cap', 'Cap Mix', 1, 1)",
+                    [],
+                )?;
+                for (id, hist, created) in [
+                    ("hc_1", Some("backfill"), 2100_i64),
+                    ("hc_2", None, 2200),
+                    ("hc_3", Some("late"), 2300),
+                    ("hc_4", Some("before"), 2400),
+                ] {
+                    tx.execute(
+                        "INSERT INTO chan_messages (id, workspace_id, space_id, external_id, direction, sender_party_id, history, text, status, created) VALUES (?1, 'w1', 'sp_hist_cap', ?1, 'in', 'p_other', ?2, ?1, 'received', ?3)",
+                        rusqlite::params![id, hist, created],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .expect("seed history matrix");
+
+        store
+            .read(|r| -> Result<()> {
+                let (conn, inner) = r.split_for_test();
+                let mut ro = R::test_with_backend(conn, inner);
+                let targets = [
+                    ("sp_hist_null", 1000_i64),
+                    ("sp_hist_backfill", 1000),
+                    ("sp_hist_late", 1000),
+                    ("sp_hist_before", 1000),
+                    ("sp_hist_unknown", 1000),
+                ];
+                let batch = count_unseen_batch(&mut ro, "w1", "u_me", &targets, UNREAD_CAP)?;
+                for (sid, expect_cnt, expect_latest) in [
+                    (
+                        "sp_hist_null",
+                        1_i64,
+                        Some(("hm_sp_hist_null_1".to_string(), 2000)),
+                    ),
+                    (
+                        "sp_hist_backfill",
+                        1,
+                        Some(("hm_sp_hist_backfill_1".to_string(), 2000)),
+                    ),
+                    (
+                        "sp_hist_late",
+                        1,
+                        Some(("hm_sp_hist_late_1".to_string(), 2000)),
+                    ),
+                    ("sp_hist_before", 0, None),
+                    ("sp_hist_unknown", 0, None),
+                ] {
+                    let single = count_unseen(&mut ro, sid, "u_me", 1000, UNREAD_CAP)?;
+                    assert_eq!(batch[sid], expect_cnt, "batch count for {sid}");
+                    assert_eq!(single, expect_cnt, "single count for {sid}");
+                    assert_eq!(batch[sid], single, "parity for {sid}");
+                    assert_eq!(
+                        latest_unseen(&mut ro, sid, "u_me", 1000)?,
+                        expect_latest,
+                        "latest_unseen for {sid}"
+                    );
+                }
+                let cap_batch =
+                    count_unseen_batch(&mut ro, "w1", "u_me", &[("sp_hist_cap", 1000)], 2)?;
+                let cap_single = count_unseen(&mut ro, "sp_hist_cap", "u_me", 1000, 2)?;
+                assert_eq!(cap_batch["sp_hist_cap"], 2);
+                assert_eq!(cap_single, 2);
+                assert_eq!(
+                    latest_unseen(&mut ro, "sp_hist_cap", "u_me", 1000)?,
+                    Some(("hc_3".to_string(), 2300))
+                );
+                Ok(())
+            })
+            .expect("read history matrix");
     }
 
     fn seed_scale_store(store: &Store) -> Result<()> {
@@ -1300,11 +1476,12 @@ mod tests {
             }
 
             // Busy top-3 spaces get 1,000 recent inbound messages each (testing UNREAD_CAP=100),
-            // and the rest of the 65,000 messages are spread across all spaces.
+            // and the rest of the 65,000 messages are spread across all spaces with realistic
+            // `history` distributions so ANALYZE reflects partial-index selectivity accurately.
             {
                 let mut cm_stmt = tx.prepare(
-                    "INSERT INTO chan_messages (id, workspace_id, space_id, external_id, direction, sender_party_id, text, status, created) \
-                     VALUES (?1, 'w1', ?2, ?1, 'in', ?3, ?4, 'received', ?5)",
+                    "INSERT INTO chan_messages (id, workspace_id, space_id, external_id, direction, history, sender_party_id, text, status, created) \
+                     VALUES (?1, 'w1', ?2, ?1, 'in', ?3, ?4, ?5, 'received', ?6)",
                 )?;
                 for i in 0..CHAN_MESSAGE_COUNT {
                     let sp_idx = if i < 3_000 {
@@ -1313,6 +1490,12 @@ mod tests {
                         i % SPACE_COUNT
                     };
                     let sid = format!("spc_{sp_idx:03}");
+                    let history = match i % 10 {
+                        0 => Some("backfill"),
+                        1 => Some("late"),
+                        2 => Some("before"),
+                        _ => None,
+                    };
                     let party = if i % 11 == 0 { "p_me" } else { "p_other" };
                     let created = 10_000_i64 + i as i64;
                     let text = if i % 10_000 == 77 {
@@ -1323,6 +1506,7 @@ mod tests {
                     cm_stmt.execute(rusqlite::params![
                         format!("cm_{i}"),
                         sid,
+                        history,
                         party,
                         text,
                         created
@@ -1586,11 +1770,48 @@ mod tests {
                             "unseen_batch (analyze={analyze}) VM steps {steps} exceeded budget {budget}"
                         );
                         eprintln!(
-                            "conv scale unseen_batch (analyze={analyze}): queries={} vm_steps={steps} budget={budget}",
-                            obs.queries
+                            "conv scale unseen_batch (analyze={analyze}): queries={} vm_steps={steps} budget={budget} plans={:?}",
+                            obs.queries,
+                            obs.plans
                         );
                         map
                     };
+
+                    {
+                        let mut obs = ObservingBackend::new(conn, inner, &guard);
+                        guard.reset();
+                        let mut ro = R::test_with_backend(conn, &mut obs);
+                        let (sid, since) = unseen_targets[0];
+                        let single_cnt = count_unseen(&mut ro, sid, "u_me", since, UNREAD_CAP)?;
+                        let latest = latest_unseen(&mut ro, sid, "u_me", since)?;
+                        assert_eq!(obs.queries, 2);
+                        assert!(
+                            obs.violations.is_empty(),
+                            "single unseen (analyze={analyze}) violations: {:?}",
+                            obs.violations
+                        );
+                        assert_eq!(batched[sid], single_cnt, "unseen parity for {sid}");
+                        assert!(latest.is_some(), "expected latest_unseen for {sid}");
+                        for (idx, label) in [(0, "count_unseen"), (1, "latest_unseen")] {
+                            assert!(
+                                obs.plans[idx]
+                                    .iter()
+                                    .any(|line| line.contains("COVERING INDEX chan_messages_space_in_unseen")),
+                                "{label} (analyze={analyze}) missing covering index: {:?}",
+                                obs.plans[idx]
+                            );
+                        }
+                        assert!(
+                            !obs.plans[1].iter().any(|line| line.contains("TEMP B-TREE")),
+                            "latest_unseen (analyze={analyze}) should avoid temp B-tree: {:?}",
+                            obs.plans[1]
+                        );
+                        eprintln!(
+                            "conv scale single unseen (analyze={analyze}): count_plan={:?} latest_plan={:?}",
+                            obs.plans[0],
+                            obs.plans[1]
+                        );
+                    }
 
                     let mut ro = R::test_with_backend(conn, inner);
                     for &(sid, since) in &unseen_targets {

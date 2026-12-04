@@ -953,6 +953,13 @@ fn every_cleanup_migration_index_serves_a_query_before_and_after_analyze() {
 
 #[test]
 fn conversation_list_and_unseen_indexes_serve_their_queries() {
+    let (count_unseen_sql, latest_unseen_sql, unseen_batch_sql) =
+        steve_store::channel_spaces::conversations::unseen_queries_sql_for_test();
+    let expected_partial_where = format!(
+        "WHERE {}",
+        steve_store::channel_spaces::conversations::UNSEEN_PREDICATE_M_SQL.replace("m.", "")
+    );
+
     let grouped_sql = "SELECT space, count(*) AS n, max(created) AS last
         FROM messages
         WHERE workspace_id = ?1 AND space >= 'chan:' AND space < 'chan;'
@@ -972,39 +979,6 @@ fn conversation_list_and_unseen_indexes_serve_their_queries() {
                   AND d.subject_type = 'chan_message' AND d.subject_id = m.id
               )))
           ))";
-
-    let unseen_batch_sql = "WITH own_parties AS MATERIALIZED (
-          SELECT id FROM parties
-          WHERE workspace_id = ?2 AND user_id = ?3
-        ), targets AS (
-          SELECT json_extract(value, '$.id') AS space_id,
-                 json_extract(value, '$.since') AS since
-          FROM json_each(?1)
-        )
-        SELECT t.space_id,
-          (SELECT count(*) FROM (
-            SELECT 1 FROM chan_messages m
-            WHERE m.space_id = t.space_id
-              AND m.direction = 'in'
-              AND m.history IS NULL
-              AND m.created > t.since
-              AND (m.sender_party_id IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM own_parties op WHERE op.id = m.sender_party_id))
-            LIMIT ?4
-          )) AS unread
-        FROM targets t";
-
-    let single_unseen_sql = "SELECT count(limited.id) FROM (
-          SELECT m.id FROM chan_messages m
-          WHERE m.space_id = ?1
-            AND m.direction = 'in'
-            AND m.history IS NULL
-            AND m.created > ?2
-            AND NOT EXISTS (
-              SELECT 1 FROM parties WHERE id = m.sender_party_id AND user_id = ?3
-            )
-          LIMIT ?4
-        ) AS limited";
 
     let conn_platform_sql = "SELECT dc.connection_id,
           coalesce(
@@ -1030,6 +1004,16 @@ fn conversation_list_and_unseen_indexes_serve_their_queries() {
     let t = fresh();
     t.store
         .fixture_write(|c| {
+            let index_ddl: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chan_messages_space_in_unseen'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(
+                index_ddl.contains(&expected_partial_where),
+                "chan_messages_space_in_unseen DDL must match shared predicate `{expected_partial_where}`, got:\n{index_ddl}"
+            );
+
             let check = |stage: &str, c: &Connection| {
                 let gp = plan(c, grouped_sql);
                 assert!(
@@ -1057,7 +1041,7 @@ fn conversation_list_and_unseen_indexes_serve_their_queries() {
                 );
                 assert_no_full_table_scan(&format!("{stage} unseen_batch"), &bp, &tables);
 
-                let sp = plan(c, single_unseen_sql);
+                let sp = plan(c, &count_unseen_sql);
                 assert!(
                     sp.iter()
                         .any(|d| d.contains("COVERING INDEX chan_messages_space_in_unseen")),
@@ -1065,18 +1049,17 @@ fn conversation_list_and_unseen_indexes_serve_their_queries() {
                 );
                 assert_no_full_table_scan(&format!("{stage} count_unseen"), &sp, &tables);
 
-                let change_d_unseen_sql = "SELECT m.id, m.created FROM chan_messages m
-                    WHERE m.space_id = ?1 AND m.direction = 'in'
-                      AND (m.history IS NULL OR m.history IN ('backfill', 'late'))
-                      AND m.created > ?2
-                    ORDER BY m.created DESC, m.id DESC LIMIT 1";
-                let dp_u = plan(c, change_d_unseen_sql);
+                let lp = plan(c, &latest_unseen_sql);
                 assert!(
-                    dp_u.iter()
+                    lp.iter()
                         .any(|d| d.contains("COVERING INDEX chan_messages_space_in_unseen")),
-                    "{stage} backfill/late unseen must use COVERING INDEX chan_messages_space_in_unseen: {dp_u:#?}"
+                    "{stage} latest_unseen must use COVERING INDEX chan_messages_space_in_unseen: {lp:#?}"
                 );
-                assert_no_full_table_scan(&format!("{stage} backfill/late unseen"), &dp_u, &tables);
+                assert!(
+                    !lp.iter().any(|d| d.contains("TEMP B-TREE")),
+                    "{stage} latest_unseen must avoid TEMP B-TREE: {lp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} latest_unseen"), &lp, &tables);
 
                 let cp = plan(c, conn_platform_sql);
                 assert!(
