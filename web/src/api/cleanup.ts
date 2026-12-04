@@ -10,8 +10,12 @@ export type CleanupKept = { kind: "space" | "message" | "contact" | string; id: 
 export type CleanupPlan = { level?: CleanupLevel; name: string; spaces: number; messages: number; messages_purged?: number; contacts: number; accounts: number; decisions?: number; decision_ids?: string[]; previews?: CleanupPlan[]; kept: CleanupKept[]; kept_count: number; backup?: string }
 export type Leftover = { account_id: string; name: string; system_id: string; spaces: number; messages: number }
 
+/** Client deadline for cleanup dry-run previews so a slow database surfaces retry instead of spinning forever. */
+export const CLEANUP_PREVIEW_TIMEOUT_MS = 30_000
+
 export const cleanupApi = {
-  preview: (t: CleanupTarget, level: CleanupLevel) => modReq<CleanupPlan>("POST", "/channels/cleanup/preview", { ...t, level }),
+  preview: (t: CleanupTarget, level: CleanupLevel, signal?: AbortSignal) =>
+    modReq<CleanupPlan>("POST", "/channels/cleanup/preview", { ...t, level }, signal),
   run: (t: CleanupTarget, level: CleanupLevel, decision_ids: string[] = []) => modReq<CleanupPlan>("POST", "/channels/cleanup", { ...t, level, confirm: true, decision_ids }),
   leftovers: () => modReq<Leftover[]>("GET", "/channels/cleanup/leftovers"),
 }

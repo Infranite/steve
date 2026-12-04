@@ -249,6 +249,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Calendar connection sync runs finished. Labels: source, result (ok, err).",
     ),
     MetricSpec::counter(
+        "steve_calendar_sync_wake_reset_total",
+        Count,
+        "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
+    ),
+    MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
         Count,
         "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member).",
@@ -274,6 +279,28 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         Buckets::Default,
         "Number of inbound messages grouped into one reply burst.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_preview_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel disconnect cleanup preview planning. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_preview_total",
+        Count,
+        "Channel disconnect cleanup preview requests. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_run_seconds",
+        Seconds,
+        Buckets::Long,
+        "Duration of confirmed channel disconnect cleanup runs including backup. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_run_total",
+        Count,
+        "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
     ),
     MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",

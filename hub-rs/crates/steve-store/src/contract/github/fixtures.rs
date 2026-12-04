@@ -37,7 +37,7 @@ pub enum Inspect {
     VaultFieldsGroupConcatLabelSecretValuePlainValueCt,
     ConnectionsConfig,
     ConnectionsCaps,
-    ConnectionsAHandleAKindPOrgKind,
+    ConnectionsAHandleAKindPContactKind,
     ConnectionsCredentialItem,
     VaultFieldsGroupConcatLabelValuePlain,
     ConnectionsCount,
@@ -129,8 +129,8 @@ impl Inspect {
             }
             Self::ConnectionsConfig => "SELECT config FROM connections WHERE id = ?",
             Self::ConnectionsCaps => "SELECT caps FROM connections WHERE id = ?",
-            Self::ConnectionsAHandleAKindPOrgKind => {
-                "SELECT a.handle || '|' || a.kind || '|' || p.org_kind FROM connections c JOIN accounts a ON a.id = c.account_id JOIN parties p ON p.id = a.party_id WHERE c.id = ?"
+            Self::ConnectionsAHandleAKindPContactKind => {
+                "SELECT a.handle || '|' || a.kind || '|' || COALESCE(p.contact_kind, '') || '|' || COALESCE(p.org_kind, '') FROM connections c JOIN accounts a ON a.id = c.account_id JOIN parties p ON p.id = a.party_id WHERE c.id = ?"
             }
             Self::ConnectionsCredentialItem => {
                 "SELECT credential_item FROM connections WHERE id = ?"

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 CI_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+PR_DESCRIPTION_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/pr-description.yml"
 RELEASE_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
 RERUN_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci-rerun.yml"
 RELEASE_RERUN_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release-rerun.yml"
@@ -1101,6 +1102,61 @@ class CiWorkflowTests(unittest.TestCase):
                     step_re,
                     f"{wf_label} job `{job_name}` must pass STEVE_PUBLIC_BOUNDARY_PATTERNS secret to ci-script-checks.sh",
                 )
+
+    def test_pre_online_triggers_ref_scoped_concurrency_and_main_only_guards(self):
+        trigger_match = re.search(
+            r"(?ms)^on:\n(?P<body>(?:^(?:  [^\n]*|[ \t]*)\n)+)^permissions:",
+            self.text,
+        )
+        self.assertIsNotNone(trigger_match, "top-level on: trigger block not found in ci.yml")
+        trigger_body = trigger_match.group("body")
+        self.assertRegex(trigger_body, r"(?ms)^  pull_request:\n(?:    [^\n]*\n)*?    branches:\s*\[main,\s*pre-online\]")
+        self.assertRegex(trigger_body, r"(?ms)^  push:\n(?:    [^\n]*\n)*?    branches:\s*\[main,\s*pre-online\]")
+
+        conc_match = re.search(
+            r"(?ms)^concurrency:\n(?P<body>(?:^(?:  [^\n]*|[ \t]*)\n)+)^jobs:",
+            self.text,
+        )
+        self.assertIsNotNone(conc_match, "top-level concurrency: block not found in ci.yml")
+        conc_body = conc_match.group("body")
+        self.assertIn(
+            "group: ci-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}",
+            conc_body,
+        )
+        self.assertNotIn("github.event_name == 'push' && 'main'", conc_body)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", conc_body)
+
+        save_steps = [
+            block
+            for block in re.split(r"(?m)(?=^      - )", self.text)
+            if "uses: actions/cache/save@" in block
+        ]
+        self.assertGreaterEqual(len(save_steps), 5)
+        for step in save_steps:
+            self.assertIn(
+                "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                step,
+                f"cache save step must stay restricted to main pushes:\n{step}",
+            )
+
+        plan_body = extract_job_block(self.text, "rust-plan")
+        self.assertIn("scripts/select-macos-runner.py --mode ci --allowed-ref refs/heads/main", plan_body)
+        watchdog_body = extract_job_block(self.text, "macos-watchdog")
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", watchdog_body)
+        for mac_job in ("rust-build-macos", "rust-test-macos"):
+            mac_body = extract_job_block(self.text, mac_job)
+            self.assertIn(
+                "runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') "
+                "&& fromJSON(needs.rust-plan.outputs.macos_runs_on) || 'macos-15' }}",
+                mac_body,
+            )
+            self.assertRegex(mac_body, r"(?m)^    if: \$\{\{[^\n]*github\.event_name != 'pull_request'")
+
+        pr_desc_text = PR_DESCRIPTION_WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(
+            pr_desc_text,
+            r"(?ms)^  pull_request:\n(?:    .*\n)*?    branches:\s*\[main,\s*pre-online\]",
+        )
 
 
 if __name__ == "__main__":

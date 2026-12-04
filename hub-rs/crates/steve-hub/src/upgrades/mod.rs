@@ -326,7 +326,11 @@ impl Operation {
     pub fn is_failure(&self) -> bool {
         matches!(self.phase.as_str(), "failed" | "rolled_back")
     }
+    /// Strip operator-only paths, runner specs, snapshots, live drain details, and raw diagnostic
+    /// errors before exposing an operation to non-owners, while keeping structured `phase`,
+    /// `error_code`, `failed_phase`, and version fields intact for non-owner titles.
     pub fn redact_paths(&mut self) {
+        self.error = None;
         self.previous = None;
         self.target = None;
         self.runner = None;
@@ -600,6 +604,8 @@ struct LocalDeployReceipt {
     #[serde(default)]
     backup_snapshot: Option<crate::backup::SnapshotId>,
     #[serde(default)]
+    drain: Option<Value>,
+    #[serde(default)]
     operation_id: Option<String>,
 }
 
@@ -672,7 +678,7 @@ fn parse_local_receipt(path: &Path) -> Option<ParsedLocalReceipt> {
         runner: None,
         backup_snapshot: receipt.backup_snapshot,
         progress: None,
-        drain: None,
+        drain: receipt.drain,
     };
     Some(ParsedLocalReceipt {
         operation_id: receipt.operation_id,
@@ -712,6 +718,9 @@ fn enrich_op_from_receipt(op: &mut Operation, receipt: &Operation) {
     }
     if op.failed_phase.is_none() {
         op.failed_phase = receipt.failed_phase.clone();
+    }
+    if op.drain.is_none() {
+        op.drain = receipt.drain.clone();
     }
 }
 
