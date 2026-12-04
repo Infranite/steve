@@ -664,6 +664,7 @@ struct FaultySpaceDriver {
     faults: Mutex<BTreeMap<String, GetSpaceFault>>,
     get_space_calls: Mutex<BTreeMap<String, usize>>,
     fail_list_members: AtomicBool,
+    ops_manifest_barrier: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl FaultySpaceDriver {
@@ -673,7 +674,16 @@ impl FaultySpaceDriver {
             faults: Mutex::new(BTreeMap::new()),
             get_space_calls: Mutex::new(BTreeMap::new()),
             fail_list_members: AtomicBool::new(false),
+            ops_manifest_barrier: Mutex::new(None),
         }
+    }
+
+    fn set_ops_manifest_barrier(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self.ops_manifest_barrier.lock().unwrap() = Some((entered, release));
     }
 
     fn set_fault(&self, space_id: &str, fault: GetSpaceFault) {
@@ -910,6 +920,15 @@ impl ChannelDriver for FaultySpaceDriver {
         self.inner.upload_media(req).await
     }
     async fn profile_call(&self, req: ProfileCallReq) -> Result<ProfileCallRes, ChannelError> {
+        let barrier = if req.profile == "workspace_ops.v1" && req.method == "ops.manifest" {
+            self.ops_manifest_barrier.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((entered, release)) = barrier {
+            entered.notify_one();
+            release.notified().await;
+        }
         self.inner.profile_call(req).await
     }
 }
@@ -2214,4 +2233,105 @@ async fn inbound_v2_prefetch_cooldown_single_flight_circuit_breaker_and_single_c
         ) - before_direct_err,
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_hook_handshake_ready_does_not_overwrite_concurrent_reauth() {
+    let _metric_guard = metric_test_lock().await;
+    let counts = ensure_metric_recorder();
+    let h = Harness::new();
+
+    let inner = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    inner.set_plugin_id("calrace");
+    inner.declare_extra_profile(ProfileDecl {
+        id: "workspace_ops.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["workspace.ops".into()],
+    });
+    inner.set_profile_handler(|req| match (req.profile.as_str(), req.method.as_str()) {
+        ("workspace_ops.v1", "ops.manifest") => Ok(json!({
+            "id": "calrace",
+            "operations": [],
+            "events": []
+        })),
+        _ => Err(ChannelError::invalid_field("method", "unknown")),
+    });
+    let driver = Arc::new(FaultySpaceDriver::new(inner));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, driver.clone())
+        .await
+        .expect("start ws server");
+
+    // Seed connection row (`status = "ok"`) without flushing events to `ConnectionRuntime` yet.
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ext_ws connection")
+        .id;
+
+    // Pause `ExtWsHook::once` inside `fetch_connector_manifest`, right before `report_while_live`
+    // and `set_live`, while a concurrent task marks `reauth` before `stop` propagates.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver.set_ops_manifest_barrier(entered.clone(), release.clone());
+
+    h.flush_events().await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("ExtWsHook entered fetch_connector_manifest");
+
+    h.conns
+        .record(WS, &conn, Health::Auth("calendar auth revoked".into()))
+        .await;
+    let before_skipped = metric_count(
+        counts,
+        "steve_connections_stale_live_health_skipped_total",
+        &[("status", "reauth")],
+    );
+
+    release.notify_one();
+
+    let drivers = h.channels.drivers();
+    eventually(
+        "ExtWsHook skips stale Health::Ok on reauth without registering live session",
+        || {
+            let conn = conn.clone();
+            async move {
+                metric_count(
+                    counts,
+                    "steve_connections_stale_live_health_skipped_total",
+                    &[("status", "reauth")],
+                ) == before_skipped + 1
+                    && drivers.get(&conn).is_none()
+            }
+        },
+    )
+    .await;
+
+    // Give the hook task a brief tick to verify it returned cleanly instead of registering later.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (status, open_decision) = h
+        .env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<(String, bool)> {
+            let row = steve_store::Connections(r).get(&conn)?.expect("conn row");
+            let dec = steve_store::DecisionRows(r)
+                .open_for(WS, steve_modules::accounts::connections::SUBJECT, &conn)?
+                .is_some();
+            Ok((row.status, dec))
+        })
+        .unwrap();
+    assert_eq!(status, "reauth");
+    assert!(
+        open_decision,
+        "reauth decision must remain open after stale handshake Health::Ok"
+    );
+    assert!(drivers.get(&conn).is_none());
 }
