@@ -459,20 +459,21 @@ pub fn save_space_sync_tail(
     if tail.from_ms > tail.to_ms {
         return Ok(false);
     }
+    use Column::*;
     let container = space_sync_container(space_id);
     Ok(w.exec(
         Query::insert()
             .into_table("chan_cursors")
             .columns([
-                "connection_id",
-                "workspace_id",
-                "container",
-                "kind",
-                "chat_id",
-                "last_new",
-                "cursor",
-                "created",
-                "updated",
+                ConnectionId,
+                WorkspaceId,
+                Container,
+                Kind,
+                ChatId,
+                LastNew,
+                Cursor,
+                Created,
+                Updated,
             ])
             .values_panic([
                 connection.into(),
@@ -486,18 +487,18 @@ pub fn save_space_sync_tail(
                 now.into(),
             ])
             .on_conflict(
-                OnConflict::columns(["connection_id", "container"])
-                    .update_columns(["last_new", "cursor", "updated"])
+                OnConflict::columns([ConnectionId, Container])
+                    .update_columns([LastNew, Cursor, Updated])
                     .action_and_where(
-                        Expr::col(("chan_cursors", "kind"))
+                        Expr::col(("chan_cursors", Kind))
                             .eq(SPACE_SYNC)
                             .and(
-                                Expr::col(("chan_cursors", "polled"))
+                                Expr::col(("chan_cursors", Polled))
                                     .is_null()
                                     .or(Expr::cust("excluded.cursor > chan_cursors.polled")),
                             )
                             .and(
-                                Expr::col(("chan_cursors", "cursor"))
+                                Expr::col(("chan_cursors", Cursor))
                                     .is_null()
                                     .or(Expr::cust("excluded.cursor > chan_cursors.cursor")),
                             ),
