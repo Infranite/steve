@@ -5,17 +5,11 @@
 import { useMemo, useState } from "react"
 import {
   ArrowUpRightIcon,
-  CalendarIcon,
   ChevronRightIcon,
   CpuIcon,
-  GitPullRequestIcon,
-  HashIcon,
-  MailIcon,
-  MessagesSquareIcon,
   PlugIcon,
   PlusIcon,
   SearchIcon,
-  WebhookIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -59,11 +53,11 @@ import {
 } from "@/api/integrations"
 import {
   buildConnectionsModel,
+  connectionSubline,
   filterAccountConnections,
   filterDomainSections,
   shouldShowBrowseControls,
   type DomainSection,
-  type ResolvedConnection,
 } from "@/integrations/connections-model"
 import {
   AttentionBadge,
@@ -77,23 +71,9 @@ import { cleanupApi, type Leftover } from "@/api/cleanup"
 import { FeishuGuide } from "@/integrations/feishu"
 import { InstallationCard } from "@/integrations/installation"
 import { CleanupDialog, DisconnectDialog, type DisconnectRequest } from "@/integrations/disconnect"
+import { ProviderGlyph } from "@/integrations/provider-glyph"
 
-const ICON: Record<string, typeof PlugIcon> = {
-  ext_ws: WebhookIcon,
-  feishu: MessagesSquareIcon,
-  github: GitPullRequestIcon,
-  mail: MailIcon,
-  slack: HashIcon,
-  gcal: CalendarIcon,
-  ics: CalendarIcon,
-  cal_demo: CalendarIcon,
-}
-
-/** Provider mark used on provider setup pages and installation cards. */
-export const ProviderGlyph = ({ id }: { id: string }) => {
-  const I = ICON[id] ?? PlugIcon
-  return <I className="size-4 text-muted-foreground" strokeWidth={1.5} aria-hidden />
-}
+export { ProviderGlyph }
 
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
@@ -290,14 +270,6 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
 }
 
 /* ═════════ overview (by capability domain / by account) ═════════ */
-
-function rowSubline(r: ResolvedConnection): string {
-  const c = r.connection
-  const parts: string[] = [r.providerName]
-  if (c.plugin_id && c.plugin_id !== r.providerId) parts.push(c.plugin_id)
-  if (c.owner && !c.owner.is_me && c.owner.name && c.owner.name !== c.name) parts.push(c.owner.name)
-  return parts.join(" · ")
-}
 
 function ConnectionsOverview({
   x,
@@ -500,7 +472,7 @@ function ConnectionsOverview({
                             <AttentionBadge attention={attention} />
                           </span>
                         }
-                        sub={rowSubline(resolved)}
+                        sub={connectionSubline(resolved)}
                         onClick={() => go(connectionHref(c.id, sec.id))}
                         data-connection-row={c.id}
                         data-connection-domain={sec.id}
@@ -585,7 +557,7 @@ function ConnectionsOverview({
                     .filter((l) => l.count > 0)
                     .map((l) => formatLinkedCount(l, t))
                   const meta = [
-                    rowSubline(resolved),
+                    connectionSubline(resolved),
                     resolved.domains.map((d) => domainLabel(d)).join(" · "),
                   ].filter(Boolean).join(" · ")
                   return (

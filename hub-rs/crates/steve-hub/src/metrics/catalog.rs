@@ -476,6 +476,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_member_sync_failures_total",
+        Count,
+        "Failed or incomplete channel.v2 space membership sync attempts. Labels: source (member_sync, message_created, space_joined, space_updated), reason (space_id_mismatch, get_space_timeout, get_space_unsupported, get_space_error, list_members_error, list_members_timeout, truncated, describe_unavailable, incomplete, error).",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_member_sync_total",
         Count,
         "channel.v2 space membership and external-boundary completeness sync attempts. Labels: result.",
@@ -499,6 +504,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_session_reconnects_total",
         Count,
         "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_space_metadata_fetch_total",
+        Count,
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync), result (ok, unavailable, unsupported, mismatch, timeout, error, stale).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",
@@ -530,6 +540,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_connections_integrations_queries_total",
         Count,
         "Connections integration overview queries handled. Labels: result (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_connections_transport_keys_cleared_total",
+        Count,
+        "Stale provider-declared transport config keys removed during connection reconnect. Labels: adapter.",
     ),
     MetricSpec::counter(
         "steve_coordinator_self_executions_total",

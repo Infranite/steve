@@ -536,6 +536,25 @@ fn merge(into: &mut Value, from: &Value) {
     }
 }
 
+/// Replaces every provider-declared transport key in `into` with its value in `from`, removing
+/// keys that are absent or `null` in `from`. Returns the keys removed from `into`.
+fn replace_transport_keys(
+    into: &mut Value,
+    from: &Value,
+    keys: &[&'static str],
+) -> Vec<&'static str> {
+    let mut removed = Vec::new();
+    for &key in keys {
+        let next = from.get(key).filter(|v| !v.is_null()).cloned();
+        let had = into.as_object().is_some_and(|o| o.contains_key(key));
+        put_key(into, key, next.clone());
+        if had && next.is_none() {
+            removed.push(key);
+        }
+    }
+    removed
+}
+
 /// `config.extra_scopes` of an OAuth flow: scopes asked for on top of the provider's own list
 /// (re-authorizing with the scopes a call was refused for). Only scope-shaped strings, at most 30.
 pub const EXTRA_SCOPES: &str = "extra_scopes";
@@ -2961,6 +2980,32 @@ mod tests {
     #[test]
     fn error_location_is_encoded() {
         assert_eq!(error_location("a b&c"), "/#/accounts?error=a+b%26c");
+    }
+
+    #[test]
+    fn replace_transport_keys_clears_absent_or_null_declared_keys_only() {
+        let mut cfg = json!({
+            "url": "wss://old.example/ws",
+            "pin": "sha256:old",
+            "plugin_id": "openlark",
+            "keep": 1
+        });
+        let new_cfg = json!({"plugin_id": "openlark", "added": true});
+        super::merge(&mut cfg, &new_cfg);
+        let cleared = super::replace_transport_keys(&mut cfg, &new_cfg, &["url", "pin"]);
+        assert_eq!(cleared, vec!["url", "pin"]);
+        assert_eq!(
+            cfg,
+            json!({"plugin_id": "openlark", "keep": 1, "added": true})
+        );
+
+        let mut partial = json!({"url": "wss://old.example/ws", "pin": "sha256:old"});
+        let partial_new = json!({"url": "wss://new.example/ws", "pin": null});
+        super::merge(&mut partial, &partial_new);
+        let cleared_partial =
+            super::replace_transport_keys(&mut partial, &partial_new, &["url", "pin"]);
+        assert_eq!(cleared_partial, vec!["pin"]);
+        assert_eq!(partial, json!({"url": "wss://new.example/ws"}));
     }
 }
 

@@ -11,6 +11,7 @@ import type {
   PluginState,
   PluginStore,
   PluginText,
+  PluginUnsupportedReason,
   PluginVersionSummary,
   PluginsView,
 } from "./api/plugins.ts"
@@ -81,6 +82,53 @@ export type PluginVersionDisplay = Omit<PluginVersionSummary, "protocol"> & {
 
 export type VersionSwitchAction = "install" | "upgrade" | "rollback" | "restore_cached" | null
 export type PreviousVersionAction = { version: string; direction: "rollback" | "restore" }
+
+export type PluginUnsupportedKey =
+  | "pages:plugins.protocolRetired"
+  | "pages:plugins.protocolRetiredVersion"
+  | "pages:plugins.needsNewer"
+  | "pages:plugins.needsNewerHub"
+  | "pages:plugins.unsupportedKind"
+  | "pages:plugins.incompatible"
+
+export type PluginUnsupportedBadgeSpec = {
+  key: PluginUnsupportedKey
+  params?: Record<string, string | number>
+  tone: "neutral" | "warning"
+}
+
+/** Map a structured incompatibility reason (and version facts) to accurate badge copy and tone. */
+export function unsupportedReasonSpec(
+  reason: PluginUnsupportedReason | null | undefined,
+  opts?: { protocol?: number | null; minHub?: string | null },
+): PluginUnsupportedBadgeSpec {
+  switch (reason) {
+    case "protocol_retired":
+      return opts?.protocol != null
+        ? {
+            key: "pages:plugins.protocolRetiredVersion",
+            params: { version: opts.protocol },
+            tone: "neutral",
+          }
+        : { key: "pages:plugins.protocolRetired", tone: "neutral" }
+    case "protocol_newer":
+      return { key: "pages:plugins.needsNewer", tone: "warning" }
+    case "min_hub": {
+      const minHub = opts?.minHub?.trim()
+      return minHub
+        ? {
+            key: "pages:plugins.needsNewerHub",
+            params: { version: minHub },
+            tone: "warning",
+          }
+        : { key: "pages:plugins.needsNewer", tone: "warning" }
+    }
+    case "kind":
+      return { key: "pages:plugins.unsupportedKind", tone: "neutral" }
+    default:
+      return { key: "pages:plugins.incompatible", tone: "neutral" }
+  }
+}
 
 type SemverPrereleaseId = { numeric: true; raw: string } | { numeric: false; raw: string }
 
@@ -571,6 +619,7 @@ export function versionHistory(plugin: Plugin): PluginVersionDisplay[] {
       version,
       protocol: null,
       compatible: !plugin.unsupported,
+      unsupported: plugin.unsupported,
       available: plugin.available,
       has_companion: Boolean(plugin.installed?.has_companion || plugin.has_companion),
     },
