@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { CHECK_RATE_LIMITED_STALE_MS, CHECK_TRANSIENT_STALE_MS, checkStale, committedFailure, downloadPercent, enableOneClick, installLabel, macosConfirmCommand, macosOneShotUpgradeCommand, macosRollbackCommand, operationTitle, restoredVersion, serviceCommands, stageIndex, stageLabel, upgradeGuide, upgradeStages, verifyUpgrade } from "../src/upgrade-guide.ts"
+import { CHECK_RATE_LIMITED_STALE_MS, CHECK_TRANSIENT_STALE_MS, checkStale, committedFailure, downloadPercent, enableOneClick, installLabel, macosConfirmCommand, macosOneShotUpgradeCommand, macosRollbackCommand, operationTitle, restoredVersion, serviceCommands, showUpgradeDrain, stageIndex, stageLabel, summarizeDrainRequests, upgradeGuide, upgradeStages, verifyUpgrade } from "../src/upgrade-guide.ts"
 import i18n from "../src/i18n/index.ts"
 
 const home = "/Users/example/.steve", repo = "/Users/example/Agents/steve"
@@ -146,4 +146,28 @@ test("rolled-back and terminal-deploy titles name the exact target and restored 
   } finally {
     await i18n.changeLanguage("zh-CN")
   }
+})
+
+test("summarizeDrainRequests groups by route with oldest age first and showUpgradeDrain preserves timed-out blockers", () => {
+  const now = 1_000_000
+  const reqs = [
+    { method: "POST", route: "/api/other", started_at: now - 15_000, age_ms: 15_000 },
+    { method: "POST", route: "/api/channels/cleanup/preview", started_at: now - 300_000, age_ms: 250_000 },
+    { method: "POST", route: "/api/channels/cleanup/preview", started_at: now - 90_000, age_ms: 90_000 },
+  ]
+  assert.deepEqual(summarizeDrainRequests(reqs, { active: true, now }), [
+    { method: "POST", route: "/api/channels/cleanup/preview", count: 2, oldestAgeMs: 300_000 },
+    { method: "POST", route: "/api/other", count: 1, oldestAgeMs: 15_000 },
+  ])
+  assert.deepEqual(summarizeDrainRequests(reqs, { active: false, now: now + 600_000 }), [
+    { method: "POST", route: "/api/channels/cleanup/preview", count: 2, oldestAgeMs: 250_000 },
+    { method: "POST", route: "/api/other", count: 1, oldestAgeMs: 15_000 },
+  ])
+
+  const blockedDrain = { maintenance: true, ready: false, running: { http_mutation: 1 }, acp: 0, node: 0, adapters_stopped: true, unknown_mail: 0, source_release_busy: false }
+  const readyDrain = { ...blockedDrain, ready: true }
+  assert.equal(showUpgradeDrain({ phase: "draining", drain: blockedDrain }), true)
+  assert.equal(showUpgradeDrain({ phase: "failed", drain: blockedDrain }), true)
+  assert.equal(showUpgradeDrain({ phase: "failed", drain: readyDrain }), false)
+  assert.equal(showUpgradeDrain({ phase: "succeeded", drain: blockedDrain }), false)
 })

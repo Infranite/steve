@@ -1,6 +1,6 @@
 // What finishing an upgrade takes, per installation. node --test loads this directly, so imports carry .ts extensions.
 import { t } from "./i18n/index.ts"
-import type { UpdateOperation, UpdateProgress, UpdateState } from "@/updates"
+import type { UpdateDrainRequest, UpdateOperation, UpdateProgress, UpdateState } from "@/updates"
 
 /** How the Hub was installed (Hub `upgrades/install.rs`). Paths are only sent to the instance manager. */
 export type InstallKind = "managed" | "local_release" | "legacy_macos_service" | "release_script" | "source" | "external"
@@ -214,3 +214,33 @@ export function operationTitle(op: Pick<UpdateOperation, "phase" | "version" | "
 /** A failure after the irreversible commit boundary: the new version and database stay in place. */
 export const committedFailure = (op: UpdateOperation) =>
   op.phase === "failed" && op.error_code === "committed_startup_failed"
+
+export type DrainRequestGroup = { method: string; route: string; count: number; oldestAgeMs: number }
+
+/** Group per-permit HTTP drain blockers by `(method, route)`, sorted by oldest age first. */
+export function summarizeDrainRequests(
+  requests: readonly UpdateDrainRequest[] | undefined,
+  opts: { active: boolean; now?: number },
+): DrainRequestGroup[] {
+  if (!requests?.length) return []
+  const now = opts.now ?? Date.now()
+  const grouped = new Map<string, DrainRequestGroup>()
+  for (const r of requests) {
+    const method = r.method || "HTTP"
+    const route = r.route || "unmatched"
+    const liveAge = opts.active && r.started_at > 0 ? Math.max(r.age_ms, Math.max(0, now - r.started_at)) : Math.max(0, r.age_ms)
+    const key = `${method} ${route}`
+    const existing = grouped.get(key)
+    if (existing) {
+      existing.count += 1
+      if (liveAge > existing.oldestAgeMs) existing.oldestAgeMs = liveAge
+    } else {
+      grouped.set(key, { method, route, count: 1, oldestAgeMs: liveAge })
+    }
+  }
+  return Array.from(grouped.values()).sort((a, b) => b.oldestAgeMs - a.oldestAgeMs)
+}
+
+/** Show the captured drain view while draining, or when draining timed out and retained blockers. */
+export const showUpgradeDrain = (op: Pick<UpdateOperation, "phase" | "drain">) =>
+  !!op.drain && (op.phase === "draining" || (op.phase === "failed" && !op.drain.ready))
