@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::Channels;
+use crate::channel::SpaceKind;
 use crate::drivers::BoundDriver;
 use crate::inbound_v2::{self, InboundV2Outcome};
 
@@ -1111,6 +1112,39 @@ pub async fn sync_space_if_stale_with_config(
                 "outcome" => label,
             )
             .increment(1);
+            if SpaceKind::parse(&space.kind).is_some_and(SpaceKind::is_group)
+                && !ch.closed_token().is_cancelled()
+                && bound.effective_hello().capabilities.audience.is_usable()
+                && !bound.is_get_space_unsupported()
+                && !ch
+                    .group_avatar_backfill()
+                    .is_suppressed(&conn_id, &space.external_id)
+            {
+                let space_id_bg = space.id.clone();
+                let missing_avatar = ch
+                    .store()
+                    .read(|r| {
+                        Ok::<_, steve_store::StoreError>(
+                            steve_store::channel_spaces::v2::get_meta(r, &space_id_bg)?
+                                .and_then(|m| m.avatar_asset_id)
+                                .as_deref()
+                                .is_none_or(|id| !crate::avatars::is_valid_avatar_asset_id(id)),
+                        )
+                    })
+                    .unwrap_or(false);
+                if missing_avatar {
+                    let remote_id = RemoteSpaceId::new(space.external_id.clone());
+                    let _ = crate::inbound_v2::spawn_group_avatar_backfill(
+                        ch,
+                        &viewer.ws,
+                        &conn_id,
+                        Arc::clone(&bound),
+                        &remote_id,
+                        "on_demand",
+                        cfg.call_timeout,
+                    );
+                }
+            }
             outcome
         }
         LaunchPlan::Join {
@@ -1152,6 +1186,7 @@ pub async fn sync_space_if_stale_with_config(
             let ch_bg = ch.clone();
             let ws_bg = viewer.ws.clone();
             let space_id_bg = space.id.clone();
+            let is_group_bg = SpaceKind::parse(&space.kind).is_some_and(SpaceKind::is_group);
             let expected_ext = space.external_id.clone();
             let conn_bg = conn_id.clone();
             let bound_bg = Arc::clone(&bound);
@@ -1214,7 +1249,7 @@ pub async fn sync_space_if_stale_with_config(
                     )
                 } else {
                     let remote_id = RemoteSpaceId::new(expected_ext);
-                    backfill_single_space(
+                    let hist_res = backfill_single_space(
                         &ch_bg,
                         &ws_bg,
                         &conn_bg,
@@ -1229,7 +1264,33 @@ pub async fn sync_space_if_stale_with_config(
                         &cancel,
                         "on_demand",
                     )
-                    .await
+                    .await;
+                    if is_group_bg
+                        && hist_res.status != SpaceBackfillStatus::Cancelled
+                        && !cancel.is_cancelled()
+                    {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            res_ava = crate::inbound_v2::backfill_space_avatar_if_missing(
+                                &ch_bg,
+                                &ws_bg,
+                                &conn_bg,
+                                &bound_bg,
+                                &remote_id,
+                                "on_demand",
+                                cfg.call_timeout,
+                            ) => {
+                                if let Err(err) = res_ava {
+                                    tracing::debug!(
+                                        space = %remote_id,
+                                        conn = conn_bg,
+                                        "on-demand group avatar backfill failed: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    hist_res
                 };
 
                 let writeback = compute_sync_writeback(
