@@ -6,8 +6,9 @@
 mod digest_env;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use digest_env::TestEnv;
@@ -62,6 +63,22 @@ struct ScriptedSpace {
     page: MemberListPage,
 }
 
+#[derive(Clone)]
+struct ListMembersBarrier {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+struct ActiveListGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveListGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Scripted `ChannelDriver` delegating WebSocket transport / subscriptions to [`FakeChannelDriver`]
 /// while allowing exact `Option` metadata/pagination overrides (including `None` counts that
 /// `FakeChannelDriver::upsert_space` auto-populates) and tracking per-space RPC counts.
@@ -70,6 +87,10 @@ struct ScriptedDmDriver {
     overrides: Mutex<HashMap<String, ScriptedSpace>>,
     get_space_calls: Mutex<HashMap<String, usize>>,
     list_members_calls: Mutex<HashMap<String, usize>>,
+    list_members_completed: Mutex<HashMap<String, usize>>,
+    list_members_barriers: Mutex<HashMap<String, ListMembersBarrier>>,
+    active_list_members: Arc<AtomicUsize>,
+    peak_list_members: AtomicUsize,
 }
 
 impl ScriptedDmDriver {
@@ -79,7 +100,49 @@ impl ScriptedDmDriver {
             overrides: Mutex::new(HashMap::new()),
             get_space_calls: Mutex::new(HashMap::new()),
             list_members_calls: Mutex::new(HashMap::new()),
+            list_members_completed: Mutex::new(HashMap::new()),
+            list_members_barriers: Mutex::new(HashMap::new()),
+            active_list_members: Arc::new(AtomicUsize::new(0)),
+            peak_list_members: AtomicUsize::new(0),
         }
+    }
+
+    fn set_list_members_barrier(
+        &self,
+        space_id: &str,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        self.list_members_barriers
+            .lock()
+            .unwrap()
+            .insert(space_id.to_owned(), ListMembersBarrier { entered, release });
+    }
+
+    fn clear_list_members_barrier(&self, space_id: &str) {
+        self.list_members_barriers.lock().unwrap().remove(space_id);
+    }
+
+    fn completed_list_members(&self, space_id: &str) -> usize {
+        self.list_members_completed
+            .lock()
+            .unwrap()
+            .get(space_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn active_list_members(&self) -> usize {
+        self.active_list_members.load(Ordering::SeqCst)
+    }
+
+    fn peak_list_members(&self) -> usize {
+        self.peak_list_members.load(Ordering::SeqCst)
+    }
+
+    fn reset_peak_list_members(&self) {
+        self.peak_list_members
+            .store(self.active_list_members(), Ordering::SeqCst);
     }
 
     fn set_space(&self, meta: SpaceMetadata, page: MemberListPage) {
@@ -163,6 +226,25 @@ impl ChannelDriver for ScriptedDmDriver {
             .unwrap()
             .entry(req.space_id.as_str().to_owned())
             .or_default() += 1;
+        let now_active = self.active_list_members.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_list_members
+            .fetch_max(now_active, Ordering::SeqCst);
+        let _active_guard = ActiveListGuard {
+            active: Arc::clone(&self.active_list_members),
+        };
+        let barrier = self
+            .list_members_barriers
+            .lock()
+            .unwrap()
+            .get(req.space_id.as_str())
+            .cloned();
+        if let Some(b) = barrier {
+            let wait = b.release.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            b.entered.notify_waiters();
+            wait.await;
+        }
         let can_list = self
             .inner
             .hello()
@@ -177,10 +259,18 @@ impl ChannelDriver for ScriptedDmDriver {
                 CapabilityGapReason::PlatformUnsupported,
             ));
         }
-        if let Some(ov) = self.overrides.lock().unwrap().get(req.space_id.as_str()) {
-            return Ok(ov.page.clone());
-        }
-        self.inner.list_members(req).await
+        let res = if let Some(ov) = self.overrides.lock().unwrap().get(req.space_id.as_str()) {
+            Ok(ov.page.clone())
+        } else {
+            self.inner.list_members(req.clone()).await
+        };
+        *self
+            .list_members_completed
+            .lock()
+            .unwrap()
+            .entry(req.space_id.as_str().to_owned())
+            .or_default() += 1;
+        res
     }
     async fn lookup_principals(
         &self,
@@ -2506,4 +2596,568 @@ async fn fail_closed_dm_matrix_boundary_recovery_and_group_unchanged() {
     let eval_recovered = h.eval_space(&conn, oc_recover);
     assert_eq!(eval_recovered.scope, AudienceScope::Workspace);
     assert_eq!(eval_recovered.reason, AudienceReason::WorkspaceComplete);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
+    use steve_channels::v2_session::{
+        V2_CALL_TIMEOUT, V2_MEMBER_SYNC_CONCURRENCY, V2_MEMBER_SYNC_FAILURE_COOLDOWN,
+        V2_MEMBER_SYNC_INLINE_WAIT,
+    };
+
+    assert!(
+        V2_MEMBER_SYNC_FAILURE_COOLDOWN >= Duration::from_secs(10 * 60),
+        "member sync failure cooldown must be significantly longer than 60s"
+    );
+    assert!(
+        V2_MEMBER_SYNC_INLINE_WAIT <= Duration::from_secs(2),
+        "DM inline wait budget must stay <= 2s"
+    );
+
+    let h = Harness::new();
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_platform_code("feishu");
+    let mut caps = feishu_openlark_caps(true);
+    caps.audience = CapabilityState::available(AudienceSpec {
+        can_list_spaces: true,
+        can_list_members: true,
+        reports_member_count: true,
+        reports_external_boundary: true,
+        receives_membership_events: true,
+        cross_app_keys: Vec::new(),
+    });
+    fake.set_capabilities(caps);
+    let driver = Arc::new(ScriptedDmDriver::new(fake.clone()));
+    let (conn, bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+    let mk_group_meta = |ext: &str, name: &str| SpaceMetadata {
+        space_id: RemoteSpaceId::from(ext),
+        kind: V2SpaceKind::Group,
+        name: name.to_owned(),
+        topic: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        member_count: Some(2),
+        human_member_count: Some(2),
+        bot_member_count: Some(0),
+        external_boundary: ExternalBoundary::InternalOnly,
+        shared_space_key: None,
+        archived: false,
+        native_url: None,
+    };
+
+    // 1. Named group with hanging `list_members` (15 s `V2_CALL_TIMEOUT`):
+    //    - NEVER blocks the serial inbound loop (`handle_ms` << `INBOUND_SLOW_HANDLE_MS`).
+    //    - Next message in another space is delayed 0 ms.
+    //    - Duplicate message in the same group while sync is in flight spawns zero extra RPCs.
+    let oc_big = "oc_offloop_big_group_00000000001";
+    let oc_other = "oc_offloop_other_group_000000002";
+    driver.set_space(
+        mk_group_meta(oc_big, "大群卡顿测试"),
+        page(two_members.clone(), true),
+    );
+    driver.set_space(
+        mk_group_meta(oc_other, "另一正常群"),
+        page(two_members.clone(), true),
+    );
+    // Pre-seed as named unverified groups via backfill (same state as existing production groups
+    // when gateway upgrades to enable `chat_members.v1`).
+    for (ev_id, ext) in [("ev_seed_big", oc_big), ("ev_seed_other", oc_other)] {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                ev_id,
+                ext,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "seed",
+                true,
+                now - 1_000,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(driver.list_members_calls(oc_big), 0);
+
+    let big_entered = Arc::new(tokio::sync::Notify::new());
+    let big_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_big, big_entered.clone(), big_release.clone());
+    let wait_big = big_entered.notified();
+    tokio::pin!(wait_big);
+    wait_big.as_mut().enable();
+
+    let t_big = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_big_live_1",
+            oc_big,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "hello from big group",
+            false,
+            now,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let big_ms = t_big.elapsed().as_millis();
+    assert!(
+        big_ms < 500 && (big_ms as u64) < inbound_v2::INBOUND_SLOW_HANDLE_MS,
+        "named group member sync stalled live inbound loop: {big_ms}ms"
+    );
+    // Still fail-closed (`SpaceOnly`) until background sync completes.
+    assert_eq!(h.eval_space(&conn, oc_big).scope, AudienceScope::SpaceOnly);
+
+    // Next message in another space executes immediately without HOL blocking.
+    let t_other = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_other_live_1",
+            oc_other,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "hello other group",
+            false,
+            now + 10,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let other_ms = t_other.elapsed().as_millis();
+    assert!(
+        other_ms < 500,
+        "message in another space was delayed by hanging group member sync: {other_ms}ms"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), wait_big)
+        .await
+        .expect("background list_members should enter barrier");
+    assert_eq!(driver.list_members_calls(oc_big), 1);
+
+    // Second live message to the same group while sync is in flight: 0 ms wait, 0 duplicate RPCs.
+    let t_big_dup = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_big_live_2",
+            oc_big,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "second msg while syncing",
+            false,
+            now + 20,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(t_big_dup.elapsed() < Duration::from_millis(500));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        driver.list_members_calls(oc_big),
+        1,
+        "in-flight group sync must not spawn duplicate list_members calls"
+    );
+
+    // Release barrier -> background sync completes and persists `members_complete = true`.
+    driver.clear_list_members_barrier(oc_big);
+    big_release.notify_waiters();
+    steve_runtime::testkit::eventually("big group background member sync completes", || async {
+        h.eval_space(&conn, oc_big).scope == AudienceScope::Workspace
+    })
+    .await;
+    assert_eq!(driver.list_members_calls(oc_big), 1);
+
+    // 2. Incomplete group sync enters cooldown; repeated live messages skip `list_members`,
+    //    and `SpaceUpdated(MetadataChanged)` clears cooldown (also running off-loop!).
+    let oc_inc = "oc_offloop_incomplete_grp_000003";
+    driver.set_space(
+        mk_group_meta(oc_inc, "拉取不完整群"),
+        page(two_members.clone(), false),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_inc_1",
+            oc_inc,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "first incomplete",
+            false,
+            now + 30,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    steve_runtime::testkit::eventually("incomplete group first sync finishes", || async {
+        driver.completed_list_members(oc_inc) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    for idx in 2..=4 {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                &format!("ev_inc_{idx}"),
+                oc_inc,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "repeat during cooldown",
+                false,
+                now + 30 + idx,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        driver.list_members_calls(oc_inc),
+        1,
+        "incomplete group sync must cool down instead of retrying on subsequent messages"
+    );
+    assert_eq!(h.eval_space(&conn, oc_inc).scope, AudienceScope::SpaceOnly);
+
+    // Switch driver to complete and emit `SpaceUpdated(MetadataChanged)` -> clears cooldown and
+    // verifies asynchronously without blocking the loop.
+    driver.set_space(
+        mk_group_meta(oc_inc, "拉取不完整群"),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_inc_meta_upd"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 40),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 40),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_inc),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    steve_runtime::testkit::eventually("group sync recovers after MetadataChanged", || async {
+        h.eval_space(&conn, oc_inc).scope == AudienceScope::Workspace
+    })
+    .await;
+    assert_eq!(driver.list_members_calls(oc_inc), 2);
+
+    // 3. Global group concurrency cap (4) drops excess spawns pre-spawn without cooldown AND
+    //    does NOT starve an urgent 1:1 DM member sync on its separate pool.
+    steve_runtime::testkit::eventually("prior syncs drained before cap test", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+    driver.reset_peak_list_members();
+    let cap_entered = Arc::new(tokio::sync::Notify::new());
+    let cap_release = Arc::new(tokio::sync::Notify::new());
+    let total_groups = V2_MEMBER_SYNC_CONCURRENCY + 2;
+    let mut cap_exts = Vec::with_capacity(total_groups);
+    for idx in 0..total_groups {
+        let ext = format!("oc_offloop_cap_grp_{idx:012}");
+        driver.set_space(
+            mk_group_meta(&ext, &format!("并发同步群{idx}")),
+            page(two_members.clone(), true),
+        );
+        driver.set_list_members_barrier(&ext, cap_entered.clone(), cap_release.clone());
+        cap_exts.push(ext);
+    }
+    let t_burst = Instant::now();
+    for (idx, ext) in cap_exts.iter().enumerate() {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                &format!("ev_cap_sync_a_{idx}"),
+                ext,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "burst",
+                false,
+                now + 100 + idx as i64,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(t_burst.elapsed() < Duration::from_secs(1));
+    steve_runtime::testkit::eventually("group member sync concurrency cap saturated", || async {
+        driver.active_list_members() == V2_MEMBER_SYNC_CONCURRENCY
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        driver.peak_list_members(),
+        V2_MEMBER_SYNC_CONCURRENCY,
+        "peak concurrent group list_members must equal V2_MEMBER_SYNC_CONCURRENCY"
+    );
+    let started: usize = cap_exts
+        .iter()
+        .map(|ext| driver.list_members_calls(ext))
+        .sum();
+    assert_eq!(started, V2_MEMBER_SYNC_CONCURRENCY);
+
+    // While all 4 group slots are stuck, a fast DM STILL verifies immediately!
+    let oc_fast_dm = "oc_offloop_fast_dm_0000000000009";
+    driver.set_space(
+        dm_meta(
+            oc_fast_dm,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(2),
+            Some(0),
+            ExternalBoundary::InternalOnly,
+        ),
+        page(two_members.clone(), true),
+    );
+    let t_fast_dm = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_fast_dm_under_cap",
+            oc_fast_dm,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "urgent dm",
+            false,
+            now + 150,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(t_fast_dm.elapsed() < Duration::from_millis(500));
+    assert_eq!(
+        h.eval_space(&conn, oc_fast_dm).scope,
+        AudienceScope::Workspace,
+        "saturated group member sync pool must not starve DM audience verification"
+    );
+
+    for ext in &cap_exts {
+        driver.clear_list_members_barrier(ext);
+    }
+    cap_release.notify_waiters();
+    steve_runtime::testkit::eventually("initial 4 capped groups verified", || async {
+        driver.active_list_members() == 0
+            && cap_exts
+                .iter()
+                .filter(|ext| h.eval_space(&conn, ext).scope == AudienceScope::Workspace)
+                .count()
+                == V2_MEMBER_SYNC_CONCURRENCY
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    for (idx, ext) in cap_exts.iter().enumerate() {
+        inbound_v2::handle_envelope_with_timeout(
+            &h.channels,
+            WS,
+            &bound,
+            env_msg(
+                &format!("ev_cap_sync_b_{idx}"),
+                ext,
+                PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                ActorOrigin::Peer,
+                "follow up deferred",
+                false,
+                now + 200 + idx as i64,
+            ),
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    }
+    steve_runtime::testkit::eventually("all 6 capped groups eventually verified", || async {
+        cap_exts
+            .iter()
+            .all(|ext| h.eval_space(&conn, ext).scope == AudienceScope::Workspace)
+    })
+    .await;
+
+    // 4. Slow/hanging DM `list_members` (15 s `V2_CALL_TIMEOUT`):
+    //    - First message waits at most `V2_MEMBER_SYNC_INLINE_WAIT` (2 s), NOT 15 s, and stays
+    //      strictly fail-closed (`SpaceOnly`) while the single-flight task continues off-loop.
+    //    - Follow-up message (`MemberSyncTicket::Follow`) sees 0 ms remaining budget and returns
+    //      immediately without another 2 s stall or duplicate `list_members` call.
+    //    - Once the background sync finishes, the DM automatically reaches `Workspace`.
+    let oc_slow_dm = "oc_offloop_slow_dm_0000000000010";
+    driver.set_space(
+        dm_meta(
+            oc_slow_dm,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(2),
+            Some(0),
+            ExternalBoundary::InternalOnly,
+        ),
+        page(two_members.clone(), true),
+    );
+    let dm_entered = Arc::new(tokio::sync::Notify::new());
+    let dm_release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_slow_dm, dm_entered.clone(), dm_release.clone());
+
+    let t_dm1 = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_slow_dm_1",
+            oc_slow_dm,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "first slow dm",
+            false,
+            now + 300,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let dm1_ms = t_dm1.elapsed().as_millis();
+    assert!(
+        dm1_ms >= 1_800 && dm1_ms < 2_800 && (dm1_ms as u64) < inbound_v2::INBOUND_SLOW_HANDLE_MS,
+        "DM inline wait must respect ~2s budget (not 15s call_timeout): {dm1_ms}ms"
+    );
+    assert_eq!(
+        h.eval_space(&conn, oc_slow_dm).scope,
+        AudienceScope::SpaceOnly,
+        "slow DM must fail closed while background sync is still running"
+    );
+    assert_eq!(driver.list_members_calls(oc_slow_dm), 1);
+
+    let t_dm2 = Instant::now();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_slow_dm_2",
+            oc_slow_dm,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "follow up while dm still syncing",
+            false,
+            now + 310,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let dm2_ms = t_dm2.elapsed().as_millis();
+    assert!(
+        dm2_ms < 400,
+        "DM Follow ticket after leader budget expired must return promptly without waiting again: {dm2_ms}ms"
+    );
+    assert_eq!(
+        driver.list_members_calls(oc_slow_dm),
+        1,
+        "DM Follow must coalesce with in-flight background sync"
+    );
+    assert_eq!(
+        h.eval_space(&conn, oc_slow_dm).scope,
+        AudienceScope::SpaceOnly
+    );
+
+    println!(
+        "MEASURE group_handle_ms={big_ms} other_space_ms={other_ms} dm_first_ms={dm1_ms} dm_follow_ms={dm2_ms} slow_threshold_ms={}",
+        inbound_v2::INBOUND_SLOW_HANDLE_MS
+    );
+
+    driver.clear_list_members_barrier(oc_slow_dm);
+    dm_release.notify_waiters();
+    steve_runtime::testkit::eventually("slow DM background sync finishes and verifies", || async {
+        h.eval_space(&conn, oc_slow_dm).scope == AudienceScope::Workspace
+    })
+    .await;
+    assert_eq!(driver.list_members_calls(oc_slow_dm), 1);
+
+    // 5. Dropping `Channels` immediately cancels an in-flight background `list_members` RPC
+    //    (WeakChannels does not hold Inner alive across await).
+    let h_close = Harness::new();
+    let fake_close = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake_close.set_platform_code("feishu");
+    fake_close.set_capabilities(feishu_openlark_caps(true));
+    let drv_close = Arc::new(ScriptedDmDriver::new(fake_close));
+    let (_conn_c, bound_c) = h_close
+        .create_registered_conn(ext_ws::ADAPTER, drv_close.clone())
+        .await;
+    let oc_cancel = "oc_offloop_cancel_grp_0000000011";
+    drv_close.set_space(
+        mk_group_meta(oc_cancel, "关闭取消同步群"),
+        page(two_members, true),
+    );
+    let c_entered = Arc::new(tokio::sync::Notify::new());
+    let c_release = Arc::new(tokio::sync::Notify::new());
+    drv_close.set_list_members_barrier(oc_cancel, c_entered.clone(), c_release);
+    let wait_c = c_entered.notified();
+    tokio::pin!(wait_c);
+    wait_c.as_mut().enable();
+    inbound_v2::handle_envelope_with_timeout(
+        &h_close.channels,
+        WS,
+        &bound_c,
+        env_msg(
+            "ev_cancel_sync_1",
+            oc_cancel,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "cancel test",
+            false,
+            h_close.channels.now(),
+        ),
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wait_c)
+        .await
+        .expect("background list_members should enter barrier before drop");
+    assert_eq!(drv_close.active_list_members(), 1);
+    drop(bound_c);
+    drop(h_close);
+    steve_runtime::testkit::eventually(
+        "in-flight member sync cancelled on Channels drop",
+        || async { drv_close.active_list_members() == 0 },
+    )
+    .await;
 }

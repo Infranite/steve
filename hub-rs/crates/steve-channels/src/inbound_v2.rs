@@ -1045,17 +1045,28 @@ enum PrefetchTicket {
 
 type MemberSyncWatchTx = Arc<watch::Sender<Option<bool>>>;
 
+struct MemberSyncInFlight {
+    tx: MemberSyncWatchTx,
+    started_at: Instant,
+    /// Set by `clear_cooldown` while a sync is running so a stale pre-change failure cannot stamp
+    /// a multi-minute cooldown over a fresh `MembershipChanged` / `SpaceUpdated` invalidation.
+    invalidated: bool,
+}
+
 #[derive(Default)]
 struct MemberSyncState {
     cooldowns: HashMap<(String, String), Instant>,
-    in_flight: HashMap<(String, String), MemberSyncWatchTx>,
+    in_flight: HashMap<(String, String), MemberSyncInFlight>,
 }
 
-/// Coordinates per-`(connection_id, space_id)` single-flight deduplication and retry cooldowns for
-/// failed or incomplete `channel.v2` `list_members` syncs so unverified spaces never amplify RPCs.
+/// Coordinates per-`(connection_id, space_id)` single-flight deduplication, global concurrency
+/// caps (separate pools for non-DM groups vs DMs so large groups cannot starve 1:1 DM checks),
+/// and longer retry cooldowns for failed or incomplete `channel.v2` `list_members` syncs.
 #[derive(Clone)]
 pub(crate) struct MemberSyncCache {
     state: Arc<Mutex<MemberSyncState>>,
+    group_slots: Arc<Semaphore>,
+    dm_slots: Arc<Semaphore>,
     cooldown_ttl: Duration,
 }
 
@@ -1067,22 +1078,52 @@ impl Default for MemberSyncCache {
 
 impl MemberSyncCache {
     pub(crate) fn new() -> Self {
-        Self::with_cooldown_ttl(crate::v2_session::V2_SPACE_PREFETCH_COOLDOWN)
+        Self::with_config(
+            crate::v2_session::V2_MEMBER_SYNC_FAILURE_COOLDOWN,
+            crate::v2_session::V2_MEMBER_SYNC_CONCURRENCY,
+            crate::v2_session::V2_DM_MEMBER_SYNC_CONCURRENCY,
+        )
     }
 
-    fn with_cooldown_ttl(cooldown_ttl: Duration) -> Self {
+    fn with_config(
+        cooldown_ttl: Duration,
+        max_group_concurrency: usize,
+        max_dm_concurrency: usize,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(MemberSyncState::default())),
+            group_slots: Arc::new(Semaphore::new(max_group_concurrency.max(1))),
+            dm_slots: Arc::new(Semaphore::new(max_dm_concurrency.max(1))),
             cooldown_ttl,
         }
     }
 
-    fn begin_or_join(&self, conn: &str, space_id: &str) -> MemberSyncTicket {
+    /// Returns `true` when `(conn, space_id)` is currently in a failure/incomplete cooldown.
+    fn is_in_cooldown(&self, conn: &str, space_id: &str) -> bool {
         let key = (conn.to_owned(), space_id.to_owned());
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = st.in_flight.get(&key) {
-            return MemberSyncTicket::Follow(tx.subscribe());
+        if let Some(&until) = st.cooldowns.get(&key) {
+            if until > now {
+                return true;
+            }
+            st.cooldowns.remove(&key);
+        }
+        false
+    }
+
+    /// Checks in-flight deduplication, cooldown, and the non-DM or DM global concurrency semaphore
+    /// atomically **before** spawning a background sync task. Never stamps a cooldown when the
+    /// concurrency cap defers a sync.
+    fn begin_or_join(&self, conn: &str, space_id: &str, is_dm: bool) -> MemberSyncTicket {
+        let key = (conn.to_owned(), space_id.to_owned());
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.in_flight.get(&key) {
+            return MemberSyncTicket::Follow {
+                rx: entry.tx.subscribe(),
+                started_at: entry.started_at,
+            };
         }
         if let Some(&until) = st.cooldowns.get(&key) {
             if until > now {
@@ -1090,32 +1131,57 @@ impl MemberSyncCache {
             }
             st.cooldowns.remove(&key);
         }
+        let pool = if is_dm {
+            &self.dm_slots
+        } else {
+            &self.group_slots
+        };
+        let Ok(permit) = Arc::clone(pool).try_acquire_owned() else {
+            return MemberSyncTicket::DeferredCap;
+        };
         let (tx, _rx) = watch::channel(None);
         let tx = Arc::new(tx);
-        st.in_flight.insert(key.clone(), Arc::clone(&tx));
-        MemberSyncTicket::Lead(MemberSyncGuard {
-            state: Arc::clone(&self.state),
-            cooldown_ttl: self.cooldown_ttl,
-            key,
-            tx,
-            finished: false,
-        })
+        st.in_flight.insert(
+            key.clone(),
+            MemberSyncInFlight {
+                tx: Arc::clone(&tx),
+                started_at: now,
+                invalidated: false,
+            },
+        );
+        MemberSyncTicket::Lead {
+            guard: MemberSyncGuard {
+                state: Arc::clone(&self.state),
+                cooldown_ttl: self.cooldown_ttl,
+                key,
+                tx,
+                finished: false,
+            },
+            permit,
+        }
     }
 
     pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
         let key = (conn.to_owned(), space_id.to_owned());
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cooldowns
-            .remove(&key);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cooldowns.remove(&key);
+        if let Some(entry) = st.in_flight.get_mut(&key) {
+            entry.invalidated = true;
+        }
     }
 }
 
 enum MemberSyncTicket {
     Cooldown,
-    Follow(watch::Receiver<Option<bool>>),
-    Lead(MemberSyncGuard),
+    DeferredCap,
+    Follow {
+        rx: watch::Receiver<Option<bool>>,
+        started_at: Instant,
+    },
+    Lead {
+        guard: MemberSyncGuard,
+        permit: OwnedSemaphorePermit,
+    },
 }
 
 struct MemberSyncGuard {
@@ -1127,17 +1193,21 @@ struct MemberSyncGuard {
 }
 
 impl MemberSyncGuard {
+    fn subscribe(&self) -> watch::Receiver<Option<bool>> {
+        self.tx.subscribe()
+    }
+
     fn finish(mut self, completed: bool, arm_cooldown: bool) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st
+            let invalidated = st
                 .in_flight
                 .get(&self.key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
-            {
-                st.in_flight.remove(&self.key);
-            }
-            if arm_cooldown && !self.cooldown_ttl.is_zero() {
+                .is_some_and(|cur| Arc::ptr_eq(&cur.tx, &self.tx))
+                .then(|| st.in_flight.remove(&self.key))
+                .flatten()
+                .is_some_and(|e| e.invalidated);
+            if arm_cooldown && !invalidated && !self.cooldown_ttl.is_zero() {
                 let now = Instant::now();
                 let until = now + self.cooldown_ttl;
                 if st.cooldowns.len() >= V2_SPACE_PREFETCH_COOLDOWN_MAX_ENTRIES
@@ -1155,7 +1225,7 @@ impl MemberSyncGuard {
                     }
                 }
                 st.cooldowns.insert(self.key.clone(), until);
-            } else {
+            } else if !arm_cooldown {
                 st.cooldowns.remove(&self.key);
             }
             self.finished = true;
@@ -1173,7 +1243,7 @@ impl Drop for MemberSyncGuard {
         if st
             .in_flight
             .get(&self.key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+            .is_some_and(|cur| Arc::ptr_eq(&cur.tx, &self.tx))
         {
             st.in_flight.remove(&self.key);
         }
@@ -2043,6 +2113,86 @@ pub(crate) async fn backfill_space_avatar_if_missing(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_member_sync_task(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: Arc<BoundDriver>,
+    space_ext: &str,
+    source: &'static str,
+    call_timeout: Duration,
+    prefetched_meta: Option<SpaceMetadata>,
+    guard: MemberSyncGuard,
+    permit: OwnedSemaphorePermit,
+) {
+    let cancel = ch.closed_token();
+    let ch_weak = ch.downgrade();
+    let ws_bg = ws.to_owned();
+    let conn_bg = conn.to_owned();
+    let space_bg = space_ext.to_owned();
+    tokio::spawn(async move {
+        let _permit = permit;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                // Dropping `guard` removes `in_flight` without stamping a failure cooldown and
+                // closes the watch channel so any waiting DM follower wakes immediately.
+            }
+            res = crate::membership::sync_space_members_v2_with_bound(
+                &ch_weak,
+                &ws_bg,
+                &conn_bg,
+                &bound,
+                &space_bg,
+                source,
+                call_timeout,
+                prefetched_meta,
+            ) => {
+                match res {
+                    Ok(true) => guard.finish(true, false),
+                    Ok(false) => {
+                        // Specific failure/incomplete metric was already recorded inside
+                        // `sync_space_members_v2_with_bound` so one failure never double-counts.
+                        tracing::warn!(
+                            conn = conn_bg,
+                            space = space_bg,
+                            source,
+                            "channel.v2 member sync did not complete"
+                        );
+                        guard.finish(false, true);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            conn = conn_bg,
+                            space = space_bg,
+                            source,
+                            "channel.v2 member sync failed: {err}"
+                        );
+                        metrics::counter!(
+                            "steve_channel_v2_member_sync_failures_total",
+                            "source" => source,
+                            "reason" => "error",
+                        )
+                        .increment(1);
+                        guard.finish(false, true);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Schedules a bounded, single-flight, shutdown-cancellable `channel.v2` member sync.
+///
+/// - **Non-DM spaces (`is_dm == false`, groups/channels/forums):** NEVER awaited on the serial
+///   inbound loop; cooldown, in-flight deduplication, and the global group concurrency semaphore
+///   are all checked before `tokio::spawn`. Audience remains fail-closed (`SpaceOnly`) until the
+///   background sync persists `members_complete = true`.
+/// - **DM spaces (`is_dm == true`):** spawns in the background on the dedicated DM concurrency
+///   pool and waits at most `call_timeout.min(V2_MEMBER_SYNC_INLINE_WAIT)` (≤ 2 s) for immediate
+///   `#1036` audience verification. If the budget expires, the current message proceeds fail-closed
+///   while the single-flight task continues in the background, and subsequent `Follow` callers wait
+///   only the remaining leader budget (`wait_budget.saturating_sub(started_at.elapsed())`).
+#[allow(clippy::too_many_arguments)]
 async fn run_member_sync_v2(
     ch: &Channels,
     ws: &str,
@@ -2050,78 +2200,88 @@ async fn run_member_sync_v2(
     bound: &BoundDriver,
     space_ext: &str,
     source: &'static str,
+    is_dm: bool,
     call_timeout: Duration,
     prefetched_meta: Option<SpaceMetadata>,
 ) {
-    if !bound
-        .effective_hello()
-        .capabilities
-        .audience
-        .spec()
-        .is_some_and(|a| a.can_list_members)
+    if ch.closed_token().is_cancelled()
+        || !bound
+            .effective_hello()
+            .capabilities
+            .audience
+            .spec()
+            .is_some_and(|a| a.can_list_members)
     {
         return;
     }
-    let guard = match ch.member_sync_cache().begin_or_join(conn, space_ext) {
+    let Some(bound_arc) = ch.drivers().get(conn) else {
+        return;
+    };
+    let wait_budget = if is_dm {
+        call_timeout.min(crate::v2_session::V2_MEMBER_SYNC_INLINE_WAIT)
+    } else {
+        Duration::ZERO
+    };
+    match ch.member_sync_cache().begin_or_join(conn, space_ext, is_dm) {
         MemberSyncTicket::Cooldown => {
             tracing::debug!(
                 conn,
                 space = space_ext,
                 source,
+                is_dm,
                 "channel.v2 member sync suppressed by cooldown"
             );
-            return;
         }
-        MemberSyncTicket::Follow(mut rx) => {
-            let _ = tokio::time::timeout(call_timeout, rx.wait_for(Option::is_some)).await;
-            return;
-        }
-        MemberSyncTicket::Lead(guard) => guard,
-    };
-    match ch
-        .sync_space_members_v2_with_timeout(
-            ws,
-            conn,
-            space_ext,
-            source,
-            call_timeout,
-            prefetched_meta,
-        )
-        .await
-    {
-        Ok(true) => guard.finish(true, false),
-        Ok(false) => {
-            // Specific failure/incomplete metric was already recorded inside
-            // `sync_space_members_v2_with_timeout` so one failure never double-counts.
-            tracing::warn!(
+        MemberSyncTicket::DeferredCap => {
+            tracing::debug!(
                 conn,
                 space = space_ext,
                 source,
-                "channel.v2 member sync did not complete"
+                is_dm,
+                "channel.v2 member sync deferred: concurrency cap reached"
             );
-            guard.finish(false, true);
         }
-        Err(err) => {
-            tracing::warn!(
+        MemberSyncTicket::Follow { mut rx, started_at } => {
+            let remaining = wait_budget.saturating_sub(started_at.elapsed());
+            if !remaining.is_zero() {
+                let _ = tokio::time::timeout(remaining, rx.wait_for(Option::is_some)).await;
+            }
+        }
+        MemberSyncTicket::Lead { guard, permit } => {
+            let mut rx = (!wait_budget.is_zero()).then(|| guard.subscribe());
+            spawn_member_sync_task(
+                ch,
+                ws,
                 conn,
-                space = space_ext,
+                bound_arc,
+                space_ext,
                 source,
-                "channel.v2 member sync failed: {err}"
+                call_timeout,
+                prefetched_meta,
+                guard,
+                permit,
             );
-            metrics::counter!(
-                "steve_channel_v2_member_sync_failures_total",
-                "source" => source,
-                "reason" => "error",
-            )
-            .increment(1);
-            guard.finish(false, true);
+            if let Some(ref mut rx) = rx
+                && tokio::time::timeout(wait_budget, rx.wait_for(Option::is_some))
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(
+                    conn,
+                    space = space_ext,
+                    source,
+                    wait_ms = u64::try_from(wait_budget.as_millis()).unwrap_or(u64::MAX),
+                    "channel.v2 DM member sync exceeded inline wait budget; proceeding fail-closed while sync continues in background"
+                );
+            }
         }
     }
 }
 
-/// Triggers a bounded, single-flight `run_member_sync_v2` pass before rules/disclosure when an
-/// inbound live message touches a v2 space whose membership is unverified (or a DM whose
-/// `ExternalBoundary` or `bot_member_count` is newly reported as known).
+/// Triggers a bounded, single-flight `run_member_sync_v2` pass when an inbound live message
+/// touches a v2 space whose membership is unverified (or a DM whose `ExternalBoundary` or
+/// `bot_member_count` is newly reported as known). Non-DM spaces always run off-loop; DMs wait
+/// at most [`crate::v2_session::V2_MEMBER_SYNC_INLINE_WAIT`].
 #[allow(clippy::too_many_arguments)]
 async fn maybe_sync_space_members_v2(
     ch: &Channels,
@@ -2137,7 +2297,18 @@ async fn maybe_sync_space_members_v2(
     prefetched_meta: Option<SpaceMetadata>,
     timings: &mut StepTimings,
 ) {
-    if is_backfill || skip_member_sync || space_id.is_empty() {
+    if is_backfill
+        || skip_member_sync
+        || space_id.is_empty()
+        || ch.closed_token().is_cancelled()
+        || !bound
+            .effective_hello()
+            .capabilities
+            .audience
+            .spec()
+            .is_some_and(|a| a.can_list_members)
+        || ch.member_sync_cache().is_in_cooldown(conn, space_ext)
+    {
         return;
     }
     let Ok((space_row, v2_meta)) = ch.store().read(|r| {
@@ -2173,6 +2344,7 @@ async fn maybe_sync_space_members_v2(
             bound,
             space_ext,
             "message_created",
+            is_dm,
             call_timeout,
             prefetched_meta,
         )
@@ -2257,9 +2429,28 @@ async fn handle_space_updated(
                 }
                 ch.space_prefetch().clear_cooldown(conn, ext);
                 ch.member_sync_cache().clear_cooldown(conn, ext);
+                let is_dm =
+                    ev.metadata.as_ref().is_some_and(|m| {
+                        matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote)
+                    }) || ch
+                        .store()
+                        .read(|r| steve_store::channel_spaces::rows::get(r, &change.space_id))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.kind == "dm");
                 let t_sync = Instant::now();
-                run_member_sync_v2(ch, ws, conn, bound, ext, "space_joined", call_timeout, None)
-                    .await;
+                run_member_sync_v2(
+                    ch,
+                    ws,
+                    conn,
+                    bound,
+                    ext,
+                    "space_joined",
+                    is_dm,
+                    call_timeout,
+                    None,
+                )
+                .await;
                 timings.member_sync_ms = timings.member_sync_ms.saturating_add(elapsed_ms(t_sync));
                 return Ok(InboundV2Outcome::SpaceSynced {
                     space_id: change.space_id,
@@ -2274,7 +2465,7 @@ async fn handle_space_updated(
     }
 
     let facts = ch.facts(ws, conn)?;
-    let space_id = ch.store().write(|w| -> ChannelResult<String> {
+    let (space_id, space_is_dm) = ch.store().write(|w| -> ChannelResult<(String, bool)> {
         let system_id = facts_system(w, &facts.account_id)?;
         let space = ensure_space_row(
             w,
@@ -2347,7 +2538,12 @@ async fn handle_space_updated(
             // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
             registration::clear_membership_verified(w, &space.id, now)?;
         }
-        Ok(space.id)
+        let is_dm = space.kind == "dm"
+            && ev
+                .metadata
+                .as_ref()
+                .is_none_or(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
+        Ok((space.id, is_dm))
     })?;
 
     if ev
@@ -2390,6 +2586,7 @@ async fn handle_space_updated(
             bound,
             ext,
             "space_updated",
+            space_is_dm,
             call_timeout,
             None,
         )
@@ -4442,52 +4639,131 @@ mod tests {
 
     #[tokio::test]
     async fn member_sync_cache_coalesces_inflight_and_cools_down_incomplete_syncs() {
-        let cache = MemberSyncCache::with_cooldown_ttl(Duration::from_secs(30));
+        assert_eq!(
+            crate::v2_session::V2_MEMBER_SYNC_FAILURE_COOLDOWN,
+            Duration::from_secs(10 * 60),
+            "incomplete/failed member sync cooldown must be 10 minutes (not 60s)"
+        );
+        let cache = MemberSyncCache::with_config(Duration::from_secs(30), 2, 1);
 
-        let MemberSyncTicket::Lead(lead) = cache.begin_or_join("c1", "sp1") else {
+        let MemberSyncTicket::Lead {
+            guard: lead,
+            permit: p_lead,
+        } = cache.begin_or_join("c1", "sp1", false)
+        else {
             panic!("expected lead ticket");
         };
-        let MemberSyncTicket::Follow(mut rx) = cache.begin_or_join("c1", "sp1") else {
+        let MemberSyncTicket::Follow { mut rx, started_at } =
+            cache.begin_or_join("c1", "sp1", false)
+        else {
             panic!("expected follower ticket while leader is in flight");
         };
+        assert!(started_at.elapsed() < Duration::from_secs(1));
         lead.finish(false, true);
+        drop(p_lead);
         let res = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(Option::is_some))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(*res, Some(false));
+        assert!(cache.is_in_cooldown("c1", "sp1"));
         assert!(matches!(
-            cache.begin_or_join("c1", "sp1"),
+            cache.begin_or_join("c1", "sp1", false),
             MemberSyncTicket::Cooldown
         ));
         cache.clear_cooldown("c1", "sp1");
+        assert!(!cache.is_in_cooldown("c1", "sp1"));
 
-        let MemberSyncTicket::Lead(ok_lead) = cache.begin_or_join("c1", "sp1") else {
+        let MemberSyncTicket::Lead {
+            guard: ok_lead,
+            permit: p_ok,
+        } = cache.begin_or_join("c1", "sp1", false)
+        else {
             panic!("expected lead ticket after cooldown clear");
         };
         ok_lead.finish(true, false);
+        drop(p_ok);
         assert!(matches!(
-            cache.begin_or_join("c1", "sp1"),
-            MemberSyncTicket::Lead(_)
+            cache.begin_or_join("c1", "sp1", false),
+            MemberSyncTicket::Lead { .. }
         ));
 
-        // Dropping an unfinished leader wakes followers and clears in-flight entry.
-        let MemberSyncTicket::Lead(drop_lead) = cache.begin_or_join("c1", "sp2") else {
+        // Invalidating an in-flight sync prevents a stale failure from stamping a 10m cooldown.
+        let MemberSyncTicket::Lead {
+            guard: race_lead,
+            permit: p_race,
+        } = cache.begin_or_join("c1", "sp_race", false)
+        else {
+            panic!("expected lead ticket for sp_race");
+        };
+        cache.clear_cooldown("c1", "sp_race");
+        race_lead.finish(false, true);
+        drop(p_race);
+        assert!(
+            !cache.is_in_cooldown("c1", "sp_race"),
+            "invalidated in-flight failure must not stamp cooldown"
+        );
+
+        // Dropping an unfinished leader wakes followers and clears in-flight without cooldown.
+        let MemberSyncTicket::Lead {
+            guard: drop_lead,
+            permit: p_drop,
+        } = cache.begin_or_join("c1", "sp2", true)
+        else {
             panic!("expected lead ticket for sp2");
         };
-        let MemberSyncTicket::Follow(mut rx2) = cache.begin_or_join("c1", "sp2") else {
+        let MemberSyncTicket::Follow { rx: mut rx2, .. } = cache.begin_or_join("c1", "sp2", true)
+        else {
             panic!("expected follower for sp2");
         };
-        drop(drop_lead);
+        drop((drop_lead, p_drop));
         assert!(
             tokio::time::timeout(Duration::from_secs(1), rx2.wait_for(Option::is_some))
                 .await
                 .unwrap()
                 .is_err()
         );
+        assert!(!cache.is_in_cooldown("c1", "sp2"));
         assert!(matches!(
-            cache.begin_or_join("c1", "sp2"),
-            MemberSyncTicket::Lead(_)
+            cache.begin_or_join("c1", "sp2", true),
+            MemberSyncTicket::Lead { .. }
         ));
+
+        // Group concurrency cap defers excess groups WITHOUT stamping cooldown and does NOT
+        // starve the separate DM concurrency pool.
+        let MemberSyncTicket::Lead {
+            guard: g1,
+            permit: pg1,
+        } = cache.begin_or_join("c1", "grp_1", false)
+        else {
+            panic!("group slot 1");
+        };
+        let MemberSyncTicket::Lead {
+            guard: g2,
+            permit: pg2,
+        } = cache.begin_or_join("c1", "grp_2", false)
+        else {
+            panic!("group slot 2");
+        };
+        assert!(matches!(
+            cache.begin_or_join("c1", "grp_3", false),
+            MemberSyncTicket::DeferredCap
+        ));
+        assert!(
+            !cache.is_in_cooldown("c1", "grp_3"),
+            "concurrency-cap deferral must not stamp cooldown"
+        );
+        let MemberSyncTicket::Lead {
+            guard: dm1,
+            permit: pdm1,
+        } = cache.begin_or_join("c1", "dm_1", true)
+        else {
+            panic!("saturated group slots must not starve DM member sync");
+        };
+        assert!(matches!(
+            cache.begin_or_join("c1", "dm_2", true),
+            MemberSyncTicket::DeferredCap
+        ));
+        drop((g1, pg1, g2, pg2, dm1, pdm1));
     }
 }

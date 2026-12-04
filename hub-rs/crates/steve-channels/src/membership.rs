@@ -291,242 +291,49 @@ impl Channels {
         call_timeout: Duration,
         prefetched_meta: Option<steve_channel_api::SpaceMetadata>,
     ) -> ChannelResult<bool> {
+        if let Some(bound) = self.drivers().get(conn) {
+            return sync_space_members_v2_with_bound(
+                &self.downgrade(),
+                ws,
+                conn,
+                &bound,
+                space_ext_id,
+                source,
+                call_timeout,
+                prefetched_meta,
+            )
+            .await;
+        }
         let facts = self.facts(ws, conn)?;
         let now = self.now();
-        let (meta, snapshot, tracks_membership, skipped_self_bots, failure_recorded) =
-            if let Some(bound) = self.drivers().get(conn) {
-                let hello = bound.effective_hello();
-                let can_list = hello
-                    .capabilities
-                    .audience
-                    .spec()
-                    .is_some_and(|a| a.can_list_members);
-                if !can_list {
-                    return Ok(false);
-                }
-                let tracks = hello
-                    .capabilities
-                    .audience
-                    .spec()
-                    .is_some_and(|a| a.receives_membership_events);
-                let meta = match prefetched_meta {
-                    Some(m) => m,
-                    None => match crate::inbound_v2::fetch_space_metadata(
-                        &bound,
-                        &RemoteSpaceId::from(space_ext_id),
-                        source,
-                        call_timeout,
-                    )
-                    .await
-                    {
-                        crate::inbound_v2::SpaceMetaFetch::Ok(m) => *m,
-                        crate::inbound_v2::SpaceMetaFetch::Unavailable => return Ok(false),
-                        crate::inbound_v2::SpaceMetaFetch::Mismatch => {
-                            metrics::counter!(
-                                "steve_channel_v2_member_sync_failures_total",
-                                "source" => source,
-                                "reason" => "space_id_mismatch",
-                            )
-                            .increment(1);
-                            return Ok(false);
-                        }
-                        crate::inbound_v2::SpaceMetaFetch::Timeout => {
-                            metrics::counter!(
-                                "steve_channel_v2_member_sync_failures_total",
-                                "source" => source,
-                                "reason" => "get_space_timeout",
-                            )
-                            .increment(1);
-                            return Ok(false);
-                        }
-                        crate::inbound_v2::SpaceMetaFetch::Unsupported => {
-                            metrics::counter!(
-                                "steve_channel_v2_member_sync_failures_total",
-                                "source" => source,
-                                "reason" => "get_space_unsupported",
-                            )
-                            .increment(1);
-                            return Ok(false);
-                        }
-                        crate::inbound_v2::SpaceMetaFetch::Error => {
-                            metrics::counter!(
-                                "steve_channel_v2_member_sync_failures_total",
-                                "source" => source,
-                                "reason" => "get_space_error",
-                            )
-                            .increment(1);
-                            return Ok(false);
-                        }
-                    },
-                };
-                let system_id = self.store().read(|r| facts_system(r, &facts.account_id))?;
-                let realm = hello.realm.as_str();
-                let mut members_out = Vec::new();
-                let mut seen_self_bots: HashSet<String> = HashSet::new();
-                let mut page_token: Option<String> = None;
-                let mut seen_tokens: HashSet<String> = HashSet::new();
-                // `chat_members.v1` semantics: intermediate pages report `complete: false`; ONLY the
-                // terminal page (`next_page_token` absent/empty) establishes completeness via
-                // `page.complete`. Any error, repeating cursor, or page cap hit fails closed (`false`).
-                let mut complete = false;
-                let mut failure_recorded = false;
-                for page_idx in 0..V2_MEMBER_SYNC_MAX_PAGES {
-                    let page = match tokio::time::timeout(
-                        call_timeout,
-                        bound.driver().list_members(MemberListReq {
-                            space_id: RemoteSpaceId::from(space_ext_id),
-                            limit: Some(V2_MEMBER_SYNC_PAGE_LIMIT),
-                            page_token: page_token.clone(),
-                        }),
-                    )
-                    .await
-                    {
-                        Ok(Ok(p)) => p,
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                conn,
-                                space = space_ext_id,
-                                code = err.code.as_code(),
-                                "v2 member sync: list_members failed: {err}"
-                            );
-                            metrics::counter!(
-                                "steve_channel_v2_member_sync_failures_total",
-                                "source" => source,
-                                "reason" => "list_members_error",
-                            )
-                            .increment(1);
-                            failure_recorded = true;
-                            complete = false;
-                            break;
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                conn,
-                                space = space_ext_id,
-                                timeout_ms =
-                                    u64::try_from(call_timeout.as_millis()).unwrap_or(u64::MAX),
-                                "v2 member sync: list_members timed out"
-                            );
-                            metrics::counter!(
-                                "steve_channel_v2_member_sync_failures_total",
-                                "source" => source,
-                                "reason" => "list_members_timeout",
-                            )
-                            .increment(1);
-                            failure_recorded = true;
-                            complete = false;
-                            break;
-                        }
-                    };
-                    for m in page.members {
-                        if crate::inbound_v2::is_self_bot_principal(&hello, &m.principal) {
-                            seen_self_bots.insert(m.principal.id.as_str().to_owned());
-                            continue;
-                        }
-                        let sender =
-                            crate::inbound_v2::principal_to_sender(&system_id, realm, &m.principal);
-                        let role =
-                            crate::inbound_v2::map_principal_member_role(&m.principal, m.role);
-                        members_out.push(MemberInfo {
-                            handle: sender.handle,
-                            aliases: sender.aliases,
-                            name: m
-                                .principal
-                                .display_name
-                                .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                            avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
-                                m.principal.avatar_asset_id.as_ref(),
-                            ),
-                            role: role.to_owned(),
-                            external: sender.external,
-                        });
-                    }
-                    match page
-                        .next_page_token
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                    {
-                        Some(tok) => {
-                            if !seen_tokens.insert(tok.to_owned())
-                                || page_idx + 1 >= V2_MEMBER_SYNC_MAX_PAGES
-                            {
-                                tracing::warn!(
-                                    conn,
-                                    space = space_ext_id,
-                                    page = page_idx,
-                                    "v2 member sync: pagination truncated or cursor repeated"
-                                );
-                                metrics::counter!(
-                                    "steve_channel_v2_member_sync_failures_total",
-                                    "source" => source,
-                                    "reason" => "truncated",
-                                )
-                                .increment(1);
-                                failure_recorded = true;
-                                complete = false;
-                                break;
-                            }
-                            page_token = Some(tok.to_owned());
-                        }
-                        None => {
-                            complete = page.complete;
-                            break;
-                        }
-                    }
-                }
-                if !complete && !failure_recorded {
-                    metrics::counter!(
-                        "steve_channel_v2_member_sync_failures_total",
-                        "source" => source,
-                        "reason" => "incomplete",
-                    )
-                    .increment(1);
-                    failure_recorded = true;
-                }
-                let skipped_self_bots = u32::try_from(seen_self_bots.len()).unwrap_or(u32::MAX);
-                (
-                    meta,
-                    MemberSnapshot {
-                        members: members_out,
-                        complete,
-                    },
-                    tracks,
-                    skipped_self_bots,
-                    failure_recorded,
-                )
-            } else {
-                let conn_cx = self.connections().cx(ws, conn).ok();
-                let (_, v2_meta, snap, tracks) = self
-                    .describe(&facts.adapter, conn, conn_cx.as_ref(), space_ext_id, true)
-                    .await;
-                let (Some(meta), Some(snap)) = (v2_meta, snap) else {
-                    tracing::warn!(
-                        conn,
-                        space = space_ext_id,
-                        "v2 member sync: adapter describe returned incomplete snapshot"
-                    );
-                    metrics::counter!(
-                        "steve_channel_v2_member_sync_failures_total",
-                        "source" => source,
-                        "reason" => "describe_unavailable",
-                    )
-                    .increment(1);
-                    return Ok(false);
-                };
-                let mut failure_recorded = false;
-                if !snap.complete {
-                    metrics::counter!(
-                        "steve_channel_v2_member_sync_failures_total",
-                        "source" => source,
-                        "reason" => "incomplete",
-                    )
-                    .increment(1);
-                    failure_recorded = true;
-                }
-                (meta, snap, tracks, 0, failure_recorded)
-            };
-
+        let conn_cx = self.connections().cx(ws, conn).ok();
+        let (_, v2_meta, snap, tracks_membership) = self
+            .describe(&facts.adapter, conn, conn_cx.as_ref(), space_ext_id, true)
+            .await;
+        let (Some(meta), Some(snapshot)) = (v2_meta, snap) else {
+            tracing::warn!(
+                conn,
+                space = space_ext_id,
+                "v2 member sync: adapter describe returned incomplete snapshot"
+            );
+            metrics::counter!(
+                "steve_channel_v2_member_sync_failures_total",
+                "source" => source,
+                "reason" => "describe_unavailable",
+            )
+            .increment(1);
+            return Ok(false);
+        };
+        let mut failure_recorded = false;
+        if !snapshot.complete {
+            metrics::counter!(
+                "steve_channel_v2_member_sync_failures_total",
+                "source" => source,
+                "reason" => "incomplete",
+            )
+            .increment(1);
+            failure_recorded = true;
+        }
         let store = self.store().clone();
         let hooks = self.party_hooks();
         let completed = store.write(|w| -> ChannelResult<bool> {
@@ -546,7 +353,7 @@ impl Channels {
                 &snapshot,
                 tracks_membership,
                 false,
-                skipped_self_bots,
+                0,
                 now,
             )?;
             Ok(members_complete)
@@ -1284,4 +1091,297 @@ fn reconcile_v2_member_snapshot(
     )
     .increment(1);
     Ok((members_complete, present_accounts.len()))
+}
+
+/// Runs a bounded paginated `channel.v2` `get_space` + `list_members` sync holding only a
+/// [`crate::service::WeakChannels`] handle across `.await` points so dropping the last external
+/// [`Channels`] owner immediately cancels in-flight RPCs via `closed_token()`. Also enforces an
+/// overall wall-clock deadline (`min(call_timeout * 2, V2_MEMBER_SYNC_TOTAL_TIMEOUT)`) across all
+/// `list_members` pages so a slow multi-page group cannot hold a concurrency slot indefinitely.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_space_members_v2_with_bound(
+    ch_weak: &crate::service::WeakChannels,
+    ws: &str,
+    conn: &str,
+    bound: &crate::drivers::BoundDriver,
+    space_ext_id: &str,
+    source: &'static str,
+    call_timeout: Duration,
+    prefetched_meta: Option<steve_channel_api::SpaceMetadata>,
+) -> ChannelResult<bool> {
+    let hello = bound.effective_hello();
+    let can_list = hello
+        .capabilities
+        .audience
+        .spec()
+        .is_some_and(|a| a.can_list_members);
+    if !can_list {
+        return Ok(false);
+    }
+    let tracks_membership = hello
+        .capabilities
+        .audience
+        .spec()
+        .is_some_and(|a| a.receives_membership_events);
+
+    let (facts, now, system_id) = {
+        let Some(ch) = ch_weak.upgrade() else {
+            return Ok(false);
+        };
+        let facts = ch.facts(ws, conn)?;
+        let now = ch.now();
+        let system_id = ch.store().read(|r| facts_system(r, &facts.account_id))?;
+        (facts, now, system_id)
+    };
+
+    let total_budget = call_timeout
+        .saturating_mul(2)
+        .min(crate::v2_session::V2_MEMBER_SYNC_TOTAL_TIMEOUT);
+    let total_deadline = std::time::Instant::now() + total_budget;
+
+    let meta = match prefetched_meta {
+        Some(m) => m,
+        None => {
+            let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
+            match crate::inbound_v2::fetch_space_metadata(
+                bound,
+                &RemoteSpaceId::from(space_ext_id),
+                source,
+                call_timeout.min(remaining),
+            )
+            .await
+            {
+                crate::inbound_v2::SpaceMetaFetch::Ok(m) => *m,
+                crate::inbound_v2::SpaceMetaFetch::Unavailable => return Ok(false),
+                crate::inbound_v2::SpaceMetaFetch::Mismatch => {
+                    metrics::counter!(
+                        "steve_channel_v2_member_sync_failures_total",
+                        "source" => source,
+                        "reason" => "space_id_mismatch",
+                    )
+                    .increment(1);
+                    return Ok(false);
+                }
+                crate::inbound_v2::SpaceMetaFetch::Timeout => {
+                    metrics::counter!(
+                        "steve_channel_v2_member_sync_failures_total",
+                        "source" => source,
+                        "reason" => "get_space_timeout",
+                    )
+                    .increment(1);
+                    return Ok(false);
+                }
+                crate::inbound_v2::SpaceMetaFetch::Unsupported => {
+                    metrics::counter!(
+                        "steve_channel_v2_member_sync_failures_total",
+                        "source" => source,
+                        "reason" => "get_space_unsupported",
+                    )
+                    .increment(1);
+                    return Ok(false);
+                }
+                crate::inbound_v2::SpaceMetaFetch::Error => {
+                    metrics::counter!(
+                        "steve_channel_v2_member_sync_failures_total",
+                        "source" => source,
+                        "reason" => "get_space_error",
+                    )
+                    .increment(1);
+                    return Ok(false);
+                }
+            }
+        }
+    };
+
+    let realm = hello.realm.as_str();
+    let mut members_out = Vec::new();
+    let mut seen_self_bots: HashSet<String> = HashSet::new();
+    let mut page_token: Option<String> = None;
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    // `chat_members.v1` semantics: intermediate pages report `complete: false`; ONLY the
+    // terminal page (`next_page_token` absent/empty) establishes completeness via
+    // `page.complete`. Any error, repeating cursor, deadline expiry, or page cap fails closed.
+    let mut complete = false;
+    let mut failure_recorded = false;
+    for page_idx in 0..V2_MEMBER_SYNC_MAX_PAGES {
+        let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                conn,
+                space = space_ext_id,
+                page = page_idx,
+                total_budget_ms = u64::try_from(total_budget.as_millis()).unwrap_or(u64::MAX),
+                "v2 member sync: overall pagination budget exhausted"
+            );
+            metrics::counter!(
+                "steve_channel_v2_member_sync_failures_total",
+                "source" => source,
+                "reason" => "list_members_timeout",
+            )
+            .increment(1);
+            failure_recorded = true;
+            complete = false;
+            break;
+        }
+        let page_timeout = call_timeout.min(remaining);
+        let page = match tokio::time::timeout(
+            page_timeout,
+            bound.driver().list_members(MemberListReq {
+                space_id: RemoteSpaceId::from(space_ext_id),
+                limit: Some(V2_MEMBER_SYNC_PAGE_LIMIT),
+                page_token: page_token.clone(),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    conn,
+                    space = space_ext_id,
+                    code = err.code.as_code(),
+                    "v2 member sync: list_members failed: {err}"
+                );
+                metrics::counter!(
+                    "steve_channel_v2_member_sync_failures_total",
+                    "source" => source,
+                    "reason" => "list_members_error",
+                )
+                .increment(1);
+                failure_recorded = true;
+                complete = false;
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    conn,
+                    space = space_ext_id,
+                    timeout_ms = u64::try_from(page_timeout.as_millis()).unwrap_or(u64::MAX),
+                    "v2 member sync: list_members timed out"
+                );
+                metrics::counter!(
+                    "steve_channel_v2_member_sync_failures_total",
+                    "source" => source,
+                    "reason" => "list_members_timeout",
+                )
+                .increment(1);
+                failure_recorded = true;
+                complete = false;
+                break;
+            }
+        };
+        for m in page.members {
+            if crate::inbound_v2::is_self_bot_principal(&hello, &m.principal) {
+                seen_self_bots.insert(m.principal.id.as_str().to_owned());
+                continue;
+            }
+            let sender = crate::inbound_v2::principal_to_sender(&system_id, realm, &m.principal);
+            let role = crate::inbound_v2::map_principal_member_role(&m.principal, m.role);
+            members_out.push(MemberInfo {
+                handle: sender.handle,
+                aliases: sender.aliases,
+                name: m
+                    .principal
+                    .display_name
+                    .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                    m.principal.avatar_asset_id.as_ref(),
+                ),
+                role: role.to_owned(),
+                external: sender.external,
+            });
+        }
+        match page
+            .next_page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            Some(tok) => {
+                if !seen_tokens.insert(tok.to_owned()) || page_idx + 1 >= V2_MEMBER_SYNC_MAX_PAGES {
+                    tracing::warn!(
+                        conn,
+                        space = space_ext_id,
+                        page = page_idx,
+                        "v2 member sync: pagination truncated or cursor repeated"
+                    );
+                    metrics::counter!(
+                        "steve_channel_v2_member_sync_failures_total",
+                        "source" => source,
+                        "reason" => "truncated",
+                    )
+                    .increment(1);
+                    failure_recorded = true;
+                    complete = false;
+                    break;
+                }
+                page_token = Some(tok.to_owned());
+            }
+            None => {
+                complete = page.complete;
+                break;
+            }
+        }
+    }
+    if !complete && !failure_recorded {
+        metrics::counter!(
+            "steve_channel_v2_member_sync_failures_total",
+            "source" => source,
+            "reason" => "incomplete",
+        )
+        .increment(1);
+        failure_recorded = true;
+    }
+    let skipped_self_bots = u32::try_from(seen_self_bots.len()).unwrap_or(u32::MAX);
+    let snapshot = MemberSnapshot {
+        members: members_out,
+        complete,
+    };
+
+    let Some(ch) = ch_weak.upgrade() else {
+        return Ok(false);
+    };
+    if matches!(
+        meta.kind,
+        V2SpaceKind::Group | V2SpaceKind::Channel | V2SpaceKind::Forum
+    ) {
+        if crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref()).is_none() {
+            ch.group_avatar_backfill().record_absent(conn, space_ext_id);
+        } else {
+            ch.group_avatar_backfill()
+                .clear_cooldown(conn, space_ext_id);
+        }
+    }
+    let store = ch.store().clone();
+    let hooks = ch.party_hooks();
+    let completed = store.write(|w| -> ChannelResult<bool> {
+        let Some(space) = spaces::find_as(w, ws, conn, space_ext_id, facts.platform.as_deref())?
+        else {
+            return Ok(false);
+        };
+        let (members_complete, _) = reconcile_v2_member_snapshot(
+            w,
+            hooks,
+            ws,
+            conn,
+            &facts,
+            &space,
+            &meta,
+            &snapshot,
+            tracks_membership,
+            false,
+            skipped_self_bots,
+            now,
+        )?;
+        Ok(members_complete)
+    })?;
+    if !completed && !failure_recorded {
+        metrics::counter!(
+            "steve_channel_v2_member_sync_failures_total",
+            "source" => source,
+            "reason" => "incomplete",
+        )
+        .increment(1);
+    }
+    Ok(completed)
 }
