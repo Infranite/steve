@@ -814,12 +814,13 @@ impl Models {
     fn resolve(&self, ws: &str, purpose: &str, st: &Steve) -> Choice {
         if let Some(p) = purpose_of(purpose) {
             if let Some(c) = self.custom(ws, p.key) {
-                return self.resolve_choice(Some(c), st);
+                let inherit_effort = p.tier != Tier::Fast || c.models.is_empty();
+                return self.resolve_choice(Some(c), st, inherit_effort);
             }
             if p.key == "dispatch"
                 && let Some(c) = self.custom(ws, "chat")
             {
-                return self.resolve_choice(Some(c), st);
+                return self.resolve_choice(Some(c), st, true);
             }
             if p.tier == Tier::Fast
                 && let Some(c) = self.lightweight_effective(ws)
@@ -827,7 +828,7 @@ impl Models {
                 return c;
             }
         }
-        self.resolve_choice(None, st)
+        self.resolve_choice(None, st, true)
     }
 
     /// A role's empty model list means its own adapter default, even on the primary harness.
@@ -845,7 +846,7 @@ impl Models {
         Some(c)
     }
 
-    fn resolve_choice(&self, choice: Option<Choice>, st: &Steve) -> Choice {
+    fn resolve_choice(&self, choice: Option<Choice>, st: &Steve, inherit_effort: bool) -> Choice {
         match choice {
             Some(c) => {
                 // the same adapter as Steve's (an id, not a name check)
@@ -859,10 +860,11 @@ impl Models {
                         self.defaults
                             .harness_list(self.harness(&c.harness).as_ref())
                     },
-                    effort: c
-                        .effort
-                        .and_then(ReasoningEffort::non_default)
-                        .or_else(|| same.then(|| st.effort.non_default()).flatten()),
+                    effort: c.effort.and_then(ReasoningEffort::non_default).or_else(|| {
+                        (inherit_effort && same)
+                            .then(|| st.effort.non_default())
+                            .flatten()
+                    }),
                     harness: c.harness,
                 }
             }
@@ -1057,7 +1059,7 @@ impl Models {
             .collect();
         json!({
             "lightweight": self.lightweight(ws),
-            "lightweight_effective": self.lightweight_effective(ws).unwrap_or_else(|| self.resolve_choice(None, &st)),
+            "lightweight_effective": self.lightweight_effective(ws).unwrap_or_else(|| self.resolve_choice(None, &st, true)),
             "steve": st,
             "bot_revision": self.store.bots().main().ok().flatten().map(|b| b.revision),
             "purposes": purposes,
@@ -1868,5 +1870,74 @@ mod tests {
             Some("claude-sonnet-5-5"),
         );
         assert_eq!(alt.models, vec!["claude-haiku-5-5"]);
+    }
+
+    #[test]
+    fn fast_custom_model_override_does_not_inherit_steve_reasoning_effort() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, CLAUDE_CODE, Some("claude-opus-5-5"));
+        patch_bot(
+            &s,
+            BotPatch {
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..BotPatch::default()
+            },
+        );
+        let m = Models::new(s.clone(), Defaults::default());
+        probed(&m, CLAUDE_CODE, &["claude-opus-5-5", "claude-haiku-5-5"]);
+
+        m.apply(
+            "default",
+            &json!({"purposes": {"disclosure": {"models": ["claude-haiku-5-5"]}}}),
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(
+            m.for_purpose("default", "disclosure"),
+            ch(CLAUDE_CODE, &["claude-haiku-5-5"], None)
+        );
+        assert_eq!(
+            m.for_call_excluding("default", "disclosure", Tier::Fast, Some("claude-opus-5-5")),
+            ch(CLAUDE_CODE, &["claude-haiku-5-5"], None)
+        );
+
+        m.apply(
+            "default",
+            &json!({"purposes": {"disclosure": {"models": ["claude-haiku-5-5"], "effort": "low"}}}),
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(
+            m.for_purpose("default", "disclosure"),
+            ch(
+                CLAUDE_CODE,
+                &["claude-haiku-5-5"],
+                Some(ReasoningEffort::Low)
+            )
+        );
+
+        m.apply(
+            "default",
+            &json!({"purposes": {"disclosure": {"models": []}, "draft": {"models": ["claude-opus-5-5"]}}}),
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(
+            m.for_purpose("default", "disclosure"),
+            ch(
+                CLAUDE_CODE,
+                &["claude-opus-5-5"],
+                Some(ReasoningEffort::High)
+            )
+        );
+        assert_eq!(
+            m.for_purpose("default", "draft"),
+            ch(
+                CLAUDE_CODE,
+                &["claude-opus-5-5"],
+                Some(ReasoningEffort::High)
+            )
+        );
     }
 }
