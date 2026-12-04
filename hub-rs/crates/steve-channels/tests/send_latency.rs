@@ -508,4 +508,486 @@ async fn verified_owner_only_dm_skips_disclosure_model_check() {
         "verified owner-only DM must skip the disclosure model check"
     );
     assert_eq!(h.fake.sent.lock().unwrap().len(), 1);
+    let conv_msgs = conversations::messages_of(&h.ch, WS, &Viewer::bare(WS, ME), &_conv).unwrap();
+    let reply_msg = conv_msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == reply)
+        .unwrap();
+    let disc = reply_msg["meta"]["steps"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "disclosure_check")
+        .expect("disclosure_check step");
+    assert_eq!(disc["description"], json!("verdict=pass skipped=private"));
+    assert_eq!(disc["args"]["brief"], json!("verdict=pass skipped=private"));
+    assert_eq!(disc["result"]["skipped"], json!("private"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
+    use steve_channels::basis;
+    use steve_channels::deliver::{Auth, Generation, OutRequest, OutTarget, Outbound, Purpose};
+    use steve_knowledge::Hit;
+    use steve_modules::outbound::ModelSkipReason;
+    use steve_modules::testkit::OTHER;
+    use steve_store::base::{Level, Visibility};
+
+    let h = setup().await;
+    let (_peer_conn, _) =
+        FakeChannel::seed_connection(h.env.store(), &caller(WS, OTHER), Some("upeer"))
+            .expect("peer workspace user connection");
+    h.fake.space(
+        "D_WS_DM",
+        "Workspace DM",
+        SpaceKind::Dm,
+        false,
+        &[("upx", "Owner"), ("upeer", "Colleague")],
+    );
+    let now = h.ch.now();
+    let inbound =
+        h.ch.on_message(
+            WS,
+            &h.me,
+            msg("D_WS_DM", "in_ws_1", "upx", "/a 帮我回复", now),
+        )
+        .await
+        .expect("inbound");
+    let (turn_id, turn) = h.thread.turns.lock().unwrap().last().unwrap().clone();
+    h.env
+        .store()
+        .write(|w| {
+            update_meta(
+                w,
+                WS,
+                &inbound.space_id,
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(2),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(&h.me),
+                },
+                now,
+            )
+        })
+        .unwrap();
+
+    let make_hit = |i: usize, level: Level, visibility: Visibility| Hit {
+        n: i + 1,
+        obj_type: "memory_entry".into(),
+        obj_id: format!("me_pub_{i:02}"),
+        seq: 0,
+        title: format!("公开记录 #{i:02}"),
+        heading: String::new(),
+        text: format!("工作区公开进度记录 {i:02}：周四下午确认发布清单。"),
+        label: format!("公开记录 #{i:02}"),
+        source_kind: "memory".into(),
+        level,
+        visibility,
+        score: 0.9,
+        href: String::new(),
+        about: Vec::new(),
+    };
+    let pub_29: Vec<Hit> = (0..29)
+        .map(|i| make_hit(i, Level::Public, Visibility::Workspace))
+        .collect();
+    let gen_29 = Generation {
+        model: "claude-opus-5-5".into(),
+        hits: pub_29,
+        ..Default::default()
+    };
+
+    // 1. Owner trigger reply via `conv_deliver` with 29 public workspace hits -> skips model and
+    //    persists `verdict=pass skipped=all_public entries=29` in `disclosure_check`.
+    let composed_text = "好的，周四下午一起确认清单。";
+    let composed_val = serde_json::to_value(conversations::Composed {
+        generation: gen_29,
+        text: composed_text.into(),
+    })
+    .unwrap();
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::records::set_channel_content(
+                w,
+                WS,
+                &turn_id,
+                steve_store::channel_message_repo::records::Content::Generated(&composed_val),
+            )
+        })
+        .unwrap();
+    let reply_id = h
+        .env
+        .store()
+        .messages()
+        .add(
+            WS,
+            "steve",
+            composed_text,
+            None,
+            &json!({"origin": turn_id}),
+            &turn.space,
+        )
+        .unwrap();
+    let delivered = h.ch.conv_deliver(WS, &reply_id).await.unwrap();
+    let sent_id = match delivered {
+        Some(Delivered::Sent { message_id, .. }) => message_id,
+        other => panic!("expected direct Sent for all-public workspace trigger, got {other:?}"),
+    };
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        0,
+        "all-public tracked trigger reply must skip model"
+    );
+    let stored_basis = h
+        .env
+        .store()
+        .read(|r| basis::of_message(r, WS, &sent_id))
+        .unwrap()
+        .expect("reply_basis saved");
+    assert_eq!(stored_basis.verdict, basis::PASS);
+    assert_eq!(stored_basis.check_model, None);
+    assert_eq!(stored_basis.skipped, Some(ModelSkipReason::AllPublic));
+    assert_eq!(
+        stored_basis.entries.as_array().unwrap().len(),
+        29,
+        "skip sentinel must not pollute entries"
+    );
+    let conv_msgs =
+        conversations::messages_of(&h.ch, WS, &Viewer::bare(WS, ME), &turn.space).unwrap();
+    let reply_msg = conv_msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == reply_id)
+        .unwrap();
+    let disc = reply_msg["meta"]["steps"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "disclosure_check")
+        .expect("disclosure_check step persisted");
+    assert_eq!(
+        disc["description"],
+        json!("verdict=pass skipped=all_public entries=29")
+    );
+    assert_eq!(
+        disc["args"]["brief"],
+        json!("verdict=pass skipped=all_public entries=29")
+    );
+    assert_eq!(disc["result"]["skipped"], json!("all_public"));
+    assert!(disc["result"]["check_model"].is_null());
+
+    let own_plan = steve_channels::flow_actions::plan_of(h.env.store(), WS, &inbound.message_id)
+        .expect("plan");
+
+    // 2. Local rule check (step 2) STILL runs when step 3 is skipped: copying a style sample that
+    //    the audience has not seen flags a leak with 0 model calls.
+    let copied = Generation {
+        model: "claude-opus-5-5".into(),
+        hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+        style_samples: vec!["这是一句绝不能照搬的私下语气样本".into()],
+        ..Default::default()
+    };
+    let leaked = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "好的，这是一句绝不能照搬的私下语气样本。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(copied),
+                auth: Auth::Trigger {
+                    source: inbound.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let leaked_id = match leaked {
+        Delivered::Drafted { message_id, .. } => message_id,
+        other => panic!("local rule check must still hold copied style sample, got {other:?}"),
+    };
+    assert_eq!(h.disclosure_gw.calls(), 0);
+    let leaked_basis = h
+        .env
+        .store()
+        .read(|r| basis::of_message(r, WS, &leaked_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(leaked_basis.verdict, basis::DRAFTED);
+    assert_eq!(leaked_basis.skipped, Some(ModelSkipReason::AllPublic));
+    assert!(!leaked_basis.spans.as_array().unwrap().is_empty());
+
+    // 3. Owner-identity reply draft (`Mode::Own`, `Purpose::Reply`, `approve: true`) with tracked
+    //    all-public knowledge settles synchronously with 0 model calls (never stuck on `checking`).
+    let own_reply = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "收到，下午同步。".into(),
+                purpose: Purpose::Reply,
+                approve: true,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+                    ..Default::default()
+                }),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let own_reply_id = match own_reply {
+        Delivered::Drafted { message_id, .. } => message_id,
+        other => panic!("expected Drafted for approve=true owner reply, got {other:?}"),
+    };
+    assert_eq!(h.disclosure_gw.calls(), 0);
+    let own_reply_basis = h
+        .env
+        .store()
+        .read(|r| basis::of_message(r, WS, &own_reply_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(own_reply_basis.verdict, basis::PASS);
+    assert_eq!(own_reply_basis.skipped, Some(ModelSkipReason::AllPublic));
+
+    // 4. No-skip cases: model MUST run (`calls` increments by 1 each time) and `skipped == None`.
+    // 4a. One non-public knowledge entry (`Conclusion` in another space).
+    let mixed = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "收到，已确认。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![
+                        make_hit(0, Level::Public, Visibility::Workspace),
+                        make_hit(1, Level::Conclusion, Visibility::Space("spc_other".into())),
+                    ],
+                    ..Default::default()
+                }),
+                auth: Auth::Trigger {
+                    source: inbound.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mixed_id = mixed.message_id().unwrap().to_string();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        1,
+        "non-public entry must run model"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| basis::of_message(r, WS, &mixed_id))
+            .unwrap()
+            .unwrap()
+            .skipped,
+        None
+    );
+
+    // 4b. Tracked generation with empty hits (nothing tracked).
+    let _ = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "收到，空知识。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: Vec::new(),
+                    ..Default::default()
+                }),
+                auth: Auth::Trigger {
+                    source: inbound.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.disclosure_gw.calls(), 2, "empty hits must run model");
+
+    // 4c. Untracked text (`generation: None`).
+    let _ = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&own_plan),
+                text: "固定进度更新。".into(),
+                purpose: Purpose::Source,
+                approve: false,
+                generation: None,
+                auth: Auth::Trigger {
+                    source: inbound.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.disclosure_gw.calls(), 3, "untracked text must run model");
+
+    // 4d. Bot proxy-on-behalf (`Mode::Bot` + `Purpose::Trigger`) with all-public knowledge.
+    let mut bot_target = OutTarget::reply(&own_plan);
+    bot_target.connection_id = h._bot.clone();
+    bot_target.mode = spaces::Mode::Bot;
+    let _ = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: bot_target,
+                text: "代发消息。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+                    ..Default::default()
+                }),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        4,
+        "bot proxy-on-behalf must run model"
+    );
+
+    // 4e. External audience with all-public workspace knowledge -> model MUST run.
+    h.fake.space(
+        "D_EXT_DM",
+        "External DM",
+        SpaceKind::Dm,
+        true,
+        &[("upx", "Owner"), ("uext", "Guest")],
+    );
+    let ext_in =
+        h.ch.on_message(
+            WS,
+            &h.me,
+            msg("D_EXT_DM", "in_ext_1", "upx", "/a 回复客户", now),
+        )
+        .await
+        .unwrap();
+    let ext_plan = steve_channels::flow_actions::plan_of(h.env.store(), WS, &ext_in.message_id)
+        .expect("ext plan");
+    let _ = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&ext_plan),
+                text: "您好，已收到。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+                    ..Default::default()
+                }),
+                auth: Auth::Trigger {
+                    source: ext_in.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        5,
+        "external audience must always run model"
+    );
+
+    // 4f. Unverified (`SpaceOnly`, incomplete membership) DM -> model MUST run.
+    h.fake.space(
+        "D_UNVERIFIED_DM",
+        "Unverified DM",
+        SpaceKind::Dm,
+        false,
+        &[("upx", "Owner"), ("upeer", "Colleague")],
+    );
+    h.fake.set_space_counts("D_UNVERIFIED_DM", 3, None, false);
+    let unv_in =
+        h.ch.on_message(
+            WS,
+            &h.me,
+            msg("D_UNVERIFIED_DM", "in_unv_1", "upx", "/a 回复", now),
+        )
+        .await
+        .unwrap();
+    let unv_plan = steve_channels::flow_actions::plan_of(h.env.store(), WS, &unv_in.message_id)
+        .expect("unv plan");
+    let unv_scope = h
+        .env
+        .store()
+        .read(|r| {
+            let sp =
+                steve_store::channel_spaces::rows::get(r, &unv_in.space_id)?.expect("unv space");
+            let (acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
+            let a = steve_channels::disclosure::space_audience(r, &sp, &acc, ME, now)?;
+            Ok::<_, steve_channels::ChannelError>(a.scopes)
+        })
+        .unwrap();
+    assert!(
+        !unv_scope.iter().any(|s| s == "workspace"),
+        "fixture must exercise SpaceOnly audience: {unv_scope:?}"
+    );
+    let _ = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&unv_plan),
+                text: "收到，稍后回复。".into(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(Generation {
+                    model: "claude-opus-5-5".into(),
+                    hits: vec![make_hit(0, Level::Public, Visibility::Workspace)],
+                    ..Default::default()
+                }),
+                auth: Auth::Trigger {
+                    source: unv_in.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.disclosure_gw.calls(),
+        6,
+        "unverified SpaceOnly audience must run model"
+    );
 }

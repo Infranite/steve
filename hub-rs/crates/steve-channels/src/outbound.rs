@@ -918,8 +918,9 @@ fn later_of(
             audience_seen: seen,
             style_samples: samples,
             skip_model: false,
-            // the model may be left out only when the knowledge is all here, as in the first check
-            internal_skip: complete && p.mode == Mode::Bot && row.on_behalf != "proxy",
+            // the model may be left out only when all original knowledge reloaded, never for
+            // proxy-on-behalf rows, and on `Mode::Own` only for composer-generated drafts
+            internal_skip: allow_internal_skip_later(complete, p.mode, &row.on_behalf, composed),
             // a draft waits for you anyway
             patient: true,
         };
@@ -1055,6 +1056,7 @@ async fn check_later(ch: &Channels, message_id: &str) -> ChannelResult<()> {
                     verdict: settled_verdict.into(),
                     answer_model: l.b.answer_model.clone(),
                     check_model: res.check_model.clone(),
+                    skipped: res.skipped,
                     spans: if res.verdict == Verdict::Pass {
                         Vec::new()
                     } else {
@@ -1183,6 +1185,7 @@ async fn rewrite_draft(
         entries: Vec::new(),
         spans,
         check_model: l.b.check_model.clone(),
+        skipped: l.b.skipped,
     };
     // A user's replacement is intentional new content; a model rewrite must only delete.
     let rewrite_t0 = std::time::Instant::now();
@@ -1245,6 +1248,7 @@ async fn rewrite_draft(
                             verdict: verdict_code(r, true).into(),
                             answer_model: l.b.answer_model.clone(),
                             check_model: r.check_model.clone(),
+                            skipped: r.skipped,
                             spans: if leak { r.spans.clone() } else { Vec::new() },
                         },
                         now,
@@ -1566,6 +1570,7 @@ async fn send_chosen(
                 verdict: verdict.into(),
                 answer_model: None,
                 check_model: res.check_model.clone(),
+                skipped: res.skipped,
                 spans: if leak { res.spans.clone() } else { Vec::new() },
             },
             now,
@@ -2214,6 +2219,7 @@ impl SendAttempt<'_> {
                         reason: b1::R_BASIS_GONE.into(),
                     }],
                     check_model: None,
+                    skipped: None,
                 },
             };
             let old = l.as_ref().map(|l| &l.b);
@@ -2238,6 +2244,7 @@ impl SendAttempt<'_> {
                         verdict: verdict_code(&check, false).into(),
                         answer_model: old.as_ref().and_then(|b| b.answer_model.clone()),
                         check_model: check.check_model.clone(),
+                        skipped: check.skipped,
                         spans: check.spans.clone(),
                     },
                     ch.now(),
@@ -2526,6 +2533,43 @@ struct DeliveryWrite<'a> {
     verdict: &'a str,
 }
 
+/// Whether a delivery may skip step 3 (the disclosure check model) when
+/// [`disclosure::internal_public`] holds. Step 2 local rule checks always run.
+///
+/// Eligible when knowledge was tracked (`req.generation.is_some()`) for:
+/// - a bot's own reply (`Mode::Bot`, excluding proxy-on-behalf `Purpose::Trigger` / `Auth::Trigger`),
+/// - an owner-identity reply (`Mode::Own`, `Purpose::Reply`), or
+/// - an owner-account trigger reply (`Mode::Own`, `Purpose::Trigger`).
+pub(crate) fn allow_internal_skip_delivery(mode: Mode, req: &OutRequest) -> bool {
+    if req.generation.is_none() {
+        return false;
+    }
+    match mode {
+        Mode::Bot => req.purpose != Purpose::Trigger && !matches!(req.auth, Auth::Trigger { .. }),
+        Mode::Own => matches!(req.purpose, Purpose::Reply | Purpose::Trigger),
+    }
+}
+
+/// Whether a deferred/rechecked draft (`later_of`) may skip step 3 when
+/// [`disclosure::internal_public`] holds.
+///
+/// Keeps `on_behalf == "proxy"` rows ineligible, requires every original knowledge entry to reload
+/// (`complete`), and for `Mode::Own` requires a recorded composer generation (`composed`).
+pub(crate) fn allow_internal_skip_later(
+    complete: bool,
+    mode: Mode,
+    on_behalf: &str,
+    composed: bool,
+) -> bool {
+    if !complete || on_behalf == "proxy" {
+        return false;
+    }
+    match mode {
+        Mode::Bot => true,
+        Mode::Own => composed,
+    }
+}
+
 fn prepare_delivery(
     ch: &Channels,
     req: &OutRequest,
@@ -2578,20 +2622,24 @@ fn prepare_delivery(
             .unwrap_or_default(),
         // a fixed receipt (“收到，已记为 …”, “我请 … 来看。”) no model wrote: the rules only
         skip_model: template(req),
-        // a bot's own reply whose knowledge was tracked (a generation) may skip the model for the
-        // workspace's own people; text without one (an agent's, a flow's) and anything said as you
-        // or on your behalf may not
-        internal_skip: req.generation.is_some()
-            && p.mode == Mode::Bot
-            && req.purpose != Purpose::Trigger,
+        // Tracked replies (with a `Generation`) may skip the check model when `internal_public`
+        // holds for the audience (workspace-only, non-external, >=1 entry, all effectively
+        // `Public`). Step 2 local rule checks always run. Untracked text (`generation.is_none()`)
+        // and bot proxy-on-behalf sends (`Mode::Bot` speaking via `Purpose::Trigger` or
+        // `Auth::Trigger`) always run the model.
+        internal_skip: allow_internal_skip_delivery(p.mode, req),
         patient: false,
     };
 
     let will_draft = approve || !direct_ok(p.mode, &req.auth);
-    // On your own account a draft waits for your approval anyway: only the local checks run now (for
-    // the basis), the check model runs after the draft is written, without hurry ([`check_later`]),
-    // and the card says so until it is done
-    let later = p.mode == Mode::Own && will_draft && !cx.skip_model;
+    // On your own account a draft waits for your approval anyway: when the check model must run,
+    // only local checks run now (for the basis) and the model runs asynchronously in
+    // `check_later`. When step 3 is already skipped (`skip_model` or `internal_skip` with
+    // `internal_public`), settle synchronously with zero model calls so the card never sticks on
+    // `checking`.
+    let skip_model_now =
+        cx.skip_model || (cx.internal_skip && disclosure::internal_public(&audience, &knowledge));
+    let later = p.mode == Mode::Own && will_draft && !skip_model_now;
     Ok(Ok(PreparedDelivery {
         p,
         audience,
@@ -2922,6 +2970,7 @@ pub(crate) async fn check_bot_live_turn_disclosure(
             verdict: verdict.into(),
             answer_model: prepared.draft_model,
             check_model: res.check_model,
+            skipped: res.skipped,
             spans: Vec::new(),
         },
         show_ai_mark,
@@ -3011,6 +3060,11 @@ impl DeliveryWrite<'_> {
                 verdict: verdict.into(),
                 answer_model: draft_model.clone(),
                 check_model: res.check_model.clone(),
+                skipped: if self.prepared.later {
+                    None
+                } else {
+                    res.skipped
+                },
                 spans: if leak { res.spans.clone() } else { Vec::new() },
             },
             now,
@@ -5310,6 +5364,89 @@ mod permission_tests {
         ));
         assert!(!missing_permission("连接超时"));
         assert!(!missing_permission("飞书限流（99991400）"));
+    }
+
+    #[test]
+    fn internal_skip_matrix_covers_owner_trigger_bot_proxy_and_untracked() {
+        use super::{allow_internal_skip_delivery, allow_internal_skip_later};
+        use crate::deliver::{Auth, Generation, OutRequest, OutTarget, Purpose};
+        use crate::spaces::Mode;
+
+        let req = |mode: Mode, purpose: Purpose, auth: Auth, tracked: bool| OutRequest {
+            target: OutTarget {
+                ws: "ws_1".into(),
+                connection_id: "conn_1".into(),
+                mode,
+                space_id: "spc_1".into(),
+                space_name: "DM".into(),
+                reply_to: None,
+                thread_key: None,
+                persona_id: None,
+                source_message_id: Some("cm_in".into()),
+                burst_id: None,
+            },
+            text: "好的".into(),
+            purpose,
+            approve: false,
+            generation: tracked.then(Generation::default),
+            auth,
+            operation_id: None,
+        };
+        let trig_auth = Auth::Trigger {
+            source: "cm_in".into(),
+        };
+
+        // Tracked bot reply (not proxy) -> eligible.
+        assert!(allow_internal_skip_delivery(
+            Mode::Bot,
+            &req(Mode::Bot, Purpose::Reply, Auth::None, true)
+        ));
+        // Bot proxy-on-behalf (`Purpose::Trigger` or `Auth::Trigger`) -> never eligible.
+        assert!(!allow_internal_skip_delivery(
+            Mode::Bot,
+            &req(Mode::Bot, Purpose::Trigger, Auth::None, true)
+        ));
+        assert!(!allow_internal_skip_delivery(
+            Mode::Bot,
+            &req(Mode::Bot, Purpose::Reply, trig_auth.clone(), true)
+        ));
+        // Tracked owner-identity reply and owner-account trigger reply -> eligible.
+        assert!(allow_internal_skip_delivery(
+            Mode::Own,
+            &req(Mode::Own, Purpose::Reply, Auth::None, true)
+        ));
+        assert!(allow_internal_skip_delivery(
+            Mode::Own,
+            &req(Mode::Own, Purpose::Trigger, trig_auth.clone(), true)
+        ));
+        // Owner non-reply/non-trigger purposes (agent updates, flows, done notes) -> ineligible.
+        for purpose in [Purpose::Source, Purpose::Flow, Purpose::Done, Purpose::Item] {
+            assert!(!allow_internal_skip_delivery(
+                Mode::Own,
+                &req(Mode::Own, purpose, Auth::None, true)
+            ));
+        }
+        // Untracked text (`generation = None`) -> never eligible regardless of mode/purpose.
+        for (mode, purpose, auth) in [
+            (Mode::Bot, Purpose::Reply, Auth::None),
+            (Mode::Own, Purpose::Reply, Auth::None),
+            (Mode::Own, Purpose::Trigger, trig_auth),
+        ] {
+            assert!(!allow_internal_skip_delivery(
+                mode,
+                &req(mode, purpose, auth, false)
+            ));
+        }
+
+        // Deferred/recheck (`later_of`) matrix.
+        assert!(allow_internal_skip_later(true, Mode::Bot, "none", false));
+        assert!(allow_internal_skip_later(true, Mode::Bot, "persona", false));
+        assert!(!allow_internal_skip_later(true, Mode::Bot, "proxy", true));
+        assert!(!allow_internal_skip_later(false, Mode::Bot, "none", true));
+        assert!(allow_internal_skip_later(true, Mode::Own, "none", true));
+        assert!(!allow_internal_skip_later(true, Mode::Own, "none", false));
+        assert!(!allow_internal_skip_later(true, Mode::Own, "proxy", true));
+        assert!(!allow_internal_skip_later(false, Mode::Own, "none", true));
     }
 }
 

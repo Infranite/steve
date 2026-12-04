@@ -3257,11 +3257,17 @@ async fn the_workspaces_own_people_with_public_knowledge_skip_the_model() {
         let r = d.check(&cx, &team, "我们周四发布。", &knowledge).await;
         assert_eq!(r.verdict, Verdict::Pass, "{knowledge:?} {r:?}");
         assert!(r.check_model.is_none(), "{r:?}");
+        assert_eq!(
+            r.skipped,
+            Some(steve_modules::outbound::ModelSkipReason::AllPublic),
+            "{r:?}"
+        );
     }
     assert_eq!(asked(), 0, "the check model is not asked");
     // no knowledge at all is not public knowledge: the model looks
     let r = d.check(&cx, &team, "我们周四发布。", &[]).await;
     assert_eq!(r.verdict, Verdict::Leak, "{r:?}");
+    assert_eq!(r.skipped, None, "{r:?}");
     assert_eq!(asked(), 1);
     // said as you (or on your behalf): the caller does not vouch, the model looks
     let as_you = CheckCx {
@@ -3312,6 +3318,11 @@ async fn the_workspaces_own_people_with_public_knowledge_skip_the_model() {
         .check(&receipt, &outside, "收到，已记为 ST-3。", &[])
         .await;
     assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+    assert_eq!(
+        r.skipped,
+        Some(steve_modules::outbound::ModelSkipReason::LocalOnly),
+        "{r:?}"
+    );
     assert_eq!(asked(), 4);
 }
 
