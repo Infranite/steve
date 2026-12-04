@@ -10,7 +10,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use steve_channel_api::{ExternalBoundary, MemberListReq, RemoteSpaceId, SpaceMetadata};
+use steve_channel_api::{
+    ExternalBoundary, MemberListReq, RemoteSpaceId, SpaceKind as V2SpaceKind, SpaceMetadata,
+};
 use steve_store::channel_spaces::{members as member_repo, registration, v2 as space_v2};
 use steve_store::{Read, W};
 
@@ -277,7 +279,7 @@ impl Channels {
     ) -> ChannelResult<bool> {
         let facts = self.facts(ws, conn)?;
         let now = self.now();
-        let (meta, snapshot, tracks_membership, failure_recorded) =
+        let (meta, snapshot, tracks_membership, skipped_self_bots, failure_recorded) =
             if let Some(bound) = self.drivers().get(conn) {
                 let hello = bound.effective_hello();
                 let can_list = hello
@@ -285,6 +287,9 @@ impl Channels {
                     .audience
                     .spec()
                     .is_some_and(|a| a.can_list_members);
+                if !can_list {
+                    return Ok(false);
+                }
                 let tracks = hello
                     .capabilities
                     .audience
@@ -340,12 +345,10 @@ impl Channels {
                         }
                     },
                 };
-                if !can_list {
-                    return Ok(false);
-                }
                 let system_id = self.store().read(|r| facts_system(r, &facts.account_id))?;
                 let realm = hello.realm.as_str();
                 let mut members_out = Vec::new();
+                let mut seen_self_bots: HashSet<String> = HashSet::new();
                 let mut page_token: Option<String> = None;
                 let mut seen_tokens: HashSet<String> = HashSet::new();
                 // `chat_members.v1` semantics: intermediate pages report `complete: false`; ONLY the
@@ -403,10 +406,13 @@ impl Channels {
                     };
                     for m in page.members {
                         if crate::inbound_v2::is_self_bot_principal(&hello, &m.principal) {
+                            seen_self_bots.insert(m.principal.id.as_str().to_owned());
                             continue;
                         }
                         let sender =
                             crate::inbound_v2::principal_to_sender(&system_id, realm, &m.principal);
+                        let role =
+                            crate::inbound_v2::map_principal_member_role(&m.principal, m.role);
                         members_out.push(MemberInfo {
                             handle: sender.handle,
                             aliases: sender.aliases,
@@ -414,7 +420,7 @@ impl Channels {
                                 .principal
                                 .display_name
                                 .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                            role: crate::inbound_v2::map_member_role(m.role).to_owned(),
+                            role: role.to_owned(),
                             external: sender.external,
                         });
                     }
@@ -461,6 +467,7 @@ impl Channels {
                     .increment(1);
                     failure_recorded = true;
                 }
+                let skipped_self_bots = u32::try_from(seen_self_bots.len()).unwrap_or(u32::MAX);
                 (
                     meta,
                     MemberSnapshot {
@@ -468,6 +475,7 @@ impl Channels {
                         complete,
                     },
                     tracks,
+                    skipped_self_bots,
                     failure_recorded,
                 )
             } else {
@@ -499,7 +507,7 @@ impl Channels {
                     .increment(1);
                     failure_recorded = true;
                 }
-                (meta, snap, tracks, failure_recorded)
+                (meta, snap, tracks, 0, failure_recorded)
             };
 
         let store = self.store().clone();
@@ -519,6 +527,7 @@ impl Channels {
                 &snapshot,
                 tracks_membership,
                 false,
+                skipped_self_bots,
                 now,
             )?;
             Ok(members_complete)
@@ -676,6 +685,7 @@ impl Channels {
                             &snapshot,
                             tracks_membership,
                             info.has_external,
+                            0,
                             cx.now,
                         )?;
                         let updated = reload(w, &change.space_id)?;
@@ -1083,11 +1093,15 @@ impl Channels {
 ///
 /// Used by BOTH [`Channels::sync_space_members_v2`] and [`Channels::space_joined`] so every v2
 /// roster update applies identical fail-closed guarantees:
-/// - Any member that fails [`identify_with_aliases`] marks the snapshot incomplete (`false`).
+/// - Never fabricates `bot_member_count`, `member_count`, or `InternalOnly` from `None`/`Unknown`.
+/// - Any member that fails [`identify_with_aliases`] (including `PrincipalKind::Unknown` or blank
+///   IDs) marks the snapshot incomplete (`false`).
 /// - Stale member rows absent from the snapshot are pruned ONLY when the snapshot is complete.
-/// - Provider-reported `human_member_count` must not exceed the verified `synced_humans` count.
-/// - `membership_verified_conn` is granted ONLY when `members_complete`, `InternalOnly`, and
-///   either DM or live-tracked with a known `bot_member_count`.
+/// - Distinct humans are deduplicated by `party_id` (falling back to `account_id`), matching
+///   `disclosure::evaluate_space_audience`.
+/// - `membership_verified_conn` is granted ONLY when `members_complete`, `InternalOnly`,
+///   `bot_member_count.is_some()`, and either verified DM (`space.kind == "dm"` and `meta.kind` in
+///   `{Direct, SelfNote}`) or live-tracked (`tracks_membership`).
 #[allow(clippy::too_many_arguments)]
 fn reconcile_v2_member_snapshot(
     w: &mut W<'_>,
@@ -1099,6 +1113,7 @@ fn reconcile_v2_member_snapshot(
     snapshot: &MemberSnapshot,
     tracks_membership: bool,
     force_external: bool,
+    skipped_self_bots: u32,
     now: i64,
 ) -> ChannelResult<(bool, usize)> {
     let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
@@ -1108,7 +1123,10 @@ fn reconcile_v2_member_snapshot(
         space.name.clone()
     };
     let mut present_accounts: HashSet<String> = HashSet::new();
+    let mut human_keys: HashSet<String> = HashSet::new();
+    let mut bot_accounts: HashSet<String> = HashSet::new();
     let mut synced_humans: u32 = 0;
+    let mut synced_bots: u32 = 0;
     let mut any_external = force_external;
     let mut unidentified_members = false;
     for m in &snapshot.members {
@@ -1126,12 +1144,24 @@ fn reconcile_v2_member_snapshot(
             &label,
             m.role == "bot",
         ) {
-            present_accounts.insert(id.account_id.clone());
-            if id.account_id != facts.account_id {
+            let member_is_bot = m.role == "bot" || is_bot_account(w, &id.account_id)?;
+            if id.account_id != facts.account_id || !member_is_bot {
                 member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?;
             }
-            if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
-                synced_humans = synced_humans.saturating_add(1);
+            present_accounts.insert(id.account_id.clone());
+            if member_is_bot {
+                if bot_accounts.insert(id.account_id) {
+                    synced_bots = synced_bots.saturating_add(1);
+                }
+            } else {
+                let key = if !id.party_id.is_empty() {
+                    format!("p:{}", id.party_id)
+                } else {
+                    format!("a:{}", id.account_id)
+                };
+                if human_keys.insert(key) {
+                    synced_humans = synced_humans.saturating_add(1);
+                }
             }
         } else {
             // Fail closed: an unidentifiable member means our recorded roster is incomplete.
@@ -1168,18 +1198,31 @@ fn reconcile_v2_member_snapshot(
         None
     };
     effective_meta.human_member_count = effective_humans;
-    // Fail closed if provider reports more humans than we received and verified in the snapshot.
-    let counts_consistent = match (snapshot_complete, reported_humans) {
+    let total_synced_bots = synced_bots.saturating_add(skipped_self_bots);
+    // Only tighten a provider-supplied bot count upward; never synthesize `Some(_)` from `None`.
+    effective_meta.bot_member_count = meta.bot_member_count.map(|b| b.max(total_synced_bots));
+    let is_dm =
+        space.kind == "dm" && matches!(meta.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote);
+    // Fail closed if provider reports more humans (or for Mode::Own DMs, more total participants)
+    // than we received and verified in the snapshot.
+    let humans_consistent = match (snapshot_complete, reported_humans) {
         (true, Some(reported)) => synced_humans >= reported,
         (true, None) => true,
         (false, _) => false,
     };
-    let members_complete = snapshot_complete && counts_consistent;
-    let is_dm = space.kind == "dm";
+    let dm_total_consistent = if snapshot_complete && is_dm && facts.owner_user.is_some() {
+        meta.member_count.is_none_or(|reported_total| {
+            u64::from(synced_humans) + u64::from(total_synced_bots) >= reported_total
+        })
+    } else {
+        true
+    };
+    let members_complete = snapshot_complete && humans_consistent && dm_total_consistent;
     let verified_conn = (members_complete
         && effective_boundary == ExternalBoundary::InternalOnly
-        && (is_dm || (tracks_membership && effective_meta.bot_member_count.is_some())))
-    .then_some(conn);
+        && effective_meta.bot_member_count.is_some()
+        && (is_dm || tracks_membership))
+        .then_some(conn);
     if !effective_meta.name.trim().is_empty() {
         registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
     }
