@@ -339,13 +339,26 @@ fn audience_said(
         .filter(|text| !text.trim().is_empty()))
 }
 
+struct LoadedKnowledge {
+    entries: Vec<KnowledgeUse>,
+    /// `false` if any non-`party:` anchor referenced by `Generation::anchors` could not be loaded
+    /// in the target workspace (deleted, stale, empty prose, cross-workspace, or unknown prefix).
+    /// Callers MUST fail closed and refuse `internal_skip` when `false`.
+    anchors_complete: bool,
+}
+
 fn knowledge_of(
     r: &mut impl steve_store::Read,
+    ws: &str,
     g: Option<&Generation>,
-) -> ChannelResult<Vec<KnowledgeUse>> {
+) -> ChannelResult<LoadedKnowledge> {
     let Some(g) = g else {
-        return Ok(Vec::new());
+        return Ok(LoadedKnowledge {
+            entries: Vec::new(),
+            anchors_complete: true,
+        });
     };
+    let mut anchors_complete = true;
     let mut out: Vec<KnowledgeUse> = g
         .hits
         .iter()
@@ -372,27 +385,38 @@ fn knowledge_of(
         })
         .collect();
     for a in &g.anchors {
+        if a.starts_with("party:") {
+            continue;
+        }
         if let Some(eid) = a
             .strip_prefix("memory_entry:")
             .or_else(|| a.strip_prefix("me:"))
         {
-            if out.iter().any(|k| k.source_id == eid) {
+            if out
+                .iter()
+                .any(|k| k.source_type == "memory_entry" && k.source_id == eid)
+            {
                 continue;
             }
-            if let Some(entry) = steve_store::knowledge::MemoryEntries(r).get(eid)?
-                && entry.status == steve_store::knowledge::EntryStatus::Active
-            {
-                let text = steve_store::knowledge::Chunks(r)
-                    .disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)?
-                    .map(|(t, _, _)| t)
-                    .or_else(|| {
-                        steve_knowledge::memory_file::read_entry_text_from_disk(r, &entry)
-                            .ok()
-                            .flatten()
-                    })
-                    .unwrap_or_default();
-                if !text.is_empty() {
-                    out.push(KnowledgeUse {
+            let loaded = steve_store::knowledge::MemoryEntries(r)
+                .get(eid)?
+                .filter(|entry| {
+                    entry.workspace_id == ws
+                        && entry.status == steve_store::knowledge::EntryStatus::Active
+                })
+                .and_then(|entry| {
+                    let text = steve_store::knowledge::Chunks(r)
+                        .disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)
+                        .ok()
+                        .flatten()
+                        .map(|(t, _, _)| t)
+                        .or_else(|| {
+                            steve_knowledge::memory_file::read_entry_text_from_disk(r, &entry)
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    (!text.trim().is_empty()).then(|| KnowledgeUse {
                         source_type: "memory_entry".into(),
                         source_id: entry.id.clone(),
                         source_label: entry.rel_path.clone(),
@@ -400,34 +424,73 @@ fn knowledge_of(
                         visibility: entry.visibility.code(),
                         text,
                         seq: Some(0),
-                    });
+                    })
+                });
+            match loaded {
+                Some(k) => out.push(k),
+                None => {
+                    anchors_complete = false;
+                    tracing::warn!(
+                        ws,
+                        anchor = %a,
+                        "disclosure: memory_entry anchor unavailable; failing closed for internal_skip"
+                    );
                 }
             }
             continue;
         }
-        let Some(id) = a.strip_prefix("mem:").or_else(|| a.strip_prefix("mm:")) else {
-            continue;
-        };
-        if out.iter().any(|k| k.source_id == id) {
+        if let Some(id) = a.strip_prefix("mem:").or_else(|| a.strip_prefix("mm:")) {
+            if out
+                .iter()
+                .any(|k| k.source_type == "mem" && k.source_id == id)
+            {
+                continue;
+            }
+            match steve_store::knowledge::Memories(r)
+                .get(id)?
+                .filter(|m| m.workspace_id == ws)
+            {
+                Some(m) => out.push(KnowledgeUse {
+                    source_type: "mem".into(),
+                    source_id: m.id.clone(),
+                    source_label: if m.source_label.is_empty() {
+                        "记忆".into()
+                    } else {
+                        m.source_label.clone()
+                    },
+                    level: m.level,
+                    visibility: m.visibility.code(),
+                    text: m.text.clone(),
+                    seq: None,
+                }),
+                None => {
+                    anchors_complete = false;
+                    tracing::warn!(
+                        ws,
+                        anchor = %a,
+                        "disclosure: mem anchor unavailable; failing closed for internal_skip"
+                    );
+                }
+            }
             continue;
         }
-        if let Some(m) = steve_store::knowledge::Memories(r).get(id)? {
-            out.push(KnowledgeUse {
-                source_type: "mem".into(),
-                source_id: m.id.clone(),
-                source_label: if m.source_label.is_empty() {
-                    "记忆".into()
-                } else {
-                    m.source_label.clone()
-                },
-                level: m.level,
-                visibility: m.visibility.code(),
-                text: m.text.clone(),
-                seq: None,
-            });
+        if out
+            .iter()
+            .any(|k| format!("{}:{}", k.source_type, k.source_id) == *a)
+        {
+            continue;
         }
+        anchors_complete = false;
+        tracing::warn!(
+            ws,
+            anchor = %a,
+            "disclosure: unknown anchor reference; failing closed for internal_skip"
+        );
     }
-    Ok(out)
+    Ok(LoadedKnowledge {
+        entries: out,
+        anchors_complete,
+    })
 }
 
 /// The insert of an outbound row.
@@ -2576,7 +2639,7 @@ fn prepare_delivery(
     now: i64,
 ) -> ChannelResult<Result<PreparedDelivery, SkipDetail>> {
     let t = &req.target;
-    let (p, audience, knowledge, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
+    let (p, audience, loaded, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
         let p = place(
             r,
             &t.ws,
@@ -2585,7 +2648,7 @@ fn prepare_delivery(
             t.persona_id.as_deref(),
         )?;
         let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
-        let k = knowledge_of(r, req.generation.as_ref())?;
+        let k = knowledge_of(r, &t.ws, req.generation.as_ref())?;
         let said = audience_said(r, t)?;
         let seen = match &t.source_message_id {
             Some(src) => seen_of(r, &t.ws, &t.space_id, src, p.mode, now)?,
@@ -2593,6 +2656,7 @@ fn prepare_delivery(
         };
         Ok((p, a, k, said, seen))
     })?;
+    let knowledge = loaded.entries;
     // only the composer's reply speaks as you, and it waits for you (decided before any check runs)
     if let Some(why) = crate::deliver::not_as_you(p.mode, req) {
         tracing::info!(space = t.space_id, purpose = ?req.purpose, "not said: {why}");
@@ -2627,7 +2691,7 @@ fn prepare_delivery(
         // `Public`). Step 2 local rule checks always run. Untracked text (`generation.is_none()`)
         // and bot proxy-on-behalf sends (`Mode::Bot` speaking via `Purpose::Trigger` or
         // `Auth::Trigger`) always run the model.
-        internal_skip: allow_internal_skip_delivery(p.mode, req),
+        internal_skip: loaded.anchors_complete && allow_internal_skip_delivery(p.mode, req),
         patient: false,
     };
 
@@ -5447,6 +5511,284 @@ mod permission_tests {
         assert!(!allow_internal_skip_later(true, Mode::Own, "none", false));
         assert!(!allow_internal_skip_later(true, Mode::Own, "proxy", true));
         assert!(!allow_internal_skip_later(false, Mode::Own, "none", true));
+    }
+
+    #[test]
+    fn contact_card_file_memories_load_as_memory_entry_and_missing_anchors_fail_closed() {
+        use super::knowledge_of;
+        use crate::deliver::Generation;
+        use crate::disclosure;
+        use serde_json::json;
+        use steve_modules::contacts::{CardMemSource, contact_cards};
+        use steve_modules::outbound::Audience;
+        use steve_modules::testkit::{ME, TestEnv, WS, WS2, caller};
+        use steve_store::base::mems::NewMem;
+        use steve_store::base::{Level, ObjRef, Viewer, Visibility};
+        use steve_store::knowledge::{
+            ChunkMeta, Chunks, ConfidenceTier, Documents, EntryStatus, IndexChunk, Memories,
+            MemoryEntries, MemoryKind, NewMemoryEntry, OriginClass, SourceRole, SourceTrustTier,
+            WriteMode,
+        };
+
+        let env = TestEnv::new(|_| {});
+        let now = steve_store::now();
+        let secret_text = "主人私密薪酬底线是每年88万元绝对不对外说";
+        let (owner_party_id, legacy_id, file_entry_id, stale_entry_id, other_ws_entry_id) = env
+            .store()
+            .write(|w| -> steve_modules::ApiResult<_> {
+                let owner = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))?;
+                let legacy = Memories(w).create(
+                    WS,
+                    &NewMem {
+                        kind: "fact".into(),
+                        text: "公开协作习惯：周四下午同步发布清单。".into(),
+                        source_type: "manual".into(),
+                        source_id: None,
+                        source_label: "test".into(),
+                        visibility: Visibility::Workspace,
+                        level: Level::Public,
+                        status: "confirmed".into(),
+                        valid_until: None,
+                        writer: "manual".into(),
+                        decision_id: None,
+                        created_by: ME.into(),
+                        pinned: false,
+                        about: vec![ObjRef::new("party", &owner.id)],
+                    },
+                )?;
+                Documents(w).insert_source(
+                    "src_mem_ws1",
+                    WS,
+                    "folder",
+                    "Owner Memory",
+                    &json!({}),
+                    &Visibility::Private,
+                    Level::Reasoning,
+                    SourceRole::Memory,
+                    WriteMode::DirectWrite,
+                    ME,
+                    now,
+                )?;
+                Documents(w).insert_source(
+                    "src_mem_ws2",
+                    WS2,
+                    "folder",
+                    "Other WS Memory",
+                    &json!({}),
+                    &Visibility::Workspace,
+                    Level::Public,
+                    SourceRole::Memory,
+                    WriteMode::DirectWrite,
+                    ME,
+                    now,
+                )?;
+                let mk_entry =
+                    |id: &'static str,
+                     ws: &'static str,
+                     src: &'static str,
+                     level: Level,
+                     vis: &'static Visibility,
+                     status: EntryStatus| NewMemoryEntry {
+                        id: Some(id),
+                        workspace_id: ws,
+                        source_id: src,
+                        doc_id: None,
+                        rel_path: "me.md",
+                        block_anchor: id,
+                        obsidian_id: None,
+                        heading_path: "me",
+                        line_start: 1,
+                        line_end: 2,
+                        content_sha256: id,
+                        simhash: 1,
+                        bigram_fingerprint: "",
+                        kind: MemoryKind::Fact,
+                        subject_type: "me",
+                        subject_id: "me",
+                        scope_hint: "",
+                        confidence_tier: ConfidenceTier::Verified,
+                        origin_class: OriginClass::OwnerFile,
+                        source_tier: SourceTrustTier::Tier1Owner,
+                        episode_count: 1,
+                        correction_count: 0,
+                        has_conflict: false,
+                        level,
+                        visibility: vis,
+                        pinned: false,
+                        status,
+                        verified_at: Some(now),
+                        created_by: ME,
+                        now,
+                    };
+                static VIS_PRIVATE: Visibility = Visibility::Private;
+                static VIS_WORKSPACE: Visibility = Visibility::Workspace;
+                let file_e = MemoryEntries(w).insert(&mk_entry(
+                    "me_priv_owner",
+                    WS,
+                    "src_mem_ws1",
+                    Level::Reasoning,
+                    &VIS_PRIVATE,
+                    EntryStatus::Active,
+                ))?;
+                Chunks(w).append(
+                    &ChunkMeta {
+                        ws: WS,
+                        kind: "memory_entry",
+                        id: &file_e.id,
+                        visibility: &Visibility::Private,
+                        level: Level::Reasoning,
+                        created_by: ME,
+                        source_kind: "memory",
+                        label: "me.md",
+                        updated: now,
+                    },
+                    "me.md",
+                    IndexChunk {
+                        seq: 0,
+                        heading: "",
+                        text: secret_text.into(),
+                        start: 0,
+                        end: secret_text.len() as i64,
+                        terms: String::new(),
+                    },
+                )?;
+                let stale_e = MemoryEntries(w).insert(&mk_entry(
+                    "me_stale_owner",
+                    WS,
+                    "src_mem_ws1",
+                    Level::Public,
+                    &VIS_WORKSPACE,
+                    EntryStatus::Stale,
+                ))?;
+                let other_e = MemoryEntries(w).insert(&mk_entry(
+                    "me_other_ws",
+                    WS2,
+                    "src_mem_ws2",
+                    Level::Public,
+                    &VIS_WORKSPACE,
+                    EntryStatus::Active,
+                ))?;
+                Chunks(w).append(
+                    &ChunkMeta {
+                        ws: WS2,
+                        kind: "memory_entry",
+                        id: &other_e.id,
+                        visibility: &Visibility::Workspace,
+                        level: Level::Public,
+                        created_by: ME,
+                        source_kind: "memory",
+                        label: "me.md",
+                        updated: now,
+                    },
+                    "me.md",
+                    IndexChunk {
+                        seq: 0,
+                        heading: "",
+                        text: "跨工作区记忆".into(),
+                        start: 0,
+                        end: 18,
+                        terms: String::new(),
+                    },
+                )?;
+                Ok((owner.id, legacy.id, file_e.id, stale_e.id, other_e.id))
+            })
+            .expect("seed d2a memories");
+
+        // 1. Contact card tags legacy vs file-backed memories with distinct `CardMemSource`.
+        let viewer = Viewer::bare(WS, ME);
+        let cards = env
+            .store()
+            .read(|r| contact_cards(r, &viewer, std::slice::from_ref(&owner_party_id)))
+            .expect("contact_cards");
+        let card = cards.first().expect("owner card");
+        let leg = card
+            .mems
+            .iter()
+            .find(|m| m.id == legacy_id)
+            .expect("legacy mem on card");
+        assert_eq!(leg.source, CardMemSource::Memory);
+        assert_eq!(leg.anchor_id(), format!("mem:{legacy_id}"));
+        let fil = card
+            .mems
+            .iter()
+            .find(|m| m.id == file_entry_id)
+            .expect("private file me memory on owner card");
+        assert_eq!(fil.source, CardMemSource::MemoryEntry);
+        assert_eq!(fil.anchor_id(), format!("memory_entry:{file_entry_id}"));
+
+        // 2. `knowledge_of` loads both legacy and file-backed card memories with real level +
+        //    visibility so step 2 (`rule_check`) AND step 3 (`internal_public`) both see them.
+        let mut anchors = vec![format!("party:{owner_party_id}")];
+        anchors.extend(
+            card.mems
+                .iter()
+                .map(steve_modules::contacts::CardMem::anchor_id),
+        );
+        let generation = Generation {
+            anchors,
+            ..Default::default()
+        };
+        let loaded = env
+            .store()
+            .read(|r| knowledge_of(r, WS, Some(&generation)))
+            .expect("knowledge_of");
+        assert!(loaded.anchors_complete);
+        let loaded_file = loaded
+            .entries
+            .iter()
+            .find(|k| k.source_type == "memory_entry" && k.source_id == file_entry_id)
+            .expect("file memory must load into KnowledgeUse");
+        assert_eq!(loaded_file.level, Level::Reasoning);
+        assert_eq!(loaded_file.visibility, "private");
+        let ws_audience = Audience {
+            external: false,
+            description: "内部群".into(),
+            scopes: vec!["workspace".into()],
+            accounts: Vec::new(),
+            parties: Vec::new(),
+        };
+        assert!(
+            !disclosure::internal_public(&ws_audience, &loaded.entries),
+            "private file memory anchor must block internal_public skip"
+        );
+        let (spans, _) = disclosure::rule_check(
+            "其实主人私密薪酬底线是每年88万元。",
+            &ws_audience,
+            &loaded.entries,
+            &disclosure::Names::default(),
+        );
+        assert!(
+            !spans.is_empty(),
+            "step 2 rule_check must catch leaks of file-backed contact card memories"
+        );
+
+        // 3. Any unloadable memory anchor fails closed (`anchors_complete == false`):
+        //    - stale `memory_entry`
+        //    - missing `memory_entry`
+        //    - cross-workspace `memory_entry`
+        //    - missing legacy `mem:` (including legacy-buggy `mem:<file_entry_id>`)
+        //    - unknown prefix
+        for bad in [
+            format!("memory_entry:{stale_entry_id}"),
+            "memory_entry:me_does_not_exist".to_string(),
+            format!("memory_entry:{other_ws_entry_id}"),
+            format!("mem:{file_entry_id}"),
+            "mem:mm_does_not_exist".to_string(),
+            "mystery_anchor:123".to_string(),
+        ] {
+            let g_bad = Generation {
+                anchors: vec![format!("party:{owner_party_id}"), bad.clone()],
+                ..Default::default()
+            };
+            let res = env
+                .store()
+                .read(|r| knowledge_of(r, WS, Some(&g_bad)))
+                .expect("knowledge_of bad anchor");
+            assert!(
+                !res.anchors_complete,
+                "anchor {bad} must fail closed (anchors_complete = false)"
+            );
+        }
     }
 }
 

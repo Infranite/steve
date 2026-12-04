@@ -76,12 +76,39 @@ pub struct CardAttr {
     pub level: Level,
 }
 
+/// Storage backing a [`CardMem`] entry rendered into a contact card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardMemSource {
+    /// Legacy SQLite `memories` table (`mem:<id>`).
+    Memory,
+    /// File-backed `memory_entries` sidecar + `kb_chunks` prose (`memory_entry:<id>`).
+    MemoryEntry,
+}
+
+impl CardMemSource {
+    /// Anchor prefix expected by outbound disclosure checks (`mem` or `memory_entry`).
+    pub const fn anchor_prefix(self) -> &'static str {
+        match self {
+            Self::Memory => "mem",
+            Self::MemoryEntry => "memory_entry",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardMem {
     pub id: String,
+    pub source: CardMemSource,
     pub kind: String,
     pub text: String,
     pub level: Level,
+}
+
+impl CardMem {
+    /// Stable disclosure anchor reference (`mem:<id>` or `memory_entry:<id>`).
+    pub fn anchor_id(&self) -> String {
+        format!("{}:{}", self.source.anchor_prefix(), self.id)
+    }
 }
 
 /// One party as a prompt sees it. `text` is the rendered card; the fields are there for callers that
@@ -203,6 +230,7 @@ fn card(
             (
                 CardMem {
                     id: m.id,
+                    source: CardMemSource::Memory,
                     kind: m.kind,
                     text: m.text,
                     level: m.level,
@@ -219,6 +247,7 @@ fn card(
             mem_rows.push((
                 CardMem {
                     id: fm.id,
+                    source: CardMemSource::MemoryEntry,
                     kind: fm.kind,
                     text: fm.text,
                     level: fm.level,

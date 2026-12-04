@@ -858,7 +858,11 @@ fn gather_anchors(
         if let Some(card) = cards.first() {
             anchors.push(format!("发送人（括号里是披露级别）：\n{}", card.text));
             anchor_ids.push(format!("party:{}", card.party_id));
-            anchor_ids.extend(card.mems.iter().map(|m| format!("mem:{}", m.id)));
+            anchor_ids.extend(
+                card.mems
+                    .iter()
+                    .map(steve_modules::contacts::CardMem::anchor_id),
+            );
         }
     }
     if anchors.is_empty() {
