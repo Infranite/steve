@@ -367,7 +367,7 @@ fn knowledge_of(
                 level,
                 visibility,
                 text: h.text.clone(),
-                seq: Some(h.seq),
+                seq: (h.obj_type != crate::conversations::TOOL_RESULT_SOURCE_TYPE).then_some(h.seq),
             }
         })
         .collect();
@@ -864,6 +864,17 @@ struct Later {
     composed: bool,
 }
 
+fn tool_knowledge_of(
+    r: &mut impl steve_store::Read,
+    message: &str,
+) -> ChannelResult<Vec<KnowledgeUse>> {
+    let v = message_repo::composer_result(r, message)?;
+    let Some(raw) = v.get("tool_knowledge") else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_value(raw.clone()).unwrap_or_default())
+}
+
 /// Loads what checking the draft `message_id` again needs ([`Later`]); `None` when it has no basis.
 fn later_of(
     store: &steve_store::Store,
@@ -892,10 +903,25 @@ fn later_of(
             row.persona_id.as_deref(),
         )?;
         let audience = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
-        // the same knowledge the first check had (retrieved pieces and memories), read again
+        // the same knowledge the first check had (retrieved pieces, memories, and tool outputs), read again
         let entries = b.entries.as_array().cloned().unwrap_or_default();
-        let (knowledge, complete) =
-            steve_knowledge::retrieve::knowledge_again(r, &row.ws, &entries)?;
+        let (kb_entries, tool_entries): (Vec<Value>, Vec<Value>) =
+            entries.into_iter().partition(|e| {
+                e["source_type"].as_str() != Some(crate::conversations::TOOL_RESULT_SOURCE_TYPE)
+            });
+        let (mut knowledge, mut complete) =
+            steve_knowledge::retrieve::knowledge_again(r, &row.ws, &kb_entries)?;
+        if !tool_entries.is_empty() {
+            let stored_tools = tool_knowledge_of(r, &row.id)?;
+            for te in tool_entries {
+                let id = te["source_id"].as_str().unwrap_or("");
+                if let Some(found) = stored_tools.iter().find(|k| k.source_id == id) {
+                    knowledge.push(found.clone());
+                } else {
+                    complete = false;
+                }
+            }
+        }
         let source = source_of_row(r, &row)?;
         let said = source
             .as_ref()

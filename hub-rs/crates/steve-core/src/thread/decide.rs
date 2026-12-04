@@ -191,6 +191,46 @@ pub fn needs_calendar_lookup(text: &str) -> bool {
     !t.is_empty() && CALENDAR_LOOKUP.is_match(t) && !CHANGE.is_match(t)
 }
 
+/// Chat-history recap / count-based paging queries or explicit read-only workspace / connector
+/// lookups that require research tools rather than a tool-less model reply.
+static HISTORY_OR_RECAP_LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(总结|汇总|梳理|回顾|复盘|概括)|最近\s*\d+\s*条|(更早|以前|之前|昨天|前天|上周|本周|近期|历史).{0,12}(消息|记录|聊天|讨论|群|对话|说了|聊了|发了|提到)|翻一下|翻翻|往上翻|\b(summarize|summary|recap|last\s+\d+\s+messages|chat\s+history|earlier\s+messages)\b",
+    )
+    .expect("valid regex")
+});
+static WORKSPACE_LOOKUP_VERB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(查下|查一下|查查|看下|看一下|搜下|搜一下|找下|找一下|读下|读一下|列出|\b(search|find|check|list|read|lookup)\b)")
+        .expect("valid regex")
+});
+static WORKSPACE_LOOKUP_NOUN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(飞书|lark|文档|云文档|wiki|知识库|云盘|多维表格|任务|审批|邮件|邮箱|纪要|逐字稿|会议记录|联系人|通讯录|群消息|聊天记录|谁负责|\b(docs?|wiki|drive|tasks?|approvals?|mail|minutes|contacts?|messages?)\b|\bST-\d+|\b(PR|CI)\b)",
+    )
+    .expect("valid regex")
+});
+static WRITE_ACTION_INTENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(帮我|给我|替我|请)?(改|修改|编辑|加个|加一|删|删除|写一份|发个|发送|新建|创建|提交|批准|拒绝)").expect("valid regex")
+});
+
+/// Returns `true` when an owner `/a` turn asks for context beyond the immediate 20-message
+/// chat snippet (calendar, earlier/paged chat history, or read-only workspace/connector tools).
+pub fn needs_command_context_lookup(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if needs_calendar_lookup(t) {
+        return true;
+    }
+    if HISTORY_OR_RECAP_LOOKUP.is_match(t) && !WRITE_ACTION_INTENT.is_match(t) {
+        return true;
+    }
+    WORKSPACE_LOOKUP_VERB.is_match(t)
+        && WORKSPACE_LOOKUP_NOUN.is_match(t)
+        && !WRITE_ACTION_INTENT.is_match(t)
+}
+
 /// Asking Steve to do something, even as a question (“给我讲一下”, “你看看怎么设计”): the router may see
 /// work in it and offer it as an item.
 static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
@@ -624,5 +664,26 @@ mod tests {
         let d = decide(&rr, "看一下", DecideCtx::default());
         assert_eq!(for_guest(d.clone(), &rr, false, false).kind, "answer");
         assert_eq!(for_guest(d, &rr, true, false).kind, "research");
+    }
+
+    #[test]
+    fn command_context_lookup_matches_history_and_cross_source_queries_only() {
+        for q in [
+            "总结一下这个群里最近1000条消息",
+            "回顾今天群里聊了什么",
+            "查下飞书文档里的发布方案",
+            "看看我今天下午的日程安排",
+        ] {
+            assert!(
+                super::needs_command_context_lookup(q),
+                "expected research lookup match for {q:?}"
+            );
+        }
+        for q in ["今天天气怎么样？", "你好", "谢谢", "收到"] {
+            assert!(
+                !super::needs_command_context_lookup(q),
+                "expected plain chat for {q:?}"
+            );
+        }
     }
 }

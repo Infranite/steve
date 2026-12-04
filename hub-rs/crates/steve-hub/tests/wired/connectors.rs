@@ -2250,10 +2250,23 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
             .collect()
     };
 
-    // 1) Owner `/a` with `cal.read` ON sees read-only calendar tools on `SpaceOnly` v2 DM.
+    // 1) Owner `/a` with `cal.read` ON sees Tier B/C read-only calendar, IM, and connector registry tools.
     let listed_on = list_tools(&e, "tok-owner-dm").await;
     let names_on = tool_names(&listed_on);
     for expected in steve_calendar::tools::READ_ONLY {
+        assert!(
+            names_on.iter().any(|n| n == expected),
+            "missing {expected} in {names_on:?}"
+        );
+    }
+    for expected in [
+        "steve_im_history",
+        "steve_im_thread",
+        "steve_im_media",
+        "steve_im_read",
+        "steve_tools_search",
+        "steve_tool_call",
+    ] {
         assert!(
             names_on.iter().any(|n| n == expected),
             "missing {expected} in {names_on:?}"
@@ -2264,7 +2277,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
         "steve_reply_source",
         "steve_mail_draft",
         "steve_todo_add",
-        "steve_tool_call",
+        "steve_secret_list",
         "steve_onboard_complete",
     ] {
         assert!(
@@ -2272,10 +2285,14 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
             "forbidden {forbidden}"
         );
     }
-    for t in listed_on
-        .iter()
-        .filter(|t| steve_calendar::tools::handles(t["name"].as_str().unwrap_or_default()))
-    {
+    for t in listed_on.iter().filter(|t| {
+        let name = t["name"].as_str().unwrap_or_default();
+        steve_calendar::tools::handles(name)
+            || matches!(
+                name,
+                "steve_im_history" | "steve_im_read" | "steve_tools_search" | "steve_tool_call"
+            )
+    }) {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
         assert_eq!(t["annotations"]["destructiveHint"], false, "{t}");
     }
@@ -2351,15 +2368,8 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
     let names_back = tool_names(&list_tools(&e, "tok-owner-dm").await);
     assert!(names_back.iter().any(|n| n == "steve_calendar_agenda"));
 
-    // 3) Non-owner `/a`, connection without `cal.read`, confirmed `HasExternal`,
-    //    unverified group (`ExternalBoundary::Unknown`), and `run.user_id = None` stay refused.
-    for tok in [
-        "tok-peer-dm",
-        "tok-im-only",
-        "tok-ext-space",
-        "tok-unverified-group",
-        "tok-none-user",
-    ] {
+    // 3) Non-owner `/a`, connection without `cal.read`, and `run.user_id = None` still refuse calendar tools.
+    for tok in ["tok-peer-dm", "tok-im-only", "tok-none-user"] {
         let names = tool_names(&list_tools(&e, tok).await);
         for cal_tool in steve_calendar::tools::READ_ONLY {
             assert!(
@@ -2375,4 +2385,585 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
         .await;
         assert_eq!(denied["result"]["isError"], true, "{tok}: {denied}");
     }
+    for tok in ["tok-peer-dm", "tok-none-user"] {
+        let names = tool_names(&list_tools(&e, tok).await);
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "steve_tool_call" || n == "steve_tools_search"),
+            "{tok} must not list registry tools: {names:?}"
+        );
+    }
+
+    // 4) Tier C default-ON opens read-only tools in `HasExternal` and `ExternalBoundary::Unknown` spaces
+    //    (still excluding `steve_secret_list`), and turning the Tier C switch OFF restricts them
+    //    (plus unverified DMs) to Tier A own-space IM tools only.
+    for tok in ["tok-ext-space", "tok-unverified-group"] {
+        let names = tool_names(&list_tools(&e, tok).await);
+        assert!(
+            names.iter().any(|n| n == "steve_calendar_agenda"),
+            "{tok}: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "steve_tools_search"),
+            "{tok}: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "steve_tool_call"),
+            "{tok}: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "steve_im_history"),
+            "{tok}: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "steve_secret_list"),
+            "{tok}: {names:?}"
+        );
+        let agenda = rpc(
+            &e,
+            tok,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "steve_calendar_agenda", "arguments": {}}}),
+        )
+        .await;
+        assert_ne!(agenda["result"]["isError"], true, "{tok}: {agenda}");
+    }
+
+    e.tools
+        .channels
+        .set_allow_external_command_cross_source_tools(false);
+    for tok in ["tok-owner-dm", "tok-ext-space", "tok-unverified-group"] {
+        let mut names = tool_names(&list_tools(&e, tok).await);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "steve_im_history".to_string(),
+                "steve_im_media".to_string(),
+                "steve_im_thread".to_string(),
+            ],
+            "switch OFF must confine {tok} to Tier A own-space tools"
+        );
+        for refused in [
+            "steve_calendar_agenda",
+            "steve_tools_search",
+            "steve_tool_call",
+            "steve_im_read",
+            "steve_knowledge_search",
+        ] {
+            let denied = rpc(
+                &e,
+                tok,
+                json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": refused, "arguments": {}}}),
+            )
+            .await;
+            assert_eq!(
+                denied["result"]["isError"], true,
+                "{tok} {refused}: {denied}"
+            );
+        }
+    }
+    e.tools
+        .channels
+        .set_allow_external_command_cross_source_tools(true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
+    use steve_channel_api::{ExternalBoundary, SpaceKind};
+    use steve_channels::conversations::conv_space;
+    use steve_store::channel_spaces::{registration, v2 as space_v2};
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_plugin_id("tierb_ext");
+    fake.set_realm("realm_tierb_ext");
+    fake.declare_extra_profile(ProfileDecl {
+        id: "workspace_ops.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["search".into(), "read".into(), "write".into()],
+    });
+    let big_body = "X_OVERSIZED_CONNECTOR_BODY_".repeat(11_000);
+    let big_body_ret = big_body.clone();
+    fake.set_profile_handler(move |req| match (req.profile.as_str(), req.method.as_str()) {
+        ("workspace_ops.v1", "ops.manifest") => Ok(json!({
+            "id": "tierb_fixture",
+            "operations": [
+                {
+                    "name": "search",
+                    "description": "Search fixture docs",
+                    "capability": "search",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    },
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "steve": {"resources": ["document"]}
+                    }
+                },
+                {
+                    "name": "read",
+                    "description": "Read fixture doc",
+                    "capability": "read",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"reference": {"type": "string"}},
+                        "required": ["reference"],
+                        "additionalProperties": false
+                    },
+                    "bindings": {"reference": "reference"},
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "steve": {"resources": ["document"]}
+                    }
+                },
+                {
+                    "name": "big_read",
+                    "description": "Read huge fixture payload",
+                    "capability": "read",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"reference": {"type": "string"}},
+                        "required": ["reference"],
+                        "additionalProperties": false
+                    },
+                    "bindings": {"reference": "reference"},
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "steve": {"resources": ["document"]}
+                    }
+                },
+                {
+                    "name": "read_as_you",
+                    "description": "Read strictly as_you (must stay blocked in /a)",
+                    "capability": "read",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"reference": {"type": "string"}},
+                        "required": ["reference"],
+                        "additionalProperties": false
+                    },
+                    "bindings": {"reference": "reference"},
+                    "annotations": {
+                        "readOnlyHint": true,
+                        "steve": {"resources": ["document"], "asYou": true}
+                    }
+                },
+                {
+                    "name": "update",
+                    "description": "Write fixture doc",
+                    "capability": "write",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"reference": {"type": "string"}, "text": {"type": "string"}},
+                        "required": ["reference", "text"],
+                        "additionalProperties": false
+                    },
+                    "bindings": {"reference": "reference"},
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "steve": {"resources": ["document"], "asYou": true}
+                    }
+                }
+            ]
+        })),
+        ("workspace_ops.v1", "ops.call") => {
+            let args: Value = serde_json::to_value(&req.arguments).unwrap_or(Value::Null);
+            match args["name"].as_str().unwrap_or("") {
+                "search" => Ok(json!({"references": [{
+                    "kind": "reference",
+                    "external_id": "doc-secret-9",
+                    "original_type": "document",
+                    "title": "Q4 薪酬规划草案"
+                }]})),
+                "read" => Ok(json!({"content": [{"type": "text", "text": "CONNECTOR_CONFIDENTIAL_DETAIL"}]})),
+                "big_read" => Ok(json!({"content": [{"type": "text", "text": big_body_ret}]})),
+                _ => Ok(json!({"ok": true})),
+            }
+        }
+        _ => Err(ChannelError::invalid_field("method", "unknown")),
+    });
+
+    let server = WsChannelServer::start(TOKEN, fake).await.unwrap();
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (me_id, me_party) = owner(&e).await;
+
+    let (st, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(st, 200, "{created}");
+    let conn_id = created["id"].as_str().unwrap().to_string();
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let now = steve_store::now();
+    let (priv_sp, ext_sp) = store
+        .write(|w| -> steve_store::Result<(String, String)> {
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: "default",
+                    system: "ext_ws",
+                    connection: &conn_id,
+                    kind: "dm",
+                    external: "oc_tierb_priv_dm",
+                    name: "",
+                    member_count: 1,
+                    bot_count: Some(0),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: false,
+                    disclosure: "internal",
+                    muted: false,
+                    platform: Some("feishu"),
+                    now,
+                },
+            )?;
+            let priv_sp =
+                steve_store::channel_spaces::rows::by_chat(w, "default", "oc_tierb_priv_dm")?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_id)
+                    .unwrap()
+                    .id;
+            let own_acc_id = steve_store::Connections(w)
+                .get(&conn_id)?
+                .unwrap()
+                .account_id;
+            steve_store::channel_spaces::members::add(
+                w,
+                "default",
+                &priv_sp,
+                &own_acc_id,
+                "member",
+                now,
+            )?;
+            space_v2::update_meta(
+                w,
+                "default",
+                &priv_sp,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(&conn_id),
+                },
+                now,
+            )?;
+
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: "default",
+                    system: "ext_ws",
+                    connection: &conn_id,
+                    kind: "group",
+                    external: "oc_tierb_ext_grp",
+                    name: "Tier B External Group",
+                    member_count: 3,
+                    bot_count: Some(0),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: true,
+                    disclosure: "public",
+                    muted: false,
+                    platform: Some("feishu"),
+                    now,
+                },
+            )?;
+            let ext_sp =
+                steve_store::channel_spaces::rows::by_chat(w, "default", "oc_tierb_ext_grp")?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_id)
+                    .unwrap()
+                    .id;
+            space_v2::update_meta(
+                w,
+                "default",
+                &ext_sp,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::HasExternal,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(3),
+                    bot_member_count: Some(0),
+                    verified_conn: None,
+                },
+                now,
+            )?;
+            let _ = SpaceKind::Group;
+            Ok((priv_sp, ext_sp))
+        })
+        .unwrap();
+
+    let seed_turn = |sp: &str, owner_only: bool, tok: &str| -> (String, String) {
+        let conv = conv_space(sp);
+        let meta = json!({
+            "chan": {
+                "message": format!("cm_{tok}"),
+                "space": sp,
+                "connection": conn_id,
+                "mode": "self",
+                "system": "ext_ws",
+                "provider": "feishu",
+                "kind": if owner_only { "dm" } else { "group" },
+                "sender": "Owner",
+                "party": me_party,
+                "act": "reply",
+                "command": true,
+                "owner_only": owner_only,
+                "start": true,
+            }
+        });
+        let origin_id = store
+            .messages()
+            .add("default", "me", "/a 查下飞书文档", None, &meta, &conv)
+            .unwrap();
+        let run_id = store
+            .write(|w| {
+                let _ = steve_store::thread::enqueue_revision(
+                    w,
+                    &steve_store::NewRevisionTask {
+                        ws: "default",
+                        space: &conv,
+                        origin_message_id: &origin_id,
+                        user_id: Some(&me_id),
+                        project_id: None,
+                        conv_json: None,
+                        to_item: None,
+                        to_reply_to: None,
+                        files_json: None,
+                        mentions_json: None,
+                        reply_to_message_id: None,
+                        forced_kind: Some("research"),
+                        route_json: None,
+                        offer_json: None,
+                        prev_receipt_id: None,
+                        read_task_intent_key: None,
+                    },
+                )?;
+                let lease = steve_store::uid("lease");
+                let claimed = steve_store::thread::claim_head(w, "default", &conv, &lease, now)?
+                    .expect("claimed research task");
+                steve_store::thread::set_task_token(
+                    w,
+                    &claimed.id,
+                    &lease,
+                    claimed.generation,
+                    Some(&steve_store::sha(tok)),
+                )?;
+                Ok::<_, steve_store::StoreError>(claimed.id)
+            })
+            .unwrap();
+        (origin_id, run_id)
+    };
+
+    let _priv_turn = seed_turn(&priv_sp, true, "tok-tierb-priv");
+    let (ext_origin, ext_run_id) = seed_turn(&ext_sp, false, "tok-tierb-ext");
+
+    // 1) `steve_tools_search` refuses `kind: "write"`.
+    let write_search = rpc(
+        &e,
+        "tok-tierb-ext",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "steve_tools_search", "arguments": {"kind": "write"}}}),
+    )
+    .await;
+    assert_eq!(write_search["result"]["isError"], true, "{write_search}");
+
+    // 2) Discovery lists read-only non-asYou connector ops & standalone read builtins only
+    //    (excludes `update`, `read_as_you`, session-only tools, and external `steve_secret_list`).
+    let ext_search = rpc(
+        &e,
+        "tok-tierb-ext",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "steve_tools_search", "arguments": {"limit": 25}}}),
+    )
+    .await;
+    assert_ne!(ext_search["result"]["isError"], true, "{ext_search}");
+    let ext_found: Value =
+        serde_json::from_str(ext_search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ext_names: Vec<String> = ext_found["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    let search_op = steve_channels::connector::tool_name(&conn_id, "search");
+    let read_op = steve_channels::connector::tool_name(&conn_id, "read");
+    let big_read_op = steve_channels::connector::tool_name(&conn_id, "big_read");
+    let update_op = steve_channels::connector::tool_name(&conn_id, "update");
+    let read_as_you_op = steve_channels::connector::tool_name(&conn_id, "read_as_you");
+    assert!(ext_names.contains(&search_op), "{ext_names:?}");
+    assert!(ext_names.contains(&read_op), "{ext_names:?}");
+    assert!(ext_names.contains(&big_read_op), "{ext_names:?}");
+    assert!(
+        ext_names.iter().any(|n| n == "steve_knowledge_search"),
+        "{ext_names:?}"
+    );
+    assert!(
+        ext_names.iter().any(|n| n == "steve_im_read"),
+        "{ext_names:?}"
+    );
+    assert!(!ext_names.contains(&update_op), "{ext_names:?}");
+    assert!(!ext_names.contains(&read_as_you_op), "{ext_names:?}");
+    for banned in [
+        "steve_event_get",
+        "steve_digest_read",
+        "steve_mail_read",
+        "steve_secret_list",
+    ] {
+        assert!(
+            !ext_names.iter().any(|n| n == banned),
+            "unexpected {banned} in {ext_names:?}"
+        );
+    }
+
+    // Verified `Private` owner DM includes `steve_secret_list` in registry search.
+    let priv_search = rpc(
+        &e,
+        "tok-tierb-priv",
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "steve_tools_search", "arguments": {"query": "secret", "limit": 25}}}),
+    )
+    .await;
+    let priv_found: Value = serde_json::from_str(
+        priv_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        priv_found["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "steve_secret_list"),
+        "{priv_found}"
+    );
+
+    // 3) Execute read-only connector search -> read -> big_read (assert bounded via `bound_result`).
+    let s_res = rpc(
+        &e,
+        "tok-tierb-ext",
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "steve_tool_call", "arguments": {"name": search_op, "arguments": {"query": "薪酬"}}}}),
+    )
+    .await;
+    assert_ne!(s_res["result"]["isError"], true, "{s_res}");
+    let s_json: Value =
+        serde_json::from_str(s_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let doc_ref = s_json["references"][0]["reference_id"].as_str().unwrap();
+
+    let r_res = rpc(
+        &e,
+        "tok-tierb-ext",
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "steve_tool_call", "arguments": {"name": read_op, "arguments": {"reference": doc_ref}}}}),
+    )
+    .await;
+    assert_ne!(r_res["result"]["isError"], true, "{r_res}");
+    assert!(
+        r_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CONNECTOR_CONFIDENTIAL_DETAIL")
+    );
+
+    let big_res = rpc(
+        &e,
+        "tok-tierb-ext",
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "steve_tool_call", "arguments": {"name": big_read_op, "arguments": {"reference": doc_ref}}}}),
+    )
+    .await;
+    assert_ne!(big_res["result"]["isError"], true, "{big_res}");
+    let big_text = big_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        big_text.len() < big_body.len() && big_text.contains("[Steve cut this "),
+        "oversized HTTP /mcp result must be capped by bound_result (len={}): {}",
+        big_text.len(),
+        big_text.chars().take(200).collect::<String>()
+    );
+
+    // Refuses write, asYou, `steve_mail_attachment`, and non-private `steve_secret_list`.
+    for (bad_name, bad_args) in [
+        (
+            update_op.as_str(),
+            json!({"reference": "doc-secret-9", "text": "hack"}),
+        ),
+        (
+            read_as_you_op.as_str(),
+            json!({"reference": "doc-secret-9"}),
+        ),
+        (
+            "steve_mail_attachment",
+            json!({"message_id": "m1", "attachment_id": "a1"}),
+        ),
+        ("steve_secret_list", json!({})),
+    ] {
+        let refused = rpc(
+        &e,
+            "tok-tierb-ext",
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "steve_tool_call", "arguments": {"name": bad_name, "arguments": bad_args}}}),
+        )
+        .await;
+        assert_eq!(refused["result"]["isError"], true, "{bad_name}: {refused}");
+    }
+
+    // `steve_secret_list` is allowed inside verified `Private` owner DM.
+    let priv_secret = rpc(
+        &e,
+        "tok-tierb-priv",
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "steve_tool_call", "arguments": {"name": "steve_secret_list", "arguments": {}}}}),
+    )
+    .await;
+    assert_ne!(priv_secret["result"]["isError"], true, "{priv_secret}");
+
+    // Verify `record_command_audit` persisted private `tool_result` disclosure knowledge AND
+    // external audit entries (tool + boundary, without arg/body text leakage) on `ext_origin`.
+    let origin_msg = store.messages().get(&ext_origin).unwrap().unwrap();
+    let recorded_knowledge = origin_msg.meta["chan_tool_uses"]["knowledge"]
+        .as_array()
+        .expect("recorded tool_knowledge");
+    assert!(
+        recorded_knowledge.iter().any(|k| {
+            k["level"] == "reasoning"
+                && k["visibility"] == "private"
+                && k["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("CONNECTOR_CONFIDENTIAL_DETAIL"))
+        }),
+        "connector tool_result must persist with private/reasoning disclosure markings: {recorded_knowledge:?}"
+    );
+    let audit = e
+        .tools
+        .channels
+        .conv_command_tool_audit("default", &ext_origin, &ext_run_id)
+        .unwrap();
+    assert!(
+        audit.iter().any(|a| {
+            a.tool == read_op && a.via_registry && a.boundary == "external" && a.outcome == "ok"
+        }),
+        "expected connector audit entry: {audit:?}"
+    );
+
+    // Turning Tier C switch OFF removes connector discovery/calls completely for `tok-tierb-ext`.
+    e.tools
+        .channels
+        .set_allow_external_command_cross_source_tools(false);
+    let tierc_off = rpc(
+        &e,
+        "tok-tierb-ext",
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "steve_tools_search", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(tierc_off["result"]["isError"], true, "{tierc_off}");
+    e.tools
+        .channels
+        .set_allow_external_command_cross_source_tools(true);
 }

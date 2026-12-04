@@ -249,6 +249,67 @@ impl steve_core::thread::ConvHost for ChanConvHost {
             .unwrap_or_default()
     }
 
+    fn space_only_research(&self, ws: &str, _space: &str, origin: &str) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|ch| ch.conv_is_space_only_research(ws, origin).ok())
+            .unwrap_or(true)
+    }
+
+    fn skip_workspace_context(&self, ws: &str, _space: &str, origin: &str) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|ch| ch.conv_skip_workspace_context(ws, origin).ok())
+            .unwrap_or(true)
+    }
+
+    fn command_tool_steps(
+        &self,
+        ws: &str,
+        _space: &str,
+        origin: &str,
+        run_id: &str,
+    ) -> Vec<steve_core::thread::GuestStep> {
+        let Some(ch) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        let Ok(audit) = ch.conv_command_tool_audit(ws, origin, run_id) else {
+            return Vec::new();
+        };
+        audit
+            .into_iter()
+            .filter(|entry| {
+                entry.via_registry || matches!(entry.boundary.as_str(), "external" | "unknown")
+            })
+            .map(|entry| {
+                let kind = if entry.source == "search" {
+                    steve_core::thread::GuestStepKind::Search
+                } else {
+                    steve_core::thread::GuestStepKind::Read
+                };
+                let brief = format!(
+                    "boundary={} source={} outcome={}",
+                    entry.boundary, entry.source, entry.outcome
+                );
+                steve_core::thread::GuestStep {
+                    name: entry.tool.clone(),
+                    kind,
+                    brief: brief.clone(),
+                    description: brief,
+                    ok: entry.outcome == "ok",
+                    error: None,
+                    ms: entry.ms.max(0),
+                    result: Some(steve_core::thread::GuestStepResult::CommandTool {
+                        tool: entry.tool,
+                        source: entry.source,
+                        boundary: entry.boundary,
+                        outcome: entry.outcome,
+                    }),
+                }
+            })
+            .collect()
+    }
+
     async fn research_answer(
         &self,
         ws: &str,
