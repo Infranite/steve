@@ -51,6 +51,11 @@ impl RowDeadlines {
         rows.clone()
     }
 
+    /// Explicit recovery lifts the in-memory fence for one row.
+    pub fn remove(&self, key: &str) -> bool {
+        self.rows().remove(key).is_some()
+    }
+
     /// Explicit recovery may lift every in-memory fence at once.
     pub fn clear(&self) {
         self.rows().clear();

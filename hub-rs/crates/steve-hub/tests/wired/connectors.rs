@@ -6,7 +6,10 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use steve_channel_api::{ChannelError, ChannelErrorCode, ErrorScope, ProfileDecl, RetryDirective};
+use steve_channel_api::{
+    CapabilityGapReason, CapabilityKey, ChannelError, ChannelErrorCode, ErrorScope, ProfileDecl,
+    RetryDirective,
+};
 use steve_channel_wire::{DEFAULT_TEST_WS_TOKEN as TOKEN, WsChannelServer};
 use steve_channels::connector::tool_name;
 use steve_channels::fake::v2::{CapabilityProfile, FakeChannelDriver};
@@ -943,4 +946,157 @@ async fn calendar_v1_with_empty_profile_caps_defaults_to_cal_read_source() {
         .await;
     assert_eq!(s, 200, "{synced}");
     assert_eq!(synced["calendars"][0]["name"], "Implicit CalRead");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ext_ws_calendar_profile_preserves_missing_permission_unsupported_and_auth_errors() {
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake.set_plugin_id("calerr");
+    fake.declare_extra_profile(ProfileDecl {
+        id: "calendar.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["cal.read".into()],
+    });
+    let reply: Arc<Mutex<Result<Value, ChannelError>>> =
+        Arc::new(Mutex::new(Err(ChannelError::capability_unsupported(
+            CapabilityKey::Signals,
+            CapabilityGapReason::MissingPermission {
+                scope_code: "calendar.read".into(),
+            },
+        ))));
+    let reply_h = reply.clone();
+    fake.set_profile_handler(
+        move |req| match (req.profile.as_str(), req.method.as_str()) {
+            ("calendar.v1", "cal.calendars.list") => reply_h.lock().unwrap().clone(),
+            ("calendar.v1", "cal.events.list") => Ok(json!({ "events": [] })),
+            _ => Err(ChannelError::invalid_field("method", "unknown")),
+        },
+    );
+
+    let server = WsChannelServer::start(TOKEN, fake.clone()).await.unwrap();
+    let e = start().await;
+    assert_eq!(e.call("POST", "/api/vault/init", None).await.0, 200);
+    let (status, created) = e
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":server.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let conn = created["id"].as_str().unwrap().to_string();
+
+    // 1) CapabilityUnsupported(MissingPermission { scope_code: "calendar.read" })
+    eventually(
+        "ext_ws calendar discovery error surfaced on /api/calendar/sources",
+        || {
+            let e = &e;
+            let conn = conn.clone();
+            async move {
+                let (s, sources) = e.call("GET", "/api/calendar/sources", None).await;
+                s == 200
+                    && sources
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|x| x["connection_id"] == conn))
+                        .is_some_and(|x| {
+                            x["last_error"]["kind"] == "missing_permission"
+                                && x["last_error"]["scope"] == "calendar.read"
+                        })
+            }
+        },
+    )
+    .await;
+
+    // 2) PermissionDenied(MissingScope { scope_code })
+    *reply.lock().unwrap() = Err(ChannelError::missing_permission(
+        "calendar.calendar_list.readonly",
+    ));
+    let (s, synced) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{synced}");
+    assert_eq!(
+        synced["last_error"]["kind"], "missing_permission",
+        "{synced}"
+    );
+    assert_eq!(
+        synced["last_error"]["scope"], "calendar.calendar_list.readonly",
+        "{synced}"
+    );
+
+    // 3) CapabilityUnsupported(PlatformUnsupported) -> unsupported (no scope)
+    *reply.lock().unwrap() = Err(ChannelError::capability_unsupported(
+        CapabilityKey::History,
+        CapabilityGapReason::PlatformUnsupported,
+    ));
+    let (s, synced) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{synced}");
+    assert_eq!(synced["last_error"]["kind"], "unsupported", "{synced}");
+    assert!(synced["last_error"]["scope"].is_null(), "{synced}");
+
+    // 4) Recovery clears last_error and discovers calendars
+    *reply.lock().unwrap() =
+        Ok(json!({"calendars": [{"id": "primary", "name": "Recovered", "role": "owner"}]}));
+    let (s, synced) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{synced}");
+    assert_eq!(synced["calendars"][0]["name"], "Recovered", "{synced}");
+    assert!(synced["last_error"].is_null(), "{synced}");
+
+    // 5) AuthRevoked -> SourceErrorKind::Auth + connection status="reauth"
+    let fake_auth = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake_auth.set_plugin_id("calauth");
+    fake_auth.declare_extra_profile(ProfileDecl {
+        id: "calendar.v1".into(),
+        spec_version: 1,
+        capabilities: vec!["cal.read".into()],
+    });
+    fake_auth.set_profile_handler(
+        move |req| match (req.profile.as_str(), req.method.as_str()) {
+            ("calendar.v1", "cal.calendars.list") => Err(ChannelError::simple(
+                ChannelErrorCode::AuthRevoked,
+                RetryDirective::Never,
+                ErrorScope::Connection,
+            )),
+            _ => Err(ChannelError::invalid_field("method", "unknown")),
+        },
+    );
+    let server2 = WsChannelServer::start(TOKEN, fake_auth.clone())
+        .await
+        .unwrap();
+    let e2 = start().await;
+    assert_eq!(e2.call("POST", "/api/vault/init", None).await.0, 200);
+    let (status, created2) = e2
+        .call(
+            "POST",
+            "/api/connections",
+            Some(json!({"adapter":"ext_ws","fields":{"url":server2.ws_url(),"token":TOKEN}})),
+        )
+        .await;
+    assert_eq!(status, 200, "{created2}");
+    let conn2 = created2["id"].as_str().unwrap().to_string();
+
+    eventually(
+        "ext_ws AuthRevoked marks reauth and records auth source error",
+        || {
+            let e2 = &e2;
+            let conn2 = conn2.clone();
+            async move {
+                let (s, c) = e2
+                    .call("GET", &format!("/api/connections/{conn2}"), None)
+                    .await;
+                s == 200
+                    && c["status"] == "reauth"
+                    && e2
+                        .tools
+                        .calendar
+                        .last_source_error(&conn2)
+                        .is_some_and(|err| err.kind == steve_calendar::SourceErrorKind::Auth)
+            }
+        },
+    )
+    .await;
 }

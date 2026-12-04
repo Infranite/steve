@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -24,6 +25,7 @@ use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::calendar::{CalRow, CalendarRepo, EventRow};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 pub const DAY: i64 = 86_400_000;
@@ -40,6 +42,14 @@ pub struct Scripted {
     pub all: Mutex<Vec<RemoteEvent>>,
     pub fail: Mutex<Option<SourceError>>,
     pub get: Mutex<Option<RemoteEvent>>,
+    pub calendar_calls: AtomicUsize,
+    pub calendar_called: Notify,
+    #[allow(clippy::type_complexity)]
+    pub on_changes: Mutex<
+        Option<
+            Box<dyn Fn(&str, Option<&str>) -> Option<Result<Changes, SourceError>> + Send + Sync>,
+        >,
+    >,
 }
 
 pub struct ScriptedSource(pub Arc<Scripted>);
@@ -78,6 +88,8 @@ impl CalendarSource for ScriptedSource {
         Ok(Some(F::of(&["changes", "instances", "ical_uid"])))
     }
     async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
+        self.0.calendar_calls.fetch_add(1, Ordering::Relaxed);
+        self.0.calendar_called.notify_waiters();
         if let Some(e) = self.0.fail.lock().unwrap().clone() {
             return Err(e);
         }
@@ -86,7 +98,7 @@ impl CalendarSource for ScriptedSource {
     async fn changes(
         &self,
         _: &ConnCx,
-        _: &str,
+        calendar: &str,
         cursor: Option<&str>,
         w: Window,
     ) -> Result<Changes, SourceError> {
@@ -95,6 +107,13 @@ impl CalendarSource for ScriptedSource {
             .lock()
             .unwrap()
             .push(cursor.map(str::to_string));
+        let hook_result = {
+            let guard = self.0.on_changes.lock().unwrap();
+            guard.as_ref().and_then(|f| f(calendar, cursor))
+        };
+        if let Some(res) = hook_result {
+            return res;
+        }
         let mut xs = self.0.changes.lock().unwrap();
         if xs.is_empty() {
             let all = self.0.all.lock().unwrap();

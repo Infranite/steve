@@ -17,6 +17,7 @@ pub struct ConnectionSource {
     pub status: String,
     pub caps: Vec<String>,
     pub created_by: String,
+    pub revision: i64,
 }
 
 pub struct WatchedConnection {
@@ -45,7 +46,7 @@ pub fn watched(c: &mut impl Read) -> Result<Vec<WatchedConnection>> {
     )
 }
 
-const COLUMNS: [&str; 7] = [
+const COLUMNS: [&str; 8] = [
     "id",
     "workspace_id",
     "account_id",
@@ -53,6 +54,7 @@ const COLUMNS: [&str; 7] = [
     "status",
     "caps",
     "created_by",
+    "revision",
 ];
 
 fn source(r: &Row<'_>) -> Result<ConnectionSource> {
@@ -64,6 +66,7 @@ fn source(r: &Row<'_>) -> Result<ConnectionSource> {
         status: r.get(4)?,
         caps: r.get::<Json<Vec<String>>>(5)?.0,
         created_by: r.get(6)?,
+        revision: r.get(7)?,
     })
 }
 

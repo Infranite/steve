@@ -249,6 +249,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Calendar connection sync runs finished. Labels: source, result (ok, err).",
     ),
     MetricSpec::counter(
+        "steve_calendar_sync_wake_reset_total",
+        Count,
+        "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
+    ),
+    MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
         Count,
         "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member).",
@@ -276,10 +281,44 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Number of inbound messages grouped into one reply burst.",
     ),
     MetricSpec::histogram(
+        "steve_channel_cleanup_preview_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel disconnect cleanup preview planning. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_preview_total",
+        Count,
+        "Channel disconnect cleanup preview requests. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_run_seconds",
+        Seconds,
+        Buckets::Long,
+        "Duration of confirmed channel disconnect cleanup runs including backup. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_run_total",
+        Count,
+        "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",
         Seconds,
         Buckets::Default,
         "Time spent assembling deterministic conversation context for a channel reply.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_rows",
+        Count,
+        Buckets::Count,
+        "Conversation rows returned per GET /api/conversations page. Labels: state (all, open, closed, replied).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_seconds",
+        Seconds,
+        Buckets::Default,
+        "End-to-end duration of GET /api/conversations page reads. Labels: state (all, open, closed, replied), has_search (true, false).",
     ),
     MetricSpec::counter(
         "steve_channel_cross_context_hits_total",
@@ -454,6 +493,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_member_sync_failures_total",
+        Count,
+        "Failed or incomplete channel.v2 space membership sync attempts. Labels: source (member_sync, message_created, space_joined, space_updated), reason (space_id_mismatch, get_space_timeout, get_space_unsupported, get_space_error, list_members_error, list_members_timeout, truncated, describe_unavailable, incomplete, error).",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_member_sync_total",
         Count,
         "channel.v2 space membership and external-boundary completeness sync attempts. Labels: result.",
@@ -477,6 +521,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_session_reconnects_total",
         Count,
         "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_space_metadata_fetch_total",
+        Count,
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync), result (ok, unavailable, unsupported, mismatch, timeout, error, stale).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",
