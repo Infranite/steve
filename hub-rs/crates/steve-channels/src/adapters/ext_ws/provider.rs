@@ -16,9 +16,9 @@ use steve_channel_api::{
     AccountMode, AssetId, AuthState, CHANNEL_PROFILE_ID, CapabilityGapReason, ChannelDriver,
     ChannelError, ChannelErrorCode, ChannelHello, ContentBlock, DeleteMessageReq, DisconnectReq,
     DisconnectRes, ErrorDetail, HistoryOrder, HistoryReq, IdempotencyKey, IdentityKeyKind,
-    InlineNode, MediaDownloadReq, MemberListReq, MentionTarget, MessageLocator, MessageSourceId,
-    PlatformMessageId, PrincipalId, PrincipalRef, ProfileCallReq, ProfileLookupReq, RawJson,
-    ReactionId, ReactionOp, ReactionReq, ReactionValue, RemoteSpaceId, RevokeStatus,
+    InlineNode, MediaDownloadReq, MemberListReq, MessageLocator, MessageSourceId,
+    PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, ProfileCallReq, ProfileLookupReq,
+    RawJson, ReactionId, ReactionOp, ReactionReq, ReactionValue, RemoteSpaceId, RevokeStatus,
     SemanticReaction, SpaceKind as V2SpaceKind, ThreadId, ThreadTarget, TimestampMs, UpstreamState,
     WritePolicy,
 };
@@ -610,6 +610,75 @@ fn strip_realm_principal(realm: &str, handle: &str) -> Option<PrincipalId> {
         return Some(PrincipalId::from(handle));
     }
     None
+}
+
+fn principal_kind_from_account(raw: &str) -> PrincipalKind {
+    match raw {
+        "bot" | "app_bot" => PrincipalKind::Bot,
+        "external_guest" => PrincipalKind::ExternalGuest,
+        "system" => PrincipalKind::System,
+        _ => PrincipalKind::Human,
+    }
+}
+
+/// Resolves a peer mention target into a [`PrincipalRef`] whose `display_name` is either a real
+/// human-readable name or `None` (never an empty string or raw `realm:id:...` handle).
+fn resolve_mention_principal(
+    store: &steve_store::Store,
+    ws: &str,
+    realm: &str,
+    raw_handle: &str,
+    id: PrincipalId,
+) -> PrincipalRef {
+    let qualified = format!("{realm}:id:{}", id.as_str());
+    let clean_name = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()
+            && trimmed != raw_handle
+            && trimmed != id.as_str()
+            && trimmed != qualified)
+            .then(|| trimmed.to_owned())
+    };
+    let mut kind = PrincipalKind::Human;
+    let mut resolved_name = None;
+
+    if let Ok(Some((acc_kind, name))) = store.read(|r| -> steve_store::Result<_> {
+        let acc_id = match steve_store::accounts::by_any_handle(r, ws, raw_handle)? {
+            Some(found) => Some(found),
+            None if raw_handle != qualified => {
+                steve_store::accounts::by_any_handle(r, ws, &qualified)?
+            }
+            None => None,
+        };
+        let Some(acc_id) = acc_id else {
+            return Ok(None);
+        };
+        let Some(acc) = steve_store::Accounts(r).get(&acc_id)? else {
+            return Ok(None);
+        };
+        let name = clean_name(&acc.display_name)
+            .or_else(|| clean_name(&acc.handle_display))
+            .or_else(|| {
+                steve_store::parties::names(r, &[acc.party_id.as_str()])
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next().and_then(|(_, n)| clean_name(&n)))
+            });
+        Ok(Some((acc.kind, name)))
+    }) {
+        kind = principal_kind_from_account(&acc_kind);
+        resolved_name = name;
+    }
+
+    PrincipalRef {
+        id,
+        kind,
+        display_name: resolved_name,
+        name_source: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        is_external: false,
+        cross_app_keys: Vec::new(),
+    }
 }
 
 /// Whether `hello` advertises IM messaging (not solely non-IM connector profiles).
@@ -1381,29 +1450,56 @@ impl ExtWs {
             }
         };
 
-        let mentions: Vec<PrincipalRef> = content
-            .at
-            .iter()
-            .filter_map(|h| strip_realm_principal(&realm, h))
-            .map(|id| PrincipalRef::human(id, ""))
-            .collect();
+        let store = &cx.connections().modules().store;
+        let hub_space = store
+            .read(|r| crate::spaces::find_as(r, cx.ws(), cx.id(), space_id.as_str(), None))
+            .ok()
+            .flatten();
+        let resolved_space_kind = hub_space.as_ref().map_or(V2SpaceKind::Group, |s| {
+            crate::conversations::v2_space_kind(&s.kind)
+        });
 
-        let body = if mentions.is_empty() {
+        let mut resolved_mentions: Vec<PrincipalRef> = Vec::with_capacity(content.at.len());
+        if !matches!(
+            resolved_space_kind,
+            V2SpaceKind::Direct | V2SpaceKind::SelfNote
+        ) {
+            for raw_handle in &content.at {
+                let Some(id) = strip_realm_principal(&realm, raw_handle) else {
+                    continue;
+                };
+                if id == hello.self_principal.id || resolved_mentions.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                resolved_mentions.push(resolve_mention_principal(
+                    store,
+                    cx.ws(),
+                    &realm,
+                    raw_handle,
+                    id,
+                ));
+            }
+        }
+        let mut mention_iter = resolved_mentions.into_iter();
+        let requester = mention_iter.next();
+        let extra_mentions: Vec<PrincipalRef> = mention_iter.collect();
+
+        let body = if extra_mentions.is_empty() {
             OutboundBody::Markdown(content.text.clone())
         } else {
-            let mut prefix: Vec<InlineNode> = Vec::with_capacity(mentions.len() * 2);
-            for p in mentions {
-                prefix.push(InlineNode::Mention {
-                    target: MentionTarget::User {
-                        principal: p,
-                        is_self: false,
-                    },
-                });
+            let mut prefix: Vec<InlineNode> = Vec::with_capacity(extra_mentions.len() * 2);
+            for p in extra_mentions {
+                prefix.push(InlineNode::mention_user(p, false));
                 prefix.push(InlineNode::Text {
                     text: " ".to_owned(),
                 });
             }
             let mut blocks = outbound_v2::parse_markdown_blocks(&content.text);
+            if blocks.is_empty() && !content.text.trim().is_empty() {
+                blocks.push(ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::text(content.text.trim())],
+                });
+            }
             match blocks.first_mut() {
                 Some(ContentBlock::Paragraph { inlines }) => {
                     prefix.append(inlines);
@@ -1415,15 +1511,6 @@ impl ExtWs {
             }
             OutboundBody::Blocks(blocks)
         };
-
-        let store = &cx.connections().modules().store;
-        let hub_space = store
-            .read(|r| crate::spaces::find_as(r, cx.ws(), cx.id(), space_id.as_str(), None))
-            .ok()
-            .flatten();
-        let resolved_space_kind = hub_space.as_ref().map_or(V2SpaceKind::Group, |s| {
-            crate::conversations::v2_space_kind(&s.kind)
-        });
 
         if let Some(space) = hub_space.as_ref() {
             let requirement = match self.identity {
@@ -1453,7 +1540,7 @@ impl ExtWs {
             reply_to,
             broadcast_to_space: false,
             body,
-            requester: None,
+            requester,
             attribution: OutboundAttribution::default(),
             idempotency_key: wire::idempotency_key(&key.0),
             silent: false,

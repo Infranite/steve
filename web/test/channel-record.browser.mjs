@@ -95,7 +95,35 @@ try {
       if (p === "/api/conversations/chan:sp_long/messages") return route.fulfill({ json: { conversation: longBadge, messages: [] } })
       if (p === "/api/conversations/chan:sp_long/record") return route.fulfill({ json: { records: longRecords, has_more: false, next: null } })
       if (p === "/api/conversations/chan:sp_off/messages") return route.fulfill({ json: { conversation: offBadge, messages: [] } })
-      if (p === "/api/conversations/chan:sp_off/record") return route.fulfill({ json: { records: [chan("cm_off1", now - min, "in", "李雷", "断开前留存的消息", { space_id: "sp_off" })], has_more: false, next: null } })
+      if (p === "/api/conversations/chan:sp_off/record") {
+        return route.fulfill({
+          json: {
+            records: [
+              chan("cm_off_sys", now - 2 * min, "in", "系统消息", "[system] Feishu system message", {
+                space_id: "sp_off",
+                kind: "message",
+                content_v2: {
+                  blocks: [
+                    {
+                      type: "unsupported",
+                      unsupported: {
+                        platform_type: "system",
+                        category: "system",
+                        summary: "Feishu system message",
+                      },
+                    },
+                  ],
+                  plain_fallback: "[system] Feishu system message",
+                  provenance: { fidelity: { kind: "summary_only" } },
+                },
+              }),
+              chan("cm_off1", now - min, "in", "李雷", "断开前留存的消息", { space_id: "sp_off" }),
+            ],
+            has_more: false,
+            next: null,
+          },
+        })
+      }
       if (p.endsWith("/read") && req.method() === "POST") { reads.push(req.postDataJSON().at); return route.fulfill({ json: { ok: true } }) }
       if (p === "/api/conversations") {
         const conn = u.searchParams.get("connection") ?? ""
@@ -238,6 +266,12 @@ try {
       await page.locator('[data-conversation-row="chan:sp_off"] button').first().click()
       await page.waitForFunction(() => location.hash === "#/c/chan:sp_off")
       await page.locator('[data-msg="cm_off1"]').waitFor()
+      const offSys = page.locator('[data-msg="cm_off_sys"][data-im-system-notice]')
+      await offSys.waitFor()
+      assert.equal(await page.locator('[data-msg="cm_off_sys"] [data-im-sender]').count(), 0)
+      assert.match(await offSys.innerText(), /系统消息/)
+      assert.doesNotMatch(await offSys.innerText(), /Feishu system message/)
+      assert.match(await page.locator('[data-msg="cm_off1"] [data-im-sender]').innerText(), /李雷/)
       assert.equal(await tabs.locator('[data-channel="all"]').getAttribute("aria-current"), "page")
       // #6: expanding a folded long message at the bottom keeps the bubble top in view instead of scrolling to the end
       await page.evaluate(() => { location.hash = "#/c/chan:sp_long" })

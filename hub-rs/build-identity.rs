@@ -1,3 +1,24 @@
+const MAX_BUILD_CHANNEL_LEN: usize = 32;
+
+pub fn build_channel_env_directive(raw: Option<&str>) -> String {
+    let channel = raw.map(str::trim).filter(|c| !c.is_empty());
+    if let Some(channel) = channel {
+        assert!(
+            channel.len() <= MAX_BUILD_CHANNEL_LEN
+                && channel.as_bytes()[0].is_ascii_lowercase()
+                && !channel.ends_with('-')
+                && channel
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+            "build channel must be a lowercase ASCII slug (a-z, 0-9, '-', max {MAX_BUILD_CHANNEL_LEN} chars)"
+        );
+    }
+    format!(
+        "cargo:rustc-env=STEVE_BUILD_CHANNEL={}",
+        channel.unwrap_or("")
+    )
+}
+
 pub fn main() {
     println!("cargo:rerun-if-changed=../../build-identity.rs");
     println!(
@@ -27,4 +48,10 @@ pub fn main() {
         }
         _ => panic!("set both STEVE_RELEASE_VERSION and STEVE_RELEASE_COMMIT"),
     }
+    println!("cargo:rerun-if-env-changed=STEVE_BUILD_CHANNEL");
+    // Always emit the env directive (even empty) so rustc does not inherit whitespace from the parent env.
+    println!(
+        "{}",
+        build_channel_env_directive(std::env::var("STEVE_BUILD_CHANNEL").ok().as_deref())
+    );
 }

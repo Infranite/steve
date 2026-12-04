@@ -85,9 +85,9 @@ pub use projects::{
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
-    ById, CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, CloseKind,
-    ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, FoldReason, ItemOutcome,
-    ItemParent, ItemPhase, ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op,
+    ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureTarget, CiSuggestedAction,
+    CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, FoldReason,
+    ItemOutcome, ItemParent, ItemPhase, ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op,
     OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, Said,
     SessionLiveVitals, SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind,
     WfBudgetScope,

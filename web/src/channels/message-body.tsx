@@ -10,6 +10,7 @@ import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import type { ChanMessage, ChanReaction } from "@/api/channels"
 import type { AttachmentRef } from "@/gen/channel-v2/AttachmentRef"
 import { useT } from "@/i18n"
+import { isSystemNoticeRecord, unsupportedCategoryLabel } from "@/thread/channel-record"
 
 const CardMarkdown = lazy(() => import("@/channels/card-markdown"))
 import type { CardAttachment, CardBlock } from "@/api/channel-content"
@@ -198,7 +199,16 @@ export function ChannelMessageBody({ message: m, provider }: {
   if (m.purged || m.text === null) return <p className="type-body text-muted-foreground" data-message-purged>{t("channels:body.purged")}</p>
   if (m.status === "recalled" || m.deleted_at != null) return <p className="type-body text-muted-foreground" data-message-recalled>{t("channels:body.recalled")}</p>
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.sourceApp")
-  if (m.kind === "system_notice") {
+  if (isSystemNoticeRecord(m)) {
+    const single = hasV2Blocks && m.content_v2!.blocks.length === 1 ? m.content_v2!.blocks[0] : null
+    if (single?.type === "unsupported") {
+      const label = single.unsupported.title?.trim() || unsupportedCategoryLabel(single.unsupported.category)
+      const href = single.unsupported.native_url ? cardLink(single.unsupported.native_url) : null
+      return <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 type-footnote text-muted-foreground" data-message-system-notice>
+        <span className="whitespace-pre-wrap break-words">{label}</span>
+        {href && <a href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="inline-flex items-center gap-1 text-blue hover:underline">{t("channels:card.openLink")}<ExternalLinkIcon className="size-3 shrink-0" /></a>}
+      </div>
+    }
     return <div className="flex min-w-0 flex-col gap-1 type-footnote text-muted-foreground [&_p]:!text-[inherit] [&_p]:!leading-[inherit] [&_p]:!font-[inherit]" data-message-system-notice>
       {hasV2Blocks ? <ContentBlocks content={m.content_v2!} app={app} /> : <span className="whitespace-pre-wrap break-words">{m.text}</span>}
     </div>

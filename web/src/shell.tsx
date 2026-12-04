@@ -21,7 +21,7 @@ import { useMinute, useTodos } from "@/todos/data"
 import { dueCount } from "@/todos/model"
 import { useNextMeetingAt } from "@/calendar/data"
 import { getTheme, go, openSheet, setTheme, useScrollMore, type ThemePref } from "@/ui"
-import { shortVersion } from "@/updates"
+import { formatSidebarVersionLines, PRE_ONLINE_CHANNEL } from "@/updates"
 import { WorkspaceSwitcher } from "@/workspace-switcher"
 import { ProfileMenu, type ProfileMenuItem } from "@/components/affect/profile-menu-clean"
 import { Kbd } from "@/components/ui/kbd"
@@ -124,6 +124,20 @@ export function Sidebar({ route: full }: { route: string }) {
   useShellSelector(() => st.workspaces)
   useShellSelector(() => st.version)
   useShellSelector(() => st.webVersion)
+  useShellSelector(() => st.buildChannel)
+  useShellSelector(() => st.buildCommit)
+  const sidebarVersions = formatSidebarVersionLines(
+    LOADED_WEB_VERSION,
+    st.version,
+    { channel: st.buildChannel, commit: st.buildCommit },
+    {
+      combined: (web, hub) => t("core:sidebar.versions", { web, hub }),
+      frontend: (web) => t("core:sidebar.versionFrontend", { web }),
+      backend: (hub) => t("core:sidebar.versionBackend", { hub }),
+      unknown: t("core:sidebar.versionUnknown"),
+      fetching: t("pages:version.fetching"),
+    },
+  )
   const n = useDecisionBadgeCount(), now = useMinute(), todos = useTodos().todos, next = useNextMeetingAt(now)
   const meOn = route === "contacts" && location.hash.startsWith("#/contacts/me")
   /* what is in progress is the running-status pill's, under the header; the inbox keeps its count of open cards, in
@@ -188,7 +202,11 @@ export function Sidebar({ route: full }: { route: string }) {
           <ThemeCycle className="group-data-[collapsible=icon]:hidden" />
         </SidebarMenu>
         {/* ST-21: this page's frontend and the Hub's backend; the full numbers are in 设置 · 关于 */}
-        <a href="#/settings/about" title={t("core:sidebar.versions", { web: LOADED_WEB_VERSION, hub: st.version || t("pages:version.fetching") })} className="block truncate rounded-lg px-1.5 py-0.5 type-footnote tabular-nums text-muted-foreground hover:bg-sidebar-accent hover:text-foreground group-data-[collapsible=icon]:hidden" data-sidebar-versions>{t("core:sidebar.versions", { web: shortVersion(LOADED_WEB_VERSION), hub: st.version ? shortVersion(st.version) : t("core:sidebar.versionUnknown") })}</a>
+        <a href="#/settings/about" title={sidebarVersions.title} className={cn("block rounded-lg px-1.5 py-0.5 type-footnote tabular-nums text-muted-foreground hover:bg-sidebar-accent hover:text-foreground group-data-[collapsible=icon]:hidden", sidebarVersions.stacked ? "leading-snug" : "truncate")} data-sidebar-versions data-build-channel={sidebarVersions.stacked ? PRE_ONLINE_CHANNEL : undefined}>
+          {sidebarVersions.stacked
+            ? <><span className="block truncate">{sidebarVersions.frontend}</span><span className="block break-words">{sidebarVersions.backend}</span></>
+            : sidebarVersions.text}
+        </a>
         <HubUpdateNotice />
         {!!st.webVersion && st.webVersion !== LOADED_WEB_VERSION && <a href="#/settings/about" className="block rounded-lg px-1.5 py-1 type-footnote font-medium steve-link hover:bg-sidebar-accent group-data-[collapsible=icon]:hidden" data-sidebar-web-update>{t("core:sidebar.webUpdate")}</a>}
       </SidebarFooter>

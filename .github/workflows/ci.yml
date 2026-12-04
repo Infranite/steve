@@ -1038,7 +1038,8 @@ jobs:
         id: build
         shell: bash
         run: |
-          STEVE_RELEASE_VERSION="$RELEASE_CHECK_VERSION" STEVE_RELEASE_COMMIT="$GITHUB_SHA" \
+          env -u STEVE_BUILD_CHANNEL \
+            STEVE_RELEASE_VERSION="$RELEASE_CHECK_VERSION" STEVE_RELEASE_COMMIT="$GITHUB_SHA" \
             cargo build --locked --manifest-path hub-rs/Cargo.toml \
               -p steve-install -p steve-hub -p steve-node-cli -p steve-keyhelper
       - name: Restore cached restic archives

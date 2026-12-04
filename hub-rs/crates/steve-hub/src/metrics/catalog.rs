@@ -780,6 +780,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing).",
     ),
     MetricSpec::counter(
+        "steve_github_ci_owner_notice_total",
+        Count,
+        "GitHub owned-PR CI-failure chat notice decisions posted to the Steve thread. Labels: outcome (posted, suppressed_assigned, suppressed_draft, suppressed_duplicate).",
+    ),
+    MetricSpec::counter(
         "steve_github_delivery_outcome_total",
         Count,
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed).",
@@ -798,6 +803,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_github_webhook_total",
         Count,
         "Incoming GitHub webhook requests at the HTTP boundary. Labels: kind (app, connection), outcome (accepted, duplicate, unauthorized, bad_request, payload_too_large, rate_limited, unavailable, error).",
+    ),
+    MetricSpec::counter(
+        "steve_github_workflow_yaml_fetch_total",
+        Count,
+        "GitHub Actions workflow YAML fetches via the Contents API used for structured DAG and timeout triage. Labels: outcome (ok, not_found, invalid_path, too_large, decode_error, error).",
     ),
     MetricSpec::counter(
         "steve_handoff_outcomes_total",

@@ -82,6 +82,38 @@ try {
     assert.equal(await v.getAttribute("title"), "客户端 20261105-120301-4d419d6a · 服务端 正在获取…")
     await page.close()
   }
+  {
+    const commit = "afdc761960000000000000000000000000000000"
+    // release build with commit but no build channel renders unchanged
+    const { page: zhRel, v: vZhRel } = await open({ locale: "zh-CN", colorScheme: "light" }, `?hub=0.24.2&commit=${commit}`)
+    assert.equal((await vZhRel.innerText()).trim(), "客户端 4d419d6a · 服务端 0.24.2")
+    assert.equal(await vZhRel.getAttribute("data-build-channel"), null)
+    await zhRel.close()
+
+    const { page: enRel, v: vEnRel } = await open({ locale: "en", colorScheme: "light" }, `?hub=0.24.2&commit=${commit}`)
+    await enRel.waitForFunction(() => document.documentElement.lang === "en")
+    assert.equal((await vEnRel.innerText()).trim(), "Frontend 4d419d6a · Backend 0.24.2")
+    assert.equal(await vEnRel.getAttribute("data-build-channel"), null)
+    await enRel.close()
+
+    // pre-online build renders stacked so (pre-online @ <sha>) stays completely visible in the 16rem sidebar
+    const { page: zhPre, v: vZhPre } = await open({ locale: "zh-CN", colorScheme: "light" }, `?hub=0.24.2&channel=pre-online&commit=${commit}`)
+    assert.equal(await vZhPre.getAttribute("data-build-channel"), "pre-online")
+    assert.deepEqual((await vZhPre.innerText()).trim().split("\n").map((s) => s.trim()), ["客户端 4d419d6a", "服务端 0.24.2 (pre-online @ afdc7619)"])
+    assert.equal(await vZhPre.getAttribute("title"), `客户端 20261105-120301-4d419d6a · 服务端 0.24.2 (pre-online @ ${commit})`)
+    const overflowZh = await vZhPre.evaluate((el) => el.scrollWidth > el.clientWidth + 1)
+    assert.equal(overflowZh, false, "stacked zh-CN pre-online label fits within sidebar width")
+    await zhPre.close()
+
+    const { page: enPre, v: vEnPre } = await open({ locale: "en", colorScheme: "light" }, `?hub=0.24.2&channel=pre-online&commit=${commit}`)
+    await enPre.waitForFunction(() => document.documentElement.lang === "en")
+    assert.equal(await vEnPre.getAttribute("data-build-channel"), "pre-online")
+    assert.deepEqual((await vEnPre.innerText()).trim().split("\n").map((s) => s.trim()), ["Frontend 4d419d6a", "Backend 0.24.2 (pre-online @ afdc7619)"])
+    assert.equal(await vEnPre.getAttribute("title"), `Frontend 20261105-120301-4d419d6a · Backend 0.24.2 (pre-online @ ${commit})`)
+    const overflowEn = await vEnPre.evaluate((el) => el.scrollWidth > el.clientWidth + 1)
+    assert.equal(overflowEn, false, "stacked en pre-online label fits within sidebar width")
+    await enPre.close()
+  }
   for (const height of [700, 900]) {
     // a short window: the groups scroll between header and footer, and every entry can be brought into view above the footer
     const { page } = await open({ locale: "zh-CN", viewport: { width: 1066, height } })

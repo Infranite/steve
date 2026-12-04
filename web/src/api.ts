@@ -228,7 +228,7 @@ export type LocalSession = { key: string; harness: string; title: string; cwd: s
 export type StateUpdate = { version: string; owner: boolean }
 export type Shell = {
   modules: OptionalModules
-  version: string; web_version: string; /** the user is the instance's owner */ owner?: boolean; update?: StateUpdate | null
+  version: string; web_version: string; build_commit?: string | null; build_channel?: string | null; /** the user is the instance's owner */ owner?: boolean; update?: StateUpdate | null
   me?: MemberIdentity | null; members?: MemberIdentity[]; timezone?: UserTimezone
   workspace: RWorkspace; workspaces: RWorkspace[]; bots: RBot[]; allBots: { id: string; name: string; owner?: string | null; workspaces: string[] }[]
   projects: RProject[]; tags: RTag[]; settings: Record<string, string>
@@ -431,7 +431,7 @@ export const api = {
   notifications: () => get<RNotice[]>("/notifications"),
   runtimes: (fresh = false) => get<RRuntime[]>(`/runtimes${qs({ fresh: fresh ? 1 : undefined })}`),
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
-  me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string }>("/me"),
+  me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string; build_commit?: string | null; build_channel?: string | null }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
   say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
   stop: () => post("/thread/stop"),

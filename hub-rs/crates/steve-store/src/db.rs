@@ -350,6 +350,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/167.sql"),
     // 168: partial covering indexes for conversation list replied filter and unseen counts (#994).
     include_str!("../migrations/168.sql"),
+    // 169: rewrite retired `ci_failure_proposal` category `"timeout"` to `"infrastructure"`.
+    include_str!("../migrations/169.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

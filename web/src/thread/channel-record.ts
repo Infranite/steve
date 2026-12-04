@@ -2,6 +2,7 @@
  * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
  * is tested without a page. */
 import type { ConvRecord, ConvRow, Handling, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
+import type { UnsupportedCategory } from "../gen/channel-v2/UnsupportedCategory.ts"
 import { t as tr } from "../i18n/index.ts"
 
 /** what the read marker needs of a conversation message */
@@ -181,6 +182,23 @@ export function imMine(r: Pick<ConvRecord, "direction" | "on_behalf" | "sender">
 const gone = (r: ConvRecord) => !!r.purged || (r.text === null && !r.attachments?.length && !r.content_v2?.blocks?.length)
 const senderKey = (r: ConvRecord, mine: boolean) => mine ? "me" : r.sender.party_id || (r.direction === "out" ? "out:" + (r.persona_id ?? r.sender.name) : "name:" + r.sender.name)
 
+/** True when a channel record renders as a centered system notice without a sender header:
+ *  native `kind === "system_notice"` rows, plus legacy `kind === "message"` rows whose sole
+ *  content is an untitled `UnsupportedCategory::System` block (no text matching). */
+export function isSystemNoticeRecord(r: {
+  kind?: string | null
+  content_v2?: ConvRecord["content_v2"]
+  attachments?: readonly unknown[] | null
+}): boolean {
+  if (r.kind === "system_notice") return true
+  if (r.kind && r.kind !== "message") return false
+  if (r.attachments?.length) return false
+  const blocks = r.content_v2?.blocks
+  if (!blocks || blocks.length !== 1) return false
+  const only = blocks[0]
+  return only.type === "unsupported" && only.unsupported.category === "system" && !only.unsupported.title?.trim()
+}
+
 /** the record (oldest first) as the IM reads: `me` is your party id */
 export function imTimeline(records: readonly ConvRecord[], me: string | null | undefined): ImItem[] {
   const out: ImItem[] = []
@@ -194,7 +212,7 @@ export function imTimeline(records: readonly ConvRecord[], me: string | null | u
       prev = null
       continue
     }
-    if (r.kind === "system_notice") {
+    if (isSystemNoticeRecord(r)) {
       out.push({ k: "system", r })
       prev = null
       continue
@@ -222,15 +240,43 @@ export function canStopHandling(h?: Pick<Handling, "state" | "out_status" | "mai
   return h?.state === "working" && h.out_status !== "pending" && !h.main_turn
 }
 
+/** Localized label for a structured unsupported block category (never uses English fallback prose). */
+export function unsupportedCategoryLabel(category: UnsupportedCategory | string): string {
+  switch (category) {
+    case "system":
+      return tr("channels:body.unsupportedCategory.system")
+    case "card":
+      return tr("channels:body.unsupportedCategory.card")
+    case "app_object":
+      return tr("channels:body.unsupportedCategory.app_object")
+    case "media":
+      return tr("channels:body.unsupportedCategory.media")
+    case "financial":
+      return tr("channels:body.unsupportedCategory.financial")
+    default:
+      return tr("channels:body.unsupportedCategory.other")
+  }
+}
+
 /** Sidebar preview line for one conversation row: attributes the latest visible message to `me`,
  *  `steve` (or its speaking persona), or another sender's display name without repeating the
  *  counterpart's name in a 1:1 DM or prefixing an empty preview. */
 export function conversationPreview(
-  r: Pick<ConvRow, "dm" | "name" | "last_text" | "last_author" | "last_sender_name">,
+  r: Pick<ConvRow, "dm" | "name" | "last_text" | "last_preview" | "last_author" | "last_sender_name">,
   steveName?: string,
 ): { sender: string | null; text: string } {
-  const text = r.last_text.trim()
-  if (!text) return { sender: null, text: tr("thread:conv.noPreview") }
+  let text = r.last_text.trim()
+  if (r.last_preview?.kind === "system_notice") {
+    return { sender: null, text: r.last_preview.text?.trim() || unsupportedCategoryLabel("system") }
+  }
+  if (r.last_preview?.kind === "unsupported") {
+    text = r.last_preview.title?.trim() || unsupportedCategoryLabel(r.last_preview.category)
+    if (r.last_preview.category === "system") {
+      return { sender: null, text }
+    }
+  } else if (!text) {
+    return { sender: null, text: tr("thread:conv.noPreview") }
+  }
   if (r.last_author === "me") {
     return { sender: tr("thread:conv.lastAuthorMe"), text }
   }

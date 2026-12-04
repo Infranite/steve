@@ -1784,7 +1784,11 @@ async fn a_handoff_can_be_answered_verbatim() {
 
 /// Records what would have been sent and recalled as you, without a network.
 #[derive(Default)]
-struct AsUser(Mutex<Vec<UserCall>>, Mutex<Vec<MessageRef>>);
+struct AsUser(
+    Mutex<Vec<UserCall>>,
+    Mutex<Vec<MessageRef>>,
+    Mutex<Vec<Vec<String>>>,
+);
 
 /// `(chat or message, text, uuid, in_thread)`.
 type UserCall = (String, String, Option<String>, bool);
@@ -1826,6 +1830,7 @@ impl ActAsUser for AsUser {
         };
         assert_eq!(content.uuid.as_deref(), Some(key.0.as_str()));
         calls.push((at, content.text.clone(), Some(key.0.clone()), in_thread));
+        self.2.lock().unwrap().push(content.at.clone());
         Ok(Sent::id(id).created(1_700_000_000_000))
     }
 
@@ -6771,4 +6776,199 @@ async fn queue_query_failure_reaches_the_due_loop() {
 
 fn set_message_state(h: &H, id: &str, status: &str, sent: Option<i64>, created: Option<i64>) {
     seed::messages::set_fixture_message_state(h.env.store(), id, status, sent, created).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_own_group_replies_mention_peer_and_omit_self_and_dm() {
+    let u = Arc::new(AsUser::default());
+    let h = setup_with(Some(u.clone())).await;
+    checks_pass(&h);
+    let me = h.me.clone();
+
+    // 1) Mode::Own group approved reply to peer keeps `content.at = ["ulilei"]`.
+    h.env.gateway.script(H_SAFETY, REPLY);
+    let r = push(
+        &h,
+        &me,
+        msg("C_DEV", "at-peer-1", "ulilei", "@你 看下日志", true),
+    )
+    .await
+    .response
+    .unwrap();
+    decide(&h, &r.decision_id.unwrap(), "yes", "正在排查").unwrap();
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.ch).await, 1);
+    assert_eq!(u.2.lock().unwrap().len(), 1);
+    assert_eq!(u.0.lock().unwrap().last().unwrap().0, "at-peer-1");
+    assert_eq!(
+        u.2.lock().unwrap().last(),
+        Some(&vec!["ulilei".to_string()]),
+        "Mode::Own group reply must populate content.at with peer handle"
+    );
+
+    // 2) Mode::Own group `/a` quoted trigger reply to owner self (`"upx"`) omits `@`-mention.
+    push(
+        &h,
+        &me,
+        msg("C_OPS", "at-warm-ops", "ulilei", "大家好", false),
+    )
+    .await;
+    triggers(
+        &h,
+        json!({"on": true, "words": ["/a"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true}),
+    );
+    h.env.gateway.script(H_SAFETY, REPLY);
+    let r = push(
+        &h,
+        &me,
+        msg("C_OPS", "at-self-1", "upx", "/a 查一下文档", false),
+    )
+    .await
+    .response
+    .unwrap();
+    assert!(matches!(r.by, By::Trigger { .. }), "{r:?}");
+    assert_eq!(u.2.lock().unwrap().len(), 2);
+    assert_eq!(u.0.lock().unwrap().last().unwrap().0, "at-self-1");
+    assert!(
+        u.2.lock().unwrap().last().unwrap().is_empty(),
+        "Mode::Own `/a` quoted reply to owner self must omit content.at: {:?}",
+        u.2.lock().unwrap().last()
+    );
+
+    // 3) Mode::Own group `/a` trigger reply with `reply: "message"` to owner self (`"upx"`) omits `@`-mention.
+    triggers(
+        &h,
+        json!({"on": true, "words": ["/a"], "where": ["*"], "who": ["me"], "reply": "message", "mark": true}),
+    );
+    h.env.gateway.script(H_SAFETY, REPLY);
+    let r = push(
+        &h,
+        &me,
+        msg("C_OPS", "at-self-msg", "upx", "/a 只发消息", false),
+    )
+    .await
+    .response
+    .unwrap();
+    assert!(matches!(r.by, By::Trigger { .. }), "{r:?}");
+    assert_eq!(u.2.lock().unwrap().len(), 3);
+    assert_eq!(u.0.lock().unwrap().last().unwrap().0, "C_OPS");
+    assert!(
+        u.2.lock().unwrap().last().unwrap().is_empty(),
+        "Mode::Own ReplyStyle::Message reply to owner self must omit content.at: {:?}",
+        u.2.lock().unwrap().last()
+    );
+
+    // 3b) Mode::Own group `/a` trigger reply with `reply: "message"` (no provider `reply_to`, only `chan_reply_sources`)
+    //     to a peer (`"ulilei"`) must still resolve peer handle via `chan_reply_sources` + same-space source message.
+    triggers(
+        &h,
+        json!({"on": true, "words": ["/a"], "where": ["*"], "who": ["*"], "reply": "message", "mark": true}),
+    );
+    h.env.gateway.script(
+        "你是一道隐私关卡",
+        r#"{"verdict": "safe", "why": "正常询问"}"#,
+    );
+    h.env.gateway.script(H_SAFETY, REPLY);
+    let r = push(
+        &h,
+        &me,
+        msg("C_OPS", "at-peer-msg", "ulilei", "/a 帮看下状态", false),
+    )
+    .await
+    .response
+    .unwrap();
+    assert!(matches!(r.by, By::Trigger { .. }), "{r:?}");
+    assert_eq!(u.2.lock().unwrap().len(), 4);
+    assert_eq!(u.0.lock().unwrap().last().unwrap().0, "C_OPS");
+    assert_eq!(
+        u.2.lock().unwrap().last(),
+        Some(&vec!["ulilei".to_string()]),
+        "ReplyStyle::Message trigger reply to peer without reply_to must resolve sender via chan_reply_sources"
+    );
+
+    // 4) Mode::Own DM omits `content.at`.
+    push(&h, &me, msg("D_LI", "at-dm-warm", "ulilei", "在吗", false)).await;
+    triggers(
+        &h,
+        json!({"on": true, "words": ["/a"], "where": ["*"], "who": ["*"], "reply": "message", "mark": true}),
+    );
+    h.env.gateway.script(
+        "你是一道隐私关卡",
+        r#"{"verdict": "safe", "why": "正常询问"}"#,
+    );
+    h.env.gateway.script(H_SAFETY, REPLY);
+    push(
+        &h,
+        &me,
+        msg("D_LI", "at-dm-1", "ulilei", "/a 帮我看下", false),
+    )
+    .await;
+    assert_eq!(u.2.lock().unwrap().len(), 5);
+    assert_eq!(u.0.lock().unwrap().last().unwrap().0, "D_LI");
+    assert!(
+        u.2.lock().unwrap().last().unwrap().is_empty(),
+        "DM reply must not populate content.at"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_bot_group_replies_mention_peer_and_suppress_self_sender() {
+    let h = setup().await;
+    checks_pass(&h);
+    h.env.gateway.script(H_SAFETY, REPLY);
+
+    // Bot reply to peer includes peer handle in `content.at`.
+    push(
+        &h,
+        &h.oncall.clone(),
+        msg("C_OPS", "bot-at-peer", "ulilei", "@小运 查一下", true),
+    )
+    .await;
+    {
+        let calls = h.fake.send_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let (target, content) = calls.last().expect("bot reply sent");
+        assert!(matches!(target, SendTarget::Reply { .. }), "{target:?}");
+        assert_eq!(content.at, vec!["ulilei".to_string()]);
+    }
+
+    // Bot reply targeting a message sent by its own account (`"upm"` on `h.pm`) suppresses self-mention.
+    let self_in = push(
+        &h,
+        &h.pm.clone(),
+        msg("C_REQ", "bot-self-src", "upm", "自发通知", false),
+    )
+    .await;
+    let d = h
+        .outbox
+        .submit(
+            &h.ch,
+            &caller(WS, ME),
+            steve_modules::outbound::DeliveryIntent {
+                key: "bot-self-at-check".into(),
+                identity: steve_modules::outbound::Identity::Bot,
+                content: steve_modules::outbound::Content {
+                    markdown: "已收到。".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(self_in.message_id),
+                space_id: None,
+                party_id: None,
+                reason: "progress".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.status, "sent");
+    {
+        let calls = h.fake.send_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let (_, content) = calls.last().expect("bot self reply sent");
+        assert!(
+            content.at.is_empty(),
+            "Mode::Bot reply to own account must keep content.at empty: {:?}",
+            content.at
+        );
+    }
 }
