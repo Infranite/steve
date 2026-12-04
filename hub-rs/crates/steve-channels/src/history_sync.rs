@@ -1832,6 +1832,8 @@ mod tests {
             fetched: 50,
             recovered: 50,
             duplicates: 0,
+            alias_resolved: 0,
+            dropped_unexpected_space: 0,
             error: None,
             error_code: None,
             space_id: None,
