@@ -626,18 +626,21 @@ fn total_chan_messages(store: &Store) -> i64 {
 const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const TEST_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+fn has_space_event(events: &[BusEvent], space_id: &str) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e,
+            BusEvent::Domain(steve_types::DomainEvent::Channels(
+                ChannelsEvent::Space { ws, id }
+            )) if ws.as_str() == WS && id.as_str() == space_id
+        )
+    })
+}
+
 async fn wait_for_space_event(env: &TestEnv, space_id: &str) {
     let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
     loop {
-        let evs = env.take_events();
-        if evs.iter().any(|e| {
-            matches!(
-                e,
-                BusEvent::Domain(steve_types::DomainEvent::Channels(
-                    ChannelsEvent::Space { ws, id }
-                )) if ws.as_str() == WS && id.as_str() == space_id
-            )
-        }) {
+        if has_space_event(&env.take_events(), space_id) {
             return;
         }
         assert!(
@@ -2890,6 +2893,7 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     // Open #1 (empty locally): allow debug-mode ingestion of 500 messages to settle within test
     // bounds; hits max_pages=10 (500 msgs), returns Truncated, records tail `[oldest_500_ms + 1, t0)`
     // without claiming `reconciled_at`.
+    let _ = h.env.take_events();
     let out_1 =
         h.ch.sync_space_if_stale_with_config(
             &viewer,
@@ -2954,7 +2958,10 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     ));
     drv.set_space_history(busy_ext, remote_msgs);
 
-    let _ = h.env.take_events();
+    assert!(
+        has_space_event(&h.env.take_events(), "spc_busy_trunc"),
+        "out_1 Synced must publish its ChannelsEvent::Space before returning"
+    );
     let out_2 = h.ch.sync_space_if_stale(&viewer, "spc_busy_trunc").await;
     assert_eq!(out_2, SpaceSyncOutcome::StartedInBackground);
     wait_for_space_event(&h.env, "spc_busy_trunc").await;
@@ -3099,8 +3106,10 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     let burst_cfg = SpaceHistorySyncConfig {
         page_limit: 20,
         max_pages: 3,
+        open_wait: TEST_WAIT_TIMEOUT,
         ..SpaceHistorySyncConfig::default()
     };
+    let _ = h.env.take_events();
     let b1 =
         h.ch.sync_space_if_stale_with_config(&viewer, "spc_burst_trunc", burst_cfg)
             .await;
@@ -3137,7 +3146,10 @@ async fn on_demand_truncated_busy_space_anchors_tail_without_claiming_gap_reconc
     ));
     drv.set_space_history(burst_ext, burst_msgs);
 
-    let _ = h.env.take_events();
+    assert!(
+        has_space_event(&h.env.take_events(), "spc_burst_trunc"),
+        "b1 Synced must publish its ChannelsEvent::Space before returning"
+    );
     let b2 =
         h.ch.sync_space_if_stale_with_config(&viewer, "spc_burst_trunc", burst_cfg)
             .await;

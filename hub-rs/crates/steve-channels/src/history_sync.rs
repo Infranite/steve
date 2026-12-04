@@ -1223,8 +1223,9 @@ pub async fn sync_space_if_stale_with_config(
                     "on-demand history sync completed"
                 );
 
-                let _ = tx.send(Some(res.clone()));
-
+                // Publish completion event and finalize `notify_bg` before waking `rx` so a
+                // foreground caller observing `Synced` / `Coalesced` cannot drain events and start
+                // a follow-up sync before this sync's `ChannelsEvent::Space` has been emitted.
                 if committed_done_ms.is_some() {
                     if res.recovered > 0 {
                         notify_bg.store(STATE_DONE_EMITTED, Ordering::Release);
@@ -1257,6 +1258,8 @@ pub async fn sync_space_if_stale_with_config(
                         notify_bg.store(STATE_DONE_EMITTED, Ordering::Release);
                     }
                 }
+
+                let _ = tx.send(Some(res.clone()));
             });
 
             if has_local_records {
