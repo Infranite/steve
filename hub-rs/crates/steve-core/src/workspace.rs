@@ -432,6 +432,20 @@ fn build_disk_inspect_request(
                 branch: String::new(),
             })
             .collect(),
+        skip_sizes: false,
+        skip_orphans: false,
+    }
+}
+
+fn build_scoped_inspect_request(
+    entries: Vec<steve_node_api::DiskInspectTarget>,
+) -> DiskInspectRequest {
+    DiskInspectRequest {
+        worktrees_root: String::new(),
+        entries,
+        scratch: vec![],
+        skip_sizes: true,
+        skip_orphans: true,
     }
 }
 
@@ -541,11 +555,7 @@ impl Core {
                 "core.workspace.node_unconnected_inspect"
             )));
         };
-        let req = DiskInspectRequest {
-            worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
-            entries,
-            scratch: vec![],
-        };
+        let req = build_scoped_inspect_request(entries);
         call_disk_inspect(port, req, self.housekeeping_inspect_timeout()).await
     }
 
@@ -560,11 +570,7 @@ impl Core {
                 "core.workspace.node_unconnected_inspect"
             )));
         };
-        let req = DiskInspectRequest {
-            worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
-            entries,
-            scratch: vec![],
-        };
+        let req = build_scoped_inspect_request(entries);
         let timeout = self.housekeeping_inspect_timeout();
         crate::node_git::block_on(call_disk_inspect(port, req, timeout))
             .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?

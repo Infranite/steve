@@ -5,7 +5,8 @@
 //! followed by background-safe deletion. The Hub supplies item state and disk thresholds; all
 //! filesystem inspection, process detection, and git worktree operations stay on the Node.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -32,8 +33,22 @@ const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long waiting for the common `.git` worktree flock may take.
 const WORKTREE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum cached entries in the `landed` memo table.
-const LANDED_MEMO_CAP: usize = 4096;
+/// Maximum cached entries kept in each disk inspect size cache.
+const INSPECT_SIZE_CACHE_CAP: usize = 2048;
+/// TTL for cached sizes of idle worktrees, disposable cache dirs, and orphan dirs (6 x 10 min ticks).
+const INSPECT_IDLE_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// TTL for cached sizes of active (`in_use`) worktrees and `.trash`.
+const INSPECT_ACTIVE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Record direct child stamps only for directories up to this width so large `node_modules` stay O(1).
+const INSPECT_STAMP_MAX_CHILDREN: usize = 32;
+/// Cap total extra child/metadata stamps verified per cached worktree entry.
+const INSPECT_STAMP_MAX_EXTRAS: usize = 128;
+/// Hard filesystem entry budget per `disk_inspect` call to avoid unbounded multi-minute walks.
+const INSPECT_MAX_ENTRIES_PER_CALL: u64 = 250_000;
+/// Hard wall-clock budget per `disk_inspect` call, kept well below Hub's 15 s inspect timeout.
+const INSPECT_MAX_WALL_TIME: Duration = Duration::from_secs(10);
+/// Entry interval between wall-clock deadline checks during directory walks.
+const BUDGET_CHECK_STRIDE: u64 = 256;
 
 /// Reason codes reported in [`DiskKept::reason`] (localized by the Hub/Core edge).
 pub const REASON_IN_USE: &str = "in_use";
@@ -53,30 +68,220 @@ fn cache_names() -> &'static [String] {
     })
 }
 
-fn is_disposable_dir(dir: &Path, workspace_root: &Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-        && (dir
-            .parent()
-            .is_some_and(|p| p == workspace_root.join(ITEM_BUILD_DIR))
-            || cache_names()
-                .iter()
-                .any(|n| dir.file_name().is_some_and(|name| name == n.as_str()))
-            || dir.join("CACHEDIR.TAG").is_file())
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WalkStats {
+    dirs: u64,
+    files: u64,
+    bytes: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    truncated: bool,
 }
 
-fn marked_caches(wt: &Path) -> Vec<PathBuf> {
+impl WalkStats {
+    fn visited(&self) -> u64 {
+        self.dirs.saturating_add(self.files)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalkBudget {
+    max_entries: u64,
+    deadline: Instant,
+}
+
+impl WalkBudget {
+    fn default_inspect() -> Self {
+        Self {
+            max_entries: INSPECT_MAX_ENTRIES_PER_CALL,
+            deadline: Instant::now() + INSPECT_MAX_WALL_TIME,
+        }
+    }
+
+    fn exhausted(&self, visited: u64) -> bool {
+        visited >= self.max_entries
+            || (visited.is_multiple_of(BUDGET_CHECK_STRIDE) && Instant::now() >= self.deadline)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirStamp {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    size: u64,
+    blocks: u64,
+}
+
+impl DirStamp {
+    fn from_meta(m: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime_sec: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+            size: m.size(),
+            blocks: m.blocks(),
+        }
+    }
+
+    fn of_path(p: &Path) -> Option<Self> {
+        fs::symlink_metadata(p).ok().map(|m| Self::from_meta(&m))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeStamp {
+    root: DirStamp,
+    children: Vec<(OsString, DirStamp)>,
+    extras: Vec<(PathBuf, Option<DirStamp>)>,
+}
+
+impl TreeStamp {
+    fn matches(&self, dir: &Path) -> bool {
+        if DirStamp::of_path(dir).as_ref() != Some(&self.root) {
+            return false;
+        }
+        for (name, expected) in &self.children {
+            if DirStamp::of_path(&dir.join(name)).as_ref() != Some(expected) {
+                return false;
+            }
+        }
+        for (path, expected) in &self.extras {
+            if &DirStamp::of_path(path) != expected {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DirSizeCacheEntry {
+    stamp: TreeStamp,
+    bytes: u64,
+    cached_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeSizeCacheEntry {
+    in_scratch: bool,
+    stamp: TreeStamp,
+    bytes: u64,
+    cache_bytes: u64,
+    caches: Vec<String>,
+    cached_at: Instant,
+}
+
+fn dir_size_cache() -> &'static Mutex<HashMap<PathBuf, DirSizeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, DirSizeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn worktree_size_cache() -> &'static Mutex<HashMap<PathBuf, WorktreeSizeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, WorktreeSizeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn insert_bounded_cache<V>(
+    map: &mut HashMap<PathBuf, V>,
+    cap: usize,
+    key: PathBuf,
+    value: V,
+    is_expired: impl Fn(&V) -> bool,
+    cached_at: impl Fn(&V) -> Instant,
+) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        map.retain(|_, v| !is_expired(v));
+        if map.len() >= cap
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| cached_at(v))
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, value);
+}
+
+fn invalidate_cache_for_path(path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let matches = |k: &PathBuf| k.starts_with(path) || path.starts_with(k);
+    dir_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| !matches(k));
+    worktree_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| !matches(k));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_inspect_cache() {
+    dir_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    worktree_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn git_index_path(wt: &Path) -> Option<PathBuf> {
+    let dot_git = wt.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git.join("index"));
+    }
+    if meta.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let line = content.lines().next()?.trim();
+        let rel = line.strip_prefix("gitdir:")?.trim();
+        let p = Path::new(rel);
+        let git_dir = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            wt.join(p)
+        };
+        return Some(git_dir.join("index"));
+    }
+    None
+}
+
+fn is_disposable_dir_with_build_dir(dir: &Path, build_dir: &Path) -> bool {
+    dir.parent().is_some_and(|p| p == build_dir)
+        || cache_names()
+            .iter()
+            .any(|n| dir.file_name().is_some_and(|name| name == n.as_str()))
+        || dir.join("CACHEDIR.TAG").is_file()
+}
+
+fn marked_caches_counted(wt: &Path, stats: &mut WalkStats) -> Vec<PathBuf> {
+    let build_dir = wt.join(ITEM_BUILD_DIR);
     let mut found = vec![];
     let mut todo = vec![(wt.to_path_buf(), 0)];
     while let Some((dir, depth)) = todo.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
+        stats.dirs += 1;
         for e in rd.flatten() {
             if !e.file_type().is_ok_and(|t| t.is_dir()) || e.file_name() == ".git" {
                 continue;
             }
             let p = e.path();
-            if is_disposable_dir(&p, wt) {
+            if is_disposable_dir_with_build_dir(&p, &build_dir) {
                 found.push(p);
             } else if depth + 1 < CACHE_DEPTH {
                 todo.push((p, depth + 1));
@@ -96,21 +301,27 @@ fn rebuildable(wt: &Path, dir: &Path) -> bool {
         && git_read(wt, &["ls-files", "--", &rel]).is_ok_and(|o| o.is_empty())
 }
 
-pub fn cache_dirs(wt: &Path) -> Vec<PathBuf> {
-    let mut found = marked_caches(wt);
+fn cache_dirs_counted(wt: &Path, stats: &mut WalkStats) -> Vec<PathBuf> {
+    let mut found = marked_caches_counted(wt, stats);
     found.retain(|p| rebuildable(wt, p));
     found
 }
 
+pub fn cache_dirs(wt: &Path) -> Vec<PathBuf> {
+    let mut stats = WalkStats::default();
+    cache_dirs_counted(wt, &mut stats)
+}
+
 pub fn scratch_cache_dirs(dir: &Path) -> Vec<PathBuf> {
-    marked_caches(dir)
+    let mut stats = WalkStats::default();
+    marked_caches_counted(dir, &mut stats)
 }
 
 pub fn space(dir: &Path) -> Option<(u64, u64)> {
     space::measure(dir).map(|s| (s.free, s.total))
 }
 
-fn dir_bytes(dir: &Path) -> u64 {
+fn dir_bytes_unbounded(dir: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let mut sum = fs::symlink_metadata(dir).map_or(0, |m| m.blocks() * 512);
     let mut todo = vec![dir.to_path_buf()];
@@ -129,6 +340,276 @@ fn dir_bytes(dir: &Path) -> u64 {
         }
     }
     sum
+}
+
+fn measure_dir_cached(
+    dir: &Path,
+    ttl: Duration,
+    budget: &WalkBudget,
+    stats: &mut WalkStats,
+) -> (u64, Option<TreeStamp>, bool) {
+    let now = Instant::now();
+    let stale_prev = {
+        let guard = dir_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(dir) {
+            if now.saturating_duration_since(entry.cached_at) < ttl && entry.stamp.matches(dir) {
+                stats.cache_hits += 1;
+                return (entry.bytes, Some(entry.stamp.clone()), true);
+            }
+            Some(entry.bytes)
+        } else {
+            None
+        }
+    };
+
+    stats.cache_misses += 1;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root_meta) = fs::symlink_metadata(dir) else {
+        return (0, None, true);
+    };
+    let root_stamp = DirStamp::from_meta(&root_meta);
+    let mut sum = root_meta.blocks() * 512;
+    let mut direct_children = Vec::new();
+    let mut too_many_children = false;
+    let mut todo = vec![(dir.to_path_buf(), true)];
+    let mut complete = true;
+
+    while let Some((d, is_root)) = todo.pop() {
+        if budget.exhausted(stats.visited()) {
+            complete = false;
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        stats.dirs += 1;
+        for e in rd.flatten() {
+            let Ok(m) = e.metadata() else {
+                continue;
+            };
+            sum += m.blocks() * 512;
+            let is_dir = m.is_dir();
+            if !is_dir {
+                stats.files += 1;
+            }
+            if is_root && !too_many_children {
+                if direct_children.len() < INSPECT_STAMP_MAX_CHILDREN {
+                    direct_children.push((e.file_name(), DirStamp::from_meta(&m)));
+                } else {
+                    too_many_children = true;
+                    direct_children.clear();
+                }
+            }
+            if is_dir {
+                todo.push((e.path(), false));
+            }
+            if budget.exhausted(stats.visited()) {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            break;
+        }
+    }
+
+    if !complete {
+        stats.truncated = true;
+        return (stale_prev.unwrap_or(sum), None, false);
+    }
+
+    let stamp = TreeStamp {
+        root: root_stamp,
+        children: direct_children,
+        extras: Vec::new(),
+    };
+    let finished_at = Instant::now();
+    let mut guard = dir_size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    insert_bounded_cache(
+        &mut guard,
+        INSPECT_SIZE_CACHE_CAP,
+        dir.to_path_buf(),
+        DirSizeCacheEntry {
+            stamp: stamp.clone(),
+            bytes: sum,
+            cached_at: finished_at,
+        },
+        |v| finished_at.saturating_duration_since(v.cached_at) >= INSPECT_IDLE_CACHE_TTL,
+        |v| v.cached_at,
+    );
+    (sum, Some(stamp), true)
+}
+
+fn measure_worktree_cached(
+    wt: &Path,
+    in_scratch: bool,
+    ttl: Duration,
+    budget: &WalkBudget,
+    stats: &mut WalkStats,
+) -> (u64, u64, Vec<String>) {
+    let now = Instant::now();
+    let stale_prev = {
+        let guard = worktree_size_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(wt) {
+            if entry.in_scratch == in_scratch
+                && now.saturating_duration_since(entry.cached_at) < ttl
+                && entry.stamp.matches(wt)
+            {
+                stats.cache_hits += 1;
+                return (entry.bytes, entry.cache_bytes, entry.caches.clone());
+            }
+            (entry.in_scratch == in_scratch).then(|| entry.clone())
+        } else {
+            None
+        }
+    };
+
+    stats.cache_misses += 1;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root_meta) = fs::symlink_metadata(wt) else {
+        return (0, 0, vec![]);
+    };
+    if budget.exhausted(stats.visited()) {
+        stats.truncated = true;
+        return stale_prev.map_or((0, 0, vec![]), |p| (p.bytes, p.cache_bytes, p.caches));
+    }
+
+    let caches = if in_scratch {
+        marked_caches_counted(wt, stats)
+    } else {
+        cache_dirs_counted(wt, stats)
+    };
+    let cache_set: HashSet<PathBuf> = caches.iter().cloned().collect();
+    let cache_names: Vec<String> = caches
+        .iter()
+        .filter_map(|c| c.strip_prefix(wt).ok())
+        .map(|c| c.to_string_lossy().to_string())
+        .collect();
+
+    let root_stamp = DirStamp::from_meta(&root_meta);
+    let mut non_cache_bytes = root_meta.blocks() * 512;
+    let mut direct_children = Vec::new();
+    let mut too_many_children = false;
+    let mut todo = vec![(wt.to_path_buf(), true)];
+    let mut non_cache_complete = true;
+
+    while let Some((d, is_root)) = todo.pop() {
+        if budget.exhausted(stats.visited()) {
+            non_cache_complete = false;
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        stats.dirs += 1;
+        for e in rd.flatten() {
+            let Ok(m) = e.metadata() else {
+                continue;
+            };
+            let is_dir = m.is_dir();
+            let path = e.path();
+            if is_root && !too_many_children {
+                if direct_children.len() < INSPECT_STAMP_MAX_CHILDREN {
+                    direct_children.push((e.file_name(), DirStamp::from_meta(&m)));
+                } else {
+                    too_many_children = true;
+                    direct_children.clear();
+                }
+            }
+            if is_dir && cache_set.contains(&path) {
+                continue;
+            }
+            non_cache_bytes += m.blocks() * 512;
+            if is_dir {
+                todo.push((path, false));
+            } else {
+                stats.files += 1;
+            }
+            if budget.exhausted(stats.visited()) {
+                non_cache_complete = false;
+                break;
+            }
+        }
+        if !non_cache_complete {
+            break;
+        }
+    }
+
+    let mut cache_bytes = 0u64;
+    let mut caches_complete = true;
+    let mut cache_stamps = Vec::new();
+    for c in &caches {
+        let (c_bytes, c_stamp_opt, c_complete) = measure_dir_cached(c, ttl, budget, stats);
+        cache_bytes = cache_bytes.saturating_add(c_bytes);
+        if !c_complete {
+            caches_complete = false;
+        }
+        if let Some(c_stamp) = c_stamp_opt {
+            cache_stamps.push((c.clone(), c_stamp));
+        }
+    }
+
+    if !non_cache_complete || !caches_complete {
+        stats.truncated = true;
+        if let Some(prev) = stale_prev.filter(|p| p.caches == cache_names) {
+            return (prev.bytes, prev.cache_bytes, prev.caches);
+        }
+        return (
+            non_cache_bytes.saturating_add(cache_bytes),
+            cache_bytes,
+            cache_names,
+        );
+    }
+
+    let total_bytes = non_cache_bytes.saturating_add(cache_bytes);
+    let mut extras = Vec::new();
+    if !in_scratch {
+        let gitignore = wt.join(".gitignore");
+        extras.push((gitignore.clone(), DirStamp::of_path(&gitignore)));
+        if let Some(idx) = git_index_path(wt) {
+            extras.push((idx.clone(), DirStamp::of_path(&idx)));
+        }
+    }
+    'outer: for (c_path, c_stamp) in cache_stamps {
+        if extras.len() >= INSPECT_STAMP_MAX_EXTRAS {
+            break;
+        }
+        extras.push((c_path.clone(), Some(c_stamp.root)));
+        for (child_name, child_stamp) in c_stamp.children {
+            if extras.len() >= INSPECT_STAMP_MAX_EXTRAS {
+                break 'outer;
+            }
+            extras.push((c_path.join(child_name), Some(child_stamp)));
+        }
+    }
+
+    let stamp = TreeStamp {
+        root: root_stamp,
+        children: direct_children,
+        extras,
+    };
+    let finished_at = Instant::now();
+    let mut guard = worktree_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    insert_bounded_cache(
+        &mut guard,
+        INSPECT_SIZE_CACHE_CAP,
+        wt.to_path_buf(),
+        WorktreeSizeCacheEntry {
+            in_scratch,
+            stamp,
+            bytes: total_bytes,
+            cache_bytes,
+            caches: cache_names.clone(),
+            cached_at: finished_at,
+        },
+        |v| finished_at.saturating_duration_since(v.cached_at) >= INSPECT_IDLE_CACHE_TTL,
+        |v| v.cached_at,
+    );
+    (total_bytes, cache_bytes, cache_names)
 }
 
 pub fn process_dirs() -> Option<Vec<PathBuf>> {
@@ -202,6 +683,12 @@ pub fn to_trash(trash: &Path, item: &str, wt: &Path, dirs: &[PathBuf]) -> Vec<St
     }
     if moved.is_empty() {
         let _ = fs::remove_dir(&folder);
+    } else {
+        invalidate_cache_for_path(wt);
+        invalidate_cache_for_path(trash);
+        for d in dirs {
+            invalidate_cache_for_path(d);
+        }
     }
     moved
 }
@@ -257,7 +744,7 @@ pub fn purge(trash: &Path) -> Vec<DiskFreed> {
                     c
                 })
                 .unwrap_or_default();
-            let bytes = dir_bytes(&folder);
+            let bytes = dir_bytes_unbounded(&folder);
             let gone = if folder.is_dir() {
                 fs::remove_dir_all(&folder)
             } else {
@@ -268,6 +755,8 @@ pub fn purge(trash: &Path) -> Vec<DiskFreed> {
                 failed.push(folder);
                 continue;
             }
+            invalidate_cache_for_path(&folder);
+            invalidate_cache_for_path(trash);
             match out.iter_mut().find(|f| f.item == item) {
                 Some(f) => {
                     f.bytes = f.bytes.saturating_add(bytes);
@@ -441,106 +930,6 @@ fn git_version() -> Option<String> {
     Some(format!("{major}.{minor}"))
 }
 
-fn merge_base(dir: &Path, a: &str, b: &str) -> Result<Option<String>, String> {
-    let out = run_git(
-        Some(dir),
-        true,
-        &["merge-base", a, b],
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
-    match out.status.code() {
-        Some(0) => Ok(Some(
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        )),
-        Some(1) if out.stderr.is_empty() => Ok(None),
-        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-    }
-}
-
-fn patch_ids(dir: &Path, args: &[&str]) -> Result<Vec<(String, String)>, String> {
-    let src = run_git(
-        Some(dir),
-        true,
-        args,
-        BoundedStdin::Null,
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
-    if !src.status.success() {
-        return Err(format!("git {} failed", args.first().unwrap_or(&"")));
-    }
-    let ids = run_git(
-        Some(dir),
-        true,
-        &["patch-id", "--stable"],
-        BoundedStdin::Bytes(&src.stdout),
-        "housekeeping_git_read",
-        GIT_READ_TIMEOUT,
-    )?;
-    if !ids.status.success() {
-        return Err(format!("git {} failed", args.first().unwrap_or(&"")));
-    }
-    Ok(String::from_utf8_lossy(&ids.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut p = l.split_whitespace();
-            Some((p.next()?.to_string(), p.next()?.to_string()))
-        })
-        .collect())
-}
-
-fn landed_uncached(dir: &Path, head: &str, up: &str) -> Result<bool, String> {
-    if git_test(dir, &["merge-base", "--is-ancestor", head, up])? {
-        return Ok(true);
-    }
-    let Some(mb) = merge_base(dir, head, up)? else {
-        return Ok(false);
-    };
-    let range = format!("{mb}..{up}");
-    let upstream = patch_ids(dir, &["log", "--no-merges", "-p", "--no-color", &range])?;
-    let has = |pid: &str| upstream.iter().any(|(p, _)| p == pid);
-    let cherry = git_read(dir, &["cherry", up, head])?;
-    if !cherry.is_empty() && cherry.lines().all(|l| l.starts_with('-')) {
-        let tip = patch_ids(
-            dir,
-            &["show", "-p", "--no-color", "--format=commit %H", head],
-        )?;
-        if tip.first().is_some_and(|(p, _)| has(p)) {
-            return Ok(true);
-        }
-    }
-    let all = patch_ids(dir, &["diff-tree", "-p", "--no-color", &mb, head])?;
-    Ok(all.first().is_some_and(|(p, _)| has(p)))
-}
-
-fn landed(repo: &Path, branch: &str, base: &str) -> bool {
-    type Memo = HashMap<(PathBuf, String, String), bool>;
-    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
-    let head = format!("refs/heads/{branch}");
-    let (Ok(tip), Ok(at)) = (
-        git_read(repo, &["rev-parse", "--verify", "--quiet", &head]),
-        git_read(repo, &["rev-parse", "--verify", "--quiet", base]),
-    ) else {
-        return false;
-    };
-    let key = (repo.to_path_buf(), tip, at);
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some(v) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return *v;
-    }
-    let Ok(v) = landed_uncached(repo, &head, base) else {
-        return false;
-    };
-    let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > LANDED_MEMO_CAP {
-        m.clear();
-    }
-    m.insert(key, v);
-    v
-}
-
 fn default_base(repo: &Path) -> &'static str {
     if git_read(
         repo,
@@ -608,13 +997,15 @@ fn tidy_worktree(
         let exists = git_read(repo, &["rev-parse", "--verify", "--quiet", &head_ref]).is_ok();
         let merged =
             exists && git_read(repo, &["merge-base", "--is-ancestor", &head_ref, base]).is_ok();
-        let _ = exists && (merged || landed(repo, b, base));
         (b, head_ref, exists, merged)
     });
     let mut wt = WorktreeTidy::Absent;
     if worktree.exists() {
         wt = match git_write(repo, &["worktree", "remove", &worktree.to_string_lossy()]) {
-            Ok(_) => WorktreeTidy::Removed,
+            Ok(_) => {
+                invalidate_cache_for_path(worktree);
+                WorktreeTidy::Removed
+            }
             Err(err) => {
                 let dirty =
                     git_read(worktree, &["status", "--porcelain"]).is_ok_and(|out| !out.is_empty());
@@ -647,85 +1038,214 @@ fn tidy_worktree(
 
 // ── RPC entry points ──
 
-pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
-    let root = PathBuf::from(&req.worktrees_root);
-    let procs = process_dirs();
-    let measure_entry = |target: &DiskInspectTarget, in_scratch: bool| -> DiskEntryMeasure {
-        let (branch_merged, branch_head) = if !in_scratch {
-            branch_inspect(Path::new(&target.repo), &target.branch)
-        } else {
-            (None, None)
-        };
-        let wt = Path::new(&target.path);
-        if !wt.is_dir() {
-            return DiskEntryMeasure {
-                item: target.item.clone(),
-                exists: false,
-                bytes: 0,
-                cache_bytes: 0,
-                caches: vec![],
-                in_use: None,
-                branch_merged,
-                branch_head,
-            };
-        }
-        let caches = if in_scratch {
-            scratch_cache_dirs(wt)
-        } else {
-            cache_dirs(wt)
-        };
-        let cache_bytes = caches.iter().map(|c| dir_bytes(c)).sum();
-        let cache_names = caches
-            .iter()
-            .filter_map(|c| c.strip_prefix(wt).ok())
-            .map(|c| c.to_string_lossy().to_string())
-            .collect();
-        DiskEntryMeasure {
+fn inspect_target_entry(
+    target: &DiskInspectTarget,
+    in_scratch: bool,
+    skip_sizes: bool,
+    procs: Option<&[PathBuf]>,
+    budget: &WalkBudget,
+    stats: &mut WalkStats,
+) -> DiskEntryMeasure {
+    let (branch_merged, branch_head) = if !in_scratch {
+        branch_inspect(Path::new(&target.repo), &target.branch)
+    } else {
+        (None, None)
+    };
+    if target.path.is_empty() {
+        return DiskEntryMeasure {
             item: target.item.clone(),
-            exists: true,
-            bytes: dir_bytes(wt),
-            cache_bytes,
-            caches: cache_names,
-            in_use: procs.as_deref().map(|p| in_use(wt, p)),
+            exists: false,
+            bytes: 0,
+            cache_bytes: 0,
+            caches: vec![],
+            in_use: None,
             branch_merged,
             branch_head,
-        }
-    };
-    let entries: Vec<DiskEntryMeasure> = req
-        .entries
-        .iter()
-        .map(|t| measure_entry(t, false))
-        .collect();
-    let scratch: Vec<DiskEntryMeasure> =
-        req.scratch.iter().map(|t| measure_entry(t, true)).collect();
-    let known: Vec<PathBuf> = req.entries.iter().map(|e| PathBuf::from(&e.path)).collect();
-    let mut orphans = vec![];
-    if let Ok(rd) = fs::read_dir(&root) {
-        for d in rd.flatten() {
-            let p = d.path();
-            if d.file_name() == TRASH || !p.is_dir() || known.contains(&p) {
-                continue;
-            }
-            orphans.push(DiskOrphan {
-                path: p.to_string_lossy().into_owned(),
-                bytes: dir_bytes(&p),
-            });
-        }
+        };
     }
-    orphans.sort_by(|a, b| a.path.cmp(&b.path));
-    let sp = space::measure(&root);
-    DiskInspectResponse {
-        free: sp.as_ref().map(|s| s.free),
-        total: sp.as_ref().map(|s| s.total),
-        git: git_version(),
-        trash: dir_bytes(&trash_dir(&root)),
-        entries,
-        scratch,
-        orphans,
+    let wt = Path::new(&target.path);
+    if !wt.is_dir() {
+        return DiskEntryMeasure {
+            item: target.item.clone(),
+            exists: false,
+            bytes: 0,
+            cache_bytes: 0,
+            caches: vec![],
+            in_use: None,
+            branch_merged,
+            branch_head,
+        };
+    }
+    let wt_in_use = procs.map(|p| in_use(wt, p));
+    if skip_sizes {
+        return DiskEntryMeasure {
+            item: target.item.clone(),
+            exists: true,
+            bytes: 0,
+            cache_bytes: 0,
+            caches: vec![],
+            in_use: wt_in_use,
+            branch_merged,
+            branch_head,
+        };
+    }
+    let ttl = if wt_in_use == Some(true) {
+        INSPECT_ACTIVE_CACHE_TTL
+    } else {
+        INSPECT_IDLE_CACHE_TTL
+    };
+    let (bytes, cache_bytes, caches) = measure_worktree_cached(wt, in_scratch, ttl, budget, stats);
+    DiskEntryMeasure {
+        item: target.item.clone(),
+        exists: true,
+        bytes,
+        cache_bytes,
+        caches,
+        in_use: wt_in_use,
+        branch_merged,
+        branch_head,
     }
 }
 
+fn disk_inspect_with_budget(
+    req: &DiskInspectRequest,
+    budget: WalkBudget,
+) -> (DiskInspectResponse, WalkStats) {
+    let started = Instant::now();
+    let mut stats = WalkStats::default();
+    let root = PathBuf::from(&req.worktrees_root);
+
+    let branch_only = req.scratch.is_empty()
+        && !req.entries.is_empty()
+        && req.entries.iter().all(|t| t.path.is_empty());
+    let skip_sizes = req.skip_sizes || branch_only;
+    let skip_orphans = req.skip_orphans || req.worktrees_root.is_empty() || branch_only;
+    let mode_label = if branch_only {
+        "branch"
+    } else if skip_sizes {
+        "presence"
+    } else {
+        "full"
+    };
+
+    let needs_procs = !branch_only
+        && req
+            .entries
+            .iter()
+            .chain(req.scratch.iter())
+            .any(|t| !t.path.is_empty() && Path::new(&t.path).is_dir());
+    let procs = if needs_procs { process_dirs() } else { None };
+
+    let mut entries = Vec::with_capacity(req.entries.len());
+    for target in &req.entries {
+        entries.push(inspect_target_entry(
+            target,
+            false,
+            skip_sizes,
+            procs.as_deref(),
+            &budget,
+            &mut stats,
+        ));
+    }
+    let mut scratch = Vec::with_capacity(req.scratch.len());
+    for target in &req.scratch {
+        scratch.push(inspect_target_entry(
+            target,
+            true,
+            skip_sizes,
+            procs.as_deref(),
+            &budget,
+            &mut stats,
+        ));
+    }
+
+    let mut orphans = vec![];
+    let (free, total, git, trash_bytes) = if !skip_orphans && !root.as_os_str().is_empty() {
+        let known: HashSet<PathBuf> = req
+            .entries
+            .iter()
+            .filter(|e| !e.path.is_empty())
+            .map(|e| PathBuf::from(&e.path))
+            .collect();
+        if let Ok(rd) = fs::read_dir(&root) {
+            stats.dirs += 1;
+            for d in rd.flatten() {
+                let p = d.path();
+                if d.file_name() == TRASH
+                    || !d.file_type().is_ok_and(|t| t.is_dir())
+                    || known.contains(&p)
+                {
+                    continue;
+                }
+                let (bytes, _, _) =
+                    measure_dir_cached(&p, INSPECT_IDLE_CACHE_TTL, &budget, &mut stats);
+                orphans.push(DiskOrphan {
+                    path: p.to_string_lossy().into_owned(),
+                    bytes,
+                });
+            }
+        }
+        orphans.sort_by(|a, b| a.path.cmp(&b.path));
+        let trash_path = trash_dir(&root);
+        let trash_bytes = if fs::symlink_metadata(&trash_path).is_ok() {
+            measure_dir_cached(&trash_path, INSPECT_ACTIVE_CACHE_TTL, &budget, &mut stats).0
+        } else {
+            0
+        };
+        let sp = space::measure(&root);
+        (
+            sp.as_ref().map(|s| s.free),
+            sp.as_ref().map(|s| s.total),
+            git_version(),
+            trash_bytes,
+        )
+    } else {
+        (None, None, None, 0)
+    };
+
+    stats.bytes = entries
+        .iter()
+        .chain(scratch.iter())
+        .map(|e| e.bytes)
+        .chain(orphans.iter().map(|o| o.bytes))
+        .fold(trash_bytes, |acc, b| acc.saturating_add(b));
+
+    tracing::info!(
+        mode = mode_label,
+        dirs = stats.dirs,
+        files = stats.files,
+        bytes = stats.bytes,
+        cache_hits = stats.cache_hits,
+        cache_misses = stats.cache_misses,
+        truncated = stats.truncated,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "disk inspect completed"
+    );
+
+    (
+        DiskInspectResponse {
+            free,
+            total,
+            git,
+            trash: trash_bytes,
+            entries,
+            scratch,
+            orphans,
+        },
+        stats,
+    )
+}
+
+pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
+    disk_inspect_with_budget(req, WalkBudget::default_inspect()).0
+}
+
+fn cached_procs(slot: &mut Option<Option<Vec<PathBuf>>>) -> Option<&[PathBuf]> {
+    slot.get_or_insert_with(process_dirs).as_deref()
+}
+
 pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
+    let started = Instant::now();
     let root = PathBuf::from(&req.worktrees_root);
     let trash = trash_dir(&root);
     let free = || space::free_bytes(&root);
@@ -738,7 +1258,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
     let mut branch_delete_failed = Vec::new();
     let mut absent_deleted_branches = Vec::new();
     let mut absent_branch_delete_failed = Vec::new();
-    let procs = process_dirs();
+    let mut procs_slot: Option<Option<Vec<PathBuf>>> = None;
 
     for path in &req.git_projects {
         let p = Path::new(path);
@@ -752,7 +1272,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
     for c in &req.closed_worktrees {
         let wt = Path::new(&c.path);
         let wt_exists = wt.exists();
-        if wt_exists && procs.as_deref().is_some_and(|p| in_use(wt, p)) {
+        if wt_exists && cached_procs(&mut procs_slot).is_some_and(|p| in_use(wt, p)) {
             kept.push(DiskKept {
                 item: c.item.clone(),
                 reason: REASON_IN_USE.into(),
@@ -847,7 +1367,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
             break;
         }
         let wt = Path::new(&c.path);
-        if !wt.is_dir() || procs.as_deref().is_none_or(|p| in_use(wt, p)) {
+        if !wt.is_dir() || cached_procs(&mut procs_slot).is_none_or(|p| in_use(wt, p)) {
             continue;
         }
         let moved = to_trash(&trash, &c.item, wt, &cache_dirs(wt));
@@ -862,7 +1382,7 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
                 break;
             }
             let dir = Path::new(&c.path);
-            if !dir.is_dir() || procs.as_deref().is_none_or(|p| in_use(dir, p)) {
+            if !dir.is_dir() || cached_procs(&mut procs_slot).is_none_or(|p| in_use(dir, p)) {
                 continue;
             }
             let moved = to_trash(&trash, &c.item, dir, &scratch_cache_dirs(dir));
@@ -871,6 +1391,16 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
             }
         }
     }
+
+    let freed_bytes: u64 = freed.iter().map(|f| f.bytes).sum();
+    tracing::info!(
+        closed = req.closed_worktrees.len(),
+        removed = removed.len(),
+        kept = kept.len(),
+        freed_bytes,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "disk reclaim completed"
+    );
 
     DiskReclaimResponse {
         free_before,
@@ -883,5 +1413,630 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
         branch_delete_failed,
         absent_deleted_branches,
         absent_branch_delete_failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::MutexGuard;
+
+    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_and_clear_cache() -> MutexGuard<'static, ()> {
+        let g = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_inspect_cache();
+        g
+    }
+
+    fn run_git_checked(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write_blob(path: &Path, byte: u8, len: usize) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(&vec![byte; len]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    /// Mimics the pre-fix recursive `dir_bytes` walk: counts `(bytes, dirs_opened, files_lstat)`.
+    fn naive_dir_walk(dir: &Path) -> (u64, u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(root_m) = fs::symlink_metadata(dir) else {
+            return (0, 0, 0);
+        };
+        let mut sum = root_m.blocks() * 512;
+        let mut dirs = 0u64;
+        let mut files = 0u64;
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            let Ok(rd) = fs::read_dir(&d) else {
+                continue;
+            };
+            dirs += 1;
+            for e in rd.flatten() {
+                let Ok(m) = e.metadata() else {
+                    continue;
+                };
+                sum += m.blocks() * 512;
+                if m.is_dir() {
+                    todo.push(e.path());
+                } else {
+                    files += 1;
+                }
+            }
+        }
+        (sum, dirs, files)
+    }
+
+    struct NaiveReport {
+        entry_sizes: Vec<(String, u64, u64, Vec<String>)>,
+        scratch_sizes: Vec<(String, u64, u64, Vec<String>)>,
+        orphans: Vec<(String, u64)>,
+        trash: u64,
+        total_dirs: u64,
+        total_files: u64,
+        duration: Duration,
+    }
+
+    /// Mimics the pre-fix `disk_inspect` full walk (separate `dir_bytes(c)` + `dir_bytes(wt)` double-walk).
+    fn naive_full_inspect(
+        root: &Path,
+        entries: &[DiskInspectTarget],
+        scratch: &[DiskInspectTarget],
+    ) -> NaiveReport {
+        let start = Instant::now();
+        let mut total_dirs = 0u64;
+        let mut total_files = 0u64;
+        let mut entry_sizes = Vec::new();
+        for t in entries {
+            let wt = Path::new(&t.path);
+            let mut s = WalkStats::default();
+            let caches = cache_dirs_counted(wt, &mut s);
+            total_dirs += s.dirs;
+            let mut cache_bytes = 0u64;
+            for c in &caches {
+                let (b, d, f) = naive_dir_walk(c);
+                cache_bytes += b;
+                total_dirs += d;
+                total_files += f;
+            }
+            let (bytes, d, f) = naive_dir_walk(wt);
+            total_dirs += d;
+            total_files += f;
+            let cache_names = caches
+                .iter()
+                .filter_map(|c| c.strip_prefix(wt).ok())
+                .map(|c| c.to_string_lossy().to_string())
+                .collect();
+            entry_sizes.push((t.item.clone(), bytes, cache_bytes, cache_names));
+        }
+        let mut scratch_sizes = Vec::new();
+        for t in scratch {
+            let wt = Path::new(&t.path);
+            let mut s = WalkStats::default();
+            let caches = marked_caches_counted(wt, &mut s);
+            total_dirs += s.dirs;
+            let mut cache_bytes = 0u64;
+            for c in &caches {
+                let (b, d, f) = naive_dir_walk(c);
+                cache_bytes += b;
+                total_dirs += d;
+                total_files += f;
+            }
+            let (bytes, d, f) = naive_dir_walk(wt);
+            total_dirs += d;
+            total_files += f;
+            let cache_names = caches
+                .iter()
+                .filter_map(|c| c.strip_prefix(wt).ok())
+                .map(|c| c.to_string_lossy().to_string())
+                .collect();
+            scratch_sizes.push((t.item.clone(), bytes, cache_bytes, cache_names));
+        }
+        let known: Vec<PathBuf> = entries.iter().map(|e| PathBuf::from(&e.path)).collect();
+        let mut orphans = Vec::new();
+        if let Ok(rd) = fs::read_dir(root) {
+            total_dirs += 1;
+            for d in rd.flatten() {
+                let p = d.path();
+                if d.file_name() == TRASH || !p.is_dir() || known.contains(&p) {
+                    continue;
+                }
+                let (b, dirs, f) = naive_dir_walk(&p);
+                total_dirs += dirs;
+                total_files += f;
+                orphans.push((p.to_string_lossy().into_owned(), b));
+            }
+        }
+        orphans.sort_by(|a, b| a.0.cmp(&b.0));
+        let (trash, td, tf) = naive_dir_walk(&trash_dir(root));
+        total_dirs += td;
+        total_files += tf;
+        NaiveReport {
+            entry_sizes,
+            scratch_sizes,
+            orphans,
+            trash,
+            total_dirs,
+            total_files,
+            duration: start.elapsed(),
+        }
+    }
+
+    fn populate_synthetic_worktree(wt: &Path, idx: usize) {
+        for i in 0..20 {
+            write_blob(&wt.join(format!("src/mod_{i}.rs")), b's', 1024);
+        }
+        for i in 0..400 {
+            write_blob(
+                &wt.join(format!("hub-rs/target/debug/deps/obj_{i}.o")),
+                b't',
+                2048,
+            );
+        }
+        write_blob(&wt.join("hub-rs/target/CACHEDIR.TAG"), b'C', 40);
+        // 100 direct packages (> INSPECT_STAMP_MAX_CHILDREN = 32) -> 400 files in node_modules.
+        for p in 0..100 {
+            for f in 0..4 {
+                write_blob(
+                    &wt.join(format!("web/node_modules/pkg_{p:03}/f_{f}.js")),
+                    b'n',
+                    1024,
+                );
+            }
+        }
+        for i in 0..100 {
+            write_blob(&wt.join(format!(".review/chunk_{i:03}.txt")), b'r', 512);
+        }
+        for i in 0..10 {
+            write_blob(
+                &wt.join(format!("{ITEM_BUILD_DIR}/custom/out_{i}.bin")),
+                b'b',
+                2048,
+            );
+        }
+        // Tracked node_modules: must stay non-cache; unignored CACHEDIR.TAG: must stay non-cache.
+        write_blob(&wt.join("vendor/node_modules/a.js"), b'v', 512);
+        run_git_checked(wt, &["add", "-f", "vendor/node_modules/a.js"]);
+        run_git_checked(
+            wt,
+            &["commit", "-q", "-m", &format!("add tracked vendor {idx}")],
+        );
+        write_blob(&wt.join("marked/CACHEDIR.TAG"), b'M', 64);
+    }
+
+    fn build_synthetic_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, DiskInspectRequest) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git_checked(&repo, &["init", "-b", "main"]);
+        fs::write(
+            repo.join(".gitignore"),
+            format!("target/\nnode_modules/\n{ITEM_BUILD_DIR}/\n"),
+        )
+        .unwrap();
+        fs::write(repo.join("README.md"), "synthetic\n").unwrap();
+        run_git_checked(&repo, &["add", "."]);
+        run_git_checked(&repo, &["commit", "-q", "-m", "init"]);
+
+        let root = tmp.path().join("worktrees");
+        fs::create_dir_all(&root).unwrap();
+        let mut entries = Vec::with_capacity(4);
+        for i in 0..4 {
+            let wt = root.join(format!("it_{i}"));
+            let branch = format!("steve/it_{i}");
+            run_git_checked(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &branch,
+                    &wt.to_string_lossy(),
+                    "main",
+                ],
+            );
+            populate_synthetic_worktree(&wt, i);
+            entries.push(DiskInspectTarget {
+                item: format!("it_{i}"),
+                path: wt.to_string_lossy().into_owned(),
+                repo: repo.to_string_lossy().into_owned(),
+                branch,
+            });
+        }
+
+        let sc_dir = tmp.path().join("scratch/it_scratch");
+        for i in 0..20 {
+            write_blob(&sc_dir.join(format!("notes/n_{i}.txt")), b's', 512);
+        }
+        for i in 0..100 {
+            write_blob(&sc_dir.join(format!("target/debug/s_{i}.o")), b't', 1024);
+        }
+        for p in 0..40 {
+            write_blob(
+                &sc_dir.join(format!("node_modules/m_{p:02}/index.js")),
+                b'n',
+                1024,
+            );
+        }
+        write_blob(&sc_dir.join("marked/CACHEDIR.TAG"), b'M', 64);
+
+        for o in 0..2 {
+            let od = root.join(format!("ORPHAN-{o}"));
+            for i in 0..150 {
+                write_blob(&od.join(format!("leftover/f_{i:03}.dat")), b'o', 1024);
+            }
+        }
+        for i in 0..50 {
+            write_blob(
+                &trash_dir(&root).join(format!("it_old@1/0-target/blob_{i:02}")),
+                b'x',
+                1024,
+            );
+        }
+
+        let req = DiskInspectRequest {
+            worktrees_root: root.to_string_lossy().into_owned(),
+            entries,
+            scratch: vec![DiskInspectTarget {
+                item: "it_scratch".into(),
+                path: sc_dir.to_string_lossy().into_owned(),
+                repo: String::new(),
+                branch: String::new(),
+            }],
+            skip_sizes: false,
+            skip_orphans: false,
+        };
+        (tmp, repo, root, req)
+    }
+
+    #[test]
+    fn synthetic_tree_matches_naive_caches_second_tick_and_reuses_disposable_cache() {
+        let _guard = lock_and_clear_cache();
+        let (_tmp, _repo, root, req) = build_synthetic_fixture();
+
+        let naive = naive_full_inspect(&root, &req.entries, &req.scratch);
+        assert!(
+            naive.total_files > 4000,
+            "synthetic fixture should contain thousands of files, got {}",
+            naive.total_files
+        );
+
+        // Pre-fix closed-item loop: 4 `inspect_branch` calls each scanned all worktrees + orphans.
+        let branch_naive_start = Instant::now();
+        let mut branch_naive_dirs = 0u64;
+        let mut branch_naive_files = 0u64;
+        for _ in 0..req.entries.len() {
+            if let Ok(rd) = fs::read_dir(&root) {
+                branch_naive_dirs += 1;
+                for d in rd.flatten() {
+                    if d.file_name() == TRASH || !d.path().is_dir() {
+                        continue;
+                    }
+                    let (_, dirs, files) = naive_dir_walk(&d.path());
+                    branch_naive_dirs += dirs;
+                    branch_naive_files += files;
+                }
+            }
+        }
+        let branch_naive_elapsed = branch_naive_start.elapsed();
+
+        // Tick 1: cold full inspect (single-pass walk, no duplicate cache walk).
+        let t1_start = Instant::now();
+        let (resp1, stats1) = disk_inspect_with_budget(&req, WalkBudget::default_inspect());
+        let t1_elapsed = t1_start.elapsed();
+
+        assert!(!stats1.truncated);
+        assert_eq!(resp1.trash, naive.trash);
+        assert_eq!(
+            resp1
+                .orphans
+                .iter()
+                .map(|o| (o.path.clone(), o.bytes))
+                .collect::<Vec<_>>(),
+            naive.orphans
+        );
+        for (got, (item, n_bytes, n_cache_bytes, n_caches)) in
+            resp1.entries.iter().zip(&naive.entry_sizes)
+        {
+            assert_eq!(&got.item, item);
+            assert!(got.exists);
+            assert_eq!(got.bytes, *n_bytes, "bytes mismatch for {item}");
+            assert_eq!(
+                got.cache_bytes, *n_cache_bytes,
+                "cache_bytes mismatch for {item}"
+            );
+            assert_eq!(&got.caches, n_caches, "caches mismatch for {item}");
+            assert!(
+                !got.caches.iter().any(|c| c.contains("vendor/node_modules")),
+                "tracked vendor/node_modules must stay non-cache: {:?}",
+                got.caches
+            );
+            assert!(
+                !got.caches.iter().any(|c| c == "marked"),
+                "unignored marked/CACHEDIR.TAG must stay non-cache: {:?}",
+                got.caches
+            );
+            assert!(
+                got.caches
+                    .iter()
+                    .any(|c| c == &format!("{ITEM_BUILD_DIR}/custom")),
+                "expected item build dir in caches: {:?}",
+                got.caches
+            );
+        }
+        for (got, (item, n_bytes, n_cache_bytes, n_caches)) in
+            resp1.scratch.iter().zip(&naive.scratch_sizes)
+        {
+            assert_eq!(&got.item, item);
+            assert_eq!(got.bytes, *n_bytes);
+            assert_eq!(got.cache_bytes, *n_cache_bytes);
+            assert_eq!(&got.caches, n_caches);
+            assert!(got.caches.iter().any(|c| c == "marked"));
+        }
+        assert!(
+            stats1.files < naive.total_files,
+            "single-pass must visit strictly fewer files than double-walking naive: {} vs {}",
+            stats1.files,
+            naive.total_files
+        );
+
+        // Tick 2: unchanged tree hits mtime-keyed cache completely.
+        let t2_start = Instant::now();
+        let (resp2, stats2) = disk_inspect_with_budget(&req, WalkBudget::default_inspect());
+        let t2_elapsed = t2_start.elapsed();
+        assert_eq!(resp2.entries, resp1.entries);
+        assert_eq!(resp2.scratch, resp1.scratch);
+        assert_eq!(resp2.orphans, resp1.orphans);
+        assert_eq!(resp2.trash, resp1.trash);
+        assert_eq!(stats2.files, 0, "unchanged tick must visit 0 files");
+        assert_eq!(
+            stats2.dirs, 1,
+            "unchanged tick should only read worktrees_root once"
+        );
+        assert!(stats2.cache_hits >= 8 && stats2.cache_misses == 0);
+
+        // Tick 3: mutate non-cache file inside wt0; wt0 rewalks non-cache while target/node_modules hit DIR_SIZE_CACHE.
+        let wt0 = Path::new(&req.entries[0].path);
+        let old_wt0 = resp1.entries[0].clone();
+        write_blob(&wt0.join("src/added.rs"), b'a', 4096);
+        let t3_start = Instant::now();
+        let (resp3, stats3) = disk_inspect_with_budget(&req, WalkBudget::default_inspect());
+        let t3_elapsed = t3_start.elapsed();
+        let new_wt0 = &resp3.entries[0];
+        assert!(new_wt0.bytes > old_wt0.bytes);
+        assert_eq!(new_wt0.cache_bytes, old_wt0.cache_bytes);
+        assert!(
+            stats3.files < 200,
+            "source change in wt0 must reuse disposable dir caches and visit < 200 files, visited {}",
+            stats3.files
+        );
+        assert!(stats3.cache_hits > 0);
+
+        // Tick 4: mutate inside wt0/hub-rs/target/debug/; both cache_bytes and bytes update to match naive.
+        write_blob(&wt0.join("hub-rs/target/debug/fresh.bin"), b'f', 8192);
+        let (resp4, stats4) = disk_inspect_with_budget(&req, WalkBudget::default_inspect());
+        let mut s_check = WalkStats::default();
+        let wt0_caches = cache_dirs_counted(wt0, &mut s_check);
+        let expected_cache_bytes: u64 = wt0_caches.iter().map(|c| naive_dir_walk(c).0).sum();
+        let expected_total_bytes = naive_dir_walk(wt0).0;
+        assert_eq!(resp4.entries[0].cache_bytes, expected_cache_bytes);
+        assert_eq!(resp4.entries[0].bytes, expected_total_bytes);
+        assert!(resp4.entries[0].cache_bytes > new_wt0.cache_bytes);
+
+        eprintln!(
+            "MEASURE synthetic_naive_full: dirs={} files={} elapsed_ms={:.2} bytes={}",
+            naive.total_dirs,
+            naive.total_files,
+            naive.duration.as_secs_f64() * 1000.0,
+            stats1.bytes
+        );
+        eprintln!(
+            "MEASURE synthetic_naive_branch_4x_loop: dirs={} files={} elapsed_ms={:.2}",
+            branch_naive_dirs,
+            branch_naive_files,
+            branch_naive_elapsed.as_secs_f64() * 1000.0
+        );
+        eprintln!(
+            "MEASURE tick1_cold_full: dirs={} files={} hits={} misses={} elapsed_ms={:.2} bytes={}",
+            stats1.dirs,
+            stats1.files,
+            stats1.cache_hits,
+            stats1.cache_misses,
+            t1_elapsed.as_secs_f64() * 1000.0,
+            stats1.bytes
+        );
+        eprintln!(
+            "MEASURE tick2_warm_unchanged: dirs={} files={} hits={} misses={} elapsed_ms={:.2}",
+            stats2.dirs,
+            stats2.files,
+            stats2.cache_hits,
+            stats2.cache_misses,
+            t2_elapsed.as_secs_f64() * 1000.0
+        );
+        eprintln!(
+            "MEASURE tick3_wt0_src_added: dirs={} files={} hits={} misses={} elapsed_ms={:.2}",
+            stats3.dirs,
+            stats3.files,
+            stats3.cache_hits,
+            stats3.cache_misses,
+            t3_elapsed.as_secs_f64() * 1000.0
+        );
+        eprintln!(
+            "MEASURE tick4_wt0_target_updated: dirs={} files={} hits={} misses={}",
+            stats4.dirs, stats4.files, stats4.cache_hits, stats4.cache_misses
+        );
+    }
+
+    #[test]
+    fn branch_only_and_presence_only_inspect_skip_orphan_and_size_walks() {
+        let _guard = lock_and_clear_cache();
+        let (_tmp, repo, root, full_req) = build_synthetic_fixture();
+
+        // Fast-forward `main` to `steve/it_0` so `steve/it_0` is merged, and advance `steve/it_1`
+        // so it remains unmerged ahead of `main`.
+        run_git_checked(&repo, &["merge", "-q", "--ff-only", "steve/it_0"]);
+        let wt1 = Path::new(&full_req.entries[1].path);
+        write_blob(&wt1.join("unmerged.txt"), b'u', 128);
+        run_git_checked(wt1, &["add", "unmerged.txt"]);
+        run_git_checked(wt1, &["commit", "-q", "-m", "ahead of main"]);
+
+        // 1. New Hub `branch` request (`worktrees_root = ""`, `skip_sizes = true`, `skip_orphans = true`).
+        let branch_req_new = DiskInspectRequest {
+            worktrees_root: String::new(),
+            entries: vec![DiskInspectTarget {
+                item: String::new(),
+                path: String::new(),
+                repo: repo.to_string_lossy().into_owned(),
+                branch: "steve/it_1".into(),
+            }],
+            scratch: vec![],
+            skip_sizes: true,
+            skip_orphans: true,
+        };
+        let (r_new, s_new) =
+            disk_inspect_with_budget(&branch_req_new, WalkBudget::default_inspect());
+        assert_eq!(s_new.dirs, 0);
+        assert_eq!(s_new.files, 0);
+        assert_eq!(s_new.bytes, 0);
+        assert!(r_new.orphans.is_empty());
+        assert_eq!(r_new.trash, 0);
+        assert_eq!(r_new.entries[0].branch_merged, Some(false));
+        assert!(r_new.entries[0].branch_head.is_some());
+
+        // 2. Older Hub simulating legacy `inspect_branch` (`worktrees_root` populated, flags false, path empty).
+        let branch_req_legacy = DiskInspectRequest {
+            worktrees_root: root.to_string_lossy().into_owned(),
+            entries: vec![DiskInspectTarget {
+                item: String::new(),
+                path: String::new(),
+                repo: repo.to_string_lossy().into_owned(),
+                branch: "steve/it_0".into(),
+            }],
+            scratch: vec![],
+            skip_sizes: false,
+            skip_orphans: false,
+        };
+        let (r_old, s_old) =
+            disk_inspect_with_budget(&branch_req_legacy, WalkBudget::default_inspect());
+        assert_eq!(s_old.dirs, 0);
+        assert_eq!(s_old.files, 0);
+        assert_eq!(s_old.bytes, 0);
+        assert!(r_old.orphans.is_empty());
+        assert_eq!(r_old.entries[0].branch_merged, Some(true));
+
+        // 3. `presence` mode (`skip_sizes = true`, `skip_orphans = true`, non-empty path).
+        let presence_req = DiskInspectRequest {
+            worktrees_root: String::new(),
+            entries: full_req.entries.clone(),
+            scratch: vec![],
+            skip_sizes: true,
+            skip_orphans: true,
+        };
+        let (r_pres, s_pres) =
+            disk_inspect_with_budget(&presence_req, WalkBudget::default_inspect());
+        assert_eq!(s_pres.dirs, 0);
+        assert_eq!(s_pres.files, 0);
+        assert_eq!(s_pres.bytes, 0);
+        assert!(r_pres.orphans.is_empty());
+        assert!(
+            r_pres
+                .entries
+                .iter()
+                .all(|e| e.exists && e.bytes == 0 && e.cache_bytes == 0)
+        );
+
+        eprintln!(
+            "MEASURE branch_and_presence_modes: new_dirs={} legacy_dirs={} presence_dirs={} files=0",
+            s_new.dirs, s_old.dirs, s_pres.dirs
+        );
+    }
+
+    #[test]
+    fn bounded_walk_truncates_without_poisoning_cache_and_reclaim_invalidates() {
+        let _guard = lock_and_clear_cache();
+        let (_tmp, repo, root, req) = build_synthetic_fixture();
+        let naive = naive_full_inspect(&root, &req.entries, &req.scratch);
+
+        // 1. Tight entry budget hits truncation without poisoning the cache.
+        let tiny_budget = WalkBudget {
+            max_entries: 50,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let (_r_trunc, s_trunc) = disk_inspect_with_budget(&req, tiny_budget);
+        assert!(
+            s_trunc.truncated,
+            "expected tiny budget to truncate: {s_trunc:?}"
+        );
+
+        // 2. Subsequent full-budget call completes cleanly and matches naive baseline.
+        let (r_full, s_full) = disk_inspect_with_budget(&req, WalkBudget::default_inspect());
+        assert!(!s_full.truncated);
+        for (got, (item, n_bytes, n_cache_bytes, _)) in
+            r_full.entries.iter().zip(&naive.entry_sizes)
+        {
+            assert_eq!(got.bytes, *n_bytes, "truncated walk poisoned {item}");
+            assert_eq!(got.cache_bytes, *n_cache_bytes);
+        }
+
+        // 3. Reclaim caches via `disk_reclaim` on an idle worktree under low free floor and verify cache invalidation.
+        let wt0_caches = cache_dirs(Path::new(&req.entries[0].path));
+        assert!(!wt0_caches.is_empty());
+        let reclaim_resp = disk_reclaim(&DiskReclaimRequest {
+            worktrees_root: root.to_string_lossy().into_owned(),
+            git_projects: vec![repo.to_string_lossy().into_owned()],
+            closed_worktrees: vec![],
+            idle_worktrees: vec![ReclaimCacheTarget {
+                item: "it_0".into(),
+                path: req.entries[0].path.clone(),
+            }],
+            ended_scratch: vec![],
+            low_bytes: u64::MAX,
+        });
+        assert!(
+            reclaim_resp
+                .freed
+                .iter()
+                .any(|f| f.item == "it_0" && f.bytes > 0),
+            "expected idle caches freed: {reclaim_resp:?}"
+        );
+
+        let (r_after, s_after) = disk_inspect_with_budget(&req, WalkBudget::default_inspect());
+        assert_eq!(r_after.entries[0].cache_bytes, 0);
+        assert!(r_after.entries[0].caches.is_empty());
+        assert!(r_after.entries[0].bytes < r_full.entries[0].bytes);
+        assert_eq!(
+            r_after.entries[0].bytes,
+            naive_dir_walk(Path::new(&req.entries[0].path)).0
+        );
+        // Trash was purged too.
+        assert_eq!(r_after.trash, 0);
+        // Unchanged it_1..it_3 stayed cached.
+        assert!(s_after.cache_hits > 0);
     }
 }
