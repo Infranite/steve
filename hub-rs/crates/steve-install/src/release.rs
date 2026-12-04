@@ -56,8 +56,16 @@ const BACKUP_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Database restore budget during rollback (matches `BACKUP_BUDGET` = 3600s and exceeds
 /// `migration::TOTAL_TIMEOUT` = 15min so large databases are never stranded after mutation).
 const DATABASE_RESTORE_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Default maintenance drain deadline shared across supervisor, launchd runner, and CLI (`120s`).
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Loopback HTTP timeout for `/internal/upgrade/drain` control requests.
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard upper bound for lifting maintenance when an upgrade fails to drain while the Hub stayed running.
+const DRAIN_LIFT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Floor for per-request HTTP timeouts when clamping to a small remaining drain budget.
+const MIN_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_millis(1);
+/// Cap on grouped route entries rendered inline in drain timeout error summaries.
+const MAX_DRAIN_SUMMARY_GROUPS: usize = 8;
 /// Idle health verification window without forward migration progress (extended up to
 /// `migration::TOTAL_TIMEOUT` while SQLite `vm_steps` advances).
 const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -515,7 +523,7 @@ impl Runtime {
         );
         Ok(())
     }
-    fn control(&self, method: Method) -> Result<Value> {
+    fn control_with_timeout(&self, method: Method, timeout: Duration) -> Result<Value> {
         let path = self.home.join("updates/control-token.json");
         if fs::symlink_metadata(&path).is_err() {
             private_dir(path.parent().unwrap())?;
@@ -539,6 +547,7 @@ impl Runtime {
                 format!("http://{}/internal/upgrade/drain", self.address),
             )
             .bearer_auth(token.as_str().context("control token is not a string")?)
+            .timeout(timeout.max(MIN_CONTROL_REQUEST_TIMEOUT))
             .send()?
             .error_for_status()?
             .json()?)
@@ -570,20 +579,39 @@ impl Runtime {
         }
     }
     fn lift(&self) -> Result<()> {
-        let deadline = Instant::now() + self.health_timeout * 2;
+        self.lift_within(self.health_timeout.saturating_mul(2))
+    }
+    fn lift_within(&self, budget: Duration) -> Result<()> {
+        let deadline = Instant::now() + budget.max(MIN_CONTROL_REQUEST_TIMEOUT);
         loop {
-            if self.control(Method::DELETE).is_ok()
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            let req_budget = CONTROL_HTTP_TIMEOUT.min(remaining.max(MIN_CONTROL_REQUEST_TIMEOUT));
+            if self
+                .control_with_timeout(Method::DELETE, req_budget)
+                .is_ok()
                 && self
-                    .control(Method::GET)
+                    .control_with_timeout(
+                        Method::GET,
+                        CONTROL_HTTP_TIMEOUT.min(
+                            deadline
+                                .checked_duration_since(Instant::now())
+                                .unwrap_or(Duration::ZERO)
+                                .max(MIN_CONTROL_REQUEST_TIMEOUT),
+                        ),
+                    )
                     .is_ok_and(|v| v["maintenance"] == false)
             {
                 return Ok(());
             }
-            ensure!(
-                Instant::now() < deadline,
-                "maintenance drain could not be lifted"
-            );
-            std::thread::sleep(POLL_INTERVAL);
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                anyhow::bail!("maintenance drain could not be lifted");
+            };
+            if remaining.is_zero() {
+                anyhow::bail!("maintenance drain could not be lifted");
+            }
+            std::thread::sleep(POLL_INTERVAL.min(remaining));
         }
     }
     fn service(&self, action: &str, ident: &Value) -> Result<()> {
@@ -1200,14 +1228,41 @@ fn restore_at(
             }
         }
     }
-    if changed.stopped || changed.drain {
+    if changed.drain && !changed.stopped {
+        // The Hub was never stopped, so lift maintenance directly under a bounded budget instead
+        // of burning an extra wait_health + 2*health_timeout cycle on top of drain_timeout.
+        let lift_budget = DRAIN_LIFT_TIMEOUT.min(
+            runtime
+                .health_timeout
+                .saturating_mul(2)
+                .max(MIN_CONTROL_REQUEST_TIMEOUT),
+        );
+        if let Err(error) = runtime.lift_within(lift_budget) {
+            steps.push(format!("drain lift failed: {error:#}"));
+            if !cleared_persisted_maintenance {
+                match clear_persisted_maintenance_offline(&runtime.home) {
+                    Ok(Some(true)) => steps.push("persisted maintenance cleared".into()),
+                    Ok(Some(false)) => {}
+                    Ok(None) => steps.push(
+                        "persisted maintenance left for running Hub (instance.lock held)".into(),
+                    ),
+                    Err(error) => {
+                        steps.push(format!("persisted maintenance clear warning: {error:#}"));
+                    }
+                }
+            }
+            return RestoreOutcome {
+                recovered: false,
+                database_recovery_required: false,
+                steps,
+            };
+        }
+        steps.push("drain lifted".into());
+    } else if changed.stopped {
         let old_health = runtime.wait_health(&matches_old);
         let Ok(health) = old_health else {
             steps.push("old Hub did not answer as its original identity".into());
-            if changed.drain && !changed.stopped {
-                let _ = runtime.lift();
-            }
-            if (changed.drain || changed.stopped) && !cleared_persisted_maintenance {
+            if !cleared_persisted_maintenance {
                 match clear_persisted_maintenance_offline(&runtime.home) {
                     Ok(Some(true)) => steps.push("persisted maintenance cleared".into()),
                     Ok(Some(false)) => {}
@@ -1242,6 +1297,221 @@ fn restore_at(
         database_recovery_required: false,
         steps,
     }
+}
+
+/// Compare two `/internal/upgrade/drain` snapshots ignoring monotonic `age_ms` ticks so polling
+/// does not rewrite the journal on every tick unless structural drain state changes.
+pub fn drain_structurally_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            let count_a = a.keys().filter(|k| k.as_str() != "age_ms").count();
+            let count_b = b.keys().filter(|k| k.as_str() != "age_ms").count();
+            count_a == count_b
+                && a.iter()
+                    .filter(|(k, _)| k.as_str() != "age_ms")
+                    .all(|(k, va)| b.get(k).is_some_and(|vb| drain_structurally_equal(va, vb)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(va, vb)| drain_structurally_equal(va, vb))
+        }
+        _ => left == right,
+    }
+}
+
+fn format_age_short(age_ms: u64) -> String {
+    let secs = age_ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Summarize structured drain blockers (`POST /api/... (x6, oldest 19m0s)`, node turns, release)
+/// for terminal error strings and upgrade operation failure messages.
+pub fn format_drain_blockers(state: &Value) -> Option<String> {
+    let blockers = state.get("blockers").and_then(Value::as_array)?;
+    let mut parts: Vec<String> = Vec::new();
+    for b in blockers {
+        let kind = b.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+        match kind {
+            "activity" => {
+                if let Some(reqs) = b.get("requests").and_then(Value::as_array)
+                    && !reqs.is_empty()
+                {
+                    let mut groups: Vec<(String, String, usize, u64)> = Vec::new();
+                    for req in reqs {
+                        let method = req
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("HTTP")
+                            .to_owned();
+                        let route = req
+                            .get("route")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unmatched")
+                            .to_owned();
+                        let age_ms = req.get("age_ms").and_then(Value::as_u64).unwrap_or(0);
+                        if let Some(entry) = groups
+                            .iter_mut()
+                            .find(|(m, r, _, _)| *m == method && *r == route)
+                        {
+                            entry.2 += 1;
+                            entry.3 = entry.3.max(age_ms);
+                        } else {
+                            groups.push((method, route, 1, age_ms));
+                        }
+                    }
+                    let extra_groups = groups.len().saturating_sub(MAX_DRAIN_SUMMARY_GROUPS);
+                    for (method, route, count, oldest_ms) in
+                        groups.into_iter().take(MAX_DRAIN_SUMMARY_GROUPS)
+                    {
+                        if count > 1 {
+                            parts.push(format!(
+                                "{method} {route} (x{count}, oldest {})",
+                                format_age_short(oldest_ms)
+                            ));
+                        } else {
+                            parts.push(format!(
+                                "{method} {route} ({})",
+                                format_age_short(oldest_ms)
+                            ));
+                        }
+                    }
+                    let omitted_reqs = b
+                        .get("omitted_requests")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if extra_groups > 0 || omitted_reqs > 0 {
+                        parts.push(format!("+{} more", extra_groups as u64 + omitted_reqs));
+                    }
+                } else {
+                    let act = b.get("state").and_then(Value::as_str).unwrap_or("activity");
+                    let count = b.get("count").and_then(Value::as_u64).unwrap_or(1);
+                    parts.push(format!("{act} (x{count})"));
+                }
+            }
+            "node_turn" | "node_session" => {
+                let target = b
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| b.get("session_id").and_then(Value::as_str))
+                    .or_else(|| b.get("node_id").and_then(Value::as_str))
+                    .or_else(|| b.get("state").and_then(Value::as_str))
+                    .unwrap_or("unknown");
+                parts.push(format!("node:{target}"));
+            }
+            "source_release" => parts.push("source_release".into()),
+            _ => {
+                let detail = b.get("reason").and_then(Value::as_str).unwrap_or(kind);
+                parts.push(detail.to_owned());
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+#[derive(Debug)]
+struct DrainTimeoutError {
+    label: &'static str,
+    timeout: Duration,
+    last_state: Option<Value>,
+}
+
+impl std::fmt::Display for DrainTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({:.0}s)", self.label, self.timeout.as_secs_f64())?;
+        if let Some(summary) = self.last_state.as_ref().and_then(format_drain_blockers) {
+            write!(f, "; blocking: {summary}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DrainTimeoutError {}
+
+fn error_is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
+fn drain_until_ready<F>(
+    runtime: &Runtime,
+    drain_timeout: Duration,
+    label: &'static str,
+    mut on_state: F,
+) -> Result<Value>
+where
+    F: FnMut(&Value, bool) -> Result<()>,
+{
+    let deadline = Instant::now() + drain_timeout;
+    let post_budget = CONTROL_HTTP_TIMEOUT.min(drain_timeout.max(MIN_CONTROL_REQUEST_TIMEOUT));
+    let mut last_state = match runtime.control_with_timeout(Method::POST, post_budget) {
+        Ok(state) => {
+            on_state(&state, false)?;
+            if state["ready"] == true {
+                return Ok(state);
+            }
+            Some(state)
+        }
+        Err(error) if error_is_timeout(&error) && Instant::now() >= deadline => {
+            return Err(DrainTimeoutError {
+                label,
+                timeout: drain_timeout,
+                last_state: None,
+            }
+            .into());
+        }
+        Err(error) => return Err(error),
+    };
+
+    loop {
+        runtime.check_interrupted()?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL.min(remaining));
+        runtime.check_interrupted()?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match runtime.control_with_timeout(Method::GET, CONTROL_HTTP_TIMEOUT.min(remaining)) {
+            Ok(state) => {
+                let ready = state["ready"] == true;
+                on_state(&state, false)?;
+                last_state = Some(state.clone());
+                if ready {
+                    return Ok(state);
+                }
+            }
+            Err(error) if error_is_timeout(&error) && Instant::now() >= deadline => break,
+            Err(error) => return Err(error),
+        }
+    }
+
+    if let Some(ref final_state) = last_state {
+        on_state(final_state, true)?;
+    }
+    Err(DrainTimeoutError {
+        label,
+        timeout: drain_timeout,
+        last_state,
+    }
+    .into())
 }
 
 const ROUTER_UNREADY_UPGRADE_WARNING: &str = "post-upgrade health check reported that the configured router harness is not ready on the local Node; inspect Devices or Settings -> Models";
@@ -1340,20 +1610,23 @@ fn deploy_with(
             json!({"target": candidate, "previous": old_hub, "previous_version": old_version}),
         )?;
         changed.drain = true;
-        runtime.control(Method::POST)?;
-        let until = Instant::now() + drain_timeout;
-        loop {
-            let state = runtime.control(Method::GET)?;
-            journal.update("draining", None, None, json!({"drain":state}))?;
-            if state["ready"] == true {
-                break;
-            }
-            ensure!(
-                Instant::now() < until,
-                "Hub did not drain before its deadline"
-            );
-            std::thread::sleep(POLL_INTERVAL);
-        }
+        let mut last_persisted: Option<Value> = None;
+        drain_until_ready(
+            runtime,
+            drain_timeout,
+            "Hub did not drain before its deadline",
+            |state, force| {
+                let changed = force
+                    || last_persisted
+                        .as_ref()
+                        .is_none_or(|prev| !drain_structurally_equal(prev, state));
+                if changed {
+                    journal.update("draining", None, None, json!({"drain": state}))?;
+                    last_persisted = Some(state.clone());
+                }
+                Ok(())
+            },
+        )?;
         phase = "backup";
         journal.update("stopping", None, None, json!({}))?;
         changed.stopped = true;
@@ -1461,6 +1734,11 @@ fn deploy_with(
             } else {
                 None
             };
+            if let Some(drain_err) = error.downcast_ref::<DrainTimeoutError>()
+                && let Some(drain_state) = &drain_err.last_state
+            {
+                receipt["drain"] = drain_state.clone();
+            }
             let message = format!(
                 "{phase} failed: {error:#}; recovery: {}",
                 outcome.steps.join("; ")
@@ -1476,6 +1754,12 @@ fn deploy_with(
             receipt["finished"] = self::stamp().into();
             receipt["finished_at"] = now().into();
             let mut extra = serde_json::Map::new();
+            if let Some(drain_err) = error.downcast_ref::<DrainTimeoutError>()
+                && let Some(drain_state) = &drain_err.last_state
+            {
+                receipt["drain"] = drain_state.clone();
+                extra.insert("drain".into(), drain_state.clone());
+            }
             if let Some(code) = error_code {
                 extra.insert("error_code".into(), code.into());
             }
@@ -2172,20 +2456,12 @@ where
             save_macos_journal(home, &mut journal)?;
             // Mark drain active BEFORE POST so any partial drain or failure lifts maintenance.
             changed.drain = true;
-            runtime.control(Method::POST)?;
-            let until = Instant::now() + drain_timeout;
-            loop {
-                runtime.check_interrupted()?;
-                let state = runtime.control(Method::GET)?;
-                if state["ready"] == true {
-                    break;
-                }
-                ensure!(
-                    Instant::now() < until,
-                    "Hub did not drain before its deadline"
-                );
-                std::thread::sleep(POLL_INTERVAL);
-            }
+            drain_until_ready(
+                runtime,
+                drain_timeout,
+                "Hub did not drain before its deadline",
+                |_, _| Ok(()),
+            )?;
             phase = "stop";
             changed.stopped = true;
             runtime.service_at("stop", &label, &plist_path)?;
@@ -2377,6 +2653,11 @@ where
             } else {
                 None
             };
+            if let Some(drain_err) = error.downcast_ref::<DrainTimeoutError>()
+                && let Some(drain_state) = &drain_err.last_state
+            {
+                receipt["drain"] = drain_state.clone();
+            }
             journal.probe_pid = None;
             if recovered {
                 journal.stage = MacosUpgradeStage::RolledBack;
@@ -2657,26 +2938,24 @@ fn rollback_macos_with(
     let mut drained = journal.stage.initiated_drain();
     if runtime.health().is_some() {
         drained = true;
-        let drain_result = (|| -> Result<()> {
-            runtime.control(Method::POST)?;
-            let until = Instant::now() + drain_timeout;
-            loop {
-                runtime.check_interrupted()?;
-                let state = runtime.control(Method::GET)?;
-                if state["ready"] == true {
-                    break;
-                }
-                ensure!(
-                    Instant::now() < until,
-                    "Hub did not drain before rollback deadline"
-                );
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            Ok(())
-        })();
+        let drain_result = drain_until_ready(
+            &runtime,
+            drain_timeout,
+            "Hub did not drain before rollback deadline",
+            |_, _| Ok(()),
+        );
         if let Err(error) = drain_result {
-            let lifted = runtime.lift().is_ok();
-            let receipt = json!({
+            let lifted = runtime
+                .lift_within(
+                    DRAIN_LIFT_TIMEOUT.min(
+                        runtime
+                            .health_timeout
+                            .saturating_mul(2)
+                            .max(MIN_CONTROL_REQUEST_TIMEOUT),
+                    ),
+                )
+                .is_ok();
+            let mut receipt = json!({
                 "ok": false,
                 "phase": "drain",
                 "error": format!("{error:#}"),
@@ -2684,6 +2963,11 @@ fn rollback_macos_with(
                 "started": stamp,
                 "finished": self::stamp(),
             });
+            if let Some(drain_err) = error.downcast_ref::<DrainTimeoutError>()
+                && let Some(drain_state) = &drain_err.last_state
+            {
+                receipt["drain"] = drain_state.clone();
+            }
             let _ = atomic_json(&result_path, &receipt);
             return Ok(DeployOutcome {
                 exit_code: if lifted { 1 } else { 2 },
@@ -4191,7 +4475,9 @@ exit 0
         let home = dir.path();
         // Simulate run 1: drained 0.12.0 (maintenance=true), stopped service (bootout),
         // wrote stage=stopped to journal, then got SIGKILL'd!
-        runtime.control(Method::POST).unwrap();
+        runtime
+            .control_with_timeout(Method::POST, CONTROL_HTTP_TIMEOUT)
+            .unwrap();
         assert_eq!(runtime.health().unwrap()["drain"], true);
         runtime
             .service_at("stop", "io.github.infranite.steve.hub", &plist_path)
@@ -5307,6 +5593,194 @@ esac
         assert!(
             reopened.maintenance(),
             "restore_at must not mutate SQLite maintenance while instance.lock is held"
+        );
+    }
+
+    #[test]
+    fn drain_helpers_compare_ignoring_age_and_format_blockers() {
+        let a = json!({
+            "maintenance": true,
+            "ready": false,
+            "running": {"http_mutation": 2},
+            "blockers": [{
+                "kind": "activity",
+                "state": "http_mutation",
+                "count": 2,
+                "reason": "waiting_for_activity",
+                "requests": [
+                    {"method": "POST", "route": "/api/channels/cleanup/preview", "started_at": 1000, "age_ms": 12_000},
+                    {"method": "POST", "route": "/api/channels/cleanup/preview", "started_at": 2000, "age_ms": 5_000}
+                ]
+            }]
+        });
+        let same_age_tick = json!({
+            "maintenance": true,
+            "ready": false,
+            "running": {"http_mutation": 2},
+            "blockers": [{
+                "kind": "activity",
+                "state": "http_mutation",
+                "count": 2,
+                "reason": "waiting_for_activity",
+                "requests": [
+                    {"method": "POST", "route": "/api/channels/cleanup/preview", "started_at": 1000, "age_ms": 19_000},
+                    {"method": "POST", "route": "/api/channels/cleanup/preview", "started_at": 2000, "age_ms": 12_000}
+                ]
+            }]
+        });
+        let changed_route = json!({
+            "maintenance": true,
+            "ready": false,
+            "running": {"http_mutation": 2},
+            "blockers": [{
+                "kind": "activity",
+                "state": "http_mutation",
+                "count": 2,
+                "reason": "waiting_for_activity",
+                "requests": [
+                    {"method": "POST", "route": "/api/other", "started_at": 1000, "age_ms": 19_000}
+                ]
+            }]
+        });
+        assert!(drain_structurally_equal(&a, &same_age_tick));
+        assert!(!drain_structurally_equal(&a, &changed_route));
+        assert_eq!(
+            format_drain_blockers(&a).as_deref(),
+            Some("POST /api/channels/cleanup/preview (x2, oldest 12s)")
+        );
+    }
+
+    #[test]
+    fn slow_drain_control_calls_never_extend_deploy_past_deadline_plus_lift_budget() {
+        let (_dir, candidate, mut runtime, _service, journal) = runtime_fixture(false, false);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let maintenance = Arc::new(AtomicBool::new(false));
+        let maintenance_srv = maintenance.clone();
+        let get_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_count_srv = get_count.clone();
+        let thread = std::thread::spawn(move || {
+            loop {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let line = request(&mut stream);
+                if line.starts_with("POST /internal/upgrade/drain") {
+                    std::thread::sleep(Duration::from_millis(50));
+                    maintenance_srv.store(true, Ordering::SeqCst);
+                    response(
+                        stream,
+                        200,
+                        json!({
+                            "maintenance": true,
+                            "ready": false,
+                            "running": {"http_mutation": 1},
+                            "blockers": [{
+                                "kind": "activity",
+                                "state": "http_mutation",
+                                "count": 1,
+                                "reason": "waiting_for_activity",
+                                "requests": [{
+                                    "method": "POST",
+                                    "route": "/api/channels/cleanup/preview",
+                                    "started_at": 1000,
+                                    "age_ms": 50
+                                }]
+                            }]
+                        }),
+                    );
+                } else if line.starts_with("GET /internal/upgrade/drain") {
+                    if !maintenance_srv.load(Ordering::SeqCst) {
+                        response(stream, 200, json!({"ready": true, "maintenance": false}));
+                        continue;
+                    }
+                    let n = get_count_srv.fetch_add(1, Ordering::SeqCst);
+                    // First GET returns within budget; second GET intentionally exceeds remaining
+                    // drain_budget so the client must cut it off at `deadline`.
+                    let delay_ms = if n == 0 { 80 } else { 400 };
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    response(
+                        stream,
+                        200,
+                        json!({
+                            "maintenance": true,
+                            "ready": false,
+                            "running": {"http_mutation": 1},
+                            "blockers": [{
+                                "kind": "activity",
+                                "state": "http_mutation",
+                                "count": 1,
+                                "reason": "waiting_for_activity",
+                                "requests": [{
+                                    "method": "POST",
+                                    "route": "/api/channels/cleanup/preview",
+                                    "started_at": 1000,
+                                    "age_ms": 330 + (n as u64) * 200
+                                }]
+                            }]
+                        }),
+                    );
+                } else if line.starts_with("DELETE /internal/upgrade/drain") {
+                    maintenance_srv.store(false, Ordering::SeqCst);
+                    response(stream, 200, json!({"ready": false, "maintenance": false}));
+                } else {
+                    response(
+                        stream,
+                        200,
+                        json!({"version":"1.2.2","web_version":"1.2.2","build_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","drain":maintenance_srv.load(Ordering::SeqCst),"recovery":{"state":"ready"}}),
+                    );
+                }
+            }
+        });
+
+        runtime.address = address.to_string();
+        let drain_budget = Duration::from_millis(560);
+        let started = Instant::now();
+        let outcome = deploy_with(&runtime, &candidate, &journal, drain_budget).unwrap();
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(address);
+        thread.join().unwrap();
+
+        assert_eq!(outcome.exit_code, 1, "{}", outcome.receipt);
+        assert!(
+            !maintenance.load(Ordering::SeqCst),
+            "maintenance must be lifted on drain timeout"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow drain + lift must stay tightly bounded (got {elapsed:?})"
+        );
+        let err = outcome.receipt["error"].as_str().unwrap();
+        assert!(
+            err.contains("POST /api/channels/cleanup/preview"),
+            "error must name blocking route: {err}"
+        );
+        let saved = json_file(journal.path.as_ref().unwrap()).unwrap();
+        assert_eq!(saved["phase"], "failed");
+        assert_eq!(
+            saved["drain"]["blockers"][0]["requests"][0]["route"],
+            "/api/channels/cleanup/preview"
+        );
+        assert_eq!(
+            outcome.receipt["drain"]["blockers"][0]["requests"][0]["route"],
+            "/api/channels/cleanup/preview"
         );
     }
 }
