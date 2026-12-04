@@ -344,6 +344,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/164.sql"),
     // 165: strip stale WebSocket `url`/`pin` from socket-credential `ext_ws` connections (#986).
     include_str!("../migrations/165.sql"),
+    // 166: partial covering indexes for conversation list replied filter and unseen counts (#994).
+    include_str!("../migrations/166.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
