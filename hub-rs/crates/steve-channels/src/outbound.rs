@@ -663,8 +663,16 @@ struct ComposedMeta {
 }
 
 fn has_untracked_inputs_in_json(v: &serde_json::Value) -> bool {
-    match v.get("untracked_inputs") {
-        None | Some(serde_json::Value::Null) => false,
+    if v.is_null() {
+        return false;
+    }
+    let Some(obj) = v.as_object() else {
+        // Any non-null, non-object JSON payload (including raw malformed JSON strings preserved by
+        // `composer_result`) fails closed so neither `Mode::Own` nor `Mode::Bot` can skip step 3.
+        return true;
+    };
+    match obj.get("untracked_inputs") {
+        None => false,
         Some(serde_json::Value::Array(items)) => {
             if items.is_empty() {
                 return false;
@@ -713,6 +721,9 @@ fn merge_untracked_input_into_json(
     };
     let marker = serde_json::to_value(input)?;
     let entry = obj.entry("untracked_inputs").or_insert_with(|| json!([]));
+    if entry.is_null() {
+        *entry = json!([]);
+    }
     let Some(arr) = entry.as_array_mut() else {
         // Malformed non-array `untracked_inputs` already fails closed in `has_untracked_inputs_in_json`.
         return Ok(None);
@@ -5788,6 +5799,213 @@ mod permission_tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn composed_json_malformed_and_null_untracked_inputs_fail_closed_in_both_modes() {
+        use super::{
+            allow_internal_skip_later, composed_of, has_untracked_inputs_in_json,
+            merge_untracked_input_into_json, record_composed_untracked_input,
+        };
+        use crate::deliver::{Generation, Outcome, UntrackedInput};
+        use crate::spaces::Mode;
+        use serde_json::json;
+        use steve_modules::testkit::{TestEnv, WS};
+
+        // Whole `composed` = null stays false (absent provenance, not a malformed payload).
+        assert!(!has_untracked_inputs_in_json(&serde_json::Value::Null));
+
+        // Pure JSON checks for G2-1 (`untracked_inputs: null`) and G2-2 (non-object JSON).
+        for bad in [
+            json!("corrupt"),
+            json!([1, 2]),
+            json!(42),
+            json!(true),
+            json!({"outcome": "reply", "untracked_inputs": null}),
+        ] {
+            let has_untracked = has_untracked_inputs_in_json(&bad);
+            assert!(has_untracked, "expected fail-closed for composed={bad}");
+            let composed = bad["outcome"] == "reply";
+            for mode in [Mode::Own, Mode::Bot] {
+                assert!(
+                    !allow_internal_skip_later(true, mode, "none", composed, has_untracked),
+                    "expected no skip for mode={mode:?}, composed={bad}"
+                );
+            }
+        }
+
+        // G2-1: `merge_untracked_input_into_json` normalizes `untracked_inputs: null` to `[]`
+        // before appending `EditedDraft`, preserving `outcome` and `style_samples`.
+        let normalized = merge_untracked_input_into_json(
+            json!({
+                "outcome": "reply",
+                "style_samples": ["sample 1"],
+                "untracked_inputs": null
+            }),
+            UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("null untracked_inputs should normalize and append");
+        assert_eq!(normalized["outcome"], "reply");
+        assert_eq!(normalized["style_samples"], json!(["sample 1"]));
+        assert_eq!(normalized["untracked_inputs"], json!(["edited_draft"]));
+        assert!(has_untracked_inputs_in_json(&normalized));
+
+        // G2-2: non-null non-object payloads stay untouched and fail closed.
+        for non_obj in [json!("corrupt"), json!([1, 2]), json!(42), json!(true)] {
+            assert!(
+                merge_untracked_input_into_json(non_obj, UntrackedInput::EditedDraft)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // End-to-end SQLite round-trip (`composer_result` -> `composed_of` -> `allow_internal_skip_later`),
+        // covering O1 (syntactically broken raw JSON), G2-1, G2-2, SQL NULL, and normal `keep_composed`.
+        let env = TestEnv::new(|_| {});
+        env.store()
+            .write(|w| {
+                let conn = steve_store::testkit::sqlite_writer(w);
+                conn.execute(
+                    "INSERT INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated)
+                     VALUES('spc_g2', ?1, 'feishu', 'group', 'oc_g2', 'G2 Test', 1, 1)",
+                    [WS],
+                )
+                .unwrap();
+                let insert_raw = |id: &str, raw: Option<&str>| {
+                    conn.execute(
+                        "INSERT INTO chan_messages(id, workspace_id, space_id, direction, text, status, created, seen_by, composed)
+                         VALUES(?1, ?2, 'spc_g2', 'out', 'draft', 'draft', 1, 0, ?3)",
+                        (id, WS, raw),
+                    )
+                    .unwrap();
+                };
+                insert_raw("cm_sql_null", None);
+                insert_raw("cm_json_null", Some("null"));
+                insert_raw("cm_str", Some(r#""corrupt""#));
+                insert_raw("cm_arr", Some("[1,2]"));
+                insert_raw("cm_num", Some("42"));
+                insert_raw("cm_bool", Some("true"));
+                insert_raw(
+                    "cm_null_field",
+                    Some(r#"{"outcome":"reply","style_samples":["s1"],"untracked_inputs":null}"#),
+                );
+                insert_raw("cm_bad_syntax", Some("{not valid json"));
+                insert_raw("cm_empty_raw", Some(""));
+                insert_raw("cm_clean", None);
+                insert_raw("cm_tracked_research", None);
+
+                let clean_gen = Generation {
+                    outcome: Outcome::Reply,
+                    model: "m1".into(),
+                    style_samples: vec!["s1".into()],
+                    ..Generation::default()
+                };
+                crate::decide::keep_composed(w, "cm_clean", &clean_gen)?;
+
+                let mut research_gen = clean_gen;
+                research_gen.record_untracked_input(UntrackedInput::Research);
+                crate::decide::keep_composed(w, "cm_tracked_research", &research_gen)?;
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+
+        env.store()
+            .read(|r| {
+                for id in ["cm_sql_null", "cm_json_null"] {
+                    let meta = composed_of(r, id)?;
+                    assert!(!meta.composed, "{id} should not be marked composed");
+                    assert!(
+                        !meta.has_untracked_inputs,
+                        "{id} whole-null composed must stay false"
+                    );
+                }
+
+                for id in [
+                    "cm_str",
+                    "cm_arr",
+                    "cm_num",
+                    "cm_bool",
+                    "cm_null_field",
+                    "cm_bad_syntax",
+                    "cm_empty_raw",
+                    "cm_tracked_research",
+                ] {
+                    let meta = composed_of(r, id)?;
+                    assert!(meta.has_untracked_inputs, "{id} must fail closed");
+                    for mode in [Mode::Own, Mode::Bot] {
+                        assert!(
+                            !allow_internal_skip_later(
+                                true,
+                                mode,
+                                "none",
+                                meta.composed,
+                                meta.has_untracked_inputs
+                            ),
+                            "{id} must refuse internal_skip for mode={mode:?}"
+                        );
+                    }
+                }
+
+                // Normal `keep_composed` output behaves identically to before.
+                let clean = composed_of(r, "cm_clean")?;
+                assert!(clean.composed);
+                assert!(!clean.has_untracked_inputs);
+                assert_eq!(clean.style_samples, ["s1"]);
+                for mode in [Mode::Own, Mode::Bot] {
+                    assert!(
+                        allow_internal_skip_later(
+                            true,
+                            mode,
+                            "none",
+                            clean.composed,
+                            clean.has_untracked_inputs
+                        ),
+                        "clean keep_composed output must remain eligible for mode={mode:?}"
+                    );
+                }
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+
+        // Recording `EditedDraft` normalizes `untracked_inputs: null` in DB and leaves malformed
+        // raw JSON intact while keeping both fail-closed.
+        env.store()
+            .write(|w| {
+                record_composed_untracked_input(w, "cm_null_field", UntrackedInput::EditedDraft)?;
+                record_composed_untracked_input(w, "cm_bad_syntax", UntrackedInput::EditedDraft)?;
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+        env.store()
+            .read(|r| {
+                let updated = steve_store::channel_message_repo::outbound::composer_result(
+                    r,
+                    "cm_null_field",
+                )?;
+                assert_eq!(updated["outcome"], "reply");
+                assert_eq!(updated["style_samples"], json!(["s1"]));
+                assert_eq!(updated["untracked_inputs"], json!(["edited_draft"]));
+
+                let bad_raw = steve_store::channel_message_repo::outbound::composer_result(
+                    r,
+                    "cm_bad_syntax",
+                )?;
+                assert_eq!(bad_raw, serde_json::Value::String("{not valid json".into()));
+                let bad_meta = composed_of(r, "cm_bad_syntax")?;
+                assert!(bad_meta.has_untracked_inputs);
+                for mode in [Mode::Own, Mode::Bot] {
+                    assert!(!allow_internal_skip_later(
+                        true,
+                        mode,
+                        "none",
+                        bad_meta.composed,
+                        bad_meta.has_untracked_inputs
+                    ));
+                }
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
     }
 
     #[test]
