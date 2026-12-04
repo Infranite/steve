@@ -15,11 +15,10 @@ use std::time::{Duration, Instant};
 
 use steve_channel_api::{
     AccountMode, AckBatchReq, AuthState, CapabilityKey, ChannelDriver, ChannelError,
-    ChannelErrorCode, ChannelHello, ConfigureCapabilitiesReq, DepartmentRef, EventId, GapScope,
-    HistoryOrder, HistoryReq, IdentityKeyKind, InboundEnvelope, InboundEvent, MAX_DEPT_CHAIN_DEPTH,
-    MAX_DIRECT_REPORTS_SEED, MAX_REPORTING_CHAIN_HOPS, OrgMemberProfile, OrgPersonRecord,
-    RemoteSpaceId, StreamGapEvent, SubscribeFrom, SubscribeReq, SyncCursor, TenantInfo, TenantKind,
-    TimestampMs,
+    ChannelErrorCode, ChannelHello, ConfigureCapabilitiesReq, DepartmentRef, GapScope,
+    IdentityKeyKind, MAX_DEPT_CHAIN_DEPTH, MAX_DIRECT_REPORTS_SEED, MAX_REPORTING_CHAIN_HOPS,
+    OrgMemberProfile, OrgPersonRecord, RemoteSpaceId, StreamGapEvent, StreamGapReason,
+    SubscribeFrom, SubscribeReq, SyncCursor, TenantInfo, TenantKind, TimestampMs,
 };
 use steve_modules::accounts::{
     AvatarAsset, CHANNEL_TENANT_SYSTEM, Enrichment, ExtraHandle, TenantHint, enrich,
@@ -46,8 +45,6 @@ pub const V2_DIRECTORY_SYNC_COOLDOWN: Duration = Duration::from_secs(300);
 const HTTP_SERVER_ERROR_MIN: u16 = 500;
 /// HTTP status for rate limiting, treated as transient/recoverable for inbound delivery.
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
-/// Timestamp precision (1 second) assigned to synthetic envelopes recovered via history backfill.
-const BACKFILL_TIME_PRECISION_MS: u32 = 1000;
 
 static LAST_DIRECTORY_SYNC: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -161,17 +158,73 @@ pub const V2_RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// Per-RPC deadline for handshake, subscribe, ack, and history backfill calls.
 pub const V2_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Bounded per-call timeout for inline `channel.v2` inbound `get_space` metadata prefetches so a
+/// stalled remote gateway cannot stall a connection's serial event stream by multiples of `V2_CALL_TIMEOUT`.
+pub const V2_SPACE_PREFETCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Short negative/empty-name cooldown TTL keyed by `(connection_id, space_id)` after a failed,
+/// timed-out, mismatched, unsupported, or empty-name inbound `get_space` prefetch.
+pub const V2_SPACE_PREFETCH_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// Maximum messages requested per `list_history` page during bounded `StreamGap` backfill.
 pub const V2_GAP_BACKFILL_PAGE_LIMIT: u32 = 50;
 
 /// Maximum `list_history` pages fetched per space per `StreamGap` event.
 pub const V2_GAP_BACKFILL_MAX_PAGES: usize = 5;
 
-/// Maximum spaces backfilled for a single `GapScope::All` stream gap event.
-pub const V2_GAP_BACKFILL_MAX_SPACES: usize = 20;
+/// Maximum spaces backfilled for a single `GapScope::All` stream gap or `cursor_reset` event.
+/// Sized at 500 so personal accounts with 200–300+ active groups/DMs are all covered rather than
+/// truncating past the 20th most recent space.
+pub const V2_GAP_BACKFILL_MAX_SPACES: usize = 500;
 
-/// Default lookback window used when `subscribe(Resume)` fails with `CursorUnknown`/`CursorTooOld`.
-pub const V2_CURSOR_RESET_LOOKBACK_MS: i64 = 15 * 60_000;
+/// Pacing pause between consecutive spaces inside a background gap backfill run (50ms) so multi-hundred-space catch-ups avoid bursting upstream plugin/platform rate limits.
+pub const V2_GAP_BACKFILL_SPACE_PACING: Duration = Duration::from_millis(50);
+
+/// Total `list_history` RPC budget across a single background gap backfill run (1,000 requests), preventing runaway page loops on `GapScope::All`.
+pub const V2_GAP_BACKFILL_MAX_REQUESTS: usize = 1_000;
+
+/// Total wall-clock time budget for one background gap backfill run (5 minutes).
+pub const V2_GAP_BACKFILL_MAX_DURATION: Duration = Duration::from_secs(5 * 60);
+
+/// Initial exponential backoff when background gap backfill hits `RateLimited` (2 seconds).
+pub const V2_GAP_BACKFILL_RATE_LIMIT_BACKOFF_BASE: Duration = Duration::from_secs(2);
+
+/// Maximum exponential backoff ceiling for consecutive `RateLimited` responses during gap backfill (30 seconds).
+pub const V2_GAP_BACKFILL_RATE_LIMIT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Consecutive `RateLimited` space failures tolerated before circuit-breaking the current gap backfill run (3).
+pub const V2_GAP_BACKFILL_MAX_CONSECUTIVE_RATE_LIMITS: usize = 3;
+
+/// Minimum elapsed outage since an initial `NULL`-token connection baseline was saved before a reconnect triggers `cursor_reset` gap backfill (60 seconds). Prevents short config/pause reconnects on fresh/quiet connections from issuing unneeded `list_history` scans.
+pub const V2_BASELINE_RECONNECT_MIN_GAP: Duration = Duration::from_secs(60);
+
+/// Fallback lookback window used when `subscribe(Resume)` fails with `CursorUnknown`/`CursorTooOld`
+/// and no prior `chan_cursors.updated` baseline exists (15 minutes).
+pub const V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS: i64 = 15 * 60_000;
+
+/// Safety overlap subtracted from `chan_cursors.updated` on `cursor_reset` backfill (60 seconds)
+/// to absorb clock skew and event-delivery boundaries.
+pub const V2_CURSOR_RESET_OVERLAP_MS: i64 = 60_000;
+
+/// Hard upper bound on `cursor_reset` lookback depth (24 hours) so long-dormant connections
+/// bound reconnect backfill work while relying on on-demand space sync for older openings.
+pub const V2_CURSOR_RESET_MAX_LOOKBACK_MS: i64 = 24 * 60 * 60_000;
+
+/// Computes the inclusive start timestamp (`from_ms`) for `cursor_reset` gap backfill from the
+/// persisted cursor's previous `updated` timestamp, bounded by [`V2_CURSOR_RESET_MAX_LOOKBACK_MS`].
+pub fn compute_cursor_reset_from_ms(last_cursor_updated_ms: Option<i64>, now_ms: i64) -> i64 {
+    let floor = now_ms
+        .saturating_sub(V2_CURSOR_RESET_MAX_LOOKBACK_MS)
+        .max(0);
+    match last_cursor_updated_ms {
+        Some(ts) if ts > 0 && ts <= now_ms => {
+            ts.saturating_sub(V2_CURSOR_RESET_OVERLAP_MS).max(floor)
+        }
+        _ => now_ms
+            .saturating_sub(V2_CURSOR_RESET_DEFAULT_LOOKBACK_MS)
+            .max(floor),
+    }
+}
 
 /// Tunable bounds for [`run_v2_session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +235,13 @@ pub struct V2SessionConfig {
     pub gap_page_limit: u32,
     pub gap_max_pages: usize,
     pub gap_max_spaces: usize,
+    pub gap_space_pacing: Duration,
+    pub gap_max_requests: usize,
+    pub gap_max_duration: Duration,
+    pub gap_rate_limit_backoff_base: Duration,
+    pub gap_rate_limit_backoff_max: Duration,
+    pub gap_max_consecutive_rate_limits: usize,
+    pub baseline_reconnect_min_gap: Duration,
 }
 
 impl Default for V2SessionConfig {
@@ -193,6 +253,13 @@ impl Default for V2SessionConfig {
             gap_page_limit: V2_GAP_BACKFILL_PAGE_LIMIT,
             gap_max_pages: V2_GAP_BACKFILL_MAX_PAGES,
             gap_max_spaces: V2_GAP_BACKFILL_MAX_SPACES,
+            gap_space_pacing: V2_GAP_BACKFILL_SPACE_PACING,
+            gap_max_requests: V2_GAP_BACKFILL_MAX_REQUESTS,
+            gap_max_duration: V2_GAP_BACKFILL_MAX_DURATION,
+            gap_rate_limit_backoff_base: V2_GAP_BACKFILL_RATE_LIMIT_BACKOFF_BASE,
+            gap_rate_limit_backoff_max: V2_GAP_BACKFILL_RATE_LIMIT_BACKOFF_MAX,
+            gap_max_consecutive_rate_limits: V2_GAP_BACKFILL_MAX_CONSECUTIVE_RATE_LIMITS,
+            baseline_reconnect_min_gap: V2_BASELINE_RECONNECT_MIN_GAP,
         }
     }
 }
@@ -941,16 +1008,27 @@ pub async fn run_v2_session_with_liveness(
                 .await;
     }
 
+    struct CancelOnDrop(CancellationToken);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    let session_cancel = cancel.child_token();
+    let _stop_gap_on_exit = CancelOnDrop(session_cancel.clone());
+
     let result = run_subscription_loop(
         &ch,
         &ws,
         &connection_id,
         &bound,
         cfg,
-        &cancel,
+        &session_cancel,
         &transport_closed,
     )
     .await;
+    drop(_stop_gap_on_exit);
     ch.drivers().unregister(&connection_id);
     ch.live_turns().drop_connection(&connection_id);
     result
@@ -967,6 +1045,7 @@ async fn run_subscription_loop(
 ) -> Result<(), V2SessionError> {
     let mut backoff = cfg.reconnect_base;
     let mut attempt: u64 = 0;
+    let gap_worker = GapBackfillCoordinator::default();
 
     loop {
         if cancel.is_cancelled() {
@@ -987,17 +1066,23 @@ async fn run_subscription_loop(
 
         let saved_cursor = ch
             .store()
-            .read(|r| channel_positions::external_token(r, connection_id, V2_CURSOR_CONTAINER))?;
+            .read(|r| channel_positions::external_cursor(r, connection_id, V2_CURSOR_CONTAINER))?;
+        let resume_token = saved_cursor
+            .as_ref()
+            .and_then(|c| c.token.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
         let req = SubscribeReq {
-            from: match saved_cursor {
-                Some(ref raw) if !raw.trim().is_empty() => SubscribeFrom::Resume {
-                    cursor: SyncCursor::new(raw.clone()),
+            from: match resume_token {
+                Some(ref tok) => SubscribeFrom::Resume {
+                    cursor: SyncCursor::new(tok.clone()),
                 },
-                _ => SubscribeFrom::Now,
+                None => SubscribeFrom::Now,
             },
         };
 
-        let mut cursor_reset = false;
+        let mut backfill_baseline: Option<i64> = None;
         let sub_res = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             res = tokio::time::timeout(cfg.call_timeout, bound.driver().subscribe(req)) => res,
@@ -1006,6 +1091,40 @@ async fn run_subscription_loop(
         let (sub, mut rx) = match sub_res {
             Ok(Ok(pair)) => {
                 backoff = cfg.reconnect_base;
+                if resume_token.is_none() {
+                    let baseline_min_gap_ms =
+                        i64::try_from(cfg.baseline_reconnect_min_gap.as_millis())
+                            .unwrap_or(i64::MAX);
+                    match saved_cursor {
+                        None => {
+                            let now = ch.now();
+                            let _ = ch.store().write(|w| {
+                                channel_positions::save_external_baseline(
+                                    w,
+                                    ws,
+                                    connection_id,
+                                    V2_CURSOR_CONTAINER,
+                                    now,
+                                )
+                            });
+                        }
+                        // Cleared live cursor tokens (`""`) from `CursorUnknown`/`CursorTooOld`
+                        // must always backfill on reconnect retries regardless of short retry delay.
+                        Some(ref cur) if cur.token.as_deref() == Some("") && cur.updated > 0 => {
+                            backfill_baseline = Some(cur.updated);
+                        }
+                        // Initial SQL `NULL` baseline (no live cursor token ever observed) only
+                        // triggers gap backfill after an actual outage >= `baseline_reconnect_min_gap`,
+                        // avoiding spurious `list_history` calls during sub-minute PATCH/pause cycles.
+                        Some(ref cur)
+                            if cur.updated > 0
+                                && ch.now().saturating_sub(cur.updated) >= baseline_min_gap_ms =>
+                        {
+                            backfill_baseline = Some(cur.updated);
+                        }
+                        Some(_) => {}
+                    }
+                }
                 pair
             }
             Ok(Err(err))
@@ -1019,21 +1138,26 @@ async fn run_subscription_loop(
                     "reason" => "cursor_reset",
                 )
                 .increment(1);
-                // S6: Invalidate membership verification and clear the expired cursor immediately
-                // so a subsequent disconnect/restart does not keep looping on the same stale token.
+                // S6: Invalidate membership verification and clear the expired token (via CAS) while
+                // preserving `chan_cursors.updated` so interrupted retries still know when live
+                // streaming last succeeded.
                 clear_connection_membership_verified(ch, connection_id);
-                let now = ch.now();
-                let _ = ch.store().write(|w| {
-                    channel_positions::save_external_token(
-                        w,
-                        ws,
-                        connection_id,
-                        V2_CURSOR_CONTAINER,
-                        "",
-                        now,
-                    )
-                });
-                cursor_reset = true;
+                let prior_updated = saved_cursor.as_ref().map(|c| c.updated).unwrap_or(0);
+                if let Some(ref stale) = resume_token
+                    && let Ok(false) = ch.store().write(|w| {
+                        channel_positions::clear_external_token_preserving_updated(
+                            w,
+                            connection_id,
+                            V2_CURSOR_CONTAINER,
+                            stale,
+                        )
+                    })
+                {
+                    tracing::debug!(
+                        connection = connection_id,
+                        "channel.v2 cursor clear CAS skipped because cursor row changed concurrently"
+                    );
+                }
                 let fallback_res = tokio::select! {
                     _ = cancel.cancelled() => return Ok(()),
                     res = tokio::time::timeout(
@@ -1046,6 +1170,7 @@ async fn run_subscription_loop(
                 match fallback_res {
                     Ok(Ok(pair)) => {
                         backoff = cfg.reconnect_base;
+                        backfill_baseline = Some(prior_updated);
                         pair
                     }
                     Ok(Err(e)) => {
@@ -1109,15 +1234,31 @@ async fn run_subscription_loop(
             }
         };
 
-        if cursor_reset {
+        if let Some(baseline_ts) = backfill_baseline {
             let now = ch.now();
+            let prior = (baseline_ts > 0).then_some(baseline_ts);
+            let from_ms = compute_cursor_reset_from_ms(prior, now);
+            metrics::histogram!("steve_channel_v2_cursor_reset_lookback_seconds")
+                .record(now.saturating_sub(from_ms) as f64 / 1000.0);
             let gap = StreamGapEvent {
                 reason: steve_channel_api::StreamGapReason::CursorExpired,
                 affected_spaces: GapScope::All,
-                from_ms: TimestampMs::new(now.saturating_sub(V2_CURSOR_RESET_LOOKBACK_MS)),
+                from_ms: TimestampMs::new(from_ms),
                 to_ms: TimestampMs::new(now),
             };
-            let _ = backfill_gap_cancellable(ch, ws, connection_id, bound, &gap, cfg, cancel).await;
+            gap_worker.enqueue(
+                ch,
+                ws,
+                connection_id,
+                bound,
+                cfg,
+                cancel,
+                PendingGapJob {
+                    gap,
+                    source: "cursor_reset",
+                    advance_baseline_from: (baseline_ts > 0).then_some(baseline_ts),
+                },
+            );
         }
 
         let mut stream_reason = "stream_closed";
@@ -1134,19 +1275,24 @@ async fn run_subscription_loop(
             let mut recoverable_failed = false;
             for env in batch.events {
                 let event_id = env.event_id.as_str().to_owned();
-                match inbound_v2::handle_envelope(ch, ws, bound, env).await {
+                match inbound_v2::handle_envelope_with_timeout(ch, ws, bound, env, cfg.call_timeout)
+                    .await
+                {
                     Ok(InboundV2Outcome::StreamGapRequested(gap)) => {
                         clear_connection_membership_verified(ch, connection_id);
-                        let _ = backfill_gap_cancellable(
+                        gap_worker.enqueue(
                             ch,
                             ws,
                             connection_id,
                             bound,
-                            &gap,
                             cfg,
                             cancel,
-                        )
-                        .await;
+                            PendingGapJob {
+                                gap,
+                                source: "stream_gap",
+                                advance_baseline_from: None,
+                            },
+                        );
                     }
                     Ok(InboundV2Outcome::AuthStateUpdated(AuthState::AuthRequired)) => {
                         auth_revoked = true;
@@ -1254,6 +1400,16 @@ async fn run_subscription_loop(
     }
 }
 
+async fn sleep_with_cancel(cancel: &CancellationToken, delay: Duration) -> bool {
+    if delay.is_zero() {
+        return !cancel.is_cancelled();
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
 async fn sleep_backoff(
     cancel: &CancellationToken,
     backoff: &mut Duration,
@@ -1267,9 +1423,229 @@ async fn sleep_backoff(
     .increment(1);
     let delay = *backoff;
     *backoff = (*backoff).saturating_mul(2).min(max_backoff);
-    tokio::select! {
-        _ = cancel.cancelled() => false,
-        _ = tokio::time::sleep(delay) => true,
+    sleep_with_cancel(cancel, delay).await
+}
+
+#[derive(Debug, Clone)]
+struct PendingGapJob {
+    gap: StreamGapEvent,
+    source: &'static str,
+    advance_baseline_from: Option<i64>,
+}
+
+impl PendingGapJob {
+    fn merge(self, newer: Self, max_spaces: usize) -> Self {
+        let from_ms = TimestampMs::new(self.gap.from_ms.as_i64().min(newer.gap.from_ms.as_i64()));
+        let to_ms = TimestampMs::new(self.gap.to_ms.as_i64().max(newer.gap.to_ms.as_i64()));
+        let reason = if matches!(self.gap.reason, StreamGapReason::CursorExpired)
+            || matches!(newer.gap.reason, StreamGapReason::CursorExpired)
+        {
+            StreamGapReason::CursorExpired
+        } else {
+            newer.gap.reason
+        };
+        let affected_spaces = match (self.gap.affected_spaces, newer.gap.affected_spaces) {
+            (GapScope::All, _) | (_, GapScope::All) => GapScope::All,
+            (GapScope::List { spaces: a }, GapScope::List { spaces: b }) => {
+                let mut seen = HashSet::with_capacity(a.len() + b.len());
+                let mut merged = Vec::with_capacity((a.len() + b.len()).min(max_spaces));
+                for sp in a.into_iter().chain(b) {
+                    if merged.len() >= max_spaces {
+                        break;
+                    }
+                    if seen.insert(sp.as_str().to_owned()) {
+                        merged.push(sp);
+                    }
+                }
+                GapScope::List { spaces: merged }
+            }
+        };
+        let source = if self.source == "cursor_reset" || newer.source == "cursor_reset" {
+            "cursor_reset"
+        } else {
+            newer.source
+        };
+        let advance_baseline_from = match (self.advance_baseline_from, newer.advance_baseline_from)
+        {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            gap: StreamGapEvent {
+                reason,
+                affected_spaces,
+                from_ms,
+                to_ms,
+            },
+            source,
+            advance_baseline_from,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GapBackfillState {
+    running: bool,
+    pending: Option<PendingGapJob>,
+}
+
+#[derive(Clone, Default)]
+struct GapBackfillCoordinator {
+    state: Arc<Mutex<GapBackfillState>>,
+}
+
+impl GapBackfillCoordinator {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, GapBackfillState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue(
+        &self,
+        ch: &Channels,
+        ws: &str,
+        connection_id: &str,
+        bound: &Arc<BoundDriver>,
+        cfg: V2SessionConfig,
+        cancel: &CancellationToken,
+        job: PendingGapJob,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if !crate::history_sync::driver_supports_history(bound) {
+            tracing::debug!(
+                connection = connection_id,
+                source = job.source,
+                "channel.v2 gap backfill skipped: driver lacks space history capability"
+            );
+            metrics::counter!(
+                "steve_channel_history_sync_total",
+                "source" => job.source,
+                "outcome" => "unsupported",
+            )
+            .increment(1);
+            return;
+        }
+
+        let mut guard = self.lock_state();
+        if guard.running {
+            guard.pending = Some(match guard.pending.take() {
+                Some(prev) => prev.merge(job.clone(), cfg.gap_max_spaces),
+                None => job.clone(),
+            });
+            metrics::counter!(
+                "steve_channel_history_sync_total",
+                "source" => job.source,
+                "outcome" => "coalesced",
+            )
+            .increment(1);
+            return;
+        }
+        guard.running = true;
+        drop(guard);
+
+        let coord = self.clone();
+        let ch = ch.clone();
+        let ws = ws.to_owned();
+        let connection_id = connection_id.to_owned();
+        let bound = Arc::clone(bound);
+        let cancel = cancel.clone();
+
+        tokio::spawn(async move {
+            struct RunningResetGuard {
+                coord: GapBackfillCoordinator,
+                disarmed: bool,
+            }
+            impl Drop for RunningResetGuard {
+                fn drop(&mut self) {
+                    if !self.disarmed {
+                        let mut st = self.coord.lock_state();
+                        st.running = false;
+                        st.pending = None;
+                    }
+                }
+            }
+
+            let mut reset_guard = RunningResetGuard {
+                coord: coord.clone(),
+                disarmed: false,
+            };
+            let mut current = job;
+            loop {
+                let outcome = backfill_gap_with_source(
+                    &ch,
+                    &ws,
+                    &connection_id,
+                    &bound,
+                    &current.gap,
+                    cfg,
+                    &cancel,
+                    current.source,
+                )
+                .await;
+
+                // S1: Advance the persisted baseline ONLY when every space completed cleanly.
+                let new_now = current.gap.to_ms.as_i64();
+                if let Some(baseline_ts) = current.advance_baseline_from
+                    && outcome.completed_cleanly()
+                    && !cancel.is_cancelled()
+                    && baseline_ts > 0
+                    && new_now > baseline_ts
+                    && let Err(err) = ch.store().write(|w| {
+                        channel_positions::advance_external_baseline(
+                            w,
+                            &connection_id,
+                            V2_CURSOR_CONTAINER,
+                            baseline_ts,
+                            new_now,
+                        )
+                    })
+                {
+                    tracing::warn!(
+                        connection = connection_id,
+                        "channel.v2 failed to advance cursor baseline after gap backfill: {err}"
+                    );
+                }
+
+                let mut st = coord.lock_state();
+                if cancel.is_cancelled() {
+                    st.pending = None;
+                    st.running = false;
+                    reset_guard.disarmed = true;
+                    break;
+                }
+                if let Some(next) = st.pending.take() {
+                    current = next;
+                } else {
+                    st.running = false;
+                    reset_guard.disarmed = true;
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct GapBackfillOutcome {
+    recovered: usize,
+    failed_spaces: usize,
+    truncated_spaces: usize,
+    budget_exhausted: bool,
+    cancelled: bool,
+    skipped_unsupported: bool,
+    aborted_reason: Option<&'static str>,
+}
+
+impl GapBackfillOutcome {
+    const fn completed_cleanly(&self) -> bool {
+        self.failed_spaces == 0
+            && self.truncated_spaces == 0
+            && !self.budget_exhausted
+            && !self.cancelled
+            && !self.skipped_unsupported
+            && self.aborted_reason.is_none()
     }
 }
 
@@ -1287,8 +1663,8 @@ pub async fn backfill_gap(
     backfill_gap_cancellable(ch, ws, connection_id, bound, gap, cfg, &never).await
 }
 
-/// Cancellable variant of [`backfill_gap`] used inside [`run_subscription_loop`], honoring
-/// `cancel` across spaces/pages and stopping immediately if a plugin repeats `next_page_token`.
+/// Cancellable variant of [`backfill_gap`], honoring `cancel` across spaces/pages and
+/// stopping immediately if a plugin repeats `next_page_token`.
 pub async fn backfill_gap_cancellable(
     ch: &Channels,
     ws: &str,
@@ -1298,9 +1674,46 @@ pub async fn backfill_gap_cancellable(
     cfg: V2SessionConfig,
     cancel: &CancellationToken,
 ) -> usize {
+    backfill_gap_with_source(ch, ws, connection_id, bound, gap, cfg, cancel, "stream_gap")
+        .await
+        .recovered
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn backfill_gap_with_source(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    bound: &BoundDriver,
+    gap: &StreamGapEvent,
+    cfg: V2SessionConfig,
+    cancel: &CancellationToken,
+    source: &'static str,
+) -> GapBackfillOutcome {
     if cancel.is_cancelled() {
-        return 0;
+        return GapBackfillOutcome {
+            cancelled: true,
+            ..GapBackfillOutcome::default()
+        };
     }
+    if !crate::history_sync::driver_supports_history(bound) {
+        tracing::debug!(
+            connection = connection_id,
+            source,
+            "channel.v2 gap backfill skipped: driver does not support space history"
+        );
+        metrics::counter!(
+            "steve_channel_history_sync_total",
+            "source" => source,
+            "outcome" => "unsupported",
+        )
+        .increment(1);
+        return GapBackfillOutcome {
+            skipped_unsupported: true,
+            ..GapBackfillOutcome::default()
+        };
+    }
+
     let target_spaces: Vec<RemoteSpaceId> = match &gap.affected_spaces {
         GapScope::List { spaces } => spaces.iter().take(cfg.gap_max_spaces).cloned().collect(),
         GapScope::All => ch
@@ -1320,106 +1733,182 @@ pub async fn backfill_gap_cancellable(
     };
 
     let mut total_recovered = 0usize;
-    for space_id in target_spaces {
+    let mut failed_spaces = 0usize;
+    let mut truncated_spaces = 0usize;
+    let mut requests_made = 0usize;
+    let mut budget_exhausted = false;
+    let mut cancelled = false;
+    let mut aborted_reason: Option<&'static str> = None;
+    let mut consecutive_rate_limits = 0usize;
+    let mut rate_backoff = cfg.gap_rate_limit_backoff_base;
+    let deadline = Instant::now() + cfg.gap_max_duration;
+
+    for (idx, space_id) in target_spaces.iter().enumerate() {
         if cancel.is_cancelled() {
+            cancelled = true;
             break;
         }
-        let mut page_token: Option<String> = None;
-        let mut seen_tokens: HashSet<String> = HashSet::new();
-        for page_idx in 0..cfg.gap_max_pages {
-            if cancel.is_cancelled() {
+        if idx > 0 && !cfg.gap_space_pacing.is_zero() {
+            let remaining_before_pace = deadline.saturating_duration_since(Instant::now());
+            if remaining_before_pace.is_zero() {
+                let remaining_spaces = target_spaces.len().saturating_sub(idx);
+                truncated_spaces = truncated_spaces.saturating_add(remaining_spaces);
+                budget_exhausted = true;
+                metrics::counter!(
+                    "steve_channel_history_sync_total",
+                    "source" => source,
+                    "outcome" => "budget_exhausted",
+                )
+                .increment(1);
                 break;
             }
-            let req = HistoryReq {
-                space_id: space_id.clone(),
-                from_ms: gap.from_ms,
-                to_ms: gap.to_ms,
-                limit: cfg.gap_page_limit,
-                order: HistoryOrder::Asc,
-                page_token: page_token.clone(),
-            };
-            let page_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = tokio::time::timeout(cfg.call_timeout, bound.driver().list_history(req)) => res,
-            };
-            let page = match page_res {
-                Ok(Ok(p)) => p,
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        connection = connection_id,
-                        space = %space_id,
-                        page = page_idx,
-                        "channel.v2 gap backfill list_history failed: {err}"
-                    );
-                    break;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        connection = connection_id,
-                        space = %space_id,
-                        page = page_idx,
-                        "channel.v2 gap backfill list_history timed out"
-                    );
-                    break;
-                }
-            };
-
-            let received_at = TimestampMs::new(ch.now());
-            for (idx, mut msg) in page.messages.into_iter().enumerate() {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                msg.is_backfill = true;
-                let occurred_at = msg.created_at;
-                let eid = msg
-                    .locator
-                    .platform_id
-                    .as_ref()
-                    .map(|p| format!("gap:{}:{}", space_id.as_str(), p.as_str()))
-                    .or_else(|| {
-                        msg.locator
-                            .source_id
-                            .as_ref()
-                            .map(|s| format!("gap:{}:{}", space_id.as_str(), s.as_str()))
-                    })
-                    .unwrap_or_else(|| format!("gap:{}:{page_idx}:{idx}", space_id.as_str()));
-                let env = InboundEnvelope {
-                    event_id: EventId::new(eid),
-                    cursor: None,
-                    occurred_at,
-                    time_precision_ms: BACKFILL_TIME_PRECISION_MS,
-                    received_at,
-                    payload: InboundEvent::MessageCreated(msg),
-                };
-                if let Ok(InboundV2Outcome::StoredMessage {
-                    duplicate: false, ..
-                }) = inbound_v2::handle_envelope(ch, ws, bound, env).await
-                {
-                    total_recovered += 1;
-                }
-            }
-
-            match page.next_page_token {
-                Some(tok) if !tok.trim().is_empty() => {
-                    if !seen_tokens.insert(tok.clone()) {
-                        tracing::warn!(
-                            connection = connection_id,
-                            space = %space_id,
-                            page = page_idx,
-                            "channel.v2 gap backfill stopped on duplicate next_page_token"
-                        );
-                        break;
-                    }
-                    page_token = Some(tok);
-                }
-                _ => break,
+            if !sleep_with_cancel(cancel, cfg.gap_space_pacing.min(remaining_before_pace)).await {
+                cancelled = true;
+                break;
             }
         }
+
+        let remaining_requests = cfg.gap_max_requests.saturating_sub(requests_made);
+        let remaining_time = deadline.saturating_duration_since(Instant::now());
+        if remaining_requests == 0 || remaining_time.is_zero() {
+            let remaining_spaces = target_spaces.len().saturating_sub(idx);
+            truncated_spaces = truncated_spaces.saturating_add(remaining_spaces);
+            budget_exhausted = true;
+            metrics::counter!(
+                "steve_channel_history_sync_total",
+                "source" => source,
+                "outcome" => "budget_exhausted",
+            )
+            .increment(1);
+            break;
+        }
+
+        let outcome = crate::history_sync::backfill_single_space(
+            ch,
+            ws,
+            connection_id,
+            bound,
+            space_id,
+            gap.from_ms.as_i64(),
+            gap.to_ms.as_i64(),
+            steve_channel_api::HistoryOrder::Asc,
+            cfg.gap_page_limit,
+            cfg.gap_max_pages.min(remaining_requests),
+            cfg.call_timeout.min(remaining_time),
+            cancel,
+            source,
+        )
+        .await;
+        requests_made = requests_made.saturating_add(outcome.rpc_attempts);
+        total_recovered = total_recovered.saturating_add(outcome.recovered);
+        if outcome.recovered > 0
+            && let Some(ref sid) = outcome.space_id
+        {
+            crate::history_sync::publish_space_event(ch, ws, sid);
+        }
+
+        match outcome.status {
+            crate::history_sync::SpaceBackfillStatus::Ok => {
+                consecutive_rate_limits = 0;
+                rate_backoff = cfg.gap_rate_limit_backoff_base;
+            }
+            crate::history_sync::SpaceBackfillStatus::Truncated => {
+                truncated_spaces = truncated_spaces.saturating_add(1);
+                consecutive_rate_limits = 0;
+                rate_backoff = cfg.gap_rate_limit_backoff_base;
+            }
+            crate::history_sync::SpaceBackfillStatus::Cancelled => {
+                cancelled = true;
+                failed_spaces = failed_spaces.saturating_add(1);
+                break;
+            }
+            crate::history_sync::SpaceBackfillStatus::Failed => {
+                failed_spaces = failed_spaces.saturating_add(1);
+                match outcome.error_code {
+                    Some(
+                        ChannelErrorCode::AuthExpired
+                        | ChannelErrorCode::AuthRevoked
+                        | ChannelErrorCode::SessionLocked
+                        | ChannelErrorCode::AccountChanged,
+                    ) => {
+                        aborted_reason = Some("auth");
+                        metrics::counter!(
+                            "steve_channel_history_sync_total",
+                            "source" => source,
+                            "outcome" => "auth_aborted",
+                        )
+                        .increment(1);
+                        break;
+                    }
+                    Some(ChannelErrorCode::CapabilityUnsupported) => {
+                        aborted_reason = Some("unsupported");
+                        metrics::counter!(
+                            "steve_channel_history_sync_total",
+                            "source" => source,
+                            "outcome" => "unsupported",
+                        )
+                        .increment(1);
+                        break;
+                    }
+                    Some(ChannelErrorCode::RateLimited) => {
+                        consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
+                        if cfg.gap_max_consecutive_rate_limits == 0
+                            || consecutive_rate_limits >= cfg.gap_max_consecutive_rate_limits
+                        {
+                            aborted_reason = Some("rate_limit");
+                            metrics::counter!(
+                                "steve_channel_history_sync_total",
+                                "source" => source,
+                                "outcome" => "rate_limit_aborted",
+                            )
+                            .increment(1);
+                            break;
+                        }
+                        let wait_for =
+                            rate_backoff.min(deadline.saturating_duration_since(Instant::now()));
+                        if !sleep_with_cancel(cancel, wait_for).await {
+                            cancelled = true;
+                            break;
+                        }
+                        rate_backoff = rate_backoff
+                            .saturating_mul(2)
+                            .min(cfg.gap_rate_limit_backoff_max);
+                    }
+                    _ => {
+                        consecutive_rate_limits = 0;
+                        rate_backoff = cfg.gap_rate_limit_backoff_base;
+                    }
+                }
+            }
+        }
+    }
+
+    if failed_spaces > 0 || truncated_spaces > 0 || budget_exhausted || aborted_reason.is_some() {
+        tracing::warn!(
+            connection = connection_id,
+            source,
+            spaces = target_spaces.len(),
+            requests = requests_made,
+            recovered = total_recovered,
+            failed = failed_spaces,
+            truncated = truncated_spaces,
+            budget_exhausted,
+            aborted_reason = aborted_reason.unwrap_or("none"),
+            "channel.v2 gap backfill finished incomplete"
+        );
     }
 
     if total_recovered > 0 {
         metrics::counter!("steve_channel_v2_gap_backfill_messages_total")
             .increment(total_recovered as u64);
     }
-    total_recovered
+    GapBackfillOutcome {
+        recovered: total_recovered,
+        failed_spaces,
+        truncated_spaces,
+        budget_exhausted,
+        cancelled,
+        skipped_unsupported: false,
+        aborted_reason,
+    }
 }

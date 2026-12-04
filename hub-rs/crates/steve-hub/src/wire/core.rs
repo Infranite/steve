@@ -1306,8 +1306,11 @@ impl CoreDomain {
                 .map_err(|e| BackendError::msg(e.to_string()))?;
             self.ready().await?;
         }
+        // Cap per-activity request details serialized into `/internal/upgrade/drain` and the
+        // upgrade journal while preserving the exact total `count`.
+        const MAX_DRAIN_REQUEST_DETAILS: usize = 32;
         let active = store.maintenance();
-        let running = store.activities();
+        let (running, activity_details) = store.activities_snapshot();
         // a Node turn has no cut-and-resume: it holds the drain, also while it waits for your
         // permission answer (until it is answered or expires), and while its outcome is unknown
         let node = self.core.node_working();
@@ -1328,7 +1331,38 @@ impl CoreDomain {
         };
         for (kind, count) in &running {
             if *count > 0 {
-                blockers.push(json!({"kind":"activity","state":kind,"count":count,"reason":"waiting_for_activity"}));
+                let mut entry = json!({
+                    "kind": "activity",
+                    "state": kind,
+                    "count": count,
+                    "reason": "waiting_for_activity",
+                });
+                let matching: Vec<_> = activity_details
+                    .iter()
+                    .filter(|d| d.kind == *kind && d.method.is_some() && d.route.is_some())
+                    .collect();
+                if !matching.is_empty() {
+                    let requests: Vec<Value> = matching
+                        .iter()
+                        .take(MAX_DRAIN_REQUEST_DETAILS)
+                        .map(|d| {
+                            json!({
+                                "method": d.method.as_deref(),
+                                "route": d.route.as_deref(),
+                                "started_at": d.started_at,
+                                "age_ms": d.age_ms,
+                            })
+                        })
+                        .collect();
+                    let omitted = matching.len().saturating_sub(requests.len());
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("requests".into(), Value::Array(requests));
+                        if omitted > 0 {
+                            obj.insert("omitted_requests".into(), json!(omitted));
+                        }
+                    }
+                }
+                blockers.push(entry);
             }
         }
         if source_release_busy {

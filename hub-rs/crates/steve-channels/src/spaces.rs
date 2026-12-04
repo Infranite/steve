@@ -609,6 +609,24 @@ pub fn locate_or_create(
     w: &mut steve_store::W<'_>,
     n: &NewSpace,
 ) -> ChannelResult<(SpaceRow, bool)> {
+    locate_or_create_inner(w, n, true)
+}
+
+/// Variant of [`locate_or_create`] used during historical backfill ingestion so attaching or
+/// refreshing an existing space row never emits a premature `ChannelsEvent::Space` before the
+/// backfill tracker commits cooldown/reconciliation state.
+pub fn locate_or_create_deferred(
+    w: &mut steve_store::W<'_>,
+    n: &NewSpace,
+) -> ChannelResult<(SpaceRow, bool)> {
+    locate_or_create_inner(w, n, false)
+}
+
+fn locate_or_create_inner(
+    w: &mut steve_store::W<'_>,
+    n: &NewSpace,
+    emit_existing_event: bool,
+) -> ChannelResult<(SpaceRow, bool)> {
     if let Some(s) = find_as(w, n.ws, n.connection_id, n.external_id, n.platform)? {
         let saw = registration::see(w, n.ws, &s.id, n.connection_id, n.platform, n.now)?;
         let attached = s.via.is_empty()
@@ -641,7 +659,7 @@ pub fn locate_or_create(
         if restored && muted {
             metrics::counter!("steve_channel_new_group_silent_total").increment(1);
         }
-        if saw || attached || restored || reactivated || reset_counts {
+        if emit_existing_event && (saw || attached || restored || reactivated || reset_counts) {
             w.emit(steve_types::ChannelsEvent::Space {
                 ws: n.ws.into(),
                 id: s.id.clone().into(),

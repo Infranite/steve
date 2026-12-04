@@ -8,6 +8,7 @@
 //! | `POST /channels` | a registered channel side's adapter: credential form `{adapter, fields:{…}, persona_id?, config?, app_connection?}` → `ChannelAccount`; OAuth `{adapter, app_connection?, caps?, config?}` → `{url}` |
 //! | `PATCH /channels/:connection_id` | `{duty?: ≤4000, rules?, trigger?: {on?, words?, where?, mark?}, persona_id?, card_ttl_h?: 1…720 \| null (your own account)}` → `ChannelAccount` |
 //! | `GET /spaces/:id/members?offset=&limit=` | `{total, offset, limit, members: Member[]}` (limit ≤200, default 50) |
+//! | `POST /channels/connections/:id/backfill` | owner-only manual history backfill over explicit `space_ids` and `[from_ms, to_ms)` → [`crate::history_sync::ConnectionBackfillResult`] |
 //! | `POST /channels/cleanup/preview`, `POST /channels/cleanup`, `GET /channels/cleanup/leftovers` | see [`crate::cleanup`] |
 //!
 //! `ChannelAccount` (see [`crate::channel_accounts::AccountOut`]) carries the permission check of
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query};
 use axum::http::HeaderMap;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,9 +47,21 @@ pub fn routes(ch: Channels) -> Router<Modules> {
     Router::new()
         .route("/channels", get(list).post(create))
         .route("/channels/{id}", get(detail).patch(patch))
+        .route("/channels/connections/{id}/backfill", post(backfill))
         .route("/spaces/{id}/members", get(members_page))
         .layer(Extension(Api { ch: ch.clone() }))
         .merge(crate::cleanup::routes(ch))
+}
+
+async fn backfill(
+    Extension(a): Cx,
+    who: Caller,
+    Path(id): Path<String>,
+    Body(req): Body<crate::history_sync::ConnectionBackfillRequest>,
+) -> ApiResult<Json<crate::history_sync::ConnectionBackfillResult>> {
+    Ok(Json(
+        crate::history_sync::backfill_connection(&a.ch, &who, &id, req).await?,
+    ))
 }
 
 fn viewer(ch: &Channels, who: &Caller) -> ApiResult<Viewer> {

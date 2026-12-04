@@ -248,7 +248,7 @@ impl ConnectionProvider for FeishuApp {
             bot["app_name"].as_str().unwrap_or_default(),
         );
         a.kind = "app_bot".into();
-        a.owner = Owner::SelfOrg;
+        a.owner = Owner::Bot;
         if let Some(o) = bot["open_id"].as_str() {
             a.extra_handles.push(o.into());
         }
@@ -442,7 +442,7 @@ impl ConnectionProvider for GitHubApp {
         let slug = v["app_slug"].as_str().unwrap_or_default();
         let mut a = AccountInfo::new(format!("{slug}[bot]"), format!("{slug}[bot]"));
         a.kind = "app_bot".into();
-        a.owner = Owner::SelfOrg;
+        a.owner = Owner::Bot;
         a.config = json!({"account_login": v["account"]["login"]});
         Ok(a)
     }

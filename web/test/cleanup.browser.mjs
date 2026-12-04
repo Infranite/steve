@@ -8,10 +8,12 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 const results = []
 try {
-  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "multi-retry", "upstream", "upstream-optout", "integrations-sse", "account-sse"]) {
+  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "multi-retry", "upstream", "upstream-optout", "preview-timeout", "integrations-sse", "account-sse"]) {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 } })
     const errors = [], unexpected = [], mutations = []
     let pluginListCalls = 0
+    let previewCalls = 0
+    let allowPreviewReply = mode !== "preview-timeout"
     let failAlphaOnce = mode === "multi-retry"
     let disconnected = false
     page.on("pageerror", e => errors.push(e.message))
@@ -79,7 +81,11 @@ try {
       if (u.pathname === "/api/connections/adapters") {
         return reply([{ id: "ext_ws", system: "ext_ws", name: "外部渠道", auth: "credential", caps: ["msg.receive"], device: false }])
       }
-      if (u.pathname === "/api/channels/cleanup/preview") return reply(plan(request.postDataJSON()))
+      if (u.pathname === "/api/channels/cleanup/preview") {
+        previewCalls++
+        if (!allowPreviewReply) return
+        return reply(plan(request.postDataJSON()))
+      }
       if (/^\/api\/connections\/(alpha|beta)\/usage$/.test(u.pathname)) {
         const id = u.pathname.split("/")[3]
         return reply(isUpstreamMode
@@ -107,8 +113,31 @@ try {
       }
       unexpected.push(request.method() + " " + u.pathname); return route.abort("blockedbyclient")
     })
-    await page.goto(base + "/test/fixtures/cleanup.html?mode=" + (mode === "upstream-optout" ? "upstream" : mode))
+    await page.goto(
+      base +
+        "/test/fixtures/cleanup.html?mode=" +
+        (mode === "upstream-optout" ? "upstream" : mode) +
+        (mode === "preview-timeout" ? "&previewTimeoutMs=150" : ""),
+    )
     const isChecked = (loc) => loc.evaluate((el) => el.checked === true || el.getAttribute("aria-checked") === "true")
+    if (mode === "preview-timeout") {
+      await page.locator("[data-cleanup-preview-error][data-cleanup-preview-timeout='true']").waitFor()
+      assert.equal(await page.locator("[data-cleanup-confirm]").isDisabled(), true)
+      const callsBeforeRetry = previewCalls
+      assert.ok(callsBeforeRetry >= 1)
+      allowPreviewReply = true
+      await page.locator("[data-cleanup-preview-retry]").click()
+      await page.locator("[data-cleanup-plan]").waitFor()
+      assert.equal(previewCalls, callsBeforeRetry + 1)
+      assert.equal(await page.locator("[data-cleanup-confirm]").isEnabled(), true)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
+      await page.locator("[data-cleanup-confirm]").click()
+      await page.locator('[data-fixture-state="done"]').waitFor()
+      await page.unrouteAll({ behavior: "ignoreErrors" })
+      assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
+      results.push({ width, mode, passed: true }); await page.close()
+      continue
+    }
     if (mode === "integrations-sse") {
       // Single-identity disconnect on IntegrationsRoute: revokeUpstream is checked by default,
       // unsupported revocation closes quietly with zero follow-up popup even after SSE detaches the card.
