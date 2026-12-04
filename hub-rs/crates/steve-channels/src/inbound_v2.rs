@@ -1378,6 +1378,7 @@ async fn handle_message_created(
     );
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
+    let is_backfill = ev.is_backfill;
 
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
@@ -1491,7 +1492,7 @@ async fn handle_message_created(
                 .ok()
                 .flatten()
                 .is_none_or(|m| !m.members_complete);
-            if needs_member_sync && !skip_member_sync {
+            if !is_backfill && needs_member_sync && !skip_member_sync {
                 run_member_sync_v2(
                     ch,
                     ws,

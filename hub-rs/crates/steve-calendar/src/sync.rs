@@ -33,7 +33,7 @@ use crate::profile::{
 use crate::{Calendar, CalendarDetail, CalendarScope, hash, ics, lock, merge, normalize_hex_color};
 use steve_store::calendar::{AttRow, CalRow, CalendarRepo, EventRow, Meeting, Written};
 use steve_store::{
-    Read, StoreError,
+    ConnRow, Read, StoreError,
     accounts::Accounts,
     connections::{ConnectionSource, Connections},
     parties::Parties,
@@ -612,6 +612,23 @@ enum Pulled {
     Delta(Changes),
 }
 
+/// How a calendar source may be accessed by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SourceAccess {
+    /// Connection is `ok` or `error` and eligible for live sync and edits.
+    Live(crate::Features),
+    /// Connection is `paused`; cached calendars stay visible read-only with zero external I/O.
+    Paused(crate::Features),
+}
+
+impl SourceAccess {
+    pub(crate) fn features(self) -> crate::Features {
+        match self {
+            Self::Live(f) | Self::Paused(f) => f,
+        }
+    }
+}
+
 impl Calendar {
     fn window(&self) -> Window {
         let now = self.now();
@@ -627,6 +644,11 @@ impl Calendar {
             .entry(conn.to_string())
             .or_default()
             .clone()
+    }
+
+    fn cal_read_enabled(&self, row: &ConnRow) -> bool {
+        let (caps, available) = self.connections().effective_caps_and_available(row);
+        !available.iter().any(|c| c == "cal.read") || caps.iter().any(|c| c == "cal.read")
     }
 
     /// Whether `conn` is a calendar source now: its adapter has a source, it is up, and it reads
@@ -649,9 +671,7 @@ impl Calendar {
         if !matches!(row.status.as_str(), "ok" | "error") {
             return Ok(None);
         }
-        let (caps, available) = self.connections().effective_caps_and_available(&row);
-        let checks_cal_read = available.iter().any(|c| c == "cal.read");
-        if checks_cal_read && !caps.iter().any(|c| c == "cal.read") {
+        if !self.cal_read_enabled(&row) {
             return Ok(None);
         }
         let cx = self.connections().cx(ws, conn).map_err(api)?;
@@ -662,6 +682,59 @@ impl Calendar {
                 tracing::debug!(connection = conn, "calendar features unavailable: {e}");
                 Ok(None)
             }
+        }
+    }
+
+    /// Resolves whether `conn` is visible on `/calendar/sources*` for `owner_user`, distinguishing
+    /// live syncable connections (`ok`/`error`) from paused ones (`paused`) without performing any
+    /// external I/O when paused.
+    pub(crate) async fn visible_source(
+        &self,
+        ws: &str,
+        conn: &str,
+        owner_user: &str,
+    ) -> ApiResult<Option<SourceAccess>> {
+        let row = self
+            .0
+            .m
+            .store
+            .read(|r| steve_store::Connections(r).get(conn))?
+            .filter(|r| r.workspace_id == ws);
+        let Some(row) = row else { return Ok(None) };
+        let Some(src) = self.source(&row.adapter) else {
+            return Ok(None);
+        };
+        if !self.cal_read_enabled(&row) {
+            return Ok(None);
+        }
+        let cx = self.connections().cx(ws, conn).map_err(api)?;
+        match row.status.as_str() {
+            "ok" | "error" => match src.features(&cx).await {
+                Ok(Some(f)) => Ok(Some(SourceAccess::Live(f))),
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    tracing::debug!(connection = conn, "calendar features unavailable: {e}");
+                    Ok(None)
+                }
+            },
+            "paused" => {
+                // Never call `src.features` on a paused connection so zero external I/O can occur.
+                let cached = src.cached_features(&cx);
+                let has_cached = self.0.m.store.read(|r| {
+                    Ok::<_, StoreError>(
+                        CalendarRepo::new(r)
+                            .of_connection(conn)?
+                            .iter()
+                            .any(|c| c.owner_user == owner_user && !c.gone),
+                    )
+                })?;
+                if cached.is_some() || has_cached {
+                    Ok(Some(SourceAccess::Paused(cached.unwrap_or_default())))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1898,8 +1971,11 @@ mod tests {
         fn adapter(&self) -> &str {
             "cal_race"
         }
-        async fn features(&self, _: &ConnCx) -> Result<Option<crate::Features>, SourceError> {
-            Ok(Some(crate::Features::of(&["changes"])))
+        fn cached_features(&self, _: &ConnCx) -> Option<crate::Features> {
+            Some(crate::Features::of(&["changes"]))
+        }
+        async fn features(&self, cx: &ConnCx) -> Result<Option<crate::Features>, SourceError> {
+            Ok(self.cached_features(cx))
         }
         async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
             if let Some(e) = self.0.cal_fail.lock().unwrap().clone() {

@@ -950,3 +950,187 @@ fn every_cleanup_migration_index_serves_a_query_before_and_after_analyze() {
         })
         .unwrap();
 }
+
+#[test]
+fn conversation_list_and_unseen_indexes_serve_their_queries() {
+    let (count_unseen_sql, latest_unseen_sql, unseen_batch_sql) =
+        steve_store::channel_spaces::conversations::unseen_queries_sql_for_test();
+    let expected_partial_where = format!(
+        "WHERE {}",
+        steve_store::channel_spaces::conversations::UNSEEN_PREDICATE_M_SQL.replace("m.", "")
+    );
+
+    let grouped_sql = "SELECT space, count(*) AS n, max(created) AS last
+        FROM messages
+        WHERE workspace_id = ?1 AND space >= 'chan:' AND space < 'chan;'
+        GROUP BY space";
+
+    let replied_sql = "SELECT s.id
+        FROM spaces s
+        WHERE s.workspace_id = ?1
+          AND (?2 = 0 OR EXISTS (
+            SELECT 1 FROM chan_messages m
+            WHERE m.workspace_id = ?1 AND m.space_id = s.id
+              AND m.direction = 'out' AND m.status IN ('sent', 'draft')
+              AND (m.status = 'sent' OR (m.status = 'draft' AND EXISTS (
+                SELECT 1 FROM decisions d
+                WHERE d.id = m.decision_id AND d.workspace_id = ?1
+                  AND d.kind = 'approve' AND d.status = 'open'
+                  AND d.subject_type = 'chan_message' AND d.subject_id = m.id
+              )))
+          ))";
+
+    let conn_platform_sql = "SELECT dc.connection_id,
+          coalesce(
+            CASE WHEN json_valid(cn.config) AND json_type(cn.config, '$.platform') = 'text'
+              THEN nullif(json_extract(cn.config, '$.platform'), '') END,
+            (SELECT si.platform FROM space_identities si
+              WHERE si.connection_id = dc.connection_id AND si.platform IS NOT NULL LIMIT 1)
+          ) AS known_platform
+        FROM (SELECT DISTINCT connection_id FROM spaces WHERE workspace_id = ?1 AND connection_id <> '') dc
+        LEFT JOIN connections cn ON cn.id = dc.connection_id AND cn.workspace_id = ?1";
+
+    let tables = [
+        "chan_messages",
+        "messages",
+        "decisions",
+        "parties",
+        "space_identities",
+        "si",
+        "m",
+        "d",
+    ];
+
+    let t = fresh();
+    t.store
+        .fixture_write(|c| {
+            let index_ddl: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chan_messages_space_in_unseen'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(
+                index_ddl.contains(&expected_partial_where),
+                "chan_messages_space_in_unseen DDL must match shared predicate `{expected_partial_where}`, got:\n{index_ddl}"
+            );
+
+            let check = |stage: &str, c: &Connection| {
+                let gp = plan(c, grouped_sql);
+                assert!(
+                    uses(&gp, "messages_space"),
+                    "{stage} grouped must use messages_space: {gp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} grouped"), &gp, &tables);
+
+                let rp = plan(c, replied_sql);
+                assert!(
+                    uses(&rp, "chan_messages_space_out_replied"),
+                    "{stage} replied must use chan_messages_space_out_replied: {rp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} replied"), &rp, &tables);
+
+                let bp = plan(c, unseen_batch_sql);
+                assert!(
+                    bp.iter()
+                        .any(|d| d.contains("COVERING INDEX chan_messages_space_in_unseen")),
+                    "{stage} unseen_batch must use COVERING INDEX chan_messages_space_in_unseen: {bp:#?}"
+                );
+                assert!(
+                    uses(&bp, "parties_me"),
+                    "{stage} unseen_batch must use parties_me: {bp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} unseen_batch"), &bp, &tables);
+
+                let sp = plan(c, &count_unseen_sql);
+                assert!(
+                    sp.iter()
+                        .any(|d| d.contains("COVERING INDEX chan_messages_space_in_unseen")),
+                    "{stage} count_unseen must use COVERING INDEX chan_messages_space_in_unseen: {sp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} count_unseen"), &sp, &tables);
+
+                let lp = plan(c, &latest_unseen_sql);
+                assert!(
+                    lp.iter()
+                        .any(|d| d.contains("COVERING INDEX chan_messages_space_in_unseen")),
+                    "{stage} latest_unseen must use COVERING INDEX chan_messages_space_in_unseen: {lp:#?}"
+                );
+                assert!(
+                    !lp.iter().any(|d| d.contains("TEMP B-TREE")),
+                    "{stage} latest_unseen must avoid TEMP B-TREE: {lp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} latest_unseen"), &lp, &tables);
+
+                let cp = plan(c, conn_platform_sql);
+                assert!(
+                    uses(&cp, "space_identities_conn"),
+                    "{stage} conn_platform must use space_identities_conn: {cp:#?}"
+                );
+                assert_no_full_table_scan(&format!("{stage} conn_platform"), &cp, &tables);
+            };
+
+            check("empty", c);
+
+            c.execute(
+                "INSERT INTO users(id, workspace_id, subject, name, role, created) VALUES ('u_owner', 'default', 'sub_owner', 'Owner', 'owner', 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO parties(id, workspace_id, type, name, user_id, created_by, created, updated) VALUES ('p_owner', 'default', 'person', 'Owner', 'u_owner', 'u_owner', 1, 1)",
+                [],
+            )?;
+            for k in 0..4_i64 {
+                c.execute(
+                    "INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES (?1, 'default', 'sys', 'feishu_user', 'p_owner', 'personal', ?1, ?1, 'me', 1, 1)",
+                    [format!("a_{k}")],
+                )?;
+                c.execute(
+                    "INSERT INTO connections(id, workspace_id, account_id, adapter, auth, created_by, created, updated) VALUES (?1, 'default', ?2, 'ext_ws', 'none', 'u_owner', 1, 1)",
+                    [format!("c_{k}"), format!("a_{k}")],
+                )?;
+            }
+            for s in 0..50_i64 {
+                let sid = format!("spc_{s}");
+                let cid = format!("c_{}", s % 4);
+                c.execute(
+                    "INSERT INTO spaces(id, workspace_id, system_id, connection_id, kind, external_id, name, created, updated) VALUES (?1, 'default', 'sys', ?2, 'group', ?1, ?1, 1, 1)",
+                    [&sid, &cid],
+                )?;
+                c.execute(
+                    "INSERT INTO space_identities(space_id, connection_id, workspace_id, platform, joined) VALUES (?1, ?2, 'default', 'feishu', 1)",
+                    [&sid, &cid],
+                )?;
+            }
+            {
+                let mut st = c.prepare(
+                    "INSERT INTO chan_messages(id, workspace_id, space_id, external_id, direction, history, sender_party_id, text, status, created) VALUES (?1, 'default', ?2, ?3, 'in', ?4, 'p_other', 'msg', 'received', ?5)",
+                )?;
+                for i in 0..15_000_i64 {
+                    let sid = format!("spc_{}", i % 50);
+                    let history = match i % 10 {
+                        0 => Some("backfill"),
+                        1 => Some("late"),
+                        2 => Some("before"),
+                        _ => None,
+                    };
+                    st.execute(rusqlite::params![
+                        format!("cm_in_{i}"),
+                        sid,
+                        format!("ext_{i}"),
+                        history,
+                        1_000_000 + i
+                    ])?;
+                }
+            }
+            for i in 0..10_i64 {
+                c.execute(
+                    "INSERT INTO chan_messages(id, workspace_id, space_id, direction, on_behalf, text, status, created) VALUES (?1, 'default', 'spc_0', 'out', 'none', 'sent', 'sent', ?2)",
+                    rusqlite::params![format!("cm_out_{i}"), 2_000_000 + i],
+                )?;
+            }
+            c.execute_batch("ANALYZE;")?;
+            check("analyzed_15k", c);
+            Ok(())
+        })
+        .unwrap();
+}

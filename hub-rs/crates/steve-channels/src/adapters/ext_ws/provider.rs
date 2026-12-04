@@ -1959,10 +1959,25 @@ fn profile_call_error_from_channel(err: ChannelError) -> ProfileCallError {
     }
 }
 
+fn stored_connector_manifest(
+    cx: &ConnCx,
+) -> Result<Option<crate::connector::Manifest>, ProfileCallError> {
+    cx.config()
+        .get("connector")
+        .filter(|v| !v.is_null())
+        .map(crate::connector::Manifest::parse)
+        .transpose()
+        .map_err(ProfileCallError::Invalid)
+}
+
 #[async_trait]
 impl crate::connector::ConnectorTools for ExtWs {
     fn adapter_id(&self) -> &str {
         self.adapter()
+    }
+
+    fn cached_catalog(&self, cx: &ConnCx) -> Option<crate::connector::Manifest> {
+        stored_connector_manifest(cx).ok().flatten()
     }
 
     async fn catalog(
@@ -1976,12 +1991,7 @@ impl crate::connector::ConnectorTools for ExtWs {
             }
             return Ok(live.connector());
         }
-        cx.config()
-            .get("connector")
-            .filter(|v| !v.is_null())
-            .map(crate::connector::Manifest::parse)
-            .transpose()
-            .map_err(ProfileCallError::Invalid)
+        stored_connector_manifest(cx)
     }
 
     async fn call(

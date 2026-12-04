@@ -562,3 +562,7 @@ pub fn named_contact_count(store: &Store, ws: &str, name: &str) -> Result<i64> {
         [name, ws],
     )
 }
+
+pub fn count_party_by_id(store: &Store, id: &str) -> Result<i64> {
+    cell(store, "SELECT count(*) FROM parties WHERE id = ?", [id])
+}

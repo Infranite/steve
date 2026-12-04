@@ -225,6 +225,9 @@ async fn page(
     })?
     .map_or(messages::PAGE, |n| n as usize);
     let v = viewer(&ch, &who)?;
+    if before.is_none() {
+        let _ = ch.sync_space_if_stale(&v, &id).await;
+    }
     let rows = ch
         .modules()
         .blocking(move |m| {

@@ -564,3 +564,127 @@ pub fn clear_inbound_message_write_fault(store: &Store) -> Result<()> {
         Ok(())
     })
 }
+
+struct UnseenVariant<'a> {
+    id: &'a str,
+    dir: &'a str,
+    text: &'a str,
+    hist: Option<&'a str>,
+    sender: Option<&'a str>,
+    created: i64,
+}
+
+/// Seeds inbound and edge-case `chan_messages` rows covering `history IS NULL`, `"backfill"`,
+/// `"late"`, `"before"`, unknown non-live `"sync"`, outbound, self-authored, and >7-day messages.
+pub fn seed_unseen_history_variants(store: &Store, space: &str, base_ts: i64) -> Result<()> {
+    let outside_horizon = base_ts - 8 * 24 * 3_600_000;
+    project_write(store, |c| {
+        let mut insert = c.prepare(
+            "INSERT INTO chan_messages(id,workspace_id,space_id,direction,text,history,sender_party_id,created)
+             VALUES(?1,'default',?2,?3,?4,?5,?6,?7)",
+        )?;
+        let rows = [
+            UnseenVariant {
+                id: "u_live",
+                dir: "in",
+                text: "live",
+                hist: None,
+                sender: None,
+                created: base_ts + 10,
+            },
+            UnseenVariant {
+                id: "u_backfill",
+                dir: "in",
+                text: "bf",
+                hist: Some("backfill"),
+                sender: None,
+                created: base_ts + 20,
+            },
+            UnseenVariant {
+                id: "u_late",
+                dir: "in",
+                text: "late",
+                hist: Some("late"),
+                sender: None,
+                created: base_ts + 30,
+            },
+            UnseenVariant {
+                id: "u_before",
+                dir: "in",
+                text: "before",
+                hist: Some("before"),
+                sender: None,
+                created: base_ts + 40,
+            },
+            UnseenVariant {
+                id: "u_sync",
+                dir: "in",
+                text: "sync",
+                hist: Some("sync"),
+                sender: None,
+                created: base_ts + 45,
+            },
+            UnseenVariant {
+                id: "u_out_bf",
+                dir: "out",
+                text: "out",
+                hist: Some("backfill"),
+                sender: None,
+                created: base_ts + 50,
+            },
+            UnseenVariant {
+                id: "u_self_bf",
+                dir: "in",
+                text: "self",
+                hist: Some("backfill"),
+                sender: Some("mine"),
+                created: base_ts + 60,
+            },
+            UnseenVariant {
+                id: "u_old_bf",
+                dir: "in",
+                text: "old_bf",
+                hist: Some("backfill"),
+                sender: None,
+                created: outside_horizon,
+            },
+            UnseenVariant {
+                id: "u_old_late",
+                dir: "in",
+                text: "old_late",
+                hist: Some("late"),
+                sender: None,
+                created: outside_horizon + 1,
+            },
+        ];
+        for row in rows {
+            insert.execute(params![
+                row.id,
+                space,
+                row.dir,
+                row.text,
+                row.hist,
+                row.sender,
+                row.created
+            ])?;
+        }
+        Ok(())
+    })
+}
+
+pub fn seed_single_history_message(
+    store: &Store,
+    id: &str,
+    space: &str,
+    history: Option<&str>,
+    created: i64,
+) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "INSERT INTO chan_messages(id,workspace_id,space_id,direction,text,history,sender_party_id,created)
+             VALUES(?1,'default',?2,'in','recovered',?3,NULL,?4)",
+            params![id, space, history, created],
+        )?;
+        Ok(())
+    })
+}

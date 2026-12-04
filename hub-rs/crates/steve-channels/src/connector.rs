@@ -226,6 +226,11 @@ pub enum ProfileCallError {
 #[async_trait]
 pub trait ConnectorTools: Send + Sync {
     fn adapter_id(&self) -> &str;
+    /// Stored connector manifest read strictly from local connection config (never touches the
+    /// network or live driver). Used to inspect paused connections without dialing.
+    fn cached_catalog(&self, _cx: &ConnCx) -> Option<Manifest> {
+        None
+    }
     async fn catalog(&self, cx: &ConnCx) -> Result<Option<Manifest>, ProfileCallError>;
     /// Arguments are schema-checked and IDs resolved by Channels first. Writes must not be
     /// transparently replayed after a timeout/disconnect; `key` is an explicit request identity.

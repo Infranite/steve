@@ -308,6 +308,18 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Buckets::Default,
         "Time spent assembling deterministic conversation context for a channel reply.",
     ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_rows",
+        Count,
+        Buckets::Count,
+        "Conversation rows returned per GET /api/conversations page. Labels: state (all, open, closed, replied).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_seconds",
+        Seconds,
+        Buckets::Default,
+        "End-to-end duration of GET /api/conversations page reads. Labels: state (all, open, closed, replied), has_search (true, false).",
+    ),
     MetricSpec::counter(
         "steve_channel_cross_context_hits_total",
         Count,
@@ -338,6 +350,27 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_group_gate_total",
         Count,
         "Group chat addressee gate decisions before invoking the composer. Labels: result (addressed_to_others, pass).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_history_sync_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of single-space channel.v2 history backfill loops. Labels: source (on_demand, manual_backfill, cursor_reset, stream_gap).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_errors_total",
+        Count,
+        "Per-message inbound ingest failures encountered during channel.v2 history backfill. Labels: source.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_messages_total",
+        Count,
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_total",
+        Count,
+        "Channel.v2 history sync attempts and early exits. Labels: source, outcome.",
     ),
     MetricSpec::counter(
         "steve_channel_ignore_rule_suggestion_total",
@@ -385,6 +418,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_live_turn_opened_total",
         Count,
         "Bot live turns opened over channel.v2. Labels: degraded (true, false).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_manual_backfill_runs_total",
+        Count,
+        "Owner-initiated manual channel connection backfill API runs completed.",
     ),
     MetricSpec::histogram(
         "steve_channel_media_prepare_seconds",
@@ -459,6 +497,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_thread_append_total",
         Count,
         "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_cursor_reset_lookback_seconds",
+        Seconds,
+        Buckets::Long,
+        "Dynamic lookback window computed from persisted cursor baseline during channel.v2 cursor_reset recovery.",
     ),
     MetricSpec::counter(
         "steve_channel_v2_decision_sync_total",

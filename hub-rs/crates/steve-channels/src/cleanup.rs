@@ -5,7 +5,7 @@
 //!
 //! | route | |
 //! | --- | --- |
-//! | `POST /channels/cleanup/preview` | `{connection_id? \| account_id?, level: "text"\|"all"}` → [`Summary`] (pure read) |
+//! | `POST /channels/cleanup/preview` | `{connection_id? \| account_id?, level: "text"\|"all", space_ids?: string[]}` → [`Summary`] (pure read) |
 //! | `POST /channels/cleanup` | the same plus `confirm: true` → [`Summary`] with `backup` (DB backup first, one transaction, audit `channel.cleanup`) |
 //! | `GET /channels/cleanup/leftovers` | `[{account_id, name, system_id, spaces, messages}]`: disconnected identities that still have spaces |
 //!
@@ -19,7 +19,9 @@
 //!
 //! Kept, always, with the reason in `kept`: a message an item, decision, thread, memory or link
 //! refers to (its text too), except standalone channel decisions removed together in `all`; a space with such a message, or one a memory, knowledge doc, team,
-//! 负责人, link or an item's decision refers to (its other messages lose their text); a contact you
+//! 负责人, link or an item's decision refers to (in whole-connection/account mode, its other
+//! messages lose their text; when `space_ids` targets specific spaces, kept spaces preserve their
+//! messages intact); a contact you
 //! confirmed or edited, “我”, one with accounts from elsewhere, seen in other spaces or mail, or
 //! referenced by items, memories, knowledge, 负责人, teams, merges or merge proposals.
 //!
@@ -27,6 +29,7 @@
 //! `space_identities`, migration 019): a space another live identity still sees is left alone, and
 //! deleting one removes its identities, attention and voice (`space_prefs`) with it.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,11 +41,19 @@ use steve_modules::{ApiError, ApiResult, Body, Caller, Modules};
 use steve_store::base::Viewer;
 use steve_store::channel_spaces::cleanup as repo;
 pub use steve_store::channel_spaces::cleanup::selection::Leftover;
-use steve_store::channel_spaces::cleanup::selection::{self, Keep};
+use steve_store::channel_spaces::cleanup::selection::{
+    self, Keep, SpaceRejection, SpaceRejectionReason,
+};
 use steve_store::{Accounts, Read, W};
 use steve_types::backup::SnapshotId;
 
 use crate::{ChannelResult, Channels};
+
+/// Upper bound on explicit `space_ids` accepted in a single targeted cleanup request so callers
+/// cannot submit unbounded JSON arrays while covering large workspace connections.
+pub const MAX_CLEANUP_SPACE_IDS: usize = 1_000;
+/// Maximum number of rejected space IDs formatted inline in one validation error response.
+const MAX_REPORTED_REJECTED_SPACES: usize = 20;
 
 /// The host must finish a durable backup before cleanup is allowed to mutate data.
 /// The returned snapshot ID is opaque to channels and is echoed in the response/audit.
@@ -63,6 +74,9 @@ pub struct Request {
     pub confirm: bool,
     #[serde(default)]
     pub decision_ids: Vec<String>,
+    /// When present, restricts cleanup strictly to these target-owned exclusive spaces (never empty).
+    #[serde(default)]
+    pub space_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -139,10 +153,15 @@ async fn preview_route(
         .blocking(move |ch| {
             let v = ch.modules().viewer(&who)?;
             let t = target(ch, &who, &r)?;
-            Ok(ch
+            let summary = ch
                 .store()
                 .read(|rdb| plan(rdb, &v, &t, level))?
-                .summary(level, &t.name))
+                .summary(level, &t.name);
+            Ok((
+                summary,
+                t.space_ids.is_some(),
+                t.space_ids.as_ref().map_or(0, Vec::len),
+            ))
         })
         .await;
     let outcome = if res.is_ok() { "ok" } else { "error" };
@@ -158,18 +177,19 @@ async fn preview_route(
         "outcome" => outcome
     )
     .increment(1);
-    if let Ok(ref s) = res {
-        tracing::debug!(
-            level = level_label(level),
-            spaces = s.spaces,
-            messages = s.messages,
-            contacts = s.contacts,
-            kept = s.kept_count,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "channels: cleanup preview computed"
-        );
-    }
-    Ok(Json(res?))
+    let (summary, targeted, requested_spaces) = res?;
+    tracing::debug!(
+        level = level_label(level),
+        targeted,
+        requested_spaces,
+        spaces = summary.spaces,
+        messages = summary.messages,
+        contacts = summary.contacts,
+        kept = summary.kept_count,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "channels: cleanup preview computed"
+    );
+    Ok(Json(summary))
 }
 
 async fn run_route(
@@ -218,10 +238,37 @@ pub struct Target {
     pub connection_id: Option<String>,
     pub account_id: String,
     pub name: String,
+    pub space_ids: Option<Vec<String>>,
+}
+
+fn normalize_space_ids(raw: Option<&[String]>) -> ApiResult<Option<Vec<String>>> {
+    let Some(ids) = raw else {
+        return Ok(None);
+    };
+    if ids.is_empty() {
+        return Err(ApiError::rule(steve_i18n::t!(
+            "channels.error.cleanup_space_ids_empty"
+        )));
+    }
+    if ids.len() > MAX_CLEANUP_SPACE_IDS {
+        return Err(ApiError::invalid("space_ids"));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut deduped = Vec::with_capacity(ids.len());
+    for id in ids {
+        if id.trim().is_empty() {
+            return Err(ApiError::invalid("space_ids"));
+        }
+        if seen.insert(id.as_str()) {
+            deduped.push(id.clone());
+        }
+    }
+    Ok(Some(deduped))
 }
 
 fn target(ch: &Channels, who: &Caller, r: &Request) -> ApiResult<Target> {
     let ws = who.ws.clone();
+    let space_ids = normalize_space_ids(r.space_ids.as_deref())?;
     match (r.connection_id.as_deref(), r.account_id.as_deref()) {
         (Some(con), _) if !con.is_empty() => {
             let c = ch
@@ -233,6 +280,7 @@ fn target(ch: &Channels, who: &Caller, r: &Request) -> ApiResult<Target> {
                 connection_id: Some(c.id),
                 account_id: c.account_id,
                 name: name.unwrap_or_default(),
+                space_ids,
             })
         }
         (_, Some(acc)) if !acc.is_empty() => {
@@ -244,6 +292,7 @@ fn target(ch: &Channels, who: &Caller, r: &Request) -> ApiResult<Target> {
                 connection_id: None,
                 account_id: acc.to_string(),
                 name,
+                space_ids,
             })
         }
         _ => Err(ApiError::invalid("connection_id")),
@@ -317,6 +366,7 @@ fn reason(kind: &str, why: Keep) -> &'static str {
         ("contact", Keep::Memory) => "有关于他的记忆",
         (_, Keep::Memory) => "有关于它的记忆",
         (_, Keep::Link) => "被其他对象关联",
+        (_, Keep::Conversation) => "有相关的对话记录",
         ("contact", Keep::Knowledge) => "知识库引用了他",
         (_, Keep::Knowledge) => "知识库引用了它",
         (_, Keep::TeamSpace) => "是一个团队的群",
@@ -337,13 +387,55 @@ fn reason(kind: &str, why: Keep) -> &'static str {
     }
 }
 
+fn reject_invalid_spaces(rejected: &[SpaceRejection]) -> ApiError {
+    let formatted: Vec<String> = rejected
+        .iter()
+        .take(MAX_REPORTED_REJECTED_SPACES)
+        .map(|entry| {
+            let reason = match entry.reason {
+                SpaceRejectionReason::NotFound => {
+                    steve_i18n::t!("channels.error.cleanup_space_not_found")
+                }
+                SpaceRejectionReason::NotOwned => {
+                    steve_i18n::t!("channels.error.cleanup_space_not_owned")
+                }
+                SpaceRejectionReason::Shared => {
+                    steve_i18n::t!("channels.error.cleanup_space_shared")
+                }
+            };
+            format!("{} ({reason})", entry.id)
+        })
+        .collect();
+    let mut details = formatted.join(", ");
+    if rejected.len() > MAX_REPORTED_REJECTED_SPACES {
+        details.push_str(&format!(
+            " (+{})",
+            rejected.len() - MAX_REPORTED_REJECTED_SPACES
+        ));
+    }
+    ApiError::rule(steve_i18n::t!(
+        "channels.error.cleanup_space_ids_rejected",
+        details = details
+    ))
+}
+
 fn plan(r: &mut impl Read, v: &Viewer, t: &Target, level: Level) -> ChannelResult<Plan> {
     let mut p = Plan::default();
     let target = match &t.connection_id {
         Some(conn) => selection::Target::Connection(conn),
         None => selection::Target::Account(&t.account_id),
     };
-    let list = selection::spaces(r, &v.ws, target)?;
+    let targeted = t.space_ids.is_some();
+    let list = match t.space_ids.as_deref() {
+        Some(ids) => {
+            let inspected = selection::inspect_target_spaces(r, &v.ws, target, ids)?;
+            if !inspected.rejected.is_empty() {
+                return Err(reject_invalid_spaces(&inspected.rejected));
+            }
+            inspected.eligible
+        }
+        None => selection::spaces(r, &v.ws, target)?,
+    };
     if list.is_empty() {
         return Ok(p);
     }
@@ -419,8 +511,10 @@ fn plan(r: &mut impl Read, v: &Viewer, t: &Target, level: Level) -> ChannelResul
                             name: name.clone(),
                             reason: reason_text.into(),
                         });
-                        kept_purge_candidates.extend(purgeable);
-                        kept_decisions.extend(decisions);
+                        if !targeted {
+                            kept_purge_candidates.extend(purgeable);
+                            kept_decisions.extend(decisions);
+                        }
                     }
                     None => {
                         p.spaces.push(sid.clone());
@@ -487,24 +581,28 @@ fn record_cleanup_audit(
     s: &Summary,
     snapshot: Option<&SnapshotId>,
 ) -> ChannelResult<()> {
+    let mut detail = json!({
+        "level": level,
+        "account": t.account_id,
+        "spaces": s.spaces,
+        "messages": s.messages,
+        "messages_purged": s.messages_purged,
+        "decisions": s.decisions,
+        "contacts": s.contacts,
+        "accounts": s.accounts,
+        "kept": s.kept_count,
+        "backup": snapshot,
+    });
+    if let Some(ids) = &t.space_ids {
+        detail["space_ids"] = json!(ids);
+    }
     Ok(steve_store::audit_repo::record(
         tx,
         &v.ws,
         &v.user,
         "channel.cleanup",
         t.connection_id.as_deref().unwrap_or(&t.account_id),
-        &json!({
-            "level": level,
-            "account": t.account_id,
-            "spaces": s.spaces,
-            "messages": s.messages,
-            "messages_purged": s.messages_purged,
-            "decisions": s.decisions,
-            "contacts": s.contacts,
-            "accounts": s.accounts,
-            "kept": s.kept_count,
-            "backup": snapshot,
-        }),
+        &detail,
     )?)
 }
 
@@ -544,6 +642,8 @@ pub async fn run(
             {
                 tracing::info!(
                     level = ?level,
+                    targeted = t.space_ids.is_some(),
+                    requested_spaces = t.space_ids.as_ref().map_or(0, Vec::len),
                     spaces = s.spaces,
                     messages = s.messages,
                     contacts = s.contacts,
@@ -576,11 +676,13 @@ pub async fn run(
                 }
                 let s = p.summary(level, &t.name);
                 record_cleanup_audit(tx, &v, &t, level, &s, Some(&snapshot))?;
-                for id in p
-                    .spaces
-                    .iter()
-                    .chain(p.kept.iter().filter(|k| k.kind == "space").map(|k| &k.id))
-                {
+                let emit_kept = t.space_ids.is_none();
+                for id in p.spaces.iter().chain(
+                    emit_kept
+                        .then(|| p.kept.iter().filter(|k| k.kind == "space").map(|k| &k.id))
+                        .into_iter()
+                        .flatten(),
+                ) {
                     tx.emit(steve_types::ChannelsEvent::Space {
                         ws: v.ws.clone().into(),
                         id: id.as_str().into(),
@@ -591,6 +693,8 @@ pub async fn run(
             out.backup = Some(snapshot);
             tracing::info!(
                 level = ?level,
+                targeted = t.space_ids.is_some(),
+                requested_spaces = t.space_ids.as_ref().map_or(0, Vec::len),
                 spaces = out.spaces,
                 messages = out.messages,
                 contacts = out.contacts,
