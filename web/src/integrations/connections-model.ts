@@ -372,3 +372,81 @@ export function displayableHandle(c: IConnection): string | null {
   if (/^[a-z0-9._-]+:(id|stable):/i.test(h)) return null
   return h
 }
+
+/** Whether `c` is a live, installed bot-identity connection. */
+export function isActiveBotConnection(
+  c: Pick<IConnection, "identity" | "installed" | "status">,
+): boolean {
+  return c.identity === "bot" && c.installed && c.status !== "revoked"
+}
+
+/**
+ * Concrete IM providers that declare a built-in bot adapter (`identity: "bot"`) yet have no
+ * active bot connection in the workspace, so the IM section can offer a visible add-bot action.
+ */
+export function providersMissingBot(
+  providers: readonly IProvider[],
+  domain: DomainId,
+): IProvider[] {
+  if (domain !== "im") return []
+  return providers.filter(
+    (p) =>
+      p.id !== GENERIC_TRANSPORT_PROVIDER &&
+      p.adapters.some((a) => a.identity === "bot") &&
+      !p.connections.some((c) => isActiveBotConnection(c)),
+  )
+}
+
+export type ProviderIdentityLayout<P> = {
+  split: boolean
+  hasBuiltInBotAdapter: boolean
+  hasActiveBot: boolean
+  expandBuiltInBotGuide: boolean
+  botInstallations: IInstallation[]
+  selfInstallations: IInstallation[]
+  botPlugins: P[]
+  selfPlugins: P[]
+}
+
+/**
+ * Splits a provider page cleanly into Bot (built-in app / bot plugin) and As-you (service-hosted
+ * plugin / self identity) sections strictly from declared adapter and connection identities.
+ */
+export function buildProviderIdentityLayout<P>(
+  provider: IProvider,
+  installations: readonly IInstallation[],
+  plugins: readonly P[],
+  getIdentities: (plugin: P) => readonly ("self" | "bot")[] | undefined,
+): ProviderIdentityLayout<P> {
+  const providerAdapters = new Set(provider.adapters.map((a) => a.id))
+  const hasBuiltInBotAdapter = provider.adapters.some((a) => a.identity === "bot")
+  const hasActiveBot = provider.connections.some((c) => isActiveBotConnection(c))
+  const botInstallations: IInstallation[] = []
+  const selfInstallations: IInstallation[] = []
+
+  for (const inst of installations) {
+    const isService = inst.identities.some((i) => !providerAdapters.has(i.connection.adapter))
+    const hasBot = inst.identities.some((i) => i.connection.identity === "bot")
+    if (isService && !hasBot) selfInstallations.push(inst)
+    else botInstallations.push(inst)
+  }
+
+  const botPlugins: P[] = []
+  const selfPlugins: P[] = []
+  for (const entry of plugins) {
+    const ids = getIdentities(entry) ?? []
+    if (ids.length > 0 && ids.every((id) => id === "bot")) botPlugins.push(entry)
+    else selfPlugins.push(entry)
+  }
+
+  return {
+    split: hasBuiltInBotAdapter && (selfPlugins.length > 0 || selfInstallations.length > 0),
+    hasBuiltInBotAdapter,
+    hasActiveBot,
+    expandBuiltInBotGuide: hasBuiltInBotAdapter && !hasActiveBot,
+    botInstallations,
+    selfInstallations,
+    botPlugins,
+    selfPlugins,
+  }
+}

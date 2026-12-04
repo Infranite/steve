@@ -370,6 +370,8 @@ async function run({ width, scheme, lang }) {
     assert.equal(await page.locator('[data-connection-row="con_43a8"] [data-conn-attention]').count(), 0)
     assert.equal(await page.locator('[data-connection-row="con_gh"] [data-conn-attention]').count(), 0)
     assert.equal(await page.locator('[data-connection-row="con_bot"] [data-conn-attention="missing"]').count(), 1)
+    // Workspace already has a live bot connection for this provider -> IM section stays quiet.
+    assert.equal(await page.locator('[data-domain-section="im"] [data-add-bot-provider="feishu"]').count(), 0)
 
     // Mail is cleanly in unconnected domains; generic ext_ws ghost card never appears.
     assert.equal(await page.locator('[data-unconnected-domain="mail"]').count(), 1)
@@ -511,6 +513,248 @@ async function run({ width, scheme, lang }) {
     await fits("detail-im-advanced")
 
     assert.equal(pluginLoads, 1, "connection detail pages and cap toggles must not fetch /api/plugins")
+
+    // With both a native bot connection and an installed openlark self plugin, Bot section keeps
+    // existing bot card visible and collapses extra guide behind [data-add-another], separated from Self.
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/feishu`)
+    await page.locator('[data-provider-page="feishu"]').waitFor()
+    // When /api/plugins has no installed plugin for feishu, openlark selfInstallations alone triggers split.
+    await page.locator('[data-provider-section="bot"][data-bot-expanded="false"]').waitFor()
+    assert.equal(await page.locator('[data-provider-section="bot"] [data-installation="con_bot"]').count(), 1)
+    assert.equal(await page.locator('[data-provider-section="bot"] [data-add-another]').count(), 1)
+    assert.equal(await page.locator('[data-provider-section="bot"] [data-feishu-bot]').count(), 0)
+    await page.locator('[data-provider-section="self"] [data-installation="con_29eaf"]').waitFor()
+    assert.equal(await page.locator('[data-provider-section="self"] [data-installation="con_bot"]').count(), 0)
+
+    assert.deepEqual(errors, [])
+  } finally {
+    await page.close()
+  }
+}
+
+async function runProdNoBotFeishu({ width, scheme, lang }) {
+  const errors = []
+  const page = await browser.newPage({ locale: lang, viewport: { width, height: 960 }, colorScheme: scheme, reducedMotion: "reduce" })
+  page.setDefaultTimeout(10000)
+  page.on("pageerror", (e) => errors.push(e.message))
+  await page.addInitScript((l) => localStorage.setItem("steve-lang", l), lang)
+
+  const selfConn = {
+    id: "con_29eaf",
+    account_id: "acc_chat",
+    adapter: "ext_ws",
+    adapter_name: "External channel",
+    provider: "feishu",
+    provider_name: "飞书 / Lark",
+    plugin_id: "openlark",
+    identity: "self",
+    name: "张明",
+    handle: "lark-1:id:u_100",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: now - 60_000,
+    caps: ["msg.receive", "msg.send_as_user", "directory.read", "cal.read"],
+    available_caps: ["msg.receive", "msg.send_as_user", "directory.read", "cal.read"],
+    capabilities: [
+      { area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] },
+      { area: "send_as_you", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.send_as_user"] },
+      { area: "directory", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["directory.read"] },
+      { area: "calendar", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["cal.read"] },
+    ],
+    owner: { party_id: "p_me", name: "张明", is_me: true },
+    linked: [
+      { domain: "im", count: 253, href: "#/channels/acc/con_29eaf" },
+      { domain: "calendar", count: 19, active: 6, href: "#/calendar" },
+    ],
+  }
+  const gh1 = {
+    id: "con_gh_1",
+    account_id: "acc_gh_1",
+    adapter: "github_app",
+    adapter_name: "GitHub App",
+    provider: "github",
+    provider_name: "GitHub",
+    identity: "app",
+    name: "acme-org",
+    handle: "acme-org",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: now - 120_000,
+    caps: ["repo.read", "repo.write", "events"],
+    available_caps: ["repo.read", "repo.write", "events"],
+    capabilities: [{ area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read", "repo.write", "events"] }],
+    owner: { party_id: "p_me", name: "张明", is_me: true },
+    linked: [{ domain: "repo", count: 4, active: 2, href: "#/github" }],
+  }
+  const gh2 = { ...gh1, id: "con_gh_2", account_id: "acc_gh_2", name: "dev-user", handle: "dev-user" }
+  const prodIntegrations = {
+    areas: [
+      { id: "channel", label: "渠道" },
+      { id: "send_as_you", label: "代你发送" },
+      { id: "directory", label: "通讯录" },
+      { id: "calendar", label: "日历" },
+      { id: "repo", label: "代码仓库" },
+      { id: "mail", label: "邮件" },
+    ],
+    domains: [
+      { id: "im", label: "消息（IM）", areas: ["channel", "send_as_you"] },
+      { id: "calendar", label: "日历", areas: ["calendar"] },
+      { id: "docs", label: "文档与知识", areas: ["docs", "sheets"] },
+      { id: "directory", label: "通讯录与组织架构", areas: ["directory"] },
+      { id: "mail", label: "邮件", areas: ["mail"] },
+      { id: "repo", label: "代码托管", areas: ["repo"] },
+      { id: "tasks", label: "任务、会议与审批", areas: ["tasks", "approval", "minutes"] },
+    ],
+    callback_urls: [],
+    providers: [
+      {
+        id: "feishu",
+        name: "飞书 / Lark",
+        status: "supported",
+        adapters: [
+          { id: "feishu_app", name: "机器人", identity: "bot", auth: "credential", device: false, capabilities: [], pairing: null, channel: null },
+          { id: "feishu_user", name: "你本人", identity: "self", auth: "oauth", device: true, capabilities: [], pairing: { with: ["feishu_app"], required: true }, channel: null },
+        ],
+        areas: [{ area: "channel", state: "supported" }, { area: "send_as_you", state: "supported" }],
+        connections: [selfConn],
+      },
+      {
+        id: "github",
+        name: "GitHub",
+        status: "supported",
+        adapters: [{ id: "github_app", name: "GitHub App", identity: "app", auth: "managed", device: false, capabilities: [], pairing: null, channel: null }],
+        areas: [{ area: "repo", state: "supported" }],
+        connections: [gh1, gh2],
+      },
+      {
+        id: "mail",
+        name: "邮箱",
+        status: "supported",
+        adapters: [{ id: "imap", name: "IMAP", identity: "account", auth: "credential", device: false, capabilities: [], pairing: null, channel: null }],
+        areas: [{ area: "mail", state: "supported" }],
+        connections: [],
+      },
+    ],
+    installations: [
+      { id: "con_29eaf", provider: "feishu", provider_name: "飞书 / Lark", name: "张明", status: "ok", missing: 0, identities: [{ kind: "you", connection: selfConn }] },
+      { id: "con_gh_1", provider: "github", provider_name: "GitHub", name: "acme-org", status: "ok", missing: 0, identities: [{ kind: "steve", connection: gh1 }] },
+      { id: "con_gh_2", provider: "github", provider_name: "GitHub", name: "dev-user", status: "ok", missing: 0, identities: [{ kind: "steve", connection: gh2 }] },
+    ],
+  }
+  const prodPlugins = {
+    target: "aarch64-apple-darwin",
+    owner: true,
+    stores: [
+      {
+        id: "official",
+        name: { en: "Official plugins", "zh-CN": "官方插件库" },
+        checked: now - 60_000,
+        official: true,
+        private: false,
+        error: null,
+        plugins: [
+          {
+            id: "openlark",
+            kind: "provider",
+            platform: "feishu",
+            platform_name: { en: "Feishu / Lark", "zh-CN": "飞书 / Lark" },
+            identities: ["self"],
+            name: { en: "Feishu / Lark as you", "zh-CN": "飞书（以你的身份）" },
+            summary: { en: "Unified Feishu / Lark provider", "zh-CN": "统一飞书 Provider 插件" },
+            homepage: null,
+            config: [
+              { key: "gateway_url", label: { en: "Gateway address", "zh-CN": "网关地址" }, required: true, secret: false },
+              { key: "gateway_token", label: { en: "Gateway credential", "zh-CN": "网关凭据" }, required: true, secret: true },
+            ],
+            latest: "0.3.0",
+            listed: true,
+            unsupported: null,
+            available: true,
+            installed: { version: "0.3.0", installed: now - 3600_000, config: [] },
+            update: false,
+            versions: [{ version: "0.3.0", released_at: now - 3600_000, protocol: 2, available: true, cached: true }],
+            connections: [{ instance: "inst_1", connection: "con_29eaf", status: { state: "running", pid: 4321 } }],
+          },
+        ],
+      },
+    ],
+  }
+
+  await page.route("**/*", async (route) => {
+    const req = route.request(), u = new URL(req.url())
+    if (u.origin !== base) return route.abort("blockedbyclient")
+    if (!u.pathname.startsWith("/api/")) return route.continue()
+    const m = req.method(), p = u.pathname.slice(4)
+    const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) })
+    if (p === "/connections/integrations" && m === "GET") return json(prodIntegrations)
+    if (p === "/plugins" && m === "GET") return json(prodPlugins)
+    if (p === "/channels" && m === "GET") {
+      return json({
+        accounts: [{
+          connection_id: "con_29eaf",
+          mode: "self",
+          permissions: null,
+          persona: null,
+          rules: [{ when: { kind: "all" }, act: "record" }],
+          trigger: { on: true, words: ["/steve"], where: ["*"], who: ["me"], reply: "thread", mark: true, ignore_prefixes: [] },
+          receive: "stream",
+          send_delay_s: null,
+          send_delay_default_s: 10,
+          ai_mark: true,
+        }],
+      })
+    }
+    if (p === "/connections" && m === "GET") {
+      return json([{ id: "con_29eaf", account_id: "acc_chat", adapter: "ext_ws", auth: "credential", status: "ok", caps: selfConn.caps, available_caps: selfConn.available_caps, health: okHealth, last_sync: now - 60_000, installed: true }])
+    }
+    if (p === "/accounts/acc_chat" && m === "GET") {
+      return json({ id: "acc_chat", system: { id: "feishu", name: "飞书 / Lark", kind: "im" }, party: { id: "p_me", name: "张明", type: "person", is_me: true }, kind: "personal", handle: "lark-1:id:u_100", display_name: "张明", verified: true, confidence: 1, source: "", source_label: "", connection: null, vault_items: [], revision: 1 })
+    }
+    if (p === "/connections/adapters" && m === "GET") return json([{ id: "feishu_app", name: "飞书应用机器人", auth: "credential", fields: [] }])
+    if (p === "/spaces" || p === "/personas" || p === "/channels/cleanup/leftovers") return json([])
+    if (p === "/channels/feishu/registrations/current") return json(null)
+    if (p === "/calendar/sources/con_29eaf") return json({ connection_id: "con_29eaf", adapter: "ext_ws", status: "ok", features: [], ics: null, calendars: [] })
+    if (p === "/me/contact") return json({ id: "p_me", name: "张明", is_me: true, avatar: null })
+    if (p.startsWith("/stewards/")) {
+      return json({ object: { object_type: "connection", object_id: p.split("/").at(-1), type_label: "Connection", name: "张明" }, stewards: [{ role: "owner", status: "confirmed", person_id: "p_me", person_name: "张明", is_me: true }] })
+    }
+    return json({ error: "fixture" }, 404)
+  })
+
+  const fits = async (label) =>
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `overflow on ${label} (${width}/${scheme}/${lang})`)
+
+  try {
+    const q = scheme === "dark" ? "?dark" : ""
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations`)
+    const imAddBot = page.locator('[data-domain-section="im"] [data-add-bot-provider="feishu"]', {
+      hasText: lang === "en" ? /Add 飞书 \/ Lark bot/ : /添加 飞书 \/ Lark 机器人/,
+    })
+    await imAddBot.waitFor()
+    await fits("prod-overview")
+
+    await page.locator('[data-domain-section="im"] [data-add-bot-go="feishu"]').click()
+    await page.locator('[data-provider-page="feishu"]').waitFor()
+    assert.equal(await page.evaluate(() => location.hash), "#/integrations/feishu")
+
+    const botSection = page.locator('[data-provider-section="bot"][data-bot-expanded="true"]', {
+      hasText: lang === "en" ? /Bot \(built-in 飞书 \/ Lark app\)/ : /机器人（内置 飞书 \/ Lark 应用）/,
+    })
+    await botSection.waitFor()
+    // Built-in bot entry must be visible immediately without expanding any disclosure.
+    assert.equal(await botSection.locator("[data-feishu-bot]").count(), 1)
+    assert.equal(await botSection.locator("[data-add-another]").count(), 0)
+
+    const selfSection = page.locator('[data-provider-section="self"]', {
+      hasText: lang === "en" ? /As you \(via installed plugin\)/ : /以你的身份（通过已安装的插件）/,
+    })
+    await selfSection.waitFor()
+    assert.equal(await selfSection.locator('[data-installation="con_29eaf"]').count(), 1)
+    assert.equal(await selfSection.locator('[data-provider-plugins] [data-integrations-plugin="openlark"]').count(), 1)
+    assert.equal(await selfSection.locator("[data-feishu-bot]").count(), 0)
+    await fits("prod-feishu-provider")
     assert.deepEqual(errors, [])
   } finally {
     await page.close()
@@ -520,6 +764,8 @@ async function run({ width, scheme, lang }) {
 try {
   await run({ width: 1440, scheme: "light", lang: "zh-CN" })
   await run({ width: 390, scheme: "dark", lang: "en" })
+  await runProdNoBotFeishu({ width: 1280, scheme: "light", lang: "zh-CN" })
+  await runProdNoBotFeishu({ width: 390, scheme: "dark", lang: "en" })
   console.log("connections-by-domain ok")
 } finally {
   await browser.close()
