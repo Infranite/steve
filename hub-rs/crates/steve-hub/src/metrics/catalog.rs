@@ -365,7 +365,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_history_sync_messages_total",
         Count,
-        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate).",
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate, canonical_alias, dropped_unexpected_space).",
     ),
     MetricSpec::counter(
         "steve_channel_history_sync_total",
@@ -487,6 +487,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Seconds,
         Buckets::Default,
         "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_task_bind_total",
+        Count,
+        "Channel task binding attempts and suppressions for created items. Labels: outcome (bound, skipped), mode (live_turn, thread_append), reason (bot_requester, non_human_requester, no_ack, propose).",
     ),
     MetricSpec::counter(
         "steve_channel_thread_append_chunks_total",
