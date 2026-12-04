@@ -114,24 +114,40 @@ function reactionGroupKey(r: Pick<ChanReaction, "emoji" | "emoji_ref">, label: s
   return `s:${label}`
 }
 
+function reactionActorDedupKey(r: ChanReaction, index: number): string {
+  const acc = r.actor?.account_id?.trim()
+  if (acc) return `a:${acc}`
+  const party = r.actor?.party_id?.trim()
+  if (party) return `p:${party}`
+  const name = r.actor?.name?.trim()
+  if (name) return `n:${name}`
+  return `i:${index}`
+}
+
 function ReactionPills({ reactions }: { reactions?: ChanReaction[] }) {
   if (!reactions?.length) return null
-  const grouped = new Map<string, { label: string; names: string[] }>()
-  for (const r of reactions) {
+  const grouped = new Map<string, { label: string; names: string[]; actors: Set<string> }>()
+  for (let i = 0; i < reactions.length; i += 1) {
+    const r = reactions[i]
     const label = formatReactionLabel(r)
     if (!label) continue
     const key = reactionGroupKey(r, label)
-    const entry = grouped.get(key) ?? { label, names: [] }
-    if (r.actor?.name && !entry.names.includes(r.actor.name)) entry.names.push(r.actor.name)
+    const entry = grouped.get(key) ?? { label, names: [], actors: new Set<string>() }
+    const actorKey = reactionActorDedupKey(r, i)
+    if (!entry.actors.has(actorKey)) {
+      entry.actors.add(actorKey)
+      const name = r.actor?.name?.trim()
+      if (name && !entry.names.includes(name)) entry.names.push(name)
+    }
     grouped.set(key, entry)
   }
   if (!grouped.size) return null
   return (
     <div className="flex flex-wrap gap-1 pt-0.5" data-message-reactions>
-      {[...grouped.entries()].map(([key, { label, names }]) => (
+      {[...grouped.entries()].map(([key, { label, names, actors }]) => (
         <span key={key} title={names.join(", ")} data-reaction-label={label} className="inline-flex items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
           <span>{label}</span>
-          {names.length > 1 && <span className="tabular-nums">{names.length}</span>}
+          {actors.size > 1 && <span className="tabular-nums">{actors.size}</span>}
         </span>
       ))}
     </div>

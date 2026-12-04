@@ -28,10 +28,10 @@ use steve_channel_api::{
     ActorOrigin, AuthState, ChannelErrorCode, CommandEvent, ContentBlock, ExternalBoundary,
     IdempotencyKey, IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck,
     InteractionEvent, MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget,
-    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind,
-    PrincipalRef, ReactionChangedEvent, ReactionOp, RemoteSpaceId, SpaceChangeKind,
-    SpaceKind as V2SpaceKind, SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent,
-    TurnTerminalStatus,
+    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, MessageLocator,
+    MessageReactionSummary, NoticeCode, PrincipalKind, PrincipalRef, ReactionChangedEvent,
+    ReactionOp, RemoteSpaceId, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
+    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
 };
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::{
@@ -47,7 +47,7 @@ use crate::channel::{
 };
 use crate::drivers::BoundDriver;
 use crate::ext::MessageIds;
-use crate::inbound::{ConnFacts, facts_system, identify_handle_as};
+use crate::inbound::{ConnFacts, facts_system, identify_handle_as, identify_with_aliases};
 use crate::live_turn::{CloseBotTurnParams, HandledInteraction};
 use crate::spaces::{self, Attention, Mode, NewSpace};
 use crate::{ChannelResult, Channels, incoming_reactions, messages};
@@ -1672,6 +1672,9 @@ async fn handle_message_created(
     let is_self_manual = ev.actor_origin.is_self_manual();
     let is_pre_deleted = ev.deleted.is_some();
     let is_backfill = ev.is_backfill;
+    let created_at_ms = ev.created_at.as_i64();
+    let realm_owned = hello.realm.as_str().to_owned();
+    let self_principal_id = hello.self_principal.id.as_str().to_owned();
 
     let mut prefetched_info = crate::inbound::PrefetchedSpaceInfo::None;
     let mut prefetched_meta: Option<SpaceMetadata> = None;
@@ -1724,44 +1727,83 @@ async fn handle_message_created(
         .on_inbound_with_prefetched_space(ws, conn, msg, prefetched_info)
         .await?;
 
-    if !inbound.blocked && !inbound.message_id.is_empty() && !inbound.duplicate {
+    if !inbound.blocked
+        && !inbound.message_id.is_empty()
+        && (!inbound.duplicate || !ev.reactions.is_empty())
+    {
         let space_id = inbound.space_id.clone();
         let msg_id = inbound.message_id.clone();
+        let duplicate = inbound.duplicate;
+        let reactions = ev.reactions;
         let content = ev.content;
         let actor_origin = ev.actor_origin;
         let reply_to = ev.reply_to;
         let deleted = ev.deleted;
         let locator = ev.locator;
-        ch.store().write(|w| -> ChannelResult<()> {
-            let reply_to_message_id = match reply_to.as_ref() {
-                Some(loc) => msg_v2::resolve_locator(w, conn, &space_id, loc)?,
-                None => None,
-            };
-            msg_v2::record_v2_fields(
-                w,
-                ws,
-                &space_id,
-                &msg_id,
-                &V2MessagePatch {
-                    content: &content,
-                    kind: MessageRowKind::Message,
-                    actor_origin,
-                    reply_to_message_id: reply_to_message_id.as_deref(),
-                },
-            )?;
-            if let Some(del) = deleted {
-                msg_v2::apply_delete(
-                    w,
-                    ws,
-                    conn,
-                    &space_id,
-                    &locator,
-                    del.deleted_at.as_i64(),
-                    del.reason,
-                )?;
-            }
-            Ok(())
-        })?;
+        let (history_rx_origins, history_superseded, should_cancel_handoffs) =
+            ch.store()
+                .write(|w| -> ChannelResult<(Vec<&'static str>, usize, bool)> {
+                    if !duplicate {
+                        let reply_to_message_id = match reply_to.as_ref() {
+                            Some(loc) => msg_v2::resolve_locator(w, conn, &space_id, loc)?,
+                            None => None,
+                        };
+                        msg_v2::record_v2_fields(
+                            w,
+                            ws,
+                            &space_id,
+                            &msg_id,
+                            &V2MessagePatch {
+                                content: &content,
+                                kind: MessageRowKind::Message,
+                                actor_origin,
+                                reply_to_message_id: reply_to_message_id.as_deref(),
+                            },
+                        )?;
+                        if let Some(del) = deleted {
+                            msg_v2::apply_delete(
+                                w,
+                                ws,
+                                conn,
+                                &space_id,
+                                &locator,
+                                del.deleted_at.as_i64(),
+                                del.reason,
+                            )?;
+                        }
+                    }
+                    if !reactions.is_empty() {
+                        persist_v2_history_reactions(
+                            w,
+                            ws,
+                            conn,
+                            &facts,
+                            &system_id,
+                            &realm_owned,
+                            &self_principal_id,
+                            &space_id,
+                            &msg_id,
+                            &locator,
+                            &reactions,
+                            created_at_ms,
+                        )
+                    } else {
+                        Ok((Vec::new(), 0, false))
+                    }
+                })?;
+        for rx_origin in history_rx_origins {
+            metrics::counter!(
+                "steve_channel_incoming_reactions_total",
+                "change" => "created",
+                "origin" => rx_origin,
+                "matched" => "yes",
+                "superseded" => if history_superseded > 0 { "yes" } else { "no" },
+            )
+            .increment(1);
+        }
+        if should_cancel_handoffs {
+            let _ = ch.cancel_in_flight_handoffs(ws, &space_id, Some(&msg_id));
+        }
     }
 
     // Owner takeover: manual owner message cancels active Bot live turns on this space.
@@ -2008,6 +2050,162 @@ async fn handle_system_notice(
     Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_reaction_actor_account(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    conn: &str,
+    facts: &ConnFacts,
+    system_id: &str,
+    realm: &str,
+    actor: &PrincipalRef,
+    actor_is_bot: bool,
+    is_self_mode: bool,
+    is_self_actor: bool,
+) -> ChannelResult<String> {
+    if is_self_mode && !actor_is_bot && is_self_actor {
+        return Ok(facts.account_id.clone());
+    }
+    let sender = principal_to_sender(system_id, realm, actor);
+    let source_label = format!("channel:{}", facts.adapter);
+    identify_with_aliases(
+        w,
+        ws,
+        conn,
+        &facts.created_by,
+        &sender.handle,
+        &sender.aliases,
+        actor.display_name.as_deref(),
+        &source_label,
+        actor_is_bot,
+    )
+    .map(|id| id.account_id)
+    .ok_or_else(|| ApiError::invalid("reaction_actor"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_v2_history_reactions(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    conn: &str,
+    facts: &ConnFacts,
+    system_id: &str,
+    realm: &str,
+    self_principal_id: &str,
+    space_id: &str,
+    message_id: &str,
+    locator: &MessageLocator,
+    reactions: &[MessageReactionSummary],
+    created_at_ms: i64,
+) -> ChannelResult<(Vec<&'static str>, usize, bool)> {
+    let is_self_mode = spaces::channel_settings(w, ws, conn)?
+        .map_or(facts.owner_user.is_some(), |s| s.mode == Mode::Own);
+    let space_ext = locator.space_id.as_str();
+    let msg_ext = locator
+        .platform_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .unwrap_or("");
+    let msg_src = locator.source_id.as_ref().map(|s| s.as_str()).unwrap_or("");
+    let source_label = format!("channel:{}", facts.adapter);
+    let mut origins = Vec::new();
+
+    for summary in reactions {
+        let emoji_key = msg_v2::emoji_storage_key(&summary.emoji);
+        let mut wrote_self = false;
+        for reactor_id in &summary.reactors {
+            let is_self_principal =
+                !self_principal_id.is_empty() && reactor_id.as_str() == self_principal_id;
+            let actor_account_id = if is_self_mode && is_self_principal {
+                wrote_self = true;
+                facts.account_id.clone()
+            } else {
+                let handle = HandleRef::new(
+                    system_id,
+                    format_v2_handle(system_id, realm, reactor_id.as_str()),
+                );
+                let Some(id) = identify_handle_as(
+                    w,
+                    ws,
+                    conn,
+                    &facts.created_by,
+                    &handle,
+                    None,
+                    &source_label,
+                    false,
+                ) else {
+                    continue;
+                };
+                if id.account_id == facts.account_id {
+                    wrote_self = true;
+                }
+                id.account_id
+            };
+            let origin = if actor_account_id == facts.account_id
+                && rx_repo::is_our_outgoing_reaction(w, message_id, &emoji_key)?
+            {
+                ReactionOrigin::Automated.code()
+            } else {
+                ReactionOrigin::Unknown.code()
+            };
+            msg_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws,
+                    conn,
+                    space_ext_id: space_ext,
+                    message_ext_id: msg_ext,
+                    message_source_id: msg_src,
+                    message_id: Some(message_id),
+                    actor_account_id: &actor_account_id,
+                    emoji: &summary.emoji,
+                    origin,
+                    removed: false,
+                    at: created_at_ms,
+                    time_source: ReactionTimeSource::Observed.code(),
+                    revision: None,
+                },
+            )?;
+            origins.push(origin);
+        }
+        if summary.includes_self && !wrote_self && is_self_mode {
+            let origin = if rx_repo::is_our_outgoing_reaction(w, message_id, &emoji_key)? {
+                ReactionOrigin::Automated.code()
+            } else {
+                ReactionOrigin::Unknown.code()
+            };
+            msg_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws,
+                    conn,
+                    space_ext_id: space_ext,
+                    message_ext_id: msg_ext,
+                    message_source_id: msg_src,
+                    message_id: Some(message_id),
+                    actor_account_id: &facts.account_id,
+                    emoji: &summary.emoji,
+                    origin,
+                    removed: false,
+                    at: created_at_ms,
+                    time_source: ReactionTimeSource::Observed.code(),
+                    revision: None,
+                },
+            )?;
+            origins.push(origin);
+        }
+    }
+
+    if origins.is_empty() {
+        return Ok((origins, 0, false));
+    }
+    let closed = incoming_reactions::supersede(w, ws, message_id)?;
+    let should_cancel = incoming_reactions::owner_reacted(w, ws, message_id)?.is_some()
+        && spaces::speaks_as_you(w, ws, space_id, None)?;
+    steve_store::channel_message_repo::emit(w, ws, space_id, message_id);
+    Ok((origins, closed, should_cancel))
+}
+
 fn handle_reaction_changed(
     ch: &Channels,
     ws: &str,
@@ -2056,29 +2254,59 @@ fn handle_reaction_changed(
         return Err(ApiError::invalid("reaction_target"));
     }
 
-    let realm = bound.hello().realm;
-    let (space_id, matched) = ch
+    let hello = bound.hello();
+    let realm = hello.realm;
+    let is_self_actor = matches!(
+        ev.actor_origin,
+        ActorOrigin::SelfManual | ActorOrigin::SelfViaPlugin { .. }
+    ) || (!hello.self_principal.id.as_str().is_empty()
+        && ev.actor.id == hello.self_principal.id);
+    struct ReactionChangedWrite {
+        space_id: Option<String>,
+        matched: bool,
+        closed: usize,
+        cancel_msg_id: Option<String>,
+        effective_origin: &'static str,
+    }
+    let ReactionChangedWrite {
+        space_id,
+        matched,
+        closed,
+        cancel_msg_id,
+        effective_origin,
+    } = ch
         .store()
-        .write(|w| -> ChannelResult<(Option<String>, bool)> {
+        .write(|w| -> ChannelResult<ReactionChangedWrite> {
             let system_id = facts_system(w, &facts.account_id)?;
-            let actor_handle = principal_to_handle(&system_id, realm.as_str(), &ev.actor);
-            let source_label = format!("channel:{}", facts.adapter);
-            let actor = identify_handle_as(
+            let is_self_mode = spaces::channel_settings(w, ws, conn)?
+                .map_or(facts.owner_user.is_some(), |s| s.mode == Mode::Own);
+            let actor_account_id = resolve_reaction_actor_account(
                 w,
                 ws,
                 conn,
-                &facts.created_by,
-                &actor_handle,
-                ev.actor.display_name.as_deref(),
-                &source_label,
+                &facts,
+                &system_id,
+                realm.as_str(),
+                &ev.actor,
                 actor_is_bot,
-            )
-            .ok_or_else(|| ApiError::invalid("reaction_actor"))?;
+                is_self_mode,
+                is_self_actor,
+            )?;
 
             let space = spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?;
             let target_id = match &space {
                 Some(sp) => msg_v2::resolve_locator(w, conn, &sp.id, &ev.target)?,
                 None => rx_repo::resolve_target(w, ws, conn, space_ext, msg_ext, msg_src)?,
+            };
+            let emoji_key = msg_v2::emoji_storage_key(&ev.emoji);
+            let effective_origin = if let Some(ref tid) = target_id
+                && actor_account_id == facts.account_id
+                && matches!(origin, ReactionOrigin::Unknown)
+                && rx_repo::is_our_outgoing_reaction(w, tid, &emoji_key)?
+            {
+                ReactionOrigin::Automated
+            } else {
+                origin
             };
             msg_v2::upsert_v2_reaction(
                 w,
@@ -2089,9 +2317,9 @@ fn handle_reaction_changed(
                     message_ext_id: msg_ext,
                     message_source_id: msg_src,
                     message_id: target_id.as_deref(),
-                    actor_account_id: &actor.account_id,
+                    actor_account_id: &actor_account_id,
                     emoji: &ev.emoji,
-                    origin: origin.code(),
+                    origin: effective_origin.code(),
                     removed,
                     at,
                     time_source: time_source.code(),
@@ -2099,17 +2327,50 @@ fn handle_reaction_changed(
                 },
             )?;
             if let Some(id) = target_id {
-                let _ = incoming_reactions::supersede(w, ws, &id)?;
+                let closed = incoming_reactions::supersede(w, ws, &id)?;
                 let sp_id = steve_store::channel_message_repo::space_of(w, ws, &id)?
                     .or_else(|| space.map(|s| s.id));
+                let cancel_id = if let Some(ref sp) = sp_id
+                    && !removed
+                    && incoming_reactions::owner_reacted(w, ws, &id)?.is_some()
+                    && spaces::speaks_as_you(w, ws, sp, None)?
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                };
                 if let Some(ref sp) = sp_id {
                     steve_store::channel_message_repo::emit(w, ws, sp, &id);
                 }
-                Ok((sp_id, true))
+                Ok(ReactionChangedWrite {
+                    space_id: sp_id,
+                    matched: true,
+                    closed,
+                    cancel_msg_id: cancel_id,
+                    effective_origin: effective_origin.code(),
+                })
             } else {
-                Ok((space.map(|s| s.id), false))
+                Ok(ReactionChangedWrite {
+                    space_id: space.map(|s| s.id),
+                    matched: false,
+                    closed: 0,
+                    cancel_msg_id: None,
+                    effective_origin: effective_origin.code(),
+                })
             }
         })?;
+
+    metrics::counter!(
+        "steve_channel_incoming_reactions_total",
+        "change" => if removed { "removed" } else { "created" },
+        "origin" => effective_origin,
+        "matched" => if matched { "yes" } else { "pending" },
+        "superseded" => if closed > 0 { "yes" } else { "no" },
+    )
+    .increment(1);
+    if let (Some(sp), Some(mid)) = (&space_id, &cancel_msg_id) {
+        let _ = ch.cancel_in_flight_handoffs(ws, sp, Some(mid));
+    }
 
     Ok(InboundV2Outcome::ReactionRecorded { space_id, matched })
 }
