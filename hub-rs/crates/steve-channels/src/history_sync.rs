@@ -45,8 +45,10 @@ pub const SPACE_HISTORY_OVERLAP_MS: i64 = 60_000;
 /// Maximum lookback horizon for an on-demand sync when a space has no recent local anchor (24 hours).
 pub const SPACE_HISTORY_MAX_LOOKBACK_MS: i64 = 24 * 60 * 60_000;
 
-/// Maximum time an interactive conversation-open request waits for an on-demand fetch before
-/// continuing in the background and emitting `ChannelsEvent::Space` upon completion (2 seconds).
+/// Maximum time an interactive conversation-open request waits when a space has no local message
+/// rows yet before continuing in the background and emitting `ChannelsEvent::Space` upon
+/// completion (2 seconds). Spaces that already have local records start or coalesce in the
+/// background immediately without waiting.
 pub const SPACE_HISTORY_OPEN_WAIT: Duration = Duration::from_secs(2);
 
 /// Page size requested from `ChannelDriver::list_history` during on-demand sync.
@@ -109,17 +111,53 @@ impl SpaceBackfillStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TruncationReason {
+    /// Stopped cleanly at `max_pages` while `next_page_token` remained non-empty.
+    PageCap,
+    /// Stopped defensively because the provider repeated a `next_page_token`.
+    DuplicatePageToken,
+}
+
 /// Result of running [`backfill_single_space`] for one remote space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleSpaceBackfill {
     pub status: SpaceBackfillStatus,
     pub pages_fetched: usize,
     pub rpc_attempts: usize,
+    pub fetched: usize,
     pub recovered: usize,
     pub duplicates: usize,
     pub error: Option<String>,
     pub error_code: Option<ChannelErrorCode>,
     pub(crate) space_id: Option<String>,
+    pub(crate) oldest_seen_ms: Option<i64>,
+    pub(crate) truncation_reason: Option<TruncationReason>,
+    pub(crate) duration_ms: u64,
+}
+
+impl SingleSpaceBackfill {
+    fn early(
+        status: SpaceBackfillStatus,
+        error: impl Into<String>,
+        error_code: Option<ChannelErrorCode>,
+        duration_ms: u64,
+    ) -> Self {
+        Self {
+            status,
+            pages_fetched: 0,
+            rpc_attempts: 0,
+            fetched: 0,
+            recovered: 0,
+            duplicates: 0,
+            error: Some(error.into()),
+            error_code,
+            space_id: None,
+            oldest_seen_ms: None,
+            truncation_reason: None,
+            duration_ms,
+        }
+    }
 }
 
 /// Configurable bounds for [`sync_space_if_stale_with_config`].
@@ -164,6 +202,9 @@ pub enum SpaceSyncOutcome {
         duplicates: usize,
         status: SpaceBackfillStatus,
     },
+    /// Space already had local message rows; incremental sync continues in the background without
+    /// blocking the open request and emits `ChannelsEvent::Space` if new messages are recovered.
+    StartedInBackground,
     TimedOutInBackground,
     Cooldown,
     Fresh,
@@ -180,6 +221,7 @@ struct SyncSlot {
     generation: u64,
     in_flight: Option<InFlightSync>,
     last_completed: Option<(String, i64)>,
+    last_tail: Option<(String, channel_positions::SpaceSyncTail)>,
     cooldown_until_ms: i64,
 }
 
@@ -208,6 +250,7 @@ impl SpaceHistorySyncTracker {
         slot.generation = slot.generation.saturating_add(1);
         slot.in_flight = None;
         slot.last_completed = None;
+        slot.last_tail = None;
         slot.cooldown_until_ms = 0;
     }
 
@@ -240,6 +283,12 @@ impl SpaceHistorySyncTracker {
                 }
                 _ => (connection_id.to_owned(), to_ms),
             });
+            if matches!(
+                slot.last_tail.as_ref(),
+                Some((c, t)) if c == connection_id && to_ms >= t.to_ms
+            ) {
+                slot.last_tail = None;
+            }
         }
         let until = now_ms.saturating_add(stale_ttl_ms);
         slot.cooldown_until_ms = slot.cooldown_until_ms.max(until);
@@ -254,10 +303,12 @@ fn evict_oldest_idle_if_full(slots: &mut HashMap<(String, String), SyncSlot>) {
         .iter()
         .filter(|(_, s)| s.in_flight.is_none())
         .min_by_key(|(_, s)| {
-            (
-                s.cooldown_until_ms,
-                s.last_completed.as_ref().map_or(0, |(_, ts)| *ts),
-            )
+            let last_anchor = s
+                .last_completed
+                .as_ref()
+                .map_or(0, |(_, ts)| *ts)
+                .max(s.last_tail.as_ref().map_or(0, |(_, t)| t.to_ms));
+            (s.cooldown_until_ms, last_anchor)
         })
         .map(|(k, _)| k.clone())
     {
@@ -267,6 +318,10 @@ fn evict_oldest_idle_if_full(slots: &mut HashMap<(String, String), SyncSlot>) {
 
 fn duration_to_ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn duration_ms_u64(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Fetches bounded history pages for one `space_ext_id` in `[from_ms, to_ms)` using `order`
@@ -294,53 +349,44 @@ pub async fn backfill_single_space(
 ) -> SingleSpaceBackfill {
     let started = Instant::now();
     if cancel.is_cancelled() {
-        return SingleSpaceBackfill {
-            status: SpaceBackfillStatus::Cancelled,
-            pages_fetched: 0,
-            rpc_attempts: 0,
-            recovered: 0,
-            duplicates: 0,
-            error: Some("cancelled".to_owned()),
-            error_code: None,
-            space_id: None,
-        };
+        return SingleSpaceBackfill::early(
+            SpaceBackfillStatus::Cancelled,
+            "cancelled",
+            None,
+            duration_ms_u64(started.elapsed()),
+        );
     }
     if bound.hello().auth_state == AuthState::AuthRequired {
-        return SingleSpaceBackfill {
-            status: SpaceBackfillStatus::Failed,
-            pages_fetched: 0,
-            rpc_attempts: 0,
-            recovered: 0,
-            duplicates: 0,
-            error: Some("driver auth required".to_owned()),
-            error_code: Some(ChannelErrorCode::AuthRevoked),
-            space_id: None,
-        };
+        return SingleSpaceBackfill::early(
+            SpaceBackfillStatus::Failed,
+            "driver auth required",
+            Some(ChannelErrorCode::AuthRevoked),
+            duration_ms_u64(started.elapsed()),
+        );
     }
     if !driver_supports_history(bound) {
-        return SingleSpaceBackfill {
-            status: SpaceBackfillStatus::Failed,
-            pages_fetched: 0,
-            rpc_attempts: 0,
-            recovered: 0,
-            duplicates: 0,
-            error: Some("driver does not support space history".to_owned()),
-            error_code: Some(ChannelErrorCode::CapabilityUnsupported),
-            space_id: None,
-        };
+        return SingleSpaceBackfill::early(
+            SpaceBackfillStatus::Failed,
+            "driver does not support space history",
+            Some(ChannelErrorCode::CapabilityUnsupported),
+            duration_ms_u64(started.elapsed()),
+        );
     }
 
     let mut page_token: Option<String> = None;
     let mut seen_tokens: HashSet<String> = HashSet::new();
     let mut pages_fetched = 0usize;
     let mut rpc_attempts = 0usize;
+    let mut fetched = 0usize;
     let mut recovered = 0usize;
     let mut duplicates = 0usize;
     let mut ingest_errors = 0usize;
     let mut status = SpaceBackfillStatus::Ok;
+    let mut truncation_reason: Option<TruncationReason> = None;
     let mut error: Option<String> = None;
     let mut error_code: Option<ChannelErrorCode> = None;
     let mut recovered_space_id: Option<String> = None;
+    let mut oldest_seen_ms: Option<i64> = None;
 
     for page_idx in 0..max_pages {
         if cancel.is_cancelled() {
@@ -395,6 +441,7 @@ pub async fn backfill_single_space(
             }
         };
         pages_fetched = pages_fetched.saturating_add(1);
+        fetched = fetched.saturating_add(page.messages.len());
 
         let mut page_oldest_ms: Option<i64> = None;
         let received_at = TimestampMs::new(ch.now());
@@ -417,6 +464,10 @@ pub async fn backfill_single_space(
             let occurred_at = msg.created_at;
             let occurred_ms = occurred_at.as_i64();
             page_oldest_ms = Some(page_oldest_ms.map_or(occurred_ms, |prev| prev.min(occurred_ms)));
+            if occurred_ms >= from_ms && occurred_ms <= to_ms {
+                oldest_seen_ms =
+                    Some(oldest_seen_ms.map_or(occurred_ms, |prev| prev.min(occurred_ms)));
+            }
             if order == HistoryOrder::Desc && occurred_ms < from_ms {
                 continue;
             }
@@ -495,12 +546,14 @@ pub async fn backfill_single_space(
                     );
                     if status == SpaceBackfillStatus::Ok {
                         status = SpaceBackfillStatus::Truncated;
+                        truncation_reason = Some(TruncationReason::DuplicatePageToken);
                         error = Some("duplicate next_page_token".to_owned());
                     }
                     break;
                 }
                 if page_idx + 1 >= max_pages {
                     status = SpaceBackfillStatus::Truncated;
+                    truncation_reason = Some(TruncationReason::PageCap);
                     break;
                 }
                 page_token = Some(tok);
@@ -516,14 +569,17 @@ pub async fn backfill_single_space(
         )
     {
         status = SpaceBackfillStatus::Failed;
+        truncation_reason = None;
         error = Some(format!("{ingest_errors} message ingest failure(s)"));
     }
 
+    let elapsed = started.elapsed();
+    let duration_ms = duration_ms_u64(elapsed);
     metrics::histogram!(
         "steve_channel_history_sync_duration_seconds",
         "source" => source,
     )
-    .record(started.elapsed().as_secs_f64());
+    .record(elapsed.as_secs_f64());
     if recovered > 0 {
         metrics::counter!(
             "steve_channel_history_sync_messages_total",
@@ -551,11 +607,15 @@ pub async fn backfill_single_space(
         status,
         pages_fetched,
         rpc_attempts,
+        fetched,
         recovered,
         duplicates,
         error,
         error_code,
         space_id: recovered_space_id,
+        oldest_seen_ms,
+        truncation_reason,
+        duration_ms,
     }
 }
 
@@ -574,16 +634,12 @@ async fn wait_watch(rx: &mut watch::Receiver<Option<SingleSpaceBackfill>>) -> Si
             return res;
         }
         if rx.changed().await.is_err() {
-            return SingleSpaceBackfill {
-                status: SpaceBackfillStatus::Cancelled,
-                pages_fetched: 0,
-                rpc_attempts: 0,
-                recovered: 0,
-                duplicates: 0,
-                error: Some("history sync worker dropped".to_owned()),
-                error_code: None,
-                space_id: None,
-            };
+            return SingleSpaceBackfill::early(
+                SpaceBackfillStatus::Cancelled,
+                "history sync worker dropped",
+                None,
+                0,
+            );
         }
     }
 }
@@ -658,10 +714,71 @@ async fn wait_for_sync_completion(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncWriteback {
+    PromoteReconciled(i64),
+    SaveTail(channel_positions::SpaceSyncTail),
+    None,
+}
+
+fn compute_sync_writeback(
+    res: &SingleSpaceBackfill,
+    from_ms: i64,
+    to_ms: i64,
+    floor: i64,
+    prior_reconciled_at: Option<i64>,
+    prior_tail: Option<channel_positions::SpaceSyncTail>,
+) -> SyncWriteback {
+    let boundary = prior_reconciled_at
+        .filter(|&r| r <= to_ms)
+        .map_or(floor, |r| r.max(floor));
+    let usable_prior_tail = prior_tail.filter(|t| t.from_ms <= t.to_ms && t.to_ms <= to_ms);
+    match res.status {
+        SpaceBackfillStatus::Ok => {
+            let covered_from = match usable_prior_tail {
+                Some(prev) if from_ms <= prev.to_ms => prev.from_ms.min(from_ms),
+                _ => from_ms,
+            };
+            if covered_from <= boundary {
+                SyncWriteback::PromoteReconciled(to_ms)
+            } else {
+                SyncWriteback::SaveTail(channel_positions::SpaceSyncTail {
+                    from_ms: covered_from,
+                    to_ms,
+                })
+            }
+        }
+        SpaceBackfillStatus::Truncated
+            if res.truncation_reason == Some(TruncationReason::PageCap) =>
+        {
+            // Only timestamps strictly after `oldest_seen_ms` are guaranteed free of
+            // same-millisecond page-split omissions at the truncation edge.
+            let Some(oldest) = res.oldest_seen_ms.filter(|&ms| ms <= to_ms) else {
+                return SyncWriteback::None;
+            };
+            let seg_from = oldest.saturating_add(1).min(to_ms);
+            let covered_from = match usable_prior_tail {
+                Some(prev) if seg_from <= prev.to_ms => prev.from_ms.min(seg_from),
+                _ => seg_from,
+            };
+            if covered_from <= boundary {
+                SyncWriteback::PromoteReconciled(to_ms)
+            } else {
+                SyncWriteback::SaveTail(channel_positions::SpaceSyncTail {
+                    from_ms: covered_from,
+                    to_ms,
+                })
+            }
+        }
+        _ => SyncWriteback::None,
+    }
+}
+
 /// Checks if `space_id` is empty or stale locally and, when a visible `channel.v2` driver
 /// supports space history, pulls an incremental slice from the provider under a single-flight lock
-/// and cooldown. Interactive callers wait up to `cfg.open_wait`; slower syncs continue in the
-/// background and emit `ChannelsEvent::Space` when done.
+/// and cooldown. Callers with no local history wait up to `cfg.open_wait` (emitting
+/// `ChannelsEvent::Space` if backgrounded); callers that already have local records return
+/// `StartedInBackground` immediately and rely on `ChannelsEvent::Space` when messages are recovered.
 pub async fn sync_space_if_stale_with_config(
     ch: &Channels,
     viewer: &Viewer,
@@ -688,6 +805,8 @@ pub async fn sync_space_if_stale_with_config(
                 if space.status != "active" {
                     return Ok(None);
                 }
+                let has_local_records =
+                    steve_store::channel_message_repo::projection::has_any_in_space(r, &space.id)?;
                 let voice = (!space.connection_id.is_empty()).then(|| space.connection_id.clone());
                 let mut readers = rows::history_readers(r, &ws, &v_owned.user, &space)?;
                 if let Some(ref v) = voice
@@ -699,15 +818,15 @@ pub async fn sync_space_if_stale_with_config(
                 space.connection_id = voice.unwrap_or_default();
                 let mut out = Vec::with_capacity(readers.len());
                 for (conn_id, adapter) in readers {
-                    let rec = channel_positions::space_reconciled_at(r, &conn_id, &space.id)?;
-                    out.push((conn_id, adapter, rec));
+                    let state = channel_positions::space_sync_state(r, &conn_id, &space.id)?;
+                    out.push((conn_id, adapter, state));
                 }
-                Ok(Some((space, out)))
+                Ok(Some((space, has_local_records, out)))
             })
         })
         .await;
 
-    let Ok(Some((space, readers))) = lookup else {
+    let Ok(Some((space, has_local_records, readers))) = lookup else {
         metrics::counter!(
             "steve_channel_history_sync_total",
             "source" => "on_demand",
@@ -717,11 +836,11 @@ pub async fn sync_space_if_stale_with_config(
         return SpaceSyncOutcome::Unavailable;
     };
 
-    let selected = readers.into_iter().find_map(|(conn_id, _adapter, rec)| {
+    let selected = readers.into_iter().find_map(|(conn_id, _adapter, state)| {
         let bound = ch.drivers().get(&conn_id)?;
-        driver_supports_history(&bound).then_some((conn_id, bound, rec))
+        driver_supports_history(&bound).then_some((conn_id, bound, state))
     });
-    let Some((conn_id, bound, prior_reconciled_at)) = selected else {
+    let Some((conn_id, bound, prior_state)) = selected else {
         metrics::counter!(
             "steve_channel_history_sync_total",
             "source" => "on_demand",
@@ -745,6 +864,9 @@ pub async fn sync_space_if_stale_with_config(
             generation: u64,
             from_ms: i64,
             to_ms: i64,
+            floor: i64,
+            prior_reconciled_at: Option<i64>,
+            prior_tail: Option<channel_positions::SpaceSyncTail>,
             tx: watch::Sender<Option<SingleSpaceBackfill>>,
             rx: watch::Receiver<Option<SingleSpaceBackfill>>,
             notify_state: Arc<AtomicU8>,
@@ -762,7 +884,28 @@ pub async fn sync_space_if_stale_with_config(
             .last_completed
             .as_ref()
             .and_then(|(c, ts)| (c == &conn_id).then_some(*ts));
-        let effective_reconciled_at = match (prior_reconciled_at, slot_reconciled) {
+        let effective_reconciled_at = match (prior_state.reconciled_at, slot_reconciled) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let slot_tail = slot
+            .last_tail
+            .as_ref()
+            .and_then(|(c, t)| (c == &conn_id).then_some(*t));
+        let effective_tail = match (prior_state.tail, slot_tail) {
+            (Some(a), Some(b)) => {
+                if a.to_ms > b.to_ms || (a.to_ms == b.to_ms && a.from_ms <= b.from_ms) {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (a, b) => a.or(b),
+        }
+        .filter(|t| {
+            t.from_ms <= t.to_ms && effective_reconciled_at.is_none_or(|rec| t.to_ms > rec)
+        });
+        let effective_anchor = match (effective_reconciled_at, effective_tail.map(|t| t.to_ms)) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
@@ -773,15 +916,15 @@ pub async fn sync_space_if_stale_with_config(
             }
         } else if now_ms < slot.cooldown_until_ms {
             LaunchPlan::Early(SpaceSyncOutcome::Cooldown, "cooldown")
-        } else if let Some(rec_ms) = effective_reconciled_at
-            && rec_ms <= now_ms
-            && now_ms.saturating_sub(rec_ms) < stale_ttl_ms
+        } else if let Some(anchor_ms) = effective_anchor
+            && anchor_ms <= now_ms
+            && now_ms.saturating_sub(anchor_ms) < stale_ttl_ms
         {
             LaunchPlan::Early(SpaceSyncOutcome::Fresh, "fresh")
         } else {
             let floor = now_ms.saturating_sub(cfg.max_lookback_ms).max(0);
-            let from_ms = match effective_reconciled_at {
-                Some(r) if r <= now_ms => r.saturating_sub(cfg.overlap_ms).max(floor),
+            let from_ms = match effective_anchor {
+                Some(a) if a <= now_ms => a.saturating_sub(cfg.overlap_ms).max(floor),
                 // Unreconciled space (or backward clock skew): walk back to the full LOOKBACK
                 // ceiling without letting recent live duplicates mask older gaps.
                 _ => floor,
@@ -802,6 +945,9 @@ pub async fn sync_space_if_stale_with_config(
                     generation,
                     from_ms,
                     to_ms,
+                    floor,
+                    prior_reconciled_at: effective_reconciled_at,
+                    prior_tail: effective_tail,
                     tx,
                     rx,
                     notify_state,
@@ -830,21 +976,28 @@ pub async fn sync_space_if_stale_with_config(
                 "outcome" => "coalesced",
             )
             .increment(1);
-            wait_for_sync_completion(
-                ch,
-                &mut rx,
-                &notify_state,
-                &viewer.ws,
-                &space.id,
-                cfg.open_wait,
-                true,
-            )
-            .await
+            if has_local_records {
+                SpaceSyncOutcome::StartedInBackground
+            } else {
+                wait_for_sync_completion(
+                    ch,
+                    &mut rx,
+                    &notify_state,
+                    &viewer.ws,
+                    &space.id,
+                    cfg.open_wait,
+                    true,
+                )
+                .await
+            }
         }
         LaunchPlan::Spawn {
             generation,
             from_ms,
             to_ms,
+            floor,
+            prior_reconciled_at,
+            prior_tail,
             tx,
             mut rx,
             notify_state,
@@ -906,16 +1059,12 @@ pub async fn sync_space_if_stale_with_config(
                     });
 
                 let res = if !still_valid {
-                    SingleSpaceBackfill {
-                        status: SpaceBackfillStatus::Cancelled,
-                        pages_fetched: 0,
-                        rpc_attempts: 0,
-                        recovered: 0,
-                        duplicates: 0,
-                        error: Some("space or driver changed before backfill".to_owned()),
-                        error_code: None,
-                        space_id: None,
-                    }
+                    SingleSpaceBackfill::early(
+                        SpaceBackfillStatus::Cancelled,
+                        "space or driver changed before backfill",
+                        None,
+                        0,
+                    )
                 } else {
                     let remote_id = RemoteSpaceId::new(expected_ext);
                     backfill_single_space(
@@ -936,6 +1085,15 @@ pub async fn sync_space_if_stale_with_config(
                     .await
                 };
 
+                let writeback = compute_sync_writeback(
+                    &res,
+                    from_ms,
+                    to_ms,
+                    floor,
+                    prior_reconciled_at,
+                    prior_tail,
+                );
+
                 // Re-acquire lock and verify monotonic generation before writing tracker state.
                 let committed_done_ms = {
                     let mut slots = ch_bg.history_sync().lock_slots();
@@ -951,22 +1109,44 @@ pub async fn sync_space_if_stale_with_config(
                         } else {
                             slot.in_flight = None;
                             let done_ms = ch_bg.now();
-                            match res.status {
-                                SpaceBackfillStatus::Ok => {
+                            match writeback {
+                                SyncWriteback::PromoteReconciled(ts) => {
                                     slot.last_completed = Some(match slot.last_completed.take() {
                                         Some((prev_conn, prev_ts)) if prev_conn == conn_bg => {
-                                            (conn_bg.clone(), prev_ts.max(to_ms))
+                                            (conn_bg.clone(), prev_ts.max(ts))
                                         }
-                                        _ => (conn_bg.clone(), to_ms),
+                                        _ => (conn_bg.clone(), ts),
                                     });
+                                    if matches!(
+                                        slot.last_tail.as_ref(),
+                                        Some((c, t)) if c == &conn_bg && ts >= t.to_ms
+                                    ) {
+                                        slot.last_tail = None;
+                                    }
                                     slot.cooldown_until_ms = done_ms.saturating_add(stale_ttl_ms);
                                 }
-                                SpaceBackfillStatus::Truncated => {
+                                SyncWriteback::SaveTail(tail) => {
+                                    let already_reconciled = slot
+                                        .last_completed
+                                        .as_ref()
+                                        .is_some_and(|(c, ts)| c == &conn_bg && *ts >= tail.to_ms);
+                                    if !already_reconciled
+                                        && slot.last_tail.as_ref().is_none_or(|(c, prev)| {
+                                            c != &conn_bg || tail.to_ms > prev.to_ms
+                                        })
+                                    {
+                                        slot.last_tail = Some((conn_bg.clone(), tail));
+                                    }
                                     slot.cooldown_until_ms = done_ms.saturating_add(stale_ttl_ms);
                                 }
-                                SpaceBackfillStatus::Failed | SpaceBackfillStatus::Cancelled => {
-                                    slot.cooldown_until_ms =
-                                        done_ms.saturating_add(error_cooldown_ms);
+                                SyncWriteback::None => {
+                                    let cooldown = match res.status {
+                                        SpaceBackfillStatus::Ok
+                                        | SpaceBackfillStatus::Truncated => stale_ttl_ms,
+                                        SpaceBackfillStatus::Failed
+                                        | SpaceBackfillStatus::Cancelled => error_cooldown_ms,
+                                    };
+                                    slot.cooldown_until_ms = done_ms.saturating_add(cooldown);
                                 }
                             }
                             Some(done_ms)
@@ -978,7 +1158,7 @@ pub async fn sync_space_if_stale_with_config(
                 slot_guard.committed = true;
 
                 if let Some(done_ms) = committed_done_ms
-                    && res.status == SpaceBackfillStatus::Ok
+                    && !matches!(writeback, SyncWriteback::None)
                 {
                     let ch_persist = ch_bg.clone();
                     let ws_persist = ws_bg.clone();
@@ -996,15 +1176,28 @@ pub async fn sync_space_if_stale_with_config(
                             if !still_current {
                                 return Ok::<_, ApiError>(());
                             }
-                            ch_persist.store().write(|w| {
-                                channel_positions::save_space_reconciled_at(
-                                    w,
-                                    &ws_persist,
-                                    &conn_persist,
-                                    &space_persist,
-                                    to_ms,
-                                    done_ms,
-                                )
+                            ch_persist.store().write(|w| match writeback {
+                                SyncWriteback::PromoteReconciled(ts) => {
+                                    channel_positions::save_space_reconciled_at(
+                                        w,
+                                        &ws_persist,
+                                        &conn_persist,
+                                        &space_persist,
+                                        ts,
+                                        done_ms,
+                                    )
+                                }
+                                SyncWriteback::SaveTail(tail) => {
+                                    channel_positions::save_space_sync_tail(
+                                        w,
+                                        &ws_persist,
+                                        &conn_persist,
+                                        &space_persist,
+                                        tail,
+                                        done_ms,
+                                    )
+                                }
+                                SyncWriteback::None => Ok(false),
                             })?;
                             Ok::<_, ApiError>(())
                         })
@@ -1017,6 +1210,18 @@ pub async fn sync_space_if_stale_with_config(
                         );
                     }
                 }
+
+                tracing::info!(
+                    space = %space_id_bg,
+                    status = res.status.as_str(),
+                    pages = res.pages_fetched,
+                    fetched = res.fetched,
+                    recovered = res.recovered,
+                    duration_ms = res.duration_ms,
+                    has_gap = matches!(writeback, SyncWriteback::SaveTail(_)),
+                    stale_generation = committed_done_ms.is_none(),
+                    "on-demand history sync completed"
+                );
 
                 let _ = tx.send(Some(res.clone()));
 
@@ -1054,16 +1259,26 @@ pub async fn sync_space_if_stale_with_config(
                 }
             });
 
-            wait_for_sync_completion(
-                ch,
-                &mut rx,
-                &notify_state,
-                &viewer.ws,
-                &space.id,
-                cfg.open_wait,
-                false,
-            )
-            .await
+            if has_local_records {
+                metrics::counter!(
+                    "steve_channel_history_sync_total",
+                    "source" => "on_demand",
+                    "outcome" => "background",
+                )
+                .increment(1);
+                SpaceSyncOutcome::StartedInBackground
+            } else {
+                wait_for_sync_completion(
+                    ch,
+                    &mut rx,
+                    &notify_state,
+                    &viewer.ws,
+                    &space.id,
+                    cfg.open_wait,
+                    false,
+                )
+                .await
+            }
         }
     }
 }
@@ -1252,16 +1467,12 @@ pub async fn backfill_connection(
             .get(connection_id)
             .is_some_and(|cur| Arc::ptr_eq(&cur, &bound) && driver_supports_history(&cur));
         let single = if !driver_bound {
-            SingleSpaceBackfill {
-                status: SpaceBackfillStatus::Failed,
-                pages_fetched: 0,
-                rpc_attempts: 0,
-                recovered: 0,
-                duplicates: 0,
-                error: Some("connection session changed during backfill".to_owned()),
-                error_code: None,
-                space_id: None,
-            }
+            SingleSpaceBackfill::early(
+                SpaceBackfillStatus::Failed,
+                "connection session changed during backfill",
+                None,
+                0,
+            )
         } else {
             let space_still_active = ch
                 .store()
@@ -1276,16 +1487,12 @@ pub async fn backfill_connection(
                 })
                 .unwrap_or(false);
             if !space_still_active {
-                SingleSpaceBackfill {
-                    status: SpaceBackfillStatus::Failed,
-                    pages_fetched: 0,
-                    rpc_attempts: 0,
-                    recovered: 0,
-                    duplicates: 0,
-                    error: Some("space status or binding changed during backfill".to_owned()),
-                    error_code: None,
-                    space_id: None,
-                }
+                SingleSpaceBackfill::early(
+                    SpaceBackfillStatus::Failed,
+                    "space status or binding changed during backfill",
+                    None,
+                    0,
+                )
             } else {
                 let remote = RemoteSpaceId::new(external_id.clone());
                 backfill_single_space(
@@ -1319,28 +1526,36 @@ pub async fn backfill_connection(
                 let conn_check = connection_id.to_owned();
                 let sid_check = space_id.clone();
                 let from_ms = req.from_ms;
-                let full_reconcile = ch
+                let promoted_to_ms = ch
                     .modules()
                     .blocking(move |_| {
-                        let existing_reconciled = ch_rec.store().read(|r| {
-                            channel_positions::space_reconciled_at(r, &conn_check, &sid_check)
+                        let existing = ch_rec.store().read(|r| {
+                            channel_positions::space_sync_state(r, &conn_check, &sid_check)
                         })?;
                         let full = reconciled_to_ms > from_ms
                             && (from_ms <= done_now.saturating_sub(SPACE_HISTORY_MAX_LOOKBACK_MS)
-                                || existing_reconciled.is_some_and(|r| from_ms <= r));
-                        if full {
-                            ch_rec.store().write(|w| {
-                                channel_positions::save_space_reconciled_at(
-                                    w,
-                                    &ws_check,
-                                    &conn_check,
-                                    &sid_check,
-                                    reconciled_to_ms,
-                                    done_now,
-                                )
-                            })?;
-                        }
-                        Ok::<_, ApiError>(full)
+                                || existing.reconciled_at.is_some_and(|r| from_ms <= r));
+                        let target_to_ms = if full {
+                            match existing.tail {
+                                Some(t) if t.from_ms <= reconciled_to_ms => {
+                                    reconciled_to_ms.max(t.to_ms).min(done_now)
+                                }
+                                _ => reconciled_to_ms,
+                            }
+                        } else {
+                            return Ok::<_, ApiError>(None);
+                        };
+                        ch_rec.store().write(|w| {
+                            channel_positions::save_space_reconciled_at(
+                                w,
+                                &ws_check,
+                                &conn_check,
+                                &sid_check,
+                                target_to_ms,
+                                done_now,
+                            )
+                        })?;
+                        Ok::<_, ApiError>(Some(target_to_ms))
                     })
                     .await
                     .unwrap_or_else(|err| {
@@ -1349,16 +1564,18 @@ pub async fn backfill_connection(
                             space = space_id,
                             "failed to persist space reconciliation after manual backfill: {err}"
                         );
-                        false
+                        None
                     });
                 if reconciled_to_ms >= done_now.saturating_sub(stale_ttl_ms) {
+                    let recorded_to =
+                        promoted_to_ms.filter(|&p| p >= done_now.saturating_sub(stale_ttl_ms));
                     ch.history_sync().record_manual_backfill(
                         &who.ws,
                         space_id,
                         connection_id,
                         done_now,
                         stale_ttl_ms,
-                        full_reconcile.then_some(reconciled_to_ms),
+                        recorded_to,
                     );
                 }
             }
@@ -1450,4 +1667,172 @@ pub async fn backfill_connection(
         duplicates: duplicates_total,
         spaces: outcomes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backfill_res(
+        status: SpaceBackfillStatus,
+        oldest_seen_ms: Option<i64>,
+        truncation_reason: Option<TruncationReason>,
+    ) -> SingleSpaceBackfill {
+        SingleSpaceBackfill {
+            status,
+            pages_fetched: 1,
+            rpc_attempts: 1,
+            fetched: 50,
+            recovered: 50,
+            duplicates: 0,
+            error: None,
+            error_code: None,
+            space_id: None,
+            oldest_seen_ms,
+            truncation_reason,
+            duration_ms: 12,
+        }
+    }
+
+    #[test]
+    fn compute_sync_writeback_covers_ok_page_cap_duplicate_token_burst_and_promotion() {
+        let floor = 1_000_000;
+        let to_1 = 2_000_000;
+
+        // 1. Normal full Ok reaching boundary -> PromoteReconciled(to_ms).
+        assert_eq!(
+            compute_sync_writeback(
+                &backfill_res(SpaceBackfillStatus::Ok, Some(1_100_000), None),
+                floor,
+                to_1,
+                floor,
+                None,
+                None,
+            ),
+            SyncWriteback::PromoteReconciled(to_1)
+        );
+
+        // 2. PageCap truncated above boundary -> SaveTail(oldest + 1, to_ms).
+        assert_eq!(
+            compute_sync_writeback(
+                &backfill_res(
+                    SpaceBackfillStatus::Truncated,
+                    Some(1_600_000),
+                    Some(TruncationReason::PageCap),
+                ),
+                floor,
+                to_1,
+                floor,
+                None,
+                None,
+            ),
+            SyncWriteback::SaveTail(channel_positions::SpaceSyncTail {
+                from_ms: 1_600_001,
+                to_ms: to_1,
+            })
+        );
+
+        // 2b. PageCap truncated with oldest == boundary -> cannot prove same-ms split didn't omit
+        //     events at `boundary`, so saves tail starting at `boundary + 1` rather than promoting.
+        assert_eq!(
+            compute_sync_writeback(
+                &backfill_res(
+                    SpaceBackfillStatus::Truncated,
+                    Some(floor),
+                    Some(TruncationReason::PageCap),
+                ),
+                floor,
+                to_1,
+                floor,
+                None,
+                None,
+            ),
+            SyncWriteback::SaveTail(channel_positions::SpaceSyncTail {
+                from_ms: floor + 1,
+                to_ms: to_1,
+            })
+        );
+
+        // 3. Incremental Ok after PageCap keeps prior gap open (`SaveTail` extending `to_ms`).
+        let tail_1 = channel_positions::SpaceSyncTail {
+            from_ms: 1_600_001,
+            to_ms: to_1,
+        };
+        let to_2 = 2_300_000;
+        assert_eq!(
+            compute_sync_writeback(
+                &backfill_res(SpaceBackfillStatus::Ok, Some(1_950_000), None),
+                to_1 - 60_000,
+                to_2,
+                floor,
+                None,
+                Some(tail_1),
+            ),
+            SyncWriteback::SaveTail(channel_positions::SpaceSyncTail {
+                from_ms: 1_600_001,
+                to_ms: to_2,
+            })
+        );
+
+        // 4. Tail gap ages out past new 24h lookback floor -> promotes reconciled_at cleanly.
+        let aged_floor = 1_700_000;
+        let to_3 = 2_700_000;
+        assert_eq!(
+            compute_sync_writeback(
+                &backfill_res(SpaceBackfillStatus::Ok, Some(2_250_000), None),
+                to_2 - 60_000,
+                to_3,
+                aged_floor,
+                None,
+                Some(channel_positions::SpaceSyncTail {
+                    from_ms: 1_600_001,
+                    to_ms: to_2,
+                }),
+            ),
+            SyncWriteback::PromoteReconciled(to_3)
+        );
+
+        // 5. Burst PageCap disjoint from prior tail (oldest + 1 > prior.to_ms) replaces tail
+        //    with the newest contiguous segment instead of bridging a second middle hole.
+        assert_eq!(
+            compute_sync_writeback(
+                &backfill_res(
+                    SpaceBackfillStatus::Truncated,
+                    Some(2_100_000),
+                    Some(TruncationReason::PageCap),
+                ),
+                to_1 - 60_000,
+                to_2,
+                floor,
+                Some(900_000),
+                Some(tail_1),
+            ),
+            SyncWriteback::SaveTail(channel_positions::SpaceSyncTail {
+                from_ms: 2_100_001,
+                to_ms: to_2,
+            })
+        );
+
+        // 6. DuplicatePageToken, empty PageCap, Failed, and Cancelled never write anchors.
+        for res in [
+            backfill_res(
+                SpaceBackfillStatus::Truncated,
+                Some(1_900_000),
+                Some(TruncationReason::DuplicatePageToken),
+            ),
+            backfill_res(
+                SpaceBackfillStatus::Truncated,
+                None,
+                Some(TruncationReason::PageCap),
+            ),
+            backfill_res(SpaceBackfillStatus::Failed, Some(1_900_000), None),
+            backfill_res(SpaceBackfillStatus::Cancelled, Some(1_900_000), None),
+        ] {
+            assert_eq!(
+                compute_sync_writeback(&res, floor, to_1, floor, None, Some(tail_1)),
+                SyncWriteback::None,
+                "unexpected writeback for {res:?}"
+            );
+        }
+    }
 }

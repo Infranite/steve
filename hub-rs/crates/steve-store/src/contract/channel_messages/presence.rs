@@ -24,8 +24,9 @@ const MINE: &str = "WITH RECURSIVE mine(id) AS (
         WHERE a.workspace_id = ?1 AND a.party_id IN (SELECT id FROM mine)
      )";
 
-const IS_MINE: &str = "(m.sender_party_id IN (SELECT id FROM mine)
-    OR m.sender_account_id IN (SELECT id FROM my_accounts))";
+const IS_MINE: &str =
+    "((m.sender_party_id IS NOT NULL AND m.sender_party_id IN (SELECT id FROM mine))
+    OR (m.sender_account_id IS NOT NULL AND m.sender_account_id IN (SELECT id FROM my_accounts)))";
 
 pub(super) fn owner_view<T>(
     r: &mut impl Read,

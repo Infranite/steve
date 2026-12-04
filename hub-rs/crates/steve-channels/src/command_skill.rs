@@ -10,10 +10,68 @@ use steve_modules::Tier;
 use crate::deliver::OutTarget;
 use crate::respond::Plan;
 use crate::rules::{ReplyStyle, Trigger};
-use crate::spaces::{self, Mode};
+use crate::spaces::{self, Mode, SpaceRow};
 use crate::{ChannelResult, Channels};
 
+fn pending_command(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &SpaceRow,
+    conn: &str,
+    message_id: &str,
+    from_owner: bool,
+) -> ChannelResult<Option<crate::arbiter::Command>> {
+    let Some(command) = crate::arbiter::command(r, ws, space, conn, message_id)? else {
+        return Ok(None);
+    };
+    // once per message; and only while your account is still in the chat
+    if steve_store::channel_message_repo::trigger::has_command_turn(r, ws, message_id)?
+        || !steve_store::channel_spaces::is_active_connection(r, &space.id, conn)?
+    {
+        return Ok(None);
+    }
+    // the thread of an item handed off: what is said there goes to that item
+    if crate::messages::thread_item(r, ws, message_id, from_owner)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(command))
+}
+
 impl Channels {
+    /// Returns `true` when `inbound` is an unanswered trigger-word command in an active DM on
+    /// `conn` (used to restrict duplicate live member-sync recovery to pending `/a` commands).
+    pub(crate) async fn has_pending_dm_command(
+        &self,
+        ws: &str,
+        conn: &str,
+        inbound: &crate::inbound::Inbound,
+    ) -> ChannelResult<bool> {
+        let (ws_owned, conn_owned, space_id, message_id, from_owner) = (
+            ws.to_string(),
+            conn.to_string(),
+            inbound.space_id.clone(),
+            inbound.message_id.clone(),
+            inbound.from_owner,
+        );
+        self.blocking(move |ch| {
+            ch.store().read(|r| {
+                let Some(space) =
+                    steve_store::channel_spaces::rows::get_in_workspace(r, &ws_owned, &space_id)?
+                else {
+                    return Ok(false);
+                };
+                if space.kind != "dm" {
+                    return Ok(false);
+                }
+                Ok(
+                    pending_command(r, &ws_owned, &space, &conn_owned, &message_id, from_owner)?
+                        .is_some(),
+                )
+            })
+        })
+        .await
+    }
+
     /// A trigger word received on your own account ([`crate::arbiter::command`]): answered there,
     /// as you, by the conversation with the reply skill ([`turn`]). Once per message, also when its
     /// copy reaches you after another identity stored it. `None`: not one, or already answered.
@@ -39,30 +97,18 @@ impl Channels {
                     else {
                         return Ok(None);
                     };
-                    let m = crate::inbound::stored(r, &message_id)?;
-                    let Some(command) =
-                        crate::arbiter::command(r, &ws_owned, &space, &conn_owned, &message_id)?
+                    let Some(command) = pending_command(
+                        r,
+                        &ws_owned,
+                        &space,
+                        &conn_owned,
+                        &message_id,
+                        from_owner,
+                    )?
                     else {
                         return Ok(None);
                     };
-                    // once per message; and only while your account is still in the chat
-                    if steve_store::channel_message_repo::trigger::has_command_turn(
-                        r,
-                        &ws_owned,
-                        &message_id,
-                    )? || !steve_store::channel_spaces::is_active_connection(
-                        r,
-                        &space.id,
-                        &conn_owned,
-                    )? {
-                        return Ok(None);
-                    }
-                    // the thread of an item handed off: what is said there goes to that item
-                    if crate::messages::thread_item(r, &ws_owned, &message_id, from_owner)?
-                        .is_some()
-                    {
-                        return Ok(None);
-                    }
+                    let m = crate::inbound::stored(r, &message_id)?;
                     let set = spaces::settings(r, &space.id)?;
                     Ok(Some((
                         Plan {

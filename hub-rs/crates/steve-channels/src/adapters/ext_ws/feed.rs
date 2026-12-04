@@ -16,7 +16,7 @@ use serde_json::Value;
 use steve_channel_api::{AuthState, ChannelHello, WritePolicy};
 use steve_flow::AdapterError;
 use steve_modules::ApiError;
-use steve_modules::accounts::connections::{Health, ProviderError};
+use steve_modules::accounts::connections::{Health, LiveHealthOutcome, ProviderError};
 use steve_runtime::policy::{Backoff, Jitter};
 use tokio::time::Instant;
 
@@ -109,14 +109,27 @@ impl ConnectionHook for ExtWsHook {
                 }
                 End::Fatal(e) => {
                     tracing::warn!(conn, "ext_ws: cannot use channel.v2 service: {e}");
-                    run.cx.report(Health::Failed(e.to_string())).await;
+                    if run
+                        .cx
+                        .report_while_live(Health::Failed(e.to_string()))
+                        .await
+                        == LiveHealthOutcome::SkippedNotLive
+                    {
+                        return Ok(());
+                    }
                     RECONNECT_MAX
                 }
                 End::Failed(e) => {
                     failed += 1;
                     tracing::info!(conn, failed, "ext_ws: dial failed: {e}");
-                    if failed >= DIAL_FAIL_HEALTH_THRESHOLD {
-                        run.cx.report(Health::Failed(e.to_string())).await;
+                    if failed >= DIAL_FAIL_HEALTH_THRESHOLD
+                        && run
+                            .cx
+                            .report_while_live(Health::Failed(e.to_string()))
+                            .await
+                            == LiveHealthOutcome::SkippedNotLive
+                    {
+                        return Ok(());
                     }
                     Jitter::Full.milliseconds(
                         backoff.supervised(&mut attempt, Duration::ZERO, &mut rand::rng()),
@@ -283,11 +296,16 @@ impl ExtWsHook {
             })
             .await;
 
-        let live = Arc::new(LiveV2Session::new(driver.clone(), manifest));
-        self.ext.set_live(&run.state.id, Some(live));
+        if run.stop.is_cancelled() {
+            driver.close();
+            return End::Stopped;
+        }
 
-        match hello.auth_state {
-            AuthState::Ready => run.cx.report(Health::Ok).await,
+        // Report handshake health while the connection is still live before exposing `live` for
+        // RPC reuse, and abort without publishing `live` if a concurrent `reauth` / `paused` /
+        // `revoked` transition landed while opening or fetching the connector manifest.
+        let outcome = match hello.auth_state {
+            AuthState::Ready => run.cx.report_while_live(Health::Ok).await,
             AuthState::AuthRequired => {
                 driver.close();
                 return End::Auth(ProviderError::Auth(steve_i18n::t!(
@@ -296,19 +314,26 @@ impl ExtWsHook {
             }
             AuthState::Locked => {
                 run.cx
-                    .report(Health::Failed(steve_i18n::t!(
+                    .report_while_live(Health::Failed(steve_i18n::t!(
                         "channels.ext_ws.session_locked"
                     )))
-                    .await;
+                    .await
             }
             AuthState::Degraded => {
                 run.cx
-                    .report(Health::Failed(steve_i18n::t!(
+                    .report_while_live(Health::Failed(steve_i18n::t!(
                         "channels.ext_ws.session_expired"
                     )))
-                    .await;
+                    .await
             }
+        };
+        if outcome == LiveHealthOutcome::SkippedNotLive || run.stop.is_cancelled() {
+            driver.close();
+            return End::Stopped;
         }
+
+        let live = Arc::new(LiveV2Session::new(driver.clone(), manifest));
+        self.ext.set_live(&run.state.id, Some(live));
 
         let session_cfg = V2SessionConfig {
             call_timeout: self.ext.timing.call,

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use super::oauth::{OAuthClient, OAuthSpec};
 use super::provider::{Health, Paired, ProviderError};
-use super::service::Connections;
+use super::service::{Connections, LiveHealthOutcome};
 use crate::vault::VaultError;
 use crate::vault::items::Credential;
 
@@ -212,6 +212,15 @@ impl ConnCx {
         if !self.pending {
             self.conns.record(&self.ws, &self.id, h).await;
         }
+    }
+
+    /// Background live-session health report (`ok`/`error` only); refuses to overwrite concurrent
+    /// `reauth`/`paused`/`revoked` transitions and returns [`LiveHealthOutcome`].
+    pub async fn report_while_live(&self, h: Health) -> LiveHealthOutcome {
+        if self.pending {
+            return LiveHealthOutcome::SkippedNotLive;
+        }
+        self.conns.record_while_live(&self.ws, &self.id, h).await
     }
 }
 
