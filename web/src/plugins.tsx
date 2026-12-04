@@ -1311,7 +1311,14 @@ function StorePluginCard({
             v{compatVer}
           </span>
           {why && (
-            <span className="truncate text-attention" data-plugin-why={p.unsupported ? "unsupported" : "unavailable"}>
+            <span
+              className={
+                unsupportedSpec?.tone === "neutral"
+                  ? "truncate text-muted-foreground"
+                  : "truncate text-attention"
+              }
+              data-plugin-why={p.unsupported ? "unsupported" : "unavailable"}
+            >
               {why}
             </span>
           )}

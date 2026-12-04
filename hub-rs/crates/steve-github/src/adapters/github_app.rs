@@ -108,6 +108,7 @@ impl ConnectionProvider for GitHubApp {
         let mut a = AccountInfo::new(bot.clone(), bot);
         a.kind = "app_bot".into();
         a.owner = Owner::Bot;
+        a.strict_identity_owner = true;
         a.config = json!({
             "account_login": v["account"]["login"],
             "account_type": v["target_type"].as_str().or(v["account"]["type"].as_str()),

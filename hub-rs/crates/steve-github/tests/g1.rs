@@ -1026,3 +1026,121 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
     assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(1));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_github_app_reconnects_to_bot_party_and_rejects_self_org_resurrection() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+
+    let v = start(&h, &me, json!({})).await;
+    let state = v["state"].as_str().expect("state");
+    let code = h.fake.manifest_code();
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code}&state={state}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+
+    let con1 = scalar(&h, Inspect::ConnectionsId, "github_app")
+        .as_str()
+        .expect("con1")
+        .to_string();
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsAHandleAKindPContactKind, &con1),
+        json!(format!("{}[bot]|app_bot|bot|", defaults::APP_SLUG))
+    );
+
+    // 1. Disconnect deletes the connection while keeping the account; reconnecting preserves its bot party.
+    let (s, _) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/connections/{con1}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsCount, "github_app"),
+        json!(0)
+    );
+
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    let con2 = scalar(&h, Inspect::ConnectionsId, "github_app")
+        .as_str()
+        .expect("con2")
+        .to_string();
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsAHandleAKindPContactKind, &con2),
+        json!(format!("{}[bot]|app_bot|bot|", defaults::APP_SLUG))
+    );
+
+    // 2. If a stale account points at self_org, strict_identity_owner refuses reconnecting onto it.
+    let (s, _) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/connections/{con2}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    h.env
+        .store()
+        .write(|w| {
+            let org = w.contacts().own_org(WS)?.expect("self org");
+            let acc_id = steve_store::Accounts(w)
+                .by_handle(WS, "github_user", &format!("{}[bot]", defaults::APP_SLUG))?
+                .expect("bot account");
+            steve_store::Accounts(w).update(
+                &acc_id,
+                &steve_store::account_rows::AccountPatch {
+                    party_id: Some(org.id),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("attach stale account to self_org");
+
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!(s, 302);
+    assert!(
+        decode(&loc).contains("account identity kind differs from the verified credential"),
+        "expected fail-closed strict_identity_owner refusal, got: {loc}"
+    );
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsCount, "github_app"),
+        json!(0)
+    );
+}

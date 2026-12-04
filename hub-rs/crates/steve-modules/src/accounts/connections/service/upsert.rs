@@ -139,10 +139,6 @@ impl Upserting<'_, '_> {
                 // bound party (`Owner::Bot` must never fall back to `own_org`).
                 let owner = match &u.info.owner {
                     Owner::Me => tx.contacts().me(ws, actor)?,
-                    Owner::SelfOrg => tx.contacts().own_org(ws)?,
-                    Owner::Team(id) => tx.contacts().party(id)?.filter(|t| {
-                        t.kind == "team" && t.workspace_id == ws && t.status == "active"
-                    }),
                     Owner::Bot => Some(stewards::new_bot_party(
                         tx,
                         ws,

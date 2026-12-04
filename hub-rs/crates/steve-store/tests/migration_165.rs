@@ -33,9 +33,7 @@ fn empty_caps() -> ChannelCapabilities {
 fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_party() {
     let before = db::MIGRATIONS
         .iter()
-        .position(|sql| {
-            sql.contains("detach github_app bot accounts from the workspace self-org party")
-        })
+        .position(|sql| sql.contains("-- 165: detach"))
         .expect("migration 165 registered");
 
     let dir = tempfile::tempdir().unwrap();
@@ -79,17 +77,21 @@ fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_pa
            INSERT INTO parties(id, workspace_id, type, name, contact_kind, org_kind, created_by, created, updated)
              VALUES
                ('p_me', 'default', 'person', 'Owner', NULL, NULL, 'owner', 1, 1),
+               ('p_other', 'default', 'person', 'Maintainer', NULL, NULL, 'owner', 1, 1),
                ('p_self_org', 'default', 'org', 'Acme Enterprise', NULL, 'self', 'owner', 1, 1);
            INSERT INTO systems(id, workspace_id, name, kind, family, created)
              VALUES
                ('github', 'default', 'GitHub', 'code', 'github', 1),
-               ('feishu', 'default', 'Feishu', 'comm', 'feishu', 1);
+               ('feishu', 'default', 'Feishu', 'comm', 'feishu', 1),
+               ('feishu_tenant', 'default', 'Feishu Tenant', 'comm', 'other', 1);
            INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated)
              VALUES
                ('acc_gh1', 'default', 'github', 'github', 'p_self_org', 'app_bot', 'steve-one[bot]', 'steve-one[bot]', 'steve-one[bot]', 'connect', 10, 10),
                ('acc_gh2', 'default', 'github', 'github', 'p_self_org', 'app_bot', 'steve-two[bot]', 'steve-two[bot]', 'steve-two[bot]', 'connect', 20, 20),
+               ('acc_gh_disconnected', 'default', 'github', 'github', 'p_self_org', 'app_bot', 'steve-old[bot]', 'steve-old[bot]', 'steve-old[bot]', 'connect', 15, 15),
                ('acc_pat', 'default', 'github', 'github', 'p_me', 'personal', 'octo-user', 'octo-user', 'Octo User', 'connect', 25, 25),
-               ('acc_fs', 'default', 'feishu', 'feishu', 'p_self_org', 'app_bot', 'cli_123', 'Feishu Bot', 'Feishu Bot', 'connect', 30, 30);
+               ('acc_fs', 'default', 'feishu', 'feishu', 'p_self_org', 'app_bot', 'cli_123', 'Feishu Bot', 'Feishu Bot', 'connect', 30, 30),
+               ('acc_fs_tenant', 'default', 'feishu_tenant', 'other', 'p_self_org', 'other', 'tenant_key_1', 'Acme Enterprise', 'Acme Enterprise', 'sync', 5, 5);
            INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, caps, config, org_party_id, created_by, created, updated)
              VALUES
                ('con_gh1', 'default', 'acc_gh1', 'github_app', 'credential', 'ok', '[]', '{{"account_login":"acme-labs"}}', 'p_self_org', 'owner', 10, 10),
@@ -99,6 +101,7 @@ fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_pa
            INSERT INTO stewards(workspace_id, object_type, object_id, person_id, role, source, confidence, status, created, updated)
              VALUES
                ('default', 'connection', 'con_gh1', 'p_me', 'owner', 'connect', 1, 'confirmed', 10, 10),
+               ('default', 'connection', 'con_gh1', 'p_other', 'maintainer', 'connect', 1, 'confirmed', 10, 10),
                ('default', 'connection', 'con_gh2', 'p_me', 'owner', 'connect', 1, 'confirmed', 20, 20);"#,
     ))
     .unwrap();
@@ -108,23 +111,39 @@ fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_pa
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
     let c = Connection::open(&path).unwrap();
-    for (acc_id, expected_party, expected_name) in [
-        ("acc_gh1", "pt_ghbot_acc_gh1", "steve-one[bot]"),
-        ("acc_gh2", "pt_ghbot_acc_gh2", "steve-two[bot]"),
+    for (acc_id, expected_party, expected_name, expected_owner_stewards) in [
+        ("acc_gh1", "pt_ghbot_acc_gh1", "steve-one[bot]", 1),
+        ("acc_gh2", "pt_ghbot_acc_gh2", "steve-two[bot]", 1),
+        (
+            "acc_gh_disconnected",
+            "pt_ghbot_acc_gh_disconnected",
+            "steve-old[bot]",
+            0,
+        ),
     ] {
-        let (party_id, ptype, pname, contact_kind, org_kind): (
+        let (party_id, ptype, pname, contact_kind, org_kind, revision): (
             String,
             String,
             String,
             Option<String>,
             Option<String>,
+            i64,
         ) = c
             .query_row(
-                "SELECT a.party_id, p.type, p.name, p.contact_kind, p.org_kind
+                "SELECT a.party_id, p.type, p.name, p.contact_kind, p.org_kind, a.revision
                  FROM accounts a JOIN parties p ON p.id = a.party_id
                  WHERE a.id = ?",
                 [acc_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(party_id, expected_party);
@@ -132,6 +151,7 @@ fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_pa
         assert_eq!(pname, expected_name);
         assert_eq!(contact_kind.as_deref(), Some("bot"));
         assert_eq!(org_kind, None);
+        assert_eq!(revision, 2);
 
         let steward_count: i64 = c
             .query_row(
@@ -146,7 +166,21 @@ fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_pa
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(steward_count, 1);
+        assert_eq!(steward_count, expected_owner_stewards);
+
+        // Only `role = 'owner'` stewards are copied onto the bot party.
+        let non_owner_stewards: i64 = c
+            .query_row(
+                "SELECT count(*) FROM stewards
+                 WHERE workspace_id = 'default'
+                   AND object_type = 'party'
+                   AND object_id = ?
+                   AND role != 'owner'",
+                [expected_party],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_owner_stewards, 0);
     }
 
     // Self-org remains intact and unrelated Feishu org binding is untouched, while both GitHub
@@ -193,6 +227,62 @@ fn migration_165_detaches_github_app_bots_from_self_org_and_clears_github_org_pa
         )
         .unwrap();
     assert_eq!(acc_fs_party, "p_self_org");
+
+    // Non-GitHub `feishu_tenant` sync account must remain untouched on `p_self_org`.
+    let (fs_tenant_party, fs_tenant_rev): (String, i64) = c
+        .query_row(
+            "SELECT party_id, revision FROM accounts WHERE id = 'acc_fs_tenant'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(fs_tenant_party, "p_self_org");
+    assert_eq!(fs_tenant_rev, 1);
+
+    let fk_violations: i64 = c
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_violations, 0);
+
+    // Re-running migration 165 must be completely idempotent (no new parties/stewards, no revision bump).
+    let parties_before: i64 = c
+        .query_row("SELECT count(*) FROM parties", [], |r| r.get(0))
+        .unwrap();
+    let stewards_before: i64 = c
+        .query_row("SELECT count(*) FROM stewards", [], |r| r.get(0))
+        .unwrap();
+    c.execute_batch(db::MIGRATIONS[before]).unwrap();
+    let parties_after: i64 = c
+        .query_row("SELECT count(*) FROM parties", [], |r| r.get(0))
+        .unwrap();
+    let stewards_after: i64 = c
+        .query_row("SELECT count(*) FROM stewards", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(parties_after, parties_before);
+    assert_eq!(stewards_after, stewards_before);
+    for (acc_id, expected_rev) in [
+        ("acc_gh1", 2i64),
+        ("acc_gh2", 2i64),
+        ("acc_gh_disconnected", 2i64),
+        ("acc_fs_tenant", 1i64),
+    ] {
+        let rev: i64 = c
+            .query_row(
+                "SELECT revision FROM accounts WHERE id = ?",
+                [acc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev, expected_rev, "revision changed on rerun for {acc_id}");
+    }
+    let fk_violations_after: i64 = c
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_violations_after, 0);
     drop(c);
 
     // Verify batch `tenant_facts_for_connections` suppresses Personal tenant names fail-closed.

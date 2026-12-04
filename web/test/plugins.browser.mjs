@@ -62,8 +62,8 @@ function view(owner, state = {}) {
             name: "Example IM",
             summary: text("Chat as you", "以你的身份接入聊天"),
             kind: "provider",
-            platform: "example",
-            platform_name: text("Example Chat", "示例聊天"),
+            platform: "feishu",
+            platform_name: text("Feishu / Lark", "飞书 / Lark"),
             identities: ["self"],
             capabilities: [
               { id: "im.read", risk: "read", label: text("Read conversations", "读取会话") },
@@ -80,7 +80,7 @@ function view(owner, state = {}) {
             ],
             versions: [
               { version: "0.3.0-incompatible", released_at: Date.now() - 43_200_000, protocol: 2, min_hub: "0.99.0", changelog: text("Future hub only", "需要更新版 Hub"), compatible: false, unsupported: "min_hub", available: true, has_companion: true },
-              { version: "0.2.0", released_at: Date.now() - 86_400_000, protocol: 2, min_hub: "0.28.0", changelog: text("Improve reconnection", "优化断线重连"), compatible: true, unsupported: null, available: true, has_companion: true },
+              { version: "0.2.0", released_at: Date.now() - 86_400_000, protocol: 2, min_hub: "0.28.0", changelog: text("### Highlights\n\n- **Improve reconnection:** heartbeat via `channel.v2`", "### 更新要点\n\n- **优化断线重连：** 改进心跳恢复（`channel.v2`）"), compatible: true, unsupported: null, available: true, has_companion: true },
               { version: "0.1.0", released_at: Date.now() - 7 * 86_400_000, protocol: 2, changelog: text("Initial release", "首个版本"), compatible: true, unsupported: null, available: true, has_companion: true },
               { version: "0.0.9", released_at: Date.now() - 14 * 86_400_000, protocol: 1, changelog: text("Early build", "早期版本"), compatible: false, unsupported: "protocol_retired", available: false, has_companion: true },
             ],
@@ -289,6 +289,10 @@ try {
 
     /* Installed tab: grouped by kind, companion status, update strip with changelog, destination link */
     const im = page.locator('[data-plugins-installed] [data-plugin="example-im"]')
+    assert.equal(await im.locator('[data-provider-glyph="feishu"]').count(), 1)
+    const glyphClass = await im.locator('[data-provider-glyph="feishu"]').getAttribute("class")
+    assert.match(glyphClass ?? "", /lucide-messages-square/)
+    assert.equal((glyphClass ?? "").includes("lucide-plug"), false)
     assert.equal(await im.locator('[data-connection-state="waiting"]').count(), 1)
     assert.match(await im.locator("[data-connection-error]").innerText(), /connection refused/)
     assert.match(await im.locator("[data-plugin-update-row]").innerText(), /0\.2\.0/)
@@ -320,6 +324,22 @@ try {
     assert.equal(await sheet.locator("[data-plugin-capabilities]").count(), 1)
     assert.equal(await sheet.locator("[data-plugin-config-preview]").count(), 1)
     assert.equal(await sheet.locator('[data-plugin-version-row="0.2.0"]').count(), 1)
+    assert.equal(
+      await sheet.locator('[data-plugin-version-row="0.3.0-incompatible"] [data-plugin-version-unsupported="min_hub"]').innerText(),
+      "需要 Steve ≥ 0.99.0",
+    )
+    assert.equal(
+      await sheet.locator('[data-plugin-version-row="0.0.9"] [data-plugin-version-unsupported="protocol_retired"]').innerText(),
+      "不支持协议 v1",
+    )
+    const mdChangelog = sheet.locator('[data-plugin-version-row="0.2.0"] [data-plugin-version-changelog]')
+    await mdChangelog.locator("h3").first().waitFor()
+    assert.equal((await mdChangelog.locator("ul li").count()) >= 1, true)
+    assert.equal((await mdChangelog.locator('[data-streamdown="strong"], strong').count()) >= 1, true)
+    assert.equal((await mdChangelog.locator("code").count()) >= 1, true)
+    const mdText = await mdChangelog.innerText()
+    assert.equal(mdText.includes("###"), false)
+    assert.equal(mdText.includes("**"), false)
 
     // B1: Clicking newer version (0.2.0) calls POST /installed/... (upgrade), NEVER /rollback
     const switch020 = sheet.locator('[data-plugin-version-switch="0.2.0"]')

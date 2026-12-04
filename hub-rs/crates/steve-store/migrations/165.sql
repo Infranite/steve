@@ -1,5 +1,5 @@
--- 165: detach github_app bot accounts from the workspace self-org party onto dedicated bot parties
--- and clear any cross-platform org_party_id on github connections (#985).
+-- 165: detach connected and disconnected github_app bot accounts from the workspace self-org party
+-- onto dedicated bot parties and clear any cross-platform org_party_id on github connections (#985).
 
 INSERT OR IGNORE INTO parties (
     id, workspace_id, type, name, aliases, avatar, rels, important, note,
@@ -52,11 +52,14 @@ JOIN parties p
  AND p.workspace_id = a.workspace_id
 WHERE p.type = 'org'
   AND p.org_kind = 'self'
-  AND EXISTS (
-      SELECT 1 FROM connections c
-      WHERE c.workspace_id = a.workspace_id
-        AND c.account_id = a.id
-        AND c.adapter = 'github_app'
+  AND (
+      (a.system_id = 'github' AND a.kind = 'app_bot' AND a.source = 'connect')
+      OR EXISTS (
+          SELECT 1 FROM connections c
+          WHERE c.workspace_id = a.workspace_id
+            AND c.account_id = a.id
+            AND c.adapter = 'github_app'
+      )
   )
   AND NOT EXISTS (
       SELECT 1 FROM connections c2
@@ -94,6 +97,7 @@ JOIN stewards s
   ON s.workspace_id = a.workspace_id
  AND s.object_type = 'connection'
  AND s.object_id = c.id
+ AND s.role = 'owner'
  AND s.status = 'confirmed'
 WHERE p.type = 'org'
   AND p.org_kind = 'self'
@@ -115,13 +119,28 @@ WHERE EXISTS (
       AND p.type = 'org'
       AND p.org_kind = 'self'
 )
+  AND (
+      (accounts.system_id = 'github' AND accounts.kind = 'app_bot' AND accounts.source = 'connect')
+      OR EXISTS (
+          SELECT 1 FROM connections c
+          WHERE c.workspace_id = accounts.workspace_id
+            AND c.account_id = accounts.id
+            AND c.adapter = 'github_app'
+      )
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM connections c2
+      WHERE c2.workspace_id = accounts.workspace_id
+        AND c2.account_id = accounts.id
+        AND c2.adapter != 'github_app'
+  )
   AND EXISTS (
-    SELECT 1 FROM parties bp
-    WHERE bp.id = 'pt_ghbot_' || accounts.id
-      AND bp.workspace_id = accounts.workspace_id
-      AND bp.type = 'contact'
-      AND bp.contact_kind = 'bot'
-);
+      SELECT 1 FROM parties bp
+      WHERE bp.id = 'pt_ghbot_' || accounts.id
+        AND bp.workspace_id = accounts.workspace_id
+        AND bp.type = 'contact'
+        AND bp.contact_kind = 'bot'
+  );
 
 UPDATE connections
 SET org_party_id = NULL
