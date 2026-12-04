@@ -135,6 +135,8 @@ struct Inner {
     burst_gate: crate::burst::BurstGate,
     /// Unified `channel.v2` connection-scoped driver registry.
     drivers: crate::drivers::DriverRegistry,
+    /// Per-`(connection_id, space_id)` single-flight and negative cooldown cache for `get_space`.
+    space_prefetch: crate::inbound_v2::SpacePrefetchCache,
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
     live_turns: Arc<crate::live_turn::LiveTurnBridge>,
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
@@ -325,6 +327,7 @@ impl ChannelsBuilder {
             intent_cache: crate::rules::IntentCache::new(),
             burst_gate: crate::burst::BurstGate::new(self.burst_settle),
             drivers,
+            space_prefetch: crate::inbound_v2::SpacePrefetchCache::new(),
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
@@ -369,6 +372,11 @@ impl Channels {
     /// Unified `channel.v2` driver registry keyed by `connection_id`.
     pub fn drivers(&self) -> &crate::drivers::DriverRegistry {
         &self.0.drivers
+    }
+
+    /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `get_space` prefetches.
+    pub(crate) fn space_prefetch(&self) -> &crate::inbound_v2::SpacePrefetchCache {
+        &self.0.space_prefetch
     }
 
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
