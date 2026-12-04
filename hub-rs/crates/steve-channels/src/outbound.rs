@@ -1914,27 +1914,10 @@ fn prepare_send(ch: &Channels, row: &OutRow) -> ChannelResult<PreparedSend> {
             Some(t) => t.reply == crate::rules::ReplyStyle::Thread && kind != SpaceKind::Dm,
             None => crate::syntax::reply_in_thread(&adapter, kind, row.thread_key.as_deref()),
         };
-        // @ the person replied to in a group (bot accounts)
-        let mut at = Vec::new();
-        if mode == Mode::Bot
-            && kind.is_group()
-            && let Some(reply_to) = &row.reply_to
-            && let Some(sender) = steve_store::channel_message_repo::ingress::sender_for_external(
-                r,
-                &row.space_id,
-                reply_to,
-            )?
-            .filter(|sender| *sender != account)
-            && let Some(h) = steve_store::accounts::connection_mention_handle(
-                r,
-                &row.ws,
-                &space.connection_id,
-                &sender,
-                crate::syntax::mention_handle_prefix(&adapter),
-            )?
-        {
-            at.push(h);
-        }
+        // @ the person replied to in a group (both Bot and Mode::Own accounts).
+        let at = resolve_reply_mention_handle(ch, r, row, &space, &account, mode, &adapter, kind)?
+            .into_iter()
+            .collect();
         Ok(PreparedSend {
             space,
             mode,
@@ -1944,6 +1927,96 @@ fn prepare_send(ch: &Channels, row: &OutRow) -> ChannelResult<PreparedSend> {
             in_thread,
         })
     })
+}
+
+/// Resolves the connection-scoped handle for `@`-mentioning the replied-to sender in group spaces.
+/// Bot accounts never mention themselves; `Mode::Own` keeps self handles so `channel.v2` can place
+/// them in the structured recipient footer (`发送给 @Owner`) instead of self-prefixing.
+fn resolve_reply_mention_handle(
+    ch: &Channels,
+    r: &mut impl steve_store::Read,
+    row: &OutRow,
+    space: &SpaceRow,
+    account: &str,
+    mode: Mode,
+    adapter: &str,
+    kind: SpaceKind,
+) -> ChannelResult<Option<String>> {
+    if !kind.is_group() || space.kind == "self_note" {
+        return Ok(None);
+    }
+    let mut sender = if let Some(reply_to) = &row.reply_to {
+        steve_store::channel_message_repo::ingress::sender_for_external(r, &row.space_id, reply_to)?
+    } else {
+        None
+    };
+    if sender.is_none()
+        && let Some(src_id) =
+            steve_store::channel_message_repo::incoming_reactions::reply_source_of(r, &row.id)?
+        && let Some(msg) = steve_store::channel_message_repo::provider::message(r, &src_id)?
+        && msg.space == row.space_id
+    {
+        sender = msg.sender_account;
+    }
+    let Some(sender) = sender else {
+        return Ok(None);
+    };
+    if mode == Mode::Bot && sender == account {
+        return Ok(None);
+    }
+    let prefix: Option<String> = if adapter == crate::adapters::ext_ws::ADAPTER
+        || adapter == crate::adapters::ext_ws::BOT_ADAPTER
+    {
+        let live_realm = ch
+            .drivers()
+            .get(&space.connection_id)
+            .map(|b| b.effective_hello().realm.as_str().to_owned())
+            .filter(|s| !s.is_empty());
+        let realm = match live_realm {
+            Some(realm) => Some(realm),
+            None => steve_store::connections::config(r, &space.connection_id)?
+                .and_then(|c| {
+                    c.get(crate::adapters::ext_ws::REALM)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|s| !s.is_empty()),
+        };
+        let Some(realm) = realm else {
+            tracing::debug!(
+                connection = %space.connection_id,
+                space = %row.space_id,
+                message = %row.id,
+                "skipping group reply mention: ext_ws realm unavailable"
+            );
+            return Ok(None);
+        };
+        Some(format!("{realm}:id:"))
+    } else {
+        crate::syntax::mention_handle_prefix(adapter).map(str::to_owned)
+    };
+    let handle = match steve_store::accounts::connection_mention_handle(
+        r,
+        &row.ws,
+        &space.connection_id,
+        &sender,
+        prefix.as_deref(),
+    )? {
+        Some(h) => Some(h),
+        None => steve_store::accounts::sender_info(r, &row.ws, &sender)?
+            .map(|info| info.handle)
+            .filter(|h| !h.is_empty() && prefix.as_deref().is_none_or(|p| h.starts_with(p))),
+    };
+    if handle.is_none() {
+        tracing::debug!(
+            connection = %space.connection_id,
+            space = %row.space_id,
+            message = %row.id,
+            sender = %sender,
+            "skipping group reply mention: no matching handle"
+        );
+    }
+    Ok(handle)
 }
 
 fn claim_permission(
@@ -2301,6 +2374,7 @@ impl SendAttempt<'_> {
                 };
                 let mut content = OutContent::text(text.clone());
                 content.uuid = Some(row.id.clone());
+                content.at = at;
                 content.space_ext_id = Some(space.external_id.clone());
                 u.send(&cx, &to, &content, &SendKey(row.id.clone()))
                     .await

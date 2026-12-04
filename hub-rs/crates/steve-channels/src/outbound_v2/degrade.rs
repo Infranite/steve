@@ -922,3 +922,196 @@ fn push_unique(list: &mut Vec<DegradationCode>, code: DegradationCode) {
         list.push(code);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_channel_api::{
+        ChannelLimits, PlatformCode, PluginId, RealmId, TenantInfo, WritePolicy,
+    };
+
+    fn test_hello(mode: AccountMode, self_id: &str) -> ChannelHello {
+        let caps = steve_channel_api::ChannelCapabilities {
+            threads: CapabilityState::available(steve_channel_api::ThreadSpec {
+                model: steve_channel_api::ThreadModel::SubStream,
+                can_start_from_message: true,
+                can_create_standalone_topic: false,
+                supports_broadcast_to_space: false,
+                supports_thread_history: true,
+            }),
+            reply_quote: CapabilityState::available(steve_channel_api::ReplyQuoteSpec {
+                supports_inbound_quote: true,
+                supports_outbound_quote: true,
+                supports_quote_inside_thread: true,
+                degrades_to_prefix_quote: false,
+            }),
+            rich_text: CapabilityState::available(RichTextSpec {
+                inbound_styles: TextStyleFlags::NONE,
+                outbound_styles: TextStyleFlags::NONE.bold().italic().code(),
+                supports_code_blocks: true,
+                supports_lists: true,
+                supports_headings: true,
+                supports_block_quotes: true,
+                supports_dividers: true,
+                supports_footer_block: false,
+                supports_inline_mentions: true,
+                supports_custom_emoji: false,
+            }),
+            attachments: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            cards: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::ModeUnsupported,
+            ),
+            editing: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            deletion: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            reactions: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            read_state: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            history: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            audience: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            interactivity: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::ModeUnsupported,
+            ),
+            signals: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            native_links: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            directory: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            live_turn: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::ModeUnsupported,
+            ),
+        };
+        ChannelHello {
+            protocol_version: steve_channel_api::CHANNEL_PROTOCOL_VERSION,
+            plugin_id: PluginId::from("test"),
+            plugin_version: "0.1.0".into(),
+            platform_code: PlatformCode::from("feishu"),
+            profiles: Vec::new(),
+            account_mode: mode,
+            realm: RealmId::from("lark-t1"),
+            tenant: TenantInfo::unknown(),
+            self_org_profile: None,
+            self_principal: PrincipalRef::human(self_id, "Owner"),
+            auth_state: steve_channel_api::AuthState::Ready,
+            write_policy: WritePolicy::Allowed,
+            time_precision_ms: 1,
+            time_ms: steve_channel_api::TimestampMs::new(1_000),
+            limits: ChannelLimits::default(),
+            capabilities: caps,
+        }
+    }
+
+    #[test]
+    fn mention_placement_matrix_covers_bot_delegated_self_and_dm() {
+        let self_id = PrincipalId::from("u_self");
+        let self_ref = PrincipalRef::human("u_self", "Owner");
+        let peer_ref = PrincipalRef::human("u_peer", "Alice");
+
+        for group_kind in [SpaceKind::Group, SpaceKind::Channel, SpaceKind::Forum] {
+            assert_eq!(
+                resolve_mention_placement(AccountMode::Bot, group_kind, &self_id, Some(&peer_ref)),
+                MentionPlacement::InlinePrefix
+            );
+            assert_eq!(
+                resolve_mention_placement(AccountMode::Bot, group_kind, &self_id, Some(&self_ref)),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    group_kind,
+                    &self_id,
+                    Some(&peer_ref),
+                ),
+                MentionPlacement::InlinePrefix
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    group_kind,
+                    &self_id,
+                    Some(&self_ref),
+                ),
+                MentionPlacement::FooterRecipient
+            );
+            assert_eq!(
+                resolve_mention_placement(AccountMode::DelegatedUser, group_kind, &self_id, None),
+                MentionPlacement::None
+            );
+        }
+
+        for private_kind in [SpaceKind::Direct, SpaceKind::SelfNote] {
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    private_kind,
+                    &self_id,
+                    Some(&peer_ref),
+                ),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    private_kind,
+                    &self_id,
+                    Some(&self_ref),
+                ),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::Bot,
+                    private_kind,
+                    &self_id,
+                    Some(&peer_ref)
+                ),
+                MentionPlacement::None
+            );
+        }
+    }
+
+    #[test]
+    fn delegated_self_footer_recipient_carries_structured_self_mention_without_ai_signature() {
+        let hello = test_hello(AccountMode::DelegatedUser, "u_owner");
+        let plan = plan_outbound(
+            &OutboundIntent {
+                space_id: RemoteSpaceId::from("oc_1"),
+                space_kind: SpaceKind::Group,
+                thread: ThreadTarget::MainTimeline,
+                reply_to: None,
+                broadcast_to_space: false,
+                body: OutboundBody::Markdown("[AI] 收到".into()),
+                requester: Some(PrincipalRef::human("u_owner", "Owner")),
+                attribution: OutboundAttribution::default(),
+                idempotency_key: "k1".into(),
+                silent: false,
+                suppress_link_previews: false,
+            },
+            &hello,
+        );
+        assert_eq!(plan.mention_placement, MentionPlacement::FooterRecipient);
+        assert_eq!(plan.chunks.len(), 1);
+        let chunk = &plan.chunks[0];
+        assert!(chunk.mentions_self());
+        assert!(chunk.plain_fallback.contains("[AI] 收到"));
+        assert!(chunk.plain_fallback.contains("发送给 @Owner"));
+        assert!(!chunk.plain_fallback.contains(DEFAULT_AI_SIGNATURE));
+    }
+}
