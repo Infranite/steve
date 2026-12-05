@@ -709,6 +709,8 @@ export default {
       onboard_bots: "Introductions: Bots created",
       bot_create: "Bot created",
       bot_delete: "Bot deleted",
+      bot_handoff_default: "Bot default surface updated on handoff",
+      bot_handoff_default_skipped: "Bot default surface update skipped on handoff",
       project_create: "Project created",
       project_node_bind: "Project Node bound",
       project_node_unbind: "Project Node unbound",

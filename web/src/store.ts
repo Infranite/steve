@@ -1635,6 +1635,8 @@ export async function handoff(
           onClick: () => void call(api.patchBot(bot, { harness: previous.harness, model: previous.model, reasoning_effort: previous.reasoning_effort }), t("core:toast.undone")),
         },
       } : undefined)
+    } else if (r.bot_default_skipped) {
+      toast(t("core:toast.handedOffDefaultSkipped"))
     } else {
       toast(t("core:toast.handedOff"))
     }

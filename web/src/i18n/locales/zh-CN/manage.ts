@@ -702,6 +702,8 @@ export default {
       onboard_bots: "互相认识：创建 Bot",
       bot_create: "新建 Bot",
       bot_delete: "删除 Bot",
+      bot_handoff_default: "交接并更新 Bot 默认执行面",
+      bot_handoff_default_skipped: "交接时跳过更新 Bot 默认执行面",
       project_create: "新建项目",
       project_node_bind: "绑定项目节点",
       project_node_unbind: "解绑项目节点",
