@@ -181,10 +181,17 @@
 //!   "params": {
 //!     "protocol_version": 2,
 //!     "hub_version": "0.22.0",
-//!     "time_ms": 1796140800000
+//!     "time_ms": 1796140800000,
+//!     "enabled_capabilities": [],
+//!     "hub_features": ["message_content_updated"]
 //!   }
 //! }
 //! ```
+//!
+//! Optional `hub_features` lists inbound event/protocol extensions supported by this Hub
+//! (default empty; unknown feature strings MUST be ignored). Plugins MAY downgrade unadvertised
+//! `channel.v2` extensions such as `message_content_updated` onto older `message_edited` payloads
+//! so older Hubs never reject batches with unknown event variants.
 //!
 //! Response (`Plugin -> Hub`, `ChannelHello`):
 //!
@@ -500,14 +507,17 @@
 //! Every item in a batch is an `InboundEnvelope`:
 //! `{"event_id": "...", "cursor": "..."?, "occurred_at": <i64>, "time_precision_ms": <u32>, "received_at": <i64>, "payload": {"type": "...", "data": { ... }}}`.
 //!
-//! All 16 typed `InboundEvent` variants:
+//! All 17 typed `InboundEvent` variants:
 //!
 //! 1. **Message lifecycle**:
 //!    - `message_created`: new message with `locator` (carrying `space_id`), `thread_id?`,
 //!      `root_locator?`, `reply_to?`, `sender`, `actor_origin`, `content: MessageContent`,
 //!      `created_at`, `edited_at?`, `mentions_self`, `is_backfill`, `reactions?`, `deleted?`.
-//!    - `message_edited`: `target: MessageLocator`, `edited_at`, `revision?`, `editor?`,
-//!      `actor_origin`, `new_content: MessageContent`.
+//!    - `message_edited`: genuine author/publisher edit (`target: MessageLocator`, `edited_at`,
+//!      `revision?`, `editor?`, `actor_origin`, `new_content: MessageContent`).
+//!    - `message_content_updated`: non-edit content refresh such as interactive card updates or
+//!      streaming snapshots (`target: MessageLocator`, `updated_at`, `revision?`, `actor?`,
+//!      `actor_origin`, `new_content: MessageContent`); MUST NOT overwrite `edited_at`.
 //!    - `message_deleted`: `target: MessageLocator`, `deleted_at`, `actor?`, `actor_origin`,
 //!      `reason` (`recalled_by_sender` | `removed_by_moderator` | `expired` | `unknown`).
 //!    - `reaction_changed`: `target: MessageLocator`, `actor`, `actor_origin`, `emoji: EmojiRef`,

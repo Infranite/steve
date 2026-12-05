@@ -75,6 +75,19 @@ pub const MAX_MEDIA_HEADER_BYTES: usize = 16 * 1024;
 // ---------------------------------------------------------------------------------------------
 // Single-field / empty wire wrappers matching `protocol.rs`.
 
+/// Optional `channel.v2` extensions advertised by the Hub during `hello`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubFeature {
+    /// Hub accepts `InboundEvent::MessageContentUpdated` for non-edit content refreshes.
+    MessageContentUpdated,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Features advertised by this build of the Hub in `hello`.
+pub const HUB_SUPPORTED_FEATURES: &[HubFeature] = &[HubFeature::MessageContentUpdated];
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct HelloParams {
     pub protocol_version: u32,
@@ -82,6 +95,27 @@ pub struct HelloParams {
     pub time_ms: TimestampMs,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_capabilities: Vec<CapabilityKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hub_features: Vec<HubFeature>,
+}
+
+impl HelloParams {
+    pub fn supports_feature(&self, feature: HubFeature) -> bool {
+        self.hub_features.contains(&feature)
+    }
+}
+
+/// Negotiated result returned by [`handle_hello`].
+#[derive(Clone, PartialEq, Debug)]
+pub struct HelloOutcome {
+    pub hello: ChannelHello,
+    pub hub_features: Vec<HubFeature>,
+}
+
+impl HelloOutcome {
+    pub fn supports_feature(&self, feature: HubFeature) -> bool {
+        self.hub_features.contains(&feature)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -407,7 +441,7 @@ pub fn decode_params<T: serde::de::DeserializeOwned>(
 pub async fn handle_hello(
     driver: &dyn ChannelDriver,
     params: Option<&RawValue>,
-) -> Result<ChannelHello, ChannelError> {
+) -> Result<HelloOutcome, ChannelError> {
     let req: HelloParams = decode_params(params)?;
     if req.protocol_version != CHANNEL_PROTOCOL_VERSION {
         return Err(ChannelError {
@@ -427,7 +461,11 @@ pub async fn handle_hello(
             })
             .await;
     }
-    driver.hello().await
+    let hello = driver.hello().await?;
+    Ok(HelloOutcome {
+        hello,
+        hub_features: req.hub_features,
+    })
 }
 
 /// Dispatches one post-`hello` RPC request (except `changes.subscribe`, which requires stream

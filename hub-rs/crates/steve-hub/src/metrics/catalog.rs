@@ -1674,6 +1674,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Upstream requests reported by a plugin via metrics.report. Labels: plugin.",
     ),
+    MetricSpec::counter(
+        "steve_plugin_wire_events_downgraded_total",
+        Count,
+        "Channel v2 inbound events downgraded by wire server for older Hubs lacking hub_features. Labels: from, to.",
+    ),
     MetricSpec::gauge(
         "steve_process_cpu_seconds",
         Seconds,

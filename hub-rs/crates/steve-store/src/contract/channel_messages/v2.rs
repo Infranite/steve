@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 
 use sea_query::{Expr, ExprTrait, OnConflict, Query, Values};
+use sha2::{Digest, Sha256};
 use steve_channel_api::{ActorOrigin, DeleteReason, EmojiRef, MessageContent, MessageLocator};
+
+const CONTENT_HASH_DOMAIN: &[u8] = b"steve.chan_message.content.v1\0";
 
 use crate::{Read, Result, W};
 
@@ -99,6 +102,59 @@ pub struct V2EditOutcome {
     pub id: String,
     pub space_id: String,
     pub edited_at: i64,
+}
+
+/// Pre-serialized `channel.v2` message payload and SHA-256 hash computed outside storage locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedV2Content {
+    text: String,
+    content_json: String,
+    hash: [u8; 32],
+}
+
+impl PreparedV2Content {
+    /// Serializes `content` once and computes [`content_payload_hash`] outside SQLite locks.
+    pub fn new(content: &MessageContent) -> Result<Self> {
+        let content_json = serde_json::to_string(content)?;
+        let hash = content_payload_hash(&content.plain_fallback, &content_json);
+        Ok(Self {
+            text: content.plain_fallback.clone(),
+            content_json,
+            hash,
+        })
+    }
+
+    pub fn hash(&self) -> &[u8; 32] {
+        &self.hash
+    }
+}
+
+/// Computes the domain-separated SHA-256 digest of stored `(text, content_json)` fields.
+pub fn content_payload_hash(text: &str, content_json: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CONTENT_HASH_DOMAIN);
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+    hasher.update((content_json.len() as u64).to_le_bytes());
+    hasher.update(content_json.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Result of a read-only check comparing an incoming `MessageContentUpdated` payload against
+/// stored message content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentUpdateCheck {
+    NotFound,
+    Unchanged { id: String },
+    Changed { id: String },
+}
+
+/// Outcome of applying a `MessageContentUpdated` event to a stored message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V2ContentUpdateOutcome {
+    NotFound,
+    Unchanged { id: String, space_id: String },
+    Updated { id: String, space_id: String },
 }
 
 /// Outcome of applying a `MessageDeleted` event to a stored message.
@@ -361,6 +417,115 @@ pub fn apply_edit(
         space_id: space_id.to_owned(),
         edited_at,
     }))
+}
+
+/// Checks whether `locator` resolves to a non-purged `chan_messages` row whose stored `(text,
+/// content_json)` differs from `prepared`.
+pub fn check_content_update_prepared(
+    r: &mut impl Read,
+    ws: &str,
+    conn: &str,
+    space_id: &str,
+    locator: &MessageLocator,
+    prepared: &PreparedV2Content,
+) -> Result<ContentUpdateCheck> {
+    let Some(id) = resolve_locator(r, conn, space_id, locator)? else {
+        return Ok(ContentUpdateCheck::NotFound);
+    };
+    let row: Option<(Option<String>, Option<String>, Option<i64>)> = r.one(
+        Query::select()
+            .columns(["text", "content_json", "purged"])
+            .from("chan_messages")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(id.as_str())),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let Some((cur_text, cur_json, purged)) = row else {
+        return Ok(ContentUpdateCheck::NotFound);
+    };
+    if purged.is_some() {
+        return Ok(ContentUpdateCheck::NotFound);
+    }
+    if let (Some(cur_text), Some(cur_json)) = (cur_text, cur_json)
+        && content_payload_hash(&cur_text, &cur_json) == prepared.hash
+        && cur_text == prepared.text
+        && cur_json == prepared.content_json
+    {
+        return Ok(ContentUpdateCheck::Unchanged { id });
+    }
+    Ok(ContentUpdateCheck::Changed { id })
+}
+
+/// Convenience wrapper computing [`PreparedV2Content`] before [`check_content_update_prepared`].
+pub fn check_content_update(
+    r: &mut impl Read,
+    ws: &str,
+    conn: &str,
+    space_id: &str,
+    locator: &MessageLocator,
+    content: &MessageContent,
+) -> Result<ContentUpdateCheck> {
+    let prepared = PreparedV2Content::new(content)?;
+    check_content_update_prepared(r, ws, conn, space_id, locator, &prepared)
+}
+
+/// Applies an inbound `MessageContentUpdated` event: re-checks inside the write transaction, skips
+/// the write, digest pending sync, and `ChanMessage` bus event when unchanged or purged, and otherwise
+/// updates `text` and `content_json` without touching `edited_at`.
+pub fn apply_content_update_prepared(
+    w: &mut W<'_>,
+    ws: &str,
+    conn: &str,
+    space_id: &str,
+    locator: &MessageLocator,
+    prepared: &PreparedV2Content,
+) -> Result<V2ContentUpdateOutcome> {
+    let id = match check_content_update_prepared(w, ws, conn, space_id, locator, prepared)? {
+        ContentUpdateCheck::NotFound => return Ok(V2ContentUpdateOutcome::NotFound),
+        ContentUpdateCheck::Unchanged { id } => {
+            return Ok(V2ContentUpdateOutcome::Unchanged {
+                id,
+                space_id: space_id.to_owned(),
+            });
+        }
+        ContentUpdateCheck::Changed { id } => id,
+    };
+    let changed = w.exec(
+        Query::update()
+            .table("chan_messages")
+            .value("text", prepared.text.as_str())
+            .value("content_json", prepared.content_json.as_str())
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(id.as_str()))
+            .and_where(Expr::col("purged").is_null()),
+    )?;
+    if changed == 0 {
+        return Ok(V2ContentUpdateOutcome::NotFound);
+    }
+    steve_store_sqlite::digest::sync_message(
+        w.conn,
+        steve_store_sqlite::digest::Source::ChanMessage,
+        &id,
+        None,
+    )?;
+    super::emit(w, ws, space_id, &id);
+    Ok(V2ContentUpdateOutcome::Updated {
+        id,
+        space_id: space_id.to_owned(),
+    })
+}
+
+/// Convenience wrapper computing [`PreparedV2Content`] before [`apply_content_update_prepared`].
+pub fn apply_content_update(
+    w: &mut W<'_>,
+    ws: &str,
+    conn: &str,
+    space_id: &str,
+    locator: &MessageLocator,
+    content: &MessageContent,
+) -> Result<V2ContentUpdateOutcome> {
+    let prepared = PreparedV2Content::new(content)?;
+    apply_content_update_prepared(w, ws, conn, space_id, locator, &prepared)
 }
 
 /// Updates an outbound message row after `ChannelDriver::edit_message` succeeds.

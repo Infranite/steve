@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use steve_channel_api::{
     ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardHeader,
     CardTone, ContentBlock, EmojiRef, EventId, InboundEnvelope, InboundEvent, MediaKind,
-    MessageContent, MessageCreatedEvent, MessageLocator, MessageReactionSummary, PrincipalId,
-    PrincipalRef, ReactionChangedEvent, ReactionOp, SemanticCard, TimestampMs,
+    MessageContent, MessageContentUpdatedEvent, MessageCreatedEvent, MessageEditedEvent,
+    MessageLocator, MessageReactionSummary, PrincipalId, PrincipalRef, ReactionChangedEvent,
+    ReactionOp, SemanticCard, TimestampMs,
 };
 use steve_channels::channel::{HandleRef, InboundMessage, MessageRef};
 use steve_channels::drivers::BoundDriver;
@@ -1785,4 +1786,421 @@ async fn history_reaction_reactor_profiles_persist_cold_reactor_names() {
         serde_json::from_value(legacy_json).expect("legacy summary JSON must deserialize");
     assert!(parsed.reactor_profiles.is_empty());
     assert_eq!(parsed.reactors.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s8_content_updated_preserves_edited_at_skips_unchanged_and_interops_on_wire() {
+    use std::time::Duration;
+    use steve_channel_api::{ChannelDriver, SubscribeFrom, SubscribeReq};
+    use steve_channel_wire::{
+        MediaChannel, WireChannelDriver, WireTiming, serve_ndjson_connection,
+    };
+    use steve_types::{BusEvent, ChannelsEvent, DomainEvent};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let count_chan_msg_events = |msg_id: &str| -> usize {
+        h.env
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::ChanMessage { id, .. }))
+                        if id.as_str() == msg_id
+                )
+            })
+            .count()
+    };
+
+    // 1. Ingest initial unedited card message.
+    let loc = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_s8_1", "plat_s8_1");
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id,
+        ..
+    } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_create",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                sender: PrincipalRef::human("u_card", "Card Bot"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("Card v1"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("create s8 message")
+    else {
+        panic!("expected StoredMessage");
+    };
+    let created_row = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("created row");
+    assert_eq!(created_row.edited_at, None);
+
+    // 2. Non-edit content refresh updates text/content_v2 and emits ChanMessage, without touching edited_at.
+    let card_v2 = MessageContent::from_blocks(
+        vec![ContentBlock::Card {
+            card: SemanticCard {
+                header: Some(CardHeader {
+                    title: "Build Progress".to_owned(),
+                    subtitle: Some("Running".to_owned()),
+                    tone: CardTone::Info,
+                }),
+                body: vec![ContentBlock::Paragraph {
+                    inlines: vec![steve_channel_api::InlineNode::text("Card v2 chunk")],
+                }],
+                fields: Vec::new(),
+                actions: Vec::new(),
+                footer: None,
+            },
+        }],
+        Default::default(),
+    );
+    let emits_before_v2 = count_chan_msg_events(&message_id);
+    let out_v2 = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_refresh_v2",
+            now + 100,
+            InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                target: loc.clone(),
+                updated_at: TimestampMs::new(now + 100),
+                revision: Some(2),
+                actor: Some(PrincipalRef::human("u_card", "Card Bot")),
+                actor_origin: ActorOrigin::Peer,
+                new_content: card_v2.clone(),
+            }),
+        ),
+    )
+    .await
+    .expect("content updated v2");
+    assert_eq!(
+        out_v2,
+        InboundV2Outcome::ContentUpdated {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    let row_after_v2 = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("after v2");
+    assert_eq!(
+        row_after_v2.edited_at, None,
+        "non-edit refresh must not set edited_at"
+    );
+    assert_eq!(
+        row_after_v2.text.as_deref(),
+        Some(card_v2.plain_fallback.as_str())
+    );
+    assert_eq!(row_after_v2.content_v2.as_ref(), Some(&card_v2));
+    assert_eq!(count_chan_msg_events(&message_id), emits_before_v2 + 1);
+
+    // 3. Identical content MUST complete via read-only hash check without acquiring `store.write`
+    //    and MUST emit 0 new `ChanMessage` (SSE) events. Hold the writer lock on another thread.
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store_holder = h.env.store().clone();
+    let write_holder = std::thread::spawn(move || {
+        store_holder
+            .write(|_w| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+    });
+    let _release_guard = ReleaseOnDrop(Some(release_tx));
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .expect("writer barrier entered")
+        .expect("writer signal");
+
+    let emits_before_dup = count_chan_msg_events(&message_id);
+    let out_dup = tokio::time::timeout(
+        Duration::from_secs(2),
+        inbound_v2::handle_envelope(
+            &h.ch,
+            WS,
+            &h.bound,
+            envelope(
+                "ev_s8_refresh_dup",
+                now + 200,
+                InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                    target: loc.clone(),
+                    updated_at: TimestampMs::new(now + 200),
+                    revision: Some(3),
+                    actor: None,
+                    actor_origin: ActorOrigin::Peer,
+                    new_content: card_v2.clone(),
+                }),
+            ),
+        ),
+    )
+    .await
+    .expect("unchanged content_updated must not block on store.write lock")
+    .expect("unchanged content_updated ok");
+    assert_eq!(
+        out_dup,
+        InboundV2Outcome::ContentUnchanged {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    assert_eq!(count_chan_msg_events(&message_id), emits_before_dup);
+    drop(_release_guard);
+    write_holder.join().unwrap();
+
+    // 4. Genuine `MessageEdited` sets `edited_at`.
+    let real_edit_at = now + 500;
+    let out_edit = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_real_edit",
+            real_edit_at,
+            InboundEvent::MessageEdited(MessageEditedEvent {
+                target: loc.clone(),
+                edited_at: TimestampMs::new(real_edit_at),
+                revision: Some(4),
+                editor: Some(PrincipalRef::human("u_card", "Card Bot")),
+                actor_origin: ActorOrigin::Peer,
+                new_content: MessageContent::plain("Manual user edit"),
+            }),
+        ),
+    )
+    .await
+    .expect("real edit");
+    assert_eq!(
+        out_edit,
+        InboundV2Outcome::Edited {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    let row_after_edit = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("after real edit");
+    assert_eq!(row_after_edit.edited_at, Some(real_edit_at));
+
+    // 5. Subsequent `MessageContentUpdated` updates text & emits ChanMessage, preserving `edited_at`.
+    let emits_before_post_edit = count_chan_msg_events(&message_id);
+    let post_edit_content = MessageContent::plain("Post-edit streaming refresh");
+    let out_post = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_post_edit_refresh",
+            now + 900,
+            InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                target: loc.clone(),
+                updated_at: TimestampMs::new(now + 900),
+                revision: Some(5),
+                actor: None,
+                actor_origin: ActorOrigin::Peer,
+                new_content: post_edit_content.clone(),
+            }),
+        ),
+    )
+    .await
+    .expect("post-edit content updated");
+    assert_eq!(
+        out_post,
+        InboundV2Outcome::ContentUpdated {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    let row_after_post = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("after post-edit refresh");
+    assert_eq!(
+        row_after_post.text.as_deref(),
+        Some("Post-edit streaming refresh")
+    );
+    assert_eq!(
+        row_after_post.edited_at,
+        Some(real_edit_at),
+        "content refresh after genuine edit must preserve original edited_at"
+    );
+    assert_eq!(
+        count_chan_msg_events(&message_id),
+        emits_before_post_edit + 1
+    );
+
+    // 6. Purged message ignores `MessageContentUpdated` without rewriting or emitting SSE.
+    steve_store::testkit::channels::seed::messages::mark_message_purged(h.env.store(), &message_id)
+        .expect("mark purged");
+    let emits_before_purged = count_chan_msg_events(&message_id);
+    let out_purged = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_purged",
+            now + 1100,
+            InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                target: loc.clone(),
+                updated_at: TimestampMs::new(now + 1100),
+                revision: Some(6),
+                actor: None,
+                actor_origin: ActorOrigin::Peer,
+                new_content: MessageContent::plain("Should not resurrect"),
+            }),
+        ),
+    )
+    .await
+    .expect("purged content update");
+    assert_eq!(
+        out_purged,
+        InboundV2Outcome::Ignored("content_update_target_not_found")
+    );
+    assert_eq!(count_chan_msg_events(&message_id), emits_before_purged);
+
+    // 7. End-to-end wire test through `serve_ndjson_connection` + `WireChannelDriver` -> `handle_envelope`.
+    let fake_v2 = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let (hub_io, plugin_io) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(serve_ndjson_connection(
+        plugin_io,
+        fake_v2.clone(),
+        steve_channel_api::MAX_FRAME_BYTES_CEILING,
+        Duration::from_secs(5),
+    ));
+    let wire_driver = Arc::new(
+        WireChannelDriver::connect_ndjson_stream(
+            hub_io,
+            MediaChannel::Disabled,
+            WireTiming::default(),
+        )
+        .await
+        .expect("wire driver connect"),
+    );
+    let (_, mut wire_rx) = wire_driver
+        .subscribe(SubscribeReq {
+            from: SubscribeFrom::Now,
+        })
+        .await
+        .expect("wire subscribe");
+    let wire_loc = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_s8_wire", "plat_s8_wire");
+    let wire_msg_res = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_wire_seed",
+            now + 1200,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: wire_loc.clone(),
+                sender: PrincipalRef::human("u_wire", "Wire Card"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("Wire card v1"),
+                created_at: TimestampMs::new(now + 1200),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("seed wire msg");
+    let InboundV2Outcome::StoredMessage {
+        message_id: wire_mid,
+        ..
+    } = wire_msg_res
+    else {
+        panic!("expected StoredMessage");
+    };
+
+    fake_v2.inject_event(InboundEvent::MessageContentUpdated(
+        MessageContentUpdatedEvent {
+            target: wire_loc.clone(),
+            updated_at: TimestampMs::new(now + 1300),
+            revision: Some(2),
+            actor: None,
+            actor_origin: ActorOrigin::Peer,
+            new_content: MessageContent::plain("Wire card v2 via RPC"),
+        },
+    ));
+    fake_v2.inject_event(InboundEvent::MessageEdited(MessageEditedEvent {
+        target: wire_loc.clone(),
+        edited_at: TimestampMs::new(now + 1400),
+        revision: Some(3),
+        editor: None,
+        actor_origin: ActorOrigin::Peer,
+        new_content: MessageContent::plain("Wire card real edit"),
+    }));
+
+    let b1 = tokio::time::timeout(Duration::from_secs(3), wire_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let out_wire_cu = inbound_v2::handle_envelope(&h.ch, WS, &h.bound, b1.events[0].clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_wire_cu,
+        InboundV2Outcome::ContentUpdated { .. }
+    ));
+    assert_eq!(
+        messages::get(h.env.store(), &wire_mid)
+            .unwrap()
+            .unwrap()
+            .edited_at,
+        None
+    );
+
+    let b2 = tokio::time::timeout(Duration::from_secs(3), wire_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let out_wire_ed = inbound_v2::handle_envelope(&h.ch, WS, &h.bound, b2.events[0].clone())
+        .await
+        .unwrap();
+    assert!(matches!(out_wire_ed, InboundV2Outcome::Edited { .. }));
+    assert_eq!(
+        messages::get(h.env.store(), &wire_mid)
+            .unwrap()
+            .unwrap()
+            .edited_at,
+        Some(now + 1400)
+    );
+
+    drop(wire_rx);
+    wire_driver.close();
+    drop(wire_driver);
+    let _ = srv_task.await;
 }

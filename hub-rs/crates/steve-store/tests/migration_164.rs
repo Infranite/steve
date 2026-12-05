@@ -8,8 +8,9 @@ use steve_channel_api::{
     MessageContent, MessageLocator, ReactionSpec, TenantInfo, TenantKind, TextStyleFlags,
 };
 use steve_store::channel_message_repo::v2::{
-    MessageRowKind, UpsertReactionV2, V2MessagePatch, apply_delete, apply_edit, apply_sent_edit,
-    load_v2_by_ids, record_v2_fields, resolve_locator, upsert_v2_reaction,
+    ContentUpdateCheck, MessageRowKind, UpsertReactionV2, V2ContentUpdateOutcome, V2MessagePatch,
+    apply_content_update, apply_delete, apply_edit, apply_sent_edit, check_content_update,
+    content_payload_hash, load_v2_by_ids, record_v2_fields, resolve_locator, upsert_v2_reaction,
 };
 use steve_store::channel_spaces::v2::{SpaceV2MetaUpdate, get_meta, list_meta, update_meta};
 use steve_store::channel_task_bindings::{
@@ -914,4 +915,215 @@ fn retention_purge_clears_content_json_and_load_v2_filters_purged() {
             Ok::<_, StoreError>(())
         })
         .unwrap();
+}
+
+#[test]
+fn v2_content_update_preserves_edited_at_skips_unchanged_and_guards_purged() {
+    use std::sync::{Arc, Mutex};
+    use steve_store::FnPublisher;
+    use steve_types::{BusEvent, ChannelsEvent, DomainEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve.sqlite3");
+    let published: Arc<Mutex<Vec<BusEvent>>> = Arc::default();
+    let store = Store::open(
+        &path,
+        FnPublisher({
+            let published = Arc::clone(&published);
+            move |e| published.lock().unwrap().push(e)
+        }),
+    )
+    .unwrap();
+
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        r#"INSERT INTO workspaces(id, name, created) VALUES('ws_s8', 'S8', 1);
+           INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated)
+             VALUES('p_me', 'ws_s8', 'person', 'Owner', 'owner', 1, 1);
+           INSERT INTO systems(id, workspace_id, name, kind, family, created)
+             VALUES('chat', 'ws_s8', 'Chat', 'comm', 'other', 1);
+           INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated)
+             VALUES('acc_me', 'ws_s8', 'chat', 'other', 'p_me', 'personal', 'me', 'me', 'Owner', 'connect', 1, 1);
+           INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, caps, created_by, created, updated)
+             VALUES('conn_1', 'ws_s8', 'acc_me', 'ext_ws', 'credential', 'ok', '[]', 'owner', 1, 1);
+           INSERT INTO spaces(id, workspace_id, system_id, connection_id, kind, external_id, name, member_count, has_external, created, updated)
+             VALUES('spc_1', 'ws_s8', 'chat', 'conn_1', 'group', 'chat_1', 'Core', 0, 0, 1, 1);
+           INSERT INTO chan_messages(id, workspace_id, space_id, external_id, direction, text, content_json, status, created, purged)
+             VALUES
+               ('cm_refresh', 'ws_s8', 'spc_1', 'plat_r', 'in', 'legacy plain', NULL, 'received', 100, NULL),
+               ('cm_purged', 'ws_s8', 'spc_1', 'plat_p', 'in', 'expired plain', NULL, 'received', 110, NULL);"#,
+    )
+    .unwrap();
+    drop(c);
+
+    let loc_refresh = MessageLocator::both("chat_1", "src_r", "plat_r");
+    let loc_purged = MessageLocator::both("chat_1", "src_p", "plat_p");
+
+    // Seed digest_pending for cm_purged before simulating retention purge (mirrors production rows).
+    store
+        .write(|w| {
+            record_v2_fields(
+                w,
+                "ws_s8",
+                "spc_1",
+                "cm_purged",
+                &V2MessagePatch {
+                    content: &MessageContent::plain("expired plain"),
+                    kind: MessageRowKind::Message,
+                    actor_origin: ActorOrigin::Peer,
+                    reply_to_message_id: None,
+                },
+            )
+        })
+        .unwrap();
+    let c = Connection::open(&path).unwrap();
+    c.execute(
+        "UPDATE chan_messages SET text = NULL, content_json = NULL, purged = 500 WHERE id = 'cm_purged'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    published.lock().unwrap().clear();
+
+    // 1. Legacy row with `content_json IS NULL` is treated as Changed even when plain text matches.
+    let legacy_plain = MessageContent::plain("legacy plain");
+    store
+        .read(|r| {
+            assert_eq!(
+                check_content_update(r, "ws_s8", "conn_1", "spc_1", &loc_refresh, &legacy_plain)?,
+                ContentUpdateCheck::Changed {
+                    id: "cm_refresh".to_owned(),
+                }
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let out1 = store
+        .write(|w| apply_content_update(w, "ws_s8", "conn_1", "spc_1", &loc_refresh, &legacy_plain))
+        .unwrap();
+    assert_eq!(
+        out1,
+        V2ContentUpdateOutcome::Updated {
+            id: "cm_refresh".to_owned(),
+            space_id: "spc_1".to_owned(),
+        }
+    );
+    assert_eq!(published.lock().unwrap().len(), 1);
+    assert!(matches!(
+        &published.lock().unwrap()[0],
+        BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::ChanMessage { id, space_id, ws }))
+            if id.as_str() == "cm_refresh" && space_id.as_str() == "spc_1" && ws.as_str() == "ws_s8"
+    ));
+
+    // 2. Identical content now returns Unchanged and skips all SQLite mutations & BusEvent emits.
+    assert_ne!(
+        content_payload_hash("legacy plain", "{}"),
+        content_payload_hash("legacy plain", "{ \"diff\": 1 }")
+    );
+    store
+        .read(|r| {
+            assert_eq!(
+                check_content_update(r, "ws_s8", "conn_1", "spc_1", &loc_refresh, &legacy_plain)?,
+                ContentUpdateCheck::Unchanged {
+                    id: "cm_refresh".to_owned(),
+                }
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let events_before_noop = published.lock().unwrap().len();
+    let out_noop = store
+        .write(|w| apply_content_update(w, "ws_s8", "conn_1", "spc_1", &loc_refresh, &legacy_plain))
+        .unwrap();
+    assert_eq!(
+        out_noop,
+        V2ContentUpdateOutcome::Unchanged {
+            id: "cm_refresh".to_owned(),
+            space_id: "spc_1".to_owned(),
+        }
+    );
+    assert_eq!(published.lock().unwrap().len(), events_before_noop);
+
+    // 3. Content update on unedited row updates content & keeps edited_at = None.
+    let step1 = MessageContent::plain("card step 1");
+    let out2 = store
+        .write(|w| apply_content_update(w, "ws_s8", "conn_1", "spc_1", &loc_refresh, &step1))
+        .unwrap();
+    assert_eq!(
+        out2,
+        V2ContentUpdateOutcome::Updated {
+            id: "cm_refresh".to_owned(),
+            space_id: "spc_1".to_owned(),
+        }
+    );
+    store
+        .read(|r| {
+            let loaded = load_v2_by_ids(r, &["cm_refresh".to_string()], -1)?;
+            let row = &loaded["cm_refresh"];
+            assert_eq!(row.content.plain_fallback, "card step 1");
+            assert_eq!(row.edited_at, None);
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // 4. Genuine edit sets edited_at = Some(400); subsequent content update preserves Some(400).
+    let manual_edit = MessageContent::plain("user edited body");
+    store
+        .write(|w| {
+            apply_edit(
+                w,
+                "ws_s8",
+                "conn_1",
+                "spc_1",
+                &loc_refresh,
+                &manual_edit,
+                400,
+            )
+        })
+        .unwrap()
+        .expect("apply_edit");
+    let post_edit_card = MessageContent::plain("streaming card append after user edit");
+    let out3 = store
+        .write(|w| {
+            apply_content_update(w, "ws_s8", "conn_1", "spc_1", &loc_refresh, &post_edit_card)
+        })
+        .unwrap();
+    assert_eq!(
+        out3,
+        V2ContentUpdateOutcome::Updated {
+            id: "cm_refresh".to_owned(),
+            space_id: "spc_1".to_owned(),
+        }
+    );
+    store
+        .read(|r| {
+            let loaded = load_v2_by_ids(r, &["cm_refresh".to_string()], -1)?;
+            let row = &loaded["cm_refresh"];
+            assert_eq!(
+                row.content.plain_fallback,
+                "streaming card append after user edit"
+            );
+            assert_eq!(row.edited_at, Some(400));
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // 5. Purged row stays NotFound without writes or emissions.
+    let events_before_purged = published.lock().unwrap().len();
+    store
+        .read(|r| {
+            assert_eq!(
+                check_content_update(r, "ws_s8", "conn_1", "spc_1", &loc_purged, &step1)?,
+                ContentUpdateCheck::NotFound
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let out_purged = store
+        .write(|w| apply_content_update(w, "ws_s8", "conn_1", "spc_1", &loc_purged, &step1))
+        .unwrap();
+    assert_eq!(out_purged, V2ContentUpdateOutcome::NotFound);
+    assert_eq!(published.lock().unwrap().len(), events_before_purged);
+
+    steve_store::testkit::digest::audit(&store).unwrap();
 }

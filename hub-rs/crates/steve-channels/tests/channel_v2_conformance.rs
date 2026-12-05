@@ -1007,6 +1007,7 @@ async fn ndjson_server_enforces_hello_first_exact_version_and_client_refuses_rog
             hub_version: "0.0.0-test".to_owned(),
             time_ms: TimestampMs::now_utc(),
             enabled_capabilities: Vec::new(),
+            hub_features: Vec::new(),
         },
         MAX_FRAME_BYTES_CEILING,
     )

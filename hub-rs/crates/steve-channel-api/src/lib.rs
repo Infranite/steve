@@ -45,11 +45,11 @@ pub use error::{ChannelError, ChannelErrorCode, ErrorDetail, ErrorScope, RetryDi
 pub use events::{
     ActorOrigin, AuthStateEvent, CommandEvent, DeleteReason, ExternalBoundary, GapScope,
     InboundEnvelope, InboundEvent, InteractionEvent, MemberRole, MembershipChangeKind,
-    MembershipEvent, MessageCreatedEvent, MessageDeletedEvent, MessageDeletedInfo,
-    MessageEditedEvent, MessageReactionSummary, PinChangedEvent, ReactionChangedEvent, ReactionOp,
-    ReadUpdatedEvent, SpaceChangeKind, SpaceKind, SpaceMember, SpaceMetadata, SpaceUpdatedEvent,
-    StreamGapEvent, StreamGapReason, SystemNoticeEvent, SystemNoticeKind, ThreadUpdatedEvent,
-    TypingEvent,
+    MembershipEvent, MessageContentUpdatedEvent, MessageCreatedEvent, MessageDeletedEvent,
+    MessageDeletedInfo, MessageEditedEvent, MessageReactionSummary, PinChangedEvent,
+    ReactionChangedEvent, ReactionOp, ReadUpdatedEvent, SpaceChangeKind, SpaceKind, SpaceMember,
+    SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, StreamGapReason, SystemNoticeEvent,
+    SystemNoticeKind, ThreadUpdatedEvent, TypingEvent,
 };
 pub use ids::{
     ActionId, AssetId, DepartmentId, EventId, ForwardExpandRef, IdempotencyKey, IdentityKey,

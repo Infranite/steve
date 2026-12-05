@@ -75,6 +75,7 @@ export type { MembershipChangeKind } from "./MembershipChangeKind";
 export type { MembershipEvent } from "./MembershipEvent";
 export type { MentionTarget } from "./MentionTarget";
 export type { MessageContent } from "./MessageContent";
+export type { MessageContentUpdatedEvent } from "./MessageContentUpdatedEvent";
 export type { MessageCreatedEvent } from "./MessageCreatedEvent";
 export type { MessageDeletedEvent } from "./MessageDeletedEvent";
 export type { MessageDeletedInfo } from "./MessageDeletedInfo";
