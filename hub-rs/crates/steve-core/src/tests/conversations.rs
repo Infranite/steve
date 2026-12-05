@@ -933,6 +933,8 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     router(&k, routed.clone(), |msg| {
         if msg == "看下我今天的日程" {
             json!({"kind": "research", "confidence": 0.9, "signals": ["lookup"], "title": "看日程", "goal": "", "bot": "steve"})
+        } else if msg == "Am I free Thursday afternoon?" {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup", "question"], "title": "Check Thursday availability", "goal": "", "bot": "steve"})
         } else if msg == "帮我改一下明天的日程" {
             json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup", "change"], "title": "改日程", "goal": "", "bot": "steve"})
         } else if msg == "今天天气怎么样？" {
@@ -1058,12 +1060,65 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
         "帮我把明天的会议改到周五",
         Conv {
             items: true,
-            ..conv
+            ..conv.clone()
         },
     );
     let ms = settle(&k, SPACE, 20).await;
     assert_eq!(ms[19].meta["origin"], json!(m_item));
     assert_eq!(k.db().items(WS).unwrap().len(), items_before + 1);
+
+    // Reverse assertion (`owner_only: true`): short question still skips the router (`routed.len()`
+    // unchanged) while `for_owner` upgrades the deterministic answer to research.
+    let before_owner_only = routed.lock().unwrap().len();
+    *res.script.lock().unwrap() = vec![Step::Text("私聊日程")];
+    let m_owner_only = turn(
+        &k,
+        "看下我今天的日程",
+        Conv {
+            owner_only: true,
+            ..conv.clone()
+        },
+    );
+    let ms = settle(&k, SPACE, 22).await;
+    assert_eq!(routed.lock().unwrap().len(), before_owner_only);
+    assert_eq!(ms[21].meta["origin"], json!(m_owner_only));
+    assert_eq!(ms[21].meta["research_result"], json!("私聊日程"));
+
+    // Reverse assertion (`hands_on: false`): short question skips the router (`routed.len()`
+    // unchanged) and stays on lightweight tool-less `answer`.
+    let before_non_hands_on = routed.lock().unwrap().len();
+    let answered_before_hands_off = host.answered.lock().unwrap().len();
+    *res.script.lock().unwrap() = vec![Step::Text("should not run research when hands_on=false")];
+    let m_non_hands_on = turn(
+        &k,
+        "看下我今天的日程",
+        Conv {
+            hands_on: false,
+            ..conv.clone()
+        },
+    );
+    let ms = settle(&k, SPACE, 24).await;
+    assert_eq!(routed.lock().unwrap().len(), before_non_hands_on);
+    assert_eq!(ms[23].meta["origin"], json!(m_non_hands_on));
+    assert!(ms[23].meta.get("research_result").is_none());
+    assert_eq!(
+        host.answered.lock().unwrap().len(),
+        answered_before_hands_off + 1
+    );
+    assert_eq!(host.answered.lock().unwrap().last(), Some(&m_non_hands_on));
+
+    // English `lookup` query: short pure English question (`<= GUEST_SHORT`) in `owner_only: false,
+    // hands_on: true` skips `without_router`, calls the router (`routed.len() + 1`), and upgrades
+    // `kind: "answer"` + `signals: ["lookup", "question"]` to research.
+    let before_en = routed.lock().unwrap().len();
+    let answered_before_en = host.answered.lock().unwrap().len();
+    *res.script.lock().unwrap() = vec![Step::Text("Free after 15:00")];
+    let m_en = turn(&k, "Am I free Thursday afternoon?", conv);
+    let ms = settle(&k, SPACE, 26).await;
+    assert_eq!(routed.lock().unwrap().len(), before_en + 1);
+    assert_eq!(ms[25].meta["origin"], json!(m_en));
+    assert_eq!(ms[25].meta["research_result"], json!("Free after 15:00"));
+    assert_eq!(host.answered.lock().unwrap().len(), answered_before_en);
 }
 
 #[tokio::test]
