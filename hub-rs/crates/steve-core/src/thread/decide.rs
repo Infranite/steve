@@ -99,6 +99,8 @@ static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The model's “this is work” signals (rule 3).
 const WORK: [&str; 4] = ["explicit", "change", "deliverable", "long"];
+/// The model's signal that answering needs reading external/workspace/history context.
+const LOOKUP: &str = "lookup";
 
 /// The user explicitly asks for an item.
 pub fn explicit_item(text: &str) -> bool {
@@ -177,58 +179,10 @@ pub fn needs_machine_tools(text: &str) -> bool {
     !t.is_empty() && MACHINE_TOOL_NOUN.is_match(t) && MACHINE_TOOL_VERB.is_match(t)
 }
 
-/// Read-only calendar/schedule lookup queries (without a change verb) that can be answered by the
-/// read-only calendar tools rather than a tool-less model reply.
-static CALENDAR_LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)日程|日历|会议安排|有什么会|几个会|哪几个会|开会|空闲时间|有空吗|有没有空|档期|\b(calendar|agenda|schedule|meetings?|free\s*/?\s*busy)\b",
-    )
-    .expect("valid regex")
-});
-
-pub fn needs_calendar_lookup(text: &str) -> bool {
-    let t = text.trim();
-    !t.is_empty() && CALENDAR_LOOKUP.is_match(t) && !CHANGE.is_match(t)
-}
-
-/// Chat-history recap / count-based paging queries or explicit read-only workspace / connector
-/// lookups that require research tools rather than a tool-less model reply.
-static HISTORY_OR_RECAP_LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(总结|汇总|梳理|回顾|复盘|概括)|最近\s*\d+\s*条|(更早|以前|之前|昨天|前天|上周|本周|近期|历史).{0,12}(消息|记录|聊天|讨论|群|对话|说了|聊了|发了|提到)|翻一下|翻翻|往上翻|\b(summarize|summary|recap|last\s+\d+\s+messages|chat\s+history|earlier\s+messages)\b",
-    )
-    .expect("valid regex")
-});
-static WORKSPACE_LOOKUP_VERB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(查下|查一下|查查|看下|看一下|搜下|搜一下|找下|找一下|读下|读一下|列出|\b(search|find|check|list|read|lookup)\b)")
-        .expect("valid regex")
-});
-static WORKSPACE_LOOKUP_NOUN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(文档|云文档|wiki|知识库|云盘|多维表格|任务|审批|邮件|邮箱|纪要|逐字稿|会议记录|联系人|通讯录|群消息|聊天记录|谁负责|\b(docs?|wiki|drive|tasks?|approvals?|mail|minutes|contacts?|messages?)\b|\bST-\d+|\b(PR|CI)\b)",
-    )
-    .expect("valid regex")
-});
-static WRITE_ACTION_INTENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(帮我|给我|替我|请)?(改|修改|编辑|加个|加一|删|删除|写一份|发个|发送|新建|创建|提交|批准|拒绝)").expect("valid regex")
-});
-
-/// Returns `true` when an owner `/a` turn asks for context beyond the immediate 20-message
-/// chat snippet (calendar, earlier/paged chat history, or read-only workspace/connector tools).
-pub fn needs_command_context_lookup(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() {
-        return false;
-    }
-    if needs_calendar_lookup(t) {
-        return true;
-    }
-    if HISTORY_OR_RECAP_LOOKUP.is_match(t) && !WRITE_ACTION_INTENT.is_match(t) {
-        return true;
-    }
-    WORKSPACE_LOOKUP_VERB.is_match(t)
-        && WORKSPACE_LOOKUP_NOUN.is_match(t)
-        && !WRITE_ACTION_INTENT.is_match(t)
+/// Returns `true` when the router classified an owner `/a` message as needing a read-only
+/// context lookup (`"lookup"` signal without any [`WORK`] signal such as `"change"`).
+pub fn wants_lookup_research(r: &Route) -> bool {
+    r.signals.iter().any(|s| s == LOOKUP) && !r.signals.iter().any(|s| WORK.contains(&s.as_str()))
 }
 
 /// Asking Steve to do something, even as a question (“给我讲一下”, “你看看怎么设计”): the router may see
@@ -371,16 +325,6 @@ mod tests {
         assert!(needs_machine_tools("查一下服务日志"));
         assert!(!needs_machine_tools("在吗"));
         assert!(!needs_machine_tools("谢谢"));
-        assert!(needs_calendar_lookup("看下我今天的日程"));
-        assert!(needs_calendar_lookup("帮我看下今天的日程"));
-        assert!(needs_calendar_lookup("今天有什么会"));
-        assert!(needs_calendar_lookup("下午有空吗"));
-        assert!(needs_calendar_lookup("show today's agenda"));
-        assert!(!needs_calendar_lookup("帮我改一下明天的日程"));
-        assert!(!needs_calendar_lookup("加个会议"));
-        assert!(!needs_calendar_lookup("简短回复一下"));
-        assert!(!needs_calendar_lookup("说一下预算"));
-        assert!(!needs_calendar_lookup("看下我现在磁盘情况"));
     }
 
     #[test]
@@ -667,30 +611,19 @@ mod tests {
     }
 
     #[test]
-    fn command_context_lookup_matches_history_and_cross_source_queries_only() {
-        for q in [
-            "总结一下这个群里最近1000条消息",
-            "回顾今天群里聊了什么",
-            "查下文档里的发布方案",
-            "查下飞书文档里的发布方案",
-            "看看我今天下午的日程安排",
-        ] {
+    fn wants_lookup_research_requires_lookup_without_work_signals() {
+        assert!(wants_lookup_research(&route("answer", 0.9, &["lookup"])));
+        assert!(wants_lookup_research(&route(
+            "answer",
+            0.9,
+            &["question", "lookup"]
+        )));
+        assert!(!wants_lookup_research(&route("answer", 0.9, &["question"])));
+        assert!(!wants_lookup_research(&route("answer", 0.9, &[])));
+        for work_signal in WORK {
             assert!(
-                super::needs_command_context_lookup(q),
-                "expected research lookup match for {q:?}"
-            );
-        }
-        for q in [
-            "今天天气怎么样？",
-            "你好",
-            "谢谢",
-            "收到",
-            "查下飞书",
-            "check lark",
-        ] {
-            assert!(
-                !super::needs_command_context_lookup(q),
-                "expected plain chat for {q:?}"
+                !wants_lookup_research(&route("answer", 0.9, &["lookup", work_signal])),
+                "work signal {work_signal:?} must prevent lookup research upgrade"
             );
         }
     }

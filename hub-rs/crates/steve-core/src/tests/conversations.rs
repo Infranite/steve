@@ -929,9 +929,24 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     let res = FakeResearch::new(vec![Step::Text("今天 14:00 有评审会")]);
     assert!(k.core.set_researcher(res.clone()));
 
+    let routed = Arc::new(Mutex::new(Vec::new()));
+    router(&k, routed.clone(), |msg| {
+        if msg == "看下我今天的日程" {
+            json!({"kind": "research", "confidence": 0.9, "signals": ["lookup"], "title": "看日程", "goal": "", "bot": "steve"})
+        } else if msg == "帮我改一下明天的日程" {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup", "change"], "title": "改日程", "goal": "", "bot": "steve"})
+        } else if msg == "今天天气怎么样？" {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["question"], "title": "", "goal": "", "bot": "steve"})
+        } else if msg == "帮我把明天的会议改到周五" {
+            json!({"kind": "item", "confidence": 0.95, "signals": ["change"], "title": "改会议时间", "goal": "把明天的会议改到周五", "bot": "steve"})
+        } else {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup"], "title": "查上下文", "goal": "", "bot": "steve"})
+        }
+    });
+
     // Even when `owner_only == false` (e.g. unverified v2 DM or shared internal chat), an owner
-    // `/a` lookup/calendar query with `research: true, hands_on: true` must use research instead
-    // of the tool-less guest answer path.
+    // `/a` lookup/calendar query with `research: true, hands_on: true` must invoke the router
+    // (never short-circuiting to tool-less `without_router`) and run research.
     let conv = Conv {
         space: SPACE.into(),
         research: true,
@@ -954,27 +969,29 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
         "calendar lookup should run research rather than tool-less answer: {:?}",
         host.answered.lock().unwrap()
     );
-
-    // Non-pure-question phrasing routed through the gateway model that asks about calendar still
-    // upgrades from `"answer"` to `"research"`.
-    router(
-        &k,
-        Arc::new(Mutex::new(vec![])),
-        |_| json!({"kind": "answer", "confidence": 0.9, "signals": ["question"], "title": "看日程", "goal": "", "bot": "steve"}),
+    assert_eq!(
+        routed.lock().unwrap().len(),
+        1,
+        "short owner `/a` lookup must consult router rather than without_router"
     );
+
+    // Non-pure-question phrasing routed as `"answer"` with `"lookup"` signal (and no work
+    // signal) still upgrades from `"answer"` to `"research"`.
     *res.script.lock().unwrap() = vec![Step::Text("今天只有一场会")];
     let m2 = turn(&k, "帮我看下今天的日程", conv.clone());
     let ms = settle(&k, SPACE, 4).await;
     assert_eq!(ms[3].meta["origin"], json!(m2));
     assert_eq!(ms[3].meta["research_result"], json!("今天只有一场会"));
 
-    // Machine-tool requests still preflight deterministically to `needs_tools` (no research probe).
+    // Machine-tool requests still preflight deterministically to `needs_tools` (0 router calls).
+    let before_machine = routed.lock().unwrap().len();
     turn(&k, "看下我现在磁盘情况", conv.clone());
     let ms = settle(&k, SPACE, 6).await;
     assert_eq!(ms[5].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
     assert_eq!(ms[5].meta["error"], json!(true));
+    assert_eq!(routed.lock().unwrap().len(), before_machine);
 
-    // Plain short question (`det_guard == Some("q")`, not a calendar lookup) in a non-owner-only
+    // Plain short question (`signals: ["question"]`, no `"lookup"`) in a non-owner-only
     // space must stay on the lightweight `answer` path rather than escalating to `research`.
     *res.script.lock().unwrap() = vec![Step::Text("should not run research")];
     let m4 = turn(&k, "今天天气怎么样？", conv.clone());
@@ -987,12 +1004,24 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     );
     assert_eq!(
         host.answered.lock().unwrap().as_slice(),
-        &[m4],
+        &[m4.clone()],
         "plain short question should use lightweight host.answer"
     );
 
-    // Owner `/a` summary & doc lookup queries MUST route to research in any space so paged IM
-    // history and read-only cross-source tools are available.
+    // Requests carrying a `"change"` work signal alongside `"lookup"` must NOT upgrade to research,
+    // and `kind: "item"` with `items: true` continues creating an item.
+    *res.script.lock().unwrap() = vec![Step::Text("should not run research on change")];
+    let m5 = turn(&k, "帮我改一下明天的日程", conv.clone());
+    let ms = settle(&k, SPACE, 10).await;
+    assert_eq!(ms[9].meta["origin"], json!(m5));
+    assert!(
+        ms[9].meta.get("research_result").is_none(),
+        "change signal must prevent lookup research upgrade: {:?}",
+        ms[9].meta
+    );
+    assert_eq!(host.answered.lock().unwrap().as_slice(), &[m4, m5]);
+
+    // Owner `/a` summary & doc lookup queries MUST route to research when router emits `"lookup"`.
     for (idx, q) in [
         "总结一下这个群里最近1000条消息",
         "回顾今天群里聊了什么",
@@ -1001,7 +1030,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     .iter()
     .enumerate()
     {
-        let expected_msgs = 10 + idx * 2;
+        let expected_msgs = 12 + idx * 2;
         *res.script.lock().unwrap() = vec![Step::Text("已汇总")];
         let mid = turn(&k, q, conv.clone());
         let ms = settle(&k, SPACE, expected_msgs).await;
@@ -1013,6 +1042,28 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
             ms[expected_msgs - 1].meta
         );
     }
+
+    // Obvious greeting stays lightweight with 0 router calls.
+    let before_obvious = routed.lock().unwrap().len();
+    let m_bye = turn(&k, "谢谢", conv.clone());
+    let ms = settle(&k, SPACE, 18).await;
+    assert_eq!(ms[17].meta["origin"], json!(m_bye));
+    assert_eq!(routed.lock().unwrap().len(), before_obvious);
+    assert_eq!(host.answered.lock().unwrap().len(), 3);
+
+    // Explicit `kind: "item"` when `items: true` still creates an item.
+    let items_before = k.db().items(WS).unwrap().len();
+    let m_item = turn(
+        &k,
+        "帮我把明天的会议改到周五",
+        Conv {
+            items: true,
+            ..conv
+        },
+    );
+    let ms = settle(&k, SPACE, 20).await;
+    assert_eq!(ms[19].meta["origin"], json!(m_item));
+    assert_eq!(k.db().items(WS).unwrap().len(), items_before + 1);
 }
 
 #[tokio::test]
@@ -1084,7 +1135,7 @@ async fn skip_workspace_context_omits_hub_chat_context_for_space_only_research()
     router(
         &k,
         Arc::new(Mutex::new(vec![])),
-        |_| json!({"kind": "answer", "confidence": 0.9, "signals": ["question"], "title": "总结", "goal": "", "bot": "steve"}),
+        |_| json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup"], "title": "总结", "goal": "", "bot": "steve"}),
     );
 
     let conv = Conv {
@@ -1132,7 +1183,7 @@ async fn must_2_non_owner_channel_space_does_not_reuse_or_persist_resume_session
     router(
         &k,
         Arc::new(Mutex::new(vec![])),
-        |_| json!({"kind": "answer", "confidence": 0.95}),
+        |_| json!({"kind": "research", "confidence": 0.95, "signals": ["lookup"]}),
     );
 
     let conv = Conv {
