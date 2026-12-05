@@ -41,6 +41,8 @@
 use serde_json::{Value, json};
 use steve_store::base::DecisionKind;
 use steve_store::{DecisionRows, NewDecision, W, channel_message_repo as repo};
+use steve_types::{BOT_NOTICE_FOLD_WINDOW_MS, DecisionStatus};
+use url::Url;
 
 use crate::ChannelResult;
 use crate::context::{self, Side, Why};
@@ -63,6 +65,16 @@ pub const CARD_TTL_MAX_H: i64 = 30 * 24;
 pub const OPEN_QUESTION_MS: i64 = context::SEGMENT_GAP_MS;
 /// The same action link of a bot is proposed once within this long.
 pub const BOT_NOTICE_DEDUPE_MS: i64 = 7 * 86_400_000;
+/// Maximum recent bot-notice rows scanned for exact link/key deduplication.
+pub const BOT_NOTICE_DEDUPE_SCAN_LIMIT: u64 = 200;
+/// Rolling rate-limit window (1 hour) for new bot DM notice proposals per DM space.
+pub const BOT_NOTICE_RATE_WINDOW_MS: i64 = 3_600_000;
+/// Maximum new bot DM notice proposals allowed per DM space within [`BOT_NOTICE_RATE_WINDOW_MS`].
+pub const BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW: usize = 5;
+const BOT_NOTICE_MAX_PATH_SEGMENTS: usize = 8;
+const BOT_NOTICE_MIN_HEX_ID_LEN: usize = 8;
+const BOT_NOTICE_MIN_MIXED_ID_LEN: usize = 12;
+const BOT_NOTICE_SUMMARY_CHARS: usize = 160;
 
 /// The head of a card about a starred contact's message.
 pub const STARRED: &str = "⭐ 星标联系人";
@@ -76,6 +88,10 @@ pub const LABEL_ADDRESSED_TO_OTHERS: &str = "群里明确 @ 了其他人，不�
 pub const LABEL_BOT_ITEM: &str = "机器人的通知，提成事项";
 /// … a bot's notice whose action link was proposed already.
 pub const LABEL_BOT_SEEN: &str = "同一条机器人通知已经提过事项，只记录";
+/// … a structurally matching bot notice folded into an open proposal card.
+pub const LABEL_BOT_FOLDED: &str = "同类机器人通知，已折叠到待决定卡片";
+/// … a bot DM that exceeded the hourly proposal rate limit and was recorded only.
+pub const LABEL_BOT_RATE_LIMITED: &str = "这个机器人私聊触发待决定过多，已限速只记录并汇总";
 /// `result.superseded` of a card closed by a newer one that shows its message
 /// ([`supersede_older`]).
 pub const BY_NEWER: &str = "同一个人或同一条回复链有了更新的卡片，这条在新卡片里";
@@ -947,13 +963,202 @@ pub fn action_link(attachments: &Value) -> Option<String> {
         .find_map(walk)
 }
 
+/// Structural category of a bot DM notice derived strictly from envelope metadata, card
+/// format/template/tone, and normalized action-link patterns (never prose words).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotNoticeKind {
+    pub sender_id: String,
+    pub has_card: bool,
+    pub format: Option<String>,
+    pub template: Option<String>,
+    pub link_pattern: Option<String>,
+    pub key: String,
+}
+
+fn is_dynamic_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Keep short version segments such as `v1` or `v2` static.
+    if let Some(rest) = seg.strip_prefix('v').or_else(|| seg.strip_prefix('V'))
+        && (1..=3).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    // Standard 8-4-4-4-12 UUID.
+    if seg.len() == 36
+        && seg.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return true;
+    }
+    if seg.len() >= BOT_NOTICE_MIN_HEX_ID_LEN && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if let Some((prefix, suffix)) = seg.split_once('-').or_else(|| seg.split_once('_'))
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    seg.len() >= BOT_NOTICE_MIN_MIXED_ID_LEN
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && seg.bytes().any(|b| b.is_ascii_alphabetic())
+        && seg.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// Normalizes an action-link URL into a structural host + path pattern, stripping queries/fragments
+/// and collapsing dynamic ID path segments into `{id}`.
+pub fn normalize_link_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let segments: Vec<String> = parsed
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .take(BOT_NOTICE_MAX_PATH_SEGMENTS)
+        .map(|s| {
+            if is_dynamic_segment(s) {
+                "{id}".to_owned()
+            } else {
+                s.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if let Some(host) = parsed.host_str() {
+        let mut base = host.to_ascii_lowercase();
+        if let Some(port) = parsed.port() {
+            base.push(':');
+            base.push_str(&port.to_string());
+        }
+        if segments.is_empty() {
+            Some(base)
+        } else {
+            Some(format!("{base}/{}", segments.join("/")))
+        }
+    } else {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if segments.is_empty() {
+            Some(scheme)
+        } else {
+            Some(format!("{scheme}:{}", segments.join("/")))
+        }
+    }
+}
+
+/// Computes the channel-agnostic structural kind of a bot DM notice. Never inspects body words.
+pub fn bot_notice_kind(
+    sender_account_id: Option<&str>,
+    sender_party_id: Option<&str>,
+    attachments: &Value,
+) -> BotNoticeKind {
+    let sender_id = sender_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| sender_party_id.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+        .to_owned();
+    let card = attachments
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["type"] == "card");
+    let has_card = card.is_some();
+    let norm_str = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let format = card.and_then(|c| norm_str(c.get("format")));
+    let template =
+        card.and_then(|c| norm_str(c.get("template")).or_else(|| norm_str(c.get("tone"))));
+    let link_pattern = action_link(attachments).and_then(|u| normalize_link_pattern(&u));
+    let key = format!(
+        "bot_notice:{}",
+        serde_json::to_string(&(&sender_id, has_card, &format, &template, &link_pattern))
+            .unwrap_or_default()
+    );
+    BotNoticeKind {
+        sender_id,
+        has_card,
+        format,
+        template,
+        link_pattern,
+        key,
+    }
+}
+
+/// Short human-facing display excerpt for a bot notice sample (never used for kind grouping).
+pub fn notice_sample_summary(text: &str, attachments: &Value) -> String {
+    let from_text = flat(text, BOT_NOTICE_SUMMARY_CHARS);
+    if !from_text.is_empty() {
+        return from_text;
+    }
+    if let Some(title) = attachments
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["type"] == "card")
+        .and_then(|c| c.get("title").and_then(Value::as_str))
+    {
+        let from_title = flat(title, BOT_NOTICE_SUMMARY_CHARS);
+        if !from_title.is_empty() {
+            return from_title;
+        }
+    }
+    action_link(attachments)
+        .map(|u| flat(&u, BOT_NOTICE_SUMMARY_CHARS))
+        .unwrap_or_default()
+}
+
 /// What G0 does with a bot's message on your own account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotNotice {
     /// Recorded only.
     Record,
+    /// Structurally identical to an open bot-notice proposal within [`BOT_NOTICE_FOLD_WINDOW_MS`];
+    /// folded onto that card instead of creating another card.
+    Fold {
+        key: String,
+        kind: BotNoticeKind,
+        setting: BotNotices,
+        url: Option<String>,
+        summary: String,
+        decision_id: String,
+        item_id: String,
+    },
+    /// This bot DM exceeded [`BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW`] within
+    /// [`BOT_NOTICE_RATE_WINDOW_MS`]; recorded only with an hourly summary notice.
+    RateLimited {
+        key: String,
+        kind: BotNoticeKind,
+        url: Option<String>,
+        summary: String,
+        count: usize,
+        limit: usize,
+    },
     /// Proposed as an item; `key` is what makes it the same notice (its action link, else its text).
-    Item { key: String },
+    Item {
+        key: String,
+        kind: BotNoticeKind,
+        setting: BotNotices,
+        url: Option<String>,
+        summary: String,
+    },
     /// The same notice was proposed already.
     Seen,
 }
@@ -965,7 +1170,9 @@ fn notice_key(text: &str, attachments: &Value) -> String {
 
 /// G0 for a bot's stored message `message` in `space` on your own account: by its structure (a
 /// private chat with the bot and a card with an action link) under `auto`, any message under `item`,
-/// nothing under `record` ([`BotNotices`]); the same key within [`BOT_NOTICE_DEDUPE_MS`] once.
+/// nothing under `record` ([`BotNotices`]); exact repeats within [`BOT_NOTICE_DEDUPE_MS`] once,
+/// structural repeats folded into an open card within [`BOT_NOTICE_FOLD_WINDOW_MS`], and per-DM
+/// new proposals rate-limited to [`BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW`] per hour.
 pub fn bot_notice(
     r: &mut impl steve_store::Read,
     space: &spaces::SpaceRow,
@@ -996,14 +1203,77 @@ pub fn bot_notice(
         r,
         &space.id,
         message,
-        now - BOT_NOTICE_DEDUPE_MS,
+        now.saturating_sub(BOT_NOTICE_DEDUPE_MS),
+        BOT_NOTICE_DEDUPE_SCAN_LIMIT,
     )?
     .into_iter()
     .any(|(text, attachments)| notice_key(&text, &attachments) == key);
-    Ok(if seen {
-        BotNotice::Seen
-    } else {
-        BotNotice::Item { key }
+    if seen {
+        return Ok(BotNotice::Seen);
+    }
+
+    let kind = bot_notice_kind(
+        source.sender_account_id.as_deref(),
+        source.sender_party_id.as_deref(),
+        &att,
+    );
+    let url = action_link(&att);
+    let summary = notice_sample_summary(&text, &att);
+
+    // Check open proposals in this workspace first: folding into an open card creates no new
+    // proposal and stays allowed even if the hourly new-proposal limit is already reached.
+    let fold_since = now.saturating_sub(BOT_NOTICE_FOLD_WINDOW_MS);
+    if let Some((decision_id, item_id)) =
+        steve_store::decision_repo::recent_templated_proposals(r, &source.ws, "item", 0)?
+            .into_iter()
+            .find_map(|d| {
+                if d.status != DecisionStatus::Open {
+                    return None;
+                }
+                let item_id = d.item_id?;
+                let prompt = d.question_template.as_ref()?.bot_notice_proposal()?;
+                (prompt.space_id == space.id
+                    && prompt.kind_key == kind.key
+                    && prompt.first_at >= fold_since)
+                    .then_some((d.id, item_id))
+            })
+    {
+        return Ok(BotNotice::Fold {
+            key,
+            kind,
+            setting,
+            url,
+            summary,
+            decision_id,
+            item_id,
+        });
+    }
+
+    let window_since = now.saturating_sub(BOT_NOTICE_RATE_WINDOW_MS);
+    let scan_since = now.saturating_sub(BOT_NOTICE_RATE_WINDOW_MS + BOT_NOTICE_FOLD_WINDOW_MS);
+    let count = steve_store::channel_message_repo::transcript::recent_bot_notice_proposal_count(
+        r,
+        &space.id,
+        window_since,
+        scan_since,
+    )?;
+    if count >= BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW {
+        return Ok(BotNotice::RateLimited {
+            key,
+            kind,
+            url,
+            summary,
+            count,
+            limit: BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW,
+        });
+    }
+
+    Ok(BotNotice::Item {
+        key,
+        kind,
+        setting,
+        url,
+        summary,
     })
 }
 
@@ -1358,5 +1628,92 @@ mod tests {
             None,
             "not a reason the model may ask for"
         );
+    }
+
+    #[test]
+    fn link_pattern_normalizes_ids_and_preserves_static_versions() {
+        assert_eq!(
+            normalize_link_pattern(
+                "https://Alerts.Example.COM/v2/incidents/123456/?tab=detail#top"
+            )
+            .as_deref(),
+            Some("alerts.example.com/v2/incidents/{id}")
+        );
+        assert_eq!(
+            normalize_link_pattern(
+                "https://tracker.example.com/tasks/550e8400-e29b-41d4-a716-446655440000/view"
+            )
+            .as_deref(),
+            Some("tracker.example.com/tasks/{id}/view")
+        );
+        assert_eq!(
+            normalize_link_pattern("https://git.example.com/org/repo/commit/90c91a1f7501")
+                .as_deref(),
+            Some("git.example.com/org/repo/commit/{id}")
+        );
+        assert_eq!(
+            normalize_link_pattern("https://jira.example.com/browse/INC-4567").as_deref(),
+            Some("jira.example.com/browse/{id}")
+        );
+        assert_eq!(
+            normalize_link_pattern("https://ci.example.com:8443/runs/run_abc123def456/logs")
+                .as_deref(),
+            Some("ci.example.com:8443/runs/{id}/logs")
+        );
+        assert_eq!(
+            normalize_link_pattern("https://example.com/a/b/c/d/e/f/g/h/i/j").as_deref(),
+            Some("example.com/a/b/c/d/e/f/g/h")
+        );
+        assert_eq!(normalize_link_pattern("not a url"), None);
+    }
+
+    #[test]
+    fn bot_notice_kind_uses_structure_never_prose_words() {
+        let mk = |tmpl: Option<&str>, url: &str| {
+            let mut card = json!({
+                "type": "card",
+                "format": "schema",
+                "blocks": [
+                    {"t": "buttons", "items": [{"text": "Open", "callback": false, "url": url}]}
+                ]
+            });
+            if let Some(t) = tmpl {
+                card["template"] = json!(t);
+            }
+            json!([card])
+        };
+
+        let k1 = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("Blue"), "https://ci.example.com/jobs/101?ref=main"),
+        );
+        let k2 = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("blue"), "https://ci.example.com/jobs/999?ref=other"),
+        );
+        assert_eq!(k1.key, k2.key);
+
+        let diff_template = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("red"), "https://ci.example.com/jobs/999"),
+        );
+        assert_ne!(k1.key, diff_template.key);
+
+        let diff_path = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("blue"), "https://ci.example.com/deploys/999"),
+        );
+        assert_ne!(k1.key, diff_path.key);
+
+        let diff_sender = bot_notice_kind(
+            Some("acc_bot_2"),
+            None,
+            &mk(Some("blue"), "https://ci.example.com/jobs/999"),
+        );
+        assert_ne!(k1.key, diff_sender.key);
     }
 }

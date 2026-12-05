@@ -572,6 +572,150 @@ pub enum DecisionPrompt {
     /// Deterministic Hub health watch alert (`subject_type = "health_alert"`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     HealthAlert(Box<crate::health_watch::HealthAlertPrompt>),
+    /// Bot DM notice proposal (single or folded structural repeat).
+    /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
+    BotNoticeProposal(Box<BotNoticeProposalPrompt>),
+}
+
+/// Rolling folding window (24 hours) for repeated structural bot DM notice proposals.
+pub const BOT_NOTICE_FOLD_WINDOW_MS: i64 = 24 * 3_600_000;
+
+/// Maximum number of recent bot notice samples retained directly on a folded proposal card.
+pub const BOT_NOTICE_RECENT_MAX: usize = 5;
+
+/// One recent structural bot DM notice folded into a [`BotNoticeProposalPrompt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BotNoticeSample {
+    pub message_id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub url: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub at: i64,
+}
+
+/// Structured machine-authored payload for `DecisionPrompt::BotNoticeProposal`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BotNoticeProposalPrompt {
+    pub space_id: String,
+    pub space_name: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub kind_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub link_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub template: Option<String>,
+    pub bot_notices: String,
+    pub total_count: u32,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub first_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub last_at: i64,
+    #[serde(default)]
+    pub recent: Vec<BotNoticeSample>,
+}
+
+impl BotNoticeProposalPrompt {
+    /// Decision options rendered on this bot DM proposal card.
+    pub fn decision_options(&self) -> Vec<String> {
+        if self.bot_notices == "auto" {
+            vec![
+                "yes".into(),
+                "no".into(),
+                "set_record".into(),
+                "set_item".into(),
+            ]
+        } else {
+            vec!["yes".into(), "no".into(), "set_record".into()]
+        }
+    }
+
+    /// Merges an incoming same-kind bot DM notice into `self`, keeping `recent` newest-first up to
+    /// `max_recent` and remaining idempotent if every incoming sample `message_id` is already
+    /// present in `self.recent`.
+    pub fn merge_incoming(&self, incoming: &Self, max_recent: usize) -> Self {
+        let mut out = self.clone();
+        out.space_name = incoming.space_name.clone();
+        if !incoming.sender_name.is_empty() {
+            out.sender_name = incoming.sender_name.clone();
+        }
+        out.bot_notices = incoming.bot_notices.clone();
+        if out.link_pattern.is_none() {
+            out.link_pattern = incoming.link_pattern.clone();
+        }
+        if out.template.is_none() {
+            out.template = incoming.template.clone();
+        }
+        if !incoming.recent.is_empty() {
+            let new_samples: Vec<BotNoticeSample> = incoming
+                .recent
+                .iter()
+                .filter(|s| !self.recent.iter().any(|e| e.message_id == s.message_id))
+                .cloned()
+                .collect();
+            if new_samples.is_empty() {
+                return out;
+            }
+            let delta = if new_samples.len() == incoming.recent.len() {
+                incoming.total_count.max(new_samples.len() as u32)
+            } else {
+                new_samples.len() as u32
+            };
+            out.total_count = self.total_count.saturating_add(delta);
+            let mut combined = new_samples;
+            combined.extend(self.recent.iter().cloned());
+            combined.sort_by(|a, b| b.at.cmp(&a.at));
+            combined.truncate(max_recent.max(1));
+            out.recent = combined;
+        } else {
+            out.total_count = self.total_count.saturating_add(incoming.total_count.max(1));
+        }
+        out.first_at = self.first_at.min(incoming.first_at);
+        out.last_at = self.last_at.max(incoming.last_at);
+        out
+    }
+
+    /// Deterministic human- and agent-readable summary derived strictly from structured fields.
+    pub fn render_draft(&self) -> String {
+        let who = if !self.space_name.is_empty() {
+            self.space_name.as_str()
+        } else if !self.sender_name.is_empty() {
+            self.sender_name.as_str()
+        } else {
+            self.space_id.as_str()
+        };
+        let mut out = if self.total_count <= 1 {
+            format!("来自 {who} 的机器人通知")
+        } else {
+            format!("来自 {who} 的同类机器人通知（共 {} 条）", self.total_count)
+        };
+        if let Some(ref pat) = self.link_pattern {
+            out.push_str(&format!("\n链接模式：{pat}"));
+        }
+        for sample in &self.recent {
+            let line = sample.summary.trim();
+            match (&sample.url, line.is_empty()) {
+                (Some(url), false) => out.push_str(&format!("\n- {line} ({url})")),
+                (Some(url), true) => out.push_str(&format!("\n- {url}")),
+                (None, false) => out.push_str(&format!("\n- {line}")),
+                (None, true) => {}
+            }
+        }
+        if (self.total_count as usize) > self.recent.len() {
+            out.push_str(&format!(
+                "\n\n仅展示最近 {} 条，共 {} 条。",
+                self.recent.len(),
+                self.total_count
+            ));
+        }
+        out
+    }
 }
 
 /// Structured deduplication identity for a CI failure proposal:
@@ -594,6 +738,14 @@ impl CiFailureIdentity {
 }
 
 impl DecisionPrompt {
+    /// Returns the inner payload when this prompt is a [`DecisionPrompt::BotNoticeProposal`].
+    pub fn bot_notice_proposal(&self) -> Option<&BotNoticeProposalPrompt> {
+        match self {
+            Self::BotNoticeProposal(p) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Canonical structured deduplication identity `(repo, head_sha, sorted failed job names)`
     /// for a [`DecisionPrompt::CiFailureProposal`].
     ///

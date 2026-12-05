@@ -3004,3 +3004,284 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_and_distinguish_chan
         "different failed job sets on the same head_sha must leave 2 distinct open cards"
     );
 }
+
+#[test]
+fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setting() {
+    use steve_store::account_rows::{Account, NewAccount};
+    use steve_store::channel_spaces::{preferences, registration, rows};
+    use steve_store::{ConnRow, HealthState, NewParty};
+    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
+
+    let k = Kit::new();
+    let store = k.db().store();
+    let (space_1, space_2) = store
+        .write(|w| {
+            steve_store::UserRows(w).insert("me", WS, "sub_me", "Owner", "owner", 1)?;
+            steve_store::UserRows(w).insert("member", WS, "sub_member", "Member", "member", 2)?;
+            w.members().add(WS, "me", "owner", 1)?;
+            w.members().add(WS, "member", "member", 2)?;
+            let own_org = match w.contacts().own_org(WS)? {
+                Some(org) => org,
+                None => {
+                    let mut row = NewParty::new("org", "Self", "me");
+                    row.org_kind = Some("self".into());
+                    w.contacts().insert(WS, &row)?
+                }
+            };
+            let acct: Account = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "fake".into(),
+                    family: "slack_user".into(),
+                    party_id: own_org.id,
+                    kind: "personal".into(),
+                    handle: "owner_handle".into(),
+                    handle_display: "owner_handle".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let conn_id = steve_store::uid("con");
+            steve_store::Connections(w).insert(&ConnRow {
+                id: conn_id.clone(),
+                workspace_id: WS.into(),
+                account_id: acct.id,
+                adapter: "fake".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: "me".into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            for (ext, name) in [("dm_bot_1", "Bot One"), ("dm_bot_2", "Bot Two")] {
+                registration::create(
+                    w,
+                    &registration::Space {
+                        ws: WS,
+                        system: "fake",
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: ext,
+                        name,
+                        member_count: 2,
+                        bot_count: Some(1),
+                        membership_verified_conn: Some(&conn_id),
+                        has_external: false,
+                        disclosure: "private",
+                        muted: false,
+                        platform: Some("example"),
+                        now: 1,
+                    },
+                )?;
+            }
+            let s1 = rows::by_chat(w, WS, "dm_bot_1")?.pop().unwrap().id;
+            let s2 = rows::by_chat(w, WS, "dm_bot_2")?.pop().unwrap().id;
+            Ok::<_, steve_store::StoreError>((s1, s2))
+        })
+        .unwrap();
+
+    let base = now();
+    let mk_prompt = |space_id: &str, space_name: &str, mid: &str, at: i64| {
+        DecisionPrompt::BotNoticeProposal(Box::new(BotNoticeProposalPrompt {
+            space_id: space_id.into(),
+            space_name: space_name.into(),
+            sender_id: "bot_1".into(),
+            sender_name: space_name.into(),
+            kind_key: "bot_notice:[\"bot_1\",true,\"schema\",null,\"example.com/alerts/{id}\"]"
+                .into(),
+            link_pattern: Some("example.com/alerts/{id}".into()),
+            template: None,
+            bot_notices: "auto".into(),
+            total_count: 1,
+            first_at: at,
+            last_at: at,
+            recent: vec![BotNoticeSample {
+                message_id: mid.into(),
+                summary: format!("Alert {mid}"),
+                url: Some(format!("https://example.com/alerts/{mid}")),
+                at,
+            }],
+        }))
+    };
+
+    // 1. Two structurally identical BotNoticeProposal items fold into ONE open item/decision.
+    let item_1 = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "single goal 1".into(),
+            title: "Bot One notice".into(),
+            bot: Some("steve".into()),
+            source: Some(("Bot One".into(), "chan".into())),
+            propose: true,
+            proposal_prompt: Some(mk_prompt(&space_1, "Bot One", "101", base)),
+            ..Default::default()
+        })
+        .unwrap();
+    let item_1_fold = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "raw single goal 2 should not overwrite merged goal".into(),
+            title: "Bot One notice".into(),
+            bot: Some("steve".into()),
+            source: Some(("Bot One".into(), "chan".into())),
+            propose: true,
+            proposal_prompt: Some(mk_prompt(&space_1, "Bot One", "102", base + 5_000)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(item_1_fold.id, item_1.id);
+    let open = k.db().decisions_open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    let dec_1 = &open[0];
+    assert_eq!(dec_1.options, vec!["yes", "no", "set_record", "set_item"]);
+    let folded_prompt = dec_1
+        .question_template
+        .as_ref()
+        .and_then(DecisionPrompt::bot_notice_proposal)
+        .unwrap();
+    assert_eq!(folded_prompt.total_count, 2);
+    let latest_goal = k.db().goal(&item_1.id).unwrap();
+    assert!(latest_goal.contains("共 2 条"), "{latest_goal}");
+    assert!(!latest_goal.contains("should not overwrite"));
+
+    // 2. Non-owner attempting `set_record` fails closed (403) and leaves `bot_notices` untouched.
+    let owner = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let member = steve_modules::Caller {
+        ws: WS.into(),
+        me: "member".into(),
+    };
+    let err = k
+        .core
+        .decision_command(
+            &member,
+            &dec_1.id,
+            Some(dec_1.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_record".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::CoreError::Status(403, _)), "{err:?}");
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_1))
+            .unwrap(),
+        None
+    );
+
+    // 3. `set_record` on an ordinary non-bot-notice proposal fails with 400 Invalid choice.
+    let plain_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "plain propose".into(),
+            title: "Plain".into(),
+            bot: Some("steve".into()),
+            propose: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let plain_dec = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item_id.as_deref() == Some(plain_item.id.as_str()))
+        .unwrap();
+    assert!(
+        k.core
+            .decision_command(
+                &owner,
+                &plain_dec.id,
+                Some(plain_dec.revision),
+                crate::DecisionCommand::Resolve {
+                    choice: "set_record".into(),
+                    text: String::new(),
+                },
+            )
+            .is_err()
+    );
+
+    // 4. Owner choosing `set_record` cancels item_1 and sets `space_prefs.bot_notices = "record"`.
+    k.core
+        .decision_command(
+            &owner,
+            &dec_1.id,
+            Some(dec_1.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_record".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let item_1_after = k.db().item(&item_1.id).unwrap().unwrap();
+    assert_eq!(item_1_after.phase, steve_types::ItemPhase::Closed);
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_1))
+            .unwrap()
+            .as_deref(),
+        Some("record")
+    );
+
+    // 5. On space_2, owner choosing `set_item` starts item_2 and sets `bot_notices = "item"`.
+    let item_2 = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "space 2 bot notice".into(),
+            title: "Bot Two notice".into(),
+            bot: Some("steve".into()),
+            source: Some(("Bot Two".into(), "chan".into())),
+            propose: true,
+            proposal_prompt: Some(mk_prompt(&space_2, "Bot Two", "201", base + 10_000)),
+            ..Default::default()
+        })
+        .unwrap();
+    let dec_2 = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item_id.as_deref() == Some(item_2.id.as_str()))
+        .unwrap();
+    k.core
+        .decision_command(
+            &owner,
+            &dec_2.id,
+            Some(dec_2.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_item".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_2))
+            .unwrap()
+            .as_deref(),
+        Some("item")
+    );
+    assert!(
+        !k.db().sessions_of_item(&item_2.id).unwrap().is_empty(),
+        "set_item must start the proposed item"
+    );
+}

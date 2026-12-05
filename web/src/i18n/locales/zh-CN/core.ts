@@ -90,6 +90,8 @@ export default {
     confirmNo: "不对",
     proposeYes: "开始",
     proposeNo: "不需要",
+    botNoticeSetRecord: "已将这个私聊设为只记录",
+    botNoticeSetItem: "开始，并设为总是提成事项",
     handled: "已处理",
     allow: "允许",
     deny: "拒绝",

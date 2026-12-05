@@ -16,8 +16,9 @@ use steve_store::testkit::channels::seed::people::Bot;
 use serde_json::{Value, json};
 use steve_channels::compose::{Composer, H_SAFETY, H_TASK};
 use steve_channels::decide::{
-    self, BY_EXPIRY, BY_NEWER, LABEL_BOT_ITEM, LABEL_BOT_SEEN, LABEL_NO_CONTENT, LABEL_NUDGE,
-    NUDGED, Reason, STARRED,
+    self, BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW, BY_EXPIRY, BY_NEWER, LABEL_BOT_FOLDED,
+    LABEL_BOT_ITEM, LABEL_BOT_RATE_LIMITED, LABEL_BOT_SEEN, LABEL_NO_CONTENT, LABEL_NUDGE, NUDGED,
+    Reason, STARRED,
 };
 use steve_channels::disclosure::{CHECK_HEAD, Disclosure};
 use steve_channels::fake::channel::FakeChannel;
@@ -1000,4 +1001,234 @@ async fn a_draft_keeps_what_the_composer_said_about_it() {
     assert_eq!(composed["needs_commitment"], true);
     let (_, q, ..) = card(&h, &r.decision_id.unwrap());
     assert!(q.ends_with(COMMITS), "{q}");
+}
+
+fn bot_card_msg(
+    h: &H,
+    id: &str,
+    text: &str,
+    template: Option<&str>,
+    link: Option<&str>,
+) -> InboundMessage {
+    let mut m = bot_msg(h, id, text, link);
+    if let Some(t) = template {
+        m.attachments[0]["template"] = json!(t);
+    }
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_notices_with_same_structure_fold_into_one_open_proposal_card() {
+    let h = setup().await;
+    let first = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f1",
+            "Server CPU spike on host-alpha",
+            Some("blue"),
+            Some("https://ops.example.com/alerts/1"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(first.label, LABEL_BOT_ITEM);
+    let item_id = first.item_id.clone().expect("item created");
+
+    for idx in 2..=7 {
+        h.env.clock.advance(10_000);
+        let r = push(
+            &h,
+            bot_card_msg(
+                &h,
+                &format!("f{idx}"),
+                &format!("Completely unrelated wording sample #{idx}"),
+                Some("blue"),
+                Some(&format!("https://ops.example.com/alerts/{idx}")),
+            ),
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(r.label, LABEL_BOT_FOLDED);
+        assert_eq!(r.item_id.as_deref(), Some(item_id.as_str()));
+    }
+    assert_eq!(h.core.created().len(), 1, "all 7 must fold into 1 item");
+
+    // Exact repeat link still returns Seen without incrementing total_count.
+    h.env.clock.advance(10_000);
+    let repeat = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f7_repeat",
+            "Repeated alert 7",
+            Some("blue"),
+            Some("https://ops.example.com/alerts/7"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(repeat.label, LABEL_BOT_SEEN);
+
+    let open = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::recent_templated_proposals(r, WS, "item", 0))
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    let prompt = open[0]
+        .question_template
+        .as_ref()
+        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+        .expect("BotNoticeProposal prompt");
+    assert_eq!(prompt.total_count, 7);
+    assert_eq!(prompt.recent.len(), steve_types::BOT_NOTICE_RECENT_MAX);
+    assert_eq!(
+        prompt
+            .recent
+            .iter()
+            .filter_map(|s| s.url.as_deref())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://ops.example.com/alerts/7",
+            "https://ops.example.com/alerts/6",
+            "https://ops.example.com/alerts/5",
+            "https://ops.example.com/alerts/4",
+            "https://ops.example.com/alerts/3",
+        ]
+    );
+    assert_eq!(open[0].options, vec!["yes", "no", "set_record", "set_item"]);
+
+    // Different structural kind (template or path) opens a distinct second proposal.
+    h.env.clock.advance(10_000);
+    let diff = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f_diff",
+            "Payment gateway outage",
+            Some("red"),
+            Some("https://ops.example.com/alerts/8"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(diff.label, LABEL_BOT_ITEM);
+    assert_ne!(diff.item_id.as_deref(), Some(item_id.as_str()));
+    assert_eq!(h.core.created().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_dm_notices_rate_limit_to_five_new_proposals_per_hour_and_summarize() {
+    let h = setup().await;
+    for idx in 1..=BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW {
+        h.env.clock.advance(10_000);
+        let r = push(
+            &h,
+            bot_card_msg(
+                &h,
+                &format!("rl_ok_{idx}"),
+                &format!("Category {idx} alert"),
+                Some("blue"),
+                Some(&format!("https://ops.example.com/cat{idx}/1")),
+            ),
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(r.label, LABEL_BOT_ITEM);
+    }
+    assert_eq!(h.core.created().len(), BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW);
+
+    // 6th and 7th distinct kinds inside the same hour hit the rolling limit and record only.
+    for extra in 6..=7 {
+        h.env.clock.advance(10_000);
+        let ext_id = format!("rl_lim_{extra}");
+        let pushed = push(
+            &h,
+            bot_card_msg(
+                &h,
+                &ext_id,
+                &format!("Rate-limited notice {extra}"),
+                Some("blue"),
+                Some(&format!("https://ops.example.com/cat{extra}/1")),
+            ),
+        )
+        .await;
+        let mid = pushed.message_id.clone();
+        let r = pushed.response.unwrap();
+        assert_eq!(r.label, LABEL_BOT_RATE_LIMITED);
+        assert!(r.item_id.is_none());
+        let src = h
+            .env
+            .store()
+            .read(|rd| steve_store::channel_message_repo::media::get(rd, &mid))
+            .unwrap()
+            .unwrap();
+        assert_eq!(src.status, "received");
+    }
+    assert_eq!(h.core.created().len(), BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW);
+
+    // Strictly one open deduplicated workspace notice summarizing the 2 suppressed notices.
+    let notices = h
+        .env
+        .store()
+        .read(|r| steve_store::thread::list_notices(r, WS, 20))
+        .unwrap();
+    let open_rate_notices: Vec<_> = notices
+        .iter()
+        .filter(|n| {
+            n.code.as_deref() == Some("hub.notice.bot_notice_rate_limited") && n.closed_at.is_none()
+        })
+        .collect();
+    assert_eq!(open_rate_notices.len(), 1, "{notices:?}");
+    let params = open_rate_notices[0].params.as_ref().unwrap();
+    assert_eq!(params["suppressed"], 2);
+    assert_eq!(params["limit"], BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW);
+
+    // Matching an already-open card STILL folds even while new proposals are rate-limited.
+    h.env.clock.advance(10_000);
+    let fold_while_limited = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "rl_fold_cat1",
+            "Follow-up for cat1",
+            Some("blue"),
+            Some("https://ops.example.com/cat1/2"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(fold_while_limited.label, LABEL_BOT_FOLDED);
+    assert_eq!(h.core.created().len(), BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW);
+
+    // Advancing past 1h from the initial 5 items clears the 1h bucket even though `cat1` folded
+    // just moments earlier (verifying `MIN(created)` rate-limit counting).
+    h.env
+        .clock
+        .advance(decide::BOT_NOTICE_RATE_WINDOW_MS + 60_000);
+    let after_window = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "rl_after_window",
+            "New notice after window",
+            Some("blue"),
+            Some("https://ops.example.com/cat8/1"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(after_window.label, LABEL_BOT_ITEM);
+    assert_eq!(
+        h.core.created().len(),
+        BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW + 1
+    );
 }

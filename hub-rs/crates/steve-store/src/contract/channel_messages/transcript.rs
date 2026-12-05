@@ -1,6 +1,6 @@
 //! Message text from a channel space for reply and intent context.
 
-use sea_query::{Expr, ExprTrait, Order, Query, SelectStatement};
+use sea_query::{Expr, ExprTrait, Func, Order, Query, SelectStatement};
 
 use crate::contract::Row;
 use crate::{Read, Result};
@@ -10,6 +10,7 @@ pub fn bot_notice_samples(
     space: &str,
     message: &str,
     since: i64,
+    limit: u64,
 ) -> Result<Vec<(String, serde_json::Value)>> {
     r.all(
         Query::select()
@@ -21,7 +22,7 @@ pub fn bot_notice_samples(
             .and_where(Expr::col("id").ne(message))
             .and_where(Expr::col("created").gte(since))
             .order_by("created", Order::Desc)
-            .limit(50),
+            .limit(limit),
         |row| {
             let text: Option<String> = row.get(0)?;
             let attachments: Option<String> = row.get(1)?;
@@ -33,6 +34,34 @@ pub fn bot_notice_samples(
             ))
         },
     )
+}
+
+/// Counts distinct work items initiated by inbound notices in `space` whose earliest linked
+/// inbound message arrived at or after `window_since`. Scanning back to `scan_since`
+/// (`<= window_since`) prevents an older folded proposal card whose latest folded notice arrived
+/// recently from counting as newly opened inside the rolling window.
+pub fn recent_bot_notice_proposal_count(
+    r: &mut impl Read,
+    space: &str,
+    window_since: i64,
+    scan_since: i64,
+) -> Result<usize> {
+    let effective_scan = std::cmp::min(scan_since, window_since);
+    let first_timestamps: Vec<i64> = r.all(
+        Query::select()
+            .expr(Func::min(Expr::col("created")))
+            .from("chan_messages")
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("direction").eq("in"))
+            .and_where(Expr::col("work_item_id").is_not_null())
+            .and_where(Expr::col("created").gte(effective_scan))
+            .group_by_col("work_item_id"),
+        |row| row.get(0),
+    )?;
+    Ok(first_timestamps
+        .into_iter()
+        .filter(|&first| first >= window_since)
+        .count())
 }
 
 pub fn bot_share(r: &mut impl Read, space: &str, sample_size: u64) -> Result<(i64, i64)> {

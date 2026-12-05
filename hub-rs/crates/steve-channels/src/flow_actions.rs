@@ -133,6 +133,8 @@ pub(crate) fn plan_in(
         muted: set.muted,
         trigger: None,
         burst_message_ids: Vec::new(),
+        proposal_prompt: None,
+        proposal_draft: None,
     })
 }
 

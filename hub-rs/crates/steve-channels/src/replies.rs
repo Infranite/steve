@@ -844,8 +844,14 @@ fn prepare_item_request(
         let context = messages::context_before(r, &space.id, &plan.message_id, ITEM_CONTEXT)?;
         let from_owner = sender_is_owner(r, &ws, plan.sender_party_id.as_deref())?;
         let goal = item_goal(&plan.text, &context, from_owner);
-        let proposal_draft =
-            (mode == ItemMode::Propose).then(|| item_goal_display(&plan.text, &context));
+        let proposal_draft = (mode == ItemMode::Propose).then(|| {
+            plan.proposal_draft
+                .clone()
+                .unwrap_or_else(|| item_goal_display(&plan.text, &context))
+        });
+        let proposal_prompt = (mode == ItemMode::Propose)
+            .then(|| plan.proposal_prompt.clone())
+            .flatten();
         let space_name = spaces::display_title(r, &space)?;
         let title = {
             let flat = plan.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -866,7 +872,7 @@ fn prepare_item_request(
             tag_ids: compose::str_list(&d["tags"]),
             source: (space_name, LINK_SOURCE.into()),
             propose: mode == ItemMode::Propose,
-            proposal_prompt: None,
+            proposal_prompt,
             proposal_draft,
             accept_auto: false,
             run_id: String::new(),

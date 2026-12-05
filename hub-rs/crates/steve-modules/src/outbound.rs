@@ -181,6 +181,16 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 }
             }
         }
+        DecisionPrompt::BotNoticeProposal(notice) => {
+            clean(&mut notice.space_name);
+            clean(&mut notice.sender_name);
+            clean_opt(&mut notice.link_pattern);
+            clean_opt(&mut notice.template);
+            for sample in &mut notice.recent {
+                clean(&mut sample.summary);
+                clean_opt(&mut sample.url);
+            }
+        }
         _ => {}
     }
 }

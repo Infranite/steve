@@ -310,6 +310,42 @@ pub(crate) fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()>
     Ok(())
 }
 
+fn apply_bot_notices_pref_in(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    space_id: &str,
+    mode: &str,
+    actor: &str,
+    decision_id: &str,
+    now: i64,
+) -> Result<()> {
+    steve_store::channel_spaces::preferences::set(
+        w,
+        ws,
+        space_id,
+        steve_store::channel_spaces::preferences::Preference::BotNotices(mode),
+        now,
+    )?;
+    steve_store::audit_repo::record(
+        w,
+        ws,
+        actor,
+        "space.patch",
+        space_id,
+        &json!({
+            "fields": ["bot_notices"],
+            "source": "decision",
+            "decision_id": decision_id,
+            "bot_notices": mode,
+        }),
+    )?;
+    w.emit(steve_types::ChannelsEvent::Space {
+        id: space_id.into(),
+        ws: ws.into(),
+    });
+    Ok(())
+}
+
 impl Core {
     /* ── seed: the personal workspace and the main bot; beside Steve's own source, its project and developer bot ── */
     /// Every boot: workspace `default` and the bot `steve`. Where `STEVE_REPO` is a git repo (a maintainer's
@@ -2164,6 +2200,70 @@ impl Tx<'_> {
             let mut proposal_draft =
                 strip_untrusted_fences(n.proposal_draft.as_deref().unwrap_or(&n.goal));
             if n.propose
+                && let Some(incoming_notice) = n
+                    .proposal_prompt
+                    .as_ref()
+                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+            {
+                let fold_since = incoming_notice
+                    .last_at
+                    .saturating_sub(steve_types::BOT_NOTICE_FOLD_WINDOW_MS);
+                let existing = steve_store::decision_repo::recent_templated_proposals(
+                    w,
+                    ws,
+                    "item",
+                    0,
+                )?;
+                if let Some(open) = existing.iter().find(|d| {
+                    d.status == steve_types::DecisionStatus::Open
+                        && d.item_id.is_some()
+                        && d.question_template
+                            .as_ref()
+                            .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                            .is_some_and(|p| {
+                                p.space_id == incoming_notice.space_id
+                                    && p.kind_key == incoming_notice.kind_key
+                                    && p.first_at >= fold_since
+                            })
+                }) && let Some(item_id) = open.item_id.clone()
+                    && let Some(prev) = open
+                        .question_template
+                        .as_ref()
+                        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                {
+                    let merged = prev
+                        .merge_incoming(incoming_notice, steve_types::BOT_NOTICE_RECENT_MAX);
+                    let mut merged_prompt =
+                        steve_types::DecisionPrompt::BotNoticeProposal(Box::new(merged));
+                    steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
+                    if let Some(clean_merged) = merged_prompt.bot_notice_proposal() {
+                        let merged_draft = clean_merged.render_draft();
+                        let options = clean_merged.decision_options();
+                        let updated = steve_store::DecisionRows(w).update_template_and_draft(
+                            &open.id,
+                            &merged_prompt,
+                            &merged_draft,
+                            &options,
+                        )?;
+                        if updated {
+                            steve_store::item_repo::append_goal_in(
+                                w,
+                                ws,
+                                &item_id,
+                                &merged_draft,
+                                incoming_notice.last_at,
+                            )?;
+                            metrics::counter!(
+                                "steve_bot_notice_total",
+                                "outcome" => "folded"
+                            )
+                            .increment(1);
+                            return Ok(CreateItemTxOutcome::MergedOpen(item_id));
+                        }
+                    }
+                }
+            }
+            if n.propose
                 && let Some(incoming_prompt) = n.proposal_prompt.as_ref()
                 && let Some(identity) = incoming_prompt.ci_failure_identity()
             {
@@ -2510,6 +2610,22 @@ impl Tx<'_> {
                 if let Some(p) = proposal_prompt.as_mut() {
                     steve_modules::outbound::strip_decision_prompt_fences(p);
                 }
+                let is_bot_notice_proposal = proposal_prompt
+                    .as_ref()
+                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                    .is_some();
+                let options = proposal_prompt
+                    .as_ref()
+                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                    .map(steve_types::BotNoticeProposalPrompt::decision_options)
+                    .unwrap_or_else(|| vec!["yes".into(), "no".into()]);
+                if is_bot_notice_proposal
+                    && let Some(clean) = proposal_prompt
+                        .as_ref()
+                        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                {
+                    proposal_draft = clean.render_draft();
+                }
                 steve_store::DecisionRows(w).open(&NewDecision {
                     workspace_id: ws.into(),
                     kind: "propose".into(),
@@ -2523,7 +2639,7 @@ impl Tx<'_> {
                     },
                     question_template: proposal_prompt,
                     draft: Some(proposal_draft),
-                    options: Some(vec!["yes".into(), "no".into()]),
+                    options: Some(options),
                     requested_by: "steve".into(),
                     source: Some(steve_store::DecisionSource::Revision {
                         revision: format!("create:{}", item.cycle),
@@ -2534,6 +2650,13 @@ impl Tx<'_> {
                     metrics::counter!(
                         "steve_github_ci_dedupe_total",
                         "subject" => "item",
+                        "outcome" => "created"
+                    )
+                    .increment(1);
+                }
+                if is_bot_notice_proposal {
+                    metrics::counter!(
+                        "steve_bot_notice_total",
                         "outcome" => "created"
                     )
                     .increment(1);
@@ -2550,7 +2673,12 @@ impl Tx<'_> {
         })?;
         let (item, bot, project, blocked, dispatching, deferred_by_setting) = match outcome {
             CreateItemTxOutcome::MergedOpen(existing_item_id) => {
-                if db.goal(&existing_item_id).ok().as_deref() != Some(n.goal.as_str()) {
+                if n.proposal_prompt
+                    .as_ref()
+                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                    .is_none()
+                    && db.goal(&existing_item_id).ok().as_deref() != Some(n.goal.as_str())
+                {
                     let _ = db.add_goal(&existing_item_id, &n.goal);
                 }
                 return Ok(CreatedItemMeta {
@@ -6000,17 +6128,68 @@ impl Tx<'_> {
             ("propose", _) => {
                 let i = iid()?;
                 let before = self.item(&i)?;
-                if choice == "yes" {
-                    let (flush_sid, deferred_prompt) = store.write::<_, CoreError>(|w| {
-                        settle_answer(
-                            w,
-                            &d,
-                            &cx,
-                            json!({"choice": choice}),
-                            DecisionChange::Resolve,
-                            None,
+                let bot_notice_action = match choice {
+                    "set_record" => Some("record"),
+                    "set_item" => Some("item"),
+                    _ => None,
+                };
+                let bot_notice_space = if let Some(target_mode) = bot_notice_action {
+                    let Some(prompt) = d
+                        .question_template
+                        .as_ref()
+                        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                    else {
+                        return Err(steve_modules::ApiError::invalid("choice").into());
+                    };
+                    let (is_owner, in_ws) = store.read(|r| -> Result<(bool, bool)> {
+                        let owner = steve_store::approval::owner(r, &d.workspace_id, actor)?;
+                        let space = steve_store::channel_spaces::rows::get_in_workspace(
+                            r,
+                            &d.workspace_id,
+                            &prompt.space_id,
                         )?;
-                        self.answer_line(&i, actor, "同意开始", None)?;
+                        Ok((owner, space.is_some()))
+                    })?;
+                    if !is_owner {
+                        return Err(CoreError::Status(
+                            403,
+                            "only the workspace owner can change bot notice settings".into(),
+                        ));
+                    }
+                    if !in_ws {
+                        return Err(steve_modules::ApiError::not_found("空间").into());
+                    }
+                    Some((prompt.space_id.clone(), target_mode))
+                } else {
+                    None
+                };
+                if choice == "yes" || choice == "set_item" {
+                    let (flush_sid, deferred_prompt) = store.write::<_, CoreError>(|w| {
+                        let result = if let Some((ref space_id, mode)) = bot_notice_space {
+                            apply_bot_notices_pref_in(
+                                w,
+                                &d.workspace_id,
+                                space_id,
+                                mode,
+                                actor,
+                                id,
+                                crate::util::now(),
+                            )?;
+                            json!({
+                                "choice": choice,
+                                "space_id": space_id,
+                                "bot_notices": mode,
+                            })
+                        } else {
+                            json!({"choice": choice})
+                        };
+                        settle_answer(w, &d, &cx, result, DecisionChange::Resolve, None)?;
+                        let line = if choice == "set_item" {
+                            "同意开始，并将这个私聊设为总是提成事项"
+                        } else {
+                            "同意开始"
+                        };
+                        self.answer_line(&i, actor, line, None)?;
                         let deferred = Self::take_deferred_wf_wakeup_in(w, &i, before.cycle)?;
                         if let Some(a) = self.active_session(&i)? {
                             let mut prompt = "用户同意了，开始做。".to_owned();
@@ -6024,6 +6203,10 @@ impl Tx<'_> {
                             Ok((None, deferred.map(|d| d.prompt)))
                         }
                     })?;
+                    if choice == "set_item" {
+                        metrics::counter!("steve_bot_notice_total", "outcome" => "switched_item")
+                            .increment(1);
+                    }
                     match flush_sid {
                         Some(sid) => {
                             let _ = self.rt().flush(&sid, None);
@@ -6157,26 +6340,54 @@ impl Tx<'_> {
                     }
                 } else {
                     let db = self.db().clone();
+                    let cancel_reason = if choice == "set_record" {
+                        "已将这个私聊设为只记录"
+                    } else {
+                        "你认为不需要"
+                    };
+                    let answer_text = if choice == "set_record" {
+                        "已将这个私聊设为只记录"
+                    } else {
+                        "不需要"
+                    };
                     let cancels = self.stage_cycle_stop_in(
                         &i,
                         crate::cycle::CloseKind::Cancel,
                         actor,
-                        "你认为不需要",
+                        cancel_reason,
                         None,
                         |w, _| {
-                            settle_answer(
-                                w,
-                                &d,
-                                &cx,
-                                json!({"choice": choice}),
-                                DecisionChange::Resolve,
-                                None,
-                            )?;
-                            write_answer_line(&db, &i, actor, "不需要", None)
+                            let result = if let Some((ref space_id, mode)) = bot_notice_space {
+                                apply_bot_notices_pref_in(
+                                    w,
+                                    &d.workspace_id,
+                                    space_id,
+                                    mode,
+                                    actor,
+                                    id,
+                                    crate::util::now(),
+                                )?;
+                                json!({
+                                    "choice": choice,
+                                    "space_id": space_id,
+                                    "bot_notices": mode,
+                                })
+                            } else {
+                                json!({"choice": choice})
+                            };
+                            settle_answer(w, &d, &cx, result, DecisionChange::Resolve, None)?;
+                            write_answer_line(&db, &i, actor, answer_text, None)
                         },
                     )?;
                     self.st.cancels.extend(cancels);
                     self.evaluate_cycle_close(&i)?;
+                    if choice == "set_record" {
+                        metrics::counter!(
+                            "steve_bot_notice_total",
+                            "outcome" => "switched_record"
+                        )
+                        .increment(1);
+                    }
                 }
                 return reget(self);
             }
