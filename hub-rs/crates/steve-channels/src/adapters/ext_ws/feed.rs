@@ -16,7 +16,7 @@ use serde_json::Value;
 use steve_channel_api::{AuthState, ChannelHello, WritePolicy};
 use steve_flow::AdapterError;
 use steve_modules::ApiError;
-use steve_modules::accounts::connections::{Health, ProviderError};
+use steve_modules::accounts::connections::{Health, LiveHealthOutcome, ProviderError};
 use steve_runtime::policy::{Backoff, Jitter};
 use tokio::time::Instant;
 
@@ -109,14 +109,27 @@ impl ConnectionHook for ExtWsHook {
                 }
                 End::Fatal(e) => {
                     tracing::warn!(conn, "ext_ws: cannot use channel.v2 service: {e}");
-                    run.cx.report(Health::Failed(e.to_string())).await;
+                    if run
+                        .cx
+                        .report_while_live(Health::Failed(e.to_string()))
+                        .await
+                        == LiveHealthOutcome::SkippedNotLive
+                    {
+                        return Ok(());
+                    }
                     RECONNECT_MAX
                 }
                 End::Failed(e) => {
                     failed += 1;
                     tracing::info!(conn, failed, "ext_ws: dial failed: {e}");
-                    if failed >= DIAL_FAIL_HEALTH_THRESHOLD {
-                        run.cx.report(Health::Failed(e.to_string())).await;
+                    if failed >= DIAL_FAIL_HEALTH_THRESHOLD
+                        && run
+                            .cx
+                            .report_while_live(Health::Failed(e.to_string()))
+                            .await
+                            == LiveHealthOutcome::SkippedNotLive
+                    {
+                        return Ok(());
                     }
                     Jitter::Full.milliseconds(
                         backoff.supervised(&mut attempt, Duration::ZERO, &mut rand::rng()),
@@ -142,19 +155,28 @@ impl ConnectionHook for ExtWsHook {
 
 impl ExtWsHook {
     async fn name_account(&self, run: &ConnRun, hello: &ChannelHello) {
-        let Some(display) = hello
+        let display = hello
             .self_principal
             .display_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
+            .map(str::to_owned);
+        let avatar_asset =
+            crate::avatars::sanitize_avatar_asset_id(hello.self_principal.avatar_asset_id.as_ref())
+                .map(|asset_id| steve_modules::accounts::AvatarAsset {
+                    asset_id,
+                    connection_id: run.state.id.clone(),
+                    space_id: None,
+                });
+        if display.is_none() && avatar_asset.is_none() {
             return;
-        };
+        }
         let (ws, conn) = (run.state.ws.clone(), run.state.id.clone());
         let conn_log = conn.clone();
         let e = steve_modules::accounts::Enrichment {
-            name: Some(display.to_owned()),
+            name: display,
+            avatar_asset,
             ..Default::default()
         };
         let r = self
@@ -272,22 +294,38 @@ impl ExtWsHook {
         let _ = self
             .channels
             .blocking(move |ch| {
-                ch.store().write(|w| {
+                if let Err(err) = ch.store().write(|w| {
                     steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
                         w,
                         &conn_id,
                         now,
-                    )
-                })?;
+                    )?;
+                    // Invalidate inside SQLite write lock (`store.write -> MemberSyncState`)
+                    // before live inbound events flow on this fresh handshake.
+                    ch.member_sync_cache().invalidate_connection(&conn_id);
+                    Ok::<_, steve_store::StoreError>(())
+                }) {
+                    ch.member_sync_cache().invalidate_connection(&conn_id);
+                    tracing::warn!(
+                        conn = %conn_id,
+                        "ext_ws: failed to clear membership verification before handshake: {err}"
+                    );
+                    return Err(err.into());
+                }
                 Ok(())
             })
             .await;
 
-        let live = Arc::new(LiveV2Session::new(driver.clone(), manifest));
-        self.ext.set_live(&run.state.id, Some(live));
+        if run.stop.is_cancelled() {
+            driver.close();
+            return End::Stopped;
+        }
 
-        match hello.auth_state {
-            AuthState::Ready => run.cx.report(Health::Ok).await,
+        // Report handshake health while the connection is still live before exposing `live` for
+        // RPC reuse, and abort without publishing `live` if a concurrent `reauth` / `paused` /
+        // `revoked` transition landed while opening or fetching the connector manifest.
+        let outcome = match hello.auth_state {
+            AuthState::Ready => run.cx.report_while_live(Health::Ok).await,
             AuthState::AuthRequired => {
                 driver.close();
                 return End::Auth(ProviderError::Auth(steve_i18n::t!(
@@ -296,19 +334,26 @@ impl ExtWsHook {
             }
             AuthState::Locked => {
                 run.cx
-                    .report(Health::Failed(steve_i18n::t!(
+                    .report_while_live(Health::Failed(steve_i18n::t!(
                         "channels.ext_ws.session_locked"
                     )))
-                    .await;
+                    .await
             }
             AuthState::Degraded => {
                 run.cx
-                    .report(Health::Failed(steve_i18n::t!(
+                    .report_while_live(Health::Failed(steve_i18n::t!(
                         "channels.ext_ws.session_expired"
                     )))
-                    .await;
+                    .await
             }
+        };
+        if outcome == LiveHealthOutcome::SkippedNotLive || run.stop.is_cancelled() {
+            driver.close();
+            return End::Stopped;
         }
+
+        let live = Arc::new(LiveV2Session::new(driver.clone(), manifest));
+        self.ext.set_live(&run.state.id, Some(live));
 
         let session_cfg = V2SessionConfig {
             call_timeout: self.ext.timing.call,

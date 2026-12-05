@@ -119,6 +119,9 @@ fn handoff_error_text(error: steve_core::HandoffError) -> String {
         steve_core::HandoffError::AutoBotSwitchForbidden => {
             steve_i18n::t!("hub.handoff.auto_bot_switch_forbidden")
         }
+        steve_core::HandoffError::MainBotDefaultOwnerOnly => {
+            steve_i18n::t!("hub.bot.main_model_owner_only")
+        }
     }
 }
 
@@ -208,6 +211,39 @@ fn cerr(e: CoreError) -> BackendError {
             }
         }
         e => BackendError::msg(e.to_string()),
+    }
+}
+
+fn handoff_outcome_json(out: steve_core::HandoffOutcome) -> Value {
+    let mut body = json!({ "session": out.session.id });
+    if let Some(updated) = out.bot_default_updated {
+        body["bot_default_updated"] = serde_json::to_value(updated).unwrap_or(Value::Null);
+    }
+    if let Some(skipped) = out.bot_default_skipped {
+        body["bot_default_skipped"] = serde_json::to_value(skipped).unwrap_or(Value::Null);
+    }
+    body
+}
+
+fn map_handoff_core_error(error: CoreError) -> crate::error::ApiError {
+    match error {
+        CoreError::Placement(blocked) => crate::error::ApiError::Placement {
+            blocked,
+            proposal: None,
+            offer_id: None,
+            offer_title: None,
+        },
+        CoreError::OfferPlacement {
+            offer_id,
+            offer_title,
+            blocked,
+        } => crate::error::ApiError::Placement {
+            blocked,
+            proposal: None,
+            offer_id: Some(offer_id),
+            offer_title: Some(offer_title),
+        },
+        other => cerr(other).into(),
     }
 }
 
@@ -1306,8 +1342,11 @@ impl CoreDomain {
                 .map_err(|e| BackendError::msg(e.to_string()))?;
             self.ready().await?;
         }
+        // Cap per-activity request details serialized into `/internal/upgrade/drain` and the
+        // upgrade journal while preserving the exact total `count`.
+        const MAX_DRAIN_REQUEST_DETAILS: usize = 32;
         let active = store.maintenance();
-        let running = store.activities();
+        let (running, activity_details) = store.activities_snapshot();
         // a Node turn has no cut-and-resume: it holds the drain, also while it waits for your
         // permission answer (until it is answered or expires), and while its outcome is unknown
         let node = self.core.node_working();
@@ -1328,7 +1367,38 @@ impl CoreDomain {
         };
         for (kind, count) in &running {
             if *count > 0 {
-                blockers.push(json!({"kind":"activity","state":kind,"count":count,"reason":"waiting_for_activity"}));
+                let mut entry = json!({
+                    "kind": "activity",
+                    "state": kind,
+                    "count": count,
+                    "reason": "waiting_for_activity",
+                });
+                let matching: Vec<_> = activity_details
+                    .iter()
+                    .filter(|d| d.kind == *kind && d.method.is_some() && d.route.is_some())
+                    .collect();
+                if !matching.is_empty() {
+                    let requests: Vec<Value> = matching
+                        .iter()
+                        .take(MAX_DRAIN_REQUEST_DETAILS)
+                        .map(|d| {
+                            json!({
+                                "method": d.method.as_deref(),
+                                "route": d.route.as_deref(),
+                                "started_at": d.started_at,
+                                "age_ms": d.age_ms,
+                            })
+                        })
+                        .collect();
+                    let omitted = matching.len().saturating_sub(requests.len());
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("requests".into(), Value::Array(requests));
+                        if omitted > 0 {
+                            obj.insert("omitted_requests".into(), json!(omitted));
+                        }
+                    }
+                }
+                blockers.push(entry);
             }
         }
         if source_release_busy {
@@ -1675,33 +1745,8 @@ impl CoreDomain {
         let result =
             tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
                 c.handoff_item(&id, target, &actor)
-                    .map(|out| {
-                        let mut body = json!({ "session": out.session.id });
-                        if let Some(updated) = out.bot_default_updated {
-                            body["bot_default_updated"] =
-                                serde_json::to_value(updated).unwrap_or(Value::Null);
-                        }
-                        body
-                    })
-                    .map_err(|error| match error {
-                        CoreError::Placement(blocked) => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: None,
-                            offer_title: None,
-                        },
-                        CoreError::OfferPlacement {
-                            offer_id,
-                            offer_title,
-                            blocked,
-                        } => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: Some(offer_id),
-                            offer_title: Some(offer_title),
-                        },
-                        other => cerr(other).into(),
-                    })
+                    .map(handoff_outcome_json)
+                    .map_err(map_handoff_core_error)
             })))
             .await
             .map_err(|e| BackendError::msg(format!("task failed: {e}")))?;
@@ -1717,33 +1762,8 @@ impl CoreDomain {
         let result =
             tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
                 c.handoff_session(&sid, target, &actor)
-                    .map(|out| {
-                        let mut body = json!({ "session": out.session.id });
-                        if let Some(updated) = out.bot_default_updated {
-                            body["bot_default_updated"] =
-                                serde_json::to_value(updated).unwrap_or(Value::Null);
-                        }
-                        body
-                    })
-                    .map_err(|error| match error {
-                        CoreError::Placement(blocked) => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: None,
-                            offer_title: None,
-                        },
-                        CoreError::OfferPlacement {
-                            offer_id,
-                            offer_title,
-                            blocked,
-                        } => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: Some(offer_id),
-                            offer_title: Some(offer_title),
-                        },
-                        other => cerr(other).into(),
-                    })
+                    .map(handoff_outcome_json)
+                    .map_err(map_handoff_core_error)
             })))
             .await
             .map_err(|e| BackendError::msg(format!("task failed: {e}")))?;
@@ -1952,7 +1972,8 @@ impl CoreDomain {
         id: &str,
         to: &str,
         actor: &str,
-    ) -> BResult<Obj> {
+        memory: steve_core::WorkspaceBotMemoryMode,
+    ) -> Result<Obj, crate::error::ApiError> {
         let (c, ws, id, to, actor) = (
             self.core.clone(),
             ws.to_string(),
@@ -1960,8 +1981,24 @@ impl CoreDomain {
             to.to_string(),
             actor.to_string(),
         );
-        let moved = blocking(move || c.remove_bot_from_workspace(&ws, &id, &to, &actor)).await?;
-        to_obj(json!({ "moved": moved }))
+        tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
+            let out = c
+                .remove_bot_from_workspace(&ws, &id, &to, &actor, memory)
+                .map_err(|error| match error {
+                    CoreError::Contract(e) => crate::error::ApiError::Contract(e),
+                    other => cerr(other).into(),
+                })?;
+            let exported: Vec<Value> = out
+                .exported_memories
+                .iter()
+                .map(|m| json!({ "text": m.text, "source": m.source, "created": m.created }))
+                .collect();
+            to_obj(json!({ "moved": out.moved, "memories": exported }))
+                .map_err(crate::error::ApiError::from)
+        })))
+        .await
+        .map_err(|e| BackendError::msg(format!("task failed: {e}")).into())
+        .and_then(|r| r)
     }
 
     pub async fn say(
@@ -2215,14 +2252,23 @@ impl CoreDomain {
         })
         .await
     }
-    pub async fn models_write(&self, ws: &str, values: &Obj, actor: &str) -> BResult<()> {
+    pub async fn models_write_if_owner(
+        &self,
+        ws: &str,
+        values: &Obj,
+        actor: &str,
+    ) -> BResult<bool> {
         let (c, ws, values, actor) = (
             self.core.clone(),
             ws.to_string(),
             values.clone(),
             actor.to_string(),
         );
-        blocking(move || Ok(c.models().write(&ws, &values, &actor, "settings.models")?)).await
+        blocking(move || {
+            Ok(c.models()
+                .write_if_workspace_owner(&ws, &values, &actor, "settings.models")?)
+        })
+        .await
     }
     pub async fn models_select(
         &self,
@@ -2246,7 +2292,13 @@ impl CoreDomain {
         let (c, ws, actor) = (self.core.clone(), ws.to_string(), actor.to_string());
         blocking(move || c.onboard_end(&ws, &actor, steve_core::thread::onboard::SKIPPED)).await
     }
-    pub async fn config_draft(&self, ws: &str, target: &Obj, text: &str) -> BResult<Obj> {
+    pub async fn config_draft(
+        &self,
+        ws: &str,
+        actor: &str,
+        target: &Obj,
+        text: &str,
+    ) -> BResult<Obj> {
         let t = steve_core::changes::Target {
             kind: target
                 .get("kind")
@@ -2263,12 +2315,12 @@ impl CoreDomain {
             let base = target.get("base").and_then(Value::as_str);
             return to_obj(
                 self.core
-                    .draft_bot_text(ws, id, field, base, text)
+                    .draft_bot_text(ws, actor, id, field, base, text)
                     .await
                     .map_err(cerr)?,
             );
         }
-        to_obj(self.core.draft(ws, t, text).await.map_err(cerr)?)
+        to_obj(self.core.draft(ws, actor, t, text).await.map_err(cerr)?)
     }
     pub async fn config_mark(&self, ws: &str, id: &str, state: Option<&str>) -> BResult<()> {
         let (c, id, ws, state) = (
@@ -2846,6 +2898,12 @@ mod routed_tests {
                 400,
                 "自动交接不更换 Bot，只切换当前 Bot 的执行面",
                 "Automatic handoff does not switch Bots; it only switches the current Bot's execution surface",
+            ),
+            (
+                steve_core::HandoffError::MainBotDefaultOwnerOnly,
+                403,
+                "仅实例管理员可以修改主 Bot 的模型设置",
+                "Only the instance admin can change the main Bot's model settings",
             ),
         ];
         for (err, status, zh, en) in cases {

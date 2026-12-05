@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -24,6 +25,7 @@ use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::calendar::{CalRow, CalendarRepo, EventRow};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 pub const DAY: i64 = 86_400_000;
@@ -40,6 +42,17 @@ pub struct Scripted {
     pub all: Mutex<Vec<RemoteEvent>>,
     pub fail: Mutex<Option<SourceError>>,
     pub get: Mutex<Option<RemoteEvent>>,
+    pub calendar_calls: AtomicUsize,
+    pub changes_calls: AtomicUsize,
+    pub list_calls: AtomicUsize,
+    pub get_calls: AtomicUsize,
+    pub calendar_called: Notify,
+    #[allow(clippy::type_complexity)]
+    pub on_changes: Mutex<
+        Option<
+            Box<dyn Fn(&str, Option<&str>) -> Option<Result<Changes, SourceError>> + Send + Sync>,
+        >,
+    >,
 }
 
 pub struct ScriptedSource(pub Arc<Scripted>);
@@ -74,10 +87,15 @@ impl CalendarSource for ScriptedSource {
     fn adapter(&self) -> &str {
         "cal_script"
     }
-    async fn features(&self, _: &ConnCx) -> Result<Option<Features>, SourceError> {
-        Ok(Some(F::of(&["changes", "instances", "ical_uid"])))
+    fn cached_features(&self, _: &ConnCx) -> Option<Features> {
+        Some(F::of(&["changes", "instances", "ical_uid"]))
+    }
+    async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
+        Ok(self.cached_features(cx))
     }
     async fn calendars(&self, _: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
+        self.0.calendar_calls.fetch_add(1, Ordering::Relaxed);
+        self.0.calendar_called.notify_waiters();
         if let Some(e) = self.0.fail.lock().unwrap().clone() {
             return Err(e);
         }
@@ -86,15 +104,23 @@ impl CalendarSource for ScriptedSource {
     async fn changes(
         &self,
         _: &ConnCx,
-        _: &str,
+        calendar: &str,
         cursor: Option<&str>,
         w: Window,
     ) -> Result<Changes, SourceError> {
+        self.0.changes_calls.fetch_add(1, Ordering::Relaxed);
         self.0
             .cursors
             .lock()
             .unwrap()
             .push(cursor.map(str::to_string));
+        let hook_result = {
+            let guard = self.0.on_changes.lock().unwrap();
+            guard.as_ref().and_then(|f| f(calendar, cursor))
+        };
+        if let Some(res) = hook_result {
+            return res;
+        }
         let mut xs = self.0.changes.lock().unwrap();
         if xs.is_empty() {
             let all = self.0.all.lock().unwrap();
@@ -122,9 +148,11 @@ impl CalendarSource for ScriptedSource {
         Ok(xs.remove(0))
     }
     async fn list(&self, _: &ConnCx, _: &str, _: Window) -> Result<Vec<RemoteEvent>, SourceError> {
+        self.0.list_calls.fetch_add(1, Ordering::Relaxed);
         Err(SourceError::Unsupported)
     }
     async fn get(&self, _: &ConnCx, _: &str, _: &str) -> Result<Option<RemoteEvent>, SourceError> {
+        self.0.get_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.0.get.lock().unwrap().clone())
     }
     async fn freebusy(&self, _: &ConnCx, _: &str, _: Window) -> Result<Vec<Busy>, SourceError> {

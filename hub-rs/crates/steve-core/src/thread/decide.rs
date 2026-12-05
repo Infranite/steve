@@ -99,6 +99,8 @@ static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The model's “this is work” signals (rule 3).
 const WORK: [&str; 4] = ["explicit", "change", "deliverable", "long"];
+/// The model's signal that answering needs reading external/workspace/history context.
+const LOOKUP: &str = "lookup";
 
 /// The user explicitly asks for an item.
 pub fn explicit_item(text: &str) -> bool {
@@ -175,6 +177,12 @@ static MACHINE_TOOL_VERB: LazyLock<Regex> = LazyLock::new(|| {
 pub fn needs_machine_tools(text: &str) -> bool {
     let t = text.trim();
     !t.is_empty() && MACHINE_TOOL_NOUN.is_match(t) && MACHINE_TOOL_VERB.is_match(t)
+}
+
+/// Returns `true` when the router classified an owner `/a` message as needing a read-only
+/// context lookup (`"lookup"` signal without any [`WORK`] signal such as `"change"`).
+pub fn wants_lookup_research(r: &Route) -> bool {
+    r.signals.iter().any(|s| s == LOOKUP) && !r.signals.iter().any(|s| WORK.contains(&s.as_str()))
 }
 
 /// Asking Steve to do something, even as a question (“给我讲一下”, “你看看怎么设计”): the router may see
@@ -600,5 +608,23 @@ mod tests {
         let d = decide(&rr, "看一下", DecideCtx::default());
         assert_eq!(for_guest(d.clone(), &rr, false, false).kind, "answer");
         assert_eq!(for_guest(d, &rr, true, false).kind, "research");
+    }
+
+    #[test]
+    fn wants_lookup_research_requires_lookup_without_work_signals() {
+        assert!(wants_lookup_research(&route("answer", 0.9, &["lookup"])));
+        assert!(wants_lookup_research(&route(
+            "answer",
+            0.9,
+            &["question", "lookup"]
+        )));
+        assert!(!wants_lookup_research(&route("answer", 0.9, &["question"])));
+        assert!(!wants_lookup_research(&route("answer", 0.9, &[])));
+        for work_signal in WORK {
+            assert!(
+                !wants_lookup_research(&route("answer", 0.9, &["lookup", work_signal])),
+                "work signal {work_signal:?} must prevent lookup research upgrade"
+            );
+        }
     }
 }

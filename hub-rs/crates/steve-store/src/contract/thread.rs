@@ -1,6 +1,8 @@
 //! Durable thread storage: submit idempotency keys, per-space serial reply tasks,
 //! immutable reply receipts, origin-level dispatch & outbound delivery refs, and typed notices.
 
+use std::collections::HashSet;
+
 use sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -2435,6 +2437,24 @@ pub fn peek_forwarded(r: &mut impl Read, item_id: &str) -> Result<Option<(String
 }
 
 // ── Outbound delivery refs ───────────────────────────────────────────────────
+
+pub fn pending_checking_origins(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+) -> Result<HashSet<String>> {
+    let rows = r.all(
+        Query::select()
+            .column("origin_message_id")
+            .from("thread_delivery_refs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("state").eq("pending"))
+            .and_where(Expr::col("outbound_message_id").is_null()),
+        |row| row.get::<String>(0),
+    )?;
+    Ok(rows.into_iter().collect())
+}
 
 pub fn delivery_refs_of_origin(
     r: &mut impl Read,

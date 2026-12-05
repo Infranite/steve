@@ -406,6 +406,7 @@ impl OutboundCheck for Check {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: Some(format!("check-for-{}", cx.actor)),
+            skipped: None,
         }
     }
 }

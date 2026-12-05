@@ -175,6 +175,7 @@ export default {
     handedTo: "已交给 {{bot}}",
     handedOff: "已带工作记忆交接至新会话",
     handedOffAndSavedDefault: "已交接至新会话，并更新了 {{bot}} 的默认执行面",
+    handedOffDefaultSkipped: "已交接至新会话；仅实例管理员可修改主 Bot 默认执行面，未更新默认设置",
     paused: "已暂停",
     dropped: "已放弃",
     reopened: "已重新打开",
@@ -368,6 +369,8 @@ export default {
     webUpdate: "前端有更新 · 查看",
     /* ST-21: this page's frontend and the Hub's backend, at a glance */
     versions: "客户端 {{web}} · 服务端 {{hub}}",
+    versionFrontend: "客户端 {{web}}",
+    versionBackend: "服务端 {{hub}}",
     versionUnknown: "…",
     hubUpdate: "新版本 {{version}} 可升级 · 查看",
     search: "搜索…",

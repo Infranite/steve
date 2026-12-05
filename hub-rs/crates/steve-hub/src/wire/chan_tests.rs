@@ -1124,6 +1124,178 @@ fn record_of(h: &ChannelFixture, conv: &str, message_id: &str) -> serde_json::Va
         .unwrap_or_else(|| panic!("record {message_id} not found in {page}"))
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn command_turn_external_steps_persist_tool_and_boundary_without_text() {
+    use steve_channels::conversations::{CommandToolAudit, NewToolKnowledge};
+    use steve_core::thread::{GuestStepKind, RunEnd};
+    use steve_store::base::{Level, Visibility};
+
+    struct ExternalAuditResearcher {
+        channels: Channels,
+    }
+
+    #[async_trait::async_trait]
+    impl steve_core::thread::Researcher for ExternalAuditResearcher {
+        async fn research(
+            &self,
+            req: steve_core::thread::ResearchRequest,
+            _sink: &dyn steve_core::thread::ResearchSink,
+        ) -> steve_core::thread::ResearchOutcome {
+            self.channels
+                .record_command_tool_use(
+                    WS,
+                    &req.mid,
+                    &req.run,
+                    CommandToolAudit {
+                        tool: "steve_calendar_agenda".into(),
+                        source: "calendar".into(),
+                        boundary: "external".into(),
+                        outcome: "ok".into(),
+                        ms: 12,
+                        via_registry: false,
+                    },
+                    Some(NewToolKnowledge {
+                        tool: "steve_calendar_agenda".into(),
+                        source: "calendar".into(),
+                        source_label: "日程".into(),
+                        level: Level::Reasoning,
+                        visibility: Visibility::Private,
+                        text: "SECRET_CALENDAR_MEETING_TEXT".into(),
+                    }),
+                )
+                .unwrap();
+            self.channels
+                .record_command_tool_use(
+                    WS,
+                    &req.mid,
+                    &req.run,
+                    CommandToolAudit {
+                        tool: "connector:fixture/con_1/search".into(),
+                        source: "connector".into(),
+                        boundary: "external".into(),
+                        outcome: "ok".into(),
+                        ms: 19,
+                        via_registry: true,
+                    },
+                    Some(NewToolKnowledge {
+                        tool: "connector:fixture/con_1/search".into(),
+                        source: "connector".into(),
+                        source_label: "连接器".into(),
+                        level: Level::Reasoning,
+                        visibility: Visibility::Private,
+                        text: "SECRET_CONNECTOR_ARGS_AND_OUTPUT".into(),
+                    }),
+                )
+                .unwrap();
+            steve_core::thread::ResearchOutcome {
+                text: "已整理结论。".into(),
+                end: RunEnd::Done,
+                model: Some("scripted-research".into()),
+                turns: 1,
+                ..Default::default()
+            }
+        }
+    }
+
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        check: None,
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    assert!(h.core.set_researcher(Arc::new(ExternalAuditResearcher {
+        channels: h.channels.clone(),
+    })));
+    h.fake.space(
+        "C_EXT_AUDIT",
+        "外部审计测试群",
+        SpaceKind::Group,
+        true,
+        &[("ulilei", "李雷")],
+    );
+    h.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+
+    let inbound = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message("C_EXT_AUDIT", "ext-cmd-1", "upx", "/ai 看下今天日程"),
+        )
+        .await
+        .unwrap();
+    let conv = steve_channels::conversations::conv_space(&inbound.space_id);
+    let mut reply = None;
+    let diag = on_timeout(|| async {
+        format!(
+            "external audit reply never settled: {:?}",
+            h.store.messages().list(WS, &conv, 20)
+        )
+    });
+    eventually_sync(diag, || {
+        reply = h
+            .store
+            .messages()
+            .list(WS, &conv, 20)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.author == "steve" && m.meta.get("chan_out").is_some());
+        reply.is_some()
+    })
+    .await;
+    let m = reply.unwrap();
+    let tools = m.meta["steps"]["tools"].as_array().expect("tools steps");
+    assert!(
+        tools.iter().any(|t| {
+            t["name"] == "steve_calendar_agenda"
+                && t["result"]["tool"] == "steve_calendar_agenda"
+                && t["result"]["source"] == "calendar"
+                && t["result"]["boundary"] == "external"
+                && t["result"]["outcome"] == "ok"
+                && t["kind"] == GuestStepKind::Read.as_str()
+        }),
+        "expected external calendar audit step: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|t| {
+            t["name"] == "connector:fixture/con_1/search"
+                && t["result"]["tool"] == "connector:fixture/con_1/search"
+                && t["result"]["boundary"] == "external"
+                && t["result"]["source"] == "connector"
+                && t["result"]["outcome"] == "ok"
+                && t["kind"] == GuestStepKind::Read.as_str()
+        }),
+        "expected connector registry audit step: {tools:?}"
+    );
+    let serialized = serde_json::to_string(tools).unwrap();
+    assert!(!serialized.contains("SECRET_CALENDAR_MEETING_TEXT"));
+    assert!(!serialized.contains("SECRET_CONNECTOR_ARGS_AND_OUTPUT"));
+}
+
 async fn blocking_research_fixture() -> (ChannelFixture, Arc<std::sync::atomic::AtomicUsize>) {
     let models = Arc::new(Models {
         research: true,
@@ -2145,4 +2317,271 @@ async fn channel_stop_rework_regressions_owner_only_cancelling_guard_scope_and_h
                 .is_some_and(|r| r.state == "cleared")
     })
     .await;
+}
+
+async fn get_record(
+    h: &ChannelFixture,
+    who: steve_modules::Caller,
+    conv: &str,
+    query: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let app = super::chan::routes(h.channels.clone(), h.outbox.clone(), h.core.clone())
+        .with_state(h.modules.clone());
+    let uri = if query.is_empty() {
+        format!("/conversations/{conv}/record")
+    } else {
+        format!("/conversations/{conv}/record?{query}")
+    };
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(who);
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, json)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isolates_non_members() {
+    use steve_channel_api::{
+        ActorOrigin, EventId, ExternalBoundary, InboundEnvelope, InboundEvent, MessageContent,
+        MessageCreatedEvent, MessageLocator, PlatformMessageId, PrincipalRef, RemoteSpaceId,
+        SpaceKind as V2SpaceKind, SpaceMetadata, TimestampMs,
+    };
+    use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_PEER_ID, FakeChannelDriver};
+    use steve_channels::{inbound_v2, v2_session};
+    use steve_modules::testkit::{OTHER, WS2};
+
+    let models = Arc::new(Models::default());
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["tool".into()],
+        smart: vec!["tool".into()],
+        models: None,
+    }));
+
+    let (con_bot, _) = FakeChannel::seed_connection(&h.store, &caller(WS, ME), None).unwrap();
+    h.store
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(OTHER, WS, "other", "Member", "member", 1)?;
+            w.members().add(WS, OTHER, "member", 1)
+        })
+        .unwrap();
+
+    let drv = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bound = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &con_bot,
+        drv.clone(),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    drv.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            kind: V2SpaceKind::Group,
+            name: "HTTP Record Paging Group".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(4),
+            human_member_count: Some(3),
+            bot_member_count: Some(1),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        true,
+    );
+    steve_store::testkit::channels::seed_space_with_identity(
+        &h.store,
+        "spc_http_old",
+        WS,
+        FakeChannel::SYSTEM,
+        Some(&con_bot),
+        "group",
+        "ext_http_old",
+        "HTTP Record Paging Group",
+        4,
+        None,
+        None,
+        Some(&con_bot),
+        None,
+    )
+    .unwrap();
+
+    let now = h.channels.now();
+    let local_ms = now - 60_000;
+    let older_9d_ms = now - 9 * 86_400_000;
+
+    let recent_evt = MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from("http_recent_1")),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain("recent local row"),
+        created_at: TimestampMs::new(local_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    };
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        InboundEnvelope {
+            event_id: EventId::new("seed:ext_http_old:http_recent_1"),
+            cursor: None,
+            occurred_at: TimestampMs::new(local_ms),
+            time_precision_ms: 1000,
+            received_at: TimestampMs::new(now),
+            payload: InboundEvent::MessageCreated(recent_evt),
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    h.store
+        .write(|w| {
+            steve_store::channel_positions::save_space_reconciled_at(
+                w,
+                WS,
+                &con_bot,
+                "spc_http_old",
+                now,
+                now,
+            )
+        })
+        .unwrap();
+
+    drv.seed_history_message(MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from("http_old_9d")),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain("archived nine days ago"),
+        created_at: TimestampMs::new(older_9d_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    });
+
+    // 1) Invalid query combinations must fail fast with HTTP 400 before touching history RPCs.
+    let calls_before_validation = drv.history_call_count();
+    for bad_q in [
+        "remote_before=123",
+        "include_remote=true&after=1&after_id=x",
+        "include_remote=true&around=cm_1",
+        "include_remote=true&remote_before=0",
+        "include_remote=true&remote_page_token=%20%20",
+    ] {
+        let (st, _) = get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", bad_q).await;
+        assert_eq!(st, axum::http::StatusCode::BAD_REQUEST, "query: {bad_q}");
+    }
+    assert_eq!(drv.history_call_count(), calls_before_validation);
+
+    // 1b) Seed an uncached message newer than `local_ms` on the driver and verify that passing a
+    //     far-future `remote_before` (OP-1) gets clamped to server ceiling (`local_ms`), never
+    //     fetching messages newer than `local_ms` or poisoning later member requests.
+    let between_ms = now - 30_000;
+    drv.seed_history_message(MessageCreatedEvent {
+        locator: MessageLocator {
+            space_id: RemoteSpaceId::from("ext_http_old"),
+            source_id: None,
+            platform_id: Some(PlatformMessageId::from("http_between_future_guard")),
+        },
+        thread_id: None,
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_PEER_ID, "Peer"),
+        actor_origin: ActorOrigin::Peer,
+        content: MessageContent::plain("should stay outside clamped remote window"),
+        created_at: TimestampMs::new(between_ms),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: Vec::new(),
+        deleted: None,
+    });
+
+    // 2) Non-owner regular member opens record (probe reports remote_more=true), then pages >7d
+    //    even with an inflated far-future `remote_before` parameter (clamped to `before`/`local_ms`).
+    let (st_open, open_body) =
+        get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", "limit=100").await;
+    assert_eq!(st_open, axum::http::StatusCode::OK, "{open_body}");
+    let open_records = open_body["records"].as_array().unwrap();
+    assert_eq!(open_records.len(), 1, "{open_body}");
+    assert_eq!(open_records[0]["text"], "recent local row");
+    assert_eq!(open_body["has_more"], false);
+    assert_eq!(open_body["remote_more"], true);
+    let before = open_records[0]["created"].as_i64().unwrap();
+    let before_id = open_records[0]["id"].as_str().unwrap();
+    let remote_before = open_body["remote_next"]["before_ms"].as_i64().unwrap();
+    assert_eq!(remote_before, local_ms);
+
+    let calls_before_remote = drv.history_call_count();
+    let far_future = now + 86_400_000;
+    let remote_q = format!(
+        "limit=100&before={before}&before_id={before_id}&include_remote=true&remote_before={far_future}"
+    );
+    let (st_remote, remote_body) =
+        get_record(&h, caller(WS, OTHER), "chan%3Aspc_http_old", &remote_q).await;
+    assert_eq!(st_remote, axum::http::StatusCode::OK, "{remote_body}");
+    let remote_records = remote_body["records"].as_array().unwrap();
+    assert!(
+        remote_records
+            .iter()
+            .any(|r| r["text"] == "archived nine days ago"),
+        "expected >7d remote message in records: {remote_body}"
+    );
+    assert!(
+        !steve_channels::messages::page_before(&h.store, "spc_http_old", OTHER, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.text.as_deref() == Some("should stay outside clamped remote window")),
+        "server ceiling clamping must prevent far-future remote_before from fetching newer messages"
+    );
+    assert_eq!(remote_body["history_end"], true, "{remote_body}");
+    assert_eq!(remote_body["remote_status"], "exhausted", "{remote_body}");
+    assert_eq!(remote_body["remote_more"], false, "{remote_body}");
+    assert_eq!(drv.history_call_count(), calls_before_remote + 1);
+
+    // 3) Cross-workspace / non-member caller gets HTTP 404 with zero list_history RPCs.
+    let calls_before_foreign = drv.history_call_count();
+    let foreign_q = format!("limit=100&include_remote=true&remote_before={now}");
+    let (st_foreign, _) =
+        get_record(&h, caller(WS2, OTHER), "chan%3Aspc_http_old", &foreign_q).await;
+    assert_eq!(st_foreign, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(drv.history_call_count(), calls_before_foreign);
 }

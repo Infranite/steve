@@ -110,6 +110,7 @@ impl FakeChannel {
                 handle: Self::handle(h),
                 aliases: Vec::new(),
                 name: (*n).into(),
+                avatar_asset_id: None,
                 role: "member".into(),
                 external: false,
             })
@@ -268,7 +269,7 @@ impl ConnectionProvider for FakeChannel {
     async fn verify(&self, _: &ConnCx) -> Result<AccountInfo, ProviderError> {
         let mut a = AccountInfo::new(Self::BOT, "测试机器人");
         a.kind = "app_bot".into();
-        a.owner = Owner::SelfOrg;
+        a.owner = Owner::Bot;
         Ok(a)
     }
 }

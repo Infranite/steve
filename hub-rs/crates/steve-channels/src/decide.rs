@@ -234,7 +234,9 @@ pub fn asks(text: &str) -> bool {
         return true;
     }
     let last = text
-        .trim_end_matches(|c: char| c.is_whitespace() || "。.!！~～…)）(（".contains(c) || emoji(c))
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || "。.!！~～…)）(（".contains(c) || is_emoji(c)
+        })
         .chars()
         .last();
     matches!(last, Some('吗' | '呢' | '么'))
@@ -348,6 +350,27 @@ pub fn keep_composed(
     if !g.style_samples.is_empty() {
         v["style_samples"] = json!(g.style_samples);
     }
+    if !g.untracked_inputs.is_empty() {
+        v["untracked_inputs"] = json!(g.untracked_inputs);
+    }
+    let tool_knowledge: Vec<steve_modules::outbound::KnowledgeUse> = g
+        .hits
+        .iter()
+        .filter(|h| h.obj_type == crate::conversations::TOOL_RESULT_SOURCE_TYPE)
+        .map(|h| steve_modules::outbound::KnowledgeUse {
+            source_type: h.obj_type.clone(),
+            source_id: h.obj_id.clone(),
+            source_label: h.label.clone(),
+            level: h.level,
+            visibility: h.visibility.code(),
+            text: h.text.clone(),
+            seq: None,
+        })
+        .collect();
+    if !tool_knowledge.is_empty() {
+        v["tool_knowledge"] =
+            serde_json::to_value(&tool_knowledge).map_err(steve_modules::ApiError::from)?;
+    }
     steve_store::channel_message_repo::outbound::store_composer_result(w, message, &v)?;
     Ok(())
 }
@@ -366,7 +389,7 @@ pub enum Gate {
 }
 
 /// A Unicode emoji, its joiners and selectors.
-fn emoji(c: char) -> bool {
+pub(crate) fn is_emoji(c: char) -> bool {
     matches!(c as u32,
         0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x2300..=0x23FF
         | 0xFE00..=0xFE0F | 0x200D | 0x20E3 | 0xE0020..=0xE007F)
@@ -404,15 +427,20 @@ fn wordless_attachment(a: &Value) -> bool {
     }
 }
 
+/// Whether `attachments` carries at least one content-bearing attachment (image, file, media,
+/// readable or truncated card) rather than only stickers or empty cards.
+pub(crate) fn has_content_attachment(attachments: &Value) -> bool {
+    attachments
+        .as_array()
+        .is_some_and(|a| a.iter().any(|item| !wordless_attachment(item)))
+}
+
 /// A message without words to answer, by its structure: nothing attached but stickers and empty
 /// cards ([`wordless_attachment`]), and no text but Unicode emoji, the platform's emoji names and the
 /// placeholders of something without words ([`wordless_token`]). An image, a file, a card with
 /// text, a forwarded chat or a task has content.
 pub fn content_free(text: &str, attachments: &Value) -> bool {
-    if !attachments
-        .as_array()
-        .is_none_or(|a| a.iter().all(wordless_attachment))
-    {
+    if has_content_attachment(attachments) {
         return false;
     }
     let mut rest = text.trim();
@@ -426,7 +454,7 @@ pub fn content_free(text: &str, attachments: &Value) -> bool {
             continue;
         }
         let c = rest.chars().next().unwrap_or(' ');
-        if !(emoji(c) || c.is_whitespace()) {
+        if !(is_emoji(c) || c.is_whitespace()) {
             return false;
         }
         rest = &rest[c.len_utf8()..];

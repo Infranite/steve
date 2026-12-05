@@ -9,6 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
@@ -320,6 +321,7 @@ pub fn router(state: AppState) -> Router {
         .route("/user/repos", get(user_repos))
         .route("/rate_limit", get(rate_limit))
         .route("/repos/{o}/{r}", get(get_repo))
+        .route("/repos/{o}/{r}/contents/{*path}", get(get_contents))
         .route("/repos/{o}/{r}/branches", get(list_branches))
         .route("/repos/{o}/{r}/branches/{*b}", get(get_branch))
         .route("/repos/{o}/{r}/rules/branches/{*b}", get(branch_rules))
@@ -1174,13 +1176,69 @@ async fn get_run(
         .get(&id)
         .copied()
         .unwrap_or_else(|| 1 + u64::from(w.reruns.get(&id).copied().unwrap_or(0)));
+    let head_sha = runs[0].head_sha.clone();
+    let wf_path = w.run_paths.get(&id).cloned().or_else(|| {
+        w.repo_files
+            .contains_key(&(
+                full.clone(),
+                head_sha.clone(),
+                ".github/workflows/ci.yml".to_owned(),
+            ))
+            .then(|| ".github/workflows/ci.yml".to_owned())
+    });
     ok(
         200,
         json!({
             "id": id,
+            "head_sha": head_sha,
+            "path": wf_path,
             "status": status,
             "conclusion": conclusion,
             "run_attempt": run_attempt,
+        }),
+    )
+}
+
+async fn get_contents(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, path)): Path<(String, String, String)>,
+    Query(q): Q,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let repo_obj = repo(&w, &p, &o, &r)?;
+    let full = repo_obj.full_name();
+    let git_ref = q
+        .get("ref")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| repo_obj.branches.get(&repo_obj.default_branch).cloned())
+        .ok_or_else(ApiError::not_found)?;
+    let clean_path = path.trim_start_matches('/').to_owned();
+    let raw = w
+        .repo_files
+        .get(&(full, git_ref, clean_path.clone()))
+        .ok_or_else(ApiError::not_found)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+    let mut wrapped = String::with_capacity(encoded.len() + encoded.len() / 60 + 2);
+    for (idx, chunk) in encoded.as_bytes().chunks(60).enumerate() {
+        if idx > 0 {
+            wrapped.push('\n');
+        }
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    let name = clean_path.rsplit('/').next().unwrap_or(&clean_path);
+    ok(
+        200,
+        json!({
+            "type": "file",
+            "encoding": "base64",
+            "size": raw.len(),
+            "name": name,
+            "path": clean_path,
+            "content": wrapped,
         }),
     )
 }

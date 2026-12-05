@@ -43,12 +43,42 @@ pub fn clear_persisted(db_path: &Path) -> Result<bool> {
     Ok(changed > 0)
 }
 
+/// Structured metadata identifying an activity holding a maintenance permit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ActivityDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// Point-in-time snapshot of an active maintenance permit for drain diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ActivitySnapshot {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    pub started_at: u64,
+    pub age_ms: u64,
+}
+
+struct Entry {
+    kind: String,
+    detail: ActivityDetail,
+    started_at: u64,
+    started: std::time::Instant,
+}
+
 #[derive(Default)]
 struct State {
     active: bool,
     /// Once ready is published, even an old running-session token cannot admit more work.
     sealed: bool,
     running: BTreeMap<String, usize>,
+    next_id: u64,
+    entries: BTreeMap<u64, Entry>,
 }
 #[derive(Default)]
 pub(crate) struct Gate {
@@ -58,10 +88,12 @@ pub(crate) struct Gate {
 pub struct Permit {
     gate: Arc<Gate>,
     kind: String,
+    id: u64,
 }
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.entries.remove(&self.id);
         if let Some(n) = s.running.get_mut(&self.kind) {
             *n -= 1;
             if *n == 0 {
@@ -69,6 +101,29 @@ impl Drop for Permit {
             }
         }
     }
+}
+
+fn insert_entry(g: &mut State, kind: &str, detail: ActivityDetail) -> u64 {
+    let id = loop {
+        let candidate = g.next_id;
+        g.next_id = g.next_id.wrapping_add(1);
+        if !g.entries.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    let started_at = crate::now().max(0) as u64;
+    let started = std::time::Instant::now();
+    *g.running.entry(kind.into()).or_default() += 1;
+    g.entries.insert(
+        id,
+        Entry {
+            kind: kind.into(),
+            detail,
+            started_at,
+            started,
+        },
+    );
+    id
 }
 impl Gate {
     pub(crate) fn load(c: &rusqlite::Connection) -> Result<Self> {
@@ -155,6 +210,9 @@ impl Store {
         true
     }
     pub fn try_activity(&self, kind: &str) -> Option<Permit> {
+        self.try_activity_with(kind, ActivityDetail::default())
+    }
+    pub fn try_activity_with(&self, kind: &str, detail: ActivityDetail) -> Option<Permit> {
         let mut g = self
             .inner
             .maintenance
@@ -169,10 +227,11 @@ impl Store {
         {
             return None;
         }
-        *g.running.entry(kind.into()).or_default() += 1;
+        let id = insert_entry(&mut g, kind, detail);
         Some(Permit {
             gate: self.inner.maintenance.clone(),
             kind: kind.into(),
+            id,
         })
     }
     pub async fn activity(&self, kind: &str) -> Permit {
@@ -192,6 +251,40 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .running
             .clone()
+    }
+    /// Atomically snapshot active counts alongside oldest-first per-permit metadata.
+    pub fn activities_snapshot(&self) -> (BTreeMap<String, usize>, Vec<ActivitySnapshot>) {
+        let (running, mut items) = {
+            let g = self
+                .inner
+                .maintenance
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let items: Vec<(std::time::Instant, u64, ActivitySnapshot)> = g
+                .entries
+                .iter()
+                .map(|(id, entry)| {
+                    let age_ms = now.saturating_duration_since(entry.started).as_millis() as u64;
+                    (
+                        entry.started,
+                        *id,
+                        ActivitySnapshot {
+                            kind: entry.kind.clone(),
+                            method: entry.detail.method.map(str::to_owned),
+                            route: entry.detail.route.clone(),
+                            started_at: entry.started_at,
+                            age_ms,
+                        },
+                    )
+                })
+                .collect();
+            (g.running.clone(), items)
+        };
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let details = items.into_iter().map(|(_, _, snap)| snap).collect();
+        (running, details)
     }
 }
 
@@ -217,6 +310,16 @@ impl Store {
         kind: &str,
         still_running: impl FnOnce() -> bool,
     ) -> Option<Permit> {
+        self.continuing_activity_with(kind, ActivityDetail::default(), still_running)
+    }
+
+    /// Variant of [`Self::continuing_activity`] that attaches structured request metadata.
+    pub fn continuing_activity_with(
+        &self,
+        kind: &str,
+        detail: ActivityDetail,
+        still_running: impl FnOnce() -> bool,
+    ) -> Option<Permit> {
         // The check may read the database, so it runs before the gate lock, which every permit and
         // drop waits on. Sealing still decides under the lock: it needs `running` empty, and this
         // admission counts itself under the same lock.
@@ -230,10 +333,11 @@ impl Store {
         if g.sealed || !ok {
             return None;
         }
-        *g.running.entry(kind.into()).or_default() += 1;
+        let id = insert_entry(&mut g, kind, detail);
         Some(Permit {
             gate: self.inner.maintenance.clone(),
             kind: kind.into(),
+            id,
         })
     }
 }
@@ -356,5 +460,75 @@ mod tests {
         assert!(store.try_activity("after_idempotent_post").is_none());
         store.maintenance_set(false).unwrap();
         assert!(store.try_activity("after_cancel").is_some());
+    }
+
+    #[test]
+    fn activity_snapshot_tracks_metadata_oldest_first_and_releases_on_drop_or_unwind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db, NoPublisher).unwrap();
+
+        let p1 = store
+            .try_activity_with(
+                "http_mutation",
+                ActivityDetail {
+                    method: Some("POST"),
+                    route: Some("/api/channels/cleanup/preview".into()),
+                },
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let p2 = store
+            .continuing_activity_with(
+                "node_permission_answer",
+                ActivityDetail {
+                    method: Some("POST"),
+                    route: Some("/api/decisions/{id}".into()),
+                },
+                || true,
+            )
+            .unwrap();
+
+        let (counts, details) = store.activities_snapshot();
+        assert_eq!(counts.get("http_mutation"), Some(&1));
+        assert_eq!(counts.get("node_permission_answer"), Some(&1));
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0].kind, "http_mutation");
+        assert_eq!(details[0].method.as_deref(), Some("POST"));
+        assert_eq!(
+            details[0].route.as_deref(),
+            Some("/api/channels/cleanup/preview")
+        );
+        assert!(details[0].started_at > 0);
+        assert_eq!(details[1].kind, "node_permission_answer");
+        assert_eq!(details[1].route.as_deref(), Some("/api/decisions/{id}"));
+        assert!(details[0].age_ms >= details[1].age_ms);
+
+        // Unwinding across a held permit must decrement running and erase entry metadata.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = store
+                .try_activity_with(
+                    "http_mutation",
+                    ActivityDetail {
+                        method: Some("POST"),
+                        route: Some("/api/panic".into()),
+                    },
+                )
+                .unwrap();
+            panic!("simulated handler panic");
+        }));
+        assert!(panicked.is_err());
+
+        drop(p1);
+        let (counts, details) = store.activities_snapshot();
+        assert!(!counts.contains_key("http_mutation"));
+        assert_eq!(counts.get("node_permission_answer"), Some(&1));
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].kind, "node_permission_answer");
+
+        drop(p2);
+        let (counts, details) = store.activities_snapshot();
+        assert!(counts.is_empty());
+        assert!(details.is_empty());
     }
 }

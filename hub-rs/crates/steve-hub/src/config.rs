@@ -322,7 +322,14 @@ pub struct Config {
     pub debug_route: bool,
     /// Where knowledge is stored and found (`STEVE_KB_STORE`): `None` = the Hub's own index only.
     pub openviking: Option<steve_knowledge::openviking::OpenVikingConfig>,
+    /// `STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS`: allows Tier C cross-source read-only tools and
+    /// plugin connectors in owner `/a` turns inside external/unverified groups (default true).
+    pub allow_external_command_cross_source_tools: bool,
 }
+
+/// Default for Tier C cross-source / connector read tools in owner `/a` turns inside external
+/// or unverified-boundary spaces (on by default per owner decision, backed by disclosure checks).
+pub const DEFAULT_ALLOW_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS: bool = true;
 
 /// Errors that stop the Hub at boot, like the TS module-level throws.
 #[derive(Debug, thiserror::Error)]
@@ -948,6 +955,7 @@ impl Config {
             maintainer_workflow: steve_auth::flag(&get, "STEVE_MAINTAINER_WORKFLOW")?,
             debug_route: steve_auth::flag(&get, "STEVE_DEBUG_ROUTE")?,
             openviking,
+            allow_external_command_cross_source_tools: parse_command_cross_source_flag(&get)?,
             home,
         })
     }
@@ -997,6 +1005,23 @@ impl Config {
     /// The `last.json` metadata written by release deployments.
     pub fn release_file(&self) -> PathBuf {
         self.home.join("releases/last.json")
+    }
+}
+
+fn parse_command_cross_source_flag(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<bool, ConfigError> {
+    match get("STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS") {
+        None => Ok(DEFAULT_ALLOW_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(DEFAULT_ALLOW_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS),
+            "0" | "false" | "off" | "no" => Ok(false),
+            "1" | "true" | "on" | "yes" => Ok(true),
+            _ => Err(ConfigError::Invalid {
+                var: "STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS",
+                msg: "expected boolean flag (1/true/on/yes or 0/false/off/no)".into(),
+            }),
+        },
     }
 }
 
@@ -1419,6 +1444,38 @@ mod tests {
         assert!(
             !loaded.contains_key("STEVE_PORT"),
             "non-PATH explicit caller overrides must still win over steve.env"
+        );
+    }
+
+    #[test]
+    fn external_command_cross_source_tools_flag_defaults_true_and_parses_overrides() {
+        assert!(cfg(&[]).allow_external_command_cross_source_tools);
+        assert!(
+            cfg(&[("STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS", "")])
+                .allow_external_command_cross_source_tools
+        );
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(
+                cfg(&[("STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS", truthy)])
+                    .allow_external_command_cross_source_tools,
+                "expected {truthy} to enable Tier C"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", "no", "off"] {
+            assert!(
+                !cfg(&[("STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS", falsy)])
+                    .allow_external_command_cross_source_tools,
+                "expected {falsy} to disable Tier C"
+            );
+        }
+        let err = parse_command_cross_source_flag(&|k| {
+            (k == "STEVE_EXTERNAL_COMMAND_CROSS_SOURCE_TOOLS").then(|| "maybe".to_string())
+        })
+        .expect_err("expected invalid flag error");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("yes") && rendered.contains("no"),
+            "error text should list yes/no alongside other boolean literals: {rendered}"
         );
     }
 }

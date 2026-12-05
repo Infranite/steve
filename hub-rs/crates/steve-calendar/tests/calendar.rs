@@ -3,14 +3,19 @@
 
 mod support;
 
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
 use chrono::DateTime;
 use serde_json::{Value, json};
 use steve_calendar::profile::{
-    Attendee, Changes, Person, RemoteCalendar, RemoteEvent, SourceError, When,
+    Attendee, Changes, Person, RemoteCalendar, RemoteEvent, SourceError, SourceErrorKind, When,
 };
 use steve_calendar::tools;
+use steve_modules::accounts::connections::Health;
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::testkit::{ME, WS, caller};
+use steve_runtime::testkit::eventually_sync;
 use support::*;
 
 fn at(s: &str) -> i64 {
@@ -1425,4 +1430,858 @@ async fn calendar_agenda_follows_user_timezone_or_hub_never_hardcoded_utc() {
         .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["range"]["tz"], "America/Los_Angeles");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_sync_wakes_and_clears_backoff_on_connection_recovery() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("upstream down".into()));
+    let conn = h.connect("cal_script", &[]).await;
+    let task = h.cal.clone().task();
+
+    // Fail #1 at t0 -> backoff poll_ms * 2 = 10m
+    eventually_sync("first failure sets 10m deadline", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) >= 1
+            && h.cal.sync_deadline(&conn) == Some(t0 + 10 * 60_000)
+    })
+    .await;
+
+    // Fail #2 at t0 + 10m -> backoff poll_ms * 4 = 20m (deadline t0 + 30m)
+    h.env.clock.advance(10 * 60_000);
+    eventually_sync("second failure sets 20m deadline", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) >= 2
+            && h.cal.sync_deadline(&conn) == Some(t0 + 30 * 60_000)
+    })
+    .await;
+
+    // Fail #3 at t0 + 30m -> status becomes "error" and backoff = 40m (deadline t0 + 70m, far > 60s)
+    h.env.clock.advance(20 * 60_000);
+    eventually_sync(
+        "third failure marks connection error with 40m backoff",
+        || {
+            h.script.calendar_calls.load(Ordering::Relaxed) >= 3
+                && h.cal.sync_deadline(&conn) == Some(t0 + 70 * 60_000)
+                && h.env
+                    .store()
+                    .read(|r| steve_store::Connections(r).get(&conn))
+                    .unwrap()
+                    .is_some_and(|r| r.status == "error")
+        },
+    )
+    .await;
+
+    // Recover upstream and report Health::Ok without advancing the clock past 60s.
+    let calls_before = h.script.calendar_calls.load(Ordering::Relaxed);
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "team".into(),
+        name: "Team".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    let recovered_at = h.now();
+    h.conns.cx(WS, &conn).unwrap().report(Health::Ok).await;
+
+    eventually_sync(
+        "calendar sync wakes immediately on Health::Ok recovery",
+        || {
+            h.script.calendar_calls.load(Ordering::Relaxed) > calls_before
+                && !h.calendars(&conn).is_empty()
+                && h.cal.sync_deadline(&conn) == Some(recovered_at + 5 * 60_000)
+        },
+    )
+    .await;
+
+    assert!(
+        h.now() - recovered_at < 60_000,
+        "calendar sync must run within 60s after Health::Ok recovery: elapsed_ms={}",
+        h.now() - recovered_at
+    );
+    assert_eq!(h.calendars(&conn)[0].name, "Team");
+    let (st, src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{src}");
+    assert!(src["last_error"].is_null(), "{src}");
+    task.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_sync_wakes_and_clears_backoff_on_reauth_and_cal_read_enable() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("temp glitch".into()));
+    let conn = h.connect("cal_script", &[]).await;
+    let task = h.cal.clone().task();
+
+    // 1) Backoff fence set to t0 + 10m; turning cal.read off then back on lifts backoff immediately.
+    eventually_sync("initial failure sets 10m backoff", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) >= 1
+            && h.cal.sync_deadline(&conn) == Some(t0 + 10 * 60_000)
+    })
+    .await;
+
+    h.conns.patch(&me(), &conn, None, Some(vec![])).unwrap();
+    let calls_before_cap = h.script.calendar_calls.load(Ordering::Relaxed);
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "work".into(),
+        name: "Work".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    h.conns
+        .patch(&me(), &conn, None, Some(vec!["cal.read".into()]))
+        .unwrap();
+
+    eventually_sync("re-enabling cal.read wakes sync immediately", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) > calls_before_cap
+            && !h.calendars(&conn).is_empty()
+            && h.cal.sync_deadline(&conn) == Some(t0 + 5 * 60_000)
+    })
+    .await;
+    assert_eq!(h.now(), t0, "cap enable must wake without advancing clock");
+
+    // 2) Next poll at +5m fails with backoff = t0 + 15m; put_credential (reauth) lifts it immediately.
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("stale session".into()));
+    h.env.clock.advance(5 * 60_000);
+    let t1 = h.now();
+    eventually_sync("poll failure sets 10m backoff", || {
+        h.cal.sync_deadline(&conn) == Some(t1 + 10 * 60_000)
+    })
+    .await;
+
+    let calls_before_reauth = h.script.calendar_calls.load(Ordering::Relaxed);
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![
+        RemoteCalendar {
+            id: "work".into(),
+            name: "Work".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "reauthed".into(),
+            name: "Reauthed".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+    ];
+    h.conns
+        .put_credential(&me(), &conn, &BTreeMap::new())
+        .await
+        .unwrap();
+
+    eventually_sync("reauth wakes sync immediately", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) > calls_before_reauth
+            && h.calendars(&conn).len() == 2
+            && h.cal.sync_deadline(&conn) == Some(t1 + 5 * 60_000)
+    })
+    .await;
+    assert_eq!(h.now(), t1, "reauth must wake without advancing clock");
+    task.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_source_exposes_missing_permission_and_auth_errors() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+    let conn = h.connect("cal_script", &[]).await;
+
+    *h.script.fail.lock().unwrap() = Some(SourceError::MissingPermission {
+        scope: Some("calendar.read".into()),
+        message: "missing calendar.read scope".into(),
+    });
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert_eq!(r.errors.len(), 1);
+    assert!(h.calendars(&conn).is_empty());
+
+    let (st, list) = h.call("GET", "/calendar/sources", None).await;
+    assert_eq!(st, 200, "{list}");
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["connection_id"] == conn)
+        .unwrap_or_else(|| panic!("missing connection in {list}"));
+    assert_eq!(entry["calendars"], json!([]));
+    assert_eq!(entry["last_error"]["kind"], "missing_permission");
+    assert_eq!(entry["last_error"]["scope"], "calendar.read");
+    assert_eq!(
+        entry["last_error"]["message"],
+        "missing calendar.read scope"
+    );
+    assert_eq!(entry["last_error"]["at_ms"], t0);
+
+    // Succeeding sync clears last_error.
+    *h.script.fail.lock().unwrap() = None;
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "primary".into(),
+        name: "Primary".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+    let (st, src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{src}");
+    assert!(src["last_error"].is_null(), "{src}");
+
+    // Auth error preserves SourceErrorKind::Auth while marking connection status="reauth".
+    h.env.clock.advance(2 * 60_000);
+    *h.script.fail.lock().unwrap() = Some(SourceError::Auth("token expired".into()));
+    let (st, sync_res) = h
+        .call("POST", &format!("/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(st, 200, "{sync_res}");
+    assert_eq!(sync_res["report"]["errors"][0][1], "token expired");
+    let err = h.cal.last_source_error(&conn).expect("auth error recorded");
+    assert_eq!(err.kind, SourceErrorKind::Auth);
+    assert_eq!(err.message, "token expired");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::Connections(r).get(&conn))
+            .unwrap()
+            .unwrap()
+            .status,
+        "reauth"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_errors_prunes_deleted_and_revoked_while_keeping_reauth_and_paused() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+
+    let c_del = h.connect("cal_script", &[]).await;
+    let c_revoked = h.connect("cal_script", &[]).await;
+    let c_reauth = h.connect("cal_script", &[]).await;
+    let c_paused = h.connect("cal_script", &[]).await;
+
+    *h.script.fail.lock().unwrap() = Some(SourceError::Transient("down".into()));
+    for c in [&c_del, &c_revoked, &c_reauth, &c_paused] {
+        h.cal.sync_connection(WS, c, false).await.unwrap();
+    }
+    assert_eq!(h.cal.last_error_count(), 4);
+
+    // 1) Delete c_del
+    h.conns.disconnect(&me(), &c_del).await.unwrap();
+    // 2) Mark c_revoked as revoked directly in store (as upstream revocation does)
+    h.env
+        .store()
+        .write(|tx| {
+            let mut row = steve_store::Connections(tx)
+                .get(&c_revoked)?
+                .expect("revoked row");
+            row.status = "revoked".into();
+            steve_store::Connections(tx).update(&row, t0)
+        })
+        .unwrap();
+    // 3) Transition c_reauth via Auth error
+    *h.script.fail.lock().unwrap() = Some(SourceError::Auth("token revoked".into()));
+    h.cal.sync_connection(WS, &c_reauth, false).await.unwrap();
+    // 4) Pause c_paused
+    h.conns.patch(&me(), &c_paused, Some(true), None).unwrap();
+
+    // Proactive pruning during tick drops deleted & revoked without touching reauth or paused.
+    h.cal.tick().await;
+
+    assert_eq!(h.cal.last_error_count(), 2);
+    assert!(h.cal.last_source_error(&c_reauth).is_some());
+    assert!(h.cal.last_source_error(&c_paused).is_some());
+    assert!(h.cal.last_source_error(&c_del).is_none());
+    assert!(h.cal.last_source_error(&c_revoked).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_sync_restores_failed_calendar_when_connection_recovers_mid_loop() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T08:00:00+08:00");
+    h.env.clock.set(t0);
+
+    *h.script.calendars.lock().unwrap() = vec![
+        RemoteCalendar {
+            id: "c1".into(),
+            name: "First".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "c2".into(),
+            name: "Second".into(),
+            role: Some("owner".into()),
+            ..Default::default()
+        },
+    ];
+    let conn = h.connect("cal_script", &[]).await;
+    let rep = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+
+    // Drive connection into status="error".
+    let conns_cx = h.conns.cx(WS, &conn).unwrap();
+    for _ in 0..3 {
+        conns_cx.report(Health::Failed("temporary".into())).await;
+    }
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::Connections(r).get(&conn))
+            .unwrap()
+            .unwrap()
+            .status,
+        "error"
+    );
+
+    // Calendar 1 fails with Transient; during Calendar 2's changes() call the connection recovers
+    // with Health::Ok and Calendar 2 returns Transient too.
+    let conns_cb = h.conns.clone();
+    let conn_cb = conn.clone();
+    let rt = tokio::runtime::Handle::current();
+    *h.script.on_changes.lock().unwrap() = Some(Box::new(move |cal_id, _| {
+        if cal_id == "c1" {
+            Some(Err(SourceError::Transient("cal1 stale err".into())))
+        } else {
+            let conns = conns_cb.clone();
+            let cid = conn_cb.clone();
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                rt.block_on(async move {
+                    conns.cx(WS, &cid).unwrap().report(Health::Ok).await;
+                });
+            })
+            .join()
+            .unwrap();
+            Some(Err(SourceError::Transient("cal2 stale err".into())))
+        }
+    }));
+
+    let rep = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(
+        rep.skipped,
+        "concurrent recovery must abort stale error: {rep:?}"
+    );
+    assert!(
+        rep.errors.is_empty(),
+        "stale per-calendar errors must be cleared: {rep:?}"
+    );
+    assert!(h.cal.last_source_error(&conn).is_none());
+    for cal in h.calendars(&conn) {
+        assert_eq!(
+            cal.sync_state, "ok",
+            "calendar {} must not retain stale error state after mid-loop recovery",
+            cal.name
+        );
+        assert!(cal.sync_error.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_source_keeps_19_calendars_and_events_read_only_and_resumes_immediately() {
+    let h = setup().await;
+    let t0 = at("2026-11-18T10:00:00+08:00");
+    h.env.clock.set(t0);
+
+    // Production-shaped fixture: 19 calendars (2 owner, 15 reader, 2 free/busy) and 24 current-week events.
+    let mut remote_cals = Vec::with_capacity(19);
+    for i in 0..19 {
+        let (role, name) = match i {
+            0 => ("owner", "Work".to_string()),
+            1 => ("owner", "Personal".to_string()),
+            2..=16 => ("reader", format!("Team Calendar {}", i - 1)),
+            _ => ("free_busy", format!("Colleague Busy {}", i - 16)),
+        };
+        remote_cals.push(RemoteCalendar {
+            id: format!("rcal_{i}"),
+            name,
+            role: Some(role.into()),
+            ..Default::default()
+        });
+    }
+    *h.script.calendars.lock().unwrap() = remote_cals;
+
+    let mut week_events = Vec::with_capacity(24);
+    for i in 0..24 {
+        let day_offset = i64::from(i % 5);
+        let hour = 9 + i64::from(i / 5) * 2;
+        let start_ms = at("2026-11-16T00:00:00+08:00") + day_offset * DAY + hour * 3_600_000;
+        week_events.push(RemoteEvent {
+            id: format!("rev_{i}"),
+            title: Some(format!("Weekly Event {i}")),
+            start: When::at(start_ms),
+            end: When::at(start_ms + 3_600_000),
+            ..Default::default()
+        });
+    }
+    *h.script.all.lock().unwrap() = week_events;
+
+    let conn = h.connect("cal_script", &[]).await;
+    let disabled_cal_conn = h.connect("cal_script", &[]).await;
+    h.conns
+        .patch(&me(), &disabled_cal_conn, None, Some(vec![]))
+        .unwrap();
+    let ics_conn = h.connect("ics", &[]).await;
+
+    let task = h.cal.clone().task();
+    eventually_sync("initial 19-calendar sync finishes", || {
+        h.calendars(&conn).len() == 19
+            && h.cal.sync_deadline(&conn) == Some(t0 + 5 * 60_000)
+            && !h
+                .calendars(&conn)
+                .iter()
+                .any(|c| h.events(&c.id).is_empty())
+    })
+    .await;
+
+    let cals = h.calendars(&conn);
+    assert_eq!(cals.len(), 19);
+    let sample_cal_id = cals
+        .iter()
+        .find(|c| c.name == "Work")
+        .expect("Work calendar")
+        .id
+        .clone();
+    let sample_ev_id = h.events(&sample_cal_id)[0].id.clone();
+    let first_cal_calls = h.script.calendar_calls.load(Ordering::Relaxed);
+    let first_chg_calls = h.script.changes_calls.load(Ordering::Relaxed);
+    let first_list_calls = h.script.list_calls.load(Ordering::Relaxed);
+    let first_get_calls = h.script.get_calls.load(Ordering::Relaxed);
+
+    // Pause both connections (plus keep cal.read off on disabled_cal_conn); advance clock 30m and tick.
+    h.conns.patch(&me(), &conn, Some(true), None).unwrap();
+    h.conns
+        .patch(&me(), &disabled_cal_conn, Some(true), None)
+        .unwrap();
+    h.conns.patch(&me(), &ics_conn, Some(true), None).unwrap();
+    h.env.clock.advance(30 * 60_000);
+    h.cal.tick().await;
+    let t_paused = h.now();
+
+    assert_eq!(
+        (
+            h.script.calendar_calls.load(Ordering::Relaxed),
+            h.script.changes_calls.load(Ordering::Relaxed),
+            h.script.list_calls.load(Ordering::Relaxed),
+            h.script.get_calls.load(Ordering::Relaxed),
+        ),
+        (
+            first_cal_calls,
+            first_chg_calls,
+            first_list_calls,
+            first_get_calls
+        ),
+        "paused connections must trigger zero external calls"
+    );
+
+    // GET /calendar/sources still lists paused connections (19 calendars + last_synced_at),
+    // while explicitly cal.read-disabled connections stay excluded.
+    let (st, list) = h.call("GET", "/calendar/sources", None).await;
+    assert_eq!(st, 200, "{list}");
+    let arr = list.as_array().unwrap();
+    assert!(
+        !arr.iter().any(|x| x["connection_id"] == disabled_cal_conn),
+        "paused connection with cal.read disabled must stay hidden: {list}"
+    );
+    let paused_src = arr
+        .iter()
+        .find(|x| x["connection_id"] == conn)
+        .unwrap_or_else(|| panic!("paused source missing from {list}"));
+    assert_eq!(paused_src["status"], "paused");
+    assert_eq!(paused_src["read_only"], true);
+    assert_eq!(paused_src["last_synced_at"], t0);
+    assert_eq!(paused_src["calendars"].as_array().unwrap().len(), 19);
+
+    let (st, single) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{single}");
+    assert_eq!(single["status"], "paused");
+    assert_eq!(single["read_only"], true);
+    assert_eq!(single["last_synced_at"], t0);
+    assert_eq!(single["calendars"].as_array().unwrap().len(), 19);
+
+    let (st, all_cals) = h.call("GET", "/calendar/calendars", None).await;
+    assert_eq!(st, 200, "{all_cals}");
+    assert_eq!(all_cals.as_array().unwrap().len(), 19);
+
+    let (st, agenda) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-16&to=2026-11-22",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{agenda}");
+    let agenda_titles = titles(&agenda);
+    for i in 0..24 {
+        let want = format!("Weekly Event {i}");
+        assert!(
+            agenda_titles.contains(&want),
+            "missing cached event {want} while paused"
+        );
+    }
+
+    // tools::GET answers from cache with zero live RPC calls.
+    let cx = McpCx {
+        ws: WS.into(),
+        user: ME.into(),
+        bot_id: "agent".into(),
+        item_id: None,
+        session_id: Some("s_paused".into()),
+    };
+    let tool_ev: Value = serde_json::from_str(
+        &tools::call(&h.cal, &cx, tools::GET, &json!({"event": sample_ev_id}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tool_ev["live"], false);
+
+    // Paused connection enforces strict read-only (POST /sync, PATCH calendar, PUT /ics rejected 409).
+    let (st, sync_err) = h
+        .call("POST", &format!("/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(st, 409, "{sync_err}");
+    assert_eq!(sync_err["reason"], "calendar.paused");
+
+    for payload in [
+        json!({"color": "#8b5cf6"}),
+        json!({"enabled": false}),
+        json!({"detail": "busy"}),
+    ] {
+        let (st, edit_err) = h
+            .call(
+                "PATCH",
+                &format!("/calendar/calendars/{sample_cal_id}"),
+                Some(payload),
+            )
+            .await;
+        assert_eq!(st, 409, "{edit_err}");
+        assert_eq!(edit_err["reason"], "calendar.paused");
+    }
+    let work_after = h
+        .calendars(&conn)
+        .into_iter()
+        .find(|c| c.id == sample_cal_id)
+        .expect("Work calendar after rejected PATCHes");
+    assert!(work_after.enabled);
+    assert_eq!(work_after.detail, "full");
+    assert!(!work_after.color_set);
+
+    let (st, ics_src) = h
+        .call("GET", &format!("/calendar/sources/{ics_conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{ics_src}");
+    assert_eq!(ics_src["status"], "paused");
+    assert_eq!(ics_src["read_only"], true);
+    assert!(ics_src["last_synced_at"].is_null());
+
+    let (st, upload_err) = h
+        .call(
+            "PUT",
+            &format!("/calendar/sources/{ics_conn}/ics"),
+            Some(json!({"name": "a.ics", "text": "BEGIN:VCALENDAR\nEND:VCALENDAR\n"})),
+        )
+        .await;
+    assert_eq!(st, 409, "{upload_err}");
+    assert_eq!(upload_err["reason"], "calendar.paused");
+
+    // Verify still zero external calls across all paused API & tool interactions.
+    assert_eq!(
+        (
+            h.script.calendar_calls.load(Ordering::Relaxed),
+            h.script.changes_calls.load(Ordering::Relaxed),
+            h.script.list_calls.load(Ordering::Relaxed),
+            h.script.get_calls.load(Ordering::Relaxed),
+        ),
+        (
+            first_cal_calls,
+            first_chg_calls,
+            first_list_calls,
+            first_get_calls
+        ),
+        "paused read/write attempts must never touch external provider"
+    );
+
+    // Resume wakes calendar sync immediately (without advancing FakeClock) and pulls new events.
+    let resume_start = at("2026-11-18T15:00:00+08:00");
+    *h.script.on_changes.lock().unwrap() = Some(Box::new(move |cal_id, _| {
+        (cal_id == "rcal_0").then(|| {
+            Ok(Changes {
+                events: vec![RemoteEvent {
+                    id: "rev_post_resume".into(),
+                    title: Some("Post-resume sync".into()),
+                    start: When::at(resume_start),
+                    end: When::at(resume_start + 3_600_000),
+                    ..Default::default()
+                }],
+                cursor: Some("resumed".into()),
+                ..Default::default()
+            })
+        })
+    }));
+    h.conns.patch(&me(), &conn, Some(false), None).unwrap();
+
+    eventually_sync("resumed connection wakes and syncs immediately", || {
+        h.script.calendar_calls.load(Ordering::Relaxed) > first_cal_calls
+            && h.events(&sample_cal_id)
+                .iter()
+                .any(|e| e.title.as_deref() == Some("Post-resume sync"))
+            && h.cal.sync_deadline(&conn) == Some(t_paused + 5 * 60_000)
+    })
+    .await;
+
+    assert_eq!(
+        h.now(),
+        t_paused,
+        "resuming a paused connection must wake sync without advancing the clock"
+    );
+    let (st, resumed_src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(st, 200, "{resumed_src}");
+    assert_eq!(resumed_src["status"], "ok");
+    assert_eq!(resumed_src["read_only"], false);
+    assert_eq!(resumed_src["last_synced_at"], t_paused);
+
+    let (st, resumed_agenda) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-16&to=2026-11-22",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{resumed_agenda}");
+    assert!(titles(&resumed_agenda).contains(&"Post-resume sync".to_string()));
+    task.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_scoped_isolates_connections_and_rejects_other_people() {
+    let h = setup().await;
+    h.env.clock.set(at("2026-11-18T08:00:00+08:00"));
+    let chen = h.contact("陈默", steve_calendar::sources::DEMO_COLLEAGUE);
+
+    // Connect both cal_demo (conn_a) and cal_script (conn_b).
+    let conn_a = h.connect("cal_demo", &[("tz", "Asia/Shanghai")]).await;
+    assert!(
+        h.cal
+            .sync_connection(WS, &conn_a, false)
+            .await
+            .unwrap()
+            .source
+    );
+
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "b_priv".into(),
+        name: "B Private".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    let t0 = at("2026-11-19T11:00:00+08:00");
+    *h.script.all.lock().unwrap() = vec![RemoteEvent {
+        id: "rev_b".into(),
+        title: Some("B Connection Event".into()),
+        start: When::at(t0),
+        end: When::at(t0 + 3_600_000),
+        ..Default::default()
+    }];
+    let conn_b = h.connect("cal_script", &[]).await;
+    assert!(
+        h.cal
+            .sync_connection(WS, &conn_b, false)
+            .await
+            .unwrap()
+            .source
+    );
+
+    let a_cals = h.calendars(&conn_a);
+    let a_mine_cal = a_cals
+        .iter()
+        .find(|c| c.role == "owner")
+        .expect("demo owner calendar");
+    let a_person_cal = a_cals
+        .iter()
+        .find(|c| c.party_id.as_deref() == Some(chen.as_str()))
+        .expect("demo colleague person calendar");
+    let a_mine_ev = h
+        .events(&a_mine_cal.id)
+        .into_iter()
+        .next()
+        .expect("demo owner event");
+    let a_person_ev = h
+        .events(&a_person_cal.id)
+        .into_iter()
+        .next()
+        .expect("demo person event");
+    let b_cal = &h.calendars(&conn_b)[0];
+    let b_ev = &h.events(&b_cal.id)[0];
+
+    let cx = McpCx {
+        ws: WS.into(),
+        user: ME.into(),
+        bot_id: "steve".into(),
+        item_id: None,
+        session_id: None,
+    };
+    let scope_a = tools::CalendarReadScope {
+        allowed_connections: Some(std::collections::HashSet::from([conn_a.clone()])),
+        allow_other_people: false,
+    };
+
+    // Agenda sees conn_a owner events, omits conn_b and Person events.
+    let agenda: Value = serde_json::from_str(
+        &tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::AGENDA,
+            &json!({"from": "2026-11-18", "to": "2026-11-22"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let agenda_titles = titles(&agenda);
+    assert!(
+        agenda_titles.contains(&a_mine_ev.title.clone().unwrap()),
+        "{agenda}"
+    );
+    assert!(
+        !agenda_titles.contains(&"B Connection Event".to_string()),
+        "{agenda}"
+    );
+    assert!(
+        !agenda_titles.contains(&a_person_ev.title.clone().unwrap_or_default()),
+        "{agenda}"
+    );
+
+    // Search omits conn_b events under scope_a.
+    let search_b: Value = serde_json::from_str(
+        &tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::SEARCH,
+            &json!({"query": "B Connection Event"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(titles(&search_b).is_empty(), "{search_b}");
+
+    // GET succeeds for conn_a owner event, refuses conn_b and Person events.
+    let got_a: Value = serde_json::from_str(
+        &tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::GET,
+            &json!({"event": a_mine_ev.id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got_a["id"], a_mine_ev.id);
+    assert!(
+        tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::GET,
+            &json!({"event": b_ev.id}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::GET,
+            &json!({"event": a_person_ev.id}),
+        )
+        .await
+        .is_err()
+    );
+
+    // FIND_TIME works for self (`[]` or `["me"]`) and rejects other people without enumerating contacts.
+    for people in [json!([]), json!(["me"])] {
+        let slots: Value = serde_json::from_str(
+            &tools::call_scoped(
+                &h.cal,
+                &cx,
+                &scope_a,
+                tools::FIND_TIME,
+                &json!({"people": people, "duration_min": 30, "from": "2026-11-19T09:00", "to": "2026-11-19"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!slots["slots"].as_array().unwrap().is_empty(), "{slots}");
+    }
+    let err_known = tools::call_scoped(
+        &h.cal,
+        &cx,
+        &scope_a,
+        tools::FIND_TIME,
+        &json!({"people": ["陈默"], "duration_min": 30}),
+    )
+    .await
+    .unwrap_err();
+    let err_id = tools::call_scoped(
+        &h.cal,
+        &cx,
+        &scope_a,
+        tools::FIND_TIME,
+        &json!({"people": [chen], "duration_min": 30}),
+    )
+    .await
+    .unwrap_err();
+    let err_unknown = tools::call_scoped(
+        &h.cal,
+        &cx,
+        &scope_a,
+        tools::FIND_TIME,
+        &json!({"people": ["不存在的同事"], "duration_min": 30}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_known, err_unknown);
+    assert_eq!(err_id, err_unknown);
+
+    // Default unrestricted `tools::call` still sees both connections and colleague free/busy.
+    let unfiltered: Value = serde_json::from_str(
+        &tools::call(
+            &h.cal,
+            &cx,
+            tools::AGENDA,
+            &json!({"from": "2026-11-18", "to": "2026-11-22"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(titles(&unfiltered).contains(&"B Connection Event".to_string()));
+    assert!(
+        tools::call(
+            &h.cal,
+            &cx,
+            tools::FIND_TIME,
+            &json!({"people": ["陈默"], "duration_min": 30, "from": "2026-11-19T09:00", "to": "2026-11-19"}),
+        )
+        .await
+        .is_ok()
+    );
 }

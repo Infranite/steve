@@ -364,13 +364,37 @@ impl HubEnv {
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_as(&self.cookie, None, None, method, path, body)
+            .await
+    }
+
+    async fn call_as(
+        &self,
+        cookie: &str,
+        ws: Option<&str>,
+        lang: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let peer = SocketAddr::from(([127, 0, 0, 1], 18791));
+        let mut cookie_hdr = cookie.to_string();
+        if let Some(ws) = ws {
+            cookie_hdr.push_str(&format!("; steve_ws={ws}"));
+        }
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header("host", "127.0.0.1:18791")
-            .header("cookie", &self.cookie)
+            .header("cookie", cookie_hdr)
+            .header("origin", "http://127.0.0.1:18791")
             .extension(ConnectInfo(peer));
+        if let Some(ws) = ws {
+            builder = builder.header("x-steve-ws", ws);
+        }
+        if let Some(lang) = lang {
+            builder = builder.header("accept-language", lang);
+        }
         let req_body = if let Some(b) = body {
             builder = builder.header("content-type", "application/json");
             Body::from(serde_json::to_vec(&b).expect("json body"))
@@ -978,4 +1002,238 @@ async fn provider_error_switches_fallback_surface_and_escalates_card_when_all_un
         .expect("peer view");
     assert_eq!(peer_view["placement"]["bot"], peer);
     assert_eq!(peer_view["placement"]["reason"], "handoff_owner_request");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_main_bot_default_requires_instance_admin() {
+    let e = HubEnv::start(&[]).await;
+    e.refresh_local_capabilities().await;
+
+    // Put main bot steve on primary-harness so fake ACP serves its turns cleanly.
+    let (ps, pv) = e
+        .call(
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({ "harness": "primary-harness", "model": Value::Null, "perm_mode": "ask" })),
+        )
+        .await;
+    assert_eq!(ps, 200, "configure steve harness: {pv}");
+
+    let member_token = "tok_member_handoff_default";
+    steve_store::testkit::hub::api::seed_member_session(
+        &e.store,
+        "sub_member_handoff",
+        "MemberHandoff",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_handoff_default";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &e.store,
+        "usr_ws_owner_handoff",
+        "sub_ws_owner_handoff",
+        "WsOwnerHandoff",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let (steve_iid, steve_s1) = e
+        .create_item("steve", "Main bot handoff guard", "HUB:HANDOFF_MAIN")
+        .await;
+    eventually("steve session #1 settled", || async {
+        fixtures::acp_turns(&e.db, &steve_s1)
+            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .unwrap_or(false)
+    })
+    .await;
+
+    let other_bot = e.create_bot("OtherHandoffBot", "primary-harness").await;
+    let (other_iid, other_s1) = e
+        .create_item(&other_bot, "Other bot handoff", "HUB:HANDOFF_OTHER")
+        .await;
+    eventually("other session #1 settled", || async {
+        fixtures::acp_turns(&e.db, &other_s1)
+            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .unwrap_or(false)
+    })
+    .await;
+
+    let before_steve = e.store.bots().get("steve").unwrap().unwrap();
+
+    // 1. Regular member on /api/items/{id}/handoff (zh-CN default) -> 403 before ending session.
+    let (s, body) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{steve_iid}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+        "member item handoff with make_bot_default must return 403: {body}"
+    );
+    assert_eq!(e.store.sessions().of_item(&steve_iid).unwrap().len(), 1);
+    assert_ne!(
+        e.store.sessions().get(&steve_s1).unwrap().unwrap().status,
+        "ended"
+    );
+
+    // 2. Workspace-only owner on /api/sessions/{id}/handoff (en) -> 403 before ending session.
+    let (s, en_body) = e
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            Some("en"),
+            "POST",
+            &format!("/api/sessions/{steve_s1}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the instance admin can change the main Bot's model settings")
+        ),
+        "ws owner session handoff with make_bot_default must return en 403: {en_body}"
+    );
+    assert_eq!(e.store.sessions().of_item(&steve_iid).unwrap().len(), 1);
+
+    // 3. Non-admin switching a non-main item onto steve with make_bot_default: true -> 403.
+    let (s, switch_body) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{other_iid}/handoff"),
+            Some(json!({
+                "bot": "steve",
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s, switch_body["error"].as_str()),
+        (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+        "non-admin switching to steve with make_bot_default must return 403: {switch_body}"
+    );
+    assert_eq!(e.store.sessions().of_item(&other_iid).unwrap().len(), 1);
+
+    let after_refused = e.store.bots().get("steve").unwrap().unwrap();
+    assert_eq!(after_refused.harness, before_steve.harness);
+    assert_eq!(after_refused.model, before_steve.model);
+
+    // 4. Non-admin handing off steve with make_bot_default: true on unchanged defaults succeeds (no default change).
+    let (s, same_v) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{steve_iid}/handoff"),
+            Some(json!({ "make_bot_default": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "same-surface handoff on steve failed: {same_v}");
+    assert!(same_v.get("bot_default_updated").is_none());
+    let steve_s2 = same_v["session"].as_str().unwrap().to_string();
+    eventually("steve session #2 settled", || async {
+        fixtures::acp_turns(&e.db, &steve_s2)
+            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 5. Non-admin handing off steve with make_bot_default: false succeeds without mutating steve.
+    let (s, one_off_v) = e
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{steve_iid}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": false
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "one-off handoff on steve failed: {one_off_v}");
+    assert!(one_off_v.get("bot_default_updated").is_none());
+    assert_eq!(
+        e.store.bots().get("steve").unwrap().unwrap().harness,
+        "primary-harness"
+    );
+    let steve_s3 = one_off_v["session"].as_str().unwrap().to_string();
+    eventually("steve session #3 settled", || async {
+        fixtures::acp_turns(&e.db, &steve_s3)
+            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 6. Non-admin updating non-main bot's default via handoff succeeds.
+    let (s, other_v) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{other_iid}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "non-main bot handoff default failed: {other_v}");
+    assert_eq!(other_v["bot_default_updated"]["bot"], other_bot);
+    let updated_other = e.store.bots().get(&other_bot).unwrap().unwrap();
+    assert_eq!(updated_other.harness, "alt-harness");
+    assert_eq!(updated_other.model.as_deref(), Some("alt-model-2"));
+
+    // 7. Instance admin updating steve's default via session handoff succeeds.
+    let (s, admin_v) = e
+        .call_as(
+            &e.cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/sessions/{steve_s3}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "admin handoff default on steve failed: {admin_v}");
+    assert_eq!(admin_v["bot_default_updated"]["bot"], "steve");
+    let updated_steve = e.store.bots().get("steve").unwrap().unwrap();
+    assert_eq!(updated_steve.harness, "alt-harness");
+    assert_eq!(updated_steve.model.as_deref(), Some("alt-model-2"));
 }

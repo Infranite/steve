@@ -162,6 +162,17 @@ pub struct HealthOut {
     pub error_at: i64,
 }
 
+/// Outcome of a background live-connection health report (`record_while_live`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveHealthOutcome {
+    /// Row was live (`ok` or `error`) and health was recorded.
+    Recorded,
+    /// Row was missing or no longer live (`reauth`, `paused`, or `revoked`); left untouched.
+    SkippedNotLive,
+    /// Persisting health failed due to a store error.
+    WriteFailed,
+}
+
 /// `ConnectionOut`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConnectionOut {
@@ -2437,6 +2448,25 @@ impl Connections {
         }
     }
 
+    /// Records a health outcome from a background live-only task (`ok`/`error` connections only).
+    ///
+    /// Unlike [`Self::record`] (used by manual checks/refresh and explicit callers), this refuses
+    /// to overwrite a concurrent transition into non-live states such as `reauth`, `paused`, or
+    /// `revoked` with a stale `Health::Ok` or `Health::Failed`.
+    pub async fn record_while_live(&self, ws: &str, id: &str, h: Health) -> LiveHealthOutcome {
+        let (ws, id) = (ws.to_string(), id.to_string());
+        match self
+            .blocking(move |c| c.record_sync_inner(&ws, &id, &h, true))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::error!("could not record connection health");
+                LiveHealthOutcome::WriteFailed
+            }
+        }
+    }
+
     /// Changes a connection's `config` in place, for what an adapter learned while working (Feishu:
     /// a permission a call was refused for). `f` returns whether it changed anything; only then is
     /// the row written (without a revision bump) and a change published, so the 接入 page updates
@@ -2537,13 +2567,41 @@ impl Connections {
     }
 
     fn record_sync(&self, ws: &str, id: &str, h: &Health) -> VaultResult<()> {
+        self.record_sync_inner(ws, id, h, false).map(|_| ())
+    }
+
+    fn record_sync_inner(
+        &self,
+        ws: &str,
+        id: &str,
+        h: &Health,
+        require_live: bool,
+    ) -> VaultResult<LiveHealthOutcome> {
         let now = self.now();
         self.0.m.store.write(|tx| {
             let Some(mut r) = ConnectionRows(tx).get(id)?.filter(|r| r.workspace_id == ws) else {
-                return Ok(());
+                return Ok(LiveHealthOutcome::SkippedNotLive);
             };
             if matches!(r.status.as_str(), "paused" | "revoked") {
-                return Ok(());
+                return Ok(LiveHealthOutcome::SkippedNotLive);
+            }
+            if require_live && !matches!(r.status.as_str(), "ok" | "error") {
+                // Bounded status label for Prometheus cardinality hygiene.
+                let status_label = match r.status.as_str() {
+                    "reauth" => "reauth",
+                    _ => "other",
+                };
+                metrics::counter!(
+                    "steve_connections_stale_live_health_skipped_total",
+                    "status" => status_label
+                )
+                .increment(1);
+                tracing::debug!(
+                    connection = %id,
+                    current_status = %r.status,
+                    "skipping stale live health report for non-live connection"
+                );
+                return Ok(LiveHealthOutcome::SkippedNotLive);
             }
             let before = (r.status.clone(), r.health.fails);
             match h {
@@ -2583,7 +2641,7 @@ impl Connections {
                 tx.emit(steve_types::DomainEvent::from(steve_types::ChannelsEvent::Connection { id: { let value: String = id.into(); steve_types::ConnectionId::from(value) },
                 ws: { let value: String = ws.into(); steve_types::WorkspaceId::from(value) }, }));
             }
-            Ok(())
+            Ok(LiveHealthOutcome::Recorded)
         })
     }
 
@@ -2712,7 +2770,7 @@ impl Connections {
             let h = tokio::time::timeout(HEALTH_TIMEOUT, p.health(&self.cx_of(&r)))
                 .await
                 .unwrap_or_else(|_| Health::Failed("health check timed out".into()));
-            self.record(&r.workspace_id, &r.id, h).await;
+            let _ = self.record_while_live(&r.workspace_id, &r.id, h).await;
             n += 1;
         }
         n
@@ -2826,7 +2884,7 @@ impl steve_runtime::due::DueSource for ConnectionJob {
                 let h = tokio::time::timeout(HEALTH_TIMEOUT, p.health(&self.c.cx_of(&r)))
                     .await
                     .unwrap_or_else(|_| Health::Failed("health check timed out".into()));
-                self.c.record(&r.workspace_id, &r.id, h).await;
+                let _ = self.c.record_while_live(&r.workspace_id, &r.id, h).await;
             } else {
                 let _ = self.c.refresh(&r.workspace_id, &r.id, false).await;
             }

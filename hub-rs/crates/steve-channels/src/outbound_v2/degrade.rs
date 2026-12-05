@@ -5,8 +5,9 @@
 use steve_channel_api::{
     AccountMode, CapabilityState, CardAction, CardSpec, CardTone, ChannelCapabilities,
     ChannelHello, ContentBlock, ContentFidelity, ContentProvenance, DegradationCode, InlineNode,
-    MentionTarget, MessageContent, MessageLocator, OutboundTarget, PrincipalId, PrincipalRef,
-    RemoteSpaceId, RichTextSpec, SemanticCard, SpaceKind, TextStyleFlags, ThreadTarget,
+    MentionTarget, MessageContent, MessageLocator, OutboundTarget, PrincipalId, PrincipalKind,
+    PrincipalRef, RemoteSpaceId, RichTextSpec, SemanticCard, SpaceKind, TextStyleFlags,
+    ThreadTarget,
 };
 
 use super::chunk::{ChunkInput, chunk_content};
@@ -67,10 +68,8 @@ impl OutboundAttribution {
 pub enum MentionPlacement {
     /// Prepend `@requester ` at the start of the first chunk (group reply to another person).
     InlinePrefix,
-    /// Include `@requester` inside the structured footer (`发送给 @requester`), e.g. owner's own
-    /// `/bot` trigger in a group on their delegated account.
-    FooterRecipient,
-    /// Do not inject an automatic `@mention` (e.g. 1:1 DM or SelfNote or no requester).
+    /// Do not inject an automatic `@mention` (self-replies for both `Bot` and `DelegatedUser`,
+    /// 1:1 DM, SelfNote, or no requester).
     None,
 }
 
@@ -120,8 +119,11 @@ pub struct OutboundPlan {
 }
 
 /// Determines `@提问人` placement for both `Bot` and `DelegatedUser` (`Mode::Own`) accounts.
+///
+/// Only human requesters other than `self_principal_id` receive an inline mention in group spaces;
+/// bots and system senders are never `@`-mentioned.
 pub fn resolve_mention_placement(
-    mode: AccountMode,
+    _mode: AccountMode,
     space_kind: SpaceKind,
     self_principal_id: &PrincipalId,
     requester: Option<&PrincipalRef>,
@@ -129,18 +131,21 @@ pub fn resolve_mention_placement(
     let Some(req) = requester else {
         return MentionPlacement::None;
     };
+    if !matches!(
+        req.kind,
+        PrincipalKind::Human | PrincipalKind::ExternalGuest
+    ) {
+        return MentionPlacement::None;
+    }
     if matches!(space_kind, SpaceKind::Direct | SpaceKind::SelfNote) {
         return MentionPlacement::None;
     }
     if req.id != *self_principal_id {
-        // In group/topic spaces, replying to another person ALWAYS @mentions them — including
+        // In group/topic spaces, replying to another person @mentions them inline — including
         // DelegatedUser (`Mode::Own`), fixing the legacy Bot-only restriction.
         MentionPlacement::InlinePrefix
-    } else if mode == AccountMode::DelegatedUser {
-        // Owner triggered `/bot` on their own delegated account in a group: show recipient
-        // cleanly inside the structured footer (`发送给 @Owner`) instead of self-prefixing.
-        MentionPlacement::FooterRecipient
     } else {
+        // Never @-mention when the replied-to sender IS the replying account (Bot and Own alike).
         MentionPlacement::None
     }
 }
@@ -261,24 +266,19 @@ pub fn plan_outbound(intent: &OutboundIntent, hello: &ChannelHello) -> OutboundP
         intent.requester.as_ref(),
     );
 
-    let mut attribution = intent.attribution.clone();
-    if mention_placement == MentionPlacement::FooterRecipient
-        && attribution.recipient.is_none()
-        && let Some(req) = &intent.requester
-    {
-        attribution.recipient = Some(req.clone());
-    }
-
     let lead_mention = match mention_placement {
-        MentionPlacement::InlinePrefix => intent.requester.as_ref().map(|req| {
-            let is_self = req.id == hello.self_principal.id;
-            InlineNode::mention_user(req.clone(), is_self)
-        }),
-        MentionPlacement::FooterRecipient | MentionPlacement::None => None,
+        MentionPlacement::InlinePrefix => intent
+            .requester
+            .as_ref()
+            .map(|req| InlineNode::mention_user(req.clone(), false)),
+        MentionPlacement::None => None,
     };
 
-    let footer_inlines =
-        build_footer_inlines(hello.account_mode, &hello.self_principal.id, &attribution);
+    let footer_inlines = build_footer_inlines(
+        hello.account_mode,
+        &hello.self_principal.id,
+        &intent.attribution,
+    );
 
     let rich_spec = caps.rich_text.spec();
     let card_spec = match &caps.cards {
@@ -837,8 +837,15 @@ pub(crate) fn build_footer_inlines(
         } else {
             out.push(InlineNode::text("发送给 "));
         }
-        let is_self = rec.id == *self_principal_id;
-        out.push(InlineNode::mention_user(rec.clone(), is_self));
+        if matches!(
+            rec.kind,
+            PrincipalKind::Human | PrincipalKind::ExternalGuest
+        ) {
+            let is_self = rec.id == *self_principal_id;
+            out.push(InlineNode::mention_user(rec.clone(), is_self));
+        } else {
+            out.push(InlineNode::text(rec.readable_label()));
+        }
     }
     Some(out)
 }
@@ -920,5 +927,243 @@ pub(crate) fn provenance_for(degradations: &[DegradationCode]) -> ContentProvena
 fn push_unique(list: &mut Vec<DegradationCode>, code: DegradationCode) {
     if !list.contains(&code) {
         list.push(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_channel_api::{
+        ChannelLimits, PlatformCode, PluginId, RealmId, TenantInfo, WritePolicy,
+    };
+
+    fn test_hello(mode: AccountMode, self_id: &str) -> ChannelHello {
+        let caps = steve_channel_api::ChannelCapabilities {
+            threads: CapabilityState::available(steve_channel_api::ThreadSpec {
+                model: steve_channel_api::ThreadModel::SubStream,
+                can_start_from_message: true,
+                can_create_standalone_topic: false,
+                supports_broadcast_to_space: false,
+                supports_thread_history: true,
+            }),
+            reply_quote: CapabilityState::available(steve_channel_api::ReplyQuoteSpec {
+                supports_inbound_quote: true,
+                supports_outbound_quote: true,
+                supports_quote_inside_thread: true,
+                degrades_to_prefix_quote: false,
+            }),
+            rich_text: CapabilityState::available(RichTextSpec {
+                inbound_styles: TextStyleFlags::NONE,
+                outbound_styles: TextStyleFlags::NONE.bold().italic().code(),
+                supports_code_blocks: true,
+                supports_lists: true,
+                supports_headings: true,
+                supports_block_quotes: true,
+                supports_dividers: true,
+                supports_footer_block: false,
+                supports_inline_mentions: true,
+                supports_custom_emoji: false,
+            }),
+            attachments: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            cards: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::ModeUnsupported,
+            ),
+            editing: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            deletion: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            reactions: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            read_state: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            history: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            audience: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            interactivity: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::ModeUnsupported,
+            ),
+            signals: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            native_links: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            directory: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::PlatformUnsupported,
+            ),
+            live_turn: CapabilityState::unavailable(
+                steve_channel_api::CapabilityGapReason::ModeUnsupported,
+            ),
+        };
+        ChannelHello {
+            protocol_version: steve_channel_api::CHANNEL_PROTOCOL_VERSION,
+            plugin_id: PluginId::from("test"),
+            plugin_version: "0.1.0".into(),
+            platform_code: PlatformCode::from("feishu"),
+            profiles: Vec::new(),
+            account_mode: mode,
+            realm: RealmId::from("lark-t1"),
+            tenant: TenantInfo::unknown(),
+            self_org_profile: None,
+            self_principal: PrincipalRef::human(self_id, "Owner"),
+            auth_state: steve_channel_api::AuthState::Ready,
+            write_policy: WritePolicy::Allowed,
+            time_precision_ms: 1,
+            time_ms: steve_channel_api::TimestampMs::new(1_000),
+            limits: ChannelLimits::default(),
+            capabilities: caps,
+        }
+    }
+
+    #[test]
+    fn mention_placement_matrix_covers_bot_delegated_self_and_dm() {
+        let self_id = PrincipalId::from("u_self");
+        let self_ref = PrincipalRef::human("u_self", "Owner");
+        let peer_ref = PrincipalRef::human("u_peer", "Alice");
+
+        for group_kind in [SpaceKind::Group, SpaceKind::Channel, SpaceKind::Forum] {
+            assert_eq!(
+                resolve_mention_placement(AccountMode::Bot, group_kind, &self_id, Some(&peer_ref)),
+                MentionPlacement::InlinePrefix
+            );
+            assert_eq!(
+                resolve_mention_placement(AccountMode::Bot, group_kind, &self_id, Some(&self_ref)),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    group_kind,
+                    &self_id,
+                    Some(&peer_ref),
+                ),
+                MentionPlacement::InlinePrefix
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    group_kind,
+                    &self_id,
+                    Some(&self_ref),
+                ),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(AccountMode::DelegatedUser, group_kind, &self_id, None),
+                MentionPlacement::None
+            );
+        }
+
+        for private_kind in [SpaceKind::Direct, SpaceKind::SelfNote] {
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    private_kind,
+                    &self_id,
+                    Some(&peer_ref),
+                ),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::DelegatedUser,
+                    private_kind,
+                    &self_id,
+                    Some(&self_ref),
+                ),
+                MentionPlacement::None
+            );
+            assert_eq!(
+                resolve_mention_placement(
+                    AccountMode::Bot,
+                    private_kind,
+                    &self_id,
+                    Some(&peer_ref)
+                ),
+                MentionPlacement::None
+            );
+        }
+    }
+
+    #[test]
+    fn delegated_self_reply_omits_mention_and_footer() {
+        let hello = test_hello(AccountMode::DelegatedUser, "u_owner");
+        let plan = plan_outbound(
+            &OutboundIntent {
+                space_id: RemoteSpaceId::from("oc_1"),
+                space_kind: SpaceKind::Group,
+                thread: ThreadTarget::MainTimeline,
+                reply_to: None,
+                broadcast_to_space: false,
+                body: OutboundBody::Markdown("[AI] 收到".into()),
+                requester: Some(PrincipalRef::human("u_owner", "Owner")),
+                attribution: OutboundAttribution::default(),
+                idempotency_key: "k1".into(),
+                silent: false,
+                suppress_link_previews: false,
+            },
+            &hello,
+        );
+        assert_eq!(plan.mention_placement, MentionPlacement::None);
+        assert_eq!(plan.chunks.len(), 1);
+        let chunk = &plan.chunks[0];
+        assert!(!chunk.mentions_self());
+        assert!(
+            !chunk
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Footer { .. })),
+            "delegated self reply must not emit a footer: {:?}",
+            chunk.blocks
+        );
+        assert!(chunk.plain_fallback.contains("[AI] 收到"));
+        assert!(!chunk.plain_fallback.contains("发送给"));
+        assert!(!chunk.plain_fallback.contains(DEFAULT_AI_SIGNATURE));
+    }
+
+    #[test]
+    fn non_human_requesters_are_never_at_mentioned_in_body_or_footer() {
+        let self_id = PrincipalId::from("u_self");
+        let bot_ref = PrincipalRef::bot("bot_alarm", "AlarmBot");
+        let sys_ref = PrincipalRef::system("sys_1");
+
+        for group_kind in [SpaceKind::Group, SpaceKind::Channel, SpaceKind::Forum] {
+            for mode in [AccountMode::Bot, AccountMode::DelegatedUser] {
+                assert_eq!(
+                    resolve_mention_placement(mode, group_kind, &self_id, Some(&bot_ref)),
+                    MentionPlacement::None
+                );
+                assert_eq!(
+                    resolve_mention_placement(mode, group_kind, &self_id, Some(&sys_ref)),
+                    MentionPlacement::None
+                );
+            }
+        }
+
+        let footer = build_footer_inlines(
+            AccountMode::Bot,
+            &self_id,
+            &OutboundAttribution {
+                signature: None,
+                recipient: Some(bot_ref),
+                show_ai_mark: false,
+            },
+        )
+        .expect("recipient footer present");
+        assert!(
+            !footer
+                .iter()
+                .any(|node| matches!(node, InlineNode::Mention { .. })),
+            "bot recipient must degrade to plain text instead of @mention: {footer:?}"
+        );
     }
 }

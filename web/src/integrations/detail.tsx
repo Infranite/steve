@@ -419,8 +419,10 @@ function DetailBody({
   }
 
   const handle = displayableHandle(c)
+  const tenant = c.tenant_name?.trim()
   const metaParts: string[] = [resolved.providerName]
   if (c.plugin_id && c.plugin_id !== resolved.providerId) metaParts.push(c.plugin_id)
+  if (tenant && tenant !== name && tenant !== resolved.providerName) metaParts.push(tenant)
   if (c.identity === "bot") metaParts.push(t("integrations:view.botTag"))
   if (handle) metaParts.push(handle)
 

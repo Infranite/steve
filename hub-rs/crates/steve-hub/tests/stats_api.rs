@@ -1113,3 +1113,206 @@ async fn custom_price_table_notes_store_codes_and_project_by_request_language() 
     assert_eq!(zh_custom["prices"][0]["note"], zh_official_note);
     assert_eq!(zh_custom["prices"][1]["note"], zh_combined);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prices_sync_requires_instance_admin() {
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, seen) = catalog_server(mode).await;
+    let e = start_with(&[("STEVE_PRICE_CATALOG_URL", url)]).await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let member_token = "tok_member_prices_sync";
+    steve_store::testkit::hub::api::seed_member_session(
+        &store,
+        "sub_member_prices_sync",
+        "MemberPricesSync",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_prices_sync";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &store,
+        "usr_ws_owner_prices_sync",
+        "sub_ws_owner_prices_sync",
+        "WsOwnerPricesSync",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+    drop(store);
+
+    let call_sync = |cookie: &str, lang: Option<&str>| {
+        let http = e.http.clone();
+        let endpoint = format!("{}/api/stats/prices/sync", e.base);
+        let cookie = cookie.to_string();
+        let lang = lang.map(str::to_string);
+        async move {
+            let mut req = http
+                .post(endpoint)
+                .header("cookie", cookie)
+                .json(&json!({}));
+            if let Some(l) = lang {
+                req = req.header("accept-language", l);
+            }
+            let r = req.send().await.expect("request");
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
+            )
+        }
+    };
+
+    for cookie in [&member_cookie, &ws_owner_cookie] {
+        let (s, body) = call_sync(cookie, None).await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("仅实例管理员可以手动同步价格表")),
+            "expected instance-admin 403 for prices/sync: {body}"
+        );
+    }
+    let (s, en_body) = call_sync(&member_cookie, Some("en")).await;
+    assert_eq!(
+        (s, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the instance admin can sync the price catalog")
+        ),
+        "expected localized en 403 error: {en_body}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let (s, body) = e
+        .call("POST", "/api/stats/prices/sync", Some(json!({})))
+        .await;
+    assert_eq!(
+        (s, &body["models"], &body["changed"]),
+        (200, &json!(2), &json!(2)),
+        "{body}"
+    );
+    assert!(!seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prices_put_requires_workspace_owner() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let member_token = "tok_member_prices_put";
+    steve_store::testkit::hub::api::seed_member_session(
+        &store,
+        "sub_member_prices_put",
+        "MemberPricesPut",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let admin_member_token = "tok_admin_member_prices_put";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &store,
+        "usr_admin_member_prices_put",
+        "sub_admin_member_prices_put",
+        "AdminMemberPricesPut",
+        "owner",
+        "default",
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    let ws_owner_token = "tok_ws_owner_prices_put";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &store,
+        "usr_ws_owner_prices_put",
+        "sub_ws_owner_prices_put",
+        "WsOwnerPricesPut",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+    drop(store);
+
+    let put_as = |cookie: &str, body: Value, lang: Option<&str>| {
+        let http = e.http.clone();
+        let endpoint = format!("{}/api/stats/prices", e.base);
+        let cookie = cookie.to_string();
+        let lang = lang.map(str::to_string);
+        async move {
+            let mut req = http.put(endpoint).header("cookie", cookie).json(&body);
+            if let Some(l) = lang {
+                req = req.header("accept-language", l);
+            }
+            let r = req.send().await.expect("request");
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
+            )
+        }
+    };
+
+    // 1. Plain member and non-ws-owner instance admin are refused before validation/write.
+    for payload in [
+        prices(8.0),
+        json!({"prices": [{"match": "a", "input": -1, "output": 1, "cache_read": 0, "cache_write": 0}]}),
+        json!({"prices": null}),
+    ] {
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = put_as(cookie, payload.clone(), None).await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改自定义价格表")),
+                "expected 403 for {payload}: {body}"
+            );
+        }
+    }
+    let (s, en_body) = put_as(&member_cookie, prices(8.0), Some("en")).await;
+    assert_eq!(
+        (s, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only this workspace's owner can update custom pricing")
+        ),
+        "expected en 403 error: {en_body}"
+    );
+    assert_eq!(fixtures::price_history(&e.db).unwrap().0, 0);
+
+    // 2. Workspace owner (even with users.role = member) can save custom prices.
+    let (s, saved) = put_as(&ws_owner_cookie, prices(8.0), None).await;
+    assert_eq!(s, 200, "workspace owner prices save: {saved}");
+    let (_, cur) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(cur["custom"], json!(true));
+    assert_eq!(cur["prices"][0]["input"], json!(8.0));
+
+    // 3. Non-ws-owners cannot overwrite or reset custom prices either.
+    for payload in [prices(2.0), json!({"prices": null})] {
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = put_as(cookie, payload.clone(), None).await;
+            assert_eq!(s, 403, "expected 403 on overwrite/reset {payload}: {body}");
+        }
+    }
+    let (_, still) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(still["custom"], json!(true));
+    assert_eq!(still["prices"][0]["input"], json!(8.0));
+
+    // 4. Workspace owner can reset back to defaults.
+    let (s, reset_out) = put_as(&ws_owner_cookie, json!({"prices": null}), None).await;
+    assert_eq!(s, 200, "workspace owner prices reset: {reset_out}");
+    let (_, after_reset) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(after_reset["custom"], json!(false));
+    assert_eq!(fixtures::price_history(&e.db).unwrap().0, 2);
+}

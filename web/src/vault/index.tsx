@@ -11,7 +11,7 @@ import { go, Page, Row, Segmented, Meta, Empty, Chips, Panel, Section, Note, Bla
 import { ActorAvatar } from "@/components/actor-avatar"
 import { cn } from "cn"
 import { Select } from "@/view-shared"
-import { st, tm, botName, toast } from "@/store"
+import { isWorkspaceOwner, st, tm, botName, toast, useShellStore } from "@/store"
 import { accountsApi, type RAccount } from "@/api/accounts"
 import { vaultApi, keyStoreState, SENS_LABEL, MODE_LABEL, USE_STATUS, type RItem, type RField, type RUse, type RVaultStatus, type Sensitivity } from "@/api/vault"
 import { useBusy, report } from "@/accounts/load"
@@ -68,6 +68,8 @@ export function RecoveryCode({ code, onDone, title }: { code: string; onDone: ()
 }
 function EnableVault({ onDone }: { onDone: () => void }) {
   const t = useT()
+  useShellStore()
+  const wsOwner = isWorkspaceOwner()
   const [code, setCode] = useState<string | null>(null), [busy, act] = useBusy()
   if (code) return <RecoveryCode code={code} onDone={() => { setCode(null); onDone() }} />
   return (
@@ -75,13 +77,17 @@ function EnableVault({ onDone }: { onDone: () => void }) {
       <div className="flex items-start gap-3"><Tile I={LockIcon} className="size-10 rounded-xl bg-blue/10 text-blue" /><div><div className="type-headline">{t("vault:enable.title")}</div>
         <div className="mt-1 type-callout text-muted-foreground">{t("vault:enable.body")}</div></div></div>
       <div className="type-callout text-muted-foreground">{t("vault:enable.note")}</div>
-      <Button className="self-start" disabled={busy} onClick={() => void act(() => vaultApi.init()).then((r) => r && setCode(r.recovery_code))} data-vault-init>{busy && <Spinner />}{t("vault:enable.title")}</Button>
+      {wsOwner
+        ? <Button className="self-start" disabled={busy} onClick={() => void act(() => vaultApi.init()).then((r) => r && setCode(r.recovery_code))} data-vault-init>{busy && <Spinner />}{t("vault:enable.title")}</Button>
+        : <p className="type-footnote text-muted-foreground" data-vault-owner-only>{t("vault:enable.ownerOnly")}</p>}
     </div>
   )
 }
 function KeychainBanner({ s }: { s: RVaultStatus }) {
   const t = useT()
-  return s.initialized && s.keychain !== "ok" ? <Notice tone="attention" className="mb-8" role="alert" data-keychain={s.keychain}>{t("vault:keychainBanner", { state: keyStoreState(s) })}{s.keychain === "missing" && <> · <a className="font-medium steve-link" href="#/settings/vault">{t("vault:recoverWithCode")}</a></>}</Notice> : null
+  useShellStore()
+  const wsOwner = isWorkspaceOwner()
+  return s.initialized && s.keychain !== "ok" ? <Notice tone="attention" className="mb-8" role="alert" data-keychain={s.keychain}>{t("vault:keychainBanner", { state: keyStoreState(s) })}{s.keychain === "missing" && (wsOwner ? <> · <a className="font-medium steve-link" href="#/settings/vault">{t("vault:recoverWithCode")}</a></> : <> · {t("vault:settings.ownerOnly")}</>)}</Notice> : null
 }
 
 /* ═════════ 保险箱首页 ═════════ */

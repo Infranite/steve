@@ -175,8 +175,19 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) use crate::js::num_value as js_num;
 
 pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
+    me_with_build(st, c, crate::build_commit(), crate::build_channel()).await
+}
+
+async fn me_with_build(
+    st: AppState,
+    c: Ctx,
+    build_commit: Option<&str>,
+    build_channel: Option<&str>,
+) -> ApiResult {
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
+    let build_commit = crate::normalize_build_value(build_commit).map(str::to_owned);
+    let build_channel = crate::normalize_build_value(build_channel).map(str::to_owned);
     st.read(move |r| {
         let ws = super::workspaces_out(r.workspaces_of_user(&c.me)?);
         let person = r.member_identity(&c.ws, &c.me)?;
@@ -196,7 +207,23 @@ pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> Api
                 user.insert("subtitle".into(), json!(sub));
             }
         }
-        ok(json!({ "user": user, "person": person, "timezone": timezone, "version": version, "web_version": web_version, "workspaces": objs(ws), "workspace": c.ws, "client": c.client }))
+        let mut body = json!({
+            "user": user,
+            "person": person,
+            "timezone": timezone,
+            "version": version,
+            "web_version": web_version,
+            "build_commit": build_commit,
+            "workspaces": objs(ws),
+            "workspace": c.ws,
+            "client": c.client
+        });
+        if let Some(channel) = build_channel {
+            body.as_object_mut()
+                .expect("me response is a JSON object")
+                .insert("build_channel".into(), json!(channel));
+        }
+        ok(body)
     })
     .await
 }
@@ -283,6 +310,10 @@ struct Shell {
     version: String,
     #[serde(rename = "web_version")]
     web_version: String,
+    #[serde(rename = "build_commit")]
+    build_commit: Option<String>,
+    #[serde(rename = "build_channel", skip_serializing_if = "Option::is_none")]
+    build_channel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<UpdateNotice>,
     owner: bool,
@@ -308,10 +339,29 @@ pub async fn shell(
     Extension(c): Extension<Ctx>,
     headers: HeaderMap,
 ) -> ApiResult {
+    shell_with_build(
+        st,
+        c,
+        headers,
+        crate::build_commit(),
+        crate::build_channel(),
+    )
+    .await
+}
+
+async fn shell_with_build(
+    st: AppState,
+    c: Ctx,
+    headers: HeaderMap,
+    build_commit: Option<&str>,
+    build_channel: Option<&str>,
+) -> ApiResult {
     let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
     let update = update(&st, owner);
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
+    let build_commit = crate::normalize_build_value(build_commit).map(str::to_owned);
+    let build_channel = crate::normalize_build_value(build_channel).map(str::to_owned);
     let modules = st.optional_modules;
     let harness_names = st
         .cfg
@@ -356,6 +406,8 @@ pub async fn shell(
             &Shell {
                 version,
                 web_version,
+                build_commit,
+                build_channel,
                 update,
                 owner,
                 me,
@@ -1254,6 +1306,29 @@ pub async fn settings_patch(
     let Value::Object(p) = body(&b)? else {
         return Err(ApiError::Invalid(vec![String::new()]));
     };
+    let owner_only_msg = if steve_core::models::touches_workspace_owner_setting(&p) {
+        let msg = steve_i18n::t!("hub.settings.owner_only");
+        let (ws, me) = (c.ws.clone(), c.me.clone());
+        let owner = st
+            .read(move |r| {
+                r.raw_store()
+                    .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .await?;
+        if !owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "workspace_settings",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::Json(403, msg));
+        }
+        Some(msg)
+    } else {
+        None
+    };
     let mut values = Obj::new();
     for (key, val) in &p {
         let s = crate::js::string(val);
@@ -1266,31 +1341,22 @@ pub async fn settings_patch(
             )));
         }
     }
-    if values.contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING)
-        && let Some(store) = super::bot_dispatch::store(&st).cloned()
-    {
-        let ws = c.ws.clone();
-        let me = c.me.clone();
-        let owner = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                Ok::<_, steve_store::StoreError>(
-                    steve_store::Members::new(r).role(&ws, &me)?.as_deref() == Some("owner"),
-                )
-            })
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-        if !owner {
-            return Err(ApiError::Json(
-                403,
-                steve_i18n::t!("hub.dispatch.owner_only"),
-            ));
-        }
-    }
     st.write(move |r| {
-        r.settings_set(&c.ws, &values, &c.me)?;
-        ok_true()
+        r.raw_store().write::<_, ApiError>(|w| {
+            if let Some(msg) = owner_only_msg {
+                if !steve_core::models::is_workspace_owner(w, &c.ws, &c.me)? {
+                    metrics::counter!(
+                        "steve_security_refusals_total",
+                        "boundary" => "workspace_settings",
+                        "reason" => "workspace_owner_required"
+                    )
+                    .increment(1);
+                    return Err(ApiError::Json(403, msg));
+                }
+            }
+            r.settings_set(&c.ws, &values, &c.me)?;
+            ok_true()
+        })
     })
     .await
 }
@@ -1300,6 +1366,27 @@ pub async fn models_get(State(st): State<AppState>, Extension(c): Extension<Ctx>
     ok(st.domain.models_view(&c.ws).await?)
 }
 
+async fn require_models_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError> {
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let owner = st
+        .read(move |r| {
+            r.raw_store()
+                .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if owner {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "models_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")))
+}
+
 /// `{"purposes": {"route": {"models": [...], "effort": "high"} | null}, "agents": {"codex": "id" | null}}`;
 /// answers the new view. Takes effect on the next call.
 pub async fn models_patch(
@@ -1307,10 +1394,23 @@ pub async fn models_patch(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    require_models_workspace_owner(&st, &c).await?;
     let v = body(&b)?;
     let harnesses = st.domain.harnesses(false).await?;
     let values = steve_core::models::validate(&v, &harnesses).map_err(ApiError::bad_request)?;
-    st.domain.models_write(&c.ws, &values, &c.me).await?;
+    if !st
+        .domain
+        .models_write_if_owner(&c.ws, &values, &c.me)
+        .await?
+    {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "models_settings",
+            "reason" => "workspace_owner_required"
+        )
+        .increment(1);
+        return Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")));
+    }
     ok(st.domain.models_view(&c.ws).await?)
 }
 
@@ -1442,7 +1542,7 @@ pub async fn config_draft(
         );
     }
     ok(Value::Object(
-        st.domain.config_draft(&c.ws, &target, &text).await?,
+        st.domain.config_draft(&c.ws, &c.me, &target, &text).await?,
     ))
 }
 
@@ -1631,7 +1731,7 @@ fn instance_owner(c: &Ctx) -> Result<(), ApiError> {
     owner_or(c, || steve_i18n::t!("hub.workspaces.owner_only"))
 }
 
-fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
+pub(super) fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
     if c.user.get("role").and_then(Value::as_str) == Some("owner") {
         Ok(())
     } else {
@@ -2184,4 +2284,246 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/system/outbox/revive", post(misc::system_outbox_revive))
         .route("/system/health", get(misc::system_health))
         .route("/system/web-perf", post(misc::system_web_perf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::config::Config;
+    use crate::wire::{core::CoreDomain, store::StoreBackend};
+    use std::sync::Arc;
+
+    fn test_app_state() -> (tempfile::TempDir, AppState, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().to_string();
+        let cfg = Arc::new(
+            Config::from_vars(|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VERSION" => Some("0.24.2".into()),
+                "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_FORBID_REAL_HOSTS" => Some("1".into()),
+                "STEVE_NO_RESUME" => Some("1".into()),
+                "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let store = steve_store::Store::open(
+            dir.path().join("steve.sqlite3"),
+            steve_store::FnPublisher(|_| {}),
+        )
+        .unwrap();
+        store.ensure_workspace().unwrap();
+        let uid = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let domain = CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        let st = AppState::new(cfg, StoreBackend(store), domain, bus);
+        let cx = Ctx {
+            user: serde_json::from_value(json!({"id": uid, "role": "owner"})).unwrap(),
+            me: uid,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        (dir, st, cx)
+    }
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn me_and_shell_expose_build_commit_and_channel() {
+        let (_dir, st, cx) = test_app_state();
+        let sha_a = "afdc761960000000000000000000000000000000";
+        let sha_b = "b01dface70000000000000000000000000000000";
+        let expected_commit = serde_json::to_value(crate::build_commit()).unwrap();
+        let expected_channel = crate::build_channel();
+
+        let me_default =
+            resp_json(me(State(st.clone()), Extension(cx.clone())).await.unwrap()).await;
+        assert_eq!(me_default["version"], "0.24.2");
+        assert_eq!(me_default["build_commit"], expected_commit);
+        assert_eq!(
+            me_default
+                .as_object()
+                .unwrap()
+                .get("build_channel")
+                .and_then(Value::as_str),
+            expected_channel
+        );
+
+        let shell_default = resp_json(
+            shell(State(st.clone()), Extension(cx.clone()), HeaderMap::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(shell_default["version"], "0.24.2");
+        assert_eq!(shell_default["build_commit"], expected_commit);
+        assert_eq!(
+            shell_default
+                .as_object()
+                .unwrap()
+                .get("build_channel")
+                .and_then(Value::as_str),
+            expected_channel
+        );
+
+        let etag_of = |resp: &axum::response::Response| {
+            resp.headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // Dev / empty / whitespace-only inputs serialize `build_commit: null`, omit `build_channel`,
+        // and produce an identical `/api/shell` ETag.
+        let mut dev_etags = Vec::new();
+        for (commit_in, channel_in) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("   "), Some(" \t ")),
+        ] {
+            let me_v = resp_json(
+                me_with_build(st.clone(), cx.clone(), commit_in, channel_in)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(me_v["build_commit"], Value::Null);
+            assert!(!me_v.as_object().unwrap().contains_key("build_channel"));
+
+            let sh_resp = shell_with_build(
+                st.clone(),
+                cx.clone(),
+                HeaderMap::new(),
+                commit_in,
+                channel_in,
+            )
+            .await
+            .unwrap();
+            dev_etags.push(etag_of(&sh_resp));
+            let sh_v = resp_json(sh_resp).await;
+            assert_eq!(sh_v["build_commit"], Value::Null);
+            assert!(!sh_v.as_object().unwrap().contains_key("build_channel"));
+        }
+        assert_eq!(dev_etags[0], dev_etags[1]);
+        assert_eq!(dev_etags[0], dev_etags[2]);
+
+        // Official release: `build_commit` present, `build_channel` omitted, distinct ETag from dev.
+        let me_rel = resp_json(
+            me_with_build(st.clone(), cx.clone(), Some(sha_a), None)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(me_rel["build_commit"], json!(sha_a));
+        assert!(!me_rel.as_object().unwrap().contains_key("build_channel"));
+
+        let sh_rel_resp =
+            shell_with_build(st.clone(), cx.clone(), HeaderMap::new(), Some(sha_a), None)
+                .await
+                .unwrap();
+        let etag_rel = etag_of(&sh_rel_resp);
+        let sh_rel = resp_json(sh_rel_resp).await;
+        assert_eq!(sh_rel["build_commit"], json!(sha_a));
+        assert!(!sh_rel.as_object().unwrap().contains_key("build_channel"));
+        assert_ne!(etag_rel, dev_etags[0]);
+
+        // Pre-online with and without surrounding whitespace produces identical JSON and ETag.
+        let mut pre_a_etags = Vec::new();
+        for ch_in in ["pre-online", "  pre-online  "] {
+            let me_pre = resp_json(
+                me_with_build(st.clone(), cx.clone(), Some(sha_a), Some(ch_in))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(me_pre["build_commit"], json!(sha_a));
+            assert_eq!(me_pre["build_channel"], json!("pre-online"));
+
+            let sh_pre_resp = shell_with_build(
+                st.clone(),
+                cx.clone(),
+                HeaderMap::new(),
+                Some(sha_a),
+                Some(ch_in),
+            )
+            .await
+            .unwrap();
+            pre_a_etags.push(etag_of(&sh_pre_resp));
+            let sh_pre = resp_json(sh_pre_resp).await;
+            assert_eq!(sh_pre["build_commit"], json!(sha_a));
+            assert_eq!(sh_pre["build_channel"], json!("pre-online"));
+        }
+        assert_eq!(pre_a_etags[0], pre_a_etags[1]);
+        let etag_a = &pre_a_etags[0];
+        assert_ne!(etag_a, &etag_rel);
+        assert_ne!(etag_a, &dev_etags[0]);
+
+        // Switching commit SHA under the same pre-online channel changes ETag.
+        let sh_b_resp = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            HeaderMap::new(),
+            Some(sha_b),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        let etag_b = etag_of(&sh_b_resp);
+        let sh_b = resp_json(sh_b_resp).await;
+        assert_eq!(sh_b["build_commit"], json!(sha_b));
+        assert_eq!(sh_b["build_channel"], json!("pre-online"));
+        assert_ne!(etag_b, *etag_a);
+
+        // Conditional GET returns 304 for matching pre-online ETag and 200 after commit changes.
+        let mut if_none_match = HeaderMap::new();
+        if_none_match.insert(
+            header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(etag_a).unwrap(),
+        );
+        let resp_304 = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            if_none_match.clone(),
+            Some(sha_a),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(etag_of(&resp_304), *etag_a);
+        let body_304 = axum::body::to_bytes(resp_304.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body_304.is_empty());
+
+        let resp_200 = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            if_none_match,
+            Some(sha_b),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_eq!(etag_of(&resp_200), etag_b);
+        let sh_200 = resp_json(resp_200).await;
+        assert_eq!(sh_200["build_commit"], json!(sha_b));
+        assert_eq!(sh_200["build_channel"], json!("pre-online"));
+    }
 }

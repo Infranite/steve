@@ -9,6 +9,9 @@ use std::process::Command;
 use std::sync::Arc;
 use steve_modules::vault::keystore::KeyStore;
 
+/// Upper bound for downloading a verified release bundle archive in `run_bundle` (up to 512 MiB).
+const BUNDLE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// What the runner builds, recorded in the operation when it is requested (paths, never secrets).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Spec {
@@ -589,7 +592,7 @@ fn run_bundle(u: &Updates, op: &mut Operation, trust: &Trust) -> Result<()> {
             web_base: "https://github.com".into(),
             client: reqwest::Client::builder()
                 .user_agent("Steve-updater/1")
-                .timeout(Duration::from_secs(600))
+                .timeout(BUNDLE_DOWNLOAD_TIMEOUT)
                 .build()?,
             ..Updates::journal(Path::new("/"))
         };
@@ -605,7 +608,7 @@ fn run_bundle(u: &Updates, op: &mut Operation, trust: &Trust) -> Result<()> {
         &u.home,
         &candidate,
         Some(&op.id),
-        Duration::from_secs(600),
+        steve_install::release::DEFAULT_DRAIN_TIMEOUT,
     )?;
     finish_deploy(u, op, &spec, Some(result.exit_code))
 }

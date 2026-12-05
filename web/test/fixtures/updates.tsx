@@ -5,10 +5,13 @@ import { AboutVersions } from "../../src/version"
 import { st } from "../../src/store"
 import { HubUpdateNotice } from "../../src/shell"
 import { draftKey, readDraft, saveDraft } from "../../src/composer-draft"
-st.version = "fixture-hub-version"
+const q = new URLSearchParams(location.search)
+st.version = q.get("hub") ?? "fixture-hub-version"
 st.webVersion = ""
+st.buildChannel = q.get("channel") || null
+st.buildCommit = q.get("commit") || null
 // ?update=<version>: what /api/shell says the Hub found on its own
-const found = new URLSearchParams(location.search).get("update")
+const found = q.get("update")
 st.update = found ? { version: found, owner: true } : null
 function Fixture() {
   const key = draftKey("test", "chat", "upgrade-draft")

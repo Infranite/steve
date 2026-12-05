@@ -12,6 +12,7 @@ install! { install(reg, cx) [auth_cfg, backend, core, db, host, node_host, node_
         bus,
         vars,
         openviking: cfg.openviking.clone(),
+        allow_external_command_cross_source_tools: cfg.allow_external_command_cross_source_tools,
         assembly: asm,
         workspaces: node_host.as_ref().map(|_| workspaces.clone()),
         secrets: Some(secrets.clone()),

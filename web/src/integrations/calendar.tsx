@@ -10,7 +10,7 @@ import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { CommandMenu } from "@/components/affect/command-menu-clean"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Group, Row, SectionLabel } from "@/ui"
+import { Group, Notice, Row, SectionLabel } from "@/ui"
 import { Select } from "@/view-shared"
 import { useT } from "@/i18n"
 import { ago } from "@/i18n/format"
@@ -20,12 +20,16 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { people, type ContactBrief } from "@/api/people"
 import { calendarApi, type CalCalendar, type CalOwnershipPatch, type CalSource } from "@/api/calendar"
 import { CalendarColorPicker } from "@/calendar/color-picker"
-import { colorOf } from "@/calendar/model"
+import { knownTz } from "@/calendar/data"
+import { syncTimeLabel } from "@/calendar/format"
+import { colorOf, isSourcePaused, isSourceReadOnly, lastSyncedAtOf } from "@/calendar/model"
+import { useMinute } from "@/todos/data"
 
 /** how fresh a calendar is, in one line */
-function freshness(c: CalCalendar, t: ReturnType<typeof useT>) {
+function freshness(c: CalCalendar, paused: boolean, t: ReturnType<typeof useT>) {
   const asOf = c.synced_at ? ago(c.synced_at) : null
   if (!c.enabled) return t("integrations:calendar.off")
+  if (paused) return asOf ? t("integrations:calendar.pausedAsOf", { asOf }) : t("integrations:calendar.pausedNotYet")
   if (c.sync_state === "error") return asOf ? t("integrations:calendar.failedAsOf", { error: c.sync_error ?? "", asOf }) : t("integrations:calendar.failed", { error: c.sync_error ?? "" })
   if (!asOf) return t("integrations:calendar.notYet")
   return t("integrations:calendar.asOf", { asOf })
@@ -108,10 +112,15 @@ function OwnershipPick({ c, onPick, disabled }: { c: CalCalendar; onPick: (next:
   )
 }
 
-function CalendarRow({ c, index, onChange }: { c: CalCalendar; index: number; onChange: (x: CalCalendar) => void }) {
+function CalendarRow({ c, index, paused, readOnly, onChange }: { c: CalCalendar; index: number; paused: boolean; readOnly: boolean; onChange: (x: CalCalendar) => void }) {
   const t = useT()
   const [busy, act] = useBusy()
-  const edit = async (e: Parameters<typeof calendarApi.edit>[1], ok?: string) => { const x = await act(() => calendarApi.edit(c.id, e), ok); if (x) onChange(x) }
+  const locked = busy || readOnly
+  const edit = async (e: Parameters<typeof calendarApi.edit>[1], ok?: string) => {
+    if (readOnly) return
+    const x = await act(() => calendarApi.edit(c.id, e), ok)
+    if (x) onChange(x)
+  }
   const busyOnly = c.role === "free_busy"
   const swatch = colorOf(c.color, index)
   const ownershipToast = (next: CalOwnershipPatch) =>
@@ -119,27 +128,27 @@ function CalendarRow({ c, index, onChange }: { c: CalCalendar; index: number; on
       : next.kind === "subscribed" ? t("integrations:calendar.boundSubscribed")
         : t("integrations:calendar.boundOther")
   return (
-    <Row title={<span className="inline-flex min-w-0 items-center gap-1.5"><CalendarColorPicker id={c.id} name={c.name} color={swatch} colorSet={c.color_set} disabled={busy} onPick={(color) => void edit({ color })} /><span className="truncate">{c.name}</span></span>}
+    <Row title={<span className="inline-flex min-w-0 items-center gap-1.5"><CalendarColorPicker id={c.id} name={c.name} color={swatch} colorSet={c.color_set} disabled={locked} onPick={(color) => void edit({ color })} /><span className="truncate">{c.name}</span></span>}
       sub={<span className="flex flex-col gap-1.5">
-        <span className={c.enabled && c.sync_state === "error" ? "text-attention" : undefined} data-calendar-state={c.sync_state}>{freshness(c, t)}</span>
+        <span className={c.enabled && !paused && c.sync_state === "error" ? "text-attention" : undefined} data-calendar-state={paused ? "paused" : c.sync_state}>{freshness(c, paused, t)}</span>
         {c.enabled && <span className="flex flex-wrap items-center gap-1.5">
-          <OwnershipPick c={c} disabled={busy} onPick={(ownership) => void edit({ ownership }, ownershipToast(ownership))} />
-          <Select value={c.detail} testId={"calendar-detail-" + c.id} disabled={busy} label={t("integrations:calendar.detailAria", { name: c.name })}
+          <OwnershipPick c={c} disabled={locked} onPick={(ownership) => void edit({ ownership }, ownershipToast(ownership))} />
+          <Select value={c.detail} testId={"calendar-detail-" + c.id} disabled={locked} label={t("integrations:calendar.detailAria", { name: c.name })}
             onChange={(v) => void edit({ detail: v as "full" | "busy" })}
             options={[{ v: "full", l: t("integrations:calendar.detailFull"), disabled: busyOnly }, { v: "busy", l: t("integrations:calendar.detailBusy") }]} />
           {busy && <Spinner className="size-3" />}
         </span>}
       </span>}
       data-calendar={c.id} data-calendar-detail={c.detail} data-calendar-mine={c.mine} data-calendar-scope={c.scope}>
-      <Switch checked={c.enabled} disabled={busy} onCheckedChange={(on) => void edit({ enabled: on })} aria-label={t("integrations:calendar.enableAria", { name: c.name })} />
+      <Switch checked={c.enabled} disabled={locked} onCheckedChange={(on) => void edit({ enabled: on })} aria-label={t("integrations:calendar.enableAria", { name: c.name })} />
     </Row>
   )
 }
 
 /** a connection's calendars; nothing when it is no calendar source */
 export function CalendarSection({ conn, bare }: { conn: string; bare?: boolean }) {
-  const t = useT()
-  const L = useHubQuery(["calendar", "source", conn], () => calendarApi.source(conn), { events: ["calendar"] })
+  const t = useT(), now = useMinute(), tz = knownTz()
+  const L = useHubQuery(["calendar", "source", conn], () => calendarApi.source(conn), { events: ["calendar", "connection"] })
   const [x, setX] = useState<CalSource | null>(null)
   const [busy, act] = useBusy()
   const file = useRef<HTMLInputElement>(null)
@@ -147,29 +156,39 @@ export function CalendarSection({ conn, bare }: { conn: string; bare?: boolean }
   if (L.error) return <p role="alert" className="type-callout text-destructive">{L.error.message}</p>
   if (!x) return null
   const cals = x.calendars.filter((c) => !c.gone)
+  const paused = isSourcePaused(x)
+  const readOnly = isSourceReadOnly(x)
+  const lastSync = lastSyncedAtOf([x])
   const needsFile = !!x.ics && !x.ics.subscribed
   const sync = async () => {
+    if (readOnly) return
     const r = await act(() => calendarApi.sync(conn))
     if (!r) return
     setX(r)
     toast(r.report?.skipped ? t("integrations:calendar.justSynced") : r.report?.errors.length ? t("integrations:calendar.syncFailed") : t("integrations:calendar.synced"))
   }
   const upload = async (f: File) => {
+    if (readOnly) return
     const text = await f.text()
     const r = await act(() => calendarApi.upload(conn, f.name, text), t("integrations:calendar.uploaded", { name: f.name }))
     if (r) setX(r)
   }
   return (
-    <section data-calendar-section={conn}>
+    <section data-calendar-section={conn} data-calendar-paused={paused ? "true" : undefined} data-calendar-readonly={readOnly ? "true" : undefined}>
       {!bare && <SectionLabel><span className="inline-flex items-center gap-1.5"><CalendarIcon className="size-3.5" aria-hidden />{t("integrations:calendar.title")}</span></SectionLabel>}
+      {paused && (
+        <Notice tone="attention" role="status" className="mb-2" data-calendar-paused-note>
+          {lastSync != null ? t("integrations:calendar.pausedBanner", { when: syncTimeLabel(lastSync, tz, now) }) : t("integrations:calendar.pausedNeverSynced")}
+        </Notice>
+      )}
       {cals.length > 0
-        ? <Group>{cals.map((c, i) => <CalendarRow key={c.id} c={c} index={i} onChange={(nc) => setX({ ...x, calendars: x.calendars.map((y) => (y.id === nc.id ? nc : y)) })} />)}</Group>
+        ? <Group>{cals.map((c, i) => <CalendarRow key={c.id} c={c} index={i} paused={paused} readOnly={readOnly} onChange={(nc) => setX({ ...x, calendars: x.calendars.map((y) => (y.id === nc.id ? nc : y)) })} />)}</Group>
         : <div className="px-1 type-callout text-muted-foreground" data-calendar-empty>{needsFile ? t("integrations:calendar.noFile") : t("integrations:calendar.none")}</div>}
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync()} data-calendar-sync><RefreshCwIcon />{t("integrations:calendar.syncNow")}</Button>
+        <Button size="sm" variant="outline" disabled={busy || readOnly} onClick={() => void sync()} data-calendar-sync><RefreshCwIcon />{t("integrations:calendar.syncNow")}</Button>
         {needsFile && <>
           <input ref={file} type="file" accept=".ics,text/calendar" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void upload(f) }} data-calendar-file-input />
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => file.current?.click()} data-calendar-upload><UploadIcon />{x.ics?.file ? t("integrations:calendar.replaceFile") : t("integrations:calendar.uploadFile")}</Button>
+          <Button size="sm" variant="outline" disabled={busy || readOnly} onClick={() => file.current?.click()} data-calendar-upload><UploadIcon />{x.ics?.file ? t("integrations:calendar.replaceFile") : t("integrations:calendar.uploadFile")}</Button>
           {x.ics?.file && <span className="type-footnote text-muted-foreground" data-calendar-file>{x.ics.file}</span>}
         </>}
         {busy && <Spinner className="size-3" />}

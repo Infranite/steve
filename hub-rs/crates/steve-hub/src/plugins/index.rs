@@ -440,8 +440,10 @@ impl PluginVersion {
             KIND_THEME => THEME_PROTOCOL,
             _ => return Some("kind"),
         };
-        if self.protocol != supported_protocol {
-            return Some("protocol");
+        match self.protocol.cmp(&supported_protocol) {
+            std::cmp::Ordering::Less => return Some("protocol_retired"),
+            std::cmp::Ordering::Greater => return Some("protocol_newer"),
+            std::cmp::Ordering::Equal => {}
         }
         if let (Some(min_raw), Some(hv)) = (self.min_hub.as_deref(), hub_version)
             && let Ok(min_ver) = semver::Version::parse(min_raw)
@@ -583,8 +585,9 @@ impl Plugin {
         if self.compatible_version(hub_version).is_some() {
             return None;
         }
-        self.latest_version()
-            .map_or(Some("protocol"), |v| v.unsupported(&self.kind, hub_version))
+        self.latest_version().map_or(Some("protocol_retired"), |v| {
+            v.unsupported(&self.kind, hub_version)
+        })
     }
 }
 
@@ -973,14 +976,14 @@ mod tests {
 
         let h06 = semver::Version::parse("0.6.0").unwrap();
         assert!(p.compatible_version(Some(&h06)).is_none());
-        assert_eq!(p.unsupported(Some(&h06)), Some("protocol"));
+        assert_eq!(p.unsupported(Some(&h06)), Some("protocol_newer"));
 
         // Legacy protocol: 1 provider plugins are rejected fail-closed after channel.v2 cutover.
         let mut legacy = sample();
         legacy["plugins"][0]["versions"][0]["protocol"] = 1.into();
         let legacy_p = &parsed(&legacy).unwrap().plugins[0];
         assert!(legacy_p.compatible_version(None).is_none());
-        assert_eq!(legacy_p.unsupported(None), Some("protocol"));
+        assert_eq!(legacy_p.unsupported(None), Some("protocol_retired"));
     }
 
     #[test]

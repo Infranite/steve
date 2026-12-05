@@ -2,6 +2,7 @@
 export default {
   "calendar.free_busy_only": "The source shows only free/busy for this calendar; its details cannot be kept",
   "calendar.not_ics": "Only an ICS calendar takes an .ics file",
+  "calendar.paused": "This connection is paused; its calendars are read-only until you resume it",
   "calendar.subscribed": "This ICS calendar reads a subscription address; to use a file instead, disconnect it and connect again",
   "config.bot_foreign_workspaces": "This bot still belongs to workspaces you are not a member of and cannot be deleted globally.",
   "config.bot_heir_outside_workspace": "The handover bot must be a member of every affected workspace.",

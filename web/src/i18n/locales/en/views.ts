@@ -24,7 +24,6 @@ export default {
     ciFailureCategory: {
       code_failure: "code or test failure",
       infrastructure: "infrastructure issue",
-      timeout: "timed out",
       unknown: "unknown (treated as real failure)",
     },
     ciSuggestedAction: {
@@ -405,6 +404,7 @@ export default {
     effortInherit: "Keep current reasoning effort",
     makeBotDefault: "Use this surface as {{bot}}'s default from now on",
     makeBotDefaultDesc: "Also updates this Bot's default harness and model (reversible via Undo)",
+    makeBotDefaultOwnerOnly: "Only the instance admin can change {{bot}}'s default model and execution surface (you can still hand off this item only)",
   },
   graph: {
     title: "Graph",

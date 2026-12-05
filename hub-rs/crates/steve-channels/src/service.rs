@@ -43,6 +43,11 @@ impl WeakChannels {
     pub fn upgrade(&self) -> Option<Channels> {
         self.0.upgrade().map(Channels)
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(Weak::new(), tokio_util::sync::CancellationToken::new())
+    }
 }
 
 /// Handle returned by [`Channels::cancel_in_flight_handoffs`] so a stop caller can wait on
@@ -121,6 +126,9 @@ struct Inner {
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
     locks: Locks,
+    /// Tier C switch: allow cross-source read-only tools + connectors for owner `/a` turns in
+    /// external or unverified-boundary spaces (default true).
+    allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool,
     handoffs: Handoffs,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
     media: BTreeMap<String, Arc<dyn MediaFetch>>,
@@ -135,10 +143,21 @@ struct Inner {
     burst_gate: crate::burst::BurstGate,
     /// Unified `channel.v2` connection-scoped driver registry.
     drivers: crate::drivers::DriverRegistry,
+    /// Per-`(connection_id, space_id)` single-flight and negative cooldown cache for `get_space`.
+    space_prefetch: crate::inbound_v2::SpacePrefetchCache,
+    /// Bounded concurrency, single-flight, and long-TTL absent cooldown cache for background
+    /// `channel.v2` group avatar `get_space` backfills.
+    group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache,
+    /// Per-`(connection_id, space_id)` single-flight and retry cooldown cache for `list_members`.
+    member_sync: crate::inbound_v2::MemberSyncCache,
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
     live_turns: Arc<crate::live_turn::LiveTurnBridge>,
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     thread_appends: Arc<crate::thread_append::ThreadAppendCoordinator>,
+    /// Single-flight on-demand history sync tracker keyed by `(workspace_id, space_id)`.
+    history_sync: crate::history_sync::SpaceHistorySyncTracker,
+    /// Single-flight backward remote record pager keyed by `(workspace_id, space_id)`.
+    older_pager: crate::history_paging::OlderHistoryPager,
     /// Wake handle for the durable proactive notification outbox worker.
     proactive_wake: Arc<tokio::sync::Notify>,
     /// Where replies' knowledge is searched (the Hub sets the workspace's store; SQLite until then).
@@ -314,6 +333,7 @@ impl ChannelsBuilder {
             reactor: self.reactor,
             thread: self.thread,
             locks: Locks::default(),
+            allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool::new(true),
             handoffs: Handoffs::default(),
             profiles: self.profiles,
             media: self.media,
@@ -325,8 +345,13 @@ impl ChannelsBuilder {
             intent_cache: crate::rules::IntentCache::new(),
             burst_gate: crate::burst::BurstGate::new(self.burst_settle),
             drivers,
+            space_prefetch: crate::inbound_v2::SpacePrefetchCache::new(),
+            group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache::new(),
+            member_sync: crate::inbound_v2::MemberSyncCache::new(),
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
+            history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
+            older_pager: crate::history_paging::OlderHistoryPager::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
             knowledge: std::sync::OnceLock::new(),
         }))
@@ -362,6 +387,22 @@ impl Channels {
         }
     }
 
+    /// Configures whether Tier C cross-source read-only tools are enabled for owner `/a` turns
+    /// in external or unverified-boundary spaces (default `true`).
+    pub fn set_allow_external_command_cross_source_tools(&self, enabled: bool) {
+        self.0
+            .allow_external_command_cross_source_tools
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether Tier C cross-source read-only tools are enabled for owner `/a` turns in
+    /// external or unverified-boundary spaces.
+    pub fn allow_external_command_cross_source_tools(&self) -> bool {
+        self.0
+            .allow_external_command_cross_source_tools
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn burst_gate(&self) -> &crate::burst::BurstGate {
         &self.0.burst_gate
     }
@@ -369,6 +410,22 @@ impl Channels {
     /// Unified `channel.v2` driver registry keyed by `connection_id`.
     pub fn drivers(&self) -> &crate::drivers::DriverRegistry {
         &self.0.drivers
+    }
+
+    /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `get_space` prefetches.
+    pub(crate) fn space_prefetch(&self) -> &crate::inbound_v2::SpacePrefetchCache {
+        &self.0.space_prefetch
+    }
+
+    /// Bounded concurrency, single-flight, and long-TTL absent cooldown cache for background
+    /// `channel.v2` group avatar `get_space` backfills.
+    pub(crate) fn group_avatar_backfill(&self) -> &crate::inbound_v2::GroupAvatarBackfillCache {
+        &self.0.group_avatar_backfill
+    }
+
+    /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `list_members` syncs.
+    pub(crate) fn member_sync_cache(&self) -> &crate::inbound_v2::MemberSyncCache {
+        &self.0.member_sync
     }
 
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
@@ -379,6 +436,66 @@ impl Channels {
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     pub fn thread_appends(&self) -> &Arc<crate::thread_append::ThreadAppendCoordinator> {
         &self.0.thread_appends
+    }
+
+    /// Single-flight on-demand history sync coordinator.
+    pub fn history_sync(&self) -> &crate::history_sync::SpaceHistorySyncTracker {
+        &self.0.history_sync
+    }
+
+    /// Single-flight backward remote record pager and exhaustion cache.
+    pub fn older_pager(&self) -> &crate::history_paging::OlderHistoryPager {
+        &self.0.older_pager
+    }
+
+    /// Zero-RPC probe checking whether older provider history may exist for `space_id`.
+    pub async fn older_history_probe(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        anchor_before_ms: Option<i64>,
+    ) -> ChannelResult<crate::history_paging::RemoteHistoryMeta> {
+        crate::history_paging::older_history_probe(self, viewer, space_id, anchor_before_ms).await
+    }
+
+    /// Bounded, single-flight fetch of older provider history before `cursor` for `space_id`.
+    pub async fn older_history_fetch(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        cursor: crate::history_paging::RemoteBeforeCursor,
+        limit: usize,
+    ) -> ChannelResult<crate::history_paging::RemoteHistoryMeta> {
+        crate::history_paging::older_history_fetch(self, viewer, space_id, cursor, limit).await
+    }
+
+    pub(crate) fn closed_token(&self) -> tokio_util::sync::CancellationToken {
+        self.0.closed.clone()
+    }
+
+    /// Synchronizes one visible space from its live `channel.v2` driver when local history is
+    /// missing or stale past [`crate::history_sync::SPACE_HISTORY_STALE_TTL`].
+    pub async fn sync_space_if_stale(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+    ) -> crate::history_sync::SpaceSyncOutcome {
+        self.sync_space_if_stale_with_config(
+            viewer,
+            space_id,
+            crate::history_sync::SpaceHistorySyncConfig::default(),
+        )
+        .await
+    }
+
+    /// Variant of [`Self::sync_space_if_stale`] with caller-supplied configuration bounds.
+    pub async fn sync_space_if_stale_with_config(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        cfg: crate::history_sync::SpaceHistorySyncConfig,
+    ) -> crate::history_sync::SpaceSyncOutcome {
+        crate::history_sync::sync_space_if_stale_with_config(self, viewer, space_id, cfg).await
     }
 
     /// Wakes the durable proactive notification outbox worker immediately after admission.

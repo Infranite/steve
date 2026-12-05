@@ -386,22 +386,26 @@ pub struct StoredMessage {
 
 impl StoredMessage {
     fn sync_reaction_summaries(&mut self) {
-        let mut counts: Vec<(EmojiRef, Vec<PrincipalId>)> = Vec::new();
+        let mut counts: Vec<(EmojiRef, Vec<PrincipalId>, Vec<PrincipalRef>)> = Vec::new();
         for (_, actor, emoji) in &self.reactions {
-            if let Some(entry) = counts.iter_mut().find(|(e, _)| e == emoji) {
+            if let Some(entry) = counts.iter_mut().find(|(e, _, _)| e == emoji) {
                 entry.1.push(actor.id.clone());
+                entry.2.push(actor.clone());
             } else {
-                counts.push((emoji.clone(), vec![actor.id.clone()]));
+                counts.push((emoji.clone(), vec![actor.id.clone()], vec![actor.clone()]));
             }
         }
         self.event.reactions = counts
             .into_iter()
-            .map(|(emoji, reactors)| MessageReactionSummary {
-                emoji,
-                count: reactors.len() as u32,
-                reactors,
-                includes_self: false,
-            })
+            .map(
+                |(emoji, reactors, reactor_profiles)| MessageReactionSummary {
+                    emoji,
+                    count: reactors.len() as u32,
+                    reactors,
+                    reactor_profiles,
+                    includes_self: false,
+                },
+            )
             .collect();
     }
 }
@@ -1310,6 +1314,16 @@ impl FakeChannelDriver {
         locator
     }
 
+    /// Seeds a historical message directly into the fake driver's store without emitting an inbound event.
+    pub fn seed_history_message(&self, event: MessageCreatedEvent) {
+        lock(&self.state).messages.push(StoredMessage {
+            event,
+            deleted: false,
+            edit_count: 0,
+            reactions: Vec::new(),
+        });
+    }
+
     pub fn inject_edit(
         &self,
         target: MessageLocator,
@@ -1845,10 +1859,20 @@ impl ChannelDriver for FakeChannelDriver {
         if req.order == HistoryOrder::Desc {
             msgs.reverse();
         }
-        msgs.truncate(req.limit.min(s.limits.history_max_limit as u32) as usize);
+        let max_lim = (req.limit as usize).min(s.limits.history_max_limit).max(1);
+        let offset = req
+            .page_token
+            .as_deref()
+            .and_then(|t| t.strip_prefix("fake_offset:"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(msgs.len());
+        let end = offset.saturating_add(max_lim).min(msgs.len());
+        let next_page_token = (end < msgs.len()).then(|| format!("fake_offset:{end}"));
+        let page = msgs[offset..end].to_vec();
         Ok(HistoryPage {
-            messages: msgs,
-            next_page_token: None,
+            messages: page,
+            next_page_token,
             complete: true,
         })
     }

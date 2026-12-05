@@ -697,8 +697,9 @@ async fn supervise(inner: Arc<Inner>, id: String, mut rx: watch::Receiver<Option
                     Some(_) if superseded(&inner, &id, &c) => {
                         // the connection changed under the run (a credential replaced and the old
                         // one destroyed) before its event got here: not the connection's failure.
-                        // Follow what it is now.
+                        // Clear verified membership + in-flight member syncs before evaluating the replacement.
                         tracing::info!(conn = id, "connection runtime: run of a changed connection ended");
+                        clear_verified_for_conn(&inner, &id);
                         ConnectionRuntime { inner: inner.clone() }.evaluate(&id);
                     }
                     Some(h) => {
@@ -821,8 +822,13 @@ fn clear_verified_for_conn(inner: &Inner, id: &str) {
     if let Err(e) = inner.channels.store().write(|w| {
         steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
             w, id, now,
-        )
+        )?;
+        // Invalidate inside the SQLite write lock (`store.write -> MemberSyncState`) so an
+        // in-flight background `list_members` cannot commit stale verification after this clear.
+        inner.channels.member_sync_cache().invalidate_connection(id);
+        Ok::<_, steve_store::StoreError>(())
     }) {
+        inner.channels.member_sync_cache().invalidate_connection(id);
         tracing::warn!(
             conn = id,
             "connection runtime: failed to clear membership verification: {e}"

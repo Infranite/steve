@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steve_modules::outbound::{BasisEntry, Span};
+use steve_modules::outbound::{BasisEntry, ModelSkipReason, Span};
 use steve_store::{Read, W, reply_basis};
 
 use crate::ChannelResult;
@@ -42,6 +42,9 @@ pub struct NewBasis {
     pub verdict: String,
     pub answer_model: Option<String>,
     pub check_model: Option<String>,
+    /// Populated when step 3 (the check model) was skipped (stored in `entries` as a typed
+    /// `{"source_type":"skip","reason":...}` sentinel so no DB migration is required).
+    pub skipped: Option<ModelSkipReason>,
     /// The spans still suspicious (drafted): kept with the entries for the inbox card.
     pub spans: Vec<Span>,
 }
@@ -58,6 +61,8 @@ pub struct BasisOut {
     pub spans: Value,
     pub answer_model: Option<String>,
     pub check_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<ModelSkipReason>,
     pub created: i64,
 }
 
@@ -86,6 +91,9 @@ fn content(b: &NewBasis) -> ChannelResult<reply_basis::Basis<'_>> {
             .iter()
             .map(|s| json!({"source_type": "span", "text": s.text, "reason": s.reason})),
     );
+    if let Some(reason) = b.skipped {
+        entries.push(json!({"source_type": "skip", "reason": reason.code()}));
+    }
     Ok(reply_basis::Basis {
         entries,
         rewrites: b
@@ -137,22 +145,30 @@ fn out_of(r: reply_basis::BasisRow) -> BasisOut {
         check_model,
         created,
     } = r;
-    let (spans, entries): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|e| e["source_type"] == "span");
-    let spans: Vec<Value> = spans
-        .into_iter()
-        .map(|s| json!({"text": s["text"], "reason": s["reason"]}))
-        .collect();
+    let mut spans = Vec::new();
+    let mut skipped = None;
+    let mut clean_entries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry["source_type"].as_str() {
+            Some("span") => spans.push(json!({"text": entry["text"], "reason": entry["reason"]})),
+            Some("skip") => {
+                if let Some(code) = entry["reason"].as_str() {
+                    skipped = ModelSkipReason::parse(code);
+                }
+            }
+            _ => clean_entries.push(entry),
+        }
+    }
     BasisOut {
         id,
         message_id,
         verdict,
-        entries: Value::Array(entries),
+        entries: Value::Array(clean_entries),
         rewrites: Value::Array(rewrites),
         spans: Value::Array(spans),
         answer_model,
         check_model,
+        skipped,
         created,
     }
 }

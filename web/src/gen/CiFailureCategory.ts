@@ -4,4 +4,4 @@
 /**
  * Deterministic failure category for a CI failure proposal.
  */
-export type CiFailureCategory = "code_failure" | "infrastructure" | "timeout" | "unknown";
+export type CiFailureCategory = "code_failure" | "infrastructure" | "unknown";

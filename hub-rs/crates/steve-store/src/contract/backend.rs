@@ -230,6 +230,14 @@ impl Dialect {
         }
     }
 
+    pub(crate) fn concat(self, lhs: Expr, rhs: Expr) -> Expr {
+        match self {
+            Dialect::Sqlite => Expr::cust_with_exprs("(? || ?)", [lhs, rhs]),
+            #[cfg(test)]
+            Dialect::Postgres => Expr::cust_with_exprs("($1 || $2)", [lhs, rhs]),
+        }
+    }
+
     pub(crate) fn json_integer(self, column: Expr, key: &'static str) -> Expr {
         match self {
             Dialect::Sqlite => {

@@ -249,6 +249,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Calendar connection sync runs finished. Labels: source, result (ok, err).",
     ),
     MetricSpec::counter(
+        "steve_calendar_sync_wake_reset_total",
+        Count,
+        "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
+    ),
+    MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
         Count,
         "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member).",
@@ -276,10 +281,49 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Number of inbound messages grouped into one reply burst.",
     ),
     MetricSpec::histogram(
+        "steve_channel_cleanup_preview_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel disconnect cleanup preview planning. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_preview_total",
+        Count,
+        "Channel disconnect cleanup preview requests. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_run_seconds",
+        Seconds,
+        Buckets::Long,
+        "Duration of confirmed channel disconnect cleanup runs including backup. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_run_total",
+        Count,
+        "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_command_tool_calls_total",
+        Count,
+        "Read-only MCP tool invocations served to owner /a command research runs. Labels: tool, boundary (private, internal, external, unknown).",
+    ),
+    MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",
         Seconds,
         Buckets::Default,
         "Time spent assembling deterministic conversation context for a channel reply.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_rows",
+        Count,
+        Buckets::Count,
+        "Conversation rows returned per GET /api/conversations page. Labels: state (all, open, closed, replied).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_seconds",
+        Seconds,
+        Buckets::Default,
+        "End-to-end duration of GET /api/conversations page reads. Labels: state (all, open, closed, replied), has_search (true, false).",
     ),
     MetricSpec::counter(
         "steve_channel_cross_context_hits_total",
@@ -312,10 +356,36 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Group chat addressee gate decisions before invoking the composer. Labels: result (addressed_to_others, pass).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_history_sync_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of single-space channel.v2 history backfill loops. Labels: source (on_demand, manual_backfill, cursor_reset, stream_gap).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_errors_total",
+        Count,
+        "Per-message inbound ingest failures encountered during channel.v2 history backfill. Labels: source.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_messages_total",
+        Count,
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate, canonical_alias, dropped_unexpected_space).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_total",
+        Count,
+        "Channel.v2 history sync attempts and early exits. Labels: source, outcome.",
+    ),
     MetricSpec::counter(
         "steve_channel_ignore_rule_suggestion_total",
         Count,
         "Record-only rule suggestions opened after repeated ignores of similar messages. Labels: category (dm, bot, mention, group).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_im_history_calls_total",
+        Count,
+        "Backward-paged steve_im_history MCP calls inside research runs. Labels: source (stored, remote_backfill), outcome (ok, refused, error).",
     ),
     MetricSpec::counter(
         "steve_channel_incoming_reactions_total",
@@ -359,6 +429,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Bot live turns opened over channel.v2. Labels: degraded (true, false).",
     ),
+    MetricSpec::counter(
+        "steve_channel_manual_backfill_runs_total",
+        Count,
+        "Owner-initiated manual channel connection backfill API runs completed.",
+    ),
     MetricSpec::histogram(
         "steve_channel_media_prepare_seconds",
         Seconds,
@@ -396,6 +471,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Conversation record jumps anchored to a target message. Labels: outcome (hit, miss, purged).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_record_older_remote_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of backward remote list_history paging requests for older conversation records.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_record_older_remote_total",
+        Count,
+        "Backward remote conversation record paging outcomes. Labels: outcome (fetched, coalesced, exhausted, unsupported, unavailable, error, timeout).",
+    ),
     MetricSpec::counter(
         "steve_channel_reply_splits_total",
         Count,
@@ -424,6 +510,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
     ),
     MetricSpec::counter(
+        "steve_channel_task_bind_total",
+        Count,
+        "Channel task binding attempts and suppressions for created items. Labels: outcome (bound, skipped), mode (live_turn, thread_append), reason (bot_requester, non_human_requester, no_ack, propose).",
+    ),
+    MetricSpec::counter(
         "steve_channel_thread_append_chunks_total",
         Count,
         "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",
@@ -432,6 +523,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_thread_append_total",
         Count,
         "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_cursor_reset_lookback_seconds",
+        Seconds,
+        Buckets::Long,
+        "Dynamic lookback window computed from persisted cursor baseline during channel.v2 cursor_reset recovery.",
     ),
     MetricSpec::counter(
         "steve_channel_v2_decision_sync_total",
@@ -451,7 +548,24 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_inbound_events_total",
         Count,
-        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
+        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome, mode (live, backfill).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_handle_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration spent handling one channel.v2 inbound envelope in the Hub. Labels: kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_lag_seconds",
+        Seconds,
+        Buckets::Long,
+        "Per-hop live channel.v2 inbound lag clamped at zero for negative clock skew (backfill and zero timestamps excluded). Labels: hop (source, delivery).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_member_sync_failures_total",
+        Count,
+        "Failed or incomplete channel.v2 space membership sync attempts. Labels: source (member_sync, message_created, space_joined, space_updated), reason (space_id_mismatch, get_space_timeout, get_space_unsupported, get_space_error, list_members_error, list_members_timeout, truncated, describe_unavailable, incomplete, error).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_member_sync_total",
@@ -477,6 +591,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_session_reconnects_total",
         Count,
         "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_space_metadata_fetch_total",
+        Count,
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated, on_demand), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",
@@ -508,6 +627,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_connections_integrations_queries_total",
         Count,
         "Connections integration overview queries handled. Labels: result (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_connections_stale_live_health_skipped_total",
+        Count,
+        "Stale background live-connection health reports skipped because the connection left ok/error. Labels: status (reauth, other).",
     ),
     MetricSpec::counter(
         "steve_connections_transport_keys_cleared_total",
@@ -694,6 +818,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing).",
     ),
     MetricSpec::counter(
+        "steve_github_ci_owner_notice_total",
+        Count,
+        "GitHub owned-PR CI-failure chat notice decisions posted to the Steve thread. Labels: outcome (posted, suppressed_owned, suppressed_assigned, suppressed_draft, suppressed_duplicate).",
+    ),
+    MetricSpec::counter(
         "steve_github_delivery_outcome_total",
         Count,
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed).",
@@ -712,6 +841,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_github_webhook_total",
         Count,
         "Incoming GitHub webhook requests at the HTTP boundary. Labels: kind (app, connection), outcome (accepted, duplicate, unauthorized, bad_request, payload_too_large, rate_limited, unavailable, error).",
+    ),
+    MetricSpec::counter(
+        "steve_github_workflow_yaml_fetch_total",
+        Count,
+        "GitHub Actions workflow YAML fetches via the Contents API used for structured DAG and timeout triage. Labels: outcome (ok, not_found, invalid_path, too_large, decode_error, error).",
     ),
     MetricSpec::counter(
         "steve_handoff_outcomes_total",
@@ -1444,6 +1578,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inbound events reported by a plugin via metrics.report. Labels: plugin.",
     ),
     MetricSpec::counter(
+        "steve_plugin_leftover_removals_total",
+        Count,
+        "Unsupported non-v2 plugin leftover removal executions after input and state validation. Labels: kind (install, instance), result (ok, error).",
+    ),
+    MetricSpec::gauge(
+        "steve_plugin_leftovers",
+        Count,
+        "Unsupported non-v2 plugin installs and instances currently detected on disk.",
+    ),
+    MetricSpec::counter(
         "steve_plugin_lifecycle_total",
         Count,
         "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, restore, uninstall), result (ok, error, auto_rollback).",
@@ -1670,6 +1814,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_release_executions_total",
         Count,
         "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
+        "steve_research_calendar_calls_total",
+        Count,
+        "Read-only calendar MCP tool calls served to owner /a command research runs. Labels: outcome (ok, error, refused).",
+    ),
+    MetricSpec::counter(
+        "steve_research_registry_calls_total",
+        Count,
+        "Tier B/C read-only registry and cross-source MCP calls inside /a command research runs. Labels: tier (space_only, full_read_only), source (search, steve, connector, calendar, registry, other), outcome (ok, error, refused).",
     ),
     MetricSpec::counter(
         "steve_retention_affected_total",

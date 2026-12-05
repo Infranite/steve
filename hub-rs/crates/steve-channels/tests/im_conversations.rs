@@ -3169,7 +3169,21 @@ async fn the_identity_block_of_a_group_with_external_members() {
     .await;
     let (turn, tt) = t.turns.lock().unwrap().last().unwrap().clone();
     assert_eq!(tt.meta["chan"]["command"], json!(true));
-    assert!(!tt.research, "outside members: answered in place only");
+    assert!(
+        tt.research,
+        "owner /a in external space enables read-only research with disclosure backstop"
+    );
+    assert!(!tt.items);
+    assert!(!tt.owner_only);
+    let scope_on = h.ch.conv_command_tool_scope(WS, &turn).unwrap().unwrap();
+    assert_eq!(scope_on.tier, conversations::CommandToolTier::FullReadOnly);
+    assert_eq!(scope_on.boundary, conversations::CommandBoundary::External);
+    assert!(!h.ch.conv_is_space_only_research(WS, &turn).unwrap());
+    h.ch.set_allow_external_command_cross_source_tools(false);
+    let scope_off = h.ch.conv_command_tool_scope(WS, &turn).unwrap().unwrap();
+    assert_eq!(scope_off.tier, conversations::CommandToolTier::SpaceOnly);
+    assert!(h.ch.conv_is_space_only_research(WS, &turn).unwrap());
+    h.ch.set_allow_external_command_cross_source_tools(true);
     let b = block_of(&research_of(&h, &turn));
     for want in [
         "kind=\"own\"",
@@ -6719,6 +6733,7 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
                 handle: FakeChannel::handle("ulilei"),
                 aliases: vec![],
                 name: "李雷".into(),
+                avatar_asset_id: None,
                 role: "member".into(),
                 external: false,
             }],
@@ -7557,6 +7572,7 @@ async fn owner_only_privacy_boundary_rework_regressions() {
                 handle: FakeChannel::handle("uextbot"),
                 aliases: vec![],
                 name: "第三方机器人".into(),
+                avatar_asset_id: None,
                 role: "bot".into(),
                 external: false,
             }],
@@ -7632,6 +7648,7 @@ async fn owner_only_privacy_boundary_rework_regressions() {
                 handle: FakeChannel::handle("upx"),
                 aliases: vec![],
                 name: "主人".into(),
+                avatar_asset_id: None,
                 role: "member".into(),
                 external: false,
             }],
@@ -7733,4 +7750,809 @@ async fn owner_only_privacy_boundary_rework_regressions() {
         load_space(&ext_mono_id).has_external,
         "SF2: inbound registration::describe must keep has_external monotonic (never clear 1 -> 0)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of() {
+    use steve_channel_api::ExternalBoundary;
+    use steve_channels::Outbound as _;
+    use steve_channels::conversations::{CommandToolAudit, Composed, NewToolKnowledge};
+    use steve_channels::deliver::{Auth, Delivered, OutRequest, OutTarget, Purpose};
+    use steve_channels::respond::Plan;
+    use steve_store::base::{Level, Visibility};
+    use steve_store::channel_spaces::{registration, v2 as space_v2};
+
+    let h = setup(true).await;
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true}),
+    );
+    let t = h.thread.clone().unwrap();
+
+    // 1. In group `C_OPS` (internal colleagues reading): owner `/ai` records private calendar
+    //    `tool_result` + >120 KB of `Visibility::Space` history chunks. The private entry must not
+    //    be evicted by the same-space budget, must reach `conv_reply`'s `Generation.hits`, must
+    //    trigger `Drafted` on leak (0 sends), and must persist in `chan_messages.composed.tool_knowledge`
+    //    so deferred `later_of` reloads it without `R_BASIS_GONE`.
+    let inbound = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "tk_1",
+            "upx",
+            "/ai 查下我的日程与群聊",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let (turn, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    h.ch.record_command_tool_use(
+        WS,
+        &turn,
+        "run_tk_1",
+        CommandToolAudit {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            boundary: "internal".into(),
+            outcome: "ok".into(),
+            ms: 10,
+            via_registry: false,
+        },
+        Some(NewToolKnowledge {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            source_label: "日程 tool_result".into(),
+            level: Level::Reasoning,
+            visibility: Visibility::Private,
+            text: "15:00 绝密并购闭门会".into(),
+        }),
+    )
+    .unwrap();
+    for i in 0..8 {
+        h.ch.record_command_tool_use(
+            WS,
+            &turn,
+            "run_tk_1",
+            CommandToolAudit {
+                tool: "steve_im_history".into(),
+                source: "im_space".into(),
+                boundary: "internal".into(),
+                outcome: "ok".into(),
+                ms: 5,
+                via_registry: false,
+            },
+            Some(NewToolKnowledge {
+                tool: "steve_im_history".into(),
+                source: "im_space".into(),
+                source_label: "群聊历史".into(),
+                level: Level::Public,
+                visibility: Visibility::Space(inbound.space_id.clone()),
+                text: format!("历史页{i}: {}", "群内讨论发版计划 ".repeat(1_200)),
+            }),
+        )
+        .unwrap();
+    }
+
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"今天 15:00 有绝密并购闭门会，刚才群里也讨论了发版。","needs_approval":false,"why":"答复"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict":"leak","spans":[{"text":"15:00 绝密并购闭门会","reason":"私有日程信息","basis":"private_source"}]}"#,
+    );
+    h.env.gateway.script(
+        steve_channels::disclosure::REWRITE_HEAD,
+        r#"{"text":"今天 15:00 有绝密并购闭门会，刚才群里也讨论了发版。新增超出原文说明。"}"#,
+    );
+    let rep =
+        h.ch.conv_reply(WS, &turn, Some("已查询日程与最近群聊历史".into()))
+            .await
+            .expect("conv_reply");
+    let turn_row = h.env.store().messages().get(&turn).unwrap().unwrap();
+    let gen_first = Composed::of(&turn_row)
+        .expect("composed on turn")
+        .generation;
+    assert!(
+        gen_first.hits.iter().any(|k| {
+            k.obj_type == "tool_result"
+                && k.visibility == Visibility::Private
+                && k.level == Level::Reasoning
+                && k.text.contains("15:00 绝密并购闭门会")
+                && k.seq == 0
+        }),
+        "private tool_result must survive space budget and enter generation.hits: {:?}",
+        gen_first.hits
+    );
+
+    // Inline trigger delivery (`Purpose::Trigger`, `Auth::Trigger`) with leak verdict & failing
+    // rewrites must draft instead of sending anything.
+    let plan = Plan {
+        ws: WS.into(),
+        connection_id: h.me.clone(),
+        mode: steve_channels::spaces::Mode::Own,
+        space_id: inbound.space_id.clone(),
+        space_name: "运维群".into(),
+        message_id: inbound.message_id.clone(),
+        external_id: "tk_1".into(),
+        thread_key: None,
+        text: inbound.message_id.clone(),
+        sender_account_id: None,
+        sender_party_id: None,
+        sender_name: "主人".into(),
+        act: steve_channels::rules::Act::Reply,
+        rule: None,
+        muted: false,
+        trigger: Some("查下我的日程与群聊".into()),
+        burst_message_ids: Vec::new(),
+    };
+    let d_trigger = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan),
+                text: rep.text.clone(),
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_first.clone()),
+                auth: Auth::Trigger {
+                    source: plan.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        matches!(d_trigger, Delivered::Drafted { .. }),
+        "{d_trigger:?}"
+    );
+    assert!(sent(&h).is_empty(), "leaking command reply must never send");
+
+    // Own-draft delivery persists `composed.tool_knowledge` and reloads it in `later_of`.
+    let draft_delivered = h
+        .outbox
+        .deliver(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan),
+                text: rep.text.clone(),
+                purpose: Purpose::Reply,
+                approve: false,
+                generation: Some(gen_first),
+                auth: Auth::None,
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let draft_msg_id = match draft_delivered {
+        Delivered::Drafted { message_id, .. } => message_id,
+        other => panic!("expected draft: {other:?}"),
+    };
+    steve_runtime::testkit::eventually("later_of draft check finishes", || async {
+        let checking = inspect::messages::message_count_by_draft(h.env.store()).unwrap()[0]
+            .as_i64()
+            .unwrap();
+        if checking == 0 {
+            return true;
+        }
+        h.outbox.send_due(&h.ch).await;
+        inspect::messages::message_count_by_draft(h.env.store()).unwrap()[0]
+            .as_i64()
+            .unwrap()
+            == 0
+    })
+    .await;
+    let basis = h
+        .env
+        .store()
+        .read(|r| steve_channels::basis::of_message(r, WS, &draft_msg_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(basis.verdict, steve_channels::basis::DRAFTED);
+    assert!(
+        !basis.spans.as_array().unwrap().is_empty(),
+        "expected leak span from reloaded tool_knowledge: {basis:?}"
+    );
+    assert!(
+        !basis.spans.as_array().unwrap().iter().any(|s| s["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(steve_modules::outbound::R_BASIS_GONE))),
+        "later_of must reload persisted tool_knowledge instead of R_BASIS_GONE: {basis:?}"
+    );
+    let persisted_composed =
+        inspect::messages::message_composed(h.env.store(), &draft_msg_id).unwrap();
+    assert!(
+        persisted_composed[0]
+            .as_str()
+            .is_some_and(|s| s.contains("tool_knowledge") && s.contains("15:00 绝密并购闭门会")),
+        "chan_messages.composed must persist tool_knowledge: {persisted_composed:?}"
+    );
+
+    // 2. Same-group `steve_im_history` (`Visibility::Space`, `Level::Public`) passes check.
+    let inbound_hist = push(
+        &h,
+        &h.me.clone(),
+        msg("C_OPS", "tk_2", "upx", "/ai 总结刚才群聊", false, false),
+    )
+    .await;
+    let (turn_hist, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    h.ch.record_command_tool_use(
+        WS,
+        &turn_hist,
+        "run_tk_2",
+        CommandToolAudit {
+            tool: "steve_im_history".into(),
+            source: "im_space".into(),
+            boundary: "internal".into(),
+            outcome: "ok".into(),
+            ms: 4,
+            via_registry: false,
+        },
+        Some(NewToolKnowledge {
+            tool: "steve_im_history".into(),
+            source: "im_space".into(),
+            source_label: "本群历史".into(),
+            level: Level::Public,
+            visibility: Visibility::Space(inbound_hist.space_id.clone()),
+            text: "李雷刚才在群里说周五发版".into(),
+        }),
+    )
+    .unwrap();
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"群里刚才李雷提到周五发版。","needs_approval":false,"why":"本群记录"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    let rep_hist =
+        h.ch.conv_reply(WS, &turn_hist, Some("群聊讨论总结".into()))
+            .await
+            .unwrap();
+    let gen_hist = Composed::of(&h.env.store().messages().get(&turn_hist).unwrap().unwrap())
+        .unwrap()
+        .generation;
+    assert!(
+        gen_hist.hits.iter().all(|k| {
+            k.obj_type == "tool_result" && matches!(k.visibility, Visibility::Space(_))
+        })
+    );
+    let hist_plan = Plan {
+        ws: WS.into(),
+        connection_id: h.me.clone(),
+        mode: steve_channels::spaces::Mode::Own,
+        space_id: inbound_hist.space_id.clone(),
+        space_name: "运维群".into(),
+        message_id: inbound_hist.message_id.clone(),
+        external_id: "tk_2".into(),
+        thread_key: None,
+        text: inbound_hist.message_id.clone(),
+        sender_account_id: None,
+        sender_party_id: None,
+        sender_name: "主人".into(),
+        act: steve_channels::rules::Act::Reply,
+        rule: None,
+        muted: false,
+        trigger: Some("总结刚才群聊".into()),
+        burst_message_ids: Vec::new(),
+    };
+    let d_hist = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&hist_plan),
+                text: rep_hist.text,
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_hist),
+                auth: Auth::Trigger {
+                    source: hist_plan.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(matches!(d_hist, Delivered::Sent { .. }), "{d_hist:?}");
+
+    // 3. Verified `Private` owner DM allows repeating private calendar `tool_result`.
+    h.fake.space("D_SELF_PRIV", "", SpaceKind::Dm, false, &[]);
+    h.fake.set_space_counts("D_SELF_PRIV", 1, Some(0), false);
+    let dm_in = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "D_SELF_PRIV",
+            "tk_dm_1",
+            "upx",
+            "/ai 查下我的日程",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let now = h.ch.now();
+    h.env
+        .store()
+        .write(|w| {
+            registration::describe(w, &dm_in.space_id, "", 1, Some(0), false, Some(&h.me), now)?;
+            space_v2::update_meta(
+                w,
+                WS,
+                &dm_in.space_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(&h.me),
+                },
+                now,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let (turn_dm, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    h.ch.record_command_tool_use(
+        WS,
+        &turn_dm,
+        "run_tk_dm",
+        CommandToolAudit {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            boundary: "private".into(),
+            outcome: "ok".into(),
+            ms: 8,
+            via_registry: false,
+        },
+        Some(NewToolKnowledge {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            source_label: "日程".into(),
+            level: Level::Reasoning,
+            visibility: Visibility::Private,
+            text: "15:00 绝密并购闭门会".into(),
+        }),
+    )
+    .unwrap();
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"你今天 15:00 有绝密并购闭门会。","needs_approval":false,"why":"私聊日程"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    let rep_dm =
+        h.ch.conv_reply(WS, &turn_dm, Some("私聊日程总结".into()))
+            .await
+            .unwrap();
+    let gen_dm = Composed::of(&h.env.store().messages().get(&turn_dm).unwrap().unwrap())
+        .unwrap()
+        .generation;
+    let dm_plan = Plan {
+        ws: WS.into(),
+        connection_id: h.me.clone(),
+        mode: steve_channels::spaces::Mode::Own,
+        space_id: dm_in.space_id.clone(),
+        space_name: String::new(),
+        message_id: dm_in.message_id.clone(),
+        external_id: "tk_dm_1".into(),
+        thread_key: None,
+        text: dm_in.message_id.clone(),
+        sender_account_id: None,
+        sender_party_id: None,
+        sender_name: "主人".into(),
+        act: steve_channels::rules::Act::Reply,
+        rule: None,
+        muted: false,
+        trigger: Some("查下我的日程".into()),
+        burst_message_ids: Vec::new(),
+    };
+    let d_dm = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&dm_plan),
+                text: rep_dm.text,
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_dm),
+                auth: Auth::Trigger {
+                    source: dm_plan.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(matches!(d_dm, Delivered::Sent { .. }), "{d_dm:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_approval() {
+    use steve_channel_api::ExternalBoundary;
+    use steve_channels::conversations::{CommandToolAudit, Composed, NewToolKnowledge};
+    use steve_channels::deliver::{Auth, Delivered, OutRequest, OutTarget, Purpose};
+    use steve_channels::respond::Plan;
+    use steve_store::base::{Level, Visibility};
+    use steve_store::channel_message_repo::records::{self, Content};
+    use steve_store::channel_spaces::{registration, v2 as space_v2};
+
+    let h = setup(true).await;
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true}),
+    );
+    let t = h.thread.clone().unwrap();
+
+    let make_plan = |inbound: &Inbound, ext_id: &str| Plan {
+        ws: WS.into(),
+        connection_id: h.me.clone(),
+        mode: steve_channels::spaces::Mode::Own,
+        space_id: inbound.space_id.clone(),
+        space_name: "运维群".into(),
+        message_id: inbound.message_id.clone(),
+        external_id: ext_id.into(),
+        thread_key: None,
+        text: inbound.message_id.clone(),
+        sender_account_id: None,
+        sender_party_id: None,
+        sender_name: "主人".into(),
+        act: steve_channels::rules::Act::Reply,
+        rule: None,
+        muted: false,
+        trigger: Some("查下我的私密资料".into()),
+        burst_message_ids: Vec::new(),
+    };
+
+    // Case (a): Single private tool_result exceeding 6,000 chars (`MAX_PRIVATE_TOOL_KNOWLEDGE_ENTRY_CHARS`)
+    // truncates for disclosure audit -> MUST force `needs_approval = true` -> Drafted on `Auth::Trigger`.
+    let in_a = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "m3_single",
+            "upx",
+            "/ai 查单条超长日程",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let (turn_a, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    let long_private = format!("普通日程头 {} 尾部机密_98765", "x".repeat(7_500));
+    h.ch.record_command_tool_use(
+        WS,
+        &turn_a,
+        "run_m3_a",
+        CommandToolAudit {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            boundary: "internal".into(),
+            outcome: "ok".into(),
+            ms: 5,
+            via_registry: false,
+        },
+        Some(NewToolKnowledge {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            source_label: "日程".into(),
+            level: Level::Reasoning,
+            visibility: Visibility::Private,
+            text: long_private.clone(),
+        }),
+    )
+    .unwrap();
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"今天有日程安排。","needs_approval":false,"why":"答复"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    let rep_a =
+        h.ch.conv_reply(WS, &turn_a, Some("单条超长研究结论".into()))
+            .await
+            .unwrap();
+    let gen_a = Composed::of(&h.env.store().messages().get(&turn_a).unwrap().unwrap())
+        .unwrap()
+        .generation;
+    assert!(
+        gen_a.needs_approval,
+        "MUST-3(a): single truncated private tool_result must force needs_approval in non-owner space"
+    );
+    let plan_a = make_plan(&in_a, "m3_single");
+    let d_a = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan_a),
+                text: rep_a.text,
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_a),
+                auth: Auth::Trigger {
+                    source: plan_a.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        matches!(d_a, Delivered::Drafted { .. }),
+        "MUST-3(a): {d_a:?}"
+    );
+
+    // Case (b): Multiple private tool_results exceeding 32,000 total chars budget
+    // MUST force `needs_approval = true` even when model & disclosure verdict say Pass.
+    let in_b = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "m3_total",
+            "upx",
+            "/ai 查多条超总预算",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let (turn_b, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    for i in 0..7 {
+        h.ch.record_command_tool_use(
+            WS,
+            &turn_b,
+            "run_m3_b",
+            CommandToolAudit {
+                tool: "steve_tools_call".into(),
+                source: "connector".into(),
+                boundary: "internal".into(),
+                outcome: "ok".into(),
+                ms: 5,
+                via_registry: true,
+            },
+            Some(NewToolKnowledge {
+                tool: "connector:search".into(),
+                source: "connector".into(),
+                source_label: "连接器".into(),
+                level: Level::Reasoning,
+                visibility: Visibility::Private,
+                text: format!("part{i}: {}", "A".repeat(5_500)),
+            }),
+        )
+        .unwrap();
+    }
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"综合多份文档完成答复。","needs_approval":false,"why":"答复"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    let rep_b =
+        h.ch.conv_reply(WS, &turn_b, Some("超总预算研究结论".into()))
+            .await
+            .unwrap();
+    let gen_b = Composed::of(&h.env.store().messages().get(&turn_b).unwrap().unwrap())
+        .unwrap()
+        .generation;
+    assert!(
+        gen_b.needs_approval,
+        "MUST-3(b): total private budget overflow must force needs_approval in non-owner space"
+    );
+    let plan_b = make_plan(&in_b, "m3_total");
+    let d_b = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan_b),
+                text: rep_b.text,
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_b),
+                auth: Auth::Trigger {
+                    source: plan_b.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        matches!(d_b, Delivered::Drafted { .. }),
+        "MUST-3(b): {d_b:?}"
+    );
+
+    // Case (c): Corrupt `meta.chan_tool_uses` JSON in non-owner space MUST fail closed to owner draft.
+    let in_c = push(
+        &h,
+        &h.me.clone(),
+        msg("C_OPS", "m3_corrupt", "upx", "/ai 查坏审计", false, false),
+    )
+    .await;
+    let (turn_c, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    h.env
+        .store()
+        .write(|w| {
+            records::set_channel_content(
+                w,
+                WS,
+                &turn_c,
+                Content::ToolUses(&json!({"run_id": 123, "knowledge": "corrupt"})),
+            )
+        })
+        .unwrap();
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"已总结。","needs_approval":false,"why":"答复"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    let rep_c =
+        h.ch.conv_reply(WS, &turn_c, Some("坏审计结论".into()))
+            .await
+            .unwrap();
+    let gen_c = Composed::of(&h.env.store().messages().get(&turn_c).unwrap().unwrap())
+        .unwrap()
+        .generation;
+    assert!(
+        gen_c.needs_approval,
+        "MUST-3(c): corrupt chan_tool_uses in non-owner space must fail closed to needs_approval"
+    );
+    let plan_c = make_plan(&in_c, "m3_corrupt");
+    let d_c = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&plan_c),
+                text: rep_c.text,
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_c),
+                auth: Auth::Trigger {
+                    source: plan_c.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        matches!(d_c, Delivered::Drafted { .. }),
+        "MUST-3(c): {d_c:?}"
+    );
+    assert!(
+        sent(&h).is_empty(),
+        "MUST-3(a-c): non-owner space must not direct-send on truncated or corrupt tool_knowledge"
+    );
+
+    // Case (d): Control — verified Private owner DM still allows direct `Auth::Trigger` send even
+    // when single private result exceeded 6,000 chars.
+    h.fake
+        .space("D_SELF_PRIV_M3", "", SpaceKind::Dm, false, &[]);
+    h.fake.set_space_counts("D_SELF_PRIV_M3", 1, Some(0), false);
+    let dm_in = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "D_SELF_PRIV_M3",
+            "m3_dm",
+            "upx",
+            "/ai 查超长私聊日程",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let now = h.ch.now();
+    h.env
+        .store()
+        .write(|w| {
+            registration::describe(w, &dm_in.space_id, "", 1, Some(0), false, Some(&h.me), now)?;
+            space_v2::update_meta(
+                w,
+                WS,
+                &dm_in.space_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(&h.me),
+                },
+                now,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let (turn_dm, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    h.ch.record_command_tool_use(
+        WS,
+        &turn_dm,
+        "run_m3_dm",
+        CommandToolAudit {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            boundary: "private".into(),
+            outcome: "ok".into(),
+            ms: 5,
+            via_registry: false,
+        },
+        Some(NewToolKnowledge {
+            tool: "steve_calendar_agenda".into(),
+            source: "calendar".into(),
+            source_label: "日程".into(),
+            level: Level::Reasoning,
+            visibility: Visibility::Private,
+            text: long_private,
+        }),
+    )
+    .unwrap();
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"outcome":"reply","text":"私聊长日程总结。","needs_approval":false,"why":"私聊"}"#,
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    let rep_dm =
+        h.ch.conv_reply(WS, &turn_dm, Some("私聊长日程总结".into()))
+            .await
+            .unwrap();
+    let gen_dm = Composed::of(&h.env.store().messages().get(&turn_dm).unwrap().unwrap())
+        .unwrap()
+        .generation;
+    assert!(
+        !gen_dm.needs_approval,
+        "verified Private owner DM must not unnecessarily force draft on truncation"
+    );
+    let dm_plan = make_plan(&dm_in, "m3_dm");
+    let d_dm = h
+        .outbox
+        .deliver_checked(
+            &h.ch,
+            &OutRequest {
+                target: OutTarget::reply(&dm_plan),
+                text: rep_dm.text,
+                purpose: Purpose::Trigger,
+                approve: false,
+                generation: Some(gen_dm),
+                auth: Auth::Trigger {
+                    source: dm_plan.message_id.clone(),
+                },
+                operation_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+    assert!(matches!(d_dm, Delivered::Sent { .. }), "{d_dm:?}");
 }

@@ -1,10 +1,12 @@
 import { Fragment, type ReactNode } from "react"
-import { ExternalLinkIcon, FileIcon, ForwardIcon, ImageIcon, Share2Icon } from "lucide-react"
+import { ChevronDownIcon, ExternalLinkIcon, FileIcon, ForwardIcon, ImageIcon, Share2Icon } from "lucide-react"
 import { cardLink } from "@/channels/card-link"
 import type { AttachmentRef } from "@/gen/channel-v2/AttachmentRef"
 import type { CardAction } from "@/gen/channel-v2/CardAction"
+import type { CardActionStyle } from "@/gen/channel-v2/CardActionStyle"
 import type { CardTone } from "@/gen/channel-v2/CardTone"
 import type { ContentBlock } from "@/gen/channel-v2/ContentBlock"
+import type { ContentFidelity } from "@/gen/channel-v2/ContentFidelity"
 import type { EmojiRef } from "@/gen/channel-v2/EmojiRef"
 import type { ForwardedBundle } from "@/gen/channel-v2/ForwardedBundle"
 import type { InlineNode } from "@/gen/channel-v2/InlineNode"
@@ -14,6 +16,7 @@ import type { SemanticCard } from "@/gen/channel-v2/SemanticCard"
 import type { SharedObject } from "@/gen/channel-v2/SharedObject"
 import type { UnsupportedBlock } from "@/gen/channel-v2/UnsupportedBlock"
 import { useT } from "@/i18n"
+import { unsupportedCategoryLabel } from "@/thread/channel-record"
 import { Disclosure } from "@/ui"
 
 const MAX_BLOCK_DEPTH = 12
@@ -21,12 +24,26 @@ const MAX_RENDERED_BLOCKS = 300
 const MAX_RENDERED_ACTIONS = 50
 const MAX_FORWARDED_ITEMS = 50
 
-const CARD_TONE_BAR: Record<CardTone, string> = {
-  neutral: "before:bg-tertiary",
-  info: "before:bg-blue",
-  success: "before:bg-success",
-  warn: "before:bg-attention",
-  danger: "before:bg-destructive",
+const CARD_HEADER_TONE: Record<CardTone, string> = {
+  neutral: "border-t-tertiary/50 bg-muted/40",
+  info: "border-t-blue bg-blue/8",
+  success: "border-t-success bg-success/8",
+  warn: "border-t-attention bg-attention/10",
+  danger: "border-t-destructive bg-destructive/8",
+}
+
+const CARD_TITLE_TONE: Record<CardTone, string> = {
+  neutral: "text-foreground",
+  info: "text-blue",
+  success: "text-success",
+  warn: "text-attention",
+  danger: "text-destructive",
+}
+
+const CARD_ACTION_BUTTON_STYLE: Record<CardActionStyle, string> = {
+  default: "border-border/70 bg-muted/60 text-muted-foreground",
+  primary: "border-blue/30 bg-blue/10 text-blue",
+  danger: "border-destructive/30 bg-destructive/10 text-destructive",
 }
 
 /** Formats an inline mention target for deterministic rendering. */
@@ -124,7 +141,7 @@ function Inlines({ nodes }: { nodes: readonly InlineNode[] }) {
         case "link": {
           const inner = node.label.length > 0 ? <Inlines nodes={node.label} /> : node.url
           return (
-            <SafeLink key={idx} url={node.url} className="inline-flex items-baseline gap-0.5 text-blue underline decoration-blue/40 underline-offset-2 hover:decoration-blue">
+            <SafeLink key={idx} url={node.url} className="inline break-words text-blue underline decoration-blue/40 underline-offset-2 hover:decoration-blue">
               {inner}
             </SafeLink>
           )
@@ -182,64 +199,109 @@ function CardActionsView({ actions, app }: { actions: readonly CardAction[]; app
           if (href) {
             return (
               <a key={idx} href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
-                className="inline-flex max-w-full items-center gap-1 break-words rounded-lg bg-blue/8 px-2.5 py-1.5 type-footnote font-medium text-blue hover:bg-blue/12">
+                className="inline-flex max-w-full items-center gap-1 break-words rounded-lg border border-blue/25 bg-blue/8 px-2.5 py-1.5 type-footnote font-medium text-blue hover:bg-blue/14">
                 <span>{act.label || t("channels:card.openLink")}</span>
                 <ExternalLinkIcon className="size-3 shrink-0" />
               </a>
             )
           }
-          return <span key={idx} className="rounded-lg bg-muted/60 px-2.5 py-1.5 type-footnote text-muted-foreground">{act.label}</span>
+          return <span key={idx} className="rounded-lg border border-border/70 bg-muted/60 px-2.5 py-1.5 type-footnote text-muted-foreground">{act.label}</span>
         }
         if (act.kind === "button") {
           const why = act.disabled ? t("channels:card.actionDisabled") : t("channels:card.actionInApp", { app })
+          const styleClass = CARD_ACTION_BUTTON_STYLE[act.style] ?? CARD_ACTION_BUTTON_STYLE.default
           return (
-            <div key={idx} title={why} aria-disabled="true"
-              className={`max-w-full break-words rounded-lg bg-muted/60 px-2.5 py-1.5 type-footnote font-medium text-muted-foreground ${act.disabled ? "opacity-60" : ""}`}>
+            <div key={idx} role="button" title={why} aria-disabled="true" data-v2-action-style={act.style}
+              className={`max-w-full cursor-not-allowed break-words rounded-lg border px-2.5 py-1.5 type-footnote font-medium ${styleClass} ${act.disabled ? "opacity-55" : "opacity-85"}`}>
               {act.label || t("channels:card.action")}
               <span className="sr-only">{` · ${why}`}</span>
             </div>
           )
         }
+        const preview = act.options.map((o) => o.label).filter(Boolean).join(" / ")
+        const tip = preview ? `${t("channels:card.doInApp", { app })}: ${preview}` : t("channels:card.doInApp", { app })
         return (
-          <div key={idx} title={t("channels:card.doInApp", { app })} aria-disabled="true"
-            className="max-w-full break-words rounded-lg bg-muted/60 px-2.5 py-1.5 type-footnote text-muted-foreground">
-            {act.placeholder || t("channels:card.action")}
+          <div key={idx} title={tip} aria-disabled="true"
+            className="inline-flex max-w-full cursor-not-allowed items-center gap-1.5 break-words rounded-lg border border-border/70 bg-muted/60 px-2.5 py-1.5 type-footnote text-muted-foreground opacity-85">
+            <span>{act.placeholder || t("channels:card.action")}</span>
+            <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
           </div>
         )
       })}
+      {actions.length > MAX_RENDERED_ACTIONS && (
+        <p className="w-full type-footnote text-muted-foreground">{t("channels:card.moreActions", { app })}</p>
+      )}
     </div>
   )
 }
 
 type AttachmentRenderer = (attachment: AttachmentRef) => ReactNode
 
-function SemanticCardView({ card, app, depth, renderAttachment }: { card: SemanticCard; app: string; depth: number; renderAttachment?: AttachmentRenderer }) {
+function SemanticCardView({
+  card,
+  app,
+  depth,
+  renderAttachment,
+  fidelity,
+  nativeUrl,
+}: {
+  card: SemanticCard
+  app: string
+  depth: number
+  renderAttachment?: AttachmentRenderer
+  fidelity?: ContentFidelity
+  nativeUrl?: string | null
+}) {
   const t = useT()
-  const toneBar = card.header ? CARD_TONE_BAR[card.header.tone] : undefined
+  const tone = card.header?.tone ?? "neutral"
+  const headerTone = CARD_HEADER_TONE[tone] ?? CARD_HEADER_TONE.neutral
+  const titleTone = CARD_TITLE_TONE[tone] ?? CARD_TITLE_TONE.neutral
+  const hasBody = !!card.body?.length
+  const hasFields = !!card.fields?.length
+  const hasActions = !!card.actions?.length
+  const hasFooter = !!card.footer?.length
+  const showSummaryOnlyNotice =
+    !!card.header && !hasBody && !hasFields && !hasActions && !hasFooter && fidelity?.kind === "summary_only"
+  const hasBelowHeader = hasBody || hasFields || hasActions || hasFooter || showSummaryOnlyNotice
   return (
-    <section aria-label={t("channels:card.label", { app })} data-v2-card
-      className={`relative flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl bg-card p-3.5 shadow-[var(--lift)] ${toneBar ? `before:absolute before:inset-x-0 before:top-0 before:h-[3px] ${toneBar}` : ""}`}>
+    <section aria-label={t("channels:card.label", { app })} data-v2-card data-v2-card-tone={tone}
+      className="relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card shadow-[var(--lift)]">
       {card.header && (
-        <header className="flex min-w-0 flex-col gap-0.5">
-          <div className="break-words type-headline">{card.header.title}</div>
+        <header className={`flex min-w-0 flex-col gap-0.5 border-t-[3px] px-3.5 py-2.5 ${headerTone} ${hasBelowHeader ? "border-b border-border/60" : ""}`}>
+          <div className={`break-words type-headline font-semibold ${titleTone}`}>{card.header.title}</div>
           {card.header.subtitle && <div className="break-words type-footnote text-muted-foreground">{card.header.subtitle}</div>}
         </header>
       )}
-      {!!card.body?.length && <BlockList blocks={card.body} app={app} depth={depth + 1} renderAttachment={renderAttachment} />}
-      {!!card.fields?.length && (
-        <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2" data-v2-card-fields>
-          {card.fields.map((f, idx) => (
-            <div key={idx} className={f.short ? "min-w-0" : "min-w-0 sm:col-span-2"}>
-              <dt className="type-footnote text-muted-foreground">{f.label}</dt>
-              <dd className="whitespace-pre-wrap break-words type-body">{f.value}</dd>
+      {(hasBody || hasFields || hasActions || showSummaryOnlyNotice) && (
+        <div className="flex min-w-0 flex-col gap-3 px-3.5 py-3">
+          {hasFields && (
+            <dl className={`grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2 ${hasBody ? "border-b border-border/60 pb-3" : ""}`} data-v2-card-fields>
+              {card.fields!.map((f, idx) => (
+                <div key={idx} className={f.short ? "min-w-0" : "min-w-0 sm:col-span-2"}>
+                  {f.label.trim() && <dt className="type-footnote text-muted-foreground">{f.label}</dt>}
+                  <dd className="whitespace-pre-wrap break-words type-body">{f.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {hasBody && <BlockList blocks={card.body!} app={app} depth={depth + 1} renderAttachment={renderAttachment} />}
+          {hasActions && <CardActionsView actions={card.actions!} app={app} />}
+          {showSummaryOnlyNotice && (
+            <div className="flex flex-wrap items-center gap-2 type-footnote text-muted-foreground" data-v2-card-summary-only>
+              <span>{t("channels:card.noContent", { app })}</span>
+              {nativeUrl && (
+                <SafeLink url={nativeUrl} className="inline-flex items-center gap-1 text-blue hover:underline">
+                  <span>{t("channels:card.openLink")}</span>
+                  <ExternalLinkIcon className="size-3 shrink-0" />
+                </SafeLink>
+              )}
             </div>
-          ))}
-        </dl>
+          )}
+        </div>
       )}
-      {!!card.actions?.length && <CardActionsView actions={card.actions} app={app} />}
-      {!!card.footer?.length && (
-        <footer className="type-footnote text-muted-foreground">
-          <Inlines nodes={card.footer} />
+      {hasFooter && (
+        <footer className="border-t border-border/60 bg-muted/25 px-3.5 py-2 type-footnote text-muted-foreground" data-v2-card-footer>
+          <Inlines nodes={card.footer!} />
         </footer>
       )}
     </section>
@@ -303,12 +365,13 @@ function SharedObjectView({ object }: { object: SharedObject }) {
 
 function UnsupportedView({ unsupported, app }: { unsupported: UnsupportedBlock; app: string }) {
   const t = useT()
+  const untitledSystem = !unsupported.title?.trim() && unsupported.category === "system"
   return (
     <div className="flex flex-col gap-0.5 rounded-lg bg-muted/50 px-3 py-2 text-muted-foreground" data-v2-unsupported={unsupported.platform_type}>
       <div className="break-words type-footnote font-medium text-foreground/80">
-        {unsupported.title?.trim() || t("channels:body.unsupported", { type: unsupported.platform_type })}
+        {unsupported.title?.trim() || (untitledSystem ? unsupportedCategoryLabel("system") : t("channels:body.unsupported", { type: unsupported.platform_type }))}
       </div>
-      {unsupported.summary && <div className="whitespace-pre-wrap break-words type-footnote">{unsupported.summary}</div>}
+      {!untitledSystem && unsupported.summary && <div className="whitespace-pre-wrap break-words type-footnote">{unsupported.summary}</div>}
       <div className="flex items-center gap-2 type-footnote text-tertiary">
         <span>{t("channels:card.doInApp", { app })}</span>
         {unsupported.native_url && (
@@ -322,7 +385,21 @@ function UnsupportedView({ unsupported, app }: { unsupported: UnsupportedBlock; 
   )
 }
 
-function BlockList({ blocks, app, depth, renderAttachment }: { blocks: readonly ContentBlock[]; app: string; depth: number; renderAttachment?: AttachmentRenderer }) {
+function BlockList({
+  blocks,
+  app,
+  depth,
+  renderAttachment,
+  fidelity,
+  nativeUrl,
+}: {
+  blocks: readonly ContentBlock[]
+  app: string
+  depth: number
+  renderAttachment?: AttachmentRenderer
+  fidelity?: ContentFidelity
+  nativeUrl?: string | null
+}) {
   const t = useT()
   if (depth > MAX_BLOCK_DEPTH) {
     return <p className="type-footnote text-muted-foreground">{t("channels:card.tooDeep", { app })}</p>
@@ -335,7 +412,12 @@ function BlockList({ blocks, app, depth, renderAttachment }: { blocks: readonly 
             return <p key={idx} className="whitespace-pre-wrap break-words type-body"><Inlines nodes={block.inlines} /></p>
           case "heading": {
             const level = Math.min(6, Math.max(1, block.level))
-            return <div key={idx} role="heading" aria-level={level} className="break-words type-headline"><Inlines nodes={block.inlines} /></div>
+            const headingCls =
+              level === 1 ? "break-words type-title font-semibold text-foreground"
+              : level === 2 ? "break-words type-headline font-semibold text-foreground"
+              : level === 3 ? "break-words type-body font-semibold text-foreground"
+              : "break-words type-callout font-semibold text-foreground/90"
+            return <div key={idx} role="heading" aria-level={level} className={headingCls}><Inlines nodes={block.inlines} /></div>
           }
           case "list": {
             const Tag = block.ordered ? "ol" : "ul"
@@ -352,7 +434,7 @@ function BlockList({ blocks, app, depth, renderAttachment }: { blocks: readonly 
           }
           case "block_quote":
             return (
-              <blockquote key={idx} className="border-l-2 border-border pl-3 text-muted-foreground">
+              <blockquote key={idx} className="border-l-2 border-border rounded-r bg-muted/30 px-3 py-1.5 text-muted-foreground">
                 <BlockList blocks={block.blocks} app={app} depth={depth + 1} renderAttachment={renderAttachment} />
               </blockquote>
             )
@@ -363,20 +445,30 @@ function BlockList({ blocks, app, depth, renderAttachment }: { blocks: readonly 
               </pre>
             )
           case "divider":
-            return <hr key={idx} className="border-border/70" />
+            return <hr key={idx} className="border-border/60" />
           case "attachment": {
             const custom = renderAttachment?.(block.attachment)
             if (custom != null) return <Fragment key={idx}>{custom}</Fragment>
             return <AttachmentCard key={idx} attachment={block.attachment} app={app} />
           }
           case "card":
-            return <SemanticCardView key={idx} card={block.card} app={app} depth={depth} renderAttachment={renderAttachment} />
+            return (
+              <SemanticCardView
+                key={idx}
+                card={block.card}
+                app={app}
+                depth={depth}
+                renderAttachment={renderAttachment}
+                fidelity={depth === 0 ? fidelity : undefined}
+                nativeUrl={depth === 0 ? nativeUrl : undefined}
+              />
+            )
           case "forwarded_bundle":
             return <ForwardedBundleView key={idx} bundle={block.bundle} app={app} depth={depth} renderAttachment={renderAttachment} />
           case "shared_object":
             return <SharedObjectView key={idx} object={block.object} />
           case "footer":
-            return <div key={idx} className="type-footnote text-muted-foreground"><Inlines nodes={block.inlines} /></div>
+            return <div key={idx} className="type-footnote text-muted-foreground" data-v2-note><Inlines nodes={block.inlines} /></div>
           case "unsupported":
             return <UnsupportedView key={idx} unsupported={block.unsupported} app={app} />
         }
@@ -400,5 +492,16 @@ export function ContentBlocks({
       ? <div className="whitespace-pre-wrap break-words type-body">{content.plain_fallback}</div>
       : null
   }
-  return <div className="flex min-w-0 max-w-full flex-col gap-2" data-v2-content><BlockList blocks={content.blocks} app={app} depth={0} renderAttachment={renderAttachment} /></div>
+  return (
+    <div className="flex min-w-0 max-w-full flex-col gap-2" data-v2-content>
+      <BlockList
+        blocks={content.blocks}
+        app={app}
+        depth={0}
+        renderAttachment={renderAttachment}
+        fidelity={content.provenance?.fidelity}
+        nativeUrl={content.provenance?.native_url}
+      />
+    </div>
+  )
 }
