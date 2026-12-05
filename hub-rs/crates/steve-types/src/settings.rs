@@ -91,7 +91,7 @@ impl SettingSpec {
 pub struct WorkspaceSettingsSchema {
     pub general: Vec<SettingSpec>,
     pub items: Vec<SettingSpec>,
-    pub notify: Vec<SettingSpec>,
+    pub myconn: Vec<SettingSpec>,
     pub look: Vec<SettingSpec>,
     pub data: Vec<SettingSpec>,
 }
@@ -101,7 +101,7 @@ impl WorkspaceSettingsSchema {
         [
             ("general", &self.general),
             ("items", &self.items),
-            ("notify", &self.notify),
+            ("myconn", &self.myconn),
             ("look", &self.look),
             ("data", &self.data),
         ]
@@ -111,7 +111,7 @@ impl WorkspaceSettingsSchema {
         match name {
             "general" => Some(&self.general),
             "items" => Some(&self.items),
-            "notify" => Some(&self.notify),
+            "myconn" => Some(&self.myconn),
             "look" => Some(&self.look),
             "data" => Some(&self.data),
             _ => None,
@@ -149,7 +149,7 @@ pub fn specs() -> &'static [SettingSpec] {
     &ALL_SPECS
 }
 
-/// Specs of one category (`general | items | notify | look | data`).
+/// Specs of one category (`general | items | myconn | look | data`).
 pub fn category(name: &str) -> Option<&'static [SettingSpec]> {
     SCHEMA.category(name)
 }
@@ -207,6 +207,12 @@ mod tests {
         assert!(!allowed("handoff", "70"));
         assert!(!allowed("handoff", "80"));
         assert!(!allowed("nope", "x"));
+
+        assert!(category("notify").is_none());
+        let myconn = category("myconn").expect("myconn category");
+        assert_eq!(myconn.len(), 1);
+        assert_eq!(myconn[0].key, "quiet");
+        assert_eq!(myconn[0].label, "飞书自动拉取的安静时段");
 
         let parsed: WorkspaceSettingsSchema =
             serde_json::from_str(schema_json()).expect("reparse schema_json");

@@ -13,7 +13,7 @@ export const WORKSPACE_SETTINGS_SCHEMA = {
     { key: "quotaWaitMinutes", values: ["0","5","10","15","30"], def: "10", live: true },
     { key: "archDays", values: ["7","30","90","0"], def: "30", live: true },
   ],
-  "notify": [
+  "myconn": [
     { key: "quiet", values: ["23:00 – 08:00","22:00 – 09:00","关闭"], def: "23:00 – 08:00", live: false },
   ],
   "look": [

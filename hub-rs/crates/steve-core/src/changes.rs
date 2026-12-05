@@ -707,7 +707,7 @@ fn cat_title(cat: &str) -> String {
     match cat {
         "general" => steve_i18n::t!("core.settings_cat.general"),
         "items" => steve_i18n::t!("core.settings_cat.items"),
-        "notify" => steve_i18n::t!("core.settings_cat.notify"),
+        "myconn" => steve_i18n::t!("core.settings_cat.myconn"),
         "look" => steve_i18n::t!("core.settings_cat.look"),
         "data" => steve_i18n::t!("core.settings_cat.data"),
         _ => "undefined".into(),
@@ -1245,7 +1245,7 @@ fn core_options() -> [&'static str; 7] {
     [
         "settings:general — 语言、启动页、离开期间汇报",
         "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
-        "settings:notify — 免打扰时段",
+        "settings:myconn — 飞书自动拉取的安静时段",
         "settings:look — 动态效果",
         "settings:data — 会话记录、事件原文、邮件正文的保留期限",
         "models — Steve 自己做判断用的模型和推理强度，新会话的默认模型",
@@ -2815,7 +2815,7 @@ mod tests {
             .into_iter()
             .map(|(k, _)| k)
             .collect();
-        assert_eq!(keys, ["general", "items", "notify", "look", "data"]);
+        assert_eq!(keys, ["general", "items", "myconn", "look", "data"]);
     }
 
     #[test]
