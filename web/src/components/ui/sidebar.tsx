@@ -31,6 +31,34 @@ const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
 
+const EDITABLE_SELECTOR =
+  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'
+
+function readSidebarCookie(): boolean | undefined {
+  if (typeof document === "undefined" || !document.cookie) return undefined
+  for (const part of document.cookie.split(";")) {
+    const eq = part.indexOf("=")
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() !== SIDEBAR_COOKIE_NAME) continue
+    const val = part.slice(eq + 1).trim()
+    if (val === "true") return true
+    if (val === "false") return false
+  }
+  return undefined
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!target || typeof Element === "undefined") return false
+  const el = target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null
+  if (!el) return false
+  if (el instanceof HTMLElement && el.isContentEditable) return true
+  return el.closest(EDITABLE_SELECTOR) !== null
+}
+
 type SidebarContextProps = {
   state: "expanded" | "collapsed"
   open: boolean
@@ -70,7 +98,7 @@ function SidebarProvider({
 
   // This is the internal state of the sidebar.
   // We use openProp and setOpenProp for control from outside the component.
-  const [_open, _setOpen] = React.useState(defaultOpen)
+  const [_open, _setOpen] = React.useState(() => readSidebarCookie() ?? defaultOpen)
   const open = openProp ?? _open
   const setOpen = React.useCallback(
     (value: boolean | ((value: boolean) => boolean)) => {
@@ -92,16 +120,22 @@ function SidebarProvider({
     return isMobile ? setOpenMobile((open) => !open) : setOpen((open) => !open)
   }, [isMobile, setOpen, setOpenMobile])
 
-  // Adds a keyboard shortcut to toggle the sidebar.
+  // Adds a keyboard shortcut to toggle the sidebar (ignored while typing in editable controls).
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
-        event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
-        (event.metaKey || event.ctrlKey)
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== SIDEBAR_KEYBOARD_SHORTCUT ||
+        isEditableKeyboardTarget(event.target)
       ) {
-        event.preventDefault()
-        toggleSidebar()
+        return
       }
+      event.preventDefault()
+      toggleSidebar()
     }
 
     window.addEventListener("keydown", handleKeyDown)

@@ -9,7 +9,7 @@ import { HubData } from "@/backup-settings"
 import { OutboxDead } from "@/outbox-settings"
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronRightIcon, PlusIcon, LayoutTemplateIcon, FilePlusIcon, MoreHorizontalIcon, CopyIcon, TrashIcon, SparklesIcon, SlidersHorizontalIcon, ListChecksIcon, TagIcon, BellIcon, SunMoonIcon, DatabaseIcon, InfoIcon, PencilIcon, CheckIcon, LayersIcon, FolderIcon, BotIcon, ListTodoIcon, ClockIcon, EyeIcon, HandIcon, ShieldOffIcon, ShieldAlertIcon, UserCheckIcon, CheckCheckIcon, ArrowUpIcon, ArrowDownIcon } from "lucide-react"
+import { ActivityIcon, BlocksIcon, ChevronRightIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, PlusIcon, LayoutTemplateIcon, FilePlusIcon, MoreHorizontalIcon, CopyIcon, TrashIcon, SparklesIcon, SlidersHorizontalIcon, ListChecksIcon, TagIcon, BellIcon, SunMoonIcon, DatabaseIcon, InfoIcon, PencilIcon, CheckIcon, LayersIcon, FolderIcon, BotIcon, ListTodoIcon, ClockIcon, EyeIcon, HandIcon, ShieldOffIcon, ShieldAlertIcon, UserCheckIcon, CheckCheckIcon, ArrowUpIcon, ArrowDownIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -42,7 +42,7 @@ import { AskSteve } from "@/config-ui"
 import { AppearanceSection } from "@/appearance-settings"
 import { VAULT_CAT, VaultSettingsPane } from "@/vault/settings"
 import { BotCaps } from "@/caps/bot"
-import { STATS_CAT, StatsSettingsPane } from "@/stats/prices"
+import { StatsSettingsPane } from "@/stats/prices"
 import { AUDIT_CAT, AuditSettingsPane } from "@/audit-settings"
 import { MODELS_CAT, ModelsSettingsPane, SteveJudges } from "@/models-settings"
 import { PLUGINS_CAT, PluginsSettingsPane } from "@/plugins"
@@ -503,33 +503,39 @@ const cats = (t: T): [string, string, any, string][] => [
   ["notify", t("manage:settings.catNotify"), BellIcon, t("manage:settings.catNotifySub")],
   ["look", t("manage:settings.catLook"), SunMoonIcon, t("manage:settings.catLookSub")],
   MODELS_CAT,
+  ["connections", t("core:nav.integrations"), PlugIcon, t("views:more.integrationsSub")],
+  ["caps", t("core:nav.capabilities"), BlocksIcon, t("views:more.capabilitiesSub")],
   VAULT_CAT,
-  STATS_CAT,
+  ["mydevices", t("core:settingsEntry.myDevices"), MonitorSmartphoneIcon, t("core:settingsEntry.myDevicesSub")],
+  ...(st.owner ? [
+    ["devices", t("core:settingsEntry.hubDevices"), NetworkIcon, t("core:settingsEntry.hubDevicesSub")] as [string, string, any, string],
+    ["health", t("core:settingsEntry.health"), ActivityIcon, t("core:settingsEntry.healthSub")] as [string, string, any, string],
+  ] : []),
   /* the audit trail names every member, client and token: the Hub answers the instance's owner only */
   ...(st.owner ? [AUDIT_CAT] : []),
   /* what this Hub has installed beside it (channels, themes): the instance's, so it sits with data and about */
   PLUGINS_CAT,
-  ["data", t("manage:settings.catData"), DatabaseIcon, t("manage:settings.catDataSub")],
+  ["retention", t("manage:settings.catData"), DatabaseIcon, t("manage:settings.catDataSub")],
   ["about", t("manage:settings.catAbout"), InfoIcon, t("manage:settings.catAboutSub")],
 ]
 const PH_KEYS: Record<string, "phGeneral" | "phItems" | "phTags" | "phModels" | "phNotify" | "phLook" | "phData"> = {
-  general: "phGeneral", items: "phItems", tags: "phTags", models: "phModels", look: "phLook", data: "phData",
+  general: "phGeneral", items: "phItems", tags: "phTags", models: "phModels", look: "phLook", data: "phData", retention: "phData",
 }
 const Sel = ({ v, o, on, testId, label }: { v: string; o: [string, string][]; on: (v: string) => void; testId?: string; label?: string }) => <SetSelect testId={testId} label={label} value={v} options={o} onChange={on} />
 export function SettingsView() {
   useShellStore()
   const t = useT()
-  const [, cat] = useRoute()
+  const [, rawCat] = useRoute()
   const wide = typeof window !== "undefined" && window.innerWidth >= 768
-  const cur = cat ?? (wide ? "general" : "")
-  if (["runtime", "accounts"].includes(cur)) { setTimeout(() => go(cur === "runtime" ? "#/devices" : "#/accounts")); return null }
+  const cur = (rawCat ?? (wide ? "general" : "")).split("?")[0]
   const CATS = cats(t)
-  const C = CATS.find((c) => c[0] === cur)
+  const navCur = cur === "data" ? "retention" : cur
+  const C = CATS.find((c) => c[0] === navCur)
   const nav = (
     <nav className="flex flex-col gap-0.5" data-settings-nav>
       {CATS.map(([id, l, I, d]) => (
-        <a key={id} href={"#/settings/" + id} data-settings-cat={id} aria-current={cur === id ? "page" : undefined} className={cn("group/cat flex items-center gap-3 rounded-lg px-2.5 py-2 type-body text-foreground/80 transition-colors hover:bg-accent hover:text-foreground md:py-1.5 md:type-callout", cur === id && "bg-accent font-medium text-foreground")}>
-          <I className={cn("size-4 shrink-0 text-muted-foreground transition-colors", cur === id && "text-foreground")} strokeWidth={1.75} /><span className="min-w-0 flex-1"><span className="flex items-center gap-1.5">{l}{id === "about" && st.update && <span className="size-1.5 rounded-full bg-attention" data-settings-update-dot />}</span><span className="block truncate type-footnote font-normal text-muted-foreground md:hidden">{d}</span></span><ChevronRightIcon className="size-4 shrink-0 text-tertiary md:hidden" />
+        <a key={id} href={"#/settings/" + id} data-settings-cat={id} aria-current={navCur === id ? "page" : undefined} className={cn("group/cat flex items-center gap-3 rounded-lg px-2.5 py-2 type-body text-foreground/80 transition-colors hover:bg-accent hover:text-foreground md:py-1.5 md:type-callout", navCur === id && "bg-accent font-medium text-foreground")}>
+          <I className={cn("size-4 shrink-0 text-muted-foreground transition-colors", navCur === id && "text-foreground")} strokeWidth={1.75} /><span className="min-w-0 flex-1"><span className="flex items-center gap-1.5">{l}{id === "about" && st.update && <span className="size-1.5 rounded-full bg-attention" data-settings-update-dot />}</span><span className="block truncate type-footnote font-normal text-muted-foreground md:hidden">{d}</span></span><ChevronRightIcon className="size-4 shrink-0 text-tertiary md:hidden" />
         </a>))}
     </nav>
   )
@@ -644,7 +650,7 @@ function Pane({ id }: { id: string }) {
         <span className="hidden items-center gap-1 sm:flex" aria-hidden>{Object.keys(st.bots).slice(0, 5).map((k) => <Robot key={k} k={k} size={22} />)}</span><Chevron /></Row></Panel>
     </div>
   }
-  if (id === "data") {
+  if (id === "data" || id === "retention") {
     const [keep90d, keep1y, keepForever] = WORKSPACE_SETTING_VALUES.keepSess
     const keepSess = c.keepSess || WORKSPACE_SETTING_DEFAULTS.keepSess
     return <div className="flex flex-col gap-8">

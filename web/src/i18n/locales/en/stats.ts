@@ -637,7 +637,6 @@ export default {
       opens: "Opens",
       share: "Share",
       groupPrimary: "Top",
-      groupFooter: "Footer",
       groupAccount: "Account & system",
       unused: "Unopened sidebar items: {{items}}",
     },

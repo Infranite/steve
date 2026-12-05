@@ -1035,10 +1035,7 @@ export default {
   },
   cmd: { hub: "Devices · Hub", clients: "Devices · Clients and tokens", monitor: "Devices · Monitor" },
   switcher: {
-    devices: "Devices & connections",
-    devicesSub: "The Hub, the Nodes that run sessions, and signed-in clients",
-    add: "Add device…",
-    hubs: "Add or manage Hubs…",
-    hubsRow: "Switch or add a Hub",
+    add: "Add device to this Hub…",
+    hubs: "Switch or manage Hubs…",
   },
 }

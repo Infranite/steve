@@ -1006,10 +1006,7 @@ export default {
   },
   cmd: { hub: "设备 · Hub", clients: "设备 · 客户端与令牌", monitor: "设备 · 监控" },
   switcher: {
-    devices: "设备与连接",
-    devicesSub: "Hub、替你跑会话的 Node 和登录的客户端",
-    add: "添加设备…",
-    hubs: "添加或管理 Hub 列表…",
-    hubsRow: "切换或添加 Hub",
+    add: "给这台 Hub 加设备…",
+    hubs: "切换或管理 Hub…",
   },
 }

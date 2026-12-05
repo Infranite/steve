@@ -58,16 +58,23 @@ function BySystem({ xs, empty, showOwner }: { xs: RAccount[]; empty: string; sho
   return <div className="flex flex-col gap-3">{groups.map(([n, g]) => <div key={n} data-system-group={n}><div className="mb-1.5 px-1 type-footnote text-muted-foreground">{n}</div><Panel>{g.map((a) => <AcctRow key={a.id} a={a} showOwner={showOwner} />)}</Panel></div>)}</div>
 }
 
-/** `#/accounts`, `#/accounts/:id`, `#/accounts/:id/reauth`; `#/accounts?error=…` is the OAuth callback's failure */
+/** `#/accounts`, `#/accounts/:id`, `#/accounts/:id/reauth` (and redirected `#/settings/connections/accounts*`); `?error=…` is the OAuth callback's failure */
 export function AccountsRoute({ route, id, sub }: { route: string; id?: string; sub?: string }) {
   useEffect(() => {
     const m = /\?(.*)$/.exec(location.hash); if (!m || !route.includes("?")) return
     const err = new URLSearchParams(m[1]).get("error"); if (err) toast(err)
-    history.replaceState(null, "", location.pathname + "#/accounts")
+    const base = location.hash.split("?")[0] || "#/accounts"
+    history.replaceState(null, "", location.pathname + location.search + base)
     window.dispatchEvent(new HashChangeEvent("hashchange"))
   }, [route])
-  /* `/reauth` (from the 待处理 card) is consumed once: the page is re-entered without it, then the connection starts it */
-  useEffect(() => { if (id && sub === "reauth") { reauthFor = id; history.replaceState(null, "", location.pathname + "#/accounts/" + id); window.dispatchEvent(new HashChangeEvent("hashchange")) } }, [id, sub])
+  /* `/reauth` (from the 待我决定 card) is consumed once: the page is re-entered without it, then the connection starts it */
+  useEffect(() => {
+    if (!id || sub !== "reauth") return
+    reauthFor = id
+    const base = location.hash.split("?")[0].replace(/\/reauth$/, "") || ("#/accounts/" + id)
+    history.replaceState(null, "", location.pathname + location.search + base)
+    window.dispatchEvent(new HashChangeEvent("hashchange"))
+  }, [id, sub])
   if (id && sub === "reauth") return null
   return id ? <AccountDetail key={id} id={id} /> : <AccountsView />
 }

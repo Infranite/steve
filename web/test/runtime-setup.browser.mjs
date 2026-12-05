@@ -278,7 +278,7 @@ try {
     assert.notEqual(await option.getAttribute("aria-disabled"), "true")
     await p.keyboard.press("Escape")
     await p.locator('[data-runtime-availability="fixture-runtime"] [data-runtime-setup-link]').click()
-    await p.waitForFunction(() => location.hash === "#/devices/nodes/local/harness")
+    await p.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/local/harness")
     await p.goto(base + "/#/settings/models")
     await p.locator("[data-models-advanced-toggle]").click()
     await p.locator('[data-purpose="chat"]').click()

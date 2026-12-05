@@ -75,9 +75,10 @@ const projectName = (id: string) => st.projects.find((p) => p.id === id)?.name ?
 let flash: { error?: string; errorCode?: string; app?: string; link?: string } | null = null
 function takeQuery() {
   if (!location.hash.includes("?")) return // StrictMode runs the effect twice; the first run already took it
-  const p = new URLSearchParams(location.hash.split("?")[1] ?? "")
+  const [base, query = ""] = location.hash.split("?")
+  const p = new URLSearchParams(query)
   flash = { error: p.get("error") ?? undefined, errorCode: p.get("error_code") ?? undefined, app: p.get("app") ?? undefined, link: p.get("link") ?? undefined }
-  go("#/github")
+  go(base || "#/github")
 }
 
 export function GitHubView({ repo }: { repo?: string }) {
@@ -320,8 +321,3 @@ export function GitHubLine({ project, ov, onOv }: { project: string; ov: GhOverv
         <Button size="sm" variant="outline" onClick={() => go(ov.connections.length ? "#/github?link=" + encodeURIComponent(project) : "#/github")} data-gh-line-link>{ov.connections.length ? t("github:line.linkRepo") : t("github:shared.connectGithub")}</Button></Row>
 }
 
-/* “我的”列表里的入口（GitHub 不占主导航） */
-export function GitHubMoreRow() {
-  const t = useT()
-  return <Row icon={<GhIcon />} title="GitHub" sub={t("github:index.moreSub")} onClick={() => go("#/github")} data-more-github><ChevronRightIcon className="size-4 text-tertiary" /></Row>
-}

@@ -6,7 +6,7 @@ import { getItems, getSessions, getSession } from "@/store"
  * the conversation the Hub finds, and contacts / teams (where the contacts module is). Keyboard first: ↑ ↓, Tab
  * between groups, ↵ runs, Esc clears and then closes. */
 import { useEffect, useState, type ReactNode } from "react"
-import { ActivityIcon, BookOpenIcon, BotIcon, Building2Icon, CalendarIcon, ListChecksIcon, TargetIcon, ChartNoAxesColumnIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, HistoryIcon, InboxIcon, KeyRoundIcon, ListTodoIcon, LockIcon, MailIcon, MessageCircleIcon, MessagesSquareIcon, MoonIcon, NewspaperIcon, PlugIcon, PlusIcon, QrCodeIcon, RadioIcon, ServerIcon, SettingsIcon, SquareTerminalIcon, SunIcon, UsersRoundIcon, WorkflowIcon, BlocksIcon, UploadIcon } from "lucide-react"
+import { ActivityIcon, BookOpenIcon, BotIcon, Building2Icon, CalendarIcon, ListChecksIcon, TargetIcon, ChartNoAxesColumnIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, HistoryIcon, InboxIcon, KeyRoundIcon, LockIcon, MailIcon, MessageCircleIcon, MessagesSquareIcon, MoonIcon, NewspaperIcon, PlugIcon, PlusIcon, QrCodeIcon, RadioIcon, ServerIcon, SettingsIcon, SquareKanbanIcon, SquareTerminalIcon, SunIcon, UsersRoundIcon, WorkflowIcon, BlocksIcon, UploadIcon } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { CommandMenu as Menu, type CommandGroup } from "@/components/affect/command-menu-clean"
 import { api } from "@/api"
@@ -81,7 +81,7 @@ export function CommandPalette() {
   const pageList: [string, string, typeof SettingsIcon][] = [
     ["", t("shell:cmd.page.chat"), MessageCircleIcon],
     ["inbox", t("shell:cmd.page.inbox"), InboxIcon],
-    ["items", t("shell:cmd.page.items"), ListTodoIcon],
+    ["items", t("shell:cmd.page.items"), SquareKanbanIcon],
     ["projects", t("shell:cmd.page.projects"), FolderIcon],
     ["calendar", t("shell:cmd.page.calendar"), CalendarIcon],
     ["todos", t("shell:cmd.page.todos"), ListChecksIcon],
@@ -93,7 +93,7 @@ export function CommandPalette() {
     ["knowledge", t("shell:cmd.page.knowledge"), BookOpenIcon],
     ["integrations", t("shell:cmd.page.integrations"), PlugIcon],
     ["github", "GitHub", GitPullRequestIcon],
-    ["bots", "Bot", BotIcon],
+    ["bots", t("core:nav.bots"), BotIcon],
     ["sessions", t("shell:cmd.page.sessions"), SquareTerminalIcon],
     ["auto", t("shell:cmd.page.auto"), WorkflowIcon],
     ["capabilities", t("shell:cmd.page.capabilities"), BlocksIcon],

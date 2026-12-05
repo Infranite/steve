@@ -606,7 +606,6 @@ export default {
       opens: "打开次数",
       share: "占比",
       groupPrimary: "顶部",
-      groupFooter: "底部",
       groupAccount: "账号与系统",
       unused: "尚未打开的侧栏项：{{items}}",
     },

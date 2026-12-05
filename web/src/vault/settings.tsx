@@ -31,7 +31,7 @@ export function VaultSettingsPane() {
   if (L.loading) return <Loading />
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
   const { status: s, passkeys } = L.data
-  if (!s.initialized) return <Panel><Row title={t("vault:settings.notEnabled")} sub={t("vault:settings.notEnabledSub")} onClick={() => go("#/vault")} controls><Button size="sm" variant="outline" onClick={() => go("#/vault")}>{t("vault:settings.goEnable")}</Button></Row></Panel>
+  if (!s.initialized) return <Panel><Row title={t("vault:settings.notEnabled")} sub={t("vault:settings.notEnabledSub")} onClick={() => go("#/settings/vault/items")} controls><Button size="sm" variant="outline" onClick={() => go("#/settings/vault/items")}>{t("vault:settings.goEnable")}</Button></Row></Panel>
   if (rotated) return <RecoveryCode title={t("vault:recovery.newTitle")} code={rotated} onDone={() => { setRotated(null); void L.reload() }} />
   const bad = s.keychain !== "ok"
   const recover = <Section label={t("vault:settings.recoverSection")} note={t("vault:settings.recoverNote")} data-vault-recover>

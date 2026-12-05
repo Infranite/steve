@@ -1,6 +1,6 @@
 import { useNativeShell } from "@/use-native-shell"
 import { lazyView } from "@/lazy"
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
@@ -16,9 +16,11 @@ import { HubChooser, hubErrorText, HubLine, HubLostBanner, HubsDialog, HubsOffer
 import { readHubInfo } from "@/api/hub-management"
 import { st, useSession, useShellSelector, start, type Sess } from "@/store"
 import { lang, useT } from "@/i18n"
-import { useCommandShortcut, useRoute, getSheet, openSheet } from "@/ui"
-import { Sidebar, MobileTabs } from "@/shell"
-import { navItemOf } from "@/nav"
+import { useCommandShortcut, useRoute, getSheet, openSheet, replaceRoute } from "@/ui"
+import { getRouteHash } from "@/route"
+import { Sidebar, MobileTabs, ShortcutsDialog } from "@/shell"
+import { isChatRoute, navItemOf } from "@/nav"
+import { resolveLegacyHash } from "@/nav-redirects"
 import { recordNavOpen } from "@/perf"
 const CommandPalette = lazyView(() => import("@/command-palette").then((m) => ({ default: m.CommandPalette })))
 const FeedView = lazyView(() => import("@/feed").then((m) => ({ default: m.FeedView })))
@@ -60,7 +62,6 @@ const ChannelsRoute = lazyView(() => import("@/channels/channels").then((m) => (
 const IntegrationsRoute = lazyView(() => import("@/integrations").then((m) => ({ default: m.IntegrationsRoute })))
 const GitHubView = lazyView(() => import("@/github/index").then((m) => ({ default: m.GitHubView })))
 const KnowledgeView = lazyView(() => import("@/knowledge").then((m) => ({ default: m.KnowledgeView })))
-const SignalsView = lazyView(() => import("@/signals").then((m) => ({ default: m.SignalsView })))
 const AutoRoute = lazyView(() => import("@/auto/automation").then((m) => ({ default: m.AutoRoute })))
 const AccountsRoute = lazyView(() => import("@/accounts").then((m) => ({ default: m.AccountsRoute })))
 const MailView = lazyView(() => import("@/mail/list").then((m) => ({ default: m.MailView }))); const ThreadView = lazyView(() => import("@/mail/thread").then((m) => ({ default: m.ThreadView })))
@@ -114,8 +115,8 @@ function Splash({ children }: { children: React.ReactNode }) {
 }
 
 export default function App({ deliveryId }: { deliveryId?: string }) {
-  const [a = "", b, c, d] = useRoute()
-  const inChat = a === "" || a === "c"
+  const [a = "", b, c, d, e] = useRoute()
+  const inChat = isChatRoute(a)
   useEffect(() => {
     if (deliveryId) return
     if (inChat) void loadChat().catch((e) => console.warn("loadChat failed", e))
@@ -217,7 +218,7 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   }, [intent, up])
   const pairing = usePairRequest()
   const root = a.split("?")[0]
-  const label = root === "" || root === "c" ? t("core:nav.chat")
+  const label = isChatRoute(root) ? t("core:nav.chat")
     : root === "more" ? t("core:nav.mine")
     : t("core:nav." + root, { defaultValue: root === "github" ? "GitHub" : "Steve" })
   const pageTitle = root === "items" && b ? itemTitle ?? label
@@ -233,7 +234,7 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const title = (sub: string, live = false) => <><Robot k="steve" size={72} live={live} /><div><h1 className="flex items-center justify-center"><SteveLogo variant="wordmark" className="h-7 w-auto" decorative /><span className="sr-only">Steve</span></h1><div className="mt-1 type-callout text-muted-foreground">{sub}</div></div></>
   const list = others || intent === "add"
   if (pairing) return <Splash><PairClaim /></Splash>
-  if ((a === "settings" || a === "devices") && b === "hub" && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
+  if (((a === "settings" && (b === "hub" || b === "devices")) || (a === "devices" && b === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
   if (hub === "missing") return (
     <Splash>{title(t("shell:app.connectTitle"))}<HubsOffer className="max-w-xs" /><HubChooser down className="max-w-xs" /></Splash>
   )
@@ -257,14 +258,43 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
     {list ? <HubChooser down className="max-w-xs" /> : <div className="flex gap-2"><Button variant="outline" onClick={() => location.reload()}>{t("common:action.retry")}</Button><Button variant="ghost" onClick={() => setOthers(true)} data-error-change-hub>{t("shell:hub.other")}</Button></div>}
     <HubsOffer className="max-w-xs" /></> : <Spinner className="size-5 text-muted-foreground" />}</Splash>
   if (deliveryId) return <DeliveryPage id={deliveryId} />
-  return <WorkspacePage a={a} b={b} c={c} d={d} workspace={workspace?.id ?? ""} session={session} />
+  return <WorkspacePage a={a} b={b} c={c} d={d} e={e} workspace={workspace?.id ?? ""} session={session} />
 }
 
-function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: string; c?: string; d?: string; workspace: string; session?: Sess }) {
+function SettingsSubRoute({ b, c, d, e, rawHash }: { b?: string; c?: string; d?: string; e?: string; rawHash: string }) {
+  const cat = (b ?? "").split("?")[0]
+  const seg1 = c?.split("?")[0]
+  const seg2 = d?.split("?")[0]
+  const seg3 = e?.split("?")[0]
+  if (cat === "connections") {
+    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
+    if (seg1 === "github") return <GitHubView repo={seg2} />
+    return <IntegrationsRoute id={seg1} sub={seg2} />
+  }
+  if (cat === "caps") return <CapabilitiesView tab={seg1} />
+  if (cat === "vault" && seg1) return <VaultRoute id={seg1 === "items" ? undefined : seg1} />
+  if (cat === "mydevices") {
+    if (seg1 === "nodes") return <DevicesRoute b="nodes" c={seg2} d={seg3} />
+    if (seg1 === "clients") return <DevicesRoute b="clients" c={seg2} />
+    return <DevicesRoute b="overview" />
+  }
+  if (cat === "devices") return <DevicesRoute b="hub" />
+  if (cat === "health") return <DevicesRoute b="monitor" />
+  return <SettingsView />
+}
+
+function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: string; c?: string; d?: string; e?: string; workspace: string; session?: Sess }) {
   const sh = useShellSelector(getSheet)
+  const owner = useShellSelector(() => st.owner)
+  const rawHash = getRouteHash() || (location.hash || "#/")
+  const legacyTarget = resolveLegacyHash(rawHash, { hubAdmin: owner })
+  useLayoutEffect(() => {
+    if (legacyTarget) replaceRoute(legacyTarget)
+  }, [legacyTarget])
   const navPath = a === "contacts" && b === "me" ? "#/contacts/me" : "#/" + a
-  const navKey = navItemOf(navPath)
+  const navKey = legacyTarget ? null : navItemOf(navPath)
   useEffect(() => { if (navKey) recordNavOpen(navPath) }, [navKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  if (legacyTarget) return null
   const view =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
     a === "inbox" ? <InboxView /> :
@@ -273,20 +303,13 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :
     a === "projects" ? (b ? <ProjectView key={b} id={b} /> : <ProjectsView />) :
     a === "sessions" ? (b ? <SessionView key={b} k={b} s={session} /> : <SessionsView />) :
-    /* Hub management and access moved to the devices pages */
-    a === "settings" ? <SettingsView /> :
+    a.split("?")[0] === "settings" ? <SettingsSubRoute b={b} c={c} d={d} e={e} rawHash={rawHash} /> :
     a === "bots" ? (b ? <BotView key={b} k={b} /> : <BotsView />) :
-    a === "capabilities" ? <CapabilitiesView tab={b} /> :
     a === "design" ? (b === "components" ? <DesignShowroom /> : <DesignView />) :
     a.split("?")[0] === "knowledge" ? <KnowledgeView sub={b} id={c} /> :
-    a === "devices" ? <DevicesRoute b={b} c={c} d={d} /> :
-    a.split("?")[0] === "github" ? <GitHubView repo={b?.split("?")[0]} /> :
-    a.split("?")[0] === "integrations" ? <IntegrationsRoute id={b} sub={c} /> :
     a === "channels" ? <ChannelsRoute b={b} id={c} /> :
-    a.split("?")[0] === "signals" ? <SignalsView /> : a === "auto" ? <AutoRoute b={b} c={c} /> :
+    a.split("?")[0] === "auto" ? <AutoRoute b={b} c={c} /> :
     a === "mail" || a.startsWith("mail?") ? (b === "t" && c ? <ThreadView key={c} id={c} /> : <MailView />) :
-    a === "accounts" || a.startsWith("accounts?") ? <AccountsRoute route={a} id={b} sub={c} /> :
-    a === "vault" ? <VaultRoute id={b} /> :
     a === "stats" ? <StatsRoute b={b} c={c} /> :
     a === "contacts" ? (b?.split("?")[0] === "me" ? <MeView /> : b ? <ContactView key={b.split("?")[0]} id={b.split("?")[0]} /> : <ContactsView />) : a === "orgs" ? (b ? <OrgView key={b} id={b} /> : <ContactsView />) : a === "teams" ? (b ? <TeamView key={b} id={b} /> : <ContactsView />) :
     a === "publications" ? <MyDeliveriesView /> :
@@ -300,7 +323,7 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
   const insetRoute =
     (a === "c" && b) || a === "im" ? "im"
     : a.split("?")[0] === "calendar" ? "calendar"
-    : `${a}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}`
+    : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
       <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">
@@ -322,6 +345,7 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
         {sh?.kind === "newProject" && <NewProjectDialog />}
         {sh?.kind === "newWorkspace" && <NewWorkspaceDialog />}
         {sh?.kind === "command" && <CommandPalette />}
+        {sh?.kind === "shortcuts" && <ShortcutsDialog />}
         <Toaster />
       </SidebarProvider>
     </TooltipProvider>
