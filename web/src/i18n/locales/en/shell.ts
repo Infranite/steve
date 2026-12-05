@@ -472,7 +472,7 @@ export default {
     sep: ", ",
     reclaiming: "Reclaiming…",
     reclaim: "Reclaim now",
-    title: "Workspaces and disk",
+    title: "Working directories and disk",
     measuring: "Measuring workspace usage…",
     measureFailed: "Couldn't measure: {{error}}",
     disk: "Disk",

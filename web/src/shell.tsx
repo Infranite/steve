@@ -104,6 +104,8 @@ export function ShortcutsDialog() {
     ["⌘K", t("core:sidebar.shortcuts.search")],
     ["⌘B", t("core:sidebar.shortcuts.sidebar")],
     ...(!macApp ? [["⌘,", t("core:sidebar.shortcuts.settings")] as [string, string]] : []),
+    ["G S", t("core:sidebar.shortcuts.settingsChord")],
+    ["Esc", t("core:sidebar.shortcuts.leaveSettings")],
     ["#", t("core:sidebar.shortcuts.itemRef")],
     ["@", t("core:sidebar.shortcuts.mention")],
     ["/", t("core:sidebar.shortcuts.slash")],
@@ -196,7 +198,7 @@ function Account({ route, meOn, macApp }: { route: string; meOn: boolean; macApp
             </div>
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => leave("#/contacts/me")} data-nav="contacts/me">
+          <DropdownMenuItem onClick={() => leave("#/settings/profile")} data-nav="settings/profile">
             <UserRoundIcon />{t("core:sidebar.profile")}
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => leave("#/publications")} data-nav="publications">

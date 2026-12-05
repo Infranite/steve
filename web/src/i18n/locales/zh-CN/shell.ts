@@ -461,7 +461,7 @@ export default {
     sep: "，",
     reclaiming: "正在回收…",
     reclaim: "立即回收",
-    title: "工作区与磁盘",
+    title: "工作目录与磁盘",
     measuring: "正在测量工作区占用…",
     measureFailed: "测量失败：{{error}}",
     disk: "磁盘",

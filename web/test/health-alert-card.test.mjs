@@ -203,7 +203,7 @@ const CASES = [
       },
     },
     options: ["recheck", "dismiss"],
-    expectHref: "#/devices/monitor",
+    expectHref: "#/settings/health",
     expectZh: ["非 Steve · 未触碰", "pid:52104", "PGID 52001", "ST-108"],
     expectEn: ["Non-Steve · Untouched", "pid:52104", "PGID 52001", "ST-108"],
   },

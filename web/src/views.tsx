@@ -1291,7 +1291,7 @@ export function MoreView() {
       <div className="flex flex-col gap-8">
         <div className="flex flex-col gap-3">
           <Panel>
-            <Row icon={meAvatar} title={meName} sub={t("views:more.meSub")} onClick={() => go("#/contacts/me")} data-more-me><Chevron /></Row>
+            <Row icon={meAvatar} title={meName} sub={t("views:more.meSub")} onClick={() => go("#/settings/profile")} data-more-me><Chevron /></Row>
             <Row icon={<Tile I={UploadIcon} />} title={t("views:more.publications")} sub={t("views:more.publicationsSub")} onClick={() => go("#/publications")} data-more-nav="publications"><Chevron /></Row>
           </Panel>
           {ws && (
@@ -1332,7 +1332,7 @@ export function MoreView() {
         ))}
         <Panel data-more-settings-block>
           <Row icon={<Tile I={SunMoonIcon} />} title={t("views:more.appearance")} sub={t(`core:theme.${themePref}`)} onClick={() => go("#/settings/look")} data-more-nav="settings/look"><Chevron /></Row>
-          <Row icon={<Tile I={ShieldCheckIcon} />} title={t("views:more.permissions")} sub={t("views:more.permissionsSub")} onClick={() => go("#/settings/workspace")} data-more-nav="settings/workspace"><Chevron /></Row>
+          <Row icon={<Tile I={ShieldCheckIcon} />} title={t("views:more.permissions")} sub={t("views:more.permissionsSub")} onClick={() => go("#/settings/permissions")} data-more-nav="settings/permissions"><Chevron /></Row>
           <Row
             icon={<Tile I={SettingsIcon} />}
             title={
@@ -1341,7 +1341,7 @@ export function MoreView() {
                 {hasHubUpdate && <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-label={t("core:sidebar.updateDotAria")} data-more-settings-dot />}
               </span>
             }
-            sub={t("views:more.settingsSub")}
+            sub={t(st.owner ? "views:more.settingsSubAdmin" : "views:more.settingsSub")}
             onClick={() => go("#/settings")}
             data-more-nav="settings"
           >

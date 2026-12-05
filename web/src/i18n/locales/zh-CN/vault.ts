@@ -15,6 +15,7 @@ export default {
   scope: {
     all: "全部",
     personal: "个人",
+    personalOnly: "只给自己用",
     shared: "共享",
   },
   row: {
@@ -46,6 +47,8 @@ export default {
   recoverWithCode: "用恢复码恢复",
   home: {
     sub: "密码、令牌、银行卡、证件。值加密保存，Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入",
+    entriesLabel: "条目 · {{n}}",
+    entriesNote: "值加密保存。Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入；你查看原值要本机验证（在 我的 · 我的设备 登记）。",
     settings: "设置",
     newItem: "新建条目",
     noMatch: "没有符合的条目",
@@ -133,7 +136,7 @@ export default {
   },
   settings: {
     cat: "保险箱",
-    catSub: "通行密钥、恢复码、主密钥",
+    catSub: "条目（可以只给自己用）；主密钥、恢复码、轮换",
     notEnabled: "保险箱还没有启用",
     notEnabledSub: "启用后可以登记通行密钥、管理恢复码",
     goEnable: "去启用",

@@ -105,7 +105,7 @@ export default {
       busy: "Steve is answering. Wait for this turn to finish before retrying.",
       retryHint: "Resends the original message and attachments. Operations already completed may run again.",
     },
-    cat: { title: "Models", desc: "Which harness and model Steve judges with, and defaults for new conversations" },
+    cat: { title: "Models & usage", desc: "Steve's model, lightweight model and overrides; prices, day boundary, rebuild stats" },
     effort: { default: "default", low: "low", medium: "medium", high: "high", max: "max" },
     followModel: "Model default",
     defaultModel: "Default model",

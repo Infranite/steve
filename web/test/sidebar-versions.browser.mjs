@@ -149,7 +149,7 @@ try {
           : x.hasAttribute("data-account-sign-out") ? "sign-out"
           : x.hasAttribute("data-account-versions") ? "versions" : ""),
       )),
-      ["contacts/me", "publications", "settings", "shortcuts", "sign-out", "versions"],
+      ["settings/profile", "publications", "settings", "shortcuts", "sign-out", "versions"],
     )
     assert.equal(await menu.locator("[data-account-theme]").count(), 1, "inline appearance switch lives inside Account menu")
     await menu.locator('[data-nav="settings"]').click()

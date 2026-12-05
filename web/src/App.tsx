@@ -19,6 +19,10 @@ import { lang, useT } from "@/i18n"
 import { useCommandShortcut, useRoute, getSheet, openSheet, replaceRoute } from "@/ui"
 import { getRouteHash } from "@/route"
 import { Sidebar, MobileTabs, ShortcutsDialog } from "@/shell"
+import { SettingsFallback, SettingsFrame, SettingsSidebar, rememberNonSettingsHash, settingsCategoryCopy } from "@/settings-shell"
+import { resolveSettingsCategory, type SettingsCatId } from "@/settings-nav"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { Trans } from "react-i18next"
 import { isChatRoute, navItemOf } from "@/nav"
 import { resolveLegacyHash } from "@/nav-redirects"
 import { recordNavOpen } from "@/perf"
@@ -51,8 +55,12 @@ const NewBotDialog = lazyView(() => import("@/manage").then((m) => ({ default: m
 const DeleteBotDialog = lazyView(() => import("@/manage").then((m) => ({ default: m.DeleteBotDialog })))
 const HubOfflinePage = lazyView(() => import("@/devices-hub").then(m => ({ default: m.HubOfflinePage })))
 const SettingsView = lazyView(() => import("@/manage").then((m) => ({ default: m.SettingsView })))
+const ProfileSettingsPane = lazyView(() => import("@/profile-settings").then((m) => ({ default: m.ProfileSettingsPane })))
 const TagDialog = lazyView(() => import("@/manage").then((m) => ({ default: m.TagDialog })))
-const DevicesRoute = lazyView(() => import("@/devices").then((m) => ({ default: m.DevicesRoute })))
+const MyDevicesSettingsPane = lazyView(() => import("@/devices").then((m) => ({ default: m.MyDevicesSettingsPane })))
+const MyDeviceNodeSettingsView = lazyView(() => import("@/devices").then((m) => ({ default: m.MyDeviceNodeSettingsView })))
+const HubDevicesSettingsPane = lazyView(() => import("@/devices").then((m) => ({ default: m.HubDevicesSettingsPane })))
+const HealthSettingsPane = lazyView(() => import("@/devices").then((m) => ({ default: m.HealthSettingsPane })))
 const AddDeviceDialog = lazyView(() => import("@/devices-add").then((m) => ({ default: m.AddDeviceDialog })))
 const ProjectsView = lazyView(() => import("@/projects").then((m) => ({ default: m.ProjectsView })))
 const ProjectView = lazyView(() => import("@/projects").then((m) => ({ default: m.ProjectView })))
@@ -61,9 +69,11 @@ const NewWorkspaceDialog = lazyView(() => import("@/projects").then((m) => ({ de
 const ChannelsRoute = lazyView(() => import("@/channels/channels").then((m) => ({ default: m.ChannelsRoute })))
 const IntegrationsRoute = lazyView(() => import("@/integrations").then((m) => ({ default: m.IntegrationsRoute })))
 const GitHubView = lazyView(() => import("@/github/index").then((m) => ({ default: m.GitHubView })))
+const GitHubReposSection = lazyView(() => import("@/github/index").then((m) => ({ default: m.GitHubReposSection })))
 const KnowledgeView = lazyView(() => import("@/knowledge").then((m) => ({ default: m.KnowledgeView })))
 const AutoRoute = lazyView(() => import("@/auto/automation").then((m) => ({ default: m.AutoRoute })))
 const AccountsRoute = lazyView(() => import("@/accounts").then((m) => ({ default: m.AccountsRoute })))
+const AccountsSummarySection = lazyView(() => import("@/accounts").then((m) => ({ default: m.AccountsSummarySection })))
 const MailView = lazyView(() => import("@/mail/list").then((m) => ({ default: m.MailView }))); const ThreadView = lazyView(() => import("@/mail/thread").then((m) => ({ default: m.ThreadView })))
 const VaultRoute = lazyView(() => import("@/vault").then((m) => ({ default: m.VaultRoute })))
 const ContactsView = lazyView(() => import("@/people/routes").then((m) => ({ default: m.ContactsView })))
@@ -234,7 +244,8 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const title = (sub: string, live = false) => <><Robot k="steve" size={72} live={live} /><div><h1 className="flex items-center justify-center"><SteveLogo variant="wordmark" className="h-7 w-auto" decorative /><span className="sr-only">Steve</span></h1><div className="mt-1 type-callout text-muted-foreground">{sub}</div></div></>
   const list = others || intent === "add"
   if (pairing) return <Splash><PairClaim /></Splash>
-  if (((a === "settings" && (b === "hub" || b === "devices")) || (a === "devices" && b === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
+  const bBase = b?.split("?")[0]
+  if (((a === "settings" && (bBase === "hub" || bBase === "devices")) || (a === "devices" && bBase === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
   if (hub === "missing") return (
     <Splash>{title(t("shell:app.connectTitle"))}<HubsOffer className="max-w-xs" /><HubChooser down className="max-w-xs" /></Splash>
   )
@@ -261,40 +272,135 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   return <WorkspacePage a={a} b={b} c={c} d={d} e={e} workspace={workspace?.id ?? ""} session={session} />
 }
 
-function SettingsSubRoute({ b, c, d, e, rawHash }: { b?: string; c?: string; d?: string; e?: string; rawHash: string }) {
-  const cat = (b ?? "").split("?")[0]
+function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: string; c?: string; d?: string; e?: string; rawHash: string; hubAdmin: boolean; isDesktop: boolean }) {
+  const t = useT()
+  const wsName = useShellSelector(() => st.workspace?.name)
+  const resolved = resolveSettingsCategory(b, { hubAdmin, isDesktop })
+  if (resolved.kind === "index") return <SettingsView />
+  if (resolved.kind === "unknown") return <SettingsFallback kind="unknown" name={resolved.raw} isDesktop={isDesktop} />
+  if (resolved.kind === "forbidden") {
+    return <SettingsFallback kind="forbidden" name={settingsCategoryCopy(t, resolved.spec.id).label} isDesktop={isDesktop} />
+  }
+  const cat = resolved.spec.id
+  const copy = settingsCategoryCopy(t, cat)
   const seg1 = c?.split("?")[0]
   const seg2 = d?.split("?")[0]
   const seg3 = e?.split("?")[0]
+
+  if (cat === "profile") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="profile">
+        <ProfileSettingsPane />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "myconn") {
+    return (
+      <IntegrationsRoute
+        id={c}
+        sub={d}
+        scope="mine"
+        baseHref="#/settings/myconn"
+        embedded
+        title={copy.label}
+        subtitle={copy.sub}
+        wsScope={wsName}
+        paneId="myconn"
+        footerSlot={
+          <p className="-mt-4 px-1 type-footnote text-muted-foreground" data-myconn-crosslink>
+            <Trans t={t} i18nKey="manage:connections.mineCrosslink" components={{ a: <a href="#/settings/connections" className="steve-link" /> }} />
+          </p>
+        }
+      />
+    )
+  }
   if (cat === "connections") {
-    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
-    if (seg1 === "github") return <GitHubView repo={seg2} />
-    return <IntegrationsRoute id={seg1} sub={seg2} />
+    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} embedded />
+    if (seg1 === "github") return <GitHubView repo={seg2} embedded />
+    return (
+      <IntegrationsRoute
+        id={c}
+        sub={d}
+        scope="shared"
+        baseHref="#/settings/connections"
+        embedded
+        title={copy.label}
+        subtitle={copy.sub}
+        paneId="connections"
+        repoExtra={<GitHubReposSection />}
+        footerSlot={
+          <>
+            <p className="-mt-4 px-1 type-footnote text-muted-foreground" data-connections-crosslink>
+              <Trans t={t} i18nKey="manage:connections.sharedCrosslink" components={{ a: <a href="#/settings/myconn" className="steve-link" /> }} />
+            </p>
+            <AccountsSummarySection />
+          </>
+        }
+      />
+    )
   }
-  if (cat === "caps") return <CapabilitiesView tab={seg1} />
-  if (cat === "vault" && seg1) return <VaultRoute id={seg1 === "items" ? undefined : seg1} />
+  if (cat === "caps") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="caps">
+        <CapabilitiesView tab={seg1} embedded />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "vault") {
+    const itemId = seg1 && seg1 !== "items" ? seg1 : undefined
+    if (itemId) return <VaultRoute id={itemId} embedded />
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="vault">
+        <VaultRoute embedded />
+      </SettingsFrame>
+    )
+  }
   if (cat === "mydevices") {
-    if (seg1 === "nodes") return <DevicesRoute b="nodes" c={seg2} d={seg3} />
-    if (seg1 === "clients") return <DevicesRoute b="clients" c={seg2} />
-    return <DevicesRoute b="overview" />
+    if (seg1 === "nodes" && seg2) return <MyDeviceNodeSettingsView id={seg2} tab={seg3} />
+    const focus = seg1 === "clients" && seg2 ? decodeURIComponent(seg2) : undefined
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} wide paneId="mydevices">
+        <MyDevicesSettingsPane focus={focus} />
+      </SettingsFrame>
+    )
   }
-  if (cat === "devices") return <DevicesRoute b="hub" />
-  if (cat === "health") return <DevicesRoute b="monitor" />
+  if (cat === "devices") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="devices">
+        <HubDevicesSettingsPane />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "health") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} wide paneId="health">
+        <HealthSettingsPane />
+      </SettingsFrame>
+    )
+  }
   return <SettingsView />
 }
 
 function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: string; c?: string; d?: string; e?: string; workspace: string; session?: Sess }) {
   const sh = useShellSelector(getSheet)
   const owner = useShellSelector(() => st.owner)
+  const isDesktop = !useIsMobile()
   const rawHash = getRouteHash() || (location.hash || "#/")
   const legacyTarget = resolveLegacyHash(rawHash, { hubAdmin: owner })
   useLayoutEffect(() => {
     if (legacyTarget) replaceRoute(legacyTarget)
   }, [legacyTarget])
+  const routeRoot = a.split("?")[0]
+  const inSettings = !legacyTarget && routeRoot === "settings"
+  useEffect(() => {
+    if (!legacyTarget && routeRoot !== "settings") rememberNonSettingsHash(rawHash)
+  }, [legacyTarget, routeRoot, rawHash])
   const navPath = a === "contacts" && b === "me" ? "#/contacts/me" : "#/" + a
   const navKey = legacyTarget ? null : navItemOf(navPath)
   useEffect(() => { if (navKey) recordNavOpen(navPath) }, [navKey]) // eslint-disable-line react-hooks/exhaustive-deps
   if (legacyTarget) return null
+  const resolvedSettings = inSettings ? resolveSettingsCategory(b, { hubAdmin: owner, isDesktop }) : null
+  const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
   const view =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
     a === "inbox" ? <InboxView /> :
@@ -303,7 +409,7 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :
     a === "projects" ? (b ? <ProjectView key={b} id={b} /> : <ProjectsView />) :
     a === "sessions" ? (b ? <SessionView key={b} k={b} s={session} /> : <SessionsView />) :
-    a.split("?")[0] === "settings" ? <SettingsSubRoute b={b} c={c} d={d} e={e} rawHash={rawHash} /> :
+    routeRoot === "settings" ? <SettingsSubRoute b={b} c={c} d={d} e={e} rawHash={rawHash} hubAdmin={owner} isDesktop={isDesktop} /> :
     a === "bots" ? (b ? <BotView key={b} k={b} /> : <BotsView />) :
     a === "design" ? (b === "components" ? <DesignShowroom /> : <DesignView />) :
     a.split("?")[0] === "knowledge" ? <KnowledgeView sub={b} id={c} /> :
@@ -326,8 +432,9 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
     : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
-      <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">
-        <Sidebar route={a} />
+      {/* Entering Settings forces the desktop sidebar expanded without overwriting sidebar_state cookie; leaving restores the rail. */}
+      <SidebarProvider open={inSettings ? true : undefined} className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">
+        {inSettings ? <SettingsSidebar activeCat={activeSettingsCat} /> : <Sidebar route={a} />}
         <SidebarInset className="relative min-w-0 overflow-hidden [view-transition-name:page]" key={currentHub() + "/" + workspace + "/" + insetRoute}><HubLostBanner /><HoldBanner /><LocalNodeBanner /><div className="min-h-0 flex-1">{view}</div></SidebarInset>
         <MobileTabs route={a} />
         {sh?.kind === "fork" && <ForkDialog k={sh.payload.k} at={sh.payload.at} />}

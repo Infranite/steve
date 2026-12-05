@@ -276,10 +276,10 @@ try {
       await page.locator('[data-nav-usage="all"] [data-nav-usage-row="chat"]').waitFor()
       assert.deepEqual(navRanges.slice(-3), ["7d", "30d", "all"])
 
-      // ⌘, opens Settings in browser mode
+      // ⌘, opens Settings in browser mode and swaps left sidebar to SettingsSidebar
       await page.keyboard.press("ControlOrMeta+,")
       await page.waitForFunction(() => location.hash === "#/settings")
-      await page.waitForFunction(() => document.querySelector('[data-sidebar-footer-nav] [data-nav="settings"]')?.getAttribute("aria-current") === "page")
+      await page.locator('[data-settings-sidebar] [data-settings-cat="general"][aria-current="page"]').waitFor()
     } finally { await f.close() }
   }
 
@@ -503,7 +503,7 @@ try {
         { id: "automate", items: ["bots", "sessions", "auto", "stats"] },
       ])
       const settingsBlock = await page.locator("[data-more-settings-block] [data-more-nav]").evaluateAll((rs) => rs.map((r) => r.getAttribute("data-more-nav")))
-      assert.deepEqual(settingsBlock, ["settings/look", "settings/workspace", "settings"])
+      assert.deepEqual(settingsBlock, ["settings/look", "settings/permissions", "settings"])
       assert.equal(await page.locator("[data-more-settings-dot]").count(), 1)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "mobile More page fits without horizontal overflow")
     } finally { await f.close() }

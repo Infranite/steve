@@ -27,6 +27,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Badge } from "@/components/affect/badge-clean"
 import { IntegrationRow } from "@/components/affect/integration-settings-clean"
 import { Disclosure, Empty, go, Group, Page, Row, SectionLabel } from "@/ui"
+import { SettingsFrame } from "@/settings-shell"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
 import { tm, toast } from "@/store"
@@ -306,24 +307,31 @@ export function ConnectionDetailView({
   x,
   reload,
   onDisconnect,
+  embedded = false,
+  back: backProp,
+  paneId = "connections",
 }: {
   connId: string
   focus?: string
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
+  embedded?: boolean
+  back?: [string, string]
+  paneId?: string
 }) {
   const t = useT()
   const resolved = findResolvedConnection(x, connId)
-  const back: [string, string] = ["#/integrations", t("integrations:page.title")]
+  const back: [string, string] = backProp ?? ["#/integrations", t("integrations:page.title")]
   if (!resolved) {
-    return (
-      <Page title={t("integrations:page.title")} back={back}>
-        <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
-      </Page>
+    const empty = <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
+    return embedded ? (
+      <SettingsFrame title={back[1]} back={back} wide paneId={paneId}>{empty}</SettingsFrame>
+    ) : (
+      <Page title={t("integrations:page.title")} back={back}>{empty}</Page>
     )
   }
-  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} />
+  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} embedded={embedded} back={back} paneId={paneId} />
 }
 
 function DetailBody({
@@ -332,12 +340,18 @@ function DetailBody({
   x,
   reload,
   onDisconnect,
+  embedded,
+  back,
+  paneId,
 }: {
   resolved: ResolvedConnection
   focus?: string
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
+  embedded: boolean
+  back: [string, string]
+  paneId: string
 }) {
   const t = useT()
   const c = resolved.connection
@@ -431,44 +445,40 @@ function DetailBody({
   const showPermissions = c.installed && (missing.length > 0 || c.status === "reauth")
   const primaryDomain = resolved.domains[0] ?? "im"
 
-  return (
-    <Page
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2.5">
-          <span>{name}</span>
-          <AttentionBadge attention={resolved.attention} />
-        </span>
-      }
-      sub={metaParts.join(" · ")}
-      lead={
-        <span className="grid size-11 place-items-center rounded-xl bg-card shadow-[var(--lift)]">
-          <DomainGlyph domain={primaryDomain} className="size-5 text-muted-foreground" />
-        </span>
-      }
-      toolbar={
-        <div className="flex flex-wrap items-center gap-1.5">
-          {app?.console_url && (
-            <Button size="sm" variant="ghost" nativeButton={false} render={<a href={app.console_url} target="_blank" rel="noreferrer noopener" />}>
-              {t("integrations:inst.console")}<ExternalLinkIcon className="size-3.5" />
-            </Button>
-          )}
-          {c.installed && c.status !== "revoked" && (
-            <>
-              <Button size="sm" variant="outline" disabled={testBusy} onClick={() => void runTest()} data-conn-test>
-                {testBusy ? <Spinner className="size-3.5" /> : <RefreshCwIcon className="size-3.5" />}
-                {t("integrations:detail.test")}
-              </Button>
-              <Button size="sm" variant="outline" disabled={pauseBusy} onClick={() => void togglePause()} data-conn-pause>
-                {pauseBusy ? <Spinner className="size-3.5" /> : c.status === "paused" ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
-                {c.status === "paused" ? t("integrations:detail.resume") : t("integrations:detail.pause")}
-              </Button>
-            </>
-          )}
-        </div>
-      }
-      back={["#/integrations", t("integrations:page.title")]}
-      max={760}
-    >
+  const titleNode = (
+    <span className="inline-flex flex-wrap items-center gap-2.5">
+      <span>{name}</span>
+      <AttentionBadge attention={resolved.attention} />
+    </span>
+  )
+  const leadNode = (
+    <span className="grid size-11 place-items-center rounded-xl bg-card shadow-[var(--lift)]">
+      <DomainGlyph domain={primaryDomain} className="size-5 text-muted-foreground" />
+    </span>
+  )
+  const toolbarNode = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {app?.console_url && (
+        <Button size="sm" variant="ghost" nativeButton={false} render={<a href={app.console_url} target="_blank" rel="noreferrer noopener" />}>
+          {t("integrations:inst.console")}<ExternalLinkIcon className="size-3.5" />
+        </Button>
+      )}
+      {c.installed && c.status !== "revoked" && (
+        <>
+          <Button size="sm" variant="outline" disabled={testBusy} onClick={() => void runTest()} data-conn-test>
+            {testBusy ? <Spinner className="size-3.5" /> : <RefreshCwIcon className="size-3.5" />}
+            {t("integrations:detail.test")}
+          </Button>
+          <Button size="sm" variant="outline" disabled={pauseBusy} onClick={() => void togglePause()} data-conn-pause>
+            {pauseBusy ? <Spinner className="size-3.5" /> : c.status === "paused" ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
+            {c.status === "paused" ? t("integrations:detail.resume") : t("integrations:detail.pause")}
+          </Button>
+        </>
+      )}
+    </div>
+  )
+  const body = (
+    <>
       {clean && <CleanupDialog target={{ connection_id: c.id }} name={name} onClose={() => setClean(false)} onDone={() => setClean(false)} />}
 
       <div className="flex flex-col gap-6" data-connection-detail={c.id} data-connection-focus={focus ?? ""}>
@@ -661,6 +671,15 @@ function DetailBody({
           </div>
         </div>
       </div>
+    </>
+  )
+  return embedded ? (
+    <SettingsFrame title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} wide paneId={paneId}>
+      {body}
+    </SettingsFrame>
+  ) : (
+    <Page title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} max={760}>
+      {body}
     </Page>
   )
 }

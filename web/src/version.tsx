@@ -234,7 +234,7 @@ export function UpgradeSettings() {
         </Fold>
       </div>}
       {state && <div data-upgrade-services>
-        <Row icon={<Tile I={ServerIcon} />} title={t("pages:upgrade.services.title")} sub={t("pages:upgrade.services.devices")} onClick={() => go("#/devices")}><Chevron /></Row>
+        <Row icon={<Tile I={ServerIcon} />} title={t("pages:upgrade.services.title")} sub={t("pages:upgrade.services.devices")} onClick={() => go("#/settings/mydevices")}><Chevron /></Row>
         {owner && install?.home && ["managed", "local_release"].includes(install.kind) && <div className="px-3 pb-3 type-callout">
           <Fold label={t("pages:upgrade.services.terminal")} quiet>
             <p className="text-muted-foreground">{t("pages:upgrade.services.note")}</p>

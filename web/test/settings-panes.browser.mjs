@@ -54,9 +54,9 @@ try {
     await page.close()
   }
 
-  /* 数据 · 危险操作: the confirm opens in place on Cancel */
+  /* 数据保留 · 危险操作: the confirm opens in place on Cancel */
   for (const width of [1440, 390]) {
-    const { page, calls } = await open("data", { width })
+    const { page, calls } = await open("retention", { width })
     const opener = page.locator("[data-danger-open-btn]")
     await opener.focus()
     await page.keyboard.press("Enter")

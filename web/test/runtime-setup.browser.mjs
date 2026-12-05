@@ -229,7 +229,7 @@ try {
     assert.equal(await installs(page).count(), 0)
 
     await page.goto(base + "/#/bots/pi-bot")
-    await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+    await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
     await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
     await page.locator('[data-select="bot-harness"]').click()
     await page.getByRole("option", { name: /Legacy ACP/ }).click()
@@ -271,7 +271,7 @@ try {
   try {
     await g.open()
     await p.goto(base + "/#/bots/pi-bot")
-    await p.locator('[data-slot=tabs-trigger]:has-text("Settings")').click()
+    await p.locator('[data-slot=tabs-trigger]:has-text("Configuration")').click()
     await p.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
     await p.locator('[data-select="bot-harness"]').click()
     const option = p.getByRole("option", { name: /Pi \(API fixture\).*Not installed/ })

@@ -15,6 +15,7 @@ export default {
   scope: {
     all: "All",
     personal: "Personal",
+    personalOnly: "Personal only",
     shared: "Shared",
   },
   row: {
@@ -47,6 +48,8 @@ export default {
   recoverWithCode: "Recover with the recovery code",
   home: {
     sub: "Passwords, tokens, bank cards and IDs. Values are encrypted; bots never see them and can only request to use them, injected by Steve at run time",
+    entriesLabel: "Items · {{n}}",
+    entriesNote: "Values are encrypted. Bots never see raw values and can only request to use them, injected at run time; viewing requires local verification (registered under Mine · My devices).",
     settings: "Settings",
     newItem: "New item",
     noMatch: "No matching items",
@@ -137,7 +140,7 @@ export default {
   },
   settings: {
     cat: "Vault",
-    catSub: "Passkeys, recovery code, master key",
+    catSub: "Items (including personal-only); master key, recovery code, rotation",
     notEnabled: "The vault isn't turned on yet",
     notEnabledSub: "Turn it on to register passkeys and manage the recovery code",
     goEnable: "Turn on",

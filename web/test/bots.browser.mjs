@@ -134,7 +134,7 @@ const run = async ({ width, height, scheme }) => {
   await page.waitForFunction(() => location.hash === '#/bots/dev')
 
   /* 能力: Steve · 内置 always, its tools folded inside with this Bot's calls; then the servers the Bot uses */
-  await page.locator('[data-slot=tabs-trigger]:has-text("能力")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("可用能力")').click()
   // The card renders before its separate capabilities request finishes; wait for the loaded inventory.
   await page.locator('[data-caps] [data-steve-server]').filter({ hasText: /6 个工具/ }).waitFor()
   assert.equal(statsBot, 'dev')
@@ -149,7 +149,7 @@ const run = async ({ width, height, scheme }) => {
   await fits(); await shot('caps')
 
   /* 设置: the permission mode and acceptance as one choice each, saved with the form */
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="permissions"]').click()
   const perm = page.locator('[data-choices="bot-perm"]')
   await perm.waitFor()

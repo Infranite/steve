@@ -264,7 +264,7 @@ try {
     assert.equal(await page.locator("[data-health-group]").count(), 0, "old detailed health groups are removed from Settings · About")
     await page.locator('[data-health-summary-badge="healthy"]').getByText("正常").waitFor()
     await page.locator("[data-health-summary-row]").click()
-    await page.waitForFunction(() => location.hash === "#/devices/monitor")
+    await page.waitForFunction(() => location.hash === "#/settings/health")
 
     healthMode = "warned"
     await page.goto(base + "/test/fixtures/updates.html")

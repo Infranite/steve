@@ -1749,7 +1749,7 @@ function AddStore({ reload }: { reload: () => Promise<void> }) {
                 tone="attention"
                 data-plugin-add-no-vault
                 action={
-                  <Button size="xs" variant="outline" onClick={() => go("#/vault")} data-go-enable-vault>
+                  <Button size="xs" variant="outline" onClick={() => go("#/settings/vault")} data-go-enable-vault>
                     {t("accounts:connect.enableVault")}
                   </Button>
                 }

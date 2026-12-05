@@ -581,23 +581,56 @@ let sheet: SheetState = null
 export const openSheet = (kind: string, payload?: any) => { sheet = { kind, payload }; emit() }
 export const closeSheet = () => { sheet = null; emit() }
 export const getSheet = () => sheet
+const SETTINGS_CHORD_WINDOW_MS = 800
+const CHORD_EDITABLE_SELECTOR =
+  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'
+
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  if (!target || typeof Element === "undefined") return false
+  const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null
+  if (!el) return false
+  if (el instanceof HTMLElement && el.isContentEditable) return true
+  return el.closest(CHORD_EDITABLE_SELECTOR) !== null
+}
+
 export function useCommandShortcut(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return
+    let gAt = 0
     const keydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey)) return
+      if (event.defaultPrevented || event.isComposing || event.altKey) return
       const key = event.key.toLowerCase()
-      if (key === "k") {
-        event.preventDefault()
-        if (getSheet()?.kind === "command") closeSheet()
-        else openSheet("command")
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
+        gAt = 0
+        if (key === "k") {
+          event.preventDefault()
+          if (getSheet()?.kind === "command") closeSheet()
+          else openSheet("command")
+          return
+        }
+        if (key === "," && !isMacNativeApp(nativeBridge())) {
+          event.preventDefault()
+          if (getSheet()) closeSheet()
+          go("#/settings")
+        }
         return
       }
-      if (key === "," && !isMacNativeApp(nativeBridge())) {
-        event.preventDefault()
-        if (getSheet()) closeSheet()
-        go("#/settings")
+      if (event.metaKey || event.ctrlKey || event.shiftKey || getSheet() || isEditableShortcutTarget(event.target)) {
+        gAt = 0
+        return
       }
+      const now = Date.now()
+      if (key === "g") {
+        gAt = now
+        return
+      }
+      if (key === "s" && gAt && now - gAt <= SETTINGS_CHORD_WINDOW_MS) {
+        gAt = 0
+        event.preventDefault()
+        go("#/settings")
+        return
+      }
+      gAt = 0
     }
     window.addEventListener("keydown", keydown)
     return () => window.removeEventListener("keydown", keydown)

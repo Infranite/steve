@@ -49,7 +49,7 @@ export function healthAlertHref(prompt: HealthAlertPrompt): { href: string; labe
         labelKey: "views:decision.healthAlert.goDevice",
       }
     case "orphan_resources":
-      return { href: "#/devices/monitor", labelKey: "views:decision.healthAlert.goMonitor" }
+      return { href: "#/settings/health", labelKey: "views:decision.healthAlert.goMonitor" }
     case "plugin_credential":
       if (d.problem === "vault_unavailable") {
         return { href: "#/settings/vault", labelKey: "views:decision.healthAlert.goVault" }
