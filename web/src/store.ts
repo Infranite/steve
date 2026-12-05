@@ -71,6 +71,7 @@ export type Item = {
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
+  thread?: { follow: boolean; origin_msg: string } | null
 }
 export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "user"; created: string }
 export type ExecutionSurface = RExecutionSurface
@@ -620,6 +621,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     parent: i.parent?.item || i.parent?.session ? { item: i.parent.item ?? undefined, s: i.parent.session ?? undefined, at: i.parent.at ?? undefined } : null, due: i.due ?? undefined, pri: (i.priority as Item["pri"]) ?? "medium", arch: i.archived, get snooze() { return snooze()?.label }, get snoozeUntil() { return snooze()?.until }, tags: i.tags,
     /* the hub clears cwd when the project changes; a session still running then is in the old directory */
     branch: det?.branch ?? null, hasBranch: !!i.has_branch, cwd: det?.cwd ?? null, get projNext() { return !det?.cwd && !!act() }, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
+    thread: det?.thread ?? null,
     /* an open release card wins (it is the newest); a settled one says what happened */
     get rel() {
       if (decisionsForItem(i.id).some((d) => d.subject_type === "release")) return undefined

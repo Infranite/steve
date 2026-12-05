@@ -119,12 +119,20 @@ function useRowTimeFormatter() {
   }
 }
 
+export type ChatTodosSummary = {
+  doneToday: ChatTodoRow[]
+  todoIds: string[]
+  todosReady: boolean
+}
+
 export function ChatTodosPane({
   selectedKey: controlledSelected,
   onSelectRow,
+  onSummary,
 }: {
   selectedKey?: string | null
   onSelectRow?: (row: ChatTodoRow) => void
+  onSummary?: (summary: ChatTodosSummary) => void
 } = {}) {
   const t = useT()
   const now = useMinute()
@@ -244,6 +252,15 @@ export function ChatTodosPane({
     filter.kind === "project"
       ? snapshot.projects.find((p) => p.id === filter.projectId) ?? null
       : null
+
+  useEffect(() => {
+    if (!onSummary) return
+    onSummary({
+      doneToday: built.doneToday,
+      todoIds: (todos ?? []).map((td) => td.id),
+      todosReady: !wsId || wsTodos !== null,
+    })
+  }, [onSummary, built.doneToday, todos, wsId, wsTodos])
 
   const toggleCollapseGroup = (id: ChatTodoGroupId) => {
     setCollapsedGroups((prev) => {

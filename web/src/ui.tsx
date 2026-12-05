@@ -433,7 +433,7 @@ export function Disclosure({ label, children, open, onOpenChange, defaultOpen, c
 export const PANEL_W = "w-[320px]"
 /** Allocate the final docked width once, then reveal only the panel. Animating width makes the neighbouring
  * conversation rewrap and run its ResizeObserver/scroll anchoring on every animation frame. */
-export function SidePanel({ open, children, className, test }: { open: boolean; children: ReactNode; className?: string; test: Record<string, string> }) {
+export function SidePanel({ open, children, className, widthClass = PANEL_W, test }: { open: boolean; children: ReactNode; className?: string; widthClass?: string; test: Record<string, string> }) {
   const [mounted, setMounted] = useState(open)
   const body = useRef<HTMLElement>(null), opener = useRef<HTMLElement | null>(null), focused = useRef(false)
   // Capture before a child such as history's search field takes focus in its mount effect.
@@ -456,8 +456,8 @@ export function SidePanel({ open, children, className, test }: { open: boolean; 
   }, [open])
   if (!open && !mounted) return null
   return (
-    <div className={cn("flex shrink-0 justify-end overflow-hidden", PANEL_W)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
-      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", PANEL_W, className)} {...(open ? test : {})}>{children}</aside>
+    <div className={cn("flex shrink-0 justify-end overflow-hidden", widthClass)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
+      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", widthClass, className)} {...(open ? test : {})}>{children}</aside>
     </div>
   )
 }
