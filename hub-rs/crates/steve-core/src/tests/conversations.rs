@@ -1006,7 +1006,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     );
     assert_eq!(
         host.answered.lock().unwrap().as_slice(),
-        &[m4.clone()],
+        std::slice::from_ref(&m4),
         "plain short question should use lightweight host.answer"
     );
 
