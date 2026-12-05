@@ -19,8 +19,9 @@ pub use degrade::{
     resolve_mention_placement,
 };
 pub use gate::{
-    WriteGateCx, WriteGatePath, WriteGateRequirement, check_driver_writable, enforce_write_gate,
-    is_space_private_audience,
+    WriteGateCx, WriteGateDenial, WriteGatePath, WriteGateReason, WriteGateRequirement,
+    check_driver_writable, check_driver_writable_detailed, enforce_write_gate,
+    enforce_write_gate_detailed, is_space_private_audience,
 };
 pub use markdown::{parse_inlines, parse_markdown_blocks};
 pub use sender::{

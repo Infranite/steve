@@ -546,19 +546,35 @@ async fn dispatch_envelope(
         InboundEvent::StreamGap(gap) => Ok(InboundV2Outcome::StreamGapRequested(gap)),
         InboundEvent::AuthStateChanged(ev) => {
             bound.update_auth_and_write_policy(ev.auth_state, ev.write_policy);
-            let policy_val =
-                Value::from(crate::adapters::ext_ws::write_policy_name(ev.write_policy));
-            let at = now;
-            ch.connections()
-                .update_config(ws, conn, move |c| {
-                    if c.get(crate::adapters::ext_ws::WRITE_POLICY) == Some(&policy_val) {
-                        return false;
-                    }
-                    c[crate::adapters::ext_ws::WRITE_POLICY] = policy_val;
-                    c[crate::adapters::ext_ws::WRITE_POLICY_AT] = at.into();
-                    true
-                })
+            if ev.auth_state == AuthState::Ready {
+                let policy_val =
+                    Value::from(crate::adapters::ext_ws::write_policy_name(ev.write_policy));
+                let at = now;
+                ch.connections()
+                    .update_config(ws, conn, move |c| {
+                        if c.get(crate::adapters::ext_ws::WRITE_POLICY) == Some(&policy_val) {
+                            return false;
+                        }
+                        c[crate::adapters::ext_ws::WRITE_POLICY] = policy_val;
+                        c[crate::adapters::ext_ws::WRITE_POLICY_AT] = at.into();
+                        true
+                    })
+                    .await;
+                crate::adapters::ext_ws::lift_connection_refusals_if_ready(
+                    ch,
+                    conn,
+                    ev.auth_state,
+                    ev.write_policy,
+                )
                 .await;
+            } else {
+                tracing::debug!(
+                    conn,
+                    auth_state = ?ev.auth_state,
+                    policy = crate::adapters::ext_ws::write_policy_name(ev.write_policy),
+                    "inbound_v2: skipping persisted write_policy update and refusal lift while auth_state is not ready"
+                );
+            }
             Ok(InboundV2Outcome::AuthStateUpdated(ev.auth_state))
         }
         InboundEvent::CapabilitiesChanged(caps) => {

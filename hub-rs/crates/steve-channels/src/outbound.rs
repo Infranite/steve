@@ -2545,6 +2545,27 @@ impl SendAttempt<'_> {
         let in_thread = self.prepared.in_thread;
         let text = &body.text;
         let at = body.at.clone();
+        let is_owner_trigger = |src_id: &str| {
+            ch.store()
+                .read(|r| -> ChannelResult<bool> {
+                    Ok(
+                        crate::arbiter::command(r, &row.ws, space, &space.connection_id, src_id)?
+                            .is_some_and(|cmd| cmd.from_self),
+                    )
+                })
+                .unwrap_or(false)
+        };
+        let owner_command = mode == Mode::Own
+            && match self.auth {
+                Auth::Trigger { source } => is_owner_trigger(source),
+                Auth::Decision { .. } if row.on_behalf == "proxy" => ch
+                    .store()
+                    .read(|r| source_of_row(r, row))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(src_id, _)| is_owner_trigger(&src_id)),
+                _ => false,
+            };
         match (mode, self.outbox.as_user.get(adapter)) {
             (Mode::Own, Some(u)) => {
                 let to = match &row.reply_to {
@@ -2563,6 +2584,7 @@ impl SendAttempt<'_> {
                 content.uuid = Some(row.id.clone());
                 content.at = at;
                 content.space_ext_id = Some(space.external_id.clone());
+                content.owner_command = owner_command;
                 u.send(&cx, &to, &content, &SendKey(row.id.clone()))
                     .await
                     .map_err(provider_error)
@@ -2587,6 +2609,7 @@ impl SendAttempt<'_> {
                     content.uuid = Some(row.id.clone());
                     content.at = at;
                     content.space_ext_id = Some(space.external_id.clone());
+                    content.owner_command = owner_command;
                     a.send_message(&cx, &to, &content, &SendKey(row.id.clone()))
                         .await
                         .map_err(provider_error)

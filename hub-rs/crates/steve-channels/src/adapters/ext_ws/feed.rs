@@ -240,29 +240,6 @@ impl ExtWsHook {
             .await;
     }
 
-    async fn lift_refusals(&self, conn: &str, policy: WritePolicy) {
-        if policy == WritePolicy::Forbidden {
-            return;
-        }
-        let every = policy == WritePolicy::Allowed;
-        let conn = conn.to_owned();
-        let conn_log = conn.clone();
-        match self
-            .channels
-            .blocking(move |ch| {
-                ch.store()
-                    .write(|w| Ok(crate::write_blocks::lift_connection(w, &conn, every)?))
-            })
-            .await
-        {
-            Ok(true) => tracing::info!(conn = %conn_log, "ext_ws: writes allowed again"),
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(conn = %conn_log, "ext_ws: refused writes not lifted: {e}")
-            }
-        }
-    }
-
     async fn once(&self, run: &ConnRun) -> End {
         let driver = match self.ext.open(&run.cx).await {
             Ok(d) => d,
@@ -286,8 +263,14 @@ impl ExtWsHook {
 
         self.name_account(run, &hello).await;
         self.keep_hello_meta(run, &hello, manifest.as_ref()).await;
-        ExtWs::remember_write_policy(&run.cx, hello.write_policy).await;
-        self.lift_refusals(&run.state.id, hello.write_policy).await;
+        ExtWs::remember_write_policy_if_ready(&run.cx, hello.auth_state, hello.write_policy).await;
+        lift_connection_refusals_if_ready(
+            &self.channels,
+            &run.state.id,
+            hello.auth_state,
+            hello.write_policy,
+        )
+        .await;
 
         let now = self.channels.now();
         let conn_id = run.state.id.clone();
@@ -393,6 +376,49 @@ impl ExtWsHook {
             Err(V2SessionError::ConnectionNotFound { .. }) => End::Stopped,
             Err(V2SessionError::TransportClosed { reason, .. }) => End::Lost(reason),
             Err(err) => End::Lost(err.to_string()),
+        }
+    }
+}
+
+/// Lifts connection-wide (and for `Allowed`, per-target) `chan_write_blocks` only once the driver
+/// reports an authoritative `AuthState::Ready` snapshot.
+pub(crate) async fn lift_connection_refusals_if_ready(
+    channels: &Channels,
+    conn: &str,
+    auth_state: AuthState,
+    policy: WritePolicy,
+) {
+    if auth_state != AuthState::Ready {
+        tracing::debug!(
+            conn = %conn,
+            auth_state = ?auth_state,
+            policy = provider::write_policy_name(policy),
+            "ext_ws: keeping chan_write_blocks intact while auth_state is not ready"
+        );
+        return;
+    }
+    if policy == WritePolicy::Forbidden {
+        return;
+    }
+    let every = policy == WritePolicy::Allowed;
+    let conn_owned = conn.to_owned();
+    let conn_log = conn_owned.clone();
+    match channels
+        .blocking(move |ch| {
+            ch.store()
+                .write(|w| Ok(crate::write_blocks::lift_connection(w, &conn_owned, every)?))
+        })
+        .await
+    {
+        Ok(true) => tracing::info!(
+            conn = %conn_log,
+            policy = provider::write_policy_name(policy),
+            lifted_target_blocks = every,
+            "ext_ws: writes allowed again"
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(conn = %conn_log, "ext_ws: refused writes not lifted: {e}")
         }
     }
 }

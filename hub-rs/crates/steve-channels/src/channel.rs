@@ -265,6 +265,9 @@ pub struct OutContent {
     /// The space's provider id when known (for a reply: the space of the replied-to message). It
     /// keys the per-space send rate; without it only the per-connection rate applies.
     pub space_ext_id: Option<String>,
+    /// True only when Hub verified that this `Mode::Own` send directly answers an explicit command
+    /// typed by the owner (`Auth::Trigger`, or an owner-approved retry of a verified trigger reply).
+    pub owner_command: bool,
 }
 
 impl OutContent {
