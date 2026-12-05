@@ -4,12 +4,30 @@
 // reload filter persistence, per-group collapse at N=5, Done Today drawer, inline QuickAdd, en locale, and mobile layout.
 // Runs against synthetic Hub responses only; optional STEVE_TEST_SHOTS writes local comparison screenshots.
 import assert from "node:assert/strict"
+import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
 const shots = process.env.STEVE_TEST_SHOTS || ""
 if (shots) await mkdir(shots, { recursive: true })
+
+const sseClients = new Set()
+let sseRev = 1
+const pushPatch = (ops, wsId = "ws_1") => {
+  const rev = ++sseRev
+  const frame = `id: ep1:${rev}\ndata: ${JSON.stringify({ type: "patch", ws: wsId, ops, rev })}\n\n`
+  for (const res of sseClients) res.write(frame)
+  return rev
+}
+const sseServer = createServer((req, res) => {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+  res.write(": keepalive\n\n")
+  sseClients.add(res)
+  req.on("close", () => sseClients.delete(res))
+})
+await new Promise((r) => sseServer.listen(0, "127.0.0.1", r))
+const ssePort = sseServer.address().port
 
 const TZ = "Asia/Shanghai"
 const at = (h, m) => Date.UTC(2026, 11, 6, h - 8, m, 0)
@@ -84,6 +102,10 @@ async function openChat({
   height = 982,
   todosSeed = baseTodos,
   extraItems = [],
+  sessionsSeed = baseSessions,
+  enableSse = false,
+  initScript = null,
+  initArg = null,
   hash = "/#/",
 } = {}) {
   const todos = todosSeed.map((x) => ({ ...x }))
@@ -107,6 +129,7 @@ async function openChat({
     localStorage.setItem("steve-theme", theme)
     localStorage.setItem("steve-chat-rail", "0")
   }, { lang, theme })
+  if (initScript) await page.addInitScript(initScript, initArg)
 
   await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname
@@ -140,13 +163,16 @@ async function openChat({
         views: {
           decision: baseDecisions,
           item: itemsPayload,
-          session: baseSessions,
+          session: sessionsSeed,
           message: { views: chatMessages, next: null, rev: 1 },
         },
       })
     }
     if (path === "/api/views") return json({ rev: 1, views: [], missing: [] })
-    if (path === "/api/stream") return
+    if (path === "/api/stream") {
+      if (enableSse) return route.continue({ url: `http://127.0.0.1:${ssePort}${url.pathname}${url.search}` })
+      return
+    }
     if (path === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
     if (path === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
     if (path === "/api/plugins/themes") return json({ themes: [] })
@@ -560,8 +586,198 @@ try {
     }
   }
 
+  // 6. W-MF-1: SSE metadata patches update left pane within 400ms, while heartbeat-only patches do not bump workSummaryVersion
+  {
+    const standaloneRun = {
+      id: "sess_stand_run",
+      ws: "ws_1",
+      no: 20,
+      bot_id: "bot_codex",
+      harness: "codex",
+      model: "gpt-5",
+      cwd: "/srv/website",
+      title: "原始独立运行会话",
+      status: "running",
+      created: NOW - 12 * 60_000,
+      updated: NOW - 12 * 60_000,
+      readonly: false,
+      busy: true,
+      queued: 0,
+    }
+    const { context, page } = await openChat({
+      width: 1512,
+      height: 982,
+      enableSse: true,
+      sessionsSeed: [...baseSessions, standaloneRun],
+    })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
+      await pane.locator('[data-chat-todo-row="item:ST-206"]').waitFor()
+      await pane.locator('[data-chat-todo-row="session:sess_stand_run"]').waitFor()
+      for (let i = 0; i < 80 && sseClients.size === 0; i++) await new Promise((r) => setTimeout(r, 25))
+      assert.ok(sseClients.size > 0, "SSE stream must connect before pushing patch")
+
+      const st205Updated = { ...baseItems[2], project_id: "proj_we", bot_id: "bot_codex", source: "mail", updated: NOW - 1 * 60_000, revision: 2 }
+      const st206Updated = { ...baseItems[3], bot_id: "bot_codex", source: "mail", updated: NOW - 2 * 60_000, revision: 2 }
+      const standUpdated = {
+        ...standaloneRun,
+        title: "改名后的独立运行会话",
+        cwd: "/srv/ops-handbook",
+        harness: "claude",
+        bot_id: "bot_claude",
+        model: "claude-opus-4",
+      }
+      pushPatch([
+        { type: "item", op: "upsert", id: "ST-205", view: st205Updated },
+        { type: "item", op: "upsert", id: "ST-206", view: st206Updated },
+        { type: "session", op: "upsert", id: "sess_stand_run", view: standUpdated },
+      ])
+
+      await pane.locator('[data-chat-todo-row="item:ST-205"][data-chat-todo-project-id="proj_we"]').waitFor({ timeout: 400 })
+      await pane.locator('[data-chat-todo-row="item:ST-205"]', { hasText: "WE" }).waitFor({ timeout: 400 })
+      await pane.locator('[data-chat-todo-row="item:ST-206"]', { hasText: "邮件" }).waitFor({ timeout: 400 })
+      const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"][data-chat-todo-project-id="proj_oh"]', {
+        hasText: "改名后的独立运行会话",
+      })
+      await standRow.waitFor({ timeout: 400 })
+      const standText = await standRow.innerText()
+      assert.ok(standText.includes("OH") && standText.includes("claude-opus-4"), `expected OH + claude-opus-4, got: ${standText}`)
+
+      const beforeHeartbeat = await page.evaluate(async () => {
+        const [{ table }, { workSummaryVersion }] = await Promise.all([
+          import("/src/data/sync.ts"),
+          import("/src/running-pill.tsx"),
+        ])
+        return {
+          sv: table().kindVersion("session"),
+          iv: table().kindVersion("item"),
+          wv: workSummaryVersion(),
+        }
+      })
+      assert.ok(beforeHeartbeat.wv >= 1, "workSummaryVersion should be active")
+
+      pushPatch([
+        {
+          type: "session",
+          op: "upsert",
+          id: "sess_stand_run",
+          view: {
+            ...standUpdated,
+            updated: NOW - 1_000,
+            tokens: 9999,
+            cost_usd: 0.42,
+            used: 4096,
+            size: 200000,
+            cost: 0.42,
+            vitals: { cpu_pct: 12.5, mem_bytes: 104857600, disk_write_bytes: 1024, sampled_at: NOW - 1_000 },
+          },
+        },
+        {
+          type: "item",
+          op: "upsert",
+          id: "ST-205",
+          view: { ...st205Updated, detail_stamp: 9, revision: 9, active_operations: 1 },
+        },
+      ])
+
+      await page.waitForFunction(
+        async ({ sv, iv }) => {
+          const { table } = await import("/src/data/sync.ts")
+          return table().kindVersion("session") > sv && table().kindVersion("item") > iv
+        },
+        beforeHeartbeat,
+        { timeout: 2000 },
+      )
+      await page.waitForTimeout(100)
+      const afterWv = await page.evaluate(async () => (await import("/src/running-pill.tsx")).workSummaryVersion())
+      assert.equal(afterWv, beforeHeartbeat.wv, "heartbeat-only SSE patch must not bump workSummaryVersion")
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 7. W-MF-2 & W-S4: blocked / quota-throwing sessionStorage keeps active filter in-session and resets only after 4h TTL; bottom clear restores focus
+  for (const [label, initScript] of [
+    [
+      "blocked-sessionStorage",
+      () => {
+        Object.defineProperty(window, "sessionStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("blocked", "SecurityError")
+          },
+        })
+      },
+    ],
+    [
+      "quota-setItem",
+      () => {
+        const ss = window.sessionStorage
+        const origSetItem = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (this === ss) throw new DOMException("quota exceeded", "QuotaExceededError")
+          return origSetItem.call(this, key, value)
+        }
+      },
+    ],
+  ]) {
+    const { context, page } = await openChat({ width: 1512, height: 982, initScript })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+
+      const trigger = pane.locator("[data-chat-todos-filter-trigger]")
+      await trigger.click()
+      const menu = pane.locator("[data-chat-todos-filter-menu]")
+      await menu.waitFor()
+      await menu.locator('[data-filter-option="project:proj_ba"]').click()
+      await menu.waitFor({ state: "detached" })
+      await page.waitForTimeout(200)
+      assert.equal(await trigger.getAttribute("data-filter-kind"), "project", `${label}: filter stays project right after select`)
+      assert.ok((await trigger.innerText()).includes("billing-api"), `${label}: trigger shows billing-api`)
+
+      await page.clock.setFixedTime(NOW + 60_000)
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+      await page.waitForTimeout(150)
+      assert.equal(await trigger.getAttribute("data-filter-kind"), "project", `${label}: visibilitychange at +1m must not clear active filter`)
+      assert.ok((await trigger.innerText()).includes("billing-api"))
+
+      await page.clock.setFixedTime(NOW + 4 * 60 * 60 * 1000 + 60_000)
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+      await page.waitForFunction(
+        () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
+        undefined,
+        { timeout: 2000 },
+      )
+
+      if (label === "blocked-sessionStorage") {
+        // Re-select via menu, then clear via bottom hidden clear button (W-S4 focus return to trigger)
+        await trigger.click()
+        const menu2 = pane.locator("[data-chat-todos-filter-menu]")
+        await menu2.waitFor()
+        await menu2.locator('[data-filter-option="project:proj_ba"]').click()
+        await menu2.waitFor({ state: "detached" })
+        const bottomClear = pane.locator("[data-chat-todos-hidden-clear]")
+        await bottomClear.waitFor()
+        await bottomClear.focus()
+        await page.keyboard.press("Enter")
+        await page.waitForFunction(
+          () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
+          undefined,
+          { timeout: 2000 },
+        )
+        assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "bottom clear restores focus to trigger")
+      }
+    } finally {
+      await context.close()
+    }
+  }
+
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-400ms", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
 } finally {
+  for (const res of sseClients) res.destroy()
+  sseServer.close()
   await browser.close()
 }

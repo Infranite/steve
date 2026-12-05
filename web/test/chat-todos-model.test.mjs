@@ -7,8 +7,10 @@ import {
   decisionTime,
   FILTER_TTL_MS,
   GROUP_VISIBLE_LIMIT,
+  isProjectFilterExpired,
   projectTag,
   readStoredProjectFilter,
+  readStoredProjectFilterEntry,
   reconcileProjectFilter,
   runningTime,
   sourceKindForTodo,
@@ -411,4 +413,65 @@ test("MF-3 & S1 & S6: standalone decide session dedup, cwd project attribution, 
 
   const counts = countActiveItemWork({ items, sessions, decisions, now: NOW })
   assert.deepEqual(counts, { running: 0, waiting: 1 })
+})
+
+test("buildChatTodoRows prefers live running/starting session over newer idle session (W-S5)", () => {
+  const projects = [{ id: "p_bill", name: "billing-api", path: "/srv/billing-api" }]
+  const items = [
+    item({ id: "ST-LIVE", t: "运行中任务", st: "run", project: "p_bill", created: NOW - 40 * MIN, updated: NOW - 2 * MIN }),
+    item({ id: "ST-START", t: "启动中任务", st: "run", project: "p_bill", created: NOW - 35 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const sessions = [
+    session({ id: "s_live_old", item_id: "ST-LIVE", no: 1, status: "running", created: NOW - 28 * MIN, updated: NOW - 2 * MIN }),
+    session({ id: "s_idle_new", item_id: "ST-LIVE", no: 2, status: "idle", created: NOW - 2 * MIN, updated: NOW - 2 * MIN }),
+    session({ id: "s_start_old", item_id: "ST-START", no: 1, status: "starting", created: NOW - 15 * MIN, updated: NOW - 1 * MIN }),
+    session({ id: "s_idle_newer", item_id: "ST-START", no: 3, status: "idle", created: NOW - 1 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions: [],
+    items,
+    sessions,
+    todos: [],
+  })
+
+  const liveRow = built.running.find((r) => r.entityId === "ST-LIVE")
+  const startRow = built.running.find((r) => r.entityId === "ST-START")
+  assert.deepEqual(liveRow?.time, { kind: "span", ms: 28 * MIN })
+  assert.deepEqual(startRow?.time, { kind: "span", ms: 15 * MIN })
+})
+
+test("stored project filter entry & expiry tolerate missing or quota-failing sessionStorage (W-MF-2)", () => {
+  assert.deepEqual(readStoredProjectFilterEntry(null, "ws_1", NOW), { filter: { kind: "all" }, savedAt: null })
+  assert.equal(isProjectFilterExpired(null, NOW), false)
+  assert.equal(isProjectFilterExpired(null, NOW + FILTER_TTL_MS * 10), false)
+  assert.equal(isProjectFilterExpired(NOW, NOW + 60_000), false)
+  assert.equal(isProjectFilterExpired(NOW, NOW + FILTER_TTL_MS), false)
+  assert.equal(isProjectFilterExpired(NOW, NOW + FILTER_TTL_MS + 1), true)
+
+  const throwingStorage = {
+    getItem() { throw new Error("SecurityError") },
+    setItem() { throw new Error("QuotaExceededError") },
+    removeItem() { throw new Error("SecurityError") },
+  }
+  assert.doesNotThrow(() => writeStoredProjectFilter(throwingStorage, "ws_1", { kind: "project", projectId: "p_bill" }, NOW))
+  assert.deepEqual(readStoredProjectFilterEntry(throwingStorage, "ws_1", NOW), { filter: { kind: "all" }, savedAt: null })
+
+  const mem = new Map()
+  const okStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+    removeItem: (k) => mem.delete(k),
+  }
+  writeStoredProjectFilter(okStorage, "ws_1", { kind: "project", projectId: "p_bill" }, NOW)
+  assert.deepEqual(readStoredProjectFilterEntry(okStorage, "ws_1", NOW + 60_000), {
+    filter: { kind: "project", projectId: "p_bill" },
+    savedAt: NOW,
+  })
+  assert.deepEqual(readStoredProjectFilterEntry(okStorage, "ws_1", NOW + FILTER_TTL_MS + 1), {
+    filter: { kind: "all" },
+    savedAt: null,
+  })
 })

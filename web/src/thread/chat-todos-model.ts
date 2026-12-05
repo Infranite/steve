@@ -303,14 +303,21 @@ function indexSessionsByItem(sessions: readonly SessionView[]): {
 } {
   const bestActiveByItem = new Map<string, SessionView>()
   const runningItemIds = new Set<string>()
+  const isLive = (s: SessionView) => s.status === "running" || s.status === "starting"
   for (const s of sessions) {
     if (!s.item_id) continue
-    if (s.status === "running" || s.status === "starting") {
+    if (isLive(s)) {
       runningItemIds.add(s.item_id)
     }
     if (s.status === "ended") continue
     const prev = bestActiveByItem.get(s.item_id)
-    if (!prev || s.no > prev.no || (s.no === prev.no && s.created > prev.created)) {
+    const sLive = isLive(s)
+    const prevLive = prev ? isLive(prev) : false
+    if (
+      !prev
+      || (sLive && !prevLive)
+      || (sLive === prevLive && (s.no > prev.no || (s.no === prev.no && s.created > prev.created)))
+    ) {
       bestActiveByItem.set(s.item_id, s)
     }
   }
@@ -741,29 +748,50 @@ function filterStorageKey(workspaceId: string): string {
   return `${FILTER_STORAGE_PREFIX}${workspaceId}`
 }
 
+export type StoredProjectFilterEntry = {
+  filter: ProjectFilter
+  savedAt: number | null
+}
+
+export function isProjectFilterExpired(savedAt: number | null, now = Date.now()): boolean {
+  return savedAt !== null && now - savedAt > FILTER_TTL_MS
+}
+
+export function readStoredProjectFilterEntry(
+  storage: StorageLike | null | undefined,
+  workspaceId: string | null | undefined,
+  now = Date.now(),
+): StoredProjectFilterEntry {
+  if (!storage || !workspaceId) return { filter: { kind: "all" }, savedAt: null }
+  const key = filterStorageKey(workspaceId)
+  try {
+    const raw = storage.getItem(key)
+    if (!raw) return { filter: { kind: "all" }, savedAt: null }
+    const parsed = JSON.parse(raw) as { kind?: unknown; projectId?: unknown; savedAt?: unknown }
+    if (typeof parsed.savedAt !== "number" || now - parsed.savedAt > FILTER_TTL_MS) {
+      try {
+        storage.removeItem(key)
+      } catch {
+        /* ignore storage errors */
+      }
+      return { filter: { kind: "all" }, savedAt: null }
+    }
+    if (parsed.kind === "none") return { filter: { kind: "none" }, savedAt: parsed.savedAt }
+    if (parsed.kind === "project" && typeof parsed.projectId === "string" && parsed.projectId.trim()) {
+      return { filter: { kind: "project", projectId: parsed.projectId }, savedAt: parsed.savedAt }
+    }
+    return { filter: { kind: "all" }, savedAt: null }
+  } catch {
+    return { filter: { kind: "all" }, savedAt: null }
+  }
+}
+
 export function readStoredProjectFilter(
   storage: StorageLike | null | undefined,
   workspaceId: string | null | undefined,
   now = Date.now(),
 ): ProjectFilter {
-  if (!storage || !workspaceId) return { kind: "all" }
-  const key = filterStorageKey(workspaceId)
-  try {
-    const raw = storage.getItem(key)
-    if (!raw) return { kind: "all" }
-    const parsed = JSON.parse(raw) as { kind?: unknown; projectId?: unknown; savedAt?: unknown }
-    if (typeof parsed.savedAt !== "number" || now - parsed.savedAt > FILTER_TTL_MS) {
-      storage.removeItem(key)
-      return { kind: "all" }
-    }
-    if (parsed.kind === "none") return { kind: "none" }
-    if (parsed.kind === "project" && typeof parsed.projectId === "string" && parsed.projectId.trim()) {
-      return { kind: "project", projectId: parsed.projectId }
-    }
-    return { kind: "all" }
-  } catch {
-    return { kind: "all" }
-  }
+  return readStoredProjectFilterEntry(storage, workspaceId, now).filter
 }
 
 export function writeStoredProjectFilter(

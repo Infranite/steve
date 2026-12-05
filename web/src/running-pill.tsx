@@ -33,17 +33,21 @@ export function runningTasks(t: ReturnType<typeof useT>): RunningTask[] {
   return rows.sort((a, b) => a.order - b.order)
 }
 
-function itemSummaryEqual(a: ItemView, b: ItemView): boolean {
+export function itemSummaryEqual(a: ItemView, b: ItemView): boolean {
   if (a === b) return true
   return a.id === b.id && a.title === b.title && a.archived === b.archived
+    && a.project_id === b.project_id && a.bot_id === b.bot_id && a.source === b.source
+    && a.created === b.created && a.updated === b.updated
     && a.plan_done === b.plan_done && a.plan_total === b.plan_total
     && deepEqual(a.state, b.state) && deepEqual(a.waits, b.waits) && deepEqual(a.op_blockers, b.op_blockers)
     && deepEqual(a.snooze, b.snooze)
 }
 
-function sessionSummaryEqual(a: SessionView, b: SessionView): boolean {
+export function sessionSummaryEqual(a: SessionView, b: SessionView): boolean {
   if (a === b) return true
   return a.id === b.id && a.item_id === b.item_id && a.status === b.status
+    && a.title === b.title && a.cwd === b.cwd && a.harness === b.harness
+    && a.bot_id === b.bot_id && a.model === b.model && a.no === b.no && a.created === b.created
     && a.busy === b.busy && a.queued === b.queued && deepEqual(a.waiting, b.waiting)
 }
 
@@ -55,7 +59,7 @@ let summaryState: {
   decisions: DecisionView[]
 } | undefined
 
-function workSummaryVersion(): number {
+export function workSummaryVersion(): number {
   const t = table()
   const sourceVer = Math.max(t.kindVersion("item"), t.kindVersion("session"), t.kindVersion("decision"))
   if (summaryState?.sourceVer === sourceVer) return summaryState.summaryVer
