@@ -161,16 +161,21 @@ impl DriverRegistry {
         Self::default()
     }
 
+    /// Inserts an already-constructed [`BoundDriver`] into the registry under its
+    /// `connection_id`, replacing any prior instance.
+    pub fn register_bound(&self, bound: Arc<BoundDriver>) -> Arc<BoundDriver> {
+        let id = bound.connection_id().to_owned();
+        write_lock(&self.inner).insert(id, Arc::clone(&bound));
+        bound
+    }
+
     pub fn register(
         &self,
         connection_id: impl Into<String>,
         driver: Arc<dyn ChannelDriver>,
         hello: ChannelHello,
     ) -> Arc<BoundDriver> {
-        let id = connection_id.into();
-        let bound = Arc::new(BoundDriver::new(id.clone(), driver, hello));
-        write_lock(&self.inner).insert(id, Arc::clone(&bound));
-        bound
+        self.register_bound(Arc::new(BoundDriver::new(connection_id, driver, hello)))
     }
 
     pub fn unregister(&self, connection_id: &str) -> Option<Arc<BoundDriver>> {
