@@ -190,6 +190,7 @@
   "hub.mem_word.record": "knowledge entry",
   "hub.mem_word.rule": "rule",
   "hub.mem_word.summary": "summary",
+  "hub.memories.owner_only": "Only this workspace's owner can clear all Bot memories",
   "hub.memory.source_manual": "Added by you",
   "hub.models.family_other": "Other",
   "hub.models.invalid_selection": "Invalid model selection.",

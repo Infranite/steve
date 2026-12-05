@@ -907,6 +907,22 @@ pub async fn memory_remove(
 
 pub async fn memories_clear(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
     st.write(move |r| {
+        let role = r
+            .raw_store()
+            .read(|db| steve_store::Members::new(db).role(&c.ws, &c.me))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if role.as_deref() != Some("owner") {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "bot_memories",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::Json(
+                403,
+                steve_i18n::t!("hub.memories.owner_only"),
+            ));
+        }
         r.memories_clear(&c.ws)?;
         ok_true()
     })

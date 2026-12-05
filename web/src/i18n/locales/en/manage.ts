@@ -605,6 +605,7 @@ export default {
     keepForever: "Forever",
     clearMem: "Clear all bot memories in this workspace",
     clearMemSub: "Memories in other workspaces aren't affected",
+    clearMemOwnerOnly: "Only this workspace's owner can clear this.",
     clear: "Clear",
     clearWhat: "All bot memories in this workspace will be deleted. This can't be undone.",
     cleared: "Cleared",

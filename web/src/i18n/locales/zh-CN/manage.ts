@@ -601,6 +601,7 @@ export default {
     keepForever: "永久",
     clearMem: "清除这个工作空间里所有 Bot 的记忆",
     clearMemSub: "其他工作空间的记忆不受影响",
+    clearMemOwnerOnly: "只有工作空间所有者可以清除。",
     clear: "清除",
     clearWhat: "这个工作空间里所有 Bot 的记忆会被删除，不能恢复。",
     cleared: "已清除",

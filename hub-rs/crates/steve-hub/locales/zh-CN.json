@@ -190,6 +190,7 @@
   "hub.mem_word.record": "知识条目",
   "hub.mem_word.rule": "规则",
   "hub.mem_word.summary": "摘要",
+  "hub.memories.owner_only": "只有工作空间所有者可以清空所有 Bot 的记忆",
   "hub.memory.source_manual": "你手动添加",
   "hub.models.family_other": "其他",
   "hub.models.invalid_selection": "模型选择参数不正确。",

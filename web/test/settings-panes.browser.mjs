@@ -11,7 +11,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
 const errors = []
-const open = async (pane, { width = 1440, theme = "light" } = {}) => {
+const open = async (pane, { width = 1440, theme = "light", role = "owner" } = {}) => {
   const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 }, reducedMotion: "reduce", colorScheme: theme })
   page.on("pageerror", (e) => errors.push(e.message))
   const calls = []
@@ -25,7 +25,11 @@ const open = async (pane, { width = 1440, theme = "light" } = {}) => {
     if (["PATCH", "DELETE", "POST"].includes(r.method())) return route.fulfill({ contentType: "application/json", body: "{}" })
     return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
   })
-  await page.goto(base + `/test/fixtures/settings-panes.html${theme === "dark" ? "?theme=dark" : ""}#/settings/${pane}`)
+  const query = new URLSearchParams()
+  if (theme === "dark") query.set("theme", "dark")
+  if (role !== "owner") query.set("role", role)
+  const qs = query.toString()
+  await page.goto(base + `/test/fixtures/settings-panes.html${qs ? `?${qs}` : ""}#/settings/${pane}`)
   await page.locator(`[data-settings-pane="${pane}"]`).waitFor()
   return { page, calls }
 }
@@ -84,6 +88,17 @@ try {
     await page.locator("[data-danger-confirm]").click()
     await page.waitForTimeout(100)
     assert.deepEqual(calls.filter((c) => c.method === "DELETE").map((c) => c.path), ["/api/memories"])
+    await page.close()
+  }
+
+  /* 数据 · 危险操作 for non-owner member: read-only owner-only note, no clear action button */
+  {
+    const { page, calls } = await open("data", { width: 1440, role: "member" })
+    const note = page.locator('[data-danger="clear-mem"] [data-clear-mem-owner-only]')
+    await note.waitFor()
+    assert.match(await note.innerText(), /只有工作空间所有者可以清除/)
+    assert.equal(await page.locator('[data-danger="clear-mem"] [data-danger-open-btn]').count(), 0)
+    assert.equal(calls.filter((c) => c.method === "DELETE").length, 0)
     await page.close()
   }
 

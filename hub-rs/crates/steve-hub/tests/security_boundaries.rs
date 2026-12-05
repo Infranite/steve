@@ -1125,6 +1125,119 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn memories_clear_requires_workspace_owner() {
+    let hub = TestHub::start().await;
+    let m1 = hub
+        .store
+        .memories()
+        .add("steve", "default", "Workspace memory one", "manual")
+        .unwrap();
+    let m2 = hub
+        .store
+        .memories()
+        .add("steve", "default", "Workspace memory two", "manual")
+        .unwrap();
+
+    let member_token = "tok_member_memories_clear";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_mem_clear_m",
+        "MemClearMember",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let hub_admin_token = "tok_admin_memories_clear";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_hub_admin_mem_clear",
+        "sub_hub_admin_mem_clear",
+        "HubAdminMember",
+        "owner",
+        "default",
+        "member",
+        hub_admin_token,
+    )
+    .unwrap();
+    let hub_admin_cookie = format!("steve_session={hub_admin_token}");
+
+    // Non-workspace-owner (both regular user and instance admin who is only a workspace member) gets 403.
+    for cookie in [&member_cookie, &hub_admin_cookie] {
+        let (s, body) = hub
+            .call_as(cookie, Some("default"), "DELETE", "/api/memories", None)
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有工作空间所有者可以清空所有 Bot 的记忆")),
+            "expected workspace-owner 403 for DELETE /api/memories: {body}"
+        );
+    }
+
+    // Verify localized English error on Accept-Language: en.
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/memories")
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{member_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), usize::MAX).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only this workspace's owner can clear all Bot memories")
+        ),
+        "expected localized en 403 error: {en_body}"
+    );
+    assert_eq!(
+        hub.store.memories().list("steve", "default").unwrap().len(),
+        2
+    );
+
+    // Deleting a single memory remains allowed for workspace members.
+    let (s, body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "DELETE",
+            &format!("/api/memories/{m1}"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "single memory delete stays allowed: {body}");
+    let left = hub.store.memories().list("steve", "default").unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, m2);
+
+    // Workspace owner succeeds in clearing all workspace memories.
+    let (s, body) = hub.call("DELETE", "/api/memories", None).await;
+    assert_eq!(s, 200, "workspace owner clear all succeeds: {body}");
+    assert!(
+        hub.store
+            .memories()
+            .list("steve", "default")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn issue_682_release_config_and_approval_are_owner_only() {
     let hub = TestHub::start().await;
     let proj_dir = hub._home.path().join("release-proj");

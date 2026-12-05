@@ -567,6 +567,7 @@ function BotSchedules({ k }: { k: string }) {
   </Section>
 }
 function Pane({ id }: { id: string }) {
+  useShellStore()
   const t = useT()
   const c = st.settings
   if (id === "tags") return <TagsPane />
@@ -647,6 +648,7 @@ function Pane({ id }: { id: string }) {
   if (id === "data") {
     const [keep90d, keep1y, keepForever] = WORKSPACE_SETTING_VALUES.keepSess
     const keepSess = c.keepSess || WORKSPACE_SETTING_DEFAULTS.keepSess
+    const wsOwner = st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
     return <div className="flex flex-col gap-8">
       <HubData />
       <WorkspaceDisk />
@@ -655,8 +657,10 @@ function Pane({ id }: { id: string }) {
         {/* read-only: whole logs are kept for good; a shorter keepSess (set by a confirmed config draft) compacts archived sessions */}
         <Row title={t("manage:data.sessions")} sub={keepSess !== keepForever ? t("manage:data.sessionsCompact", { period: keepSess === keep1y ? t("manage:data.keepYear") : t("common:dur.days", { count: 90 }) }) : t("manage:data.sessionsForever")} data-keep-sess={keepSess}>
           <span className="type-callout text-muted-foreground">{keepSess === keep1y ? t("manage:data.keepYear") : keepSess === keep90d ? t("common:dur.days", { count: 90 }) : t("manage:data.keepForever")}</span></Row></Panel></Section>
-      <Section label={t("manage:data.danger")} data-danger-zone><Panel className="shadow-[var(--lift),0_0_0_1px_color-mix(in_srgb,var(--destructive)_18%,transparent)]">
-        <DangerRow testId="clear-mem" title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")} label={t("manage:data.clear")} what={t("manage:data.clearWhat")} onOk={() => void api.clearMemories().then(() => toast(t("manage:data.cleared")))} /></Panel></Section>
+      <Section label={t("manage:data.danger")} data-danger-zone><Panel className={wsOwner ? "shadow-[var(--lift),0_0_0_1px_color-mix(in_srgb,var(--destructive)_18%,transparent)]" : undefined}>
+        {wsOwner
+          ? <DangerRow testId="clear-mem" title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")} label={t("manage:data.clear")} what={t("manage:data.clearWhat")} onOk={() => void api.clearMemories().then(() => toast(t("manage:data.cleared")))} />
+          : <div data-danger="clear-mem"><Row title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")}><span className="type-footnote text-muted-foreground" data-clear-mem-owner-only>{t("manage:data.clearMemOwnerOnly")}</span></Row></div>}</Panel></Section>
     </div>
   }
   if (id === "about") return <AboutVersions />
