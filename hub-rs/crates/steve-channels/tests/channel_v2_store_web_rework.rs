@@ -747,6 +747,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: None,
             limit: Some(20),
+            ..Default::default()
         },
     )
     .expect("default record page");
@@ -789,6 +790,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: Some(sys_id.clone()),
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("around record page");
@@ -815,6 +817,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: None,
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("before record page");
@@ -837,6 +840,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: Some(msg1_id.clone()),
             around: None,
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("after record page");
@@ -1169,6 +1173,7 @@ async fn history_reactions_persist_and_monotonic_upsert_prevents_resurrection() 
                     emoji: EmojiRef::unicode("👍"),
                     count: 1,
                     reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1215,6 +1220,7 @@ async fn history_reactions_persist_and_monotonic_upsert_prevents_resurrection() 
                     emoji: EmojiRef::unicode("👍"),
                     count: 2,
                     reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1279,6 +1285,7 @@ async fn history_reactions_persist_and_monotonic_upsert_prevents_resurrection() 
                     emoji: EmojiRef::unicode("👍"),
                     count: 2,
                     reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1380,6 +1387,7 @@ async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
                     emoji: EmojiRef::unicode("👍"),
                     count: 1,
                     reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1499,6 +1507,7 @@ async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
                     emoji: EmojiRef::unicode("👌"),
                     count: 1,
                     reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1541,6 +1550,7 @@ async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
                     emoji: EmojiRef::unicode("👌"),
                     count: 1,
                     reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1657,6 +1667,7 @@ async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
                     emoji: EmojiRef::unicode("👌"),
                     count: 1,
                     reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
                     includes_self: false,
                 }],
                 deleted: None,
@@ -1706,4 +1717,72 @@ async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
         .expect("load_v2_by_ids b2");
     assert_eq!(got_b2[&mid_b].reactions.len(), 1);
     assert_eq!(got_b2[&mid_b].reactions[0].origin, "manual");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_reaction_reactor_profiles_persist_cold_reactor_names() {
+    let h = setup().await;
+    let now = h.ch.now();
+    let loc = MessageLocator {
+        space_id: steve_channel_api::RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        platform_id: Some(steve_channel_api::PlatformMessageId::from("om_cold_rx_1")),
+        source_id: Some(steve_channel_api::MessageSourceId::from(
+            "7715418368450999100",
+        )),
+    };
+    let mut cold_actor = PrincipalRef::human("u_cold_reactor", "Linus");
+    cold_actor.avatar_url = Some("https://cdn.example.invalid/linus.png".to_string());
+
+    let out = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_cold_reactor_profile",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Cold reactor snapshot"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_cold_reactor")],
+                    reactor_profiles: vec![cold_actor],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("cold reactor history message");
+    let InboundV2Outcome::StoredMessage { message_id, .. } = out else {
+        panic!("expected StoredMessage");
+    };
+    let got = messages::get(h.env.store(), &message_id)
+        .expect("get message")
+        .expect("message exists");
+    assert_eq!(got.reactions.len(), 1);
+    assert_eq!(got.reactions[0].actor.name, "Linus");
+
+    // Backward compatibility: JSON without `reactor_profiles` still deserializes cleanly.
+    let legacy_json = json!({
+        "emoji": { "kind": "unicode", "glyph": "👍" },
+        "count": 1,
+        "reactors": ["u_legacy"],
+        "includes_self": false
+    });
+    let parsed: MessageReactionSummary =
+        serde_json::from_value(legacy_json).expect("legacy summary JSON must deserialize");
+    assert!(parsed.reactor_profiles.is_empty());
+    assert_eq!(parsed.reactors.len(), 1);
 }

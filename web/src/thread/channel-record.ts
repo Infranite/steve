@@ -1,7 +1,7 @@
 /* A channel conversation's record (#243, #706) as the IM page reads it: every message of the chat once, by time, on its
  * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
  * is tested without a page. */
-import type { ConvRecord, ConvRow, Handling, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
+import type { ConvRecord, ConvRow, Handling, HandlingState, RecordAfterCursor, RecordBeforeCursor, RecordPage, RecordRemoteCursor, RecordRemoteStatus, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
 import type { UnsupportedCategory } from "../gen/channel-v2/UnsupportedCategory.ts"
 import { t as tr } from "../i18n/index.ts"
 
@@ -310,4 +310,246 @@ export function conversationPreview(
     return { sender: null, text }
   }
   return { sender: other, text }
+}
+
+/** Distance from the top edge (px) at which scrolling up auto-loads older conversation records. */
+export const RECORD_SCROLL_TOP_LOAD_PX = 240
+/** Maximum consecutive empty history pages (local or remote) before requiring manual retry. */
+export const RECORD_REMOTE_AUTO_EMPTY_MAX = 2
+/** Maximum number of record rows retained in memory across older/live updates. */
+export const RECORD_MEMORY_MAX = 2000
+
+export type OlderPagingState = {
+  next: RecordBeforeCursor | null
+  remoteMore: boolean
+  remoteNext: RecordRemoteCursor | null
+  historyEnd: boolean
+  remoteStatus?: RecordRemoteStatus
+}
+
+/** Derives unified local + remote older-paging state from one Hub `RecordPage` payload. */
+export function deriveOlderPagingState(
+  page?: Pick<RecordPage, "has_more" | "next" | "remote_more" | "remote_next" | "history_end" | "remote_status"> | null,
+): OlderPagingState {
+  const next = page?.has_more ? page.next ?? null : null
+  if (next) {
+    return {
+      next,
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: false,
+      remoteStatus: page?.remote_status,
+    }
+  }
+  const remoteMore = page?.remote_more === true
+  const remoteNext = remoteMore ? page?.remote_next ?? null : null
+  const historyEnd = page?.history_end === true && !remoteMore
+  return {
+    next: null,
+    remoteMore,
+    remoteNext,
+    historyEnd,
+    remoteStatus: page?.remote_status,
+  }
+}
+
+function compareRecords(a: Pick<ConvRecord, "created" | "id">, b: Pick<ConvRecord, "created" | "id">): number {
+  return a.created - b.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
+
+/** Deduplicates and prepends older fetched records onto `existing` in ascending timeline order,
+ *  trimming from the newest (tail) end when the buffer exceeds `maxKeep` so the oldest view stays intact. */
+export function mergeOlderRecords(
+  existing: readonly ConvRecord[],
+  fetched: readonly ConvRecord[],
+  maxKeep = RECORD_MEMORY_MAX,
+): { records: ConvRecord[]; addedCount: number; trimmedNewer: RecordAfterCursor | null } {
+  const cap = maxKeep > 0 ? maxKeep : RECORD_MEMORY_MAX
+  const have = new Set(existing.map((r) => r.id))
+  const added: ConvRecord[] = []
+  for (const r of fetched) {
+    if (have.has(r.id)) continue
+    have.add(r.id)
+    added.push(r)
+  }
+  const combined = added.length ? [...added, ...existing].sort(compareRecords) : [...existing]
+  if (combined.length > cap) {
+    const records = combined.slice(0, cap)
+    const newest = records[records.length - 1]
+    return {
+      records,
+      addedCount: added.length,
+      trimmedNewer: newest ? { after: newest.created, after_id: newest.id } : null,
+    }
+  }
+  return { records: combined, addedCount: added.length, trimmedNewer: null }
+}
+
+/** Deduplicates and appends newer fetched records onto `existing` in ascending timeline order,
+ *  trimming from the oldest (head) end when the buffer exceeds `maxKeep`. */
+export function mergeNewerRecords(
+  existing: readonly ConvRecord[],
+  fetched: readonly ConvRecord[],
+  maxKeep = RECORD_MEMORY_MAX,
+): { records: ConvRecord[]; trimmedOlder: RecordBeforeCursor | null } {
+  const cap = maxKeep > 0 ? maxKeep : RECORD_MEMORY_MAX
+  const byId = new Map(existing.map((r) => [r.id, r]))
+  for (const r of fetched) {
+    byId.set(r.id, r)
+  }
+  const combined = Array.from(byId.values()).sort(compareRecords)
+  if (combined.length > cap) {
+    const records = combined.slice(combined.length - cap)
+    const oldest = records[0]
+    return {
+      records,
+      trimmedOlder: oldest ? { before: oldest.created, before_id: oldest.id } : null,
+    }
+  }
+  return { records: combined, trimmedOlder: null }
+}
+
+/** Merges a fresh latest-page live reload with previously loaded older records without dropping
+ *  scrolled history or resetting older-paging cursors back to the newest slice, while never
+ *  stitching a silent middle gap when `freshPage` has no overlap with `prev.records`. */
+export function mergeLiveRecordReload(
+  prev: (OlderPagingState & { records: readonly ConvRecord[] }) | undefined,
+  freshPage: Pick<RecordPage, "records" | "has_more" | "next" | "remote_more" | "remote_next" | "history_end" | "remote_status">,
+  maxKeep = RECORD_MEMORY_MAX,
+  keepOldest = false,
+): OlderPagingState & { records: ConvRecord[]; newer: RecordAfterCursor | null } {
+  const freshPaging = deriveOlderPagingState(freshPage)
+  const cap = maxKeep > 0 ? maxKeep : RECORD_MEMORY_MAX
+  if (!prev || !prev.records.length) {
+    return { records: [...freshPage.records], ...freshPaging, newer: null }
+  }
+  if (!freshPage.records.length) {
+    return {
+      records: [...prev.records],
+      next: prev.next,
+      remoteMore: prev.remoteMore,
+      remoteNext: prev.remoteNext,
+      historyEnd: prev.historyEnd,
+      remoteStatus: prev.remoteStatus,
+      newer: null,
+    }
+  }
+  const freshHead = freshPage.records[0]
+  const prevTail = prev.records[prev.records.length - 1]
+  const freshById = new Map(freshPage.records.map((r) => [r.id, r]))
+  const hasOverlap =
+    !freshPage.has_more ||
+    prev.records.some((r) => freshById.has(r.id)) ||
+    compareRecords(prevTail, freshHead) >= 0
+  if (!hasOverlap) {
+    if (keepOldest) {
+      return {
+        records: [...prev.records],
+        next: prev.next,
+        remoteMore: prev.remoteMore,
+        remoteNext: prev.remoteNext,
+        historyEnd: prev.historyEnd,
+        remoteStatus: prev.remoteStatus,
+        newer: { after: prevTail.created, after_id: prevTail.id },
+      }
+    }
+    return { records: [...freshPage.records], ...freshPaging, newer: null }
+  }
+  const keptOlder: ConvRecord[] = []
+  for (const r of prev.records) {
+    if (freshById.has(r.id)) continue
+    if (compareRecords(r, freshHead) < 0) keptOlder.push(r)
+  }
+  const merged = [...keptOlder, ...freshPage.records].sort(compareRecords)
+  if (merged.length > cap) {
+    if (keepOldest) {
+      const records = merged.slice(0, cap)
+      const newest = records[records.length - 1]
+      return {
+        records,
+        next: prev.next,
+        remoteMore: prev.remoteMore,
+        remoteNext: prev.remoteNext,
+        historyEnd: prev.historyEnd,
+        remoteStatus: prev.remoteStatus,
+        newer: newest ? { after: newest.created, after_id: newest.id } : null,
+      }
+    }
+    const records = merged.slice(merged.length - cap)
+    const oldest = records[0]
+    return {
+      records,
+      next: { before: oldest.created, before_id: oldest.id },
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: false,
+      remoteStatus: "idle",
+      newer: null,
+    }
+  }
+  if (keptOlder.length > 0) {
+    return {
+      records: merged,
+      next: prev.next,
+      remoteMore: prev.remoteMore,
+      remoteNext: prev.remoteNext,
+      historyEnd: prev.historyEnd,
+      remoteStatus: prev.remoteStatus,
+      newer: null,
+    }
+  }
+  if (prev.historyEnd && !prev.next && prev.records[0]?.id === freshHead.id && !freshPaging.next && !freshPaging.remoteMore) {
+    return {
+      records: merged,
+      next: null,
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: true,
+      remoteStatus: prev.remoteStatus ?? freshPaging.remoteStatus,
+      newer: null,
+    }
+  }
+  return { records: merged, ...freshPaging, newer: null }
+}
+
+/** True when the scroller should keep pinning to the bottom across layout/content updates.
+ * Returns false once the user has moved upward away from the bottom (even before the async
+ * `scroll` event fires), while still returning true if content shrank and clamped `scrollTop`. */
+export function shouldStayPinnedBottom(args: {
+  stuck: boolean
+  scrollTop: number
+  lastTop: number
+  scrollHeight: number
+  clientHeight: number
+  stickPx: number
+}): boolean {
+  if (!args.stuck) return false
+  const dist = args.scrollHeight - args.scrollTop - args.clientHeight
+  return !(args.scrollTop < args.lastTop - 1 && dist >= args.stickPx)
+}
+
+/** True when an intentional upward scroll near the top edge should trigger automatic older-record loading. */
+export function shouldAutoLoadOlder(params: {
+  scrollTop: number
+  scrollHeight: number
+  clientHeight: number
+  stuckAtBottom: boolean
+  scrolledUp: boolean
+  thresholdPx?: number
+  hasNext: boolean
+  hasRemote: boolean
+  loadingOlder: boolean
+  olderError: string
+  emptyAutoAttempts: number
+  maxEmptyAutoAttempts?: number
+}): boolean {
+  if (!params.scrolledUp) return false
+  if (params.loadingOlder || params.olderError) return false
+  if (!params.hasNext && !params.hasRemote) return false
+  if (params.scrollHeight <= params.clientHeight + 2) return false
+  if (params.stuckAtBottom) return false
+  if (params.emptyAutoAttempts >= (params.maxEmptyAutoAttempts ?? RECORD_REMOTE_AUTO_EMPTY_MAX)) {
+    return false
+  }
+  return params.scrollTop <= (params.thresholdPx ?? RECORD_SCROLL_TOP_LOAD_PX)
 }

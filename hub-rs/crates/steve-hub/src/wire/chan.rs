@@ -363,25 +363,84 @@ async fn conversation_record(
     Path(space): Path<String>,
     Query(query): Query<steve_channels::conv_record::RecordQuery>,
 ) -> ApiResult<Json<Value>> {
-    if query.before.is_none()
-        && query.before_id.is_none()
-        && query.after.is_none()
-        && query.after_id.is_none()
-        && query.around.is_none()
+    query.validate_remote()?;
+    let viewer = ch.modules().viewer(&who)?;
+    if query.is_initial_open()
         && let Some(space_id) = steve_channels::conversations::space_of_conv(&space)
     {
-        let viewer = ch.modules().viewer(&who)?;
         let _ = ch.sync_space_if_stale(&viewer, space_id).await;
     }
+
     let c2 = ch.clone();
-    ch.modules()
+    let v2 = viewer.clone();
+    let ws2 = who.ws.clone();
+    let space2 = space.clone();
+    let q2 = query.clone();
+    let mut local = ch
+        .modules()
         .blocking(move |_| {
-            let viewer = c2.modules().viewer(&who)?;
-            let v =
-                steve_channels::conv_record::record(c2.store(), &who.ws, &viewer, &space, &query)?;
-            Ok(Json(v))
+            steve_channels::conv_record::record_local(c2.store(), &ws2, &v2, &space2, &q2)
         })
-        .await
+        .await?;
+
+    if !local.is_backward_page || local.has_more {
+        let meta = steve_channels::history_paging::RemoteHistoryMeta::idle(None);
+        steve_channels::history_paging::attach_remote_meta(&mut local.body, &meta);
+        return Ok(Json(local.body));
+    }
+
+    if query.wants_remote() && (local.record_count == 0 || query.remote_before.is_some()) {
+        let now_ms = ch.now();
+        let page_token = query.trimmed_remote_page_token();
+        let server_ceiling_ms = local
+            .oldest_local_ms
+            .or(query.before)
+            .unwrap_or(now_ms)
+            .min(now_ms);
+        let requested_before_ms = query
+            .remote_before
+            .or(query.before)
+            .unwrap_or(server_ceiling_ms);
+        let before_ms = if page_token.is_none() {
+            requested_before_ms.min(server_ceiling_ms)
+        } else {
+            requested_before_ms.min(now_ms)
+        };
+        let cursor = steve_channels::history_paging::RemoteBeforeCursor {
+            before_ms,
+            page_token,
+        };
+        let meta = ch
+            .older_history_fetch(&viewer, &local.space_id, cursor, local.limit)
+            .await?;
+        let c3 = ch.clone();
+        let v3 = viewer.clone();
+        let ws3 = who.ws.clone();
+        let space3 = space.clone();
+        let mut refreshed = ch
+            .modules()
+            .blocking(move |_| {
+                steve_channels::conv_record::record_local(c3.store(), &ws3, &v3, &space3, &query)
+            })
+            .await?;
+        let attached = if refreshed.has_more {
+            steve_channels::history_paging::RemoteHistoryMeta::idle(None)
+        } else {
+            meta
+        };
+        steve_channels::history_paging::attach_remote_meta(&mut refreshed.body, &attached);
+        return Ok(Json(refreshed.body));
+    }
+
+    let meta = ch
+        .older_history_probe(
+            &viewer,
+            &local.space_id,
+            local.oldest_local_ms.or(query.before),
+        )
+        .await?;
+    steve_channels::history_paging::attach_remote_meta(&mut local.body, &meta);
+    Ok(Json(local.body))
 }
 
 #[derive(serde::Deserialize)]

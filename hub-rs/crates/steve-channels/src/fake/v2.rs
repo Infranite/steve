@@ -386,22 +386,26 @@ pub struct StoredMessage {
 
 impl StoredMessage {
     fn sync_reaction_summaries(&mut self) {
-        let mut counts: Vec<(EmojiRef, Vec<PrincipalId>)> = Vec::new();
+        let mut counts: Vec<(EmojiRef, Vec<PrincipalId>, Vec<PrincipalRef>)> = Vec::new();
         for (_, actor, emoji) in &self.reactions {
-            if let Some(entry) = counts.iter_mut().find(|(e, _)| e == emoji) {
+            if let Some(entry) = counts.iter_mut().find(|(e, _, _)| e == emoji) {
                 entry.1.push(actor.id.clone());
+                entry.2.push(actor.clone());
             } else {
-                counts.push((emoji.clone(), vec![actor.id.clone()]));
+                counts.push((emoji.clone(), vec![actor.id.clone()], vec![actor.clone()]));
             }
         }
         self.event.reactions = counts
             .into_iter()
-            .map(|(emoji, reactors)| MessageReactionSummary {
-                emoji,
-                count: reactors.len() as u32,
-                reactors,
-                includes_self: false,
-            })
+            .map(
+                |(emoji, reactors, reactor_profiles)| MessageReactionSummary {
+                    emoji,
+                    count: reactors.len() as u32,
+                    reactors,
+                    reactor_profiles,
+                    includes_self: false,
+                },
+            )
             .collect();
     }
 }
@@ -1308,6 +1312,16 @@ impl FakeChannelDriver {
         });
         s.emit_event(InboundEvent::MessageCreated(event));
         locator
+    }
+
+    /// Seeds a historical message directly into the fake driver's store without emitting an inbound event.
+    pub fn seed_history_message(&self, event: MessageCreatedEvent) {
+        lock(&self.state).messages.push(StoredMessage {
+            event,
+            deleted: false,
+            edit_count: 0,
+            reactions: Vec::new(),
+        });
     }
 
     pub fn inject_edit(

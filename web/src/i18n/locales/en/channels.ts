@@ -582,4 +582,8 @@ export default {
     madeItem: "Created item {{id}}",
     approve: "Review in conversation",
   },
+  reactions: {
+    nameSeparator: ", ",
+    andMore: "{{names}} and {{count}} more",
+  },
 }

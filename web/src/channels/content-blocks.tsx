@@ -141,7 +141,7 @@ function Inlines({ nodes }: { nodes: readonly InlineNode[] }) {
         case "link": {
           const inner = node.label.length > 0 ? <Inlines nodes={node.label} /> : node.url
           return (
-            <SafeLink key={idx} url={node.url} className="inline-flex items-baseline gap-0.5 text-blue underline decoration-blue/40 underline-offset-2 hover:decoration-blue">
+            <SafeLink key={idx} url={node.url} className="inline break-words text-blue underline decoration-blue/40 underline-offset-2 hover:decoration-blue">
               {inner}
             </SafeLink>
           )
@@ -274,9 +274,8 @@ function SemanticCardView({
       )}
       {(hasBody || hasFields || hasActions || showSummaryOnlyNotice) && (
         <div className="flex min-w-0 flex-col gap-3 px-3.5 py-3">
-          {hasBody && <BlockList blocks={card.body!} app={app} depth={depth + 1} renderAttachment={renderAttachment} />}
           {hasFields && (
-            <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2" data-v2-card-fields>
+            <dl className={`grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2 ${hasBody ? "border-b border-border/60 pb-3" : ""}`} data-v2-card-fields>
               {card.fields!.map((f, idx) => (
                 <div key={idx} className={f.short ? "min-w-0" : "min-w-0 sm:col-span-2"}>
                   {f.label.trim() && <dt className="type-footnote text-muted-foreground">{f.label}</dt>}
@@ -285,6 +284,7 @@ function SemanticCardView({
               ))}
             </dl>
           )}
+          {hasBody && <BlockList blocks={card.body!} app={app} depth={depth + 1} renderAttachment={renderAttachment} />}
           {hasActions && <CardActionsView actions={card.actions!} app={app} />}
           {showSummaryOnlyNotice && (
             <div className="flex flex-wrap items-center gap-2 type-footnote text-muted-foreground" data-v2-card-summary-only>
@@ -412,7 +412,11 @@ function BlockList({
             return <p key={idx} className="whitespace-pre-wrap break-words type-body"><Inlines nodes={block.inlines} /></p>
           case "heading": {
             const level = Math.min(6, Math.max(1, block.level))
-            const headingCls = level <= 2 ? "break-words type-headline font-semibold" : "break-words type-body font-semibold"
+            const headingCls =
+              level === 1 ? "break-words type-title font-semibold text-foreground"
+              : level === 2 ? "break-words type-headline font-semibold text-foreground"
+              : level === 3 ? "break-words type-body font-semibold text-foreground"
+              : "break-words type-callout font-semibold text-foreground/90"
             return <div key={idx} role="heading" aria-level={level} className={headingCls}><Inlines nodes={block.inlines} /></div>
           }
           case "list": {
@@ -430,7 +434,7 @@ function BlockList({
           }
           case "block_quote":
             return (
-              <blockquote key={idx} className="border-l-2 border-border pl-3 text-muted-foreground">
+              <blockquote key={idx} className="border-l-2 border-border rounded-r bg-muted/30 px-3 py-1.5 text-muted-foreground">
                 <BlockList blocks={block.blocks} app={app} depth={depth + 1} renderAttachment={renderAttachment} />
               </blockquote>
             )
@@ -464,7 +468,7 @@ function BlockList({
           case "shared_object":
             return <SharedObjectView key={idx} object={block.object} />
           case "footer":
-            return <div key={idx} className="type-footnote text-muted-foreground"><Inlines nodes={block.inlines} /></div>
+            return <div key={idx} className="type-footnote text-muted-foreground" data-v2-note><Inlines nodes={block.inlines} /></div>
           case "unsupported":
             return <UnsupportedView key={idx} unsupported={block.unsupported} app={app} />
         }
