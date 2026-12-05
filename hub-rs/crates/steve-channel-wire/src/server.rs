@@ -23,7 +23,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::codec::{
-    self, HubFeature, IncomingFrame, METHOD_CHANGES_BATCH, METHOD_CHANGES_SUBSCRIBE, METHOD_HELLO,
+    self, IncomingFrame, METHOD_CHANGES_BATCH, METHOD_CHANGES_SUBSCRIBE, METHOD_HELLO,
     METHOD_SESSION_DISCONNECT, UNIX_MEDIA_MAGIC,
 };
 use crate::media::{read_bounded_line, serve_smv2_media};
@@ -62,7 +62,6 @@ pub(crate) async fn serve_frame_connection(
     hello_timeout: Duration,
 ) {
     let mut said_hello = false;
-    let mut supports_content_updated = false;
     let mut sub_cancel: Option<CancellationToken> = None;
     let mut inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS_CEILING));
     let hello_deadline = tokio::time::sleep(hello_timeout);
@@ -119,16 +118,8 @@ pub(crate) async fn serve_frame_connection(
                 break;
             }
             match codec::handle_hello(driver.as_ref(), params.as_deref()).await {
-                Ok(outcome) => {
+                Ok(hello) => {
                     said_hello = true;
-                    supports_content_updated =
-                        outcome.supports_feature(HubFeature::MessageContentUpdated);
-                    if !supports_content_updated {
-                        tracing::info!(
-                            "channel.v2 Hub did not advertise message_content_updated; downgrading content refresh events to message_edited for this connection"
-                        );
-                    }
-                    let hello = outcome.hello;
                     let lim = hello.limits.clamped_to_ceiling();
                     inflight = Arc::new(Semaphore::new(lim.max_inflight_requests));
                     let reply = match codec::encode_ok_response(id, &hello, max_frame_bytes) {
@@ -177,11 +168,7 @@ pub(crate) async fn serve_frame_connection(
                                 _ = cancel.cancelled() => None,
                                 b = rx.recv() => b,
                             } {
-                                let frames = encode_changes_batch_frames(
-                                    batch,
-                                    max_frame_bytes,
-                                    supports_content_updated,
-                                );
+                                let frames = encode_changes_batch_frames(batch, max_frame_bytes);
                                 let mut closed = false;
                                 for out_frame in frames {
                                     let is_close = matches!(out_frame, ServerOut::Close { .. });
@@ -405,37 +392,7 @@ pub async fn connect_duplex_wire(
 ///    Hub backfills the affected range via history.
 /// 3. If even the gap frame cannot fit (e.g. oversized cursor or tiny cap), the server closes the
 ///    transport with `1009` instead of dropping data.
-fn encode_changes_batch_frames(
-    mut batch: InboundBatch,
-    max_frame_bytes: usize,
-    supports_content_updated: bool,
-) -> Vec<ServerOut> {
-    if !supports_content_updated {
-        let mut downgraded: u64 = 0;
-        for env in &mut batch.events {
-            if matches!(env.payload, InboundEvent::MessageContentUpdated(_)) {
-                let placeholder = InboundEvent::StreamGap(StreamGapEvent {
-                    reason: StreamGapReason::UpstreamReconnect,
-                    affected_spaces: GapScope::All,
-                    from_ms: env.occurred_at,
-                    to_ms: env.occurred_at,
-                });
-                let old = std::mem::replace(&mut env.payload, placeholder);
-                if let InboundEvent::MessageContentUpdated(cu) = old {
-                    env.payload = InboundEvent::MessageEdited(cu.into_message_edited());
-                    downgraded += 1;
-                }
-            }
-        }
-        if downgraded > 0 {
-            metrics::counter!(
-                "steve_plugin_wire_events_downgraded_total",
-                "from" => "message_content_updated",
-                "to" => "message_edited",
-            )
-            .increment(downgraded);
-        }
-    }
+fn encode_changes_batch_frames(batch: InboundBatch, max_frame_bytes: usize) -> Vec<ServerOut> {
     let mut out = Vec::new();
     encode_changes_batch_into(batch, max_frame_bytes, &mut out);
     out
@@ -731,7 +688,6 @@ mod tests {
         ActorOrigin, MessageContent, MessageCreatedEvent, MessageLocator, PrincipalRef,
         SubscriptionId,
     };
-    use tokio::io::AsyncBufReadExt;
 
     fn make_msg_envelope(id: &str, text: &str, cursor: Option<&str>) -> InboundEnvelope {
         let now = TimestampMs::now_utc();
@@ -774,7 +730,7 @@ mod tests {
                 make_msg_envelope("e2", &"b".repeat(600), Some("cur_2")),
             ],
         };
-        let frames = encode_changes_batch_frames(batch, 1_400, true);
+        let frames = encode_changes_batch_frames(batch, 1_400);
         assert_eq!(frames.len(), 2, "must split 2-event oversized batch into 2");
         let parsed: Vec<InboundBatch> = frames
             .into_iter()
@@ -804,7 +760,7 @@ mod tests {
             cursor: SyncCursor::from("cur_5"),
             events: vec![make_msg_envelope("e_big", &"x".repeat(2_000), None)],
         };
-        let frames = encode_changes_batch_frames(single.clone(), 1_200, true);
+        let frames = encode_changes_batch_frames(single.clone(), 1_200);
         assert_eq!(frames.len(), 1);
         match &frames[0] {
             ServerOut::Text(t) => match codec::parse_incoming_frame(t, 1_200).unwrap() {
@@ -825,7 +781,7 @@ mod tests {
         }
 
         // When even the StreamGap frame exceeds max_frame_bytes, server emits Close(1009).
-        let tiny_frames = encode_changes_batch_frames(single, 64, true);
+        let tiny_frames = encode_changes_batch_frames(single, 64);
         assert_eq!(tiny_frames.len(), 1);
         assert!(matches!(
             tiny_frames[0],
@@ -1060,699 +1016,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct ScriptedSubscribeDriver {
-        hello: steve_channel_api::ChannelHello,
-        rx: tokio::sync::Mutex<Option<mpsc::Receiver<InboundBatch>>>,
-    }
-
-    impl ScriptedSubscribeDriver {
-        fn new() -> (Self, mpsc::Sender<InboundBatch>) {
-            let (tx, rx) = mpsc::channel(16);
-            let now = TimestampMs::now_utc();
-            let self_p = PrincipalRef::bot("u_bot_test", "Test Bot");
-            let caps = steve_channel_api::ChannelCapabilities {
-                threads: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                reply_quote: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                rich_text: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                attachments: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                cards: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                editing: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                deletion: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                reactions: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                read_state: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                history: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                audience: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                interactivity: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                signals: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                native_links: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                directory: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-                live_turn: steve_channel_api::CapabilityState::unavailable(
-                    steve_channel_api::CapabilityGapReason::PlatformUnsupported,
-                ),
-            };
-            let hello = steve_channel_api::ChannelHello {
-                protocol_version: steve_channel_api::CHANNEL_PROTOCOL_VERSION,
-                plugin_id: steve_channel_api::PluginId::from("scripted"),
-                plugin_version: "0.1.0".to_owned(),
-                platform_code: steve_channel_api::PlatformCode::from("test_chat"),
-                profiles: vec![steve_channel_api::ProfileDecl {
-                    id: "channel.v2".to_owned(),
-                    spec_version: 1,
-                    capabilities: vec!["im.core".to_owned()],
-                }],
-                account_mode: steve_channel_api::AccountMode::Bot,
-                realm: steve_channel_api::RealmId::from("test-realm"),
-                tenant: steve_channel_api::TenantInfo::personal(),
-                self_org_profile: None,
-                self_principal: self_p,
-                auth_state: steve_channel_api::AuthState::Ready,
-                write_policy: steve_channel_api::WritePolicy::Allowed,
-                time_precision_ms: 1,
-                time_ms: now,
-                limits: steve_channel_api::ChannelLimits::default(),
-                capabilities: caps,
-            };
-            (
-                Self {
-                    hello,
-                    rx: tokio::sync::Mutex::new(Some(rx)),
-                },
-                tx,
-            )
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ChannelDriver for ScriptedSubscribeDriver {
-        async fn hello(&self) -> Result<steve_channel_api::ChannelHello, ChannelError> {
-            Ok(self.hello.clone())
-        }
-        async fn ping(&self) -> Result<TimestampMs, ChannelError> {
-            Ok(TimestampMs::now_utc())
-        }
-        async fn health(&self) -> Result<steve_channel_api::DriverHealth, ChannelError> {
-            Ok(steve_channel_api::DriverHealth {
-                auth_state: self.hello.auth_state,
-                write_policy: self.hello.write_policy,
-                upstream_state: steve_channel_api::UpstreamState::Ok,
-                since_ms: self.hello.time_ms,
-                detail_code: None,
-            })
-        }
-        async fn disconnect(
-            &self,
-            _: steve_channel_api::DisconnectReq,
-        ) -> Result<steve_channel_api::DisconnectRes, ChannelError> {
-            Err(ChannelError::invalid_field("disconnect", "noop"))
-        }
-        async fn subscribe(
-            &self,
-            _: SubscribeReq,
-        ) -> Result<
-            (
-                steve_channel_api::SubscribeRes,
-                mpsc::Receiver<InboundBatch>,
-            ),
-            ChannelError,
-        > {
-            let rx =
-                self.rx.lock().await.take().ok_or_else(|| {
-                    ChannelError::invalid_field("subscribe", "already_subscribed")
-                })?;
-            Ok((
-                steve_channel_api::SubscribeRes {
-                    subscription: SubscriptionId::from("sub_test"),
-                    watermark_ms: TimestampMs::now_utc(),
-                    resumed: false,
-                    next_seq: 1,
-                },
-                rx,
-            ))
-        }
-        async fn ack(&self, _: steve_channel_api::AckBatchReq) -> Result<(), ChannelError> {
-            Ok(())
-        }
-        async fn get_space(
-            &self,
-            _: &RemoteSpaceId,
-        ) -> Result<steve_channel_api::SpaceMetadata, ChannelError> {
-            Err(ChannelError::invalid_field("space", "noop"))
-        }
-        async fn list_spaces(
-            &self,
-            _: steve_channel_api::SpaceListReq,
-        ) -> Result<steve_channel_api::SpaceListPage, ChannelError> {
-            Err(ChannelError::invalid_field("spaces", "noop"))
-        }
-        async fn list_members(
-            &self,
-            _: steve_channel_api::MemberListReq,
-        ) -> Result<steve_channel_api::MemberListPage, ChannelError> {
-            Err(ChannelError::invalid_field("members", "noop"))
-        }
-        async fn lookup_principals(
-            &self,
-            _: steve_channel_api::ProfileLookupReq,
-        ) -> Result<steve_channel_api::ProfileLookupRes, ChannelError> {
-            Err(ChannelError::invalid_field("people", "noop"))
-        }
-        async fn open_direct_space(
-            &self,
-            _: steve_channel_api::OpenDirectSpaceReq,
-        ) -> Result<steve_channel_api::SpaceMetadata, ChannelError> {
-            Err(ChannelError::invalid_field("dm", "noop"))
-        }
-        async fn directory_self_context(
-            &self,
-        ) -> Result<steve_channel_api::DirectorySelfContext, ChannelError> {
-            Err(ChannelError::invalid_field("dir", "noop"))
-        }
-        async fn directory_lookup_people(
-            &self,
-            _: steve_channel_api::DirectoryLookupReq,
-        ) -> Result<steve_channel_api::DirectoryLookupRes, ChannelError> {
-            Err(ChannelError::invalid_field("dir", "noop"))
-        }
-        async fn directory_list_departments(
-            &self,
-            _: steve_channel_api::DepartmentListReq,
-        ) -> Result<steve_channel_api::DepartmentListPage, ChannelError> {
-            Err(ChannelError::invalid_field("dir", "noop"))
-        }
-        async fn directory_list_department_members(
-            &self,
-            _: steve_channel_api::DepartmentMembersReq,
-        ) -> Result<steve_channel_api::OrgPersonPage, ChannelError> {
-            Err(ChannelError::invalid_field("dir", "noop"))
-        }
-        async fn directory_search_people(
-            &self,
-            _: steve_channel_api::DirectorySearchReq,
-        ) -> Result<steve_channel_api::OrgPersonPage, ChannelError> {
-            Err(ChannelError::invalid_field("dir", "noop"))
-        }
-        async fn get_messages(
-            &self,
-            _: steve_channel_api::GetMessagesReq,
-        ) -> Result<Vec<Option<MessageCreatedEvent>>, ChannelError> {
-            Err(ChannelError::invalid_field("get", "noop"))
-        }
-        async fn list_history(
-            &self,
-            _: steve_channel_api::HistoryReq,
-        ) -> Result<steve_channel_api::HistoryPage, ChannelError> {
-            Err(ChannelError::invalid_field("history", "noop"))
-        }
-        async fn list_thread_messages(
-            &self,
-            _: steve_channel_api::ThreadHistoryReq,
-        ) -> Result<steve_channel_api::HistoryPage, ChannelError> {
-            Err(ChannelError::invalid_field("thread", "noop"))
-        }
-        async fn expand_forward(
-            &self,
-            _: steve_channel_api::ExpandForwardReq,
-        ) -> Result<steve_channel_api::ForwardedBundle, ChannelError> {
-            Err(ChannelError::invalid_field("forward", "noop"))
-        }
-        async fn search_messages(
-            &self,
-            _: steve_channel_api::SearchReq,
-        ) -> Result<steve_channel_api::HistoryPage, ChannelError> {
-            Err(ChannelError::invalid_field("search", "noop"))
-        }
-        async fn send_message(
-            &self,
-            _: steve_channel_api::SendMessageReq,
-        ) -> Result<steve_channel_api::MessageReceipt, ChannelError> {
-            Err(ChannelError::invalid_field("send", "noop"))
-        }
-        async fn edit_message(
-            &self,
-            _: steve_channel_api::EditMessageReq,
-        ) -> Result<steve_channel_api::EditReceipt, ChannelError> {
-            Err(ChannelError::invalid_field("edit", "noop"))
-        }
-        async fn delete_message(
-            &self,
-            _: steve_channel_api::DeleteMessageReq,
-        ) -> Result<(), ChannelError> {
-            Err(ChannelError::invalid_field("delete", "noop"))
-        }
-        async fn mutate_reaction(
-            &self,
-            _: steve_channel_api::ReactionReq,
-        ) -> Result<Option<steve_channel_api::ReactionReceipt>, ChannelError> {
-            Err(ChannelError::invalid_field("reaction", "noop"))
-        }
-        async fn mark_read(&self, _: steve_channel_api::MarkReadReq) -> Result<(), ChannelError> {
-            Err(ChannelError::invalid_field("read", "noop"))
-        }
-        async fn send_typing(&self, _: steve_channel_api::TypingReq) -> Result<(), ChannelError> {
-            Err(ChannelError::invalid_field("typing", "noop"))
-        }
-        async fn ack_interaction(
-            &self,
-            _: &steve_channel_api::InteractionId,
-            _: steve_channel_api::InteractionAck,
-        ) -> Result<(), ChannelError> {
-            Err(ChannelError::invalid_field("ack", "noop"))
-        }
-        async fn download_media(
-            &self,
-            _: steve_channel_api::MediaDownloadReq,
-        ) -> Result<steve_channel_api::MediaPayload, ChannelError> {
-            Err(ChannelError::invalid_field("dl", "noop"))
-        }
-        async fn upload_media(
-            &self,
-            _: steve_channel_api::MediaUploadReq,
-        ) -> Result<steve_channel_api::MediaUploadRes, ChannelError> {
-            Err(ChannelError::invalid_field("ul", "noop"))
-        }
-    }
-
-    fn make_content_updated_envelope(
-        id: &str,
-        space_id: &str,
-        text: &str,
-        ts: TimestampMs,
-    ) -> InboundEnvelope {
-        InboundEnvelope {
-            event_id: EventId::from(id),
+    #[test]
+    fn content_updated_passes_through_wire_and_scopes_oversized_stream_gap() {
+        let ts = TimestampMs::new(1_796_455_745_121);
+        let small = InboundEnvelope {
+            event_id: EventId::from("ev_cu_direct"),
             cursor: Some(SyncCursor::from("cur_cu_1")),
             occurred_at: ts,
             time_precision_ms: 1,
             received_at: ts,
             payload: InboundEvent::MessageContentUpdated(
                 steve_channel_api::MessageContentUpdatedEvent {
-                    target: MessageLocator::from_source(space_id, "m_1"),
+                    target: MessageLocator::from_source(RemoteSpaceId::from("sp_s8"), "m_1"),
                     updated_at: ts,
-                    revision: Some(4),
+                    revision: Some(2),
                     actor: Some(PrincipalRef::human("u_card_bot", "Card Bot")),
                     actor_origin: ActorOrigin::Peer,
-                    new_content: MessageContent::plain(text),
+                    new_content: MessageContent::plain("Card snapshot"),
                 },
             ),
-        }
-    }
-
-    #[tokio::test]
-    async fn new_plugin_to_old_hub_downgrades_content_updated_to_message_edited() {
-        let (driver, tx) = ScriptedSubscribeDriver::new();
-        let (client, server) = tokio::io::duplex(32 * 1024);
-        let srv = tokio::spawn(serve_ndjson_connection(
-            server,
-            Arc::new(driver),
-            MAX_FRAME_BYTES_CEILING,
-            Duration::from_secs(5),
-        ));
-
-        let (read_half, mut write_half) = tokio::io::split(client);
-        let mut reader = BufReader::new(read_half);
-        let ts = TimestampMs::now_utc();
-
-        // Simulate an older Hub whose `hello` omits `hub_features`.
-        let legacy_hello = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "hello",
-            "params": {
-                "protocol_version": steve_channel_api::CHANNEL_PROTOCOL_VERSION,
-                "hub_version": "0.24.0",
-                "time_ms": ts,
-            }
-        })
-        .to_string();
-        write_half
-            .write_all(format!("{legacy_hello}\n").as_bytes())
-            .await
-            .unwrap();
-        write_half.flush().await.unwrap();
-
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            codec::parse_incoming_frame(&line, MAX_FRAME_BYTES_CEILING).unwrap(),
-            IncomingFrame::Response {
-                id: 1,
-                result: Ok(_)
-            }
-        ));
-
-        let sub = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": METHOD_CHANGES_SUBSCRIBE,
-            "params": { "from": { "kind": "now" } }
-        })
-        .to_string();
-        write_half
-            .write_all(format!("{sub}\n").as_bytes())
-            .await
-            .unwrap();
-        write_half.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            codec::parse_incoming_frame(&line, MAX_FRAME_BYTES_CEILING).unwrap(),
-            IncomingFrame::Response {
-                id: 2,
-                result: Ok(_)
-            }
-        ));
-
-        let updated_ts = TimestampMs::new(ts.as_i64() - 120);
-        let env = make_content_updated_envelope("ev_cu_legacy", "sp_1", "Card chunk", updated_ts);
-        tx.send(InboundBatch {
-            subscription: SubscriptionId::from("sub_test"),
-            seq: 1,
-            cursor: SyncCursor::from("cur_cu_1"),
-            events: vec![env],
-        })
-        .await
-        .unwrap();
-
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let raw_val: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(
-            raw_val["params"]["events"][0]["payload"]["type"].as_str(),
-            Some("message_edited"),
-            "old Hub lacking hub_features MUST receive downgraded message_edited frame: {line}"
-        );
-        let IncomingFrame::Notification {
-            method,
-            params: Some(raw_params),
-        } = codec::parse_incoming_frame(&line, MAX_FRAME_BYTES_CEILING).unwrap()
-        else {
-            panic!("expected changes.batch notification: {line}");
         };
-        assert_eq!(method, METHOD_CHANGES_BATCH);
-        let batch: InboundBatch = serde_json::from_str(raw_params.get()).unwrap();
-        assert_eq!(batch.events[0].event_id.as_str(), "ev_cu_legacy");
-        assert_eq!(batch.events[0].occurred_at, updated_ts);
-        let InboundEvent::MessageEdited(ed) = &batch.events[0].payload else {
-            panic!("expected MessageEdited payload");
-        };
-        assert_eq!(ed.edited_at, updated_ts);
-        assert_eq!(ed.revision, Some(4));
-        assert_eq!(
-            ed.editor.as_ref().map(|p| p.id.as_str()),
-            Some("u_card_bot")
-        );
-        assert_eq!(ed.new_content.plain_fallback, "Card chunk");
-
-        drop(tx);
-        drop(write_half);
-        drop(reader);
-        let _ = srv.await;
-    }
-
-    #[tokio::test]
-    async fn new_plugin_future_and_old_plugin_hub_feature_interop() {
-        let now = TimestampMs::now_utc();
-
-        // 1. New plugin + New Hub (`WireChannelDriver`) preserves `MessageContentUpdated`.
-        let (driver_new, tx_new) = ScriptedSubscribeDriver::new();
-        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
-        let srv_new = tokio::spawn(serve_ndjson_connection(
-            server_io,
-            Arc::new(driver_new),
-            MAX_FRAME_BYTES_CEILING,
-            Duration::from_secs(5),
-        ));
-        let wire = WireChannelDriver::connect_ndjson_stream(
-            client_io,
-            MediaChannel::Disabled,
-            WireTiming::default(),
-        )
-        .await
-        .expect("connect_ndjson_stream");
-        let (_, mut rx) = wire
-            .subscribe(SubscribeReq {
-                from: steve_channel_api::SubscribeFrom::Now,
-            })
-            .await
-            .expect("subscribe");
-        let env = make_content_updated_envelope("ev_cu_new", "sp_1", "Live card v2", now);
-        tx_new
-            .send(InboundBatch {
-                subscription: SubscriptionId::from("sub_test"),
+        let frames = encode_changes_batch_frames(
+            InboundBatch {
+                subscription: SubscriptionId::from("sub_s8"),
                 seq: 1,
                 cursor: SyncCursor::from("cur_cu_1"),
-                events: vec![env],
-            })
-            .await
-            .unwrap();
-        let batch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            &batch.events[0].payload,
-            InboundEvent::MessageContentUpdated(cu)
-                if cu.new_content.plain_fallback == "Live card v2" && cu.updated_at == now
-        ));
-        wire.close();
-        drop(wire);
-        drop(tx_new);
-        let _ = srv_new.await;
-
-        // 2. Future Hub advertising an unknown feature alongside `message_content_updated`.
-        let (driver_future, tx_future) = ScriptedSubscribeDriver::new();
-        let (client_f, server_f) = tokio::io::duplex(32 * 1024);
-        let srv_f = tokio::spawn(serve_ndjson_connection(
-            server_f,
-            Arc::new(driver_future),
+                events: vec![small],
+            },
             MAX_FRAME_BYTES_CEILING,
-            Duration::from_secs(5),
-        ));
-        let (read_f, mut write_f) = tokio::io::split(client_f);
-        let mut reader_f = BufReader::new(read_f);
-        let future_hello = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "hello",
-            "params": {
-                "protocol_version": steve_channel_api::CHANNEL_PROTOCOL_VERSION,
-                "hub_version": "0.99.0",
-                "time_ms": now,
-                "hub_features": ["future_v2_feature", "message_content_updated"]
-            }
-        })
-        .to_string();
-        write_f
-            .write_all(format!("{future_hello}\n").as_bytes())
-            .await
-            .unwrap();
-        write_f.flush().await.unwrap();
-        let mut line = String::new();
-        reader_f.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            codec::parse_incoming_frame(&line, MAX_FRAME_BYTES_CEILING).unwrap(),
-            IncomingFrame::Response {
-                id: 1,
-                result: Ok(_)
-            }
-        ));
-        let sub_f = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": METHOD_CHANGES_SUBSCRIBE,
-            "params": { "from": { "kind": "now" } }
-        })
-        .to_string();
-        write_f
-            .write_all(format!("{sub_f}\n").as_bytes())
-            .await
-            .unwrap();
-        write_f.flush().await.unwrap();
-        line.clear();
-        reader_f.read_line(&mut line).await.unwrap();
-        tx_future
-            .send(InboundBatch {
-                subscription: SubscriptionId::from("sub_test"),
-                seq: 1,
-                cursor: SyncCursor::from("cur_cu_1"),
-                events: vec![make_content_updated_envelope(
-                    "ev_cu_future",
-                    "sp_1",
-                    "Future ok",
-                    now,
-                )],
-            })
-            .await
-            .unwrap();
-        line.clear();
-        reader_f.read_line(&mut line).await.unwrap();
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        );
+        assert_eq!(frames.len(), 1);
+        let ServerOut::Text(raw) = &frames[0] else {
+            panic!("expected single text frame");
+        };
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
         assert_eq!(
             v["params"]["events"][0]["payload"]["type"].as_str(),
             Some("message_content_updated")
         );
-        drop(tx_future);
-        drop(write_f);
-        drop(reader_f);
-        let _ = srv_f.await;
+        assert_eq!(
+            v["params"]["events"][0]["payload"]["data"]["updated_at"].as_i64(),
+            Some(ts.as_i64())
+        );
 
-        // 3. Old plugin (4-field HelloParams without `hub_features`) -> New Hub (`WireChannelDriver`).
-        #[derive(serde::Deserialize)]
-        #[allow(dead_code)]
-        struct LegacyHelloParams {
-            protocol_version: u32,
-            hub_version: String,
-            time_ms: TimestampMs,
-            #[serde(default)]
-            enabled_capabilities: Vec<steve_channel_api::CapabilityKey>,
-        }
-        let (driver_ref, _tx_unused) = ScriptedSubscribeDriver::new();
-        let hello_res = driver_ref.hello;
-        let (hub_io, old_plugin_io) = tokio::io::duplex(32 * 1024);
-        let old_plugin = tokio::spawn(async move {
-            let (r, mut w) = tokio::io::split(old_plugin_io);
-            let mut r = BufReader::new(r);
-            let mut buf = String::new();
-
-            r.read_line(&mut buf).await.unwrap();
-            let IncomingFrame::Request { id, method, params } =
-                codec::parse_incoming_frame(&buf, MAX_FRAME_BYTES_CEILING).unwrap()
-            else {
-                panic!("expected hello");
-            };
-            assert_eq!(method, METHOD_HELLO);
-            let parsed: LegacyHelloParams = serde_json::from_str(params.unwrap().get())
-                .expect("old plugin ignores hub_features");
-            assert_eq!(
-                parsed.protocol_version,
-                steve_channel_api::CHANNEL_PROTOCOL_VERSION
-            );
-            let ok_hello =
-                codec::encode_ok_response(id, &hello_res, MAX_FRAME_BYTES_CEILING).unwrap();
-            w.write_all(format!("{ok_hello}\n").as_bytes())
-                .await
-                .unwrap();
-            w.flush().await.unwrap();
-
-            buf.clear();
-            r.read_line(&mut buf).await.unwrap();
-            let IncomingFrame::Request {
-                id: sub_id,
-                method: sub_m,
-                ..
-            } = codec::parse_incoming_frame(&buf, MAX_FRAME_BYTES_CEILING).unwrap()
-            else {
-                panic!("expected subscribe");
-            };
-            assert_eq!(sub_m, METHOD_CHANGES_SUBSCRIBE);
-            let sub_ok = codec::encode_ok_response(
-                sub_id,
-                &steve_channel_api::SubscribeRes {
-                    subscription: SubscriptionId::from("sub_old"),
-                    watermark_ms: now,
-                    resumed: false,
-                    next_seq: 1,
+        let oversized = InboundEnvelope {
+            event_id: EventId::from("ev_cu_big"),
+            cursor: Some(SyncCursor::from("cur_cu_2")),
+            occurred_at: ts,
+            time_precision_ms: 1,
+            received_at: ts,
+            payload: InboundEvent::MessageContentUpdated(
+                steve_channel_api::MessageContentUpdatedEvent {
+                    target: MessageLocator::from_source(RemoteSpaceId::from("sp_s8"), "m_2"),
+                    updated_at: ts,
+                    revision: None,
+                    actor: None,
+                    actor_origin: ActorOrigin::Peer,
+                    new_content: MessageContent::plain("x".repeat(4096)),
                 },
-                MAX_FRAME_BYTES_CEILING,
-            )
-            .unwrap();
-            w.write_all(format!("{sub_ok}\n").as_bytes()).await.unwrap();
-
-            let edited_batch = InboundBatch {
-                subscription: SubscriptionId::from("sub_old"),
-                seq: 1,
-                cursor: SyncCursor::from("cur_old_1"),
-                events: vec![InboundEnvelope {
-                    event_id: EventId::from("ev_old_edit"),
-                    cursor: Some(SyncCursor::from("cur_old_1")),
-                    occurred_at: now,
-                    time_precision_ms: 1,
-                    received_at: now,
-                    payload: InboundEvent::MessageEdited(steve_channel_api::MessageEditedEvent {
-                        target: MessageLocator::from_source("sp_1", "m_old"),
-                        edited_at: now,
-                        revision: None,
-                        editor: None,
-                        actor_origin: ActorOrigin::Peer,
-                        new_content: MessageContent::plain("From old plugin"),
-                    }),
-                }],
-            };
-            let note = codec::encode_notification(
-                METHOD_CHANGES_BATCH,
-                &edited_batch,
-                MAX_FRAME_BYTES_CEILING,
-            )
-            .unwrap();
-            w.write_all(format!("{note}\n").as_bytes()).await.unwrap();
-            w.flush().await.unwrap();
-        });
-        let wire_old = WireChannelDriver::connect_ndjson_stream(
-            hub_io,
-            MediaChannel::Disabled,
-            WireTiming::default(),
-        )
-        .await
-        .expect("new Hub connects to old plugin");
-        let (_, mut rx_old) = wire_old
-            .subscribe(SubscribeReq {
-                from: steve_channel_api::SubscribeFrom::Now,
-            })
-            .await
-            .unwrap();
-        let batch_old = tokio::time::timeout(Duration::from_secs(3), rx_old.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            &batch_old.events[0].payload,
-            InboundEvent::MessageEdited(e) if e.new_content.plain_fallback == "From old plugin"
-        ));
-        wire_old.close();
-        drop(wire_old);
-        let _ = old_plugin.await;
-
-        // 4. Oversized single MessageContentUpdated scopes StreamGap via envelope_space_id.
-        let big = InboundBatch {
-            subscription: SubscriptionId::from("sub_big"),
-            seq: 8,
-            cursor: SyncCursor::from("cur_big"),
-            events: vec![make_content_updated_envelope(
-                "ev_big_cu",
-                "sp_over",
-                &"z".repeat(2_000),
-                now,
-            )],
+            ),
         };
-        let gap_frames = encode_changes_batch_frames(big, 1_200, true);
-        let ServerOut::Text(gap_txt) = &gap_frames[0] else {
+        let gap_frames = encode_changes_batch_frames(
+            InboundBatch {
+                subscription: SubscriptionId::from("sub_s8"),
+                seq: 2,
+                cursor: SyncCursor::from("cur_cu_2"),
+                events: vec![oversized],
+            },
+            1024,
+        );
+        assert_eq!(gap_frames.len(), 1);
+        let ServerOut::Text(gap_raw) = &gap_frames[0] else {
             panic!("expected gap frame");
         };
-        let IncomingFrame::Notification {
-            params: Some(raw_p),
-            ..
-        } = codec::parse_incoming_frame(gap_txt, 1_200).unwrap()
-        else {
-            panic!("expected notification");
-        };
-        let parsed_gap: InboundBatch = serde_json::from_str(raw_p.get()).unwrap();
-        assert!(matches!(
-            &parsed_gap.events[0].payload,
-            InboundEvent::StreamGap(StreamGapEvent {
-                reason: StreamGapReason::BufferOverflow,
-                affected_spaces: GapScope::List { spaces },
-                ..
-            }) if spaces == &vec![RemoteSpaceId::from("sp_over")]
-        ));
+        let gv: serde_json::Value = serde_json::from_str(gap_raw).unwrap();
+        assert_eq!(
+            gv["params"]["events"][0]["payload"]["type"].as_str(),
+            Some("stream_gap")
+        );
+        assert_eq!(
+            gv["params"]["events"][0]["payload"]["data"]["affected_spaces"],
+            serde_json::json!({ "kind": "list", "spaces": ["sp_s8"] })
+        );
     }
 }

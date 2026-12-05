@@ -181,17 +181,10 @@
 //!   "params": {
 //!     "protocol_version": 2,
 //!     "hub_version": "0.22.0",
-//!     "time_ms": 1796140800000,
-//!     "enabled_capabilities": [],
-//!     "hub_features": ["message_content_updated"]
+//!     "time_ms": 1796140800000
 //!   }
 //! }
 //! ```
-//!
-//! Optional `hub_features` lists inbound event/protocol extensions supported by this Hub
-//! (default empty; unknown feature strings MUST be ignored). Plugins MAY downgrade unadvertised
-//! `channel.v2` extensions such as `message_content_updated` onto older `message_edited` payloads
-//! so older Hubs never reject batches with unknown event variants.
 //!
 //! Response (`Plugin -> Hub`, `ChannelHello`):
 //!
@@ -517,7 +510,8 @@
 //!      `revision?`, `editor?`, `actor_origin`, `new_content: MessageContent`).
 //!    - `message_content_updated`: non-edit content refresh such as interactive card updates or
 //!      streaming snapshots (`target: MessageLocator`, `updated_at`, `revision?`, `actor?`,
-//!      `actor_origin`, `new_content: MessageContent`); MUST NOT overwrite `edited_at`.
+//!      `actor_origin`, `new_content: MessageContent`); MUST NOT overwrite `edited_at`. Plugins
+//!      emitting this event enforce Hub compatibility via `plugin.json` `min_hub`.
 //!    - `message_deleted`: `target: MessageLocator`, `deleted_at`, `actor?`, `actor_origin`,
 //!      `reason` (`recalled_by_sender` | `removed_by_moderator` | `expired` | `unknown`).
 //!    - `reaction_changed`: `target: MessageLocator`, `actor`, `actor_origin`, `emoji: EmojiRef`,

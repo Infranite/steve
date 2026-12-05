@@ -51,9 +51,9 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::codec::{
-    self, EmptyParams, EmptyRes, GetMessagesRes, HUB_SUPPORTED_FEATURES, HelloParams,
-    IncomingFrame, InteractionAckParams, METHOD_CAPABILITIES_CONFIGURE, METHOD_CHANGES_ACK,
-    METHOD_CHANGES_BATCH, METHOD_CHANGES_SUBSCRIBE, METHOD_DIRECTORY_DEPARTMENT_MEMBERS,
+    self, EmptyParams, EmptyRes, GetMessagesRes, HelloParams, IncomingFrame, InteractionAckParams,
+    METHOD_CAPABILITIES_CONFIGURE, METHOD_CHANGES_ACK, METHOD_CHANGES_BATCH,
+    METHOD_CHANGES_SUBSCRIBE, METHOD_DIRECTORY_DEPARTMENT_MEMBERS,
     METHOD_DIRECTORY_DEPARTMENTS_LIST, METHOD_DIRECTORY_PEOPLE_LOOKUP,
     METHOD_DIRECTORY_PEOPLE_SEARCH, METHOD_DIRECTORY_SELF_CONTEXT, METHOD_HEALTH_GET, METHOD_HELLO,
     METHOD_INTERACTIONS_ACK, METHOD_MESSAGES_DELETE, METHOD_MESSAGES_EDIT,
@@ -506,7 +506,6 @@ impl WireChannelDriver {
             hub_version: HUB_WIRE_VERSION.to_owned(),
             time_ms: TimestampMs::now_utc(),
             enabled_capabilities,
-            hub_features: HUB_SUPPORTED_FEATURES.to_vec(),
         };
         let hello: ChannelHello = send_rpc_raw(
             &meters,

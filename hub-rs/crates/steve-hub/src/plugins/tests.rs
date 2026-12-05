@@ -6471,3 +6471,192 @@ s.close()
         "conns.test must dial the Unix socket using persisted config+credential (before={dials_before_test}, after={dials_after_test})"
     );
 }
+
+fn openlark_library_with_versions(
+    root: &Path,
+    name: &str,
+    versions: &[(&str, Option<&str>)],
+) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    let mut ver_entries = Vec::new();
+    for (ver, min_hub) in versions {
+        let archive = format!("dist/openlark-{ver}.tar.gz");
+        let sha = install::tests::archive(
+            &dir.join(&archive),
+            &[
+                ("bin/steve-plugin-openlark", 0o755, b"#!/bin/sh\ncat\n"),
+                ("VERSION", 0o644, ver.as_bytes()),
+            ],
+        );
+        let size_bytes = std::fs::metadata(dir.join(&archive)).unwrap().len();
+        let mut artifacts = serde_json::Map::new();
+        artifacts.insert(
+            env!("STEVE_BUILD_TARGET").into(),
+            json!({"url": archive, "sha256": sha, "size_bytes": size_bytes}),
+        );
+        let mut entry = json!({
+            "version": ver,
+            "released_at": 1796140800000u64,
+            "protocol": index::PROVIDER_PROTOCOL,
+            "entry": "bin/steve-plugin-openlark",
+            "changelog": {"en": format!("Release {ver}")},
+            "artifacts": artifacts,
+        });
+        if let Some(mh) = min_hub {
+            entry["min_hub"] = json!(mh);
+        }
+        ver_entries.push(entry);
+    }
+    let latest = versions.first().map(|(v, _)| *v).unwrap_or("0.0.0");
+    let store_idx = json!({
+        "store": index::STORE_FORMAT,
+        "name": {"en": "Test openlark store"},
+        "updated_at": 1796140800000u64,
+        "plugins": [{
+            "id": "openlark",
+            "kind": index::KIND_PROVIDER,
+            "platform": "feishu",
+            "platform_name": {"en": "Feishu / Lark"},
+            "identities": ["self"],
+            "name": "Feishu",
+            "summary": "Test openlark",
+            "capabilities": [{"id": "im.receive", "risk": "read"}],
+            "latest": latest,
+            "versions": ver_entries,
+        }],
+    });
+    std::fs::write(
+        dir.join(index::INDEX_FILE),
+        serde_json::to_vec(&store_idx).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn install_refuses_plugin_whose_min_hub_exceeds_running_hub_version() {
+    let caller = who();
+
+    // 1. Old Hub (0.24.1) refuses openlark 0.4.0 requiring min_hub 0.25.0.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir =
+            openlark_library_with_versions(home.path(), "library", &[("0.4.0", Some("0.25.0"))]);
+        let store = test_store(home.path());
+        let vault = test_vault(home.path(), &store);
+        let p = Plugins::new_with_hub_version(
+            &home.path().join("steve"),
+            Some("off".into()),
+            store,
+            vault,
+            Some(semver::Version::new(0, 24, 1)),
+        )
+        .unwrap();
+        p.add_store(&caller, &format!("{}/", dir.display()), None)
+            .await
+            .unwrap();
+
+        let listed = p.list(&caller, false).unwrap();
+        let pl = &listed["stores"][0]["plugins"][0];
+        assert_eq!(pl["unsupported"], json!("min_hub"));
+        assert_eq!(pl["versions"][0]["min_hub"], json!("0.25.0"));
+        assert_eq!(pl["versions"][0]["compatible"], json!(false));
+        assert_eq!(pl["versions"][0]["unsupported"], json!("min_hub"));
+
+        let auto_err = p
+            .install(&caller, "library", "openlark", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&auto_err, Refused::Rule(400, msg) if msg == &steve_i18n::t!("hub.plugins.needs_newer")),
+            "expected needs_newer refusal on 0.24.1 Hub, got {auto_err:?}"
+        );
+        let pinned_err = p
+            .install(&caller, "library", "openlark", Some("0.4.0"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&pinned_err, Refused::Rule(400, msg) if msg == &steve_i18n::t!("hub.plugins.needs_newer")),
+            "expected needs_newer refusal for explicit 0.4.0 install on 0.24.1 Hub, got {pinned_err:?}"
+        );
+        assert!(
+            !home
+                .path()
+                .join("steve/plugins/installed/library/openlark")
+                .exists()
+        );
+        assert!(!p.lock_file().exists());
+    }
+
+    // 2. Old Hub (0.24.1) with both 0.4.0 (min_hub 0.25.0) and 0.3.2 (no min_hub) refuses
+    //    explicit 0.4.0 and auto-selects compatible 0.3.2.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir = openlark_library_with_versions(
+            home.path(),
+            "library",
+            &[("0.4.0", Some("0.25.0")), ("0.3.2", None)],
+        );
+        let store = test_store(home.path());
+        let vault = test_vault(home.path(), &store);
+        let p = Plugins::new_with_hub_version(
+            &home.path().join("steve"),
+            Some("off".into()),
+            store,
+            vault,
+            Some(semver::Version::new(0, 24, 1)),
+        )
+        .unwrap();
+        p.add_store(&caller, &format!("{}/", dir.display()), None)
+            .await
+            .unwrap();
+
+        let pinned_err = p
+            .install(&caller, "library", "openlark", Some("0.4.0"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(pinned_err, Refused::Rule(400, _)),
+            "{pinned_err:?}"
+        );
+
+        let done = p
+            .install(&caller, "library", "openlark", None)
+            .await
+            .unwrap();
+        assert_eq!(done.current.version.version, "0.3.2");
+    }
+
+    // 3. New Hub (0.25.0) accepts and installs 0.4.0 (min_hub 0.25.0).
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir =
+            openlark_library_with_versions(home.path(), "library", &[("0.4.0", Some("0.25.0"))]);
+        let store = test_store(home.path());
+        let vault = test_vault(home.path(), &store);
+        let p = Plugins::new_with_hub_version(
+            &home.path().join("steve"),
+            Some("off".into()),
+            store,
+            vault,
+            Some(semver::Version::new(0, 25, 0)),
+        )
+        .unwrap();
+        p.add_store(&caller, &format!("{}/", dir.display()), None)
+            .await
+            .unwrap();
+
+        let listed = p.list(&caller, false).unwrap();
+        let pl = &listed["stores"][0]["plugins"][0];
+        assert!(pl["unsupported"].is_null());
+        assert_eq!(pl["versions"][0]["compatible"], json!(true));
+        assert!(pl["versions"][0]["unsupported"].is_null());
+
+        let done = p
+            .install(&caller, "library", "openlark", None)
+            .await
+            .unwrap();
+        assert_eq!(done.current.version.version, "0.4.0");
+    }
+}

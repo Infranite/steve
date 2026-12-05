@@ -248,21 +248,6 @@ pub struct MessageContentUpdatedEvent {
     pub new_content: MessageContent,
 }
 
-impl MessageContentUpdatedEvent {
-    /// Converts a non-edit content refresh into a legacy [`MessageEditedEvent`] for Hubs that
-    /// have not negotiated [`MessageContentUpdatedEvent`] support.
-    pub fn into_message_edited(self) -> MessageEditedEvent {
-        MessageEditedEvent {
-            target: self.target,
-            edited_at: self.updated_at,
-            revision: self.revision,
-            editor: self.actor,
-            actor_origin: self.actor_origin,
-            new_content: self.new_content,
-        }
-    }
-}
-
 /// An existing message was recalled or deleted.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
