@@ -2278,3 +2278,210 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
     );
     assert!(!hub.store.bots().in_workspace(unowned_id, ws_no_owner_id).unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_settings_and_drafts_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_models_a1";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_models_a1",
+        "MemberModelsA1",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let admin_member_token = "tok_admin_member_models_a1";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_admin_member_models_a1",
+        "sub_admin_member_models_a1",
+        "AdminMemberModelsA1",
+        "owner",
+        "default",
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    let ws_owner_token = "tok_ws_owner_models_a1";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_models_a1",
+        "sub_ws_owner_models_a1",
+        "WsOwnerModelsA1",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let patch_models_en = |cookie: &str, body: Value| {
+        let app = hub.app.clone();
+        let cookie = cookie.to_string();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/settings/models")
+                        .header("host", "127.0.0.1:18701")
+                        .header("cookie", format!("{cookie}; steve_ws=default"))
+                        .header("origin", "http://127.0.0.1:18701")
+                        .header("accept-language", "en")
+                        .header("x-steve-ws", "default")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let s = resp.status().as_u16();
+            let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            (s, v)
+        }
+    };
+
+    // 1. Plain member and instance-admin-who-is-ws-member are refused on PATCH /api/settings/models
+    //    (including invalid payloads refused with 403 before 400 validation).
+    for payload in [
+        json!({ "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } } }),
+        json!({ "agents": { "codex": "gpt-6-sol" } }),
+        json!({ "purposes": { "nope": null } }),
+    ] {
+        for (label, cookie) in [
+            ("member", &member_cookie),
+            ("admin_member", &admin_member_cookie),
+        ] {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "PATCH",
+                    "/api/settings/models",
+                    Some(payload.clone()),
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改模型设置")),
+                "{label} PATCH /api/settings/models must return 403 for {payload}: {body}"
+            );
+        }
+    }
+    let (s_en, en_body) = patch_models_en(&member_cookie, json!({ "agents": { "codex": "gpt-6-sol" } })).await;
+    assert_eq!(
+        (s_en, en_body["error"].as_str()),
+        (403, Some("Only this workspace's owner can change model settings")),
+        "expected en 403: {en_body}"
+    );
+
+    // 2. Workspace owner (even with users.role = member) succeeds on PATCH /api/settings/models.
+    let (s, ok_view) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings/models",
+            Some(json!({ "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } }, "agents": { "codex": "gpt-6-sol" } })),
+        )
+        .await;
+    assert_eq!(s, 200, "workspace owner PATCH /api/settings/models: {ok_view}");
+    assert_eq!(ok_view["purposes"][0]["effective"]["harness"], "codex");
+
+    // 3. Seeded `core.models.patch` draft apply & undo require workspace owner over HTTP.
+    let draft_id = hub
+        .store
+        .write::<_, steve_store::StoreError>(|w| {
+            Ok(ChangeSets(w)
+                .create(
+                    "default",
+                    &NewChangeset {
+                        target_type: "models".into(),
+                        target_id: None,
+                        target_revision: None,
+                        title: "设置 · 模型".into(),
+                        href: "#/settings/models".into(),
+                        changes: vec![],
+                        ops: vec![json!({
+                            "op": "core.models.patch",
+                            "patch": {
+                                "models.route": { "harness": "claude-code", "models": ["claude-sonnet-5-5"], "effort": "high" },
+                            },
+                        })],
+                        origin: "steve".into(),
+                        request: "test".into(),
+                        basis: "test".into(),
+                        created_by: "usr_ws_owner_models_a1".into(),
+                    },
+                )?
+                .id)
+        })
+        .unwrap();
+
+    for cookie in [&member_cookie, &admin_member_cookie] {
+        let (s, body) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/apply"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有工作空间主人可以修改模型设置")),
+            "non-ws-owner apply models draft must return 403: {body}"
+        );
+    }
+
+    let (s, applied) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{draft_id}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "ws owner apply models draft: {applied}");
+
+    for cookie in [&member_cookie, &admin_member_cookie] {
+        let (s, body) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有工作空间主人可以修改模型设置")),
+            "non-ws-owner undo models draft must return 403: {body}"
+        );
+    }
+
+    let (s, undone) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{draft_id}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "ws owner undo models draft: {undone}");
+}

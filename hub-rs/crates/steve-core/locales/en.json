@@ -226,6 +226,7 @@
   "core.models.note.adapter_default": "the harness's own default model",
   "core.models.note.bot_default": "The bot names no model, so the judgment default is used",
   "core.models.note.harness_missing": "Steve's harness \"%{harness}\" has no adapter available now: judgments fail until it is installed or another harness is chosen",
+  "core.models.owner_only": "Only this workspace's owner can change model settings",
   "core.models.selection.changed": "Steve’s model was changed elsewhere. Reload the choices and try again.",
   "core.models.selection.forbidden": "Steve does not belong to this workspace.",
   "core.models.selection.invalid": "Choose an installed harness that supports Steve’s read-only judgments and a valid model ID.",

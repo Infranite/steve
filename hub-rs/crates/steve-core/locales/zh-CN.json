@@ -226,6 +226,7 @@
   "core.models.note.adapter_default": "该 harness 自己的默认模型",
   "core.models.note.bot_default": "Bot 没选模型，判断用的默认",
   "core.models.note.harness_missing": "Steve 的 harness「%{harness}」现在没有可用的适配器：判断会失败，直到它装好或换一个 harness",
+  "core.models.owner_only": "只有工作空间主人可以修改模型设置",
   "core.models.selection.changed": "Steve 的模型已在别处修改，请重新加载后再选择。",
   "core.models.selection.forbidden": "Steve 不在此工作区中。",
   "core.models.selection.invalid": "请选择已安装、支持 Steve 只读判断的 harness 和有效的模型 ID。",

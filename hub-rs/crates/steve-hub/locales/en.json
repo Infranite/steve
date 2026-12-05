@@ -198,6 +198,7 @@
   "hub.models.family_other": "Other",
   "hub.models.invalid_selection": "Invalid model selection.",
   "hub.models.no_harness": "No such harness: %{harness}",
+  "hub.models.owner_only": "Only this workspace's owner can change model settings",
   "hub.models.recent_unlisted": "Used recently, not in the list",
   "hub.models.source_adapter": "as the adapter reports them",
   "hub.models.source_builtin": "built-in list",

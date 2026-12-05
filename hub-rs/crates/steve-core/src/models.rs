@@ -460,6 +460,15 @@ pub fn is_instance_admin(c: &mut impl steve_store::Read, actor: &str) -> steve_s
     Ok(steve_store::UserRows(c).role(actor)?.as_deref() == Some("owner"))
 }
 
+/// Fail-closed check that `actor` is an owner of workspace `ws` (`workspace_members.role = 'owner'`).
+pub fn is_workspace_owner(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    actor: &str,
+) -> steve_store::Result<bool> {
+    Ok(steve_store::Members::new(c).role(ws, actor)?.as_deref() == Some("owner"))
+}
+
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
 /// specifying a new `perm_mode`, resets an incompatible carried-over mode to the target harness's
 /// default. Returns `Err("perm_mode")` when an explicitly provided `perm_mode` is not offered.

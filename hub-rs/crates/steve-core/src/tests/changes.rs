@@ -504,7 +504,23 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
             {"label": "Codex 新会话默认模型", "from": "默认", "to": "gpt-6-sol"},
         ])
     );
-    k.core.apply(&p.id, "me", WS).unwrap();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_models_draft_owner",
+                "ModelsDraftOwner",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 1)?;
+            Ok(())
+        })
+        .unwrap();
+    k.core.apply(&p.id, "usr_ws_owner", WS).unwrap();
     let m = k.core.models();
     assert_eq!(
         m.for_purpose(WS, "route").models,
@@ -519,7 +535,7 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
         "Steve's models"
     );
     assert_eq!(m.agent_model(WS, "codex").as_deref(), Some("gpt-6-sol"));
-    k.core.undo(&p.id, "me", WS).unwrap();
+    k.core.undo(&p.id, "usr_ws_owner", WS).unwrap();
     assert_eq!(
         m.for_purpose(WS, "route").models,
         ["claude-haiku-5-5", "claude-sonnet-5-5"]
@@ -982,4 +998,146 @@ fn core_bot_patch_main_model_requires_instance_admin() {
     k.core.undo(&dev_cs, "usr_member", WS).unwrap();
     assert_eq!(status_of(&dev_cs), "undone");
     assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "claude-code");
+}
+
+#[test]
+fn models_draft_apply_and_undo_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_models_member",
+                "ModelsMember",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_admin_member",
+                WS,
+                "sub_models_admin_member",
+                "ModelsAdminMember",
+                "owner",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_admin_member", "member", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_models_ws_owner",
+                "ModelsWsOwner",
+                "member",
+                3,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 3)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let seed_models_draft = |patch: serde_json::Value| -> String {
+        k.core
+            .store()
+            .store()
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        WS,
+                        &NewChangeset {
+                            target_type: "models".into(),
+                            target_id: None,
+                            target_revision: None,
+                            title: "设置 · 模型".into(),
+                            href: "#/settings/models".into(),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.models.patch",
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "usr_ws_owner".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+    let status_of = |id: &str| -> String {
+        k.core
+            .store()
+            .store()
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let draft_id = seed_models_draft(json!({
+        "models.route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "high" },
+        "models.agent.codex": "gpt-6-sol",
+    }));
+
+    // 1. Plain member and instance-admin-who-is-ws-member are both refused on apply.
+    for actor in ["usr_member", "usr_admin_member"] {
+        let err = k.core.apply(&draft_id, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "{actor} apply models draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&draft_id), "draft");
+        assert_eq!(k.core.models().agent_model(WS, "codex"), None);
+    }
+
+    // 2. Workspace owner (even with users.role = member) applies cleanly.
+    k.core.apply(&draft_id, "usr_ws_owner", WS).unwrap();
+    assert_eq!(status_of(&draft_id), "applied");
+    assert_eq!(k.core.models().for_purpose(WS, "route").harness, "codex");
+    assert_eq!(
+        k.core.models().agent_model(WS, "codex").as_deref(),
+        Some("gpt-6-sol")
+    );
+
+    // 3. Plain member and non-ws-owner admin are refused on undo.
+    for actor in ["usr_member", "usr_admin_member"] {
+        let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "{actor} undo models draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&draft_id), "applied");
+    }
+
+    // 4. Even after workspace owner overwrites the patched keys (`still_ours` empty),
+    //    non-ws-owner undo still returns 403 and keeps status `applied`.
+    k.core
+        .models()
+        .write(
+            WS,
+            &serde_json::from_value(json!({
+                "models.route": { "harness": "claude-code", "models": ["claude-opus-5-5"], "effort": "low" },
+                "models.agent.codex": "gpt-7",
+            }))
+            .unwrap(),
+            "usr_ws_owner",
+            "settings.models",
+        )
+        .unwrap();
+    for actor in ["usr_member", "usr_admin_member"] {
+        let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "{actor} undo overwritten models draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&draft_id), "applied");
+    }
+
+    // 5. Workspace owner can undo cleanly.
+    k.core.undo(&draft_id, "usr_ws_owner", WS).unwrap();
+    assert_eq!(status_of(&draft_id), "undone");
 }

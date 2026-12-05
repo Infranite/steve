@@ -1352,6 +1352,27 @@ pub async fn models_get(State(st): State<AppState>, Extension(c): Extension<Ctx>
     ok(st.domain.models_view(&c.ws).await?)
 }
 
+async fn require_models_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError> {
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let owner = st
+        .read(move |r| {
+            r.raw_store()
+                .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if owner {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "models_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")))
+}
+
 /// `{"purposes": {"route": {"models": [...], "effort": "high"} | null}, "agents": {"codex": "id" | null}}`;
 /// answers the new view. Takes effect on the next call.
 pub async fn models_patch(
@@ -1359,9 +1380,11 @@ pub async fn models_patch(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    require_models_workspace_owner(&st, &c).await?;
     let v = body(&b)?;
     let harnesses = st.domain.harnesses(false).await?;
     let values = steve_core::models::validate(&v, &harnesses).map_err(ApiError::bad_request)?;
+    require_models_workspace_owner(&st, &c).await?;
     st.domain.models_write(&c.ws, &values, &c.me).await?;
     ok(st.domain.models_view(&c.ws).await?)
 }

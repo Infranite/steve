@@ -2421,6 +2421,25 @@ fn require_main_bot_model_admin(tx: &mut steve_store::W<'_>, actor: &str) -> Api
     )))
 }
 
+fn require_models_workspace_owner(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    if crate::models::is_workspace_owner(tx, ws, actor).map_err(core_err)? {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "models_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::forbidden(steve_i18n::t!(
+        "core.models.owner_only"
+    )))
+}
+
 struct CoreBotPatch(Core);
 impl ChangeOp for CoreBotPatch {
     fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
@@ -2775,7 +2794,8 @@ impl ChangeOp for CoreTagsApply {
 
 struct CoreModelsPatch(Core);
 impl ChangeOp for CoreModelsPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+        require_models_workspace_owner(tx, cx.ws, cx.actor)?;
         let patch = patch_map(op)?;
         let before = self.0.models().stored(cx.ws, patch);
         self.0
@@ -2788,11 +2808,12 @@ impl ChangeOp for CoreModelsPatch {
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
         _op: &Value,
         before: &Value,
     ) -> ApiResult<()> {
+        require_models_workspace_owner(tx, cx.ws, cx.actor)?;
         let (before_map, after_map) = before_after(before);
         let now = self.0.models().stored(cx.ws, after_map);
         let harnesses = self.0.models().harnesses();

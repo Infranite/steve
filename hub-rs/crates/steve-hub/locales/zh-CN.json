@@ -198,6 +198,7 @@
   "hub.models.family_other": "其他",
   "hub.models.invalid_selection": "模型选择参数不正确。",
   "hub.models.no_harness": "没有这个 harness：%{harness}",
+  "hub.models.owner_only": "只有工作空间主人可以修改模型设置",
   "hub.models.recent_unlisted": "最近用过，不在列表里",
   "hub.models.source_adapter": "适配器报告的模型",
   "hub.models.source_builtin": "内置列表",
