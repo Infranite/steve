@@ -86,13 +86,20 @@ impl MemberSettings<'_, W<'_>> {
     }
 
     /// Advance `(ws, user)`'s notification read cursor monotonically (`max(existing, at)`),
-    /// returning the effective cursor value stored after commit.
-    pub fn mark_notify_seen(&mut self, ws: &str, user: &str, at: i64, now: i64) -> Result<i64> {
+    /// returning `(seen, advanced)` where `advanced` is true only if the stored cursor increased.
+    pub fn mark_notify_seen(
+        &mut self,
+        ws: &str,
+        user: &str,
+        at: i64,
+        now: i64,
+    ) -> Result<(i64, bool)> {
         if at < 0 {
             return Err(StoreError::Rejected(format!(
                 "negative notify_seen_at: {at}"
             )));
         }
+        let prev = self.notify_seen_at(ws, user)?;
         let existing = Expr::col(("member_settings", "notify_seen_at"));
         self.0.exec(
             Query::insert()
@@ -113,7 +120,8 @@ impl MemberSettings<'_, W<'_>> {
                         .to_owned(),
                 ),
         )?;
-        self.notify_seen_at(ws, user)
+        let seen = self.notify_seen_at(ws, user)?;
+        Ok((seen, seen > prev))
     }
 
     /// Seed the initial notification read cursor when creating a workspace or joining a member.

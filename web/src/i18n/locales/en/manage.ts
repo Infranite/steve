@@ -785,6 +785,7 @@ export default {
       mem_add: "Bot memory added",
       mem_create: "Bot memory added",
       mem_delete: "Bot memory deleted",
+      member_settings_updated: "Personal settings changed",
       mm_auto_confirm: "Memory confirmed automatically",
       mm_change_undo: "Memory change undone",
       mm_flag_answer: "Memory check answered",

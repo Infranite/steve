@@ -2153,11 +2153,11 @@ impl Core {
             if !CORE_KINDS.contains(&kind) && who.is_none() {
                 continue;
             }
+            let member_caller = non_empty_actor(who).map(str::to_string);
             let caller = steve_modules::Caller {
                 ws: ws.into(),
-                me: who.unwrap_or("me").into(),
+                me: member_caller.as_deref().unwrap_or("me").into(),
             };
-            let has_caller = who.is_some();
             let cid = id.to_string();
             let ok = m
                 .blocking(move |m| {
@@ -2176,7 +2176,10 @@ impl Core {
                                 !m.is_empty()
                                     && m.keys().all(|k| AUTO_SETTINGS.contains(&k.as_str()))
                                     && (!m.keys().any(|k| ws_settings::is_member_scoped(k))
-                                        || has_caller)
+                                        || (member_caller.is_some()
+                                            && non_empty_actor(
+                                                op.get("user_id").and_then(Value::as_str),
+                                            ) == member_caller.as_deref()))
                             })
                     });
                     let auto_module = cs.ops.iter().all(|op| {
@@ -2256,7 +2259,7 @@ impl Core {
                     let mut entry =
                         json!({ "op": OP_SETTINGS_PATCH, "patch": Value::Object(patch.clone()) });
                     if patch.keys().any(|k| ws_settings::is_member_scoped(k)) {
-                        let Some(uid) = who else {
+                        let Some(uid) = non_empty_actor(who) else {
                             return Err(msg(steve_i18n::t!("core.settings.member_only_self")));
                         };
                         entry["user_id"] = json!(uid);
@@ -2611,12 +2614,20 @@ impl ChangeOp for CoreProjectPatch {
     }
 }
 
+fn non_empty_actor(who: Option<&str>) -> Option<&str> {
+    who.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn verify_member_setting_actor(
     tx: &mut steve_store::W<'_>,
     cx: &OpCx<'_>,
     owner: Option<&str>,
 ) -> ApiResult<String> {
-    let target_user = owner.unwrap_or(cx.actor);
+    let Some(target_user) = non_empty_actor(owner) else {
+        return Err(ApiError::forbidden(steve_i18n::t!(
+            "core.settings.member_only_self"
+        )));
+    };
     if cx.actor != target_user
         || !steve_store::settings::user_is_member(tx, cx.ws, target_user).map_err(core_err)?
     {
@@ -2688,6 +2699,12 @@ impl ChangeOp for CoreSettingsPatch {
         let mut out = json!({ "before": before, "after": after });
         if let Some(uid) = member_user {
             out["member_user"] = json!(uid);
+            metrics::counter!(
+                "steve_member_settings_updates_total",
+                "setting" => "away_hours",
+                "source" => "draft",
+            )
+            .increment(1);
         }
         Ok(out)
     }
@@ -2702,17 +2719,19 @@ impl ChangeOp for CoreSettingsPatch {
         let (before_map, after_map) = before_after(before);
         let db = self.0.store();
         let mut now = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
+        let op_touches_away = op
+            .get("patch")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(ws_settings::AWAY_HOURS_KEY));
         let touches_away = before_map.contains_key(ws_settings::AWAY_HOURS_KEY)
-            || after_map.contains_key(ws_settings::AWAY_HOURS_KEY);
+            || after_map.contains_key(ws_settings::AWAY_HOURS_KEY)
+            || op_touches_away;
         let member_user = if touches_away {
-            let target_user = verify_member_setting_actor(
-                tx,
-                cx,
-                before
-                    .get("member_user")
-                    .or_else(|| op.get("user_id"))
-                    .and_then(Value::as_str),
-            )?;
+            let owner = match before.get("member_user") {
+                Some(v) if !v.is_null() => v.as_str(),
+                _ => op.get("user_id").and_then(Value::as_str),
+            };
+            let target_user = verify_member_setting_actor(tx, cx, owner)?;
             let current_hours = steve_store::MemberSettings(tx)
                 .away_hours(cx.ws, &target_user)
                 .map_err(core_err)?
@@ -2731,6 +2750,7 @@ impl ChangeOp for CoreSettingsPatch {
         });
         let prefix = back.remove("item_prefix");
         let away_back = back.remove(ws_settings::AWAY_HOURS_KEY);
+        let mut wrote_away = false;
         if let Some(prev) = away_back {
             let target_user = verify_member_setting_actor(tx, cx, member_user.as_deref())?;
             let prev_hours = jstr(&prev);
@@ -2746,6 +2766,7 @@ impl ChangeOp for CoreSettingsPatch {
                     id: cx.ws.into(),
                 },
             ));
+            wrote_away = true;
         }
         if !back.is_empty() {
             db.settings_set(cx.ws, &back, cx.actor).map_err(core_err)?;
@@ -2753,6 +2774,14 @@ impl ChangeOp for CoreSettingsPatch {
         if let Some(pre) = prefix.filter(truthy) {
             db.workspace_patch(cx.ws, patch![item_prefix: jstr(&pre)])
                 .map_err(core_err)?;
+        }
+        if wrote_away {
+            metrics::counter!(
+                "steve_member_settings_updates_total",
+                "setting" => "away_hours",
+                "source" => "undo",
+            )
+            .increment(1);
         }
         Ok(())
     }

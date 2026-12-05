@@ -778,6 +778,7 @@ export default {
       mem_add: "添加 Bot 记忆",
       mem_create: "添加 Bot 记忆",
       mem_delete: "删除 Bot 记忆",
+      member_settings_updated: "修改个人设置",
       mm_auto_confirm: "自动确认记忆",
       mm_change_undo: "撤销记忆修改",
       mm_flag_answer: "回答记忆核对",

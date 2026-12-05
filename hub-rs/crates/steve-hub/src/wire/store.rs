@@ -335,22 +335,60 @@ impl StoreBackend {
             .read(|r| steve_store::MemberSettings(r).away_hours(ws, user))
             .map_err(err)
     }
-    pub fn set_member_away_hours(&self, ws: &str, user: &str, hours: &str) -> BResult<()> {
+    /// Applies per-member `away_hours` and workspace `settings` in a single database transaction,
+    /// checking workspace membership/ownership inside that write lock and emitting `Settings` once.
+    pub fn patch_settings(
+        &self,
+        ws: &str,
+        actor: &str,
+        away_hours: Option<&str>,
+        workspace_values: &Obj,
+        require_workspace_owner: Option<&str>,
+    ) -> BResult<()> {
+        if away_hours.is_none() && workspace_values.is_empty() {
+            return Ok(());
+        }
+        enum SettingsWriteError {
+            Store(s::StoreError),
+            Forbidden(String),
+        }
+        impl From<s::StoreError> for SettingsWriteError {
+            fn from(e: s::StoreError) -> Self {
+                Self::Store(e)
+            }
+        }
         self.0
-            .write(|w| {
-                steve_store::MemberSettings(w).set_away_hours(
-                    ws,
-                    user,
-                    hours,
-                    steve_store::now(),
-                )?;
-                w.audit(
-                    ws,
-                    user,
-                    "member.settings.updated",
-                    user,
-                    &serde_json::json!({ steve_types::settings::AWAY_HOURS_KEY: hours }),
-                )?;
+            .write(|w| -> Result<(), SettingsWriteError> {
+                let role = steve_store::Members::new(w).role(ws, actor)?;
+                if let Some(owner_msg) = require_workspace_owner
+                    && role.as_deref() != Some("owner")
+                {
+                    return Err(SettingsWriteError::Forbidden(owner_msg.to_string()));
+                }
+                if away_hours.is_some() && role.is_none() {
+                    return Err(SettingsWriteError::Forbidden(steve_i18n::t!(
+                        "core.settings.member_only_self"
+                    )));
+                }
+                let now = steve_store::now();
+                if let Some(hours) = away_hours {
+                    steve_store::MemberSettings(w).set_away_hours(ws, actor, hours, now)?;
+                    w.audit(
+                        ws,
+                        actor,
+                        "member.settings.updated",
+                        actor,
+                        &serde_json::json!({ steve_types::settings::AWAY_HOURS_KEY: hours }),
+                    )?;
+                }
+                if !workspace_values.is_empty() {
+                    steve_store::settings::Settings::new(w).set_in_tx(
+                        ws,
+                        workspace_values,
+                        actor,
+                        now,
+                    )?;
+                }
                 w.emit(steve_types::DomainEvent::from(
                     steve_types::ConfigEvent::Settings {
                         ws: ws.into(),
@@ -359,19 +397,50 @@ impl StoreBackend {
                 ));
                 Ok(())
             })
-            .map_err(err)
+            .map_err(|e| match e {
+                SettingsWriteError::Store(s) => err(s),
+                SettingsWriteError::Forbidden(message) => BackendError {
+                    status: 403,
+                    message,
+                },
+            })
     }
     pub fn member_notify_seen_at(&self, ws: &str, user: &str) -> BResult<i64> {
         self.0
             .read(|r| steve_store::MemberSettings(r).notify_seen_at(ws, user))
             .map_err(err)
     }
-    pub fn mark_member_notify_seen(&self, ws: &str, user: &str, at: i64) -> BResult<i64> {
+    pub fn mark_member_notify_seen(&self, ws: &str, user: &str, at: i64) -> BResult<(i64, bool)> {
+        enum NotifyWriteError {
+            Store(s::StoreError),
+            Forbidden(String),
+        }
+        impl From<s::StoreError> for NotifyWriteError {
+            fn from(e: s::StoreError) -> Self {
+                Self::Store(e)
+            }
+        }
         self.0
-            .write(|w| {
-                steve_store::MemberSettings(w).mark_notify_seen(ws, user, at, steve_store::now())
+            .write(|w| -> Result<(i64, bool), NotifyWriteError> {
+                if steve_store::Members::new(w).role(ws, user)?.is_none() {
+                    return Err(NotifyWriteError::Forbidden(steve_i18n::t!(
+                        "core.settings.member_only_self"
+                    )));
+                }
+                Ok(steve_store::MemberSettings(w).mark_notify_seen(
+                    ws,
+                    user,
+                    at,
+                    steve_store::now(),
+                )?)
             })
-            .map_err(err)
+            .map_err(|e| match e {
+                NotifyWriteError::Store(s) => err(s),
+                NotifyWriteError::Forbidden(message) => BackendError {
+                    status: 403,
+                    message,
+                },
+            })
     }
 
     pub fn projects_list(&self, ws: &str) -> BResult<Vec<Obj>> {

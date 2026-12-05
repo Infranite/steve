@@ -888,3 +888,128 @@ async fn away_hours_conversational_config_is_scoped_to_speaker_with_undo() {
         Some("2")
     );
 }
+
+#[tokio::test]
+async fn away_hours_draft_rejects_blank_speaker() {
+    let k = Kit::new();
+    k.gw.set(|p, _| panic!("deterministic setting change must not call gateway: {p}"));
+
+    for blank in ["", "   ", "\t\n"] {
+        let err = k
+            .core
+            .config_request(WS, "离开期间汇报：8 小时", Some(blank))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            steve_i18n::t!("core.settings.member_only_self")
+        );
+    }
+}
+
+#[tokio::test]
+async fn away_hours_apply_rejects_draft_without_user_id() {
+    let k = Kit::new();
+    let store = k.db().store();
+    let alice = store
+        .users()
+        .create("sub-alice", "Alice", None, "member")
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::MemberSettings(w).set_away_hours(WS, &alice, "2", steve_store::now())
+        })
+        .unwrap();
+
+    for op in [
+        json!({ "op": "core.settings.patch", "patch": { "awayH": "8" } }),
+        json!({ "op": "core.settings.patch", "user_id": "", "patch": { "awayH": "8" } }),
+        json!({ "op": "core.settings.patch", "user_id": "   ", "patch": { "awayH": "8" } }),
+    ] {
+        let cs = store
+            .write(|w| {
+                steve_store::base::changesets::ChangeSets(w).create(
+                    WS,
+                    &steve_store::base::changesets::NewChangeset {
+                        target_type: "settings".into(),
+                        target_id: Some("general".into()),
+                        title: "设置 · 通用".into(),
+                        href: "#/settings/general".into(),
+                        ops: vec![op],
+                        origin: "me".into(),
+                        created_by: alice.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let err = k.core.apply(&cs.id, &alice, WS).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&steve_i18n::t!("core.settings.member_only_self")),
+            "{err}"
+        );
+        assert_eq!(
+            k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+            Some("2"),
+            "missing/blank user_id draft must not modify clicker's away_hours"
+        );
+    }
+}
+
+#[tokio::test]
+async fn away_hours_undo_rejects_legacy_record_without_member_owner() {
+    let k = Kit::new();
+    let store = k.db().store();
+    let alice = store
+        .users()
+        .create("sub-alice", "Alice", None, "member")
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::MemberSettings(w).set_away_hours(WS, &alice, "2", steve_store::now())
+        })
+        .unwrap();
+
+    let legacy_op = json!({ "op": "core.settings.patch", "patch": { "awayH": "2" } });
+    let legacy_before = json!({
+        "op": legacy_op,
+        "before": {
+            "before": { "awayH": "8" },
+            "after": { "awayH": "2" }
+        }
+    });
+    let cs = store
+        .write(|w| {
+            let mut sets = steve_store::base::changesets::ChangeSets(w);
+            let cs = sets.create(
+                WS,
+                &steve_store::base::changesets::NewChangeset {
+                    target_type: "settings".into(),
+                    target_id: Some("general".into()),
+                    title: "设置 · 通用".into(),
+                    href: "#/settings/general".into(),
+                    ops: vec![legacy_op],
+                    origin: "me".into(),
+                    created_by: "me".into(),
+                    ..Default::default()
+                },
+            )?;
+            let applied = sets.mark_applied(&cs, &[legacy_before])?;
+            assert!(applied);
+            Ok::<_, steve_store::StoreError>(cs)
+        })
+        .unwrap();
+
+    let err = k.core.undo(&cs.id, &alice, WS).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&steve_i18n::t!("core.settings.member_only_self")),
+        "{err}"
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("2"),
+        "pre-migration applied undo without member_user/user_id must not alter member away_hours"
+    );
+}

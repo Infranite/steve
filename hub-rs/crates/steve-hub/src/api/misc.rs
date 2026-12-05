@@ -1336,42 +1336,31 @@ pub async fn settings_patch(
             )));
         }
         if steve_types::settings::is_member_scoped(key) {
-            away_hours = Some(s);
+            match key.as_str() {
+                steve_types::settings::AWAY_HOURS_KEY => away_hours = Some(s),
+                _ => {
+                    return Err(ApiError::bad_request(steve_i18n::t!(
+                        "hub.settings.bad_key",
+                        key = key
+                    )));
+                }
+            }
         } else {
             workspace_values.insert(key.clone(), json!(s));
         }
     }
-    if workspace_values.contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING) {
-        let store = super::bot_dispatch::store(&st)
-            .cloned()
-            .unwrap_or_else(|| st.backend.raw_store());
-        let ws = c.ws.clone();
-        let me = c.me.clone();
-        let owner = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                Ok::<_, steve_store::StoreError>(
-                    steve_store::Members::new(r).role(&ws, &me)?.as_deref() == Some("owner"),
-                )
-            })
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-        if !owner {
-            return Err(ApiError::Json(
-                403,
-                steve_i18n::t!("hub.dispatch.owner_only"),
-            ));
-        }
-    }
+    let owner_only_msg = workspace_values
+        .contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING)
+        .then(|| steve_i18n::t!("hub.dispatch.owner_only"));
     let updated_away = away_hours.is_some();
     st.write(move |r| {
-        if let Some(hours) = away_hours.as_deref() {
-            r.set_member_away_hours(&c.ws, &c.me, hours)?;
-        }
-        if !workspace_values.is_empty() {
-            r.settings_set(&c.ws, &workspace_values, &c.me)?;
-        }
+        r.patch_settings(
+            &c.ws,
+            &c.me,
+            away_hours.as_deref(),
+            &workspace_values,
+            owner_only_msg.as_deref(),
+        )?;
         ok_true()
     })
     .await?;
@@ -2285,7 +2274,7 @@ mod tests {
     use crate::wire::{core::CoreDomain, store::StoreBackend};
     use std::sync::Arc;
 
-    fn test_app_state() -> (tempfile::TempDir, AppState, Ctx) {
+    fn test_app_state_inner(publish_to_bus: bool) -> (tempfile::TempDir, AppState, Ctx) {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_string_lossy().to_string();
         let cfg = Arc::new(
@@ -2301,19 +2290,26 @@ mod tests {
             })
             .unwrap(),
         );
-        let store = steve_store::Store::open(
-            dir.path().join("steve.sqlite3"),
-            steve_store::FnPublisher(|_| {}),
-        )
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let store = if publish_to_bus {
+            steve_store::Store::open(
+                dir.path().join("steve.sqlite3"),
+                crate::wire::store::BusPublisher(bus.clone()),
+            )
+        } else {
+            steve_store::Store::open(
+                dir.path().join("steve.sqlite3"),
+                steve_store::FnPublisher(|_| {}),
+            )
+        }
         .unwrap();
         store.ensure_workspace().unwrap();
         let uid = store
             .users()
             .create("owner", "Owner", None, "owner")
             .unwrap();
-        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
-            Default::default(),
-        )));
         let domain = CoreDomain::for_test(&cfg, store.clone(), &bus, None);
         let st = AppState::new(cfg, StoreBackend(store), domain, bus);
         let cx = Ctx {
@@ -2323,6 +2319,10 @@ mod tests {
             client: None,
         };
         (dir, st, cx)
+    }
+
+    fn test_app_state() -> (tempfile::TempDir, AppState, Ctx) {
+        test_app_state_inner(false)
     }
 
     async fn resp_json(resp: axum::response::Response) -> Value {
@@ -2758,5 +2758,203 @@ mod tests {
         .await;
         assert_eq!(sh_member_stray["settings"]["awayH"], "2");
         assert_eq!(sh_member_stray["notifySeen"], member_seen_0);
+    }
+
+    #[tokio::test]
+    async fn settings_patch_mixed_write_rolls_back_member_setting_on_workspace_failure() {
+        let (_dir, st, owner_cx) = test_app_state_inner(true);
+        let raw_store = st.backend.raw_store();
+        let mut commits = st.bus.commits();
+
+        // Seed owner's initial awayH = "8".
+        let seed_resp = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"8"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seed_resp.status(), StatusCode::OK);
+        while commits.try_recv().is_ok() {}
+
+        let audit_count = || {
+            st.backend
+                .audit_page(steve_store::WS, &owner_cx.me, None, 50)
+                .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["action"] == "member.settings.updated")
+                .count()
+        };
+        let baseline_audits = audit_count();
+
+        // Force the workspace settings write (`quiet`) to fail during mixed PATCH /api/settings.
+        steve_store::testkit::install_settings_write_failure_trigger(&raw_store, "quiet").unwrap();
+        let err = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static("{\"awayH\":\"0\",\"quiet\":\"关闭\"}".as_bytes()),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert!(
+            err.status().is_server_error(),
+            "unexpected status {}",
+            err.status()
+        );
+        assert_eq!(
+            st.backend
+                .member_away_hours(steve_store::WS, &owner_cx.me)
+                .unwrap()
+                .as_deref(),
+            Some("8"),
+            "away_hours must roll back when the workspace settings write fails"
+        );
+        assert_eq!(
+            audit_count(),
+            baseline_audits,
+            "member.settings.updated audit row must roll back with the transaction"
+        );
+        assert!(
+            !st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .contains_key("quiet")
+        );
+        let mut rolled_back_settings_events = 0usize;
+        while let Ok(commit) = commits.try_recv() {
+            for env in &commit.events {
+                if matches!(
+                    &env.event,
+                    steve_types::BusEvent::Domain(steve_types::DomainEvent::Config(
+                        steve_types::ConfigEvent::Settings { .. }
+                    ))
+                ) {
+                    rolled_back_settings_events += 1;
+                }
+            }
+        }
+        assert_eq!(
+            rolled_back_settings_events, 0,
+            "failed mixed settings patch must emit zero ConfigEvent::Settings"
+        );
+
+        // Once the failure is cleared, a succeeding mixed patch writes both halves and emits once.
+        steve_store::testkit::clear_settings_write_failure_trigger(&raw_store).unwrap();
+        let ok_resp = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static("{\"awayH\":\"0\",\"quiet\":\"关闭\"}".as_bytes()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            st.backend
+                .member_away_hours(steve_store::WS, &owner_cx.me)
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .get("quiet"),
+            Some(&json!("关闭"))
+        );
+        assert_eq!(audit_count(), baseline_audits + 1);
+        let mut committed_settings_events = 0usize;
+        while let Ok(commit) = commits.try_recv() {
+            for env in &commit.events {
+                if matches!(
+                    &env.event,
+                    steve_types::BusEvent::Domain(steve_types::DomainEvent::Config(
+                        steve_types::ConfigEvent::Settings { .. }
+                    ))
+                ) {
+                    committed_settings_events += 1;
+                }
+            }
+        }
+        assert_eq!(
+            committed_settings_events, 1,
+            "mixed settings patch must emit ConfigEvent::Settings exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_settings_rejects_non_member_and_skips_stale_notice_event() {
+        let (_dir, st, owner_cx) = test_app_state_inner(true);
+        let initial_seen = st
+            .backend
+            .member_notify_seen_at(steve_store::WS, &owner_cx.me)
+            .unwrap();
+
+        let mut rx = st.bus.tap(|e| {
+            matches!(
+                e,
+                steve_types::BusEvent::Domain(steve_types::DomainEvent::Config(
+                    steve_types::ConfigEvent::Settings { .. }
+                ))
+            )
+        });
+        // Re-submitting an equal/lower cursor does not advance and must not broadcast Settings.
+        let seen = crate::notify::mark_seen(
+            &st.backend,
+            &st.bus,
+            steve_store::WS,
+            &owner_cx.me,
+            initial_seen,
+        )
+        .unwrap();
+        assert_eq!(seen, initial_seen);
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "non-advancing mark_seen must not emit Settings"
+        );
+
+        // Advancing the cursor does publish Settings.
+        let higher = initial_seen + 100;
+        let seen =
+            crate::notify::mark_seen(&st.backend, &st.bus, steve_store::WS, &owner_cx.me, higher)
+                .unwrap();
+        assert_eq!(seen, higher);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Missing/removed workspace membership returns 403 instead of a foreign-key 500.
+        let ghost_cx = Ctx {
+            user: serde_json::from_value(json!({"id": "usr_ghost", "role": "member"})).unwrap(),
+            me: "usr_ghost".into(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        let patch_err = settings_patch(
+            State(st.clone()),
+            Extension(ghost_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"2"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(patch_err.status(), StatusCode::FORBIDDEN);
+
+        let notify_err = notifications_read(
+            State(st.clone()),
+            Extension(ghost_cx),
+            Bytes::from(json!({ "at": higher + 1 }).to_string()),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(notify_err.status(), StatusCode::FORBIDDEN);
     }
 }

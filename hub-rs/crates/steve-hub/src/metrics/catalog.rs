@@ -1076,7 +1076,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_member_settings_updates_total",
         Count,
-        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api).",
+        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api, draft, undo).",
     ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",

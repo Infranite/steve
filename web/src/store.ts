@@ -21,7 +21,7 @@ import { decisionText } from "./i18n/decision"
 import type { StateUpdate, RFile, PlanStep, RHold, RLocalNodeUpdating, RQueued, A2uiRecord, A2uiSubmit, RAnnotation } from "./api"
 import type { Cite } from "./api/knowledge"
 import { applyLook } from "./lib/motion"
-import { nextNoticeSeen, reconcileReadNotificationsAck, scopeOfShell } from "./notify-cursor"
+import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
@@ -709,7 +709,9 @@ function applyShell(s: Shell) {
   waitsByView = new WeakMap(); orphansByView = new WeakMap()
   st.bots = Object.fromEntries(s.bots.map((b) => [b.id, botOf(b)])); st.allBots = s.allBots
   st.tags = s.tags.map((t) => ({ id: t.id, name: t.name, cat: t.cat, desc: t.description, by: t.created_by === "Steve" ? "Steve" : "user", created: tm(t.created) }))
-  st.noticeSeen = nextNoticeSeen(st.noticeSeen, prevScope, s.notifySeen ?? 0, nextScope)
+  const incomingSeen = s.notifySeen ?? 0
+  confirmedNoticeSeen = nextNoticeSeen(confirmedNoticeSeen, prevScope, incomingSeen, nextScope)
+  st.noticeSeen = nextNoticeSeen(st.noticeSeen, prevScope, confirmedNoticeSeen, nextScope)
   st.dismissedAlerts = s.dismissedAlerts ?? []
   st.settings = s.settings
   st.modules = s.modules
@@ -1345,15 +1347,33 @@ export function decisionDraft(id: string): string | undefined {
 /** notifications newer than the read cursor */
 export const notices = () => noticeList().map((n) => n.level === "fail" && !n.closed && n.item_id && itemView(n.item_id)?.state.kind === "closed" ? { ...n, closed: true } : n)
 export const unreadNotices = () => notices().filter((n) => n.created > st.noticeSeen)
+let confirmedNoticeSeen = 0
+const pendingNoticeReads = new Set<{ scope: NoticeCursorScope; at: number }>()
+function maxPendingNoticeSeen(scope: NoticeCursorScope): number {
+  let max = 0
+  for (const entry of pendingNoticeReads) if (sameNoticeScope(entry.scope, scope) && entry.at > max) max = entry.at
+  return max
+}
 export function readNotices() {
   const at = noticeList()[0]?.created ?? 0; if (at <= st.noticeSeen) return
   const reqScope = scopeOfShell(st.me, st.workspace)
+  const entry = { scope: reqScope, at }
+  pendingNoticeReads.add(entry)
   st.noticeSeen = at; emit()
-  void api.readNotifications(at).then((res) => {
-    if (!res) return
-    const next = reconcileReadNotificationsAck(st.noticeSeen, scopeOfShell(st.me, st.workspace), reqScope, res.seen)
+  const rollback = () => {
+    pendingNoticeReads.delete(entry)
+    const curScope = scopeOfShell(st.me, st.workspace)
+    const next = reconcileReadNotificationsError(st.noticeSeen, confirmedNoticeSeen, curScope, reqScope, maxPendingNoticeSeen(curScope))
     if (next !== st.noticeSeen) { st.noticeSeen = next; emit() }
-  }).catch(fail)
+  }
+  void api.readNotifications(at).then((res) => {
+    pendingNoticeReads.delete(entry)
+    if (!res) { rollback(); return }
+    const curScope = scopeOfShell(st.me, st.workspace)
+    confirmedNoticeSeen = reconcileReadNotificationsAck(confirmedNoticeSeen, curScope, reqScope, res.seen)
+    const next = reconcileReadNotificationsAck(st.noticeSeen, curScope, reqScope, confirmedNoticeSeen)
+    if (next !== st.noticeSeen) { st.noticeSeen = next; emit() }
+  }).catch((err) => { rollback(); fail(err) })
 }
 /** close a failure notice: its line leaves the conversation and it is no longer pinned; the Hub remembers it */
 export function dismissNotice(id: string) { closeAlerts([id]) }
@@ -1717,7 +1737,7 @@ export function setBotWorkspaces(k: string, ids: string[]) { void shellCall(api.
 
 /* ───────── actions: workspaces and projects ───────── */
 export async function switchWorkspace(id: string) {
-  try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
+  try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); pendingNoticeReads.clear(); confirmedNoticeSeen = 0; st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
 }
 export async function newWorkspace(name: string, description: string, item_prefix?: string) { const w = await call(api.newWs({ name, description, item_prefix })); if (w) await switchWorkspace(w.id) }
 export async function newProject(p: { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }

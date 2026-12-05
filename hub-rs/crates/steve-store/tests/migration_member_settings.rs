@@ -119,9 +119,11 @@ fn migration_moves_workspace_away_and_notify_seen_to_members_and_deletes_legacy_
             assert_eq!(ms.away_hours("default", "u_bob")?.as_deref(), Some("8"));
 
             let regressed = ms.mark_notify_seen("default", "u_alice", 100, 501)?;
-            assert_eq!(regressed, 1_795_000_000_123);
+            assert_eq!(regressed, (1_795_000_000_123, false));
+            let unchanged = ms.mark_notify_seen("default", "u_alice", 1_795_000_000_123, 501)?;
+            assert_eq!(unchanged, (1_795_000_000_123, false));
             let advanced = ms.mark_notify_seen("default", "u_alice", 1_800_000_000_000, 502)?;
-            assert_eq!(advanced, 1_800_000_000_000);
+            assert_eq!(advanced, (1_800_000_000_000, true));
             assert_eq!(ms.notify_seen_at("default", "u_bob")?, 1_795_000_000_123);
             Ok::<_, StoreError>(())
         })
@@ -158,6 +160,39 @@ fn migration_moves_workspace_away_and_notify_seen_to_members_and_deletes_legacy_
                 ),
                 1
             );
+            c.execute(
+                "INSERT INTO thread_notices(id,workspace_id,kind,level,text,created)
+                 VALUES ('tn_old','default','system','info','Legacy notice before rejoin',1800000000000)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // Re-adding a removed member via Members::add resets away_hours to None and seeds
+    // notify_seen_at at rejoin_ts so historical notices before rejoin do not flood unread.
+    let rejoin_ts = 1_800_000_050_000_i64;
+    store
+        .write(|w| steve_store::Members::new(w).add("default", "u_bob", "member", rejoin_ts))
+        .unwrap();
+    store
+        .read(|r| {
+            let mut ms = MemberSettings(r);
+            assert_eq!(ms.away_hours("default", "u_bob")?, None);
+            assert_eq!(ms.notify_seen_at("default", "u_bob")?, rejoin_ts);
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    store
+        .fixture_read(|c| {
+            let unread: i64 = c.query_row(
+                "SELECT count(*) FROM thread_notices
+                 WHERE workspace_id = 'default'
+                   AND created > (SELECT notify_seen_at FROM member_settings WHERE workspace_id = 'default' AND user_id = 'u_bob')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(unread, 0);
             Ok::<_, StoreError>(())
         })
         .unwrap();
@@ -172,6 +207,8 @@ fn migration_moves_workspace_away_and_notify_seen_to_members_and_deletes_legacy_
             let mut ms = MemberSettings(r);
             assert_eq!(ms.away_hours("default", "u_alice")?.as_deref(), Some("0"));
             assert_eq!(ms.notify_seen_at("default", "u_alice")?, 1_800_000_000_000);
+            assert_eq!(ms.away_hours("default", "u_bob")?, None);
+            assert_eq!(ms.notify_seen_at("default", "u_bob")?, rejoin_ts);
             Ok::<_, StoreError>(())
         })
         .unwrap();

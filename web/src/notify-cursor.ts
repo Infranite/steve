@@ -14,7 +14,7 @@ export function scopeOfShell(
 }
 
 export function sameNoticeScope(a: NoticeCursorScope, b: NoticeCursorScope): boolean {
-  return a.userId === b.userId && a.workspaceId === b.workspaceId
+  return Boolean(a.userId && a.workspaceId && a.userId === b.userId && a.workspaceId === b.workspaceId)
 }
 
 export function nextNoticeSeen(
@@ -35,4 +35,15 @@ export function reconcileReadNotificationsAck(
   return sameNoticeScope(currentScope, requestScope) && ackSeen > currentSeen
     ? ackSeen
     : currentSeen
+}
+
+export function reconcileReadNotificationsError(
+  currentSeen: number,
+  confirmedSeen: number,
+  currentScope: NoticeCursorScope,
+  requestScope: NoticeCursorScope,
+  maxPendingSeenInScope: number,
+): number {
+  if (!sameNoticeScope(currentScope, requestScope)) return currentSeen
+  return Math.max(confirmedSeen, maxPendingSeenInScope)
 }
