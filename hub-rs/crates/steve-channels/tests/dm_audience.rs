@@ -93,6 +93,7 @@ struct ScriptedDmDriver {
     list_members_completed: Mutex<HashMap<String, usize>>,
     get_space_barriers: Mutex<HashMap<String, ListMembersBarrier>>,
     list_members_barriers: Mutex<HashMap<String, ListMembersBarrier>>,
+    configure_caps_barrier: Mutex<Option<ListMembersBarrier>>,
     active_list_members: Arc<AtomicUsize>,
     peak_list_members: AtomicUsize,
 }
@@ -108,9 +109,19 @@ impl ScriptedDmDriver {
             list_members_completed: Mutex::new(HashMap::new()),
             get_space_barriers: Mutex::new(HashMap::new()),
             list_members_barriers: Mutex::new(HashMap::new()),
+            configure_caps_barrier: Mutex::new(None),
             active_list_members: Arc::new(AtomicUsize::new(0)),
             peak_list_members: AtomicUsize::new(0),
         }
+    }
+
+    fn set_configure_caps_barrier(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self.configure_caps_barrier.lock().unwrap() =
+            Some(ListMembersBarrier { entered, release });
     }
 
     fn set_member_page(
@@ -228,6 +239,11 @@ impl ChannelDriver for ScriptedDmDriver {
         &self,
         req: ConfigureCapabilitiesReq,
     ) -> Result<ChannelCapabilities, ChannelError> {
+        let barrier = self.configure_caps_barrier.lock().unwrap().take();
+        if let Some(b) = barrier {
+            b.entered.notify_one();
+            b.release.notified().await;
+        }
         self.inner.configure_capabilities(req).await
     }
     async fn subscribe(
@@ -6724,4 +6740,573 @@ async fn s2_stale_session_exit_guard_preserves_replacement_driver() {
     let removed = h.channels.drivers().unregister_if(&conn_sess, &new_bound);
     assert!(removed.is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound)));
     assert!(h.channels.drivers().get(&conn_sess).is_none());
+}
+
+fn v2_test_session_cfg() -> v2_session::V2SessionConfig {
+    v2_session::V2SessionConfig {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        call_timeout: Duration::from_secs(5),
+        gap_page_limit: 50,
+        gap_max_pages: 3,
+        gap_max_spaces: 10,
+        ..v2_session::V2SessionConfig::default()
+    }
+}
+
+async fn seed_active_live_turn_and_prompts(
+    ch: &Channels,
+    bound: &steve_channels::drivers::BoundDriver,
+    conn: &str,
+    prefix: &str,
+    now: i64,
+) -> (
+    steve_channel_api::TurnId,
+    String,
+    String,
+    tokio_util::sync::CancellationToken,
+) {
+    use steve_channel_api::{
+        DEFAULT_HUMAN_INPUT_TIMEOUT_SECS, HumanInputOption, HumanInputQuestion, IdempotencyKey,
+        OutboundTarget, PromptRequestId, TurnId,
+    };
+    use steve_channels::fake::v2::DEFAULT_GROUP_SPACE;
+    use steve_channels::live_turn::{
+        BotPlacementPolicy, OpenBotTurnParams, PendingDecisionKind, SendApprovalParams,
+        SendHumanInputParams,
+    };
+
+    let turn_id = TurnId::new(format!("turn_{prefix}"));
+    let apr_dec = format!("dec_apr_{prefix}");
+    let inp_dec = format!("dec_inp_{prefix}");
+    let hub_space = format!("spc_{prefix}");
+
+    ch.live_turns()
+        .open_bot_turn(
+            bound,
+            None,
+            OpenBotTurnParams {
+                turn_id: turn_id.clone(),
+                idempotency_key: IdempotencyKey::new(format!("{prefix}-open")),
+                workspace_id: WS.to_owned(),
+                connection_id: conn.to_owned(),
+                hub_space_id: hub_space.clone(),
+                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                space_kind: V2SpaceKind::Group,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: Some(format!("item_{prefix}")),
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    ch.live_turns()
+        .send_approval_prompt(
+            bound,
+            None,
+            SendApprovalParams {
+                request_id: PromptRequestId::new(format!("apr_{prefix}")),
+                idempotency_key: IdempotencyKey::new(format!("{prefix}-apr")),
+                decision_id: Some(apr_dec.clone()),
+                turn_id: Some(turn_id.clone()),
+                workspace_id: WS.to_owned(),
+                connection_id: conn.to_owned(),
+                hub_space_id: hub_space.clone(),
+                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                tool_name: "shell.exec".to_owned(),
+                reason: "Run check".to_owned(),
+                rule_note: None,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    ch.live_turns()
+        .send_human_input_prompt(
+            bound,
+            None,
+            SendHumanInputParams {
+                request_id: PromptRequestId::new(format!("inp_{prefix}")),
+                idempotency_key: IdempotencyKey::new(format!("{prefix}-inp")),
+                decision_id: Some(inp_dec.clone()),
+                turn_id: Some(turn_id.clone()),
+                workspace_id: WS.to_owned(),
+                connection_id: conn.to_owned(),
+                hub_space_id: hub_space,
+                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                title: Some("Target".to_owned()),
+                questions: vec![HumanInputQuestion {
+                    id: "env".to_owned(),
+                    prompt: "Which env?".to_owned(),
+                    options: vec![
+                        HumanInputOption {
+                            value: "staging".to_owned(),
+                            label: "Staging".to_owned(),
+                            description: None,
+                        },
+                        HumanInputOption {
+                            value: "prod".to_owned(),
+                            label: "Production".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: false,
+                    allow_free_text: true,
+                    required: true,
+                }],
+                timeout_secs: DEFAULT_HUMAN_INPUT_TIMEOUT_SECS,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let cancel_tok = ch
+        .live_turns()
+        .cancel_token(&turn_id)
+        .expect("active turn cancel token");
+    assert!(ch.live_turns().active_turn_ids().contains(&turn_id));
+    assert!(!cancel_tok.is_cancelled());
+    assert_eq!(
+        ch.live_turns().pending_decision_target(&apr_dec),
+        Some((PendingDecisionKind::Approval, conn.to_owned()))
+    );
+    assert_eq!(
+        ch.live_turns().pending_decision_target(&inp_dec),
+        Some((PendingDecisionKind::HumanInput, conn.to_owned()))
+    );
+    (turn_id, apr_dec, inp_dec, cancel_tok)
+}
+
+/// M1 regression: when an older `v2_session::run_v2_session` task unwinds and drops its
+/// `SessionExitGuard` AFTER a replacement session has registered AND opened an active live turn
+/// + approval/human-input prompts, `SessionExitGuard::drop` must preserve the replacement
+/// session's live turn, cancel token, approval, and human-input state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m1_stale_session_exit_guard_preserves_replacement_live_turns() {
+    use steve_channels::live_turn::PendingDecisionKind;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let (fake_old, driver_old) = setup_member_sync_bot_group_driver();
+    let (fake_new, driver_new) = setup_member_sync_bot_group_driver();
+
+    let (conn_bot, _) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_old.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_bot);
+
+    let cancel_old = tokio_util::sync::CancellationToken::new();
+    let sess_old = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_old.clone(),
+        v2_test_session_cfg(),
+        cancel_old,
+    ));
+    eventually(
+        "old bot session registers driver and subscribes",
+        || async {
+            h.channels.drivers().get(&conn_bot).is_some() && fake_old.subscriber_count() > 0
+        },
+    )
+    .await;
+    let old_bound = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let cancel_new = tokio_util::sync::CancellationToken::new();
+    let sess_new = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_new.clone(),
+        v2_test_session_cfg(),
+        cancel_new,
+    ));
+    eventually(
+        "replacement bot session supersedes driver and subscribes",
+        || async {
+            h.channels
+                .drivers()
+                .get(&conn_bot)
+                .is_some_and(|cur| !Arc::ptr_eq(&cur, &old_bound))
+                && fake_new.subscriber_count() > 0
+        },
+    )
+    .await;
+    let new_bound = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let (turn_b, apr_b, inp_b, turn_cancel) =
+        seed_active_live_turn_and_prompts(&h.channels, &new_bound, &conn_bot, "m1_b", now).await;
+
+    sess_old.abort();
+    assert!(sess_old.await.unwrap_err().is_cancelled());
+
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound)),
+        "replacement BoundDriver must remain registered after old guard drop"
+    );
+    assert!(
+        h.channels.live_turns().active_turn_ids().contains(&turn_b),
+        "stale SessionExitGuard::drop must preserve replacement active live turn"
+    );
+    assert!(
+        !turn_cancel.is_cancelled(),
+        "stale SessionExitGuard::drop must not cancel replacement turn token"
+    );
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&apr_b),
+        Some((PendingDecisionKind::Approval, conn_bot.clone())),
+        "stale SessionExitGuard::drop must preserve replacement approval prompt"
+    );
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&inp_b),
+        Some((PendingDecisionKind::HumanInput, conn_bot.clone())),
+        "stale SessionExitGuard::drop must preserve replacement human-input prompt"
+    );
+
+    sess_new.abort();
+    assert!(sess_new.await.unwrap_err().is_cancelled());
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_b));
+    assert!(turn_cancel.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_b));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_b));
+}
+
+/// M2 regression: aborting while `register_v2_driver` is suspended in
+/// `configure_capabilities().await` must roll back `BoundDriver` cleanly (without leaving a leaked
+/// driver in `DriverRegistry`), while using `unregister_if` so a concurrent replacement driver is
+/// preserved. Also verifies `set_enabled_capabilities` takes effect before the slot becomes visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m2_abort_during_configure_capabilities_rolls_back_driver() {
+    use steve_channel_api::DirectorySpec;
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let (fake_a, driver_a) = setup_member_sync_bot_group_driver();
+    let mut caps = fake_a.hello().await.unwrap().capabilities;
+    caps.directory = CapabilityState::available(DirectorySpec {
+        supports_self_context: true,
+        supports_people_lookup: false,
+        supports_department_list: false,
+        supports_department_members: false,
+        supports_search: false,
+        provides_reporting_line: false,
+        max_page_limit: 50,
+    });
+    fake_a.set_capabilities(caps);
+    let (_fake_b, driver_b) = setup_member_sync_bot_group_driver();
+
+    let (conn_sess, _) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_a.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_sess);
+    steve_store::testkit::channels::set_connection_caps(
+        h.env.store(),
+        &conn_sess,
+        &["msg.receive", "msg.send"],
+    )
+    .expect("disable directory.read cap");
+
+    // Sub-case A: single-session abort while suspended in `configure_capabilities`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver_a.set_configure_caps_barrier(entered.clone(), release.clone());
+
+    let cancel_a = tokio_util::sync::CancellationToken::new();
+    let sess_a = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("entered configure_capabilities");
+
+    let pending = h
+        .channels
+        .drivers()
+        .get(&conn_sess)
+        .expect("driver registered during configure_capabilities");
+    assert!(
+        !pending.effective_hello().capabilities.directory.is_usable(),
+        "capability allowlist must be applied before registering BoundDriver"
+    );
+
+    sess_a.abort();
+    assert!(sess_a.await.unwrap_err().is_cancelled());
+    assert!(
+        h.channels.drivers().get(&conn_sess).is_none(),
+        "abort during configure_capabilities must roll back BoundDriver instead of leaking it"
+    );
+
+    // Sub-case B: replacement registered while `sess_a2` is parked in `configure_capabilities`.
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new(tokio::sync::Notify::new());
+    driver_a.set_configure_caps_barrier(entered2.clone(), release2.clone());
+
+    let cancel_a2 = tokio_util::sync::CancellationToken::new();
+    let sess_a2 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a2,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), entered2.notified())
+        .await
+        .expect("entered configure_capabilities for sess_a2");
+
+    let bound_b2 = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &conn_sess,
+        driver_b.clone(),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    sess_a2.abort();
+    assert!(sess_a2.await.unwrap_err().is_cancelled());
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_sess)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &bound_b2)),
+        "RegisterRollbackGuard must use unregister_if and preserve newer replacement driver"
+    );
+    assert!(
+        h.channels
+            .drivers()
+            .unregister_if(&conn_sess, &bound_b2)
+            .is_some()
+    );
+}
+
+/// N5 regression: cover remaining S2 register/drop permutations together with `live_turns` state:
+/// Order 1 (`A_reg -> A_drop -> B_reg -> B_drop`), Order 3 (`A_reg -> B_reg -> B_drop -> A_drop`),
+/// and a 3-session chain (`A_reg -> B_reg -> B_drop -> C_reg -> A_drop -> C_drop`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n5_session_exit_order_matrix_and_live_turns() {
+    use steve_channels::live_turn::PendingDecisionKind;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let (fake_a, driver_a) = setup_member_sync_bot_group_driver();
+    let (fake_b, driver_b) = setup_member_sync_bot_group_driver();
+    let (fake_c, driver_c) = setup_member_sync_bot_group_driver();
+
+    let (conn_bot, _) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_a.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_bot);
+
+    // Order 1: normal sequential graceful exit (`A_reg -> A_drop -> B_reg -> B_drop`).
+    let cancel_a1 = tokio_util::sync::CancellationToken::new();
+    let sess_a1 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a1.clone(),
+    ));
+    eventually("order1 sess_a1 ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a.subscriber_count() > 0
+    })
+    .await;
+    let bound_a1 = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_a1, apr_a1, inp_a1, tok_a1) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_a1, &conn_bot, "n5_o1_a", now).await;
+    cancel_a1.cancel();
+    sess_a1.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_a1));
+    assert!(tok_a1.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_a1));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_a1));
+
+    let cancel_b1 = tokio_util::sync::CancellationToken::new();
+    let sess_b1 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_b.clone(),
+        v2_test_session_cfg(),
+        cancel_b1.clone(),
+    ));
+    eventually("order1 sess_b1 ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_b.subscriber_count() > 0
+    })
+    .await;
+    let bound_b1 = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_b1, apr_b1, inp_b1, tok_b1) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_b1, &conn_bot, "n5_o1_b", now).await;
+    cancel_b1.cancel();
+    sess_b1.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_b1));
+    assert!(tok_b1.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_b1));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_b1));
+
+    // Order 3: overlap, replacement exits first (`A_reg -> B_reg -> B_drop -> A_drop`).
+    let cancel_a3 = tokio_util::sync::CancellationToken::new();
+    let sess_a3 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a3,
+    ));
+    eventually("order3 sess_a3 ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a.subscriber_count() > 0
+    })
+    .await;
+    let bound_a3 = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let cancel_b3 = tokio_util::sync::CancellationToken::new();
+    let sess_b3 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_b.clone(),
+        v2_test_session_cfg(),
+        cancel_b3.clone(),
+    ));
+    eventually("order3 sess_b3 ready", || async {
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &bound_a3))
+            && fake_b.subscriber_count() > 0
+    })
+    .await;
+    let bound_b3 = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_b3, apr_b3, inp_b3, tok_b3) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_b3, &conn_bot, "n5_o3_b", now).await;
+
+    cancel_b3.cancel();
+    sess_b3.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_b3));
+    assert!(tok_b3.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_b3));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_b3));
+
+    sess_a3.abort();
+    assert!(sess_a3.await.unwrap_err().is_cancelled());
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+
+    // 3-session chain (`A_reg -> B_reg -> B_drop -> C_reg -> A_drop -> C_drop`).
+    let cancel_a_chain = tokio_util::sync::CancellationToken::new();
+    let sess_a_chain = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a_chain,
+    ));
+    eventually("chain sess_a ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a.subscriber_count() > 0
+    })
+    .await;
+    let bound_a_chain = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let cancel_b_chain = tokio_util::sync::CancellationToken::new();
+    let sess_b_chain = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_b.clone(),
+        v2_test_session_cfg(),
+        cancel_b_chain.clone(),
+    ));
+    eventually("chain sess_b ready", || async {
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &bound_a_chain))
+            && fake_b.subscriber_count() > 0
+    })
+    .await;
+    cancel_b_chain.cancel();
+    sess_b_chain.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+
+    let cancel_c_chain = tokio_util::sync::CancellationToken::new();
+    let sess_c_chain = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_c.clone(),
+        v2_test_session_cfg(),
+        cancel_c_chain.clone(),
+    ));
+    eventually("chain sess_c ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_c.subscriber_count() > 0
+    })
+    .await;
+    let bound_c_chain = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_c, apr_c, inp_c, tok_c) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_c_chain, &conn_bot, "n5_o3_c", now)
+            .await;
+
+    // Delayed unwind of A must preserve C's driver and live turns.
+    sess_a_chain.abort();
+    assert!(sess_a_chain.await.unwrap_err().is_cancelled());
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &bound_c_chain))
+    );
+    assert!(h.channels.live_turns().active_turn_ids().contains(&turn_c));
+    assert!(!tok_c.is_cancelled());
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&apr_c),
+        Some((PendingDecisionKind::Approval, conn_bot.clone()))
+    );
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&inp_c),
+        Some((PendingDecisionKind::HumanInput, conn_bot.clone()))
+    );
+
+    cancel_c_chain.cancel();
+    sess_c_chain.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_c));
+    assert!(tok_c.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_c));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_c));
 }
