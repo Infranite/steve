@@ -266,8 +266,9 @@ pub struct OutContent {
     /// keys the per-space send rate; without it only the per-connection rate applies.
     pub space_ext_id: Option<String>,
     /// True only when Hub verified that this `Mode::Own` send directly answers an explicit command
-    /// typed by the owner (`Auth::Trigger`, or an owner-approved retry of a verified trigger reply).
-    pub owner_command: bool,
+    /// typed by the owner (`Auth::Trigger`, or an owner-approved `fail/retry` or `approve/yes` send
+    /// of a verified trigger reply). Set only by Hub's outbound verifier (`outbound`).
+    pub(crate) owner_command: bool,
 }
 
 impl OutContent {

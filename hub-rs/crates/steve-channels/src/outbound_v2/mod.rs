@@ -25,6 +25,6 @@ pub use gate::{
 };
 pub use markdown::{parse_inlines, parse_markdown_blocks};
 pub use sender::{
-    EditDelivery, OutboundDelivery, PersistOutboundCx, SentChunk, edit_intent, react_semantic,
-    replace_semantic_reaction, send_intent,
+    EditDelivery, OutboundDelivery, PersistOutboundCx, SendIntentError, SentChunk, edit_intent,
+    react_semantic, replace_semantic_reaction, send_intent, send_intent_detailed,
 };

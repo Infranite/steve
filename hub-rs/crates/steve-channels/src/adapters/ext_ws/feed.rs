@@ -271,6 +271,9 @@ impl ExtWsHook {
             hello.write_policy,
         )
         .await;
+        if hello.auth_state == AuthState::Ready {
+            self.channels.wake_outbox_deferred();
+        }
 
         let now = self.channels.now();
         let conn_id = run.state.id.clone();
@@ -325,7 +328,7 @@ impl ExtWsHook {
             AuthState::Degraded => {
                 run.cx
                     .report_while_live(Health::Failed(steve_i18n::t!(
-                        "channels.ext_ws.session_expired"
+                        "channels.ext_ws.session_degraded"
                     )))
                     .await
             }
@@ -382,6 +385,41 @@ impl ExtWsHook {
 
 /// Lifts connection-wide (and for `Allowed`, per-target) `chan_write_blocks` only once the driver
 /// reports an authoritative `AuthState::Ready` snapshot.
+pub(crate) fn lift_connection_refusals_in_store(
+    store: &steve_store::Store,
+    conn: &str,
+    auth_state: AuthState,
+    policy: WritePolicy,
+) {
+    if auth_state != AuthState::Ready {
+        tracing::debug!(
+            conn = %conn,
+            auth_state = ?auth_state,
+            policy = provider::write_policy_name(policy),
+            "ext_ws: keeping chan_write_blocks intact while auth_state is not ready"
+        );
+        return;
+    }
+    if policy == WritePolicy::Forbidden {
+        return;
+    }
+    let every = policy == WritePolicy::Allowed;
+    match store.write(|w| -> crate::ChannelResult<bool> {
+        Ok(crate::write_blocks::lift_connection(w, conn, every)?)
+    }) {
+        Ok(true) => tracing::info!(
+            conn = %conn,
+            policy = provider::write_policy_name(policy),
+            lifted_target_blocks = every,
+            "ext_ws: writes allowed again"
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(conn = %conn, "ext_ws: refused writes not lifted: {e}")
+        }
+    }
+}
+
 pub(crate) async fn lift_connection_refusals_if_ready(
     channels: &Channels,
     conn: &str,
@@ -400,25 +438,14 @@ pub(crate) async fn lift_connection_refusals_if_ready(
     if policy == WritePolicy::Forbidden {
         return;
     }
-    let every = policy == WritePolicy::Allowed;
     let conn_owned = conn.to_owned();
-    let conn_log = conn_owned.clone();
-    match channels
+    if let Err(e) = channels
         .blocking(move |ch| {
-            ch.store()
-                .write(|w| Ok(crate::write_blocks::lift_connection(w, &conn_owned, every)?))
+            lift_connection_refusals_in_store(ch.store(), &conn_owned, auth_state, policy);
+            Ok(())
         })
         .await
     {
-        Ok(true) => tracing::info!(
-            conn = %conn_log,
-            policy = provider::write_policy_name(policy),
-            lifted_target_blocks = every,
-            "ext_ws: writes allowed again"
-        ),
-        Ok(false) => {}
-        Err(e) => {
-            tracing::warn!(conn = %conn_log, "ext_ws: refused writes not lifted: {e}")
-        }
+        tracing::warn!(conn = %conn, "ext_ws: refused writes task failed: {e}");
     }
 }

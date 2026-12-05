@@ -379,6 +379,12 @@ impl ExtWs {
             return Err(e);
         }
         Self::remember_write_policy_if_ready(cx, hello.auth_state, hello.write_policy).await;
+        super::feed::lift_connection_refusals_in_store(
+            &cx.connections().modules().store,
+            cx.id(),
+            hello.auth_state,
+            hello.write_policy,
+        );
         Ok(Use {
             driver,
             connector: None,
@@ -468,7 +474,7 @@ fn refusal_message(r: EndpointRefusal) -> String {
 fn classify_provider_err(e: ProviderError) -> OpenFail {
     match e {
         e @ ProviderError::Auth(_) => OpenFail::Auth(e),
-        e @ ProviderError::Transient(_) => OpenFail::Transient(e),
+        e @ (ProviderError::Transient(_) | ProviderError::Deferred(_)) => OpenFail::Transient(e),
         e => OpenFail::Fatal(e),
     }
 }
@@ -578,11 +584,11 @@ pub(crate) fn map_write_gate_denial(denial: outbound_v2::WriteGateDenial) -> Pro
     let msg = denial.user_message();
     match denial.reason {
         WriteGateReason::AuthNotReady => match denial.auth_state {
-            Some(AuthState::Degraded) => ProviderError::Transient(msg),
+            Some(AuthState::Degraded) => ProviderError::Deferred(msg),
             Some(AuthState::Locked) => ProviderError::Rejected(msg),
             Some(AuthState::AuthRequired | AuthState::Ready) | None => ProviderError::Auth(msg),
         },
-        WriteGateReason::StoreError => ProviderError::Transient(msg),
+        WriteGateReason::StoreError => ProviderError::Deferred(msg),
         WriteGateReason::ConnectionMismatch
         | WriteGateReason::ModeMismatch
         | WriteGateReason::LockedModeMismatch
@@ -609,6 +615,24 @@ pub(crate) fn map_write_gate_denial(denial: outbound_v2::WriteGateDenial) -> Pro
 }
 
 fn check_writable(hello: &ChannelHello) -> Result<(), ProviderError> {
+    match hello.auth_state {
+        AuthState::Ready => {}
+        AuthState::AuthRequired => {
+            return Err(ProviderError::Auth(steve_i18n::t!(
+                "channels.ext_ws.unauthorized"
+            )));
+        }
+        AuthState::Locked => {
+            return Err(ProviderError::Rejected(steve_i18n::t!(
+                "channels.ext_ws.session_locked"
+            )));
+        }
+        AuthState::Degraded => {
+            return Err(ProviderError::Deferred(steve_i18n::t!(
+                "channels.ext_ws.session_degraded"
+            )));
+        }
+    }
     if hello.write_policy == WritePolicy::Forbidden {
         return Err(ProviderError::Blocked(
             BlockScope::Connection,
@@ -618,19 +642,7 @@ fn check_writable(hello: &ChannelHello) -> Result<(), ProviderError> {
             ),
         ));
     }
-    match hello.auth_state {
-        AuthState::Ready => Ok(()),
-        AuthState::AuthRequired => Err(ProviderError::Auth(steve_i18n::t!(
-            "channels.ext_ws.unauthorized"
-        ))),
-        AuthState::Locked => Err(ProviderError::Rejected(steve_i18n::t!(
-            "channels.ext_ws.session_locked"
-        ))),
-        AuthState::Degraded => Err(ProviderError::Transient(steve_i18n::t!(
-            "channels.ext_ws.unavailable",
-            detail = "auth_state=degraded"
-        ))),
-    }
+    Ok(())
 }
 
 /// Checks that the live `ChannelHello` still belongs to the same realm, identity mode, and
@@ -1354,6 +1366,12 @@ impl ConnectionProvider for ExtWs {
             match live.driver.health().await {
                 Ok(h) => {
                     Self::remember_write_policy_if_ready(cx, h.auth_state, h.write_policy).await;
+                    super::feed::lift_connection_refusals_in_store(
+                        &cx.connections().modules().store,
+                        cx.id(),
+                        h.auth_state,
+                        h.write_policy,
+                    );
                     return match (h.auth_state, h.upstream_state) {
                         (AuthState::AuthRequired, _) => {
                             Health::Auth(steve_i18n::t!("channels.ext_ws.unauthorized"))
@@ -1362,7 +1380,7 @@ impl ConnectionProvider for ExtWs {
                             Health::Failed(steve_i18n::t!("channels.ext_ws.session_locked"))
                         }
                         (AuthState::Degraded, _) => {
-                            Health::Failed(steve_i18n::t!("channels.ext_ws.session_expired"))
+                            Health::Failed(steve_i18n::t!("channels.ext_ws.session_degraded"))
                         }
                         (_, UpstreamState::Down) => Health::Failed(steve_i18n::t!(
                             "channels.ext_ws.unavailable",
@@ -1387,6 +1405,12 @@ impl ConnectionProvider for ExtWs {
                             hello.write_policy,
                         )
                         .await;
+                        super::feed::lift_connection_refusals_in_store(
+                            &cx.connections().modules().store,
+                            cx.id(),
+                            hello.auth_state,
+                            hello.write_policy,
+                        );
                         match hello.auth_state {
                             AuthState::Ready => Health::Ok,
                             AuthState::AuthRequired => {
@@ -1396,7 +1420,7 @@ impl ConnectionProvider for ExtWs {
                                 Health::Failed(steve_i18n::t!("channels.ext_ws.session_locked"))
                             }
                             AuthState::Degraded => {
-                                Health::Failed(steve_i18n::t!("channels.ext_ws.session_expired"))
+                                Health::Failed(steve_i18n::t!("channels.ext_ws.session_degraded"))
                             }
                         }
                     }
@@ -1618,9 +1642,12 @@ impl ExtWs {
             suppress_link_previews: false,
         };
 
-        let delivery = match outbound_v2::send_intent(&bound, None, None, &intent).await {
+        let delivery = match outbound_v2::send_intent_detailed(&bound, None, None, &intent).await {
             Ok(d) => d,
-            Err(err) => {
+            Err(outbound_v2::SendIntentError::LocalGate(denial)) => {
+                return Err(map_write_gate_denial(denial).into());
+            }
+            Err(outbound_v2::SendIntentError::Driver(err)) => {
                 if err.code == ChannelErrorCode::WriteForbidden {
                     Self::remember_write_policy(cx, WritePolicy::Forbidden).await;
                 }
@@ -2003,7 +2030,7 @@ fn profile_call_error_for_auth_state(state: AuthState) -> ProfileCallError {
             ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_locked"))
         }
         AuthState::Degraded | AuthState::Ready => {
-            ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_expired"))
+            ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_degraded"))
         }
     }
 }
@@ -2017,7 +2044,9 @@ fn profile_call_error_from_provider(err: ProviderError) -> ProfileCallError {
             message: m,
         },
         ProviderError::Rejected(m) => ProfileCallError::Invalid(m),
-        ProviderError::Transient(m) | ProviderError::Config(m) => ProfileCallError::Transient(m),
+        ProviderError::Transient(m) | ProviderError::Deferred(m) | ProviderError::Config(m) => {
+            ProfileCallError::Transient(m)
+        }
     }
 }
 
@@ -3032,8 +3061,8 @@ mod tests {
                     (WriteGateReason::StoreError, _)
                     | (WriteGateReason::AuthNotReady, Some(AuthState::Degraded)) => {
                         assert!(
-                            matches!(mapped, ProviderError::Transient(_)),
-                            "expected Transient for {reason:?}/{auth_state:?}, got {mapped:?}"
+                            matches!(mapped, ProviderError::Deferred(_)),
+                            "expected Deferred for {reason:?}/{auth_state:?}, got {mapped:?}"
                         );
                     }
                     (
@@ -3101,8 +3130,8 @@ mod tests {
         degraded.auth_state = AuthState::Degraded;
         let degraded_err = check_writable(&degraded).unwrap_err();
         assert!(
-            matches!(degraded_err, ProviderError::Transient(_)),
-            "AuthState::Degraded must be retryable Transient, got {degraded_err:?}"
+            matches!(degraded_err, ProviderError::Deferred(_)),
+            "AuthState::Degraded must be Deferred, got {degraded_err:?}"
         );
         let degraded_str = degraded_err.to_string();
         assert!(
@@ -3123,6 +3152,23 @@ mod tests {
             check_writable(&auth_req),
             Err(ProviderError::Auth(_))
         ));
+
+        // S-1: non-Ready auth_state wins over WritePolicy::Forbidden so unready sessions never
+        // record a 24h connection block.
+        for unready in [
+            AuthState::Degraded,
+            AuthState::Locked,
+            AuthState::AuthRequired,
+        ] {
+            let mut mixed = base_hello.clone();
+            mixed.auth_state = unready;
+            mixed.write_policy = WritePolicy::Forbidden;
+            let err = check_writable(&mixed).unwrap_err();
+            assert!(
+                !matches!(err, ProviderError::Blocked(..)),
+                "unready {unready:?} + WritePolicy::Forbidden must not be Blocked, got {err:?}"
+            );
+        }
 
         let mut forbidden_hello = base_hello;
         forbidden_hello.write_policy = WritePolicy::Forbidden;
@@ -3151,5 +3197,171 @@ mod tests {
                 panic!("expected connection Blocked for external write_forbidden, got {other:?}")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn write_gate_and_degraded_user_copy_uses_plain_language_without_internal_terms() {
+        use crate::fake::v2::{CapabilityProfile, FakeChannelDriver};
+        use crate::outbound_v2::{WriteGateDenial, WriteGateReason};
+        use steve_channel_api::{AuthState, ChannelDriver, ChannelError};
+
+        let strip_tag = |msg: &str, label: &str| -> String {
+            let tag = format!("[hub_write_gate {label}]");
+            assert!(msg.ends_with(&tag), "missing trailing tag {tag}: {msg}");
+            msg.strip_suffix(&tag).unwrap_or(msg).trim().to_string()
+        };
+
+        let zh_forbidden = [
+            "Hub",
+            "写策略",
+            "外发披露",
+            "发送拦截缓存期",
+            "降级",
+            "发送路径",
+            "实时流式卡片",
+            "本地发送策略",
+            "auth_state=degraded",
+            "audience_unresolvable",
+            "archived",
+            "left",
+            "disbanded",
+        ];
+        let en_forbidden = [
+            "hub",
+            "local write gate",
+            "write policy",
+            "write path",
+            "outbound disclosure",
+            "send-block cache",
+            "degraded",
+            "reply_as_you",
+            "delegated user mode",
+            "store check",
+            "live streaming card",
+            "auth_state=degraded",
+            "audience_unresolvable",
+            "archived",
+            "left",
+            "disbanded",
+        ];
+
+        let check_copy = |denial: WriteGateDenial, check_plain: bool| {
+            let label = denial.reason.as_label();
+            let zh = steve_i18n::with(steve_i18n::ZH_CN, || denial.user_message());
+            let zh_body = strip_tag(&zh, label);
+            if check_plain {
+                for bad in zh_forbidden {
+                    assert!(
+                        !zh_body.contains(bad),
+                        "zh-CN copy for {label} contains forbidden term {bad:?}: {zh}"
+                    );
+                }
+            }
+            if denial.reason == WriteGateReason::MissingCap {
+                assert!(
+                    zh.contains("没有开启「msg.send_as_user」"),
+                    "zh-CN MissingCap must keep recovery match phrase: {zh}"
+                );
+            }
+
+            let en = steve_i18n::with(steve_i18n::EN, || denial.user_message());
+            let en_body = strip_tag(&en, label);
+            let en_lower = en_body.to_ascii_lowercase();
+            if check_plain {
+                for bad in en_forbidden {
+                    assert!(
+                        !en_lower.contains(bad),
+                        "en copy for {label} contains forbidden term {bad:?}: {en}"
+                    );
+                }
+            }
+            (zh, en)
+        };
+
+        for reason in WriteGateReason::ALL {
+            let auth_states: &[Option<AuthState>] = if reason == WriteGateReason::AuthNotReady {
+                &[
+                    Some(AuthState::Degraded),
+                    Some(AuthState::Locked),
+                    Some(AuthState::AuthRequired),
+                ]
+            } else {
+                &[None]
+            };
+            for &auth_state in auth_states {
+                let denial = WriteGateDenial {
+                    reason,
+                    detail: if reason == WriteGateReason::DisclosureBlocked {
+                        "SecretProject".into()
+                    } else {
+                        "diagnostic detail".into()
+                    },
+                    missing_cap: (reason == WriteGateReason::MissingCap)
+                        .then_some("msg.send_as_user"),
+                    auth_state,
+                    channel_error: Box::new(ChannelError::write_forbidden()),
+                };
+                check_copy(denial, true);
+            }
+        }
+
+        for status in ["archived", "left", "disbanded", "paused"] {
+            let denial = WriteGateDenial {
+                reason: WriteGateReason::SpaceInactive,
+                detail: status.into(),
+                missing_cap: None,
+                auth_state: None,
+                channel_error: Box::new(ChannelError::write_forbidden()),
+            };
+            check_copy(denial, true);
+        }
+
+        let (zh_aud, en_aud) = check_copy(
+            WriteGateDenial {
+                reason: WriteGateReason::DisclosureBlocked,
+                detail: "audience_unresolvable".into(),
+                missing_cap: None,
+                auth_state: None,
+                channel_error: Box::new(ChannelError::write_forbidden()),
+            },
+            true,
+        );
+        assert!(
+            !zh_aud.contains("敏感词") && zh_aud.contains("会被谁看到"),
+            "zh-CN audience_unresolvable copy wrong: {zh_aud}"
+        );
+        assert!(
+            !en_aud.to_ascii_lowercase().contains("sensitive")
+                && en_aud.to_ascii_lowercase().contains("who will see"),
+            "en audience_unresolvable copy wrong: {en_aud}"
+        );
+
+        let driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        let mut degraded = driver.hello().await.expect("hello");
+        degraded.auth_state = AuthState::Degraded;
+        let degraded_err = check_writable(&degraded).unwrap_err().to_string();
+        assert!(
+            !degraded_err.contains("auth_state=degraded"),
+            "check_writable(Degraded) must not expose auth_state=degraded: {degraded_err}"
+        );
+
+        // S-7: missing_permission must recognize `[hub_write_gate missing_cap]` in both zh-CN & en.
+        let missing_cap = WriteGateDenial {
+            reason: WriteGateReason::MissingCap,
+            detail: "diagnostic detail".into(),
+            missing_cap: Some("msg.send_as_user"),
+            auth_state: None,
+            channel_error: Box::new(ChannelError::write_forbidden()),
+        };
+        let zh_cap = steve_i18n::with(steve_i18n::ZH_CN, || missing_cap.user_message());
+        let en_cap = steve_i18n::with(steve_i18n::EN, || missing_cap.user_message());
+        assert!(
+            crate::outbound::missing_permission(&zh_cap),
+            "zh-CN MissingCap should match missing_permission: {zh_cap}"
+        );
+        assert!(
+            crate::outbound::missing_permission(&en_cap),
+            "en MissingCap should match missing_permission: {en_cap}"
+        );
     }
 }

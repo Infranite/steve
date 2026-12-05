@@ -83,6 +83,16 @@ pub const CLAIM_STALE_MS: i64 = 10 * 60 * 1000;
 pub const UNCLAIMED_MS: i64 = 30 * 1000;
 /// A reply that could not go out within this long is not sent late by itself: you are asked.
 pub const LATE_MS: i64 = 60 * 60 * 1000;
+/// Base delay for exponential backoff on pre-dispatch local deferrals (for example `Degraded`).
+pub const DEFER_BACKOFF_BASE: Duration = QUEUE_EVERY;
+/// Ceiling for exponential backoff on pre-dispatch local deferrals.
+pub const DEFER_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+/// Exponential multiplier shared by pre-dispatch deferral and unknown resend backoff.
+pub const RETRY_BACKOFF_FACTOR: u32 = 2;
+/// Base delay for retrying `"unknown"` sends inside a provider dedupe window.
+pub const UNKNOWN_RETRY_BASE: Duration = Duration::from_secs(5);
+/// Ceiling for retrying `"unknown"` sends inside a provider dedupe window.
+pub const UNKNOWN_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// The choices on a message that may be out (sent, no answer, past the provider's dedupe window).
 pub const UNKNOWN_OPTIONS: [&str; 3] = ["sent", "retry", "discard"];
 /// Options of the decision after a failed send.
@@ -117,6 +127,7 @@ pub fn missing_permission(error: &str) -> bool {
         "没有开通这个权限",
         "授权里没有",
         "没有开启「",
+        "[hub_write_gate missing_cap]",
     ]
     .iter()
     .any(|m| error.contains(m))
@@ -922,7 +933,10 @@ fn recovery_metadata(
         .ok_or_else(|| ApiError::not_found("决定"))?;
     let message = row.subject_id;
     let question = row.question;
-    let managed = kind == "missing_permission" && error.contains("没有开启「msg.send_as_user」");
+    let managed = kind == "missing_permission"
+        && (error.contains("没有开启「msg.send_as_user」")
+            || (error.contains("[hub_write_gate missing_cap]")
+                && error.contains("msg.send_as_user")));
     let data = json!({"recovery": {
         "kind": kind, "scope": scope, "source": if managed { "steve.connection_capability" } else { &adapter },
         "provider": adapter, "code": if managed { Some("capability_disabled") } else { code }, "rpc_code": rpc_code, "error": error,
@@ -2026,7 +2040,15 @@ pub struct Outbox {
     /// cards it leaves open never hold up the ones after them ([`Outbox::expire_stale`]).
     expiry_cursor: Mutex<Option<(i64, String)>>,
     // Transient per-row deferrals do not change claims or authorization. A restart retries immediately.
-    deferred: steve_runtime::due::RowDeadlines,
+    deferred: Arc<steve_runtime::due::RowDeadlines>,
+    // Exponential backoff deadlines for `"unknown"` sends waiting inside their dedupe window.
+    unknown_deferred: Arc<steve_runtime::due::RowDeadlines>,
+    // Per-row attempt counters driving exponential deferral backoff.
+    defer_attempts: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+    // Active queue wake handle set by `spawn_queue` so restored readiness wakes `due_loop`.
+    queue_wake: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    // Hook registered onto `Channels` so readiness recovery clears deferrals immediately.
+    wake_hook: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "fake")]
     before_attempt: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
@@ -2044,6 +2066,19 @@ struct PreparedSend {
 struct SendBody {
     text: String,
     at: Vec<String>,
+    fresh_first_attempt: bool,
+}
+
+fn is_owner_trigger_source(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &SpaceRow,
+    src_id: &str,
+) -> ChannelResult<bool> {
+    Ok(
+        crate::arbiter::command(r, ws, space, &space.connection_id, src_id)?
+            .is_some_and(|cmd| cmd.from_self),
+    )
 }
 
 struct SendAttempt<'a> {
@@ -2454,7 +2489,57 @@ impl SendAttempt<'_> {
         Ok(None)
     }
 
-    fn waits_for_connection(&self) -> ChannelResult<bool> {
+    async fn defer_before_send(
+        &self,
+        error: &str,
+        undo_attempt: bool,
+    ) -> ChannelResult<SendOutcome> {
+        enum DeferDecision {
+            Skipped,
+            Deferred { expiry_at: Option<i64> },
+            Expired,
+        }
+
+        let ch = self.ch;
+        let row = self.row;
+        let claim = self.claim;
+        let now = ch.now();
+        let decision = ch.store().write(|w| -> ChannelResult<DeferDecision> {
+            if !delivery_repo::has_claim(w, &row.id, claim)? {
+                return Ok(DeferDecision::Skipped);
+            }
+            let anchor = message_repo::defer_anchor(w, &row.id, row.decision_id.as_deref())?;
+            let is_notification = steve_store::notification_repo::by_output(w, &row.id)?.is_some();
+            let expiry_at = (!is_notification)
+                .then(|| anchor.map(|a| a.saturating_add(LATE_MS)))
+                .flatten();
+            if expiry_at.is_some_and(|exp| now >= exp) {
+                return Ok(DeferDecision::Expired);
+            }
+            if undo_attempt {
+                send_state::reset_unstarted_attempt(w, &row.id)?;
+            }
+            send_state::keep(w, &row.id, self.auth)?;
+            send_state::error(w, &row.id, error)?;
+            delivery_repo::release_claim(w, &row.id, claim)?;
+            Ok(DeferDecision::Deferred { expiry_at })
+        })?;
+
+        match decision {
+            DeferDecision::Skipped => Ok(SendOutcome::Skipped),
+            DeferDecision::Deferred { expiry_at } => {
+                self.outbox.defer_row_backoff(&row.id, now, expiry_at);
+                Ok(SendOutcome::Skipped)
+            }
+            DeferDecision::Expired => {
+                let r = self.outbox.failed(ch, row, self.auth, error, None, claim);
+                ch.react_answered(&row.id, false).await;
+                r
+            }
+        }
+    }
+
+    async fn waits_for_connection(&self) -> ChannelResult<Option<SendOutcome>> {
         let ch = self.ch;
         let row = self.row;
         let space = &self.prepared.space;
@@ -2469,9 +2554,20 @@ impl SendAttempt<'_> {
         if waits {
             ch.store()
                 .write(|w| delivery_repo::release_claim(w, &row.id, claim))?;
-            return Ok(true);
+            return Ok(Some(SendOutcome::Skipped));
         }
-        Ok(false)
+        if !self.again
+            && row.sent.is_none()
+            && ch.drivers().get(&space.connection_id).is_some_and(|b| {
+                b.effective_hello().auth_state == steve_channel_api::AuthState::Degraded
+            })
+        {
+            let outcome = self
+                .defer_before_send(&steve_i18n::t!("channels.ext_ws.session_degraded"), false)
+                .await?;
+            return Ok(Some(outcome));
+        }
+        Ok(None)
     }
 
     fn connection(
@@ -2527,9 +2623,16 @@ impl SendAttempt<'_> {
                 steve_store::notification_repo::postpone_delivery(w, &row.id, now + 10_000)?;
                 return Ok(None);
             }
-            Ok(Some(send_state::attempt(w, &row.id, auth, text, at, now)?))
+            let fresh_first_attempt =
+                send_state::get(w, &row.id)?.is_none_or(|s| s.first_at.is_none());
+            let (text, at) = send_state::attempt(w, &row.id, auth, text, at, now)?;
+            Ok(Some(SendBody {
+                text,
+                at,
+                fresh_first_attempt,
+            }))
         })?;
-        Ok(attempted.map(|(text, at)| SendBody { text, at }))
+        Ok(attempted)
     }
 
     async fn invoke(
@@ -2545,27 +2648,41 @@ impl SendAttempt<'_> {
         let in_thread = self.prepared.in_thread;
         let text = &body.text;
         let at = body.at.clone();
-        let is_owner_trigger = |src_id: &str| {
-            ch.store()
-                .read(|r| -> ChannelResult<bool> {
-                    Ok(
-                        crate::arbiter::command(r, &row.ws, space, &space.connection_id, src_id)?
-                            .is_some_and(|cmd| cmd.from_self),
-                    )
-                })
-                .unwrap_or(false)
-        };
-        let owner_command = mode == Mode::Own
+        let needs_owner_trigger_check = mode == Mode::Own
             && match self.auth {
-                Auth::Trigger { source } => is_owner_trigger(source),
-                Auth::Decision { .. } if row.on_behalf == "proxy" => ch
-                    .store()
-                    .read(|r| source_of_row(r, row))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|(src_id, _)| is_owner_trigger(&src_id)),
+                Auth::Trigger { .. } => true,
+                Auth::Decision { .. } => row.on_behalf == "proxy",
                 _ => false,
             };
+        let owner_command = if needs_owner_trigger_check {
+            ch.store()
+                .read(|r| -> ChannelResult<bool> {
+                    match self.auth {
+                        Auth::Trigger { source } => {
+                            is_owner_trigger_source(r, &row.ws, space, source)
+                        }
+                        Auth::Decision { .. } => {
+                            let bound = message_repo::bound_sources(r, row)?;
+                            if !bound.is_empty() {
+                                for src_id in &bound {
+                                    if !is_owner_trigger_source(r, &row.ws, space, src_id)? {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(true)
+                            } else if let Some((src_id, _)) = source_of_row(r, row)? {
+                                is_owner_trigger_source(r, &row.ws, space, &src_id)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                        _ => Ok(false),
+                    }
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
         match (mode, self.outbox.as_user.get(adapter)) {
             (Mode::Own, Some(u)) => {
                 let to = match &row.reply_to {
@@ -2660,6 +2777,7 @@ impl SendAttempt<'_> {
             tracing::info!(message = %row.id, "channel send answered after its claim was taken over");
             return Ok(SendOutcome::Skipped);
         }
+        self.outbox.clear_row_backoff(&row.id);
         ch.react_answered(&row.id, true).await;
         Ok(SendOutcome::Sent { external_id: ext })
     }
@@ -2667,7 +2785,7 @@ impl SendAttempt<'_> {
     async fn settle(
         &self,
         sent: Result<Sent, ProviderError>,
-        text: &str,
+        body: &SendBody,
     ) -> ChannelResult<SendOutcome> {
         let ch = self.ch;
         let row = self.row;
@@ -2676,7 +2794,17 @@ impl SendAttempt<'_> {
         let claim = self.claim;
         let again = self.again;
         match sent {
-            Ok(out) => self.sent(out, text).await,
+            Ok(out) => self.sent(out, &body.text).await,
+
+            // Pre-dispatch deferral (e.g., AuthState::Degraded or temporary local store error
+            // before any upstream write RPC ran): undo the unstarted attempt, stay pending with
+            // first_at = NULL, and back off until readiness recovers or LATE_MS expires.
+            Err(ProviderError::Deferred(e))
+                if !again && row.sent.is_none() && body.fresh_first_attempt =>
+            {
+                self.defer_before_send(&e, true).await
+            }
+            Err(ProviderError::Deferred(e)) => self.outbox.unknown(ch, row, &e, claim),
 
             // sent, no (readable) answer: it may be out. Not failed, not offered for a retry; the
             // queue sends it again under the same dedupe key while the provider drops repeats, or
@@ -3337,6 +3465,24 @@ impl DeliveryWrite<'_> {
 
 impl Outbox {
     pub fn new(link: OutLink) -> Self {
+        let deferred = Arc::new(steve_runtime::due::RowDeadlines::default());
+        let unknown_deferred = Arc::new(steve_runtime::due::RowDeadlines::default());
+        let defer_attempts = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let queue_wake: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::new(Mutex::new(None));
+        let wake_hook: Arc<dyn Fn() + Send + Sync> = {
+            let deferred = Arc::clone(&deferred);
+            let unknown_deferred = Arc::clone(&unknown_deferred);
+            let defer_attempts = Arc::clone(&defer_attempts);
+            let queue_wake = Arc::clone(&queue_wake);
+            Arc::new(move || {
+                deferred.clear();
+                unknown_deferred.clear();
+                lock(&defer_attempts).clear();
+                if let Some(notify) = lock(&queue_wake).clone() {
+                    notify.notify_one();
+                }
+            })
+        };
         Self {
             background: Mutex::new(tokio::task::JoinSet::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
@@ -3345,7 +3491,11 @@ impl Outbox {
             rewriting: Arc::default(),
             converting: Arc::default(),
             expiry_cursor: Mutex::new(None),
-            deferred: steve_runtime::due::RowDeadlines::default(),
+            deferred,
+            unknown_deferred,
+            defer_attempts,
+            queue_wake,
+            wake_hook,
             #[cfg(feature = "fake")]
             before_attempt: Mutex::new(None),
         }
@@ -3421,6 +3571,7 @@ impl Outbox {
     fn bind(&self, ch: &Channels) {
         self.link.bind_clock(ch.modules().clock.clone());
         self.bind_drivers(ch.drivers());
+        ch.register_outbox_wake(Arc::downgrade(&self.wake_hook));
     }
 
     /// [`Outbound::deliver`] with the check result (for `steve_reply_source`'s answer).
@@ -3627,8 +3778,8 @@ impl Outbox {
         if let Some(outcome) = attempt.review_retry().await? {
             return Ok(outcome);
         }
-        if attempt.waits_for_connection()? {
-            return Ok(SendOutcome::Skipped);
+        if let Some(outcome) = attempt.waits_for_connection().await? {
+            return Ok(outcome);
         }
         let cx = match attempt.connection()? {
             Ok(cx) => cx,
@@ -3648,7 +3799,7 @@ impl Outbox {
             return Ok(SendOutcome::Skipped);
         };
         let sent = attempt.invoke(&cx, &body).await;
-        attempt.settle(sent, &body.text).await
+        attempt.settle(sent, &body).await
     }
 
     /// A send without an answer: `unknown`, the try kept ([`send_state`]).
@@ -3660,7 +3811,7 @@ impl Outbox {
         claim: i64,
     ) -> ChannelResult<SendOutcome> {
         tracing::info!(message = %row.id, error, "channel message: no answer, may be out");
-        ch.store().write(|w| -> ChannelResult<()> {
+        let recorded_attempts = ch.store().write(|w| -> ChannelResult<Option<i64>> {
             if !delivery_repo::transition(
                 w,
                 &row.id,
@@ -3668,9 +3819,12 @@ impl Outbox {
                 "unknown",
                 SentAt::ClearClaim(claim),
             )? {
-                return Ok(());
+                return Ok(None);
             }
             send_state::error(w, &row.id, error)?;
+            let attempts = send_state::get(w, &row.id)?
+                .map(|s| s.attempts)
+                .unwrap_or(1);
             steve_store::audit_repo::record(
                 w,
                 &row.ws,
@@ -3680,8 +3834,13 @@ impl Outbox {
                 &json!({"space": row.space_id}),
             )?;
             channel_message_repo::emit(w, &row.ws, &row.space_id, &row.id);
-            Ok(())
+            Ok(Some(attempts))
         })?;
+        if let Some(attempts) = recorded_attempts {
+            self.deferred.remove(&row.id);
+            let attempt_idx = u32::try_from(attempts.saturating_sub(1).max(0)).unwrap_or(u32::MAX);
+            self.defer_unknown_backoff(&row.id, ch.now(), attempt_idx);
+        }
         Ok(SendOutcome::Unknown {
             error: error.into(),
         })
@@ -3780,6 +3939,9 @@ impl Outbox {
             channel_message_repo::emit(w, &row.ws, &row.space_id, &row.id);
             Ok(Some(Some(d)))
         })?;
+        if d.is_some() {
+            self.clear_row_backoff(&row.id);
+        }
         Ok(match d {
             Some(Some(decision_id)) => SendOutcome::Failed {
                 error: error.into(),
@@ -3873,6 +4035,7 @@ impl Outbox {
         // An explicit recovery pass must recheck freshly resumed connections immediately.
         // Background DueSource passes alone observe the transient per-row retry deadlines.
         self.deferred.clear();
+        self.unknown_deferred.clear();
         self.maintain(ch).await;
         let sent = match self.send_ready(ch, ch.now()).await {
             Ok(n) => n,
@@ -4059,6 +4222,59 @@ impl Outbox {
             .defer(id, now.saturating_add(QUEUE_EVERY.as_millis() as i64));
     }
 
+    fn next_defer_delay_ms(
+        &self,
+        id: &str,
+        base: Duration,
+        max: Duration,
+        attempt_override: Option<u32>,
+    ) -> i64 {
+        let attempt = match attempt_override {
+            Some(a) => a,
+            None => {
+                let mut attempts = lock(&self.defer_attempts);
+                let current = attempts.get(id).copied().unwrap_or(0);
+                attempts.insert(id.to_owned(), current.saturating_add(1));
+                current
+            }
+        };
+        let backoff = steve_runtime::policy::Backoff {
+            base,
+            max,
+            factor: RETRY_BACKOFF_FACTOR,
+            jitter: steve_runtime::policy::Jitter::None,
+            attempts: None,
+            reset_after: None,
+        };
+        backoff
+            .sample_delay(attempt)
+            .as_millis()
+            .min(i64::MAX as u128) as i64
+    }
+
+    fn defer_row_backoff(&self, id: &str, now: i64, expiry_at: Option<i64>) {
+        let delay_ms = self.next_defer_delay_ms(id, DEFER_BACKOFF_BASE, DEFER_BACKOFF_MAX, None);
+        let mut deadline = now.saturating_add(delay_ms);
+        if let Some(exp) = expiry_at {
+            // Wake right when LATE_MS elapses rather than overshooting up to DEFER_BACKOFF_MAX.
+            deadline = deadline.min(exp);
+        }
+        self.deferred.defer(id, deadline);
+    }
+
+    fn defer_unknown_backoff(&self, id: &str, now: i64, attempt: u32) {
+        let delay_ms =
+            self.next_defer_delay_ms(id, UNKNOWN_RETRY_BASE, UNKNOWN_RETRY_MAX, Some(attempt));
+        self.unknown_deferred
+            .defer(id, now.saturating_add(delay_ms));
+    }
+
+    fn clear_row_backoff(&self, id: &str) {
+        self.deferred.remove(id);
+        self.unknown_deferred.remove(id);
+        lock(&self.defer_attempts).remove(id);
+    }
+
     async fn send_ready(&self, ch: &Channels, now: i64) -> ChannelResult<usize> {
         // B3: only due messages are selected before the LIMIT, so approved ones still inside their
         // delay can't fill the batch and starve those that are due
@@ -4183,12 +4399,12 @@ impl Outbox {
 
     /// A direct reply that did not go out in time: `failed`, with a retry / rewrite / discard card.
     fn ask_late(&self, ch: &Channels, id: &str) -> ChannelResult<()> {
-        ch.store().write(|w| -> ChannelResult<()> {
+        let transitioned = ch.store().write(|w| -> ChannelResult<bool> {
             let Some(row) = channel_message_repo::outbound::send_row(w, id)? else {
-                return Ok(());
+                return Ok(false);
             };
             if !delivery_repo::transition(w, id, &["pending"], "failed", SentAt::Clear)? {
-                return Ok(());
+                return Ok(false);
             }
             send_state::forget(w, id)?;
             let space = steve_store::channel_spaces::rows::get(w, &row.space_id)?
@@ -4204,8 +4420,12 @@ impl Outbox {
                 &FAIL_OPTIONS,
             )?;
             channel_message_repo::emit(w, &row.ws, &row.space_id, id);
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        if transitioned {
+            self.clear_row_backoff(id);
+        }
+        Ok(())
     }
 
     /// `unknown` messages: within the provider's dedupe window ([`ChannelAdapter::send_dedup`],
@@ -4231,6 +4451,8 @@ impl Outbox {
                 return 0;
             }
         };
+        self.unknown_deferred
+            .retain_live(rows.iter().map(|(id, _, _)| id.as_str()));
         let mut n = 0;
         for (m, window, first_at) in rows {
             let window = window.map(|d| d.as_millis() as i64);
@@ -4240,12 +4462,22 @@ impl Outbox {
                 _ => false,
             };
             if !resend {
+                self.clear_row_backoff(&m);
                 if let Err(e) = self.ask_unknown(ch, &m) {
                     tracing::warn!(message = m, "unknown send not asked about: {e}");
                 }
                 continue;
             }
+            if self
+                .unknown_deferred
+                .not_before(&m)
+                .is_some_and(|at| now < at)
+            {
+                continue;
+            }
             let Some(st) = st else { continue };
+            let attempt = u32::try_from(st.attempts.max(0)).unwrap_or(u32::MAX);
+            self.defer_unknown_backoff(&m, now, attempt);
             // the window is checked again where it is claimed
             match self.send_as(ch, &m, &st.auth, true).await {
                 Ok(SendOutcome::Sent { .. }) => n += 1,
@@ -4258,9 +4490,9 @@ impl Outbox {
 
     /// A message that may be out: a `fail` card with [`UNKNOWN_OPTIONS`].
     fn ask_unknown(&self, ch: &Channels, id: &str) -> ChannelResult<()> {
-        ch.store().write(|w| -> ChannelResult<()> {
+        let asked = ch.store().write(|w| -> ChannelResult<bool> {
             let Some(row) = channel_message_repo::outbound::send_row(w, id)? else {
-                return Ok(());
+                return Ok(false);
             };
             let space = steve_store::channel_spaces::rows::get(w, &row.space_id)?
                 .ok_or_else(|| ApiError::not_found("空间"))?;
@@ -4275,8 +4507,12 @@ impl Outbox {
                 &UNKNOWN_OPTIONS,
             )?;
             channel_message_repo::emit(w, &row.ws, &row.space_id, id);
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        if asked {
+            self.clear_row_backoff(id);
+        }
+        Ok(())
     }
 
     /// Owns the durable send loop and the independent 2s maintenance pass.
@@ -4289,6 +4525,8 @@ impl Outbox {
         let clock = ch.modules().clock.clone();
         let weak = ch.downgrade();
         let wake = ch.store().commit_wake(QUEUE_WAKE_TABLES);
+        *lock(&self.queue_wake) = Some(wake.clone());
+        self.bind(ch);
         let ended = weak.clone().closed();
         struct Scope(Arc<Outbox>);
         impl Drop for Scope {

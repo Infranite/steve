@@ -217,6 +217,50 @@ pub fn forget(w: &mut W<'_>, message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Undoes the optimistic attempt increment/timestamp written by [`attempt`] when the caller
+/// defers before any upstream write RPC is dispatched.
+pub fn reset_unstarted_attempt(w: &mut W<'_>, message: &str) -> Result<()> {
+    let delivery_attempts: Option<i64> = w.one(
+        Query::select()
+            .column("attempts")
+            .from("output_deliveries")
+            .and_where(Expr::col("message_id").eq(message)),
+        |row| row.get(0),
+    )?;
+    if let Some(attempts) = delivery_attempts {
+        let next = std::cmp::max(attempts - 1, 0);
+        let mut up = Query::update();
+        up.table("output_deliveries")
+            .value("attempts", next)
+            .and_where(Expr::col("message_id").eq(message));
+        if next == 0 {
+            up.value("last_attempt_at", Option::<i64>::None);
+        }
+        w.exec(&up)?;
+    }
+
+    let state_attempts: Option<i64> = w.one(
+        Query::select()
+            .column("attempts")
+            .from("chan_send_state")
+            .and_where(Expr::col("message_id").eq(message)),
+        |row| row.get(0),
+    )?;
+    if let Some(attempts) = state_attempts {
+        let next = std::cmp::max(attempts - 1, 0);
+        w.exec(
+            Query::update()
+                .table("chan_send_state")
+                .value("first_at", Option::<i64>::None)
+                .value("text", Option::<String>::None)
+                .value("at", Option::<String>::None)
+                .value("attempts", next)
+                .and_where(Expr::col("message_id").eq(message)),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn last_error(r: &mut impl Read, message: &str) -> Result<Option<String>> {
     let error: Option<String> = r
         .one(

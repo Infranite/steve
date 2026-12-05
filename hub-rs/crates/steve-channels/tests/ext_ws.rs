@@ -4072,3 +4072,857 @@ async fn ext_ws_reconnect_with_degraded_restricted_preserves_forbidden_policy_an
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expires() {
+    use steve_channels::outbound::{FAIL_OPTIONS, LATE_MS, QueueDue};
+    use steve_modules::accounts::connections::BlockScope;
+    use steve_runtime::due::DueSource;
+    use steve_store::channel_spaces::preferences::{self as space_prefs, Preference};
+    use steve_store::testkit::channels as tk_ch;
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("degraded e2e driver ready", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+
+    fake.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::new("oc_sibling_deg"),
+            kind: V2SpaceKind::Group,
+            name: "Sibling Group".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(2),
+            human_member_count: Some(2),
+            bot_member_count: Some(0),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        false,
+    );
+    fake.inject_message(
+        RemoteSpaceId::from("oc_sibling_deg"),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("sibling ping"),
+        None,
+        None,
+    );
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("main ping"),
+        None,
+        None,
+    );
+    let peer_ext = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+
+    let ids_slot = Arc::new(Mutex::new(None::<(String, String, String)>));
+    eventually("spaces and peer message persisted", || {
+        let store = h.env.store();
+        let peer_ext = peer_ext.clone();
+        let conn_id = conn.clone();
+        let slot = ids_slot.clone();
+        async move {
+            let res = store.read(|r| -> steve_channels::ChannelResult<_> {
+                let g = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?;
+                let sib = spaces::find_as(r, WS, &conn_id, "oc_sibling_deg", None)?;
+                let pm = match g.as_ref() {
+                    Some(s) => steve_store::channel_message_repo::ingress::by_external(
+                        r, &s.id, &peer_ext,
+                    )?,
+                    None => None,
+                };
+                Ok((g.map(|s| s.id), sib.map(|s| s.id), pm))
+            });
+            if let Ok((Some(g), Some(sib), Some(pm))) = res {
+                *slot.lock().unwrap() = Some((g, sib, pm));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (group_space_id, sibling_space_id, peer_msg_id) = ids_slot.lock().unwrap().clone().unwrap();
+
+    let store = h.env.store();
+    let who = caller(WS, ME);
+    let due = QueueDue {
+        channels: h.channels.downgrade(),
+        outbox: h.outbox.clone(),
+    };
+    let approve_and_make_due = |key: &str, text: &str| {
+        let store = store.clone();
+        let outbox = h.outbox.clone();
+        let channels = h.channels.clone();
+        let modules = h.env.modules.clone();
+        let who = who.clone();
+        let peer_msg_id = peer_msg_id.clone();
+        let key = key.to_string();
+        let text = text.to_string();
+        async move {
+            let d = outbox
+                .submit(
+                    &channels,
+                    &who,
+                    DeliveryIntent {
+                        key,
+                        identity: PipelineIdentity::AsYou,
+                        content: PipelineContent {
+                            markdown: text,
+                            ..Default::default()
+                        },
+                        source_message_id: Some(peer_msg_id),
+                        space_id: None,
+                        party_id: None,
+                        reason: "reply".into(),
+                        urgency: "normal".into(),
+                    },
+                )
+                .await
+                .expect("submit outbox");
+            eventually("draft check settles", || async {
+                let pending = tk_ch::inspect::messages::message_count_by_draft(&store).unwrap()[0]
+                    .as_i64()
+                    .unwrap();
+                if pending == 0 {
+                    return true;
+                }
+                outbox.send_due(&channels).await;
+                false
+            })
+            .await;
+            steve_modules::decisions::dispatch(
+                &modules,
+                &who,
+                d.decision_id.as_deref().unwrap(),
+                "yes",
+                "",
+            )
+            .expect("approve draft")
+            .expect("decision");
+            d.message_id
+        }
+    };
+
+    // 1. Sustained Degraded: keeps status = "pending", first_at = NULL, exponentially backs off
+    //    (2s -> 4s -> 8s instead of hammering every 2s), and after LATE_MS fails with FAIL_OPTIONS.
+    let m1 = approve_and_make_due("k_deg_sustain", "msg during degraded outage").await;
+    fake.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Allowed,
+        Some("reconnecting".into()),
+    );
+    eventually("driver sees Degraded", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+    })
+    .await;
+
+    let t_send_at = h.env.clock.advance(11_000);
+    due.run_due(t_send_at).await.expect("run_due #1");
+
+    let row1 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m1)
+        .unwrap();
+    assert_eq!(
+        row1.status, "pending",
+        "pre-dispatch Degraded must stay pending, never unknown"
+    );
+    let ss1 = store
+        .read(|r| steve_channels::send_state::get(r, &m1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ss1.first_at, None,
+        "pre-dispatch Degraded must not set first_at"
+    );
+    assert_eq!(ss1.attempts, 0);
+    assert!(fake.sent_messages().is_empty());
+
+    let next1 = due.next_due().await.unwrap().expect("deferred next_due #1");
+    assert_eq!(next1, t_send_at + 2_000);
+
+    let t_half = h.env.clock.advance(1_500);
+    due.run_due(t_half).await.unwrap();
+    assert_eq!(due.next_due().await.unwrap(), Some(next1));
+
+    let t2 = h.env.clock.advance(500);
+    due.run_due(t2).await.unwrap();
+    let next2 = due.next_due().await.unwrap().expect("deferred next_due #2");
+    assert!(
+        next2 >= t2 + 4_000,
+        "exponential backoff #2 must be >=4s, got {}",
+        next2 - t2
+    );
+
+    // 2s later tick is skipped cleanly without retrying!
+    let t_skip = h.env.clock.advance(2_000);
+    due.run_due(t_skip).await.unwrap();
+    assert_eq!(due.next_due().await.unwrap(), Some(next2));
+
+    let t3 = h.env.clock.advance(2_000);
+    due.run_due(t3).await.unwrap();
+    let next3 = due.next_due().await.unwrap().expect("deferred next_due #3");
+    assert!(
+        next3 >= t3 + 8_000,
+        "exponential backoff #3 must be >=8s, got {}",
+        next3 - t3
+    );
+
+    // Reaching LATE_MS (1h) transitions pending -> failed with FAIL_OPTIONS (not UNKNOWN_OPTIONS).
+    let target_late = t_send_at + LATE_MS + 1;
+    let t_late = h.env.clock.advance(target_late - t3);
+    due.run_due(t_late).await.unwrap();
+    let failed1 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m1)
+        .unwrap();
+    assert_eq!(failed1.status, "failed");
+    let dec1 = failed1.decision.expect("late defer fail decision card");
+    assert_eq!(
+        dec1.options.iter().map(String::as_str).collect::<Vec<_>>(),
+        FAIL_OPTIONS
+    );
+    assert!(
+        !dec1.question.contains("可能已经发出"),
+        "must not claim possibly sent: {}",
+        dec1.question
+    );
+    assert!(
+        store
+            .read(|r| steve_channels::write_blocks::active(r, &conn, &sibling_space_id, t_late))
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Degraded -> recovers to Ready while ReplyAsYou::Off: fails immediately (NOT unknown).
+    fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually("driver ready for m2 setup", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+    })
+    .await;
+    let m2 = approve_and_make_due("k_deg_rec_local", "msg recovers into reply_off").await;
+    fake.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Allowed,
+        Some("reconnecting".into()),
+    );
+    eventually("driver Degraded for m2", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+    })
+    .await;
+    let t_m2 = h.env.clock.advance(11_000);
+    due.run_due(t_m2).await.unwrap();
+    assert_eq!(
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m2)
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    store
+        .write(|w| {
+            space_prefs::set(
+                w,
+                WS,
+                &group_space_id,
+                Preference::ReplyAsYou("off"),
+                t_m2 + 1,
+            )
+        })
+        .unwrap();
+    fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually("driver Ready for m2", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+    })
+    .await;
+    due.run_due(h.channels.now()).await.unwrap();
+    let res2 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m2)
+        .unwrap();
+    assert_eq!(
+        res2.status, "failed",
+        "recovered local refusal must become failed, not unknown"
+    );
+    assert!(
+        res2.decision
+            .as_ref()
+            .is_some_and(|d| d.question.contains("[hub_write_gate reply_as_you_off]")),
+        "expected reply_as_you_off card: {:?}",
+        res2.decision
+    );
+    assert!(
+        store
+            .read(|r| steve_channels::write_blocks::active(
+                r,
+                &conn,
+                &sibling_space_id,
+                h.channels.now()
+            ))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Degraded -> recovers to Ready -> upstream -32006 WriteForbidden:
+    //    becomes failed AND records 24h connection write block (NOT swallowed into unknown).
+    store
+        .write(|w| {
+            space_prefs::set(
+                w,
+                WS,
+                &group_space_id,
+                Preference::ReplyAsYou("draft"),
+                h.channels.now() + 1,
+            )
+        })
+        .unwrap();
+    let m3 = approve_and_make_due("k_deg_rec_ext32006", "msg recovers into -32006").await;
+    fake.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Allowed,
+        Some("reconnecting".into()),
+    );
+    eventually("driver Degraded for m3", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+    })
+    .await;
+    let t_m3 = h.env.clock.advance(11_000);
+    due.run_due(t_m3).await.unwrap();
+    assert_eq!(
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m3)
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    fake.fail_next_send_with(ChannelError::write_forbidden());
+    fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually("driver Ready for m3", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+    })
+    .await;
+    due.run_due(h.channels.now()).await.unwrap();
+    let res3 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m3)
+        .unwrap();
+    assert_eq!(
+        res3.status, "failed",
+        "recovered -32006 must fail cleanly, not loop as unknown"
+    );
+    let q3 = res3.decision.expect("-32006 decision card").question;
+    assert!(
+        q3.contains("[ext_ws write_forbidden (-32006)]"),
+        "expected -32006 card: {q3}"
+    );
+    let block = store
+        .read(|r| {
+            steve_channels::write_blocks::active(r, &conn, &sibling_space_id, h.channels.now())
+        })
+        .unwrap();
+    assert!(
+        block
+            .as_deref()
+            .is_some_and(|s| s.contains("write_forbidden (-32006)")),
+        "recovered -32006 must record connection write_blocks: {block:?}"
+    );
+    let _ = BlockScope::Connection;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_settle_unknown_applies_backoff_during_dedup_window() {
+    use steve_channels::outbound::QueueDue;
+    use steve_runtime::due::DueSource;
+    use steve_store::testkit::channels as tk_ch;
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("driver ready for unknown backoff test", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("ping"),
+        None,
+        None,
+    );
+    let peer_ext = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+    let peer_slot = Arc::new(Mutex::new(None::<String>));
+    eventually("peer msg stored", || {
+        let store = h.env.store();
+        let peer_ext = peer_ext.clone();
+        let conn_id = conn.clone();
+        let slot = peer_slot.clone();
+        async move {
+            let pm = store
+                .read(|r| -> steve_channels::ChannelResult<_> {
+                    let Some(g) = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(steve_store::channel_message_repo::ingress::by_external(
+                        r, &g.id, &peer_ext,
+                    )?)
+                })
+                .ok()
+                .flatten();
+            if let Some(id) = pm {
+                *slot.lock().unwrap() = Some(id);
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let peer_msg_id = peer_slot.lock().unwrap().clone().unwrap();
+    let store = h.env.store();
+    let who = caller(WS, ME);
+
+    let d = h
+        .outbox
+        .submit(
+            &h.channels,
+            &who,
+            DeliveryIntent {
+                key: "k_unk_backoff".into(),
+                identity: PipelineIdentity::AsYou,
+                content: PipelineContent {
+                    markdown: "hello post-dispatch timeout".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(peer_msg_id),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit outbox");
+    eventually("draft check settles", || async {
+        let pending = tk_ch::inspect::messages::message_count_by_draft(store).unwrap()[0]
+            .as_i64()
+            .unwrap();
+        if pending == 0 {
+            return true;
+        }
+        h.outbox.send_due(&h.channels).await;
+        false
+    })
+    .await;
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &who,
+        d.decision_id.as_deref().unwrap(),
+        "yes",
+        "",
+    )
+    .expect("approve draft")
+    .expect("decision");
+    let now_unk = h.env.clock.advance(11_000);
+    fake.fail_next_send_with(ChannelError::simple(
+        ChannelErrorCode::NetworkTimeout,
+        RetryDirective::Backoff,
+        ErrorScope::Operation,
+    ));
+    let due = QueueDue {
+        channels: h.channels.downgrade(),
+        outbox: h.outbox.clone(),
+    };
+    due.run_due(now_unk)
+        .await
+        .expect("run_due triggers timeout");
+    let ss0 = store
+        .read(|r| steve_channels::send_state::get(r, &d.message_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ss0.attempts, 1);
+    assert!(ss0.first_at.is_some());
+
+    // Start background maintenance queue: must NOT retry every 2s inside the unknown backoff window.
+    let q = h.outbox.clone().spawn_queue(&h.channels);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        store
+            .read(|r| steve_channels::send_state::get(r, &d.message_id))
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1
+    );
+
+    // At +2s and +4s, attempts must still be 1 (initial unknown backoff >= 5s).
+    h.env.clock.advance(2_000);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        store
+            .read(|r| steve_channels::send_state::get(r, &d.message_id))
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1,
+        "settle_unknown must back off past 2s tick"
+    );
+
+    h.env.clock.advance(2_000);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        store
+            .read(|r| steve_channels::send_state::get(r, &d.message_id))
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1,
+        "settle_unknown must back off past 4s tick"
+    );
+
+    // Advance past 5s backoff -> retry succeeds cleanly!
+    h.env.clock.advance(2_000);
+    eventually("unknown message recovers after backoff", || async {
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == d.message_id)
+            .is_some_and(|r| r.status == "sent")
+    })
+    .await;
+    q.stop();
+    q.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_reply_style_message_retry_approve_and_fail_closed_mixed_sources() {
+    use steve_store::channel_spaces::preferences::{self as space_prefs, Preference};
+    use steve_store::testkit::channels as tk_ch;
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("driver ready for reply=message test", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+    h.env
+        .gateway
+        .script("你是一道隐私关卡", r#"{"verdict":"safe","why":"公开询问"}"#);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"text":"已完成查询。","needs_approval":false,"why":"按指令"}"#,
+    );
+    seed::connections::set_channel_trigger(
+        h.env.store(),
+        &json!({"on":true,"words":["/a"],"where":["*"],"who":["*"],"reply":"message","mark":true})
+            .to_string(),
+        &conn,
+    )
+    .expect("set reply=message /a trigger");
+
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("peer msg"),
+        None,
+        None,
+    );
+    let peer_ext = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+    let slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("group and peer msg stored", || {
+        let store = h.env.store();
+        let peer_ext = peer_ext.clone();
+        let conn_id = conn.clone();
+        let slot = slot.clone();
+        async move {
+            let out = store.read(|r| -> steve_channels::ChannelResult<_> {
+                let g = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?;
+                let pm = match g.as_ref() {
+                    Some(s) => steve_store::channel_message_repo::ingress::by_external(
+                        r, &s.id, &peer_ext,
+                    )?,
+                    None => None,
+                };
+                Ok((g.map(|s| s.id), pm))
+            });
+            if let Ok((Some(g), Some(pm))) = out {
+                *slot.lock().unwrap() = Some((g, pm));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (group_space_id, peer_msg_id) = slot.lock().unwrap().clone().unwrap();
+    let store = h.env.store();
+    let who = caller(WS, ME);
+    let now = h.channels.now();
+
+    store
+        .write(|w| {
+            space_prefs::set(
+                w,
+                WS,
+                &group_space_id,
+                Preference::ReplyAsYou("off"),
+                now + 1,
+            )
+        })
+        .unwrap();
+
+    // 1. `reply = "message"` clears `row.reply_to`: retry (`fail/retry`) of failed owner `/a` MUST pass!
+    fake.fail_next_send_with(ChannelError::simple(
+        ChannelErrorCode::UnsupportedContent,
+        RetryDirective::Never,
+        ErrorScope::Operation,
+    ));
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 重试发送"),
+        None,
+        None,
+    );
+    let failed_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("failed owner /a with reply=message enters failed", || {
+        let slot = failed_slot.clone();
+        async move {
+            let found = tk_ch::outbound(store)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == "failed" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (m_retry, d_retry) = failed_slot.lock().unwrap().clone().unwrap();
+    let row_retry = store
+        .read(|r| steve_store::channel_message_repo::outbound::send_row(r, &m_retry))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_retry.reply_to, None, "reply=message clears reply_to");
+    assert_eq!(row_retry.on_behalf, "proxy");
+
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &d_retry, "retry", "")
+        .expect("retry dispatch")
+        .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 1);
+    assert_eq!(fake.sent_messages().len(), 1);
+
+    // 2. `approve/yes` on owner `/a` draft (`needs_approval = true`) under `reply = "message"` MUST pass!
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"text":"草稿待审批。","needs_approval":true,"why":"需要确认"}"#,
+    );
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 写个草稿"),
+        None,
+        None,
+    );
+    let draft_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("draft owner /a under reply=message created", || {
+        let slot = draft_slot.clone();
+        let outbox = h.outbox.clone();
+        let channels = h.channels.clone();
+        async move {
+            let found = tk_ch::outbound(store)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == "draft" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                outbox.send_due(&channels).await;
+                false
+            }
+        }
+    })
+    .await;
+    let (m_approve, d_approve) = draft_slot.lock().unwrap().clone().unwrap();
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &d_approve, "yes", "")
+        .expect("approve draft")
+        .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 1);
+    assert_eq!(fake.sent_messages().len(), 2);
+    assert_eq!(
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m_approve)
+            .unwrap()
+            .status,
+        "sent"
+    );
+
+    // 3. Multi-source bound row containing ANY non-owner source MUST fail closed as `reply_as_you_off`.
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 混入他人源"),
+        None,
+        None,
+    );
+    let mixed_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("mixed-source owner /a draft created", || {
+        let slot = mixed_slot.clone();
+        let outbox = h.outbox.clone();
+        let channels = h.channels.clone();
+        async move {
+            let found = tk_ch::outbound(store)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == "draft" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                outbox.send_due(&channels).await;
+                false
+            }
+        }
+    })
+    .await;
+    let (m_mixed, d_mixed) = mixed_slot.lock().unwrap().clone().unwrap();
+    store
+        .write(|w| {
+            steve_store::channel_message_repo::incoming_reactions::record_reply_source(
+                w,
+                &m_mixed,
+                &peer_msg_id,
+            )
+        })
+        .unwrap();
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &d_mixed, "yes", "")
+        .expect("approve mixed draft")
+        .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 0);
+    let mixed_err = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m_mixed)
+        .and_then(|r| r.decision)
+        .expect("fail card for mixed sources")
+        .question;
+    assert!(
+        mixed_err.contains("[hub_write_gate reply_as_you_off]"),
+        "mixed source must fail closed as reply_as_you_off, got: {mixed_err}"
+    );
+    assert_eq!(fake.sent_messages().len(), 2);
+}

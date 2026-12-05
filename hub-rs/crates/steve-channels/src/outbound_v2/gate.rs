@@ -326,9 +326,12 @@ impl WriteGateDenial {
             WriteGateReason::SpaceNotFound => {
                 steve_i18n::t!("channels.write_gate.space_not_found")
             }
-            WriteGateReason::SpaceInactive => {
-                steve_i18n::t!("channels.write_gate.space_inactive", detail = self.detail)
-            }
+            WriteGateReason::SpaceInactive => match self.detail.as_str() {
+                "archived" => steve_i18n::t!("channels.write_gate.space_inactive_archived"),
+                "disbanded" => steve_i18n::t!("channels.write_gate.space_inactive_disbanded"),
+                "left" => steve_i18n::t!("channels.write_gate.space_inactive_left"),
+                _ => steve_i18n::t!("channels.write_gate.space_inactive", detail = self.detail),
+            },
             WriteGateReason::WriteBlocked => {
                 steve_i18n::t!("channels.write_gate.write_blocked")
             }
@@ -351,10 +354,14 @@ impl WriteGateDenial {
                 steve_i18n::t!("channels.write_gate.live_turn_non_private_audience")
             }
             WriteGateReason::DisclosureBlocked => {
-                steve_i18n::t!(
-                    "channels.write_gate.disclosure_blocked",
-                    detail = self.detail
-                )
+                if self.detail == "audience_unresolvable" {
+                    steve_i18n::t!("channels.write_gate.disclosure_audience_unknown")
+                } else {
+                    steve_i18n::t!(
+                        "channels.write_gate.disclosure_blocked",
+                        detail = self.detail
+                    )
+                }
             }
             WriteGateReason::StoreError => steve_i18n::t!("channels.write_gate.store_error"),
         }
@@ -414,6 +421,12 @@ pub fn check_driver_writable_detailed(
         Ok(()) => Ok(()),
         Err(denial) => {
             record_gate(path, denial.reason.as_label());
+            tracing::warn!(
+                path = path.as_label(),
+                reason = denial.reason.as_label(),
+                detail = %denial.detail,
+                "channel.v2 driver write gate refused outbound write"
+            );
             Err(denial)
         }
     }
