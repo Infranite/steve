@@ -435,7 +435,6 @@ export default {
     phTags: "例如：加一个叫「法务」的标签，管合同和合规审查",
     phModels: "例如：对话回答改用 Codex，研究想深一点",
     phNotify: "例如：免打扰改成 22 点到 9 点",
-    phLook: "例如：打开减弱动态效果",
     phData: "例如：会话记录保留一年",
   },
   general: {
@@ -541,7 +540,7 @@ export default {
     sizeKinds: { body: "正文与对话", heading: "标题", meta: "次要信息", code: "代码与终端" },
     sizeSteps: { sm: "小", md: "标准", lg: "大", xl: "特大" },
     reduceMotion: "减弱动态效果",
-    reduceMotionSub: "也会跟随系统设置",
+    reduceMotionSub: "未设置时跟随系统；只影响这台设备",
     palette: "配色与字体",
     paletteNote: "只影响这台设备，选了就生效。",
     morePlugins: "更多主题可以作为插件安装",

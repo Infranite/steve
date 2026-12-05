@@ -20,7 +20,6 @@ import i18n, { t } from "./i18n"
 import { decisionText } from "./i18n/decision"
 import type { StateUpdate, RFile, PlanStep, RHold, RLocalNodeUpdating, RQueued, A2uiRecord, A2uiSubmit, RAnnotation } from "./api"
 import type { Cite } from "./api/knowledge"
-import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
@@ -710,7 +709,6 @@ function applyShell(s: Shell) {
   st.dismissedAlerts = s.dismissedAlerts ?? []
   st.settings = s.settings
   st.modules = s.modules
-  applyLook(s.settings)
   st.cfg = { ...s.settings, accDefault: ACC[s.settings.accDefault] ?? ACC.auto }
   st.owner = !!s.owner
   /* the tour shows on an empty instance until this browser finished it, or the owner met Steve or said no (the Hub remembers that) */

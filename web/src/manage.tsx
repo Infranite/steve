@@ -7,7 +7,7 @@ import { Trans } from "react-i18next"
 import { WorkspaceDisk } from "@/disk-settings"
 import { HubData } from "@/backup-settings"
 import { OutboxDead } from "@/outbox-settings"
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import { ChevronRightIcon, PlusIcon, LayoutTemplateIcon, FilePlusIcon, MoreHorizontalIcon, CopyIcon, TrashIcon, SparklesIcon, SlidersHorizontalIcon, ListChecksIcon, TagIcon, BellIcon, SunMoonIcon, DatabaseIcon, InfoIcon, PencilIcon, CheckIcon, LayersIcon, FolderIcon, BotIcon, ListTodoIcon, ClockIcon, EyeIcon, HandIcon, ShieldOffIcon, ShieldAlertIcon, UserCheckIcon, CheckCheckIcon, ArrowUpIcon, ArrowDownIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -41,6 +41,7 @@ import { showTag } from "@/items-list"
 import { AskSteve } from "@/config-ui"
 import { AppearanceSection } from "@/appearance-settings"
 import { VAULT_CAT, VaultSettingsPane } from "@/vault/settings"
+import { reducedMotion, setReducedMotion, subscribeReducedMotion } from "@/lib/motion"
 import { BotCaps } from "@/caps/bot"
 import { STATS_CAT, StatsSettingsPane } from "@/stats/prices"
 import { AUDIT_CAT, AuditSettingsPane } from "@/audit-settings"
@@ -512,8 +513,8 @@ const cats = (t: T): [string, string, any, string][] => [
   ["data", t("manage:settings.catData"), DatabaseIcon, t("manage:settings.catDataSub")],
   ["about", t("manage:settings.catAbout"), InfoIcon, t("manage:settings.catAboutSub")],
 ]
-const PH_KEYS: Record<string, "phGeneral" | "phItems" | "phTags" | "phModels" | "phNotify" | "phLook" | "phData"> = {
-  general: "phGeneral", items: "phItems", tags: "phTags", models: "phModels", look: "phLook", data: "phData",
+const PH_KEYS: Record<string, "phGeneral" | "phItems" | "phTags" | "phModels" | "phNotify" | "phData"> = {
+  general: "phGeneral", items: "phItems", tags: "phTags", models: "phModels", data: "phData",
 }
 const Sel = ({ v, o, on, testId, label }: { v: string; o: [string, string][]; on: (v: string) => void; testId?: string; label?: string }) => <SetSelect testId={testId} label={label} value={v} options={o} onChange={on} />
 export function SettingsView() {
@@ -552,6 +553,11 @@ export function SettingsView() {
 function LanguageRow() {
   const t = useT()
   return <Row title={t("common:settings.language")} sub={t("common:settings.languageSub")} data-language-row><LanguageSwitch /></Row>
+}
+function ReduceMotionRow() {
+  const t = useT()
+  const on = useSyncExternalStore(subscribeReducedMotion, reducedMotion, () => false)
+  return <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}><SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={on} onChange={setReducedMotion} /></Row>
 }
 /** a Bot's schedules, read from 自动化 where they are made and changed */
 function BotSchedules({ k }: { k: string }) {
@@ -631,12 +637,11 @@ function Pane({ id }: { id: string }) {
   }
   if (id === "notify") return st.workspace ? <NotificationSettingsPane key={`${currentHub()}:${st.workspace.id}`} workspace={st.workspace.id} /> : null
   if (id === "look") {
-    const [motionOn, motionOff] = WORKSPACE_SETTING_VALUES.reduceMotion
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:look.ui")}><Panel>
         <Row title={t("manage:look.theme")}><ThemeSwitch labels /></Row>
         <LanguageRow />
-        <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}><SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} /></Row>
+        <ReduceMotionRow />
       </Panel></Section>
       <AppearanceSection />
       {/* the Bots' avatars are set on each Bot: one row that shows them and leads there, not a gallery */}

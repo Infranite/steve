@@ -574,7 +574,6 @@ fn setting_label_shown(key: &str) -> Option<String> {
         "quotaWaitMinutes" => steve_i18n::t!("core.draft.setting.quotaWaitMinutes"),
         "archDays" => steve_i18n::t!("core.draft.setting.archDays"),
         "quiet" => steve_i18n::t!("core.draft.setting.quiet"),
-        "reduceMotion" => steve_i18n::t!("core.draft.setting.reduceMotion"),
         "keepSess" => steve_i18n::t!("core.draft.setting.keepSess"),
         "keepRaw" => steve_i18n::t!("core.draft.setting.keepRaw"),
         "keepMail" => steve_i18n::t!("core.draft.setting.keepMail"),
@@ -1042,14 +1041,13 @@ pub struct Drafted {
 
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
-const AUTO_SETTINGS: [&str; 8] = [
+const AUTO_SETTINGS: [&str; 7] = [
     "lang",
     "home",
     "awayH",
     "depsAfter",
     "archDays",
     "quiet",
-    "reduceMotion",
     "item_prefix",
 ];
 /// The module operations a request in the conversation applies at once: field edits of a contact,
@@ -1241,12 +1239,11 @@ const NEW_BOT_OPTION: &str = "bot:new:<名字> — 新建一个 Bot，名字写�
 const CORE_KINDS: [&str; 5] = ["bot", "project", "settings", "models", "tags"];
 
 /// The option lines of the core targets after the bots and projects (prompt display text).
-fn core_options() -> [&'static str; 7] {
+fn core_options() -> [&'static str; 6] {
     [
         "settings:general — 语言、启动页、离开期间汇报",
         "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
         "settings:notify — 免打扰时段",
-        "settings:look — 动态效果",
         "settings:data — 会话记录、事件原文、邮件正文的保留期限",
         "models — Steve 自己做判断用的模型和推理强度，新会话的默认模型",
         "tags — 事项标签：新建、改名、改分类、改描述、删除",
@@ -2572,6 +2569,11 @@ impl ChangeOp for CoreSettingsPatch {
         cur.extend(db.settings_all(cx.ws).map_err(core_err)?);
         let mut rest = patch.clone();
         let prefix = rest.remove("item_prefix");
+        for (k, v) in &rest {
+            if !ws_settings::allowed(k, &jstr(v)) {
+                return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
+            }
+        }
         let mut before = Map::new();
         let mut after = Map::new();
         for k in rest.keys() {
@@ -2792,7 +2794,19 @@ mod tests {
         assert_eq!(d["archDays"], "30");
         assert_eq!(d["quotaAutoHandoff"], "on");
         assert_eq!(d["quotaWaitMinutes"], "10");
-        assert_eq!(d.len(), 14);
+        assert_eq!(d.len(), 13);
+        assert!(!d.contains_key("reduceMotion"));
+        assert!(
+            !ws_settings::allowed("reduceMotion", "开")
+                && !ws_settings::allowed("reduceMotion", "关")
+        );
+        assert!(!AUTO_SETTINGS.contains(&"reduceMotion"));
+        assert!(setting_label_shown("reduceMotion").is_none());
+        assert!(
+            !core_options()
+                .iter()
+                .any(|l| l.starts_with("settings:look"))
+        );
         assert!(!ws_settings::allowed("tz", "UTC") && !ws_settings::allowed("tz", "Mars/Base"));
         assert!(
             ws_settings::allowed("quotaAutoHandoff", "on")

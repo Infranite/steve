@@ -14,7 +14,7 @@ fn setup() -> (tempfile::TempDir, Store, String) {
     let s = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
     s.ensure_workspace().unwrap();
     // AT is 2026-11-01 00:00 UTC and the queries ask for that day: say so, not the host's zone
-    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
+    steve_store::testkit::stats::set_timezone(&s, WS, Some("UTC")).unwrap();
     s.bots()
         .seed(
             "bill",
@@ -283,7 +283,7 @@ fn parallel_calls_keep_ownership_filters_and_source_day_after_timezone_rebuild()
             ..Default::default()
         })
         .unwrap();
-    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("America/Los_Angeles")).unwrap();
+    steve_store::testkit::stats::set_timezone(&s, WS, Some("America/Los_Angeles")).unwrap();
     s.write(|tx| steve_stats::refresh::rebuild_in(tx, WS))
         .unwrap();
     assert_eq!(fixture::gateway_source_day(&s).unwrap(), "2026-10-31");

@@ -1,8 +1,8 @@
 // Vite-only fixture: 设置 · 外观 · 字号 (per-kind font sizes for body, heading, meta, and code) and 减弱动态效果
 // apply app-wide. Changing each text kind scales only its own CSS tokens (--type-scale-body/heading/meta/code) and
 // updates the live preview without moving the others; choices persist per device in localStorage["steve-appearance"].
-// 减弱动态效果 stops transitions and animations even when the system does not ask for less motion, is saved to the Hub
-// (PATCH /api/settings), and comes back through state refresh.
+// 减弱动态效果 stops transitions and animations even when the system does not ask for less motion, persists per
+// device in localStorage["steve-look"], and follows OS prefers-reduced-motion when unset (no Hub round-trip).
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -35,6 +35,8 @@ try {
     await page.goto(base + `/test/fixtures/look.html${theme === "dark" ? "?theme=dark" : ""}#/settings/look`)
     await page.locator('[data-switch="reduce-motion"]').waitFor()
     await page.locator('[data-type-size="body"] [data-seg="xl"]').waitFor()
+    assert.equal(await page.locator('[data-settings-pane="look"] [data-ask-steve]').count(), 0, `${tag}: Appearance pane must not render AskSteve`)
+    assert.match(await page.locator('[data-settings-pane="look"]').innerText(), /只影响这台设备/, `${tag}: device-only note shown`)
 
     /* standard defaults: each kind has its designed baseline, transitions run */
     const seg = await px(page, '[data-type-size="body"] [data-seg="xl"]')
@@ -97,18 +99,21 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${tag}: the page stayed within viewport at all xl`)
     if (shots) await page.screenshot({ path: `${shots}/look-xl-${tag}.png`, fullPage: true })
 
-    /* 减弱动态效果: saved to the Hub, and transitions stop although the system does not ask for it */
+    /* 减弱动态效果: saved ONLY on this device, and transitions stop although the system does not ask for it */
     await page.locator('[data-switch="reduce-motion"]').click()
     await page.waitForFunction(() => document.documentElement.classList.contains("reduce-motion"))
-    assert.deepEqual(saved.at(-1), { reduceMotion: "开" })
+    assert.equal(saved.length, 0, `${tag}: toggling reduceMotion sends zero PATCH /api/settings`)
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: true })
     assert.equal(await px(page, "[data-sample-button]", "transitionDuration"), "0.001s", `${tag}: the transition is gone`)
     assert.equal(await page.evaluate(async () => (await import("/src/lib/motion.ts")).reducedMotion()), true, "script animations ask the same question")
 
-    /* a reload: per-device typeSizes and Hub reduceMotion both survive */
+    /* a reload: per-device typeSizes and device reduceMotion both survive even if Hub sends stale reduceMotion */
+    Object.assign(hub, { reduceMotion: "关" })
     await page.reload()
     await page.locator('[data-switch="reduce-motion"]').waitFor()
     await page.locator('[data-type-size="body"] [data-seg="xl"]').waitFor()
     assert.match(await html(page), /reduce-motion/)
+    assert.equal(await page.locator('[data-switch="reduce-motion"]').isChecked(), true)
     assert.equal(await px(page, "[data-sample-body]"), "17.5px", `${tag}: body xl survives reload`)
     assert.equal(await px(page, "[data-sample-heading]"), "25px", `${tag}: heading xl survives reload`)
     assert.equal(await px(page, "[data-sample-meta]"), "15px", `${tag}: meta xl survives reload`)
@@ -120,12 +125,17 @@ try {
       typeSizes: { body: "xl", heading: "xl", meta: "xl", code: "xl" },
     })
 
-    /* the Hub is the truth for reduceMotion: settings changed elsewhere win over this device's memory */
-    Object.assign(hub, { reduceMotion: "关" })
-    await page.reload()
+    /* toggling OFF stays OFF on this device even if Hub returns reduceMotion: "开" */
+    Object.assign(hub, { reduceMotion: "开" })
+    await page.locator('[data-switch="reduce-motion"]').click()
     await page.waitForFunction(() => !document.documentElement.classList.contains("reduce-motion"))
+    assert.equal(saved.length, 0)
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: false })
+    await page.reload()
+    await page.locator('[data-switch="reduce-motion"]').waitFor()
+    assert.doesNotMatch(await html(page), /reduce-motion/)
+    assert.equal(await page.locator('[data-switch="reduce-motion"]').isChecked(), false)
     assert.equal(await px(page, "[data-sample-button]", "transitionDuration"), "0.12s")
-    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: "关" })
 
     /* resetting appearance restores all four text kinds to default and clears localStorage */
     await page.locator("[data-appearance-reset]").click()
@@ -135,6 +145,26 @@ try {
     assert.equal(await px(page, "[data-sample-meta]"), "12px")
     assert.equal(await px(page, "[data-sample-code]"), "12.5px")
     assert.equal(await page.evaluate(() => localStorage.getItem("steve-appearance")), null)
+    await ctx.close()
+  }
+
+  /* Fresh device with OS prefers-reduced-motion: reduce and empty localStorage follows OS without seeding localStorage */
+  {
+    const hub = { reduceMotion: "关", onboard: "1" }
+    const ctx = await browser.newContext({ locale: "zh-CN", reducedMotion: "reduce", colorScheme: "light", viewport: { width: 1440, height: 900 } })
+    await ctx.addInitScript(() => { localStorage.setItem("steve-lang", "zh-CN"); localStorage.setItem("steve-onboarded", "1") })
+    await ctx.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const path = new URL(route.request().url()).pathname
+      if (path === "/api/shell") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(state(hub)) })
+      return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
+    })
+    const page = await ctx.newPage()
+    page.on("pageerror", (e) => errors.push(`os-reduce: ${e.message}`))
+    await page.goto(base + "/test/fixtures/look.html#/settings/look")
+    await page.locator('[data-switch="reduce-motion"]').waitFor()
+    assert.equal(await page.locator('[data-switch="reduce-motion"]').isChecked(), true)
+    assert.equal(await page.evaluate(() => localStorage.getItem("steve-look")), null)
+    assert.equal(await page.evaluate(async () => (await import("/src/lib/motion.ts")).reducedMotion()), true)
     await ctx.close()
   }
   assert.deepEqual(errors, [])

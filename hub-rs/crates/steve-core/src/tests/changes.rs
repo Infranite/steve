@@ -758,3 +758,90 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     after_second_restart.undo(&p.id, "me", WS).unwrap();
     assert_eq!(k.db().bot("dev").unwrap().unwrap().accept_mode, "inherit");
 }
+
+#[tokio::test]
+async fn retired_reduce_motion_setting_is_omitted_and_rejected() {
+    let k = Kit::new();
+    let (title, href, now) = k
+        .core
+        .describe(WS, &target("settings", Some("look")))
+        .unwrap();
+    assert_eq!(
+        (title.as_str(), href.as_str()),
+        ("设置 · 外观", "#/settings/look")
+    );
+    assert!(
+        now.is_empty(),
+        "look category has no server settings: {now:?}"
+    );
+
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            assert!(!p.contains("settings:look"));
+            Ok(r#"{"targets":["settings:general"],"ask":false}"#.into())
+        } else {
+            Ok(r#"{"changes":[{"key":"reduceMotion","value":"开"}]}"#.into())
+        }
+    });
+    let (_, drafted) = k
+        .core
+        .config_request(WS, "打开减弱动态效果", None)
+        .await
+        .unwrap();
+    assert_eq!(drafted.len(), 1);
+    assert!(
+        drafted[0].proposal.is_none(),
+        "retired reduceMotion must not produce a proposal: {drafted:?}"
+    );
+
+    // Direct core.settings.patch apply is also rejected fail-closed for retired `reduceMotion`
+    // and stats-owned `stats.timezone`.
+    let mut reg = steve_modules::Registry::default();
+    k.core.register_change_ops(&mut reg);
+    let modules = steve_modules::Modules::new(k.db().store().clone(), k.core.module_gateway(), reg);
+    let caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let prepared = steve_modules::changes::Prepared {
+        target_id: Some("look".into()),
+        revision: None,
+        title: "Patch settings".into(),
+        href: String::new(),
+        subject: String::new(),
+        fields: vec![],
+        ops: vec![],
+        free_text: None,
+        context: json!(null),
+    };
+    for bad_patch in [
+        json!({ "reduceMotion": "开" }),
+        json!({ "stats.timezone": "UTC" }),
+    ] {
+        let plan = steve_modules::changes::Plan {
+            ops: vec![json!({
+                "op": "core.settings.patch",
+                "patch": bad_patch,
+            })],
+            changes: vec![],
+        };
+        let proposal = steve_modules::changes::store_plan_with_request(
+            &modules,
+            &caller,
+            "settings",
+            &prepared,
+            plan,
+            steve_modules::changes::Origin::default(),
+            "patch",
+        )
+        .unwrap();
+        let err = steve_modules::changes::apply(&modules, &caller, &proposal.id).unwrap_err();
+        assert!(
+            matches!(err, steve_modules::ApiError::Rule(_)),
+            "expected Rule error for {bad_patch}, got {err:?}"
+        );
+    }
+    let all = k.db().settings_all(WS).unwrap();
+    assert!(!all.contains_key("reduceMotion"));
+    assert!(!all.contains_key("stats.timezone"));
+}

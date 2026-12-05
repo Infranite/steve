@@ -439,7 +439,6 @@ export default {
     phTags: "e.g. Add a “Legal” tag for contracts and compliance reviews",
     phModels: "e.g. Use Codex for conversation replies, think harder on research",
     phNotify: "e.g. Quiet hours from 10 pm to 9 am",
-    phLook: "e.g. Turn on reduce motion",
     phData: "e.g. Keep conversation history for a year",
   },
   general: {
@@ -545,7 +544,7 @@ export default {
     sizeKinds: { body: "Body & chat", heading: "Headings", meta: "Secondary & metadata", code: "Code & terminal" },
     sizeSteps: { sm: "Small", md: "Default", lg: "Large", xl: "XL" },
     reduceMotion: "Reduce motion",
-    reduceMotionSub: "Also follows your system setting",
+    reduceMotionSub: "Follows system setting when unset; only affects this device",
     palette: "Colors and type",
     paletteNote: "Only affects this device, and takes effect as you choose.",
     morePlugins: "More themes can be installed as plugins",

@@ -731,7 +731,7 @@ The existing `UsageReport` contract is used throughout:
   heads. For the same epoch and model, `all` supplies each known field and `main`
   supplies missing fields; a main-only dollar quote is retained when `all` has no quote. A cost/context-only `all` report does not
   replace known tokens with zero. `reasoning` is already part of `output` and is not added again.
-- Live attempt usage is assigned to the attempt's start time and that day's workspace `stats.tz`.
+- Live attempt usage is assigned to the attempt's start time and that day's workspace `stats.timezone`.
   Finalization leaves that attribution in place. Turn durations and completion counters are still
   booked on the completion day. A time-zone rebuild recalculates both from their timestamps.
 - Cancellation or interruption closes the turn and retains its known usage. It does not mean the

@@ -124,7 +124,6 @@ function harness(local = { getItem: () => "1" }) {
       if (id === "./composer-draft") return composerDraft
       if (id === "./runtime-status") return runtimeStatus
       if (id === "./item-state") return itemState
-      if (id === "./lib/motion") return { applyLook: (x) => looks.push({ reduceMotion: x.reduceMotion }) }
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
       if (id === "@tanstack/react-query") return { isCancelledError }
@@ -296,14 +295,18 @@ test("waiting patches update Node reasons without refreshing state or rebuilding
   assert.equal(h.transcript.getTranscript("a"), events)
 })
 
-test("each state refresh applies the Hub's reduced-motion setting to the page", async () => {
-  const h = harness(), s = h.store
+test("shell refresh does not write device-local reduced-motion storage from Hub settings", async () => {
+  const writes = []
+  const h = harness({
+    getItem: () => "1",
+    setItem: (k, v) => writes.push([k, v]),
+  })
+  const s = h.store
   h.state.settings = { reduceMotion: "开" }
   s.start(); await flush()
-  assert.deepEqual(h.looks.at(-1), { reduceMotion: "开" })
   h.state.settings = { reduceMotion: "关" }
   await s.refresh()
-  assert.deepEqual(h.looks.at(-1), { reduceMotion: "关" })
+  assert.deepEqual(writes, [])
 })
 
 const chatMessage = (id, author, origin) => ({ id, author, text: id, created: 1, item_id: null, meta: origin ? { origin } : {} })

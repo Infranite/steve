@@ -16,7 +16,7 @@ import { startPerf } from "@/perf"
 import { QueryClientProvider } from "@tanstack/react-query"
 import { qc, takePatchTimes, takeSnapshotTimes } from "@/data/sync"
 
-/* the type size and reduced motion this device saw last, until the Hub's settings arrive */
+/* the type size and reduced motion saved on this device, applied before first paint */
 applyStoredLook()
 
 const DeliveryPage = lazyView(() => import("@/delivery-page").then((m) => ({ default: m.DeliveryPage })))

@@ -107,7 +107,6 @@
   "core.draft.setting.quiet": "免打扰",
   "core.draft.setting.quotaAutoHandoff": "额度不足自动交接",
   "core.draft.setting.quotaWaitMinutes": "额度恢复等待阈值",
-  "core.draft.setting.reduceMotion": "减弱动态效果",
   "core.draft.setting.tz": "时区",
   "core.draft.stale": "这份草稿已经失效，请重新说一次",
   "core.draft.tag.cat": "分类 · %{name}",

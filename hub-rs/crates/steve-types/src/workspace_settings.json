@@ -106,15 +106,7 @@
       "live": false
     }
   ],
-  "look": [
-    {
-      "key": "reduceMotion",
-      "label": "减弱动态效果",
-      "values": ["开", "关"],
-      "def": "关",
-      "live": true
-    }
-  ],
+  "look": [],
   "data": [
     {
       "key": "keepSess",

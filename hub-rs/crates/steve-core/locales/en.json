@@ -107,7 +107,6 @@
   "core.draft.setting.quiet": "Do not disturb",
   "core.draft.setting.quotaAutoHandoff": "Auto-handoff on quota exhaustion",
   "core.draft.setting.quotaWaitMinutes": "Quota recovery wait threshold",
-  "core.draft.setting.reduceMotion": "Reduce motion",
   "core.draft.setting.tz": "Time zone",
   "core.draft.stale": "This draft has expired; please say it again",
   "core.draft.tag.cat": "Category · %{name}",

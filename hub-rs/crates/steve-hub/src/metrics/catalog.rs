@@ -1868,6 +1868,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Times a stream fell behind the bus and replayed or reset.",
     ),
     MetricSpec::counter(
+        "steve_stats_timezone_updates_total",
+        Count,
+        "Workspace statistics day-cut time zone updates via PUT /api/stats/timezone. Labels: source (workspace, hub), rebuild (true, false).",
+    ),
+    MetricSpec::counter(
         "steve_store_queries_total",
         Count,
         "Storage backend operations. Labels: op (query, exec, batch), family, result (ok, err).",

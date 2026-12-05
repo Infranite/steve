@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use steve_stats::metrics::{self, By, Query as StatsQuery};
 use steve_stats::views::{self, Bucket, Metric};
 use steve_stats::{Price, catalog, default_prices};
-use steve_store::statistics::{Catalog, DailyRows, Setting, StatsSettings};
+use steve_store::statistics::{Catalog, DailyRows, Setting, StatRebuilds, StatsSettings};
 use steve_store::{ItemReads, Members, R, Store, StoreError, Workspaces, now};
 
 use super::{ApiResult, Ctx, Noun, blocking, body, ok};
@@ -139,6 +139,7 @@ pub fn routes(api: StatsApi) -> Router {
         .route("/stats/sessions/{id}", get(session))
         .route("/stats/prices", get(prices_get).put(prices_put))
         .route("/stats/prices/sync", post(prices_sync))
+        .route("/stats/timezone", get(timezone_get).put(timezone_put))
         .route("/stats/rebuild", post(rebuild))
         .with_state(api)
 }
@@ -317,7 +318,7 @@ fn hour_of(p: &Params, q: &StatsQuery) -> Result<Option<u32>, ApiError> {
     }
 }
 
-/// The zone days are cut in, by name (workspace owner's `users.timezone` > Hub machine zone).
+/// The zone days are cut in, by name (workspace `stats.timezone` > Hub machine zone).
 fn zone_name(c: &mut R<'_>, ws: &str) -> Result<String, ApiError> {
     let tz = steve_stats::refresh::timezone(c, ws).map_err(serr)?;
     Ok(tz
@@ -646,9 +647,43 @@ async fn session(
     .await
 }
 
-/// The Hub host machine's detected IANA time zone name.
-fn hub_tz() -> String {
-    steve_runtime::tz::Zone::system().name().to_string()
+const STATS_TZ_REBUILD_REASON: &str = "workspace_stats_timezone_changed";
+
+fn is_workspace_owner(
+    db: &mut impl steve_store::Read,
+    ws: &str,
+    me: &str,
+) -> steve_store::Result<bool> {
+    Ok(Members::new(db).role(ws, me)?.as_deref() == Some("owner"))
+}
+
+fn timezone_owner_only_err() -> ApiError {
+    ::metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "stats_timezone",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    ApiError::Json(403, steve_i18n::t!("hub.stats.timezone_owner_only"))
+}
+
+fn resolve_stats_timezone(
+    explicit: Option<&str>,
+) -> (Option<String>, String, String, &'static str) {
+    let hub = steve_runtime::tz::Zone::system();
+    let resolved = steve_runtime::tz::resolve_user_zone_with(explicit, || hub);
+    let source = match resolved.source {
+        steve_runtime::tz::ZoneSource::User => "workspace",
+        steve_runtime::tz::ZoneSource::Hub => "hub",
+    };
+    let explicit = (resolved.source == steve_runtime::tz::ZoneSource::User)
+        .then(|| resolved.name().to_string());
+    (
+        explicit,
+        resolved.name().to_string(),
+        hub.name().to_string(),
+        source,
+    )
 }
 
 /// Where a model's price comes from today, as the settings page lists it.
@@ -694,10 +729,10 @@ async fn prices_get(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -
         }
         models.sort_by_key(|m| std::cmp::Reverse(m["tokens"].as_i64().unwrap_or(0)));
         let sync = Catalog(db).state(catalog::SOURCE).map_err(serr)?;
-        let tz_owner = steve_store::TimezoneSettings(db)
-            .owner_user_id(&c.ws)
-            .map_err(serr)?;
-        let tz_follows_me = tz_owner.as_deref() == Some(c.me.as_str());
+        let raw_explicit = StatsSettings(db).timezone(&c.ws).map_err(serr)?;
+        let can_edit_tz = is_workspace_owner(db, &c.ws, &c.me).map_err(serr)?;
+        let (tz_explicit, tz_effective, hub, tz_source) =
+            resolve_stats_timezone(raw_explicit.as_deref());
         ok(json!({
             "prices": prices,
             "custom": custom.is_some(),
@@ -710,9 +745,11 @@ async fn prices_get(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -
                 "enabled": enabled,
                 "synced": sync.synced, "tried": sync.tried, "error": sync.error, "models": sync.models,
             },
-            "tz": zone_name(db, &c.ws)?,
-            "hub_tz": hub_tz(),
-            "tz_follows_me": tz_follows_me,
+            "tz": tz_effective,
+            "tz_explicit": tz_explicit,
+            "tz_source": tz_source,
+            "hub_tz": hub,
+            "can_edit_tz": can_edit_tz,
         }))
     })
     .await
@@ -834,6 +871,114 @@ pub(crate) fn spawn_rebuild(store: Store, ws: String) {
     });
 }
 
+#[derive(serde::Deserialize)]
+struct SetStatsTimezoneBody {
+    timezone: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SaveTzOutcome {
+    Forbidden,
+    Saved { rebuild: bool },
+}
+
+fn save_timezone_if_owner(
+    store: &Store,
+    ws: &str,
+    me: &str,
+    explicit: Option<&str>,
+) -> Result<SaveTzOutcome, ApiError> {
+    let value = explicit.map(|tz| Value::String(tz.to_string()));
+    store
+        .write(|w| {
+            if !is_workspace_owner(w, ws, me)? {
+                return Ok(SaveTzOutcome::Forbidden);
+            }
+            let prev = StatsSettings(w).timezone(ws)?;
+            let prev_effective = steve_runtime::tz::resolve_user_zone(prev.as_deref())
+                .name()
+                .to_string();
+            let next_effective = steve_runtime::tz::resolve_user_zone(explicit)
+                .name()
+                .to_string();
+            let rebuild = prev_effective != next_effective;
+            let at = now();
+            StatsSettings(w).save(ws, me, Setting::Timezone, value.as_ref(), at)?;
+            if rebuild {
+                StatRebuilds(w).flag(ws, STATS_TZ_REBUILD_REASON, at)?;
+            }
+            Ok(SaveTzOutcome::Saved { rebuild })
+        })
+        .map_err(serr)
+}
+
+async fn timezone_get(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -> ApiResult {
+    api.read(move |db| {
+        let raw_explicit = StatsSettings(db).timezone(&c.ws).map_err(serr)?;
+        let can_edit = is_workspace_owner(db, &c.ws, &c.me).map_err(serr)?;
+        let (explicit, effective, hub, source) = resolve_stats_timezone(raw_explicit.as_deref());
+        ok(json!({
+            "explicit": explicit,
+            "effective": effective,
+            "hub": hub,
+            "source": source,
+            "can_edit": can_edit,
+        }))
+    })
+    .await
+}
+
+/// `PUT /stats/timezone {"timezone": "Asia/Shanghai" | null}`: workspace owner only; updates
+/// workspace `stats.timezone` and triggers stats rebuild when the effective zone changed.
+async fn timezone_put(
+    State(api): State<StatsApi>,
+    Extension(c): Extension<Ctx>,
+    b: Bytes,
+) -> ApiResult {
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let owner = api
+        .read(move |db| is_workspace_owner(db, &ws, &me).map_err(serr))
+        .await?;
+    if !owner {
+        return Err(timezone_owner_only_err());
+    }
+    let req: SetStatsTimezoneBody = serde_json::from_slice(&b).map_err(|_| invalid("timezone"))?;
+    let canonical = match req.timezone {
+        None => None,
+        Some(raw) => Some(
+            steve_runtime::tz::canonical_iana(&raw)
+                .map_err(|_| invalid("timezone"))?
+                .to_string(),
+        ),
+    };
+    let s = api.0.store.clone();
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let to_save = canonical.clone();
+    let outcome =
+        blocking(move || save_timezone_if_owner(&s, &ws, &me, to_save.as_deref())).await?;
+    let SaveTzOutcome::Saved { rebuild } = outcome else {
+        return Err(timezone_owner_only_err());
+    };
+    let (explicit, effective, hub, source) = resolve_stats_timezone(canonical.as_deref());
+    ::metrics::counter!(
+        "steve_stats_timezone_updates_total",
+        "source" => source,
+        "rebuild" => if rebuild { "true" } else { "false" }
+    )
+    .increment(1);
+    api.forget();
+    if rebuild {
+        spawn_rebuild(api.0.store.clone(), c.ws.clone());
+    }
+    ok(json!({
+        "explicit": explicit,
+        "effective": effective,
+        "hub": hub,
+        "source": source,
+        "rebuilding": rebuild,
+    }))
+}
+
 /// `POST /stats/rebuild`: owner only; `202`, a `stats` event follows when it is done.
 async fn rebuild(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -> ApiResult {
     let (ws, me) = (c.ws.clone(), c.me.clone());
@@ -924,18 +1069,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prices_get_reports_tz_follows_me_for_primary_owner_only() {
+    async fn prices_get_and_save_timezone_enforce_workspace_owner_role() {
         let dir = tempfile::tempdir().unwrap();
         let store =
             Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
         store.ensure_workspace().unwrap();
-        let owner = store
+        let owner1 = store
             .users()
-            .create("sub-o", "Owner", None, "owner")
+            .create("sub-o1", "Owner 1", None, "owner")
+            .unwrap();
+        let owner2 = store
+            .users()
+            .create("sub-o2", "Owner 2", None, "member")
             .unwrap();
         let member = store
             .users()
             .create("sub-m", "Member", None, "member")
+            .unwrap();
+        store
+            .write::<_, steve_store::StoreError>(|w| {
+                steve_store::TimezoneSettings(w).set_user(&owner1, Some("Asia/Shanghai"))?;
+                steve_store::TimezoneSettings(w).set_user(&member, Some("America/New_York"))?;
+                Ok(())
+            })
             .unwrap();
         let ws = store
             .workspaces()
@@ -945,21 +1101,21 @@ mod tests {
                     description: None,
                     item_prefix: None,
                 },
-                &owner,
+                &owner1,
             )
             .unwrap();
         store
             .write::<_, steve_store::StoreError>(|w| {
-                steve_store::Members::new(w).add(&ws.id, &member, "member", 2)?;
-                steve_store::TimezoneSettings(w).set_user(&owner, Some("Asia/Shanghai"))?;
-                steve_store::TimezoneSettings(w).set_user(&member, Some("America/New_York"))?;
+                steve_store::Members::new(w).add(&ws.id, &owner2, "owner", 2)?;
+                steve_store::Members::new(w).add(&ws.id, &member, "member", 3)?;
                 Ok(())
             })
             .unwrap();
+
         let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
             Default::default(),
         )));
-        let api = StatsApi::new(store, bus, None);
+        let api = StatsApi::new(store.clone(), bus, None);
         let call = |me: &str| {
             let api = api.clone();
             let ws_id = ws.id.clone();
@@ -982,13 +1138,57 @@ mod tests {
                 serde_json::from_slice::<Value>(&bytes).unwrap()
             }
         };
-        let as_owner = call(&owner).await;
-        assert_eq!(as_owner["tz"], "Asia/Shanghai");
-        assert_eq!(as_owner["tz_follows_me"], true);
+
+        for who in [&owner1, &owner2] {
+            let v = call(who).await;
+            assert_eq!(v["tz"], "Asia/Shanghai");
+            assert_eq!(v["tz_explicit"], "Asia/Shanghai");
+            assert_eq!(v["tz_source"], "workspace");
+            assert_eq!(v["can_edit_tz"], true);
+            assert!(v.get("tz_follows_me").is_none());
+        }
 
         let as_member = call(&member).await;
         assert_eq!(as_member["tz"], "Asia/Shanghai");
-        assert_eq!(as_member["tz_follows_me"], false);
+        assert_eq!(as_member["tz_explicit"], "Asia/Shanghai");
+        assert_eq!(as_member["tz_source"], "workspace");
+        assert_eq!(as_member["can_edit_tz"], false);
+        assert!(as_member.get("tz_follows_me").is_none());
+
+        // Member refused inside write transaction; stats.timezone and rebuild pending remain untouched.
+        assert_eq!(
+            save_timezone_if_owner(&store, &ws.id, &member, Some("Europe/Berlin")).unwrap(),
+            SaveTzOutcome::Forbidden
+        );
+        // Any workspace owner (including secondary owner) can update, and saving same zone skips rebuild.
+        assert_eq!(
+            save_timezone_if_owner(&store, &ws.id, &owner2, Some("Asia/Shanghai")).unwrap(),
+            SaveTzOutcome::Saved { rebuild: false }
+        );
+        assert!(!store.read(|r| StatRebuilds(r).is_pending(&ws.id)).unwrap());
+        assert_eq!(
+            save_timezone_if_owner(&store, &ws.id, &owner2, Some("Europe/Berlin")).unwrap(),
+            SaveTzOutcome::Saved { rebuild: true }
+        );
+        assert!(store.read(|r| StatRebuilds(r).is_pending(&ws.id)).unwrap());
+
+        // Live demotion to member before write tx commit is caught inside the write transaction.
+        store
+            .write::<_, steve_store::StoreError>(|w| {
+                steve_store::Members::new(w).set_role(&ws.id, &owner2, "member")
+            })
+            .unwrap();
+        assert_eq!(
+            save_timezone_if_owner(&store, &ws.id, &owner2, Some("UTC")).unwrap(),
+            SaveTzOutcome::Forbidden
+        );
+        assert_eq!(
+            store
+                .read(|r| StatsSettings(r).timezone(&ws.id))
+                .unwrap()
+                .as_deref(),
+            Some("Europe/Berlin")
+        );
     }
 }
 

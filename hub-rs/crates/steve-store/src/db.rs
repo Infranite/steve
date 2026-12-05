@@ -352,6 +352,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/168.sql"),
     // 169: rewrite retired `ci_failure_proposal` category `"timeout"` to `"infrastructure"`.
     include_str!("../migrations/169.sql"),
+    // 170: retire `settings.reduceMotion` and initialize `stats.timezone` from primary owner `users.timezone`.
+    include_str!("../migrations/170.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

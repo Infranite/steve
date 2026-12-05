@@ -179,7 +179,8 @@ mod tests {
 
     #[test]
     fn schema_is_well_formed_and_round_trips() {
-        assert_eq!(specs().len(), 14);
+        assert_eq!(specs().len(), 13);
+        assert_eq!(category("look"), Some(&[][..]));
         let mut keys = BTreeSet::new();
         for spec in specs() {
             assert!(keys.insert(&spec.key), "duplicate setting key {}", spec.key);
@@ -191,6 +192,8 @@ mod tests {
                 spec.values
             );
         }
+        assert!(!allowed("reduceMotion", "开"));
+        assert!(!allowed("reduceMotion", "关"));
         assert!(!allowed("tz", "UTC"));
         assert!(!allowed("tz", "Mars/Base"));
         assert!(allowed("noExecutor", "ask"));
