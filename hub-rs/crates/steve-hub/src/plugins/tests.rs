@@ -6471,3 +6471,616 @@ s.close()
         "conns.test must dial the Unix socket using persisted config+credential (before={dials_before_test}, after={dials_after_test})"
     );
 }
+
+#[tokio::test]
+async fn pre_v2_leftovers_detected_at_startup_isolated_never_started_and_owner_removable() {
+    use axum::body::{Body as AxumBody, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_keep = outside.path().join("keep.txt");
+    std::fs::write(&outside_keep, b"must survive symlink unlink").unwrap();
+
+    let valid_lib_dir = library(home.path(), "0.1.0");
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let steve_home = home.path().join("steve");
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    // Bootstrap one valid v2 install + one valid v2 instance (prefix-overlapping ID) so we verify
+    // leftover detection and removal never touch or misclassify current v2 entries or their Vault secrets.
+    let active_v2_inst_id = "inst_legacy_01_active";
+    let active_v2_item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:old-im",
+            None,
+            vec![
+                (
+                    VAULT_INSTANCE_MARKER_KEY.to_string(),
+                    Zeroizing::new(active_v2_inst_id.to_string()),
+                ),
+                (
+                    "bot_secret".to_string(),
+                    Zeroizing::new("active-secret".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    {
+        let boot = Plugins::new(
+            &steve_home,
+            Some("off".into()),
+            store.clone(),
+            vault.clone(),
+        )
+        .unwrap();
+        let rec = boot
+            .add_store(&caller, valid_lib_dir.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        boot.install(&caller, &rec.id, "echo", None).await.unwrap();
+        let active_dir = steve_home
+            .join("plugins")
+            .join("instances")
+            .join(active_v2_inst_id);
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let active_inst = Instance {
+            id: active_v2_inst_id.into(),
+            store: rec.id.clone(),
+            plugin: "echo".into(),
+            ws: caller.ws.clone(),
+            me: caller.me.clone(),
+            socket: steve_home
+                .join("run")
+                .join("p-active.sock")
+                .display()
+                .to_string(),
+            config: BTreeMap::new(),
+            secret_item: active_v2_item_id.clone(),
+            connection: None,
+            created: now(),
+        };
+        write_json(&active_dir.join("instance.json"), &active_inst).unwrap();
+        boot.stop_all().await;
+    }
+
+    // Seed pre-v2 (0.23.0-shaped) install under a store slug NOT present in stores.json.
+    let legacy_install = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("legacy-lib")
+        .join("old-im");
+    std::fs::create_dir_all(legacy_install.join("0.1.0")).unwrap();
+    std::fs::write(legacy_install.join("0.1.0").join("old-im"), b"#!/bin/sh\n").unwrap();
+    std::fs::write(
+        legacy_install.join("installed.json"),
+        serde_json::to_vec(&json!({
+            "plugin": { "id": "old-im", "name": "Old IM", "summary": "v1-sentinel-secret", "kind": "channel", "version": "0.1.0" },
+            "sha256": "deadbeef",
+            "installed": 1_700_000_000_000_u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed an install leftover missing installed.json under its own store dir (to verify empty parent pruning).
+    let missing_manifest_install = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("orphan-lib")
+        .join("bare-pkg");
+    std::fs::create_dir_all(missing_manifest_install.join("0.2.0")).unwrap();
+    std::fs::write(missing_manifest_install.join("0.2.0").join("bin"), b"old").unwrap();
+
+    // Seed an install leftover with a directory name rejected by v2 index::id_ok.
+    let invalid_id_install = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("legacy-lib")
+        .join("Bad.Name");
+    std::fs::create_dir_all(invalid_id_install.join("0.1.0")).unwrap();
+
+    // Seed an unreadable manifest sibling to prove per-entry error isolation.
+    #[cfg(unix)]
+    let locked_manifest_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_dir = steve_home
+            .join("plugins")
+            .join("installed")
+            .join("legacy-lib")
+            .join("locked-im");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let manifest = locked_dir.join("installed.json");
+        std::fs::write(&manifest, b"{}").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        manifest
+    };
+
+    // Seed pre-v2 (0.23.0-shaped) instance with legacy config/token/data/log AND a structured Vault item.
+    let legacy_inst_id = "inst_legacy_01";
+    let legacy_inst_dir = steve_home
+        .join("plugins")
+        .join("instances")
+        .join(legacy_inst_id);
+    std::fs::create_dir_all(legacy_inst_dir.join("data")).unwrap();
+    std::fs::write(
+        legacy_inst_dir.join("instance.json"),
+        serde_json::to_vec(&json!({
+            "id": legacy_inst_id,
+            "store": "legacy-lib",
+            "plugin": "old-im",
+            "ws": "default",
+            "me": "usr_owner",
+            "port": 19001,
+            "connection": "con_old",
+            "created": 1_700_000_000_000_u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_inst_dir.join("config.json"),
+        b"{\"secret\":\"v1-disk-secret\"}",
+    )
+    .unwrap();
+    std::fs::write(legacy_inst_dir.join("token"), b"v1-bearer-token").unwrap();
+    std::fs::write(legacy_inst_dir.join("data").join("state.db"), b"old-data").unwrap();
+    std::fs::write(legacy_inst_dir.join("plugin.log"), b"old-log").unwrap();
+
+    let legacy_vault_item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:old-im",
+            None,
+            vec![
+                (
+                    VAULT_INSTANCE_MARKER_KEY.to_string(),
+                    Zeroizing::new(legacy_inst_id.to_string()),
+                ),
+                (
+                    "bot_secret".to_string(),
+                    Zeroizing::new("legacy-vault-secret".into()),
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Seed a second pre-v2 plaintext-only instance with zero Vault items.
+    let plain_inst_id = "inst_plain_02";
+    let plain_inst_dir = steve_home
+        .join("plugins")
+        .join("instances")
+        .join(plain_inst_id);
+    std::fs::create_dir_all(&plain_inst_dir).unwrap();
+    std::fs::write(plain_inst_dir.join("instance.json"), b"{not valid json").unwrap();
+    std::fs::write(plain_inst_dir.join("token"), b"plain-only-token").unwrap();
+
+    // Seed a symlink under instances/ pointing outside STEVE_HOME.
+    #[cfg(unix)]
+    let symlink_inst_path = {
+        let link = steve_home
+            .join("plugins")
+            .join("instances")
+            .join("inst_symlink");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        link
+    };
+
+    // Unrelated system Vault item sharing the same `plugin:` title prefix with no instance marker.
+    let unrelated_store_item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:old-im",
+            None,
+            vec![(
+                VAULT_STORE_TOKEN_KEY.to_string(),
+                Zeroizing::new("keep-me".into()),
+            )],
+        )
+        .unwrap();
+
+    // Simulate Hub startup AFTER upgrade: leftovers are detected immediately on `Plugins::new`.
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    let valid_store_id = p.stores().unwrap()[0].id.clone();
+
+    let startup = p.cached_leftovers();
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Install
+            && e.key == "legacy-lib/old-im"
+            && e.reason == LeftoverReason::InvalidManifest),
+        "startup must detect v0.23 install: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Install
+            && e.key == "orphan-lib/bare-pkg"
+            && e.reason == LeftoverReason::MissingManifest),
+        "startup must detect install missing manifest: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Install
+            && e.key == "legacy-lib/Bad.Name"
+            && e.reason == LeftoverReason::InvalidId),
+        "startup must detect invalid-id install: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Instance
+            && e.key == legacy_inst_id
+            && e.reason == LeftoverReason::InvalidManifest),
+        "startup must detect v0.23 instance: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Instance
+            && e.key == plain_inst_id
+            && e.reason == LeftoverReason::InvalidManifest),
+        "startup must detect corrupt instance: {startup:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Instance
+            && e.key == "inst_symlink"
+            && e.reason == LeftoverReason::Unreadable),
+        "startup must classify symlink instance as unreadable without following it: {startup:?}"
+    );
+    #[cfg(unix)]
+    let locked_is_leftover = startup
+        .iter()
+        .find(|e| e.kind == LeftoverKind::Install && e.key == "legacy-lib/locked-im");
+    #[cfg(unix)]
+    assert!(
+        locked_is_leftover.is_some(),
+        "locked sibling install must be classified as leftover without breaking scan: {startup:?}"
+    );
+    assert!(
+        !startup
+            .iter()
+            .any(|e| e.key == format!("{valid_store_id}/echo")),
+        "valid v2 install must never be flagged as leftover: {startup:?}"
+    );
+    assert!(
+        !startup.iter().any(|e| e.key == active_v2_inst_id),
+        "valid v2 instance must never be flagged as leftover: {startup:?}"
+    );
+
+    // Reconcile must never start leftover instances.
+    p.reconcile(&modules).await;
+    assert!(matches!(p.status(legacy_inst_id), Status::Stopped));
+    assert!(matches!(p.status(plain_inst_id), Status::Stopped));
+
+    let app = api::routes(p.clone(), conns).with_state(modules);
+
+    async fn call_json(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        role: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req.body(AxumBody::from(bytes)).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!(role));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&raw).unwrap();
+        (status, val)
+    }
+
+    // `GET /plugins` lists leftovers alongside valid v2 stores, leaking zero host paths or v1 file contents.
+    let (status, view) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let view_text = view.to_string();
+    assert!(!view_text.contains(steve_home.to_string_lossy().as_ref()));
+    assert!(!view_text.contains("v1-sentinel-secret"));
+    assert!(!view_text.contains("v1-disk-secret"));
+    assert!(!view_text.contains("v1-bearer-token"));
+    assert_eq!(view["leftovers"].as_array().unwrap().len(), startup.len());
+
+    // Even when `stores.json` itself is invalid, `GET /plugins` still surfaces leftovers for recovery.
+    let saved_stores = std::fs::read(p.stores_file()).unwrap();
+    write_private(&p.stores_file(), b"{broken stores").unwrap();
+    let (status, broken_view) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{broken_view}");
+    assert_eq!(broken_view["stores_error"]["code"], STORE_LIST_INVALID_CODE);
+    assert_eq!(
+        broken_view["leftovers"].as_array().unwrap().len(),
+        startup.len()
+    );
+    write_private(&p.stores_file(), &saved_stores).unwrap();
+
+    // Non-owner cannot remove leftovers.
+    let (status, _) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "member",
+        Some(json!({ "kind": "instance", "id": legacy_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(legacy_inst_dir.exists());
+
+    // Path traversal / unsafe names are rejected with 400 Bad Request.
+    for bad in [
+        json!({ "kind": "instance", "id": "../escape" }),
+        json!({ "kind": "instance", "id": "a/b" }),
+        json!({ "kind": "instance", "id": ".hidden" }),
+        json!({ "kind": "instance", "id": "" }),
+        json!({ "kind": "install", "store": "..", "plugin": "old-im" }),
+        json!({ "kind": "install", "store": "legacy-lib", "plugin": "a\\b" }),
+    ] {
+        let (status, err) = call_json(
+            app.clone(),
+            "POST",
+            "/plugins/leftovers/remove",
+            "owner",
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "for {bad}: {err}");
+    }
+
+    // Valid v2 install and valid v2 instance must return 409 Conflict (cannot bypass normal uninstall).
+    let (status, err) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": valid_store_id, "plugin": "echo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert!(p.installed(&valid_store_id, "echo").is_some());
+
+    let (status, err) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": active_v2_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert!(p.instance(active_v2_inst_id).is_some());
+
+    // Vault revocation failure BEFORE directory deletion preserves the leftover on disk and writes no audit row.
+    let audit_before_fail = audit_entries(&store, "default").len();
+    let fail_res = p
+        .remove_leftover_with(
+            &caller,
+            LeftoverTarget::Instance {
+                id: legacy_inst_id.into(),
+            },
+            |_actor, _inst| async { Err(anyhow!("vault locked")) },
+        )
+        .await;
+    assert!(matches!(fail_res, Err(Refused::Rule(500, _))));
+    assert!(
+        legacy_inst_dir.exists(),
+        "leftover instance dir must remain on disk when Vault revocation fails"
+    );
+    assert_eq!(audit_entries(&store, "default").len(), audit_before_fail);
+
+    // Owner deletes the Vault-backed pre-v2 instance: directory gone, exact Vault item destroyed,
+    // prefix-overlapping active v2 Vault item + unrelated system item preserved, audit entry recorded.
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": legacy_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res, json!({ "ok": true, "revoked_vault_items": 1 }));
+    assert!(!legacy_inst_dir.exists());
+
+    let item_status = |id: &str| {
+        store
+            .read(|r| steve_store::vault_items::VaultItems(r).item(id))
+            .unwrap()
+            .unwrap()
+    };
+    let legacy_row = item_status(&legacy_vault_item_id);
+    assert_eq!(legacy_row.status, "deleted");
+    assert_eq!(legacy_row.dek_wrapped, None);
+    assert_eq!(
+        item_status(&active_v2_item_id).status,
+        "active",
+        "prefix-overlapping active v2 instance credential must not be deleted"
+    );
+    assert_eq!(
+        item_status(&unrelated_store_item_id).status,
+        "active",
+        "same-title system credential without matching instance marker must not be deleted"
+    );
+
+    // Repeating removal on already-deleted leftover returns 404.
+    let (status, _) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": legacy_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Owner deletes the plaintext-only pre-v2 instance (`revoked_vault_items: 0`).
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": plain_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res, json!({ "ok": true, "revoked_vault_items": 0 }));
+    assert!(!plain_inst_dir.exists());
+
+    // Owner deletes the symlink instance without harming the external target directory.
+    #[cfg(unix)]
+    {
+        let (status, res) = call_json(
+            app.clone(),
+            "POST",
+            "/plugins/leftovers/remove",
+            "owner",
+            Some(json!({ "kind": "instance", "id": "inst_symlink" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert!(std::fs::symlink_metadata(&symlink_inst_path).is_err());
+        assert_eq!(
+            std::fs::read(&outside_keep).unwrap(),
+            b"must survive symlink unlink"
+        );
+    }
+
+    // Owner deletes leftover installs; empty `orphan-lib` parent dir is pruned automatically while
+    // `legacy-lib` stays until its last child is removed.
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": "orphan-lib", "plugin": "bare-pkg" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res, json!({ "ok": true, "revoked_vault_items": 0 }));
+    assert!(
+        !steve_home
+            .join("plugins")
+            .join("installed")
+            .join("orphan-lib")
+            .exists()
+    );
+
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": "legacy-lib", "plugin": "old-im" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert!(!legacy_install.exists());
+    assert!(
+        steve_home
+            .join("plugins")
+            .join("installed")
+            .join("legacy-lib")
+            .exists()
+    );
+
+    let (status, _) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": "legacy-lib", "plugin": "Bad.Name" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    #[cfg(unix)]
+    {
+        let _ = &locked_manifest_path;
+        let (status, _) = call_json(
+            app.clone(),
+            "POST",
+            "/plugins/leftovers/remove",
+            "owner",
+            Some(json!({ "kind": "install", "store": "legacy-lib", "plugin": "locked-im" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        !steve_home
+            .join("plugins")
+            .join("installed")
+            .join("legacy-lib")
+            .exists()
+    );
+
+    // Verify typed audit log records were written for leftover removals.
+    let leftover_audits: Vec<_> = audit_entries(&store, "default")
+        .into_iter()
+        .filter(|e| e.action == "plugin.leftover.remove")
+        .collect();
+    assert_eq!(leftover_audits.len(), startup.len());
+    let inst_audit = leftover_audits
+        .iter()
+        .find(|e| e.target == legacy_inst_id)
+        .expect("audit entry for legacy instance");
+    let detail = &inst_audit.detail;
+    assert_eq!(detail["kind"], "instance");
+    assert_eq!(detail["key"], legacy_inst_id);
+    assert_eq!(detail["reason"], "invalid_manifest");
+    assert_eq!(detail["revoked_vault_items"], 1);
+
+    let install_audit = leftover_audits
+        .iter()
+        .find(|e| e.target == "legacy-lib/old-im")
+        .expect("audit entry for legacy install");
+    let install_detail = &install_audit.detail;
+    assert_eq!(install_detail["kind"], "install");
+    assert_eq!(install_detail["store"], "legacy-lib");
+    assert_eq!(install_detail["plugin"], "old-im");
+    assert_eq!(install_detail["revoked_vault_items"], 0);
+
+    // Final `GET /plugins` reports zero leftovers while valid v2 install & instance remain intact.
+    let (status, after) = call_json(app, "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["leftovers"].as_array().unwrap().len(), 0);
+    assert!(p.installed(&valid_store_id, "echo").is_some());
+    assert!(p.instance(active_v2_inst_id).is_some());
+
+    p.stop_all().await;
+}

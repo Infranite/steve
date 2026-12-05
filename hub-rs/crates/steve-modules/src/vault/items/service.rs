@@ -908,6 +908,54 @@ impl Vault {
             _ => Ok(0),
         }
     }
+
+    /// Destroys every active system-vault `connection_credential` item whose exact secret field
+    /// `(label, expected_value)` matches, revoking any grants and writing `vault_item.delete`
+    /// audit rows. Returns the number of destroyed items.
+    ///
+    /// Never inspects personal or shared vaults, never writes secret-use log entries, and never
+    /// matches by title prefix. Returns `Ok(0)` without touching vault encryption keys when no
+    /// active system credential carries `label`.
+    pub fn destroy_system_credentials_by_field(
+        &self,
+        actor: &str,
+        label: &str,
+        expected_value: &str,
+    ) -> VaultResult<usize> {
+        let candidates = self
+            .store()
+            .read(|r| VaultItems(r).system_items_with_secret_label(CONNECTION_CREDENTIAL, label))?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let mut matched: Vec<(String, String)> = Vec::new();
+        for (item_id, ws) in candidates {
+            let opened = match self.open_credential(&ws, &item_id, Some("system")) {
+                Ok((_, opened)) => opened?,
+                Err(err) if err.status() == 404 => continue,
+                Err(err) => return Err(err),
+            };
+            if opened.text(label) == Some(expected_value) {
+                matched.push((item_id, ws));
+            }
+        }
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        self.store().write(|tx| {
+            let mut destroyed = 0usize;
+            for (item_id, ws) in &matched {
+                if matches!(
+                    VaultItems(tx).item(item_id)?,
+                    Some(i) if i.workspace_id == *ws && i.status == "active"
+                ) {
+                    destroy(tx, ws, actor, item_id)?;
+                    destroyed += 1;
+                }
+            }
+            Ok(destroyed)
+        })
+    }
 }
 
 /// A sealed item not yet written ([`Vault::prepare_credential`]). Holds only ciphertext and the

@@ -6,6 +6,7 @@
 //! | `GET /plugins/themes` | anyone signed in | the manifests of the installed theme plugins |
 //! | `POST /plugins/stores` `{address, auth_token?}` | owner | add a public or private library (its v2 index is read first) |
 //! | `POST /plugins/stores/reset` | owner | reset an unreadable plugin library list file (`stores.json`) so libraries can be re-added |
+//! | `POST /plugins/leftovers/remove` `{kind, store?, plugin?, id?}` | owner | remove an unsupported non-v2 leftover install or instance, revoking exact-matched instance Vault credentials |
 //! | `POST /plugins/stores/{store}/refresh` | owner | read its index again |
 //! | `DELETE /plugins/stores/{store}` | owner | remove a library nothing is installed from |
 //! | `POST /plugins/installed/{store}/{plugin}` `{version?}` | owner | install or upgrade to the latest compatible (or named) version |
@@ -28,7 +29,7 @@ use steve_modules::accounts::connections::Connections;
 use steve_modules::{Body, Caller, Modules};
 use zeroize::Zeroizing;
 
-use super::{Plugins, Refused};
+use super::{LeftoverTarget, Plugins, Refused};
 use crate::api::Ctx;
 use crate::error::ApiError;
 
@@ -54,6 +55,7 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
         .route("/plugins/themes", get(themes))
         .route("/plugins/stores", post(add_store))
         .route("/plugins/stores/reset", post(reset_stores))
+        .route("/plugins/leftovers/remove", post(remove_leftover))
         .route("/plugins/stores/{store}", delete(remove_store))
         .route("/plugins/stores/{store}/refresh", post(refresh))
         .route(
@@ -151,6 +153,20 @@ async fn reset_stores(
     owner(&cx)?;
     p.reset_stores(&who).await?;
     Ok(Json(json!({"ok": true, "reset": true})))
+}
+
+async fn remove_leftover(
+    Extension(p): Extension<Plugins>,
+    Extension(cx): Extension<Ctx>,
+    who: Caller,
+    Body(target): Body<LeftoverTarget>,
+) -> Result<Json<Value>, Refused> {
+    owner(&cx)?;
+    let res = p.remove_leftover(&who, target).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "revoked_vault_items": res.revoked_vault_items,
+    })))
 }
 
 async fn remove_store(

@@ -990,6 +990,127 @@ async fn connection_credentials_in_the_system_vault() {
     assert_eq!(w, None);
 }
 
+#[tokio::test]
+async fn destroy_system_credentials_by_field_matches_exact_key_only() {
+    let z = |s: &str| zeroize::Zeroizing::new(s.to_string());
+
+    // Uninitialized vault with zero candidate rows succeeds cleanly with 0 destroyed.
+    let uninit_env = TestEnv::new(|_| {});
+    let uninit_keys = tempfile::tempdir().expect("tmp");
+    let uninit_ks = Arc::new(Lockable {
+        inner: FileKeyStore::open(uninit_keys.path()).expect("keys"),
+        locked: AtomicBool::new(false),
+    });
+    let uninit_vault = Vault::new(uninit_env.store().clone(), uninit_ks);
+    assert_eq!(
+        uninit_vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+            .unwrap(),
+        0
+    );
+
+    let e = setup();
+    let target_id = e
+        .vault
+        .create_credential(
+            WS2,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![
+                ("__plugin_instance".into(), z("inst-old")),
+                ("api_secret".into(), z("secret-target")),
+            ],
+        )
+        .unwrap();
+    let prefix_overlap_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![
+                ("__plugin_instance".into(), z("inst-old-2")),
+                ("api_secret".into(), z("secret-sibling")),
+            ],
+        )
+        .unwrap();
+    let same_title_no_marker_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![("__store_token".into(), z("keep-store-token"))],
+        )
+        .unwrap();
+    let (_, shared_vaults) = e.me("GET", "/vaults", None).await;
+    let shared_vault_id = shared_vaults
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["scope"] == "shared")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, created_shared) = e
+        .me(
+            "POST",
+            "/vault/items",
+            Some(json!({
+                "vault_id": shared_vault_id,
+                "template": "login",
+                "title": "plugin:example-im",
+                "fields": [
+                    { "label": "__plugin_instance", "type": "password", "secret": true, "value": "inst-old" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{created_shared}");
+    let shared_item_id = created_shared["id"].as_str().unwrap().to_string();
+
+    // When the keystore is locked (cold Vault without cached KEK) while candidate rows exist,
+    // fail closed instead of returning Ok(0).
+    e.ks.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cold_vault = Vault::new(e.env.store().clone(), e.ks.clone());
+    assert!(
+        cold_vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+            .is_err()
+    );
+    assert_eq!(e.item(&target_id).status, "active");
+    e.ks.locked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Exact match destroys only `target_id` across workspaces without writing secret-use rows.
+    let destroyed = e
+        .vault
+        .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+        .unwrap();
+    assert_eq!(destroyed, 1);
+    assert_eq!(e.item(&target_id).status, "deleted");
+    assert_eq!(e.item(&target_id).dek_wrapped, None);
+    assert_eq!(
+        fixtures::item_use_count(e.env.store(), &target_id, None, "ok", None).unwrap(),
+        0
+    );
+    assert_eq!(e.item(&prefix_overlap_id).status, "active");
+    assert_eq!(e.item(&same_title_no_marker_id).status, "active");
+    assert_eq!(e.item(&shared_item_id).status, "active");
+
+    // Repeating returns 0.
+    assert_eq!(
+        e.vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+            .unwrap(),
+        0
+    );
+}
+
 /// Field values are decrypted in exactly three places: reveal/finish, injection (V4) and
 /// `with_credential`.
 #[test]

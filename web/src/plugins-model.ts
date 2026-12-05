@@ -8,6 +8,9 @@ import type {
   PluginCompanionScope,
   PluginConfigField,
   PluginInstance,
+  PluginLeftover,
+  PluginLeftoverReason,
+  PluginLeftoverTarget,
   PluginState,
   PluginStore,
   PluginText,
@@ -65,16 +68,24 @@ export type AttentionItems = {
   downConnections: { store: PluginStore; plugin: Plugin; connection: PluginInstance }[]
   downCompanions: { store: PluginStore; plugin: Plugin; companion: CompanionSummary }[]
   failedStores: PluginStore[]
+  leftovers: PluginLeftover[]
 }
 
 export type TabIndicators = {
   installedCount: number
+  leftoversCount: number
   storeCount: number
   sourcesCount: number
   updateCount: number
   installedTroubles: number
   sourcesTroubles: number
 }
+
+export type PluginLeftoverReasonKey =
+  | "pages:plugins.leftoverReason.missingManifest"
+  | "pages:plugins.leftoverReason.unreadable"
+  | "pages:plugins.leftoverReason.invalidManifest"
+  | "pages:plugins.leftoverReason.invalidId"
 
 export type PluginVersionDisplay = Omit<PluginVersionSummary, "protocol"> & {
   protocol: number | null
@@ -565,7 +576,39 @@ export function collectAttentionItems(view: PluginsView): AttentionItems {
       downCompanions.push({ store, plugin, companion: comp })
     }
   }
-  return { downConnections, downCompanions, failedStores }
+  return { downConnections, downCompanions, failedStores, leftovers: pluginLeftovers(view) }
+}
+
+/** Deterministically sorted unsupported pre-v2 plugin leftovers (installs before instances, then by key). */
+export function pluginLeftovers(view: PluginsView | null | undefined): PluginLeftover[] {
+  const raw = view?.leftovers
+  if (!raw || raw.length === 0) return []
+  return [...raw].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "install" ? -1 : 1
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+  })
+}
+
+/** Build the typed removal request payload for one leftover row. */
+export function pluginLeftoverTarget(item: PluginLeftover): PluginLeftoverTarget | null {
+  if (item.kind === "install") {
+    return item.store && item.plugin ? { kind: "install", store: item.store, plugin: item.plugin } : null
+  }
+  return item.id ? { kind: "instance", id: item.id } : null
+}
+
+/** Map a structured leftover reason code to its localized explanation key. */
+export function leftoverReasonKey(reason: PluginLeftoverReason): PluginLeftoverReasonKey {
+  switch (reason) {
+    case "missing_manifest":
+      return "pages:plugins.leftoverReason.missingManifest"
+    case "unreadable":
+      return "pages:plugins.leftoverReason.unreadable"
+    case "invalid_id":
+      return "pages:plugins.leftoverReason.invalidId"
+    default:
+      return "pages:plugins.leftoverReason.invalidManifest"
+  }
 }
 
 /** Whether an installed plugin has an actionable compatible upgrade available. */
@@ -592,10 +635,12 @@ export function countTabIndicators(view: PluginsView): TabIndicators {
   const updateCount = installed.filter((e) => hasActionableUpdate(e.plugin)).length
   return {
     installedCount: installed.length,
+    leftoversCount: attention.leftovers.length,
     storeCount: listed.length,
     sourcesCount: view.stores.length,
     updateCount,
-    installedTroubles: attention.downConnections.length + attention.downCompanions.length,
+    installedTroubles:
+      attention.downConnections.length + attention.downCompanions.length + attention.leftovers.length,
     sourcesTroubles: attention.failedStores.length,
   }
 }

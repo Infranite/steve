@@ -101,7 +101,7 @@ impl Vault {
 
     /// Decrypts the secret fields: `(labels, credential or why not)`. `Err` only when the item is not
     /// an active item of `ws`.
-    fn open_credential(
+    pub(super) fn open_credential(
         &self,
         ws: &str,
         item_id: &str,

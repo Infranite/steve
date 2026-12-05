@@ -1568,6 +1568,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inbound events reported by a plugin via metrics.report. Labels: plugin.",
     ),
     MetricSpec::counter(
+        "steve_plugin_leftover_removals_total",
+        Count,
+        "Unsupported non-v2 plugin leftover removal attempts. Labels: kind (install, instance), result (ok, error).",
+    ),
+    MetricSpec::gauge(
+        "steve_plugin_leftovers",
+        Count,
+        "Unsupported non-v2 plugin installs and instances currently detected on disk.",
+    ),
+    MetricSpec::counter(
         "steve_plugin_lifecycle_total",
         Count,
         "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, restore, uninstall), result (ok, error, auto_rollback).",

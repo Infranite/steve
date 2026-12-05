@@ -256,8 +256,13 @@ const open = async ({ width = 1440, theme = "light", owner = true, vaultInitiali
   return { page, calls }
 }
 
-const openWithRoutes = async ({ viewFn }) => {
-  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce", colorScheme: "light" })
+const openWithRoutes = async ({ viewFn, width = 1440, theme = "light" }) => {
+  const page = await browser.newPage({
+    locale: "zh-CN",
+    viewport: { width, height: 900 },
+    reducedMotion: "reduce",
+    colorScheme: theme,
+  })
   page.on("pageerror", (e) => errors.push(e.message))
   const calls = []
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
@@ -275,7 +280,7 @@ const openWithRoutes = async ({ viewFn }) => {
     if (u.pathname.endsWith("/refresh")) return json({ id: "stale", checked: Date.now(), error: null, error_code: null, needs_refresh: false })
     return json({ ok: true })
   })
-  await page.goto(base + "/test/fixtures/settings-panes.html#/settings/plugins")
+  await page.goto(base + `/test/fixtures/settings-panes.html${theme === "dark" ? "?theme=dark" : ""}#/settings/plugins`)
   return { page, calls }
 }
 
@@ -1034,6 +1039,114 @@ try {
     assert.equal(await page.locator("[data-plugins-stores-detail]").count(), 0)
     assert.equal(await page.locator("[data-plugins-reset-stores]").count(), 0)
     await page.close()
+  }
+
+  /* Unsupported pre-v2 plugin leftovers: visible with empty installed list & with broken stores.json,
+   * owner-only single Delete action with confirmation dialog, member read-only, dual-theme screenshots. */
+  {
+    let leftovers = [
+      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest" },
+      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest" },
+      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest" },
+    ]
+    const removedBodies = []
+    const { page } = await openWithRoutes({
+      width: 1280,
+      theme: "light",
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: true,
+        stores: [],
+        leftovers,
+      }),
+    })
+    await page.route("**/api/plugins/leftovers/remove", async (route) => {
+      const body = route.request().postDataJSON()
+      removedBodies.push(body)
+      leftovers = leftovers.filter((item) =>
+        body.kind === "install"
+          ? !(item.kind === "install" && item.store === body.store && item.plugin === body.plugin)
+          : !(item.kind === "instance" && item.id === body.id),
+      )
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, revoked_vault_items: body.kind === "instance" ? 1 : 0 }),
+      })
+    })
+    await page.locator("[data-plugins-leftovers]").waitFor()
+    await page.locator("[data-plugins-leftovers-notice]").waitFor()
+    assert.equal(await page.locator("[data-plugin-leftover]").count(), 3)
+    assert.equal(await page.locator("[data-leftover-remove]").count(), 3)
+    if (shots) await page.screenshot({ path: `${shots}/plugins-leftovers-light-1280.png`, fullPage: true })
+
+    // Remove the legacy instance and confirm exact typed payload + row disappearance.
+    await page.locator('[data-leftover-remove="inst_legacy_019a"]').click()
+    await page.locator('[data-leftover-remove-dialog="inst_legacy_019a"]').waitFor()
+    await page.locator("[data-leftover-remove-confirm]").click()
+    await page.locator('[data-plugin-leftover="inst_legacy_019a"]').waitFor({ state: "detached" })
+    assert.deepEqual(removedBodies[0], { kind: "instance", id: "inst_legacy_019a" })
+
+    // Remove one legacy install and verify exact typed payload.
+    await page.locator('[data-leftover-remove="legacy-store/example-chat-v1"]').click()
+    await page.locator("[data-leftover-remove-confirm]").click()
+    await page.locator('[data-plugin-leftover="legacy-store/example-chat-v1"]').waitFor({ state: "detached" })
+    assert.deepEqual(removedBodies[1], { kind: "install", store: "legacy-store", plugin: "example-chat-v1" })
+    await page.close()
+  }
+  {
+    const mockLeftovers = [
+      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest" },
+      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest" },
+      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest" },
+    ]
+    for (const [theme, width] of [["dark", 1280], ["light", 390], ["dark", 390]]) {
+      const { page } = await openWithRoutes({
+        width,
+        theme,
+        viewFn: () => ({
+          target: "aarch64-apple-darwin",
+          owner: true,
+          stores: [],
+          leftovers: mockLeftovers,
+        }),
+      })
+      await page.locator("[data-plugins-leftovers]").waitFor()
+      const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+      assert.ok(over <= 0, `plugins leftovers ${theme} ${width}: ${over}px wider than the screen`)
+      if (shots && width === 1280) {
+        await page.screenshot({ path: `${shots}/plugins-leftovers-${theme}-${width}.png`, fullPage: true })
+      }
+      await page.close()
+    }
+    // Non-owner sees the read-only leftovers section with zero Delete buttons.
+    const { page: memberPage } = await openWithRoutes({
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: false,
+        stores: [],
+        leftovers: mockLeftovers,
+      }),
+    })
+    await memberPage.locator("[data-plugins-leftovers]").waitFor()
+    assert.equal(await memberPage.locator("[data-plugin-leftover]").count(), 3)
+    assert.equal(await memberPage.locator("[data-leftover-remove]").count(), 0)
+    await memberPage.close()
+
+    // Invalid stores.json recovery view still exposes leftovers so owners can remove them.
+    const { page: brokenPage } = await openWithRoutes({
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: true,
+        stores: [],
+        leftovers: mockLeftovers,
+        stores_error: { code: "invalid_store_list", detail: "unexpected EOF" },
+      }),
+    })
+    await brokenPage.locator("[data-plugins-stores-invalid]").waitFor()
+    await brokenPage.locator("[data-plugins-leftovers]").waitFor()
+    assert.equal(await brokenPage.locator("[data-leftover-remove]").count(), 3)
+    await brokenPage.close()
   }
 
   /* Responsive overflow check in light and dark mode (1280 & 390) */

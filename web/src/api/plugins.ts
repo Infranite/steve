@@ -64,13 +64,35 @@ export type PluginStoreErrorCode = "stale_index_cache"
 export type PluginStoreListErrorCode = "invalid_store_list"
 export type PluginStoresError = { code: PluginStoreListErrorCode; detail?: string }
 
+/** Category of an unsupported non-v2 leftover directory left on disk. */
+export type PluginLeftoverKind = "install" | "instance"
+/** Low-cardinality reason a disk entry failed v2 deserialization (never carries file contents or host paths). */
+export type PluginLeftoverReason = "missing_manifest" | "unreadable" | "invalid_manifest" | "invalid_id"
+export type PluginLeftover = {
+  kind: PluginLeftoverKind
+  key: string
+  store?: string
+  plugin?: string
+  id?: string
+  reason: PluginLeftoverReason
+}
+export type PluginLeftoverTarget =
+  | { kind: "install"; store: string; plugin: string }
+  | { kind: "instance"; id: string }
+
 /** `address` and `error` are the owner's to see; low-cardinality `error_code` is exposed to all callers, and non-owners also get `failed` */
 export type PluginStore = {
   id: string; name: PluginText | null; updated_at?: number | null; checked: number | null; official: boolean; private?: boolean
   plugins: Plugin[]; address?: string; error?: string | null; error_code?: PluginStoreErrorCode | null
   needs_refresh?: boolean; failed?: boolean
 }
-export type PluginsView = { target: string; owner: boolean; stores: PluginStore[]; stores_error?: PluginStoresError | null }
+export type PluginsView = {
+  target: string
+  owner: boolean
+  stores: PluginStore[]
+  leftovers?: PluginLeftover[]
+  stores_error?: PluginStoresError | null
+}
 export type PluginTheme = { store: string; plugin: string; version: string; manifest: unknown }
 
 const e = encodeURIComponent
@@ -87,6 +109,8 @@ export const pluginsApi = {
       {},
     ),
   resetStores: () => modReq<{ ok: true; reset: true }>("POST", "/plugins/stores/reset", {}),
+  removeLeftover: (target: PluginLeftoverTarget) =>
+    modReq<{ ok: true; revoked_vault_items: number }>("POST", "/plugins/leftovers/remove", target),
   removeStore: (store: string) => modReq<{ ok: true }>("DELETE", `/plugins/stores/${e(store)}`),
   /** also the update: installs the latest compatible version (or a specific historical version) */
   install: (store: string, plugin: string, version?: string) =>
