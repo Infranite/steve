@@ -17,7 +17,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Chevron, Empty, FieldRow, Loading, Notice, Panel, Row, Section, Tile, go } from "@/ui"
-import { tm } from "@/store"
+import { isWorkspaceOwner, tm, useShellStore } from "@/store"
 import { keyStoreState, vaultApi, type RVaultStatus } from "@/api/vault"
 import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -37,6 +37,8 @@ export const VAULT_CAT: [string, string, any, string] = lazy<[string, string, an
 /** Local verification (Touch ID / passkeys), living exclusively in 设置 · 我的 · 我的设备 (Appendix D). */
 export function PasskeysSection() {
   const t = useT()
+  useShellStore()
+  const wsOwner = isWorkspaceOwner()
   const L = useHubQuery(
     ["vault", "passkeys-section"],
     async () => {
@@ -93,15 +95,24 @@ export function PasskeysSection() {
             </Button>
           </Row>
         ) : !L.data?.status.initialized ? (
-          <Row
-            icon={<Tile I={FingerprintIcon} />}
-            title={t("vault:settings.notEnabled")}
-            sub={t("vault:settings.notEnabledSub")}
-            onClick={() => go("#/settings/vault")}
-          >
-            <span className="type-footnote text-muted-foreground">{t("vault:settings.goEnable")}</span>
-            <Chevron />
-          </Row>
+          wsOwner ? (
+            <Row
+              icon={<Tile I={FingerprintIcon} />}
+              title={t("vault:settings.notEnabled")}
+              sub={t("vault:settings.notEnabledSub")}
+              onClick={() => go("#/settings/vault")}
+            >
+              <span className="type-footnote text-muted-foreground">{t("vault:settings.goEnable")}</span>
+              <Chevron />
+            </Row>
+          ) : (
+            <Row
+              icon={<Tile I={FingerprintIcon} />}
+              title={t("vault:settings.notEnabled")}
+              sub={t("vault:settings.notEnabledOwnerOnly")}
+              data-vault-owner-only
+            />
+          )
         ) : (
           <>
             {L.data.error ? (
@@ -154,6 +165,8 @@ export function PasskeysSection() {
 /** Master key, key rotation and recovery code sections embedded in unified 设置 · 保险箱. */
 export function VaultMasterKeySections({ status: s, onReload }: { status: RVaultStatus; onReload: () => void }) {
   const t = useT()
+  useShellStore()
+  const wsOwner = isWorkspaceOwner()
   const [busy, act] = useBusy()
   const [code, setCode] = useState("")
   const [rotated, setRotated] = useState<string | null>(null)
@@ -176,39 +189,43 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
   const recover = (
     <Section label={t("vault:settings.recoverSection")} note={t("vault:settings.recoverNote")} data-vault-recover>
       <Panel>
-        <FieldRow
-          autoComplete="off"
-          onSubmit={async (e) => {
-            e.preventDefault()
-            const r = await act(() => vaultApi.recover(code.trim()), t("vault:settings.recovered"))
-            setCode("")
-            if (r) onReload()
-          }}
-        >
-          <TextField
-            size="sm"
-            className="min-w-0 flex-1"
-            inputClassName="font-mono"
-            aria-label={t("vault:recovery.label")}
-            type="password"
+        {wsOwner ? (
+          <FieldRow
             autoComplete="off"
-            spellCheck={false}
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-            placeholder={t("vault:settings.recoverPlaceholder")}
-            data-recover-code
-          />
-          <Button size="sm" variant={bad ? "default" : "outline"} type="submit" disabled={busy || !code.trim()} data-recover>
-            {t("vault:settings.recover")}
-          </Button>
-        </FieldRow>
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const r = await act(() => vaultApi.recover(code.trim()), t("vault:settings.recovered"))
+              setCode("")
+              if (r) onReload()
+            }}
+          >
+            <TextField
+              size="sm"
+              className="min-w-0 flex-1"
+              inputClassName="font-mono"
+              aria-label={t("vault:recovery.label")}
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder={t("vault:settings.recoverPlaceholder")}
+              data-recover-code
+            />
+            <Button size="sm" variant={bad ? "default" : "outline"} type="submit" disabled={busy || !code.trim()} data-recover>
+              {t("vault:settings.recover")}
+            </Button>
+          </FieldRow>
+        ) : (
+          <Row title={t("vault:settings.recover")} sub={t("vault:settings.ownerOnly")} data-vault-recover-owner-only />
+        )}
       </Panel>
     </Section>
   )
 
   return (
     <div className="flex flex-col gap-8" data-vault-settings-pane>
-      <AlertDialog open={ask} onOpenChange={setAsk}>
+      <AlertDialog open={wsOwner && ask} onOpenChange={setAsk}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("vault:settings.rotateTitle")}</AlertDialogTitle>
@@ -245,13 +262,18 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
             data-keystore={s.keystore?.kind ?? "keychain"}
             data-keychain-state={s.keychain}
           >
-            <Button size="sm" variant="outline" disabled={busy || s.rotating || bad} onClick={() => setAsk(true)} data-rotate>
-              {t("vault:settings.rotate")}
-            </Button>
+            {wsOwner ? (
+              <Button size="sm" variant="outline" disabled={busy || s.rotating || bad} onClick={() => setAsk(true)} data-rotate>
+                {t("vault:settings.rotate")}
+              </Button>
+            ) : (
+              <span className="type-footnote text-muted-foreground" data-vault-rotate-owner-only>
+                {t("vault:settings.ownerOnly")}
+              </span>
+            )}
           </Row>
         </Panel>
       </Section>
-
       {!bad && recover}
     </div>
   )

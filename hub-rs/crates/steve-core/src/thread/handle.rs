@@ -1040,7 +1040,13 @@ impl Core {
                 Route::deterministic("answer", text, None, "简短寒暄或致谢，直接回复"),
                 "obvious",
             ))
-        } else if decide::without_router(text, !files.is_empty(), guest, &[]).is_some() {
+        } else if !(guest
+            && !conv.owner_only
+            && conv.hands_on
+            && conv.research
+            && !decide::needs_machine_tools(text))
+            && decide::without_router(text, !files.is_empty(), guest, &[]).is_some()
+        {
             let c = self.route_ctx_in(ws, guest)?;
             decide::without_router(text, !files.is_empty(), guest, &c.focus).map(|kind| {
                 let project = c.steve_project.clone().or_else(|| {
@@ -1140,9 +1146,16 @@ impl Core {
         if guest {
             d = decide::for_guest(d, &r, conv.research, conv.items);
         }
-        // Obvious greetings stay a single lightweight answer; owner-only chat questions use research.
+        // Obvious greetings stay a single lightweight answer; owner-only chat questions and
+        // owner `/a` turns whose router signals ask for a read-only lookup (`"lookup"` without
+        // work signals) use research.
         if det_guard != Some("obvious") {
-            d = decide::for_owner(d, conv.owner_only && conv.research);
+            let owner_research = conv.research
+                && (conv.owner_only
+                    || (conv.hands_on
+                        && !decide::needs_machine_tools(text)
+                        && decide::wants_lookup_research(&r)));
+            d = decide::for_owner(d, owner_research);
         }
         let mut r = r;
         if !guest
@@ -1513,12 +1526,12 @@ impl Core {
                     .sum::<usize>(),
             })
         })?;
-        let applied = if ask {
-            vec![]
+        let outcome = if ask {
+            crate::changes::ConfigAutoApplyOutcome::default()
         } else {
             self.config_auto_apply(ws, user, &ds).await
         };
-        let (reply_text, extra_meta) = config_reply(ask, &ds, &applied);
+        let (reply_text, extra_meta) = config_reply(ask, &ds, &outcome);
         let mut meta = match extra_meta {
             Some(Value::Object(m)) => m,
             _ => Map::new(),
@@ -2582,7 +2595,7 @@ fn listed(d: &crate::changes::Drafted) -> String {
 fn config_reply(
     ask: bool,
     ds: &[crate::changes::Drafted],
-    applied: &[String],
+    outcome: &crate::changes::ConfigAutoApplyOutcome,
 ) -> (String, Option<Value>) {
     if ask {
         let parts: Vec<String> = ds
@@ -2616,15 +2629,42 @@ fn config_reply(
     let is_applied = |p: &Value| {
         p["id"]
             .as_str()
-            .is_some_and(|id| applied.iter().any(|a| a == id))
+            .is_some_and(|id| outcome.applied.iter().any(|a| a == id))
     };
-    let titled = |pred: &dyn Fn(&Value) -> bool| -> Vec<&str> {
-        ds.iter()
-            .filter(|d| d.proposal.as_ref().is_some_and(pred))
-            .map(|d| d.title.as_str())
-            .collect()
+    let refusal_for = |p: &Value| -> Option<&str> {
+        p["id"].as_str().and_then(|id| {
+            outcome
+                .refused
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.reason.as_str())
+        })
     };
-    let (done, todo) = (titled(&is_applied), titled(&|p| !is_applied(p)));
+    let done: Vec<&str> = ds
+        .iter()
+        .filter(|d| d.proposal.as_ref().is_some_and(is_applied))
+        .map(|d| d.title.as_str())
+        .collect();
+    let refused_lines: Vec<String> = ds
+        .iter()
+        .filter_map(|d| {
+            let reason = d.proposal.as_ref().and_then(refusal_for)?;
+            Some(steve_i18n::t!(
+                "core.draft.reply.refused",
+                title = d.title,
+                reason = reason
+            ))
+        })
+        .collect();
+    let todo: Vec<&str> = ds
+        .iter()
+        .filter(|d| {
+            d.proposal
+                .as_ref()
+                .is_some_and(|p| !is_applied(p) && refusal_for(p).is_none())
+        })
+        .map(|d| d.title.as_str())
+        .collect();
     let done_text = match done.as_slice() {
         [] => String::new(),
         [t] => format!("已经改好了「{t}」，不对的话在卡片上撤销："),
@@ -2637,16 +2677,19 @@ fn config_reply(
                 .join("")
         ),
     };
+    let refused_text = refused_lines.join("\n");
     let todo_text = match todo.as_slice() {
         [] => String::new(),
-        [t] if done.is_empty() => format!("这是配置改动，我起草好了，确认后应用到「{t}」："),
+        [t] if done.is_empty() && refused_lines.is_empty() => {
+            format!("这是配置改动，我起草好了，确认后应用到「{t}」：")
+        }
         [t] => format!("「{t}」的改动起草好了，确认后应用："),
         many => format!(
             "这是配置改动，我起草好了 {} 处，确认后分别应用：",
             many.len()
         ),
     };
-    let head = [done_text, todo_text]
+    let head = [done_text, refused_text, todo_text]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -2661,9 +2704,10 @@ fn config_reply(
         [p] => Some(json!({"proposal": p})),
         many => Some(json!({"proposals": many})),
     };
-    if let Some(m) = meta.as_mut().filter(|_| !applied.is_empty()) {
+    if let Some(m) = meta.as_mut().filter(|_| !outcome.applied.is_empty()) {
         m["cfg_state"] = Value::Object(
-            applied
+            outcome
+                .applied
                 .iter()
                 .map(|id| (id.clone(), json!("applied")))
                 .collect(),

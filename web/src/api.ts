@@ -222,7 +222,7 @@ export type RNodeHarnessReport = NodeHarnessReportView
 export type RMissingCommandDiagnostic = MissingCommandDiagnostic
 export type RTranscriptPage = { events: REvent[]; next: number | null }
 export type REvent = { seq: number; ts: number; kind: string; data: any }
-export type Proposal = { id: string; title: string; target: { kind: string; id?: string }; href: string; changes: { label: string; from: string; to: string }[]; patch?: Record<string, unknown> }
+export type Proposal = { id: string; title: string; target: { kind: string; id?: string }; href: string; changes: { label: string; from: string; to: string }[]; created_by?: string; patch?: Record<string, unknown> }
 export type LocalSession = { key: string; harness: string; title: string; cwd: string; when: number; size: number; imported: boolean }
 /** a newer Steve release the Hub's last version check found (`owner`: this user may install it) */
 export type StateUpdate = { version: string; owner: boolean }
@@ -484,7 +484,7 @@ export const api = {
   supplement: (id: string, text: string, mode: "auto" | "steer" | "new", files: string[] = []) => post(`/items/${id}/supplement`, { text, mode, files }), deliver: (id: string) => post(`/items/${id}/deliver`),
   reassign: (id: string, bot: string) => post(`/items/${id}/reassign`, { bot }),
   handoffItem: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) =>
-    post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } } }>(`/items/${id}/handoff`, p),
+    post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } }; bot_default_skipped?: "instance_owner_required" }>(`/items/${id}/handoff`, p),
   dependencyWait: (id: string) => get<DependencyWait>(`/items/${id}/dependency-wait`),
   saveDependencyWait: (id: string, body: { expected_cycle: number; resume: DependencyWait["resume_override"]; reason: string }) => post<DependencyWait>(`/items/${id}/dependency-wait`, body),
   addDep: (id: string, dep: string) => post(`/items/${id}/deps`, { dep }), rmDep: (id: string, dep: string) => del(`/items/${id}/deps/${dep}`),
@@ -495,7 +495,7 @@ export const api = {
     get<RTranscriptPage>(`/sessions/${encodeURIComponent(id)}/events?after=${after}${through == null ? "" : "&through=" + through}`, signal),
   transcriptMarks: (id: string) => get<{ marks: number[] }>(`/sessions/${encodeURIComponent(id)}/events/marks`),
   searchSessions: (q: string) => get<string[]>(`/sessions/search?q=${encodeURIComponent(q)}`),
-  sessionSay: (id: string, text: string, mode: "steer" | "queue", files: string[] = []) => post(`/sessions/${id}/messages`, { text, mode, files }), cancel: (id: string) => post(`/sessions/${id}/cancel`), cancelSubtask: (id: string, subtaskId: string) => post<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/subtasks/${encodeURIComponent(subtaskId)}/cancel`), endSession: (id: string) => post(`/sessions/${id}/end`), continueSession: (id: string) => post<{ session: string }>(`/sessions/${id}/continue`), handoffSession: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) => post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } } }>(`/sessions/${id}/handoff`, p),
+  sessionSay: (id: string, text: string, mode: "steer" | "queue", files: string[] = []) => post(`/sessions/${id}/messages`, { text, mode, files }), cancel: (id: string) => post(`/sessions/${id}/cancel`), cancelSubtask: (id: string, subtaskId: string) => post<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/subtasks/${encodeURIComponent(subtaskId)}/cancel`), endSession: (id: string) => post(`/sessions/${id}/end`), continueSession: (id: string) => post<{ session: string }>(`/sessions/${id}/continue`), handoffSession: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) => post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } }; bot_default_skipped?: "instance_owner_required" }>(`/sessions/${id}/handoff`, p),
   renameSession: (id: string, title: string) => patch(`/sessions/${id}`, { title }), removeSession: (id: string) => del(`/sessions/${id}`), dropQueued: (id: string) => del("/queued/" + id),
   queued: (sid: string) => get<RQueued[]>(`/sessions/${sid}/queued`), resumeInfo: (sid: string) => get<RResume>(`/sessions/${sid}/resume`),
   queuedEdit: (sid: string, qid: string, text: string) => patch<RQueued>(`/sessions/${sid}/queued/${qid}`, { text }),

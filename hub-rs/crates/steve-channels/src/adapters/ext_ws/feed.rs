@@ -306,6 +306,10 @@ impl ExtWsHook {
                     Ok::<_, steve_store::StoreError>(())
                 }) {
                     ch.member_sync_cache().invalidate_connection(&conn_id);
+                    tracing::warn!(
+                        conn = %conn_id,
+                        "ext_ws: failed to clear membership verification before handshake: {err}"
+                    );
                     return Err(err.into());
                 }
                 Ok(())

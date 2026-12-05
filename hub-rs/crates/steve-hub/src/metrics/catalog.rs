@@ -302,6 +302,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
     ),
+    MetricSpec::counter(
+        "steve_channel_command_tool_calls_total",
+        Count,
+        "Read-only MCP tool invocations served to owner /a command research runs. Labels: tool, boundary (private, internal, external, unknown).",
+    ),
     MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",
         Seconds,
@@ -376,6 +381,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_ignore_rule_suggestion_total",
         Count,
         "Record-only rule suggestions opened after repeated ignores of similar messages. Labels: category (dm, bot, mention, group).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_im_history_calls_total",
+        Count,
+        "Backward-paged steve_im_history MCP calls inside research runs. Labels: source (stored, remote_backfill), outcome (ok, refused, error).",
     ),
     MetricSpec::counter(
         "steve_channel_incoming_reactions_total",
@@ -1568,6 +1578,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inbound events reported by a plugin via metrics.report. Labels: plugin.",
     ),
     MetricSpec::counter(
+        "steve_plugin_leftover_removals_total",
+        Count,
+        "Unsupported non-v2 plugin leftover removal executions after input and state validation. Labels: kind (install, instance), result (ok, error).",
+    ),
+    MetricSpec::gauge(
+        "steve_plugin_leftovers",
+        Count,
+        "Unsupported non-v2 plugin installs and instances currently detected on disk.",
+    ),
+    MetricSpec::counter(
         "steve_plugin_lifecycle_total",
         Count,
         "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, restore, uninstall), result (ok, error, auto_rollback).",
@@ -1794,6 +1814,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_release_executions_total",
         Count,
         "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
+        "steve_research_calendar_calls_total",
+        Count,
+        "Read-only calendar MCP tool calls served to owner /a command research runs. Labels: outcome (ok, error, refused).",
+    ),
+    MetricSpec::counter(
+        "steve_research_registry_calls_total",
+        Count,
+        "Tier B/C read-only registry and cross-source MCP calls inside /a command research runs. Labels: tier (space_only, full_read_only), source (search, steve, connector, calendar, registry, other), outcome (ok, error, refused).",
     ),
     MetricSpec::counter(
         "steve_retention_affected_total",

@@ -159,6 +159,7 @@ export default {
     handedTo: "Handed to {{bot}}",
     handedOff: "Handed off to a new conversation with working memory",
     handedOffAndSavedDefault: "Handed off and updated {{bot}}'s default execution surface",
+    handedOffDefaultSkipped: "Handed off to a new conversation; only the instance admin can change the main Bot's default execution surface, so the default was not updated",
     paused: "Paused",
     dropped: "Dropped",
     reopened: "Reopened",

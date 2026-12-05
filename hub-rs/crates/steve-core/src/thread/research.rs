@@ -1371,7 +1371,11 @@ impl Core {
         lock(&self.0.thread.running_phase).insert((ws.clone(), space.clone()), "research");
         self.phase_in(ws, (space != super::MAIN).then_some(space), "research");
 
-        let own = own_reader(db, space, mid)?;
+        let space_only = space != super::MAIN
+            && self
+                .conv_host()
+                .is_some_and(|h| h.space_only_research(ws, space, mid));
+        let own = !space_only && own_reader(db, space, mid)?;
         let projects: Vec<Project> = if own {
             db.projects(ws)?
                 .into_iter()
@@ -1392,7 +1396,16 @@ impl Core {
                 })
             })
             .cloned();
-        let cx = self.chat_context(ws, task.user_id.as_deref().filter(|_| own), text);
+        let skip_workspace_context = space_only
+            || (space != super::MAIN
+                && self
+                    .conv_host()
+                    .is_some_and(|h| h.skip_workspace_context(ws, space, mid)));
+        let cx = if skip_workspace_context {
+            None
+        } else {
+            self.chat_context(ws, task.user_id.as_deref().filter(|_| own), text)
+        };
         let guest_frame = match (space != super::MAIN, self.conv_host()) {
             (true, Some(h)) => h.research_context(ws, space, mid),
             _ => String::new(),
@@ -1415,9 +1428,16 @@ impl Core {
             format!("{context}\n\n{named}")
         };
         let models = self.models().for_purpose(ws, "research");
-        let resume = self
-            .resume_for(ws, space, mid)?
-            .filter(|res| res.harness.eq(&models.harness));
+        // Channel spaces (`chan:*`) track outbound disclosure per turn on `meta.chan_tool_uses`
+        // and may change audience membership or Tier C policy between turns; never resume or
+        // persist a harness session across channel turns.
+        let allow_resume = space == super::MAIN;
+        let resume = if allow_resume {
+            self.resume_for(ws, space, mid)?
+                .filter(|res| res.harness.eq(&models.harness))
+        } else {
+            None
+        };
         let earlier = self.earlier_files(ws, space, mid, files, resume.as_ref())?;
         let full = own && asked_by_owner(db, task.user_id.as_deref());
         let req = ResearchRequest {
@@ -1526,6 +1546,14 @@ impl Core {
         }
         let first = (*lock(&sink.first_text)).or(out.first_text_ms);
         drop(sink);
+        if space != super::MAIN
+            && let Some(host) = self.conv_host()
+        {
+            push_guest_steps(
+                &mut lock(&steps),
+                &host.command_tool_steps(ws, space, mid, &run),
+            );
+        }
         {
             let mut s = lock(&steps);
             let mut research = json!({
@@ -1630,6 +1658,7 @@ impl Core {
             meta["research_result"] = json!(raw);
         }
 
+        let keep_session = allow_resume.then_some(out.session.as_deref()).flatten();
         let committed = self.commit_inline_reply(
             task,
             lease,
@@ -1639,8 +1668,8 @@ impl Core {
             meta.clone(),
             &info,
             out.model.as_deref(),
-            out.session.as_ref().map(|_| harness.as_str()),
-            out.session.as_deref(),
+            keep_session.map(|_| harness.as_str()),
+            keep_session,
             tools,
             out.turns,
             first,

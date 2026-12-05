@@ -91,6 +91,58 @@ try {
     assert.ok(await page.locator("[data-price-save]").isEnabled())
     await page.close()
   }
+
+  /* Non-admin workspace member vs instance-admin-who-is-member vs non-admin workspace owner (A3 vs S3). */
+  for (const tc of [
+    { query: "?owner=0&wsRole=member", admin: false, wsOwner: false },
+    { query: "?owner=1&wsRole=member", admin: true, wsOwner: false },
+    { query: "?owner=0&wsRole=owner", admin: false, wsOwner: true },
+  ]) {
+    let synced = 0, puts = 0, rebuilds = 0
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" })
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const u = new URL(route.request().url()), m = route.request().method()
+      if (u.pathname === "/api/stats/prices" && m === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify(prices(false)) })
+      if (u.pathname === "/api/stats/prices" && m === "PUT") { puts++; return route.fulfill({ status: 403, contentType: "application/json", body: "{}" }) }
+      if (u.pathname === "/api/stats/rebuild" && m === "POST") { rebuilds++; return route.fulfill({ status: 403, contentType: "application/json", body: "{}" }) }
+      if (u.pathname === "/api/stats/prices/sync") { synced++; return route.fulfill({ status: 403, contentType: "application/json", body: "{}" }) }
+      return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
+    })
+    await page.goto(base + `/test/fixtures/stats-prices.html${tc.query}`)
+    await page.locator("[data-stats-settings]").waitFor()
+    if (!tc.admin) {
+      const note = page.locator("[data-catalog-sync-owner-only]")
+      await note.waitFor()
+      assert.match(await note.innerText(), /仅实例管理员可手动同步/)
+      assert.equal(await page.locator("[data-catalog-sync]").count(), 0)
+    } else {
+      await page.locator("[data-catalog-sync]").waitFor()
+    }
+    if (!tc.wsOwner) {
+      const priceNote = page.locator("[data-price-owner-only]")
+      await priceNote.waitFor()
+      assert.match(await priceNote.innerText(), /工作空间主人/)
+      const rebuildNote = page.locator("[data-stats-rebuild-owner-only]")
+      await rebuildNote.waitFor()
+      assert.match(await rebuildNote.innerText(), /工作空间主人/)
+      assert.equal(await page.locator("[data-price-override]").count(), 0)
+      assert.equal(await page.locator("[data-price-add]").count(), 0)
+      assert.equal(await page.locator("[data-price-reset]").count(), 0)
+      assert.equal(await page.locator("[data-price-save]").count(), 0)
+      assert.equal(await page.locator("[data-stats-rebuild]").count(), 0)
+      assert.equal(await page.locator('[data-price-row="0"] input').first().isDisabled(), true)
+      if (shots && !tc.admin) await page.screenshot({ path: `${shots}/stats-prices-member-1440-light.png`, fullPage: true })
+    } else {
+      assert.equal(await page.locator("[data-price-owner-only]").count(), 0)
+      assert.equal(await page.locator("[data-stats-rebuild-owner-only]").count(), 0)
+      await page.locator("[data-price-add]").waitFor()
+      await page.locator("[data-stats-rebuild]").waitFor()
+      assert.equal(await page.locator('[data-price-row="0"] input').first().isDisabled(), false)
+    }
+    assert.equal(synced, 0); assert.equal(puts, 0); assert.equal(rebuilds, 0)
+    await page.close()
+  }
   assert.deepEqual(errors, [])
   console.log("stats prices browser: ok")
 } finally {
