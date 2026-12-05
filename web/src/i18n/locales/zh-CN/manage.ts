@@ -808,6 +808,7 @@ export default {
       plugin_upgrade: "升级插件",
       plugin_rollback: "回滚插件",
       plugin_uninstall: "卸载插件",
+      plugin_leftover_remove: "删除旧版插件残留",
       plugin_instance_start: "接入插件",
       plugin_instance_stop: "停止插件实例",
       plugin_instance_crash: "插件实例异常退出",

@@ -815,6 +815,7 @@ export default {
       plugin_upgrade: "Plugin upgraded",
       plugin_rollback: "Plugin rolled back",
       plugin_uninstall: "Plugin uninstalled",
+      plugin_leftover_remove: "Legacy plugin leftover removed",
       plugin_instance_start: "Plugin connected",
       plugin_instance_stop: "Plugin instance stopped",
       plugin_instance_crash: "Plugin instance crashed",

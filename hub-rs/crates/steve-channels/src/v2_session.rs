@@ -115,14 +115,12 @@ pub async fn sync_connection_capabilities(
     Ok(())
 }
 
-async fn apply_connection_capabilities(
+async fn push_connection_capabilities(
     bound: &BoundDriver,
     connection_id: &str,
-    conn_caps: &[String],
+    allow: BTreeSet<CapabilityKey>,
     timeout: Duration,
 ) {
-    let allow = enabled_capabilities_from_connection_caps(conn_caps);
-    bound.set_enabled_capabilities(Some(allow.clone()));
     let req = ConfigureCapabilitiesReq {
         enabled_capabilities: allow.into_iter().collect(),
     };
@@ -144,6 +142,17 @@ async fn apply_connection_capabilities(
             );
         }
     }
+}
+
+async fn apply_connection_capabilities(
+    bound: &BoundDriver,
+    connection_id: &str,
+    conn_caps: &[String],
+    timeout: Duration,
+) {
+    let allow = enabled_capabilities_from_connection_caps(conn_caps);
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    push_connection_capabilities(bound, connection_id, allow, timeout).await;
 }
 
 /// Stable `chan_cursors.container` key storing the `channel.v2` opaque stream `SyncCursor`.
@@ -680,8 +689,33 @@ pub async fn register_v2_driver(
         }
     }
 
-    let bound = ch.drivers().register(connection_id, driver, hello);
-    apply_connection_capabilities(&bound, connection_id, &conn_caps, timeout).await;
+    let allow = enabled_capabilities_from_connection_caps(&conn_caps);
+    let bound = Arc::new(BoundDriver::new(connection_id, driver, hello));
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    ch.drivers().register_bound(Arc::clone(&bound));
+
+    struct RegisterRollbackGuard<'a> {
+        drivers: &'a crate::drivers::DriverRegistry,
+        connection_id: &'a str,
+        bound: Arc<BoundDriver>,
+        armed: bool,
+    }
+    impl Drop for RegisterRollbackGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.drivers.unregister_if(self.connection_id, &self.bound);
+            }
+        }
+    }
+
+    let mut rollback = RegisterRollbackGuard {
+        drivers: ch.drivers(),
+        connection_id,
+        bound: Arc::clone(&bound),
+        armed: true,
+    };
+    push_connection_capabilities(&bound, connection_id, allow, timeout).await;
+    rollback.armed = false;
     Ok(bound)
 }
 
@@ -1032,16 +1066,23 @@ pub async fn run_v2_session_with_liveness(
     struct SessionExitGuard {
         ch: Channels,
         connection_id: String,
+        bound: Arc<BoundDriver>,
         session_cancel: CancellationToken,
     }
     impl Drop for SessionExitGuard {
         fn drop(&mut self) {
             self.session_cancel.cancel();
-            self.ch.drivers().unregister(&self.connection_id);
+            let removed_self = self
+                .ch
+                .drivers()
+                .unregister_if(&self.connection_id, &self.bound)
+                .is_some();
             self.ch
                 .member_sync_cache()
                 .invalidate_connection(&self.connection_id);
-            self.ch.live_turns().drop_connection(&self.connection_id);
+            if removed_self {
+                self.ch.live_turns().drop_connection(&self.connection_id);
+            }
         }
     }
 
@@ -1049,6 +1090,7 @@ pub async fn run_v2_session_with_liveness(
     let _cleanup_on_exit = SessionExitGuard {
         ch: ch.clone(),
         connection_id: connection_id.clone(),
+        bound: Arc::clone(&bound),
         session_cancel: session_cancel.clone(),
     };
 
