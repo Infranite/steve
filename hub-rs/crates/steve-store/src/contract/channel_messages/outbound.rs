@@ -340,6 +340,84 @@ pub fn draft_source(r: &mut impl Read, row: &OutRow) -> Result<Option<String>> {
     )
 }
 
+/// All raw inbound source message IDs bound directly to `row.id` across `chan_messages.answer_to`,
+/// `chan_reply_sources`, and `output_deliveries`, preserving unknown or peer IDs so callers can
+/// enforce fail-closed ownership verification.
+pub fn bound_sources(r: &mut impl Read, row: &OutRow) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut push = |id: Option<String>| {
+        if let Some(id) = id.filter(|s| !s.is_empty())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    };
+
+    push(
+        r.one(
+            Query::select()
+                .column("answer_to")
+                .from("chan_messages")
+                .and_where(Expr::col("id").eq(row.id.as_str())),
+            |row| row.get::<Option<String>>(0),
+        )?
+        .flatten(),
+    );
+
+    let reply_sources = r.all(
+        Query::select()
+            .column("source_message_id")
+            .from("chan_reply_sources")
+            .and_where(Expr::col("out_message_id").eq(row.id.as_str())),
+        |row| row.get::<Option<String>>(0),
+    )?;
+    for id in reply_sources {
+        push(id);
+    }
+
+    let delivery_sources = r.all(
+        Query::select()
+            .column("source_message_id")
+            .from("output_deliveries")
+            .and_where(Expr::col("message_id").eq(row.id.as_str())),
+        |row| row.get::<Option<String>>(0),
+    )?;
+    for id in delivery_sources {
+        push(id);
+    }
+
+    Ok(ids)
+}
+
+/// Baseline timestamp for bounded pre-dispatch deferral expiry (`max(created, decision.send_at)`).
+pub fn defer_anchor(r: &mut impl Read, id: &str, decision_id: Option<&str>) -> Result<Option<i64>> {
+    let created = r.one(
+        Query::select()
+            .column("created")
+            .from("chan_messages")
+            .and_where(Expr::col("id").eq(id)),
+        |row| row.get::<i64>(0),
+    )?;
+    let send_at = match decision_id {
+        Some(did) => r
+            .one(
+                Query::select()
+                    .expr(Expr::cust("json_extract(result, '$.send_at')"))
+                    .from("decisions")
+                    .and_where(Expr::col("id").eq(did)),
+                |row| row.get::<Option<i64>>(0),
+            )?
+            .flatten(),
+        None => None,
+    };
+    Ok(match (created, send_at) {
+        (Some(c), Some(s)) => Some(std::cmp::max(c, s)),
+        (Some(c), None) => Some(c),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    })
+}
+
 pub fn store_composer_result(w: &mut W<'_>, id: &str, result: &Value) -> Result<()> {
     w.exec(
         Query::update()
