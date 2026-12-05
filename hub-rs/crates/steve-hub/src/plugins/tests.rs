@@ -7959,3 +7959,86 @@ async fn leftover_dir_lstat_permission_denied_returns_503_without_revoking_vault
 
     p.stop_all().await;
 }
+
+#[tokio::test]
+async fn get_plugins_io_error_500_respects_accept_language_en() {
+    use axum::body::{Body as AxumBody, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    async fn locale_mw(
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let lang = req
+            .headers()
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok())
+            .map_or(steve_i18n::ZH_CN, steve_i18n::from_accept_language);
+        steve_i18n::scope(lang, next.run(req)).await
+    }
+
+    async fn call_list(app: axum::Router, accept_lang: Option<&str>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method("GET").uri("/plugins");
+        if let Some(lang) = accept_lang {
+            req = req.header(axum::http::header::ACCEPT_LANGUAGE, lang);
+        }
+        let mut req = req.body(AxumBody::empty()).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!("owner"));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&raw).unwrap();
+        (status, val)
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+
+    // Replace `stores.json` with a directory so `std::fs::read` reliably fails with `EISDIR`
+    // (`StoresFileError::Io`) regardless of uid.
+    if p.stores_file().is_file() {
+        std::fs::remove_file(p.stores_file()).unwrap();
+    }
+    std::fs::create_dir_all(p.stores_file()).unwrap();
+
+    let app = api::routes(p.clone(), conns)
+        .with_state(modules)
+        .layer(axum::middleware::from_fn(locale_mw));
+
+    let (status_en, body_en) = call_list(app.clone(), Some("en")).await;
+    assert_eq!(status_en, StatusCode::INTERNAL_SERVER_ERROR, "{body_en}");
+    assert_eq!(
+        body_en["error"],
+        "Could not read the plugin library list; check Hub storage permissions"
+    );
+
+    let (status_zh, body_zh) = call_list(app, None).await;
+    assert_eq!(status_zh, StatusCode::INTERNAL_SERVER_ERROR, "{body_zh}");
+    assert_eq!(body_zh["error"], "无法读取插件库列表，请检查 Hub 存储权限");
+
+    p.stop_all().await;
+}

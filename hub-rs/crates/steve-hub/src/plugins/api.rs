@@ -102,13 +102,15 @@ async fn list(
     who: Caller,
 ) -> Result<Json<Value>, Refused> {
     let owner = is_owner(&cx);
-    tokio::task::spawn_blocking(move || p.list(&who, owner))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "plugin list blocking task failed");
-            Refused::Rule(500, steve_i18n::t!("hub.plugins.list_failed"))
-        })?
-        .map(Json)
+    tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
+        p.list(&who, owner)
+    })))
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "plugin list blocking task failed");
+        Refused::Rule(500, steve_i18n::t!("hub.plugins.list_failed"))
+    })?
+    .map(Json)
 }
 
 async fn themes(Extension(p): Extension<Plugins>, _who: Caller) -> Result<Json<Value>, Refused> {
