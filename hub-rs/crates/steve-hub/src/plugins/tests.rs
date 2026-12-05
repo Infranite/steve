@@ -7853,3 +7853,109 @@ async fn leftover_validation_bounds_non_utf8_and_exact_metrics() {
 
     p.stop_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn leftover_dir_lstat_permission_denied_returns_503_without_revoking_vault() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store.clone(), vault).unwrap();
+
+    // Case 1: `plugins/instances` lacks search permission -> `lstat(instances/<id>)` fails with
+    // `PermissionDenied`. Must classify as `TemporarilyUnreadable` and refuse removal with 503
+    // before touching Vault, disk, or audits.
+    let inst_id = "inst_unsearchable";
+    let inst_dir = p.instance_dir(inst_id);
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    let instances_root = steve_home.join("plugins").join("instances");
+    let audits_before = audit_entries(&store, &caller.ws).len();
+
+    {
+        std::fs::set_permissions(&instances_root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(instances_root.clone(), 0o755);
+
+        let probe = p.classify_instance_entry(inst_id);
+        match probe {
+            EntryProbe::Leftover { entry, io_kind } => {
+                assert_eq!(entry.reason, LeftoverReason::TemporarilyUnreadable);
+                assert!(!entry.removable);
+                assert_eq!(io_kind, Some(std::io::ErrorKind::PermissionDenied));
+            }
+            _ => panic!("expected TemporarilyUnreadable leftover probe"),
+        }
+
+        let err = p
+            .remove_leftover_with(
+                &caller,
+                LeftoverTarget::Instance { id: inst_id.into() },
+                |_, _| async {
+                    panic!("vault revocation must not run when parent dir blocks lstat")
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Refused::Rule(503, _)), "got {err:?}");
+        assert_eq!(audit_entries(&store, &caller.ws).len(), audits_before);
+    }
+    assert!(inst_dir.exists());
+
+    // Case 2: `plugins/installed/<store>` lacks search permission -> `lstat(store/pkg)` fails with
+    // `PermissionDenied` -> `TemporarilyUnreadable` and 503.
+    let pkg_dir = p.plugin_dir("locked-store", "pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let store_root = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("locked-store");
+
+    {
+        std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(store_root.clone(), 0o755);
+
+        let probe = p.classify_install_entry("locked-store", "pkg");
+        match probe {
+            EntryProbe::Leftover { entry, io_kind } => {
+                assert_eq!(entry.reason, LeftoverReason::TemporarilyUnreadable);
+                assert!(!entry.removable);
+                assert_eq!(io_kind, Some(std::io::ErrorKind::PermissionDenied));
+            }
+            _ => panic!("expected TemporarilyUnreadable leftover probe"),
+        }
+
+        let err = p
+            .remove_leftover(
+                &caller,
+                LeftoverTarget::Install {
+                    store: "locked-store".into(),
+                    plugin: "pkg".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Refused::Rule(503, _)), "got {err:?}");
+        assert_eq!(audit_entries(&store, &caller.ws).len(), audits_before);
+    }
+    assert!(pkg_dir.exists());
+
+    p.stop_all().await;
+}

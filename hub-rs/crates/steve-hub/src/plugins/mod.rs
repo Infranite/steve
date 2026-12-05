@@ -1986,10 +1986,7 @@ impl Plugins {
         let meta = match std::fs::symlink_metadata(&dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntryProbe::Missing,
-            Err(e) => {
-                let (reason, io_kind) = classify_manifest_io_error(&e);
-                return make(reason, io_kind);
-            }
+            Err(e) => return make(LeftoverReason::TemporarilyUnreadable, Some(e.kind())),
         };
         if meta.file_type().is_symlink() {
             return make(LeftoverReason::Unreadable, None);
@@ -2025,10 +2022,7 @@ impl Plugins {
         let meta = match std::fs::symlink_metadata(&dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntryProbe::Missing,
-            Err(e) => {
-                let (reason, io_kind) = classify_manifest_io_error(&e);
-                return make(reason, io_kind);
-            }
+            Err(e) => return make(LeftoverReason::TemporarilyUnreadable, Some(e.kind())),
         };
         if meta.file_type().is_symlink() {
             return make(LeftoverReason::Unreadable, None);
