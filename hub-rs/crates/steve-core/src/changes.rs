@@ -1262,12 +1262,7 @@ impl Core {
         target: Target,
         request: &str,
     ) -> Result<Proposal> {
-        crate::stats::tagged(
-            "draft",
-            ws,
-            self.draft_untagged(ws, actor, target, request),
-        )
-        .await
+        crate::stats::tagged("draft", ws, self.draft_untagged(ws, actor, target, request)).await
     }
 
     /// The settings of category `cat` as draft fields, and their schema entries (for value labels).
@@ -2042,7 +2037,9 @@ impl Core {
                 current,
             });
         }
-        let p = self.draft(ws, who.unwrap_or(""), t.clone(), request).await?;
+        let p = self
+            .draft(ws, who.unwrap_or(""), t.clone(), request)
+            .await?;
         if p.changes.is_empty() {
             if who.is_none_or(|actor| self.drop_draft(&p.id, actor, ws).is_err()) {
                 let _ = self.changes_modules().store.write(|tx| {

@@ -1283,7 +1283,10 @@ async fn prices_put_requires_workspace_owner() {
     let (s, en_body) = put_as(&member_cookie, prices(8.0), Some("en")).await;
     assert_eq!(
         (s, en_body["error"].as_str()),
-        (403, Some("Only this workspace's owner can update custom pricing")),
+        (
+            403,
+            Some("Only this workspace's owner can update custom pricing")
+        ),
         "expected en 403 error: {en_body}"
     );
     assert_eq!(fixtures::price_history(&e.db).unwrap().0, 0);

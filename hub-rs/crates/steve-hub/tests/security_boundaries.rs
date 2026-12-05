@@ -2094,10 +2094,25 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
                 Some(json!({ "to": "steve", "memory": mem })),
             )
             .await;
-        assert_eq!(s, 403, "member carol must be refused for memory={mem}: {body}");
-        assert!(hub.store.bots().in_workspace(&bob_export_id, &ws_a2_id).unwrap());
+        assert_eq!(
+            s, 403,
+            "member carol must be refused for memory={mem}: {body}"
+        );
+        assert!(
+            hub.store
+                .bots()
+                .in_workspace(&bob_export_id, &ws_a2_id)
+                .unwrap()
+        );
     }
-    assert_eq!(hub.store.memories().list(&bob_export_id, &ws_a2_id).unwrap().len(), 1);
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&bob_export_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 2. Bot owner Bob (plain workspace member) is refused `memory: "delete"`.
     let (s, body) = hub
@@ -2115,11 +2130,18 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
         "bot owner non-ws-owner with memory=delete must return 403: {body}"
     );
     assert!(
-        hub.store.bots().in_workspace(&bob_export_id, &ws_a2_id).unwrap(),
+        hub.store
+            .bots()
+            .in_workspace(&bob_export_id, &ws_a2_id)
+            .unwrap(),
         "refused memory=delete must not detach bot"
     );
     assert_eq!(
-        hub.store.memories().list(&bob_export_id, &ws_a2_id).unwrap().len(),
+        hub.store
+            .memories()
+            .list(&bob_export_id, &ws_a2_id)
+            .unwrap()
+            .len(),
         1,
         "refused memory=delete must preserve memories"
     );
@@ -2136,7 +2158,12 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
         .await;
     assert_eq!(s, 200, "bot owner export detach: {out_export}");
     assert_eq!(out_export["memories"].as_array().unwrap().len(), 1);
-    assert!(!hub.store.bots().in_workspace(&bob_export_id, &ws_a2_id).unwrap());
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(&bob_export_id, &ws_a2_id)
+            .unwrap()
+    );
 
     let (s, out_keep) = hub
         .call_as(
@@ -2148,8 +2175,20 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
         )
         .await;
     assert_eq!(s, 200, "bot owner keep detach: {out_keep}");
-    assert!(!hub.store.bots().in_workspace(&bob_keep_id, &ws_a2_id).unwrap());
-    assert_eq!(hub.store.memories().list(&bob_keep_id, &ws_a2_id).unwrap().len(), 1);
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(&bob_keep_id, &ws_a2_id)
+            .unwrap()
+    );
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&bob_keep_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 4. Alice's bot in `ws_a2`: Carol (plain member) refused; WsOwner (not bot owner) can detach + delete memories.
     let (s, alice_bot) = hub
@@ -2183,7 +2222,10 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
         .await;
     assert_eq!(
         (s, body["error"].as_str()),
-        (403, Some("只有工作空间主人或该 Bot 的所有者可以将它移出工作空间")),
+        (
+            403,
+            Some("只有工作空间主人或该 Bot 的所有者可以将它移出工作空间")
+        ),
         "plain member must return 403 on workspace detach: {body}"
     );
 
@@ -2196,9 +2238,24 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
             Some(json!({ "to": "steve", "memory": "delete" })),
         )
         .await;
-    assert_eq!(s, 200, "workspace owner memory=delete detach: {ws_owner_out}");
-    assert!(!hub.store.bots().in_workspace(&alice_bot_id, &ws_a2_id).unwrap());
-    assert_eq!(hub.store.memories().list(&alice_bot_id, &ws_a2_id).unwrap().len(), 0);
+    assert_eq!(
+        s, 200,
+        "workspace owner memory=delete detach: {ws_owner_out}"
+    );
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(&alice_bot_id, &ws_a2_id)
+            .unwrap()
+    );
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&alice_bot_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        0
+    );
 
     // 5. Unowned bot (`owner = None` in a workspace with no workspace owner at seed time):
     //    plain member refused; instance admin (plain ws member) refused `memory: "delete"` (403)
@@ -2276,7 +2333,12 @@ async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
         s, 200,
         "instance admin fallback owner for unowned bot export detach: {out_admin}"
     );
-    assert!(!hub.store.bots().in_workspace(unowned_id, ws_no_owner_id).unwrap());
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(unowned_id, ws_no_owner_id)
+            .unwrap()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2379,10 +2441,17 @@ async fn models_settings_and_drafts_require_workspace_owner() {
             );
         }
     }
-    let (s_en, en_body) = patch_models_en(&member_cookie, json!({ "agents": { "codex": "gpt-6-sol" } })).await;
+    let (s_en, en_body) = patch_models_en(
+        &member_cookie,
+        json!({ "agents": { "codex": "gpt-6-sol" } }),
+    )
+    .await;
     assert_eq!(
         (s_en, en_body["error"].as_str()),
-        (403, Some("Only this workspace's owner can change model settings")),
+        (
+            403,
+            Some("Only this workspace's owner can change model settings")
+        ),
         "expected en 403: {en_body}"
     );
 
@@ -2396,7 +2465,10 @@ async fn models_settings_and_drafts_require_workspace_owner() {
             Some(json!({ "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } }, "agents": { "codex": "gpt-6-sol" } })),
         )
         .await;
-    assert_eq!(s, 200, "workspace owner PATCH /api/settings/models: {ok_view}");
+    assert_eq!(
+        s, 200,
+        "workspace owner PATCH /api/settings/models: {ok_view}"
+    );
     assert_eq!(ok_view["purposes"][0]["effective"]["harness"], "codex");
 
     // 3. Seeded `core.models.patch` draft apply & undo require workspace owner over HTTP.
@@ -2624,7 +2696,10 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
             None,
         )
         .await;
-    assert_eq!(s, 403, "member cannot drop unattributed legacy draft: {body}");
+    assert_eq!(
+        s, 403,
+        "member cannot drop unattributed legacy draft: {body}"
+    );
 
     for id in [&bob_core_1, &bob_mod_1] {
         let (s, ok_out) = hub
@@ -2712,7 +2787,13 @@ async fn shared_workspace_settings_require_workspace_owner() {
     for cookie in [&member_cookie, &admin_member_cookie] {
         for payload in &mixed_payloads {
             let (s, body) = hub
-                .call_as(cookie, Some("default"), "PATCH", "/api/settings", Some(payload.clone()))
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "PATCH",
+                    "/api/settings",
+                    Some(payload.clone()),
+                )
                 .await;
             assert_eq!(
                 (s, body["error"].as_str()),
@@ -2754,7 +2835,10 @@ async fn shared_workspace_settings_require_workspace_owner() {
     let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
     assert_eq!(
         (en_status, en_body["error"].as_str()),
-        (403, Some("Only this workspace's owner can change this workspace setting")),
+        (
+            403,
+            Some("Only this workspace's owner can change this workspace setting")
+        ),
         "expected en 403: {en_body}"
     );
 
@@ -2768,7 +2852,10 @@ async fn shared_workspace_settings_require_workspace_owner() {
             Some(json!({ "home": "事项" })),
         )
         .await;
-    assert_eq!(s, 200, "member PATCH /api/settings home must still succeed: {ok_out}");
+    assert_eq!(
+        s, 200,
+        "member PATCH /api/settings home must still succeed: {ok_out}"
+    );
 
     // 3. Workspace owner (users.role = member) succeeds on all 3 shared switches.
     for payload in mixed_payloads.drain(..3) {
@@ -2819,7 +2906,13 @@ async fn shared_workspace_settings_require_workspace_owner() {
 
         for cookie in [&member_cookie, &admin_member_cookie] {
             let (s, body) = hub
-                .call_as(cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/apply"), None)
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "POST",
+                    &format!("/api/config/{draft_id}/apply"),
+                    None,
+                )
                 .await;
             assert_eq!(
                 (s, body["error"].as_str()),
@@ -2829,13 +2922,25 @@ async fn shared_workspace_settings_require_workspace_owner() {
         }
 
         let (s, ok_out) = hub
-            .call_as(&ws_owner_cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/apply"), None)
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/apply"),
+                None,
+            )
             .await;
         assert_eq!(s, 200, "ws owner apply {patch}: {ok_out}");
 
         for cookie in [&member_cookie, &admin_member_cookie] {
             let (s, body) = hub
-                .call_as(cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/undo"), None)
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "POST",
+                    &format!("/api/config/{draft_id}/undo"),
+                    None,
+                )
                 .await;
             assert_eq!(
                 (s, body["error"].as_str()),
@@ -2845,7 +2950,13 @@ async fn shared_workspace_settings_require_workspace_owner() {
         }
 
         let (s, ok_out) = hub
-            .call_as(&ws_owner_cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/undo"), None)
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/undo"),
+                None,
+            )
             .await;
         assert_eq!(s, 200, "ws owner undo {patch}: {ok_out}");
     }

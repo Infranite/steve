@@ -73,7 +73,12 @@ async fn new_bot_card_cannot_create_an_unsupported_model() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"not-offered"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("new:Selection")), "创建 Bot")
+        .draft(
+            WS,
+            "usr_dev",
+            target("bot", Some("new:Selection")),
+            "创建 Bot",
+        )
         .await
         .unwrap();
     let before = k.db().bots(WS).unwrap().len();
@@ -184,7 +189,14 @@ async fn a_bot_text_draft_starts_from_the_editor_and_carries_the_whole_text() {
     });
     let p = k
         .core
-        .draft_bot_text(WS, "usr_dev", "dev", "prompt", Some("你是开发助手"), "回答先给结论")
+        .draft_bot_text(
+            WS,
+            "usr_dev",
+            "dev",
+            "prompt",
+            Some("你是开发助手"),
+            "回答先给结论",
+        )
         .await
         .unwrap();
     assert_eq!(p.href, "#/bots/dev");
@@ -229,7 +241,12 @@ async fn a_new_bot_is_drafted_made_and_undone() {
     });
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("new:验收")), "加一个验收 Bot")
+        .draft(
+            WS,
+            "usr_dev",
+            target("bot", Some("new:验收")),
+            "加一个验收 Bot",
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -277,7 +294,12 @@ async fn a_new_bot_needs_a_name_nobody_has() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"写代码"}]}"#.into()));
     let e = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("new:Steve 开发")), "再加一个开发")
+        .draft(
+            WS,
+            "usr_dev",
+            target("bot", Some("new:Steve 开发")),
+            "再加一个开发",
+        )
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "已经有叫「Steve 开发」的 Bot，改它就行");
@@ -1275,7 +1297,9 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         // 4. Even after overwrite (`still_ours` empty), non-ws-owner undo still fails with 403.
         let mut overwrite_map = serde_json::Map::new();
         overwrite_map.insert(key.into(), json!(overwrite_val));
-        k.db().settings_set(WS, &overwrite_map, "usr_ws_owner").unwrap();
+        k.db()
+            .settings_set(WS, &overwrite_map, "usr_ws_owner")
+            .unwrap();
         for actor in ["usr_member", "usr_admin_member"] {
             let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
             assert!(
@@ -1296,7 +1320,10 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         if p.starts_with("Which Steve configuration") {
             Ok(r#"{"targets":["settings:notify"]}"#.into())
         } else {
-            assert!(p.contains("Steve settings · notify"), "unexpected prompt: {p}");
+            assert!(
+                p.contains("Steve settings · notify"),
+                "unexpected prompt: {p}"
+            );
             Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
         }
     });
@@ -1313,7 +1340,10 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         applied_member.is_empty(),
         "non-owner quiet draft must not auto-apply: {applied_member:?}"
     );
-    assert_eq!(k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(), quiet_before);
+    assert_eq!(
+        k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
+        quiet_before
+    );
 
     let (_, ds_owner) = k
         .core
@@ -1324,6 +1354,13 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         .core
         .config_auto_apply(WS, Some("usr_ws_owner"), &ds_owner)
         .await;
-    assert_eq!(applied_owner.len(), 1, "ws owner quiet draft must auto-apply");
-    assert_eq!(k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(), "22:00 – 09:00");
+    assert_eq!(
+        applied_owner.len(),
+        1,
+        "ws owner quiet draft must auto-apply"
+    );
+    assert_eq!(
+        k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
+        "22:00 – 09:00"
+    );
 }

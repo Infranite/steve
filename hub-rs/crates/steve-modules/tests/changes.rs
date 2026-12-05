@@ -615,17 +615,38 @@ async fn drop_draft_requires_drafter_or_workspace_owner() {
         changes: vec![Change::new("name", "Sarah", "NewSarah")],
     };
 
-    let p1 = changes::store_plan(&t.modules, &drafter, "contact", &prepared, plan.clone(), Origin::default())
-        .unwrap();
-    let p2 = changes::store_plan(&t.modules, &drafter, "contact", &prepared, plan.clone(), Origin::default())
-        .unwrap();
+    let p1 = changes::store_plan(
+        &t.modules,
+        &drafter,
+        "contact",
+        &prepared,
+        plan.clone(),
+        Origin::default(),
+    )
+    .unwrap();
+    let p2 = changes::store_plan(
+        &t.modules,
+        &drafter,
+        "contact",
+        &prepared,
+        plan.clone(),
+        Origin::default(),
+    )
+    .unwrap();
     assert_eq!(p1.created_by.as_deref(), Some(drafter.me.as_str()));
-    assert_eq!(serde_json::to_value(&p1).unwrap()["created_by"], json!(drafter.me));
+    assert_eq!(
+        serde_json::to_value(&p1).unwrap()["created_by"],
+        json!(drafter.me)
+    );
 
     // 1. Another member and an instance-admin-who-is-ws-member cannot drop drafter's draft.
     for actor in [&other, &admin_member] {
         let err = changes::drop_draft(&t.modules, actor, &p1.id).unwrap_err();
-        assert_eq!(err.status(), 403, "non-drafter non-ws-owner must get 403: {err:?}");
+        assert_eq!(
+            err.status(),
+            403,
+            "non-drafter non-ws-owner must get 403: {err:?}"
+        );
         assert_eq!(
             t.store()
                 .read(|r| ChangeSets(r).get(&p1.id))
@@ -676,7 +697,12 @@ async fn drop_draft_requires_drafter_or_workspace_owner() {
         .unwrap();
         if sentinel.is_empty() {
             assert_eq!(ps.created_by, None);
-            assert!(serde_json::to_value(&ps).unwrap().get("created_by").is_none());
+            assert!(
+                serde_json::to_value(&ps)
+                    .unwrap()
+                    .get("created_by")
+                    .is_none()
+            );
         } else {
             assert_eq!(ps.created_by.as_deref(), Some(sentinel));
         }
@@ -696,8 +722,15 @@ async fn drop_draft_requires_drafter_or_workspace_owner() {
     }
 
     // 5. Wrong workspace or unknown id fails closed with 409.
-    let p3 = changes::store_plan(&t.modules, &drafter, "contact", &prepared, plan, Origin::default())
-        .unwrap();
+    let p3 = changes::store_plan(
+        &t.modules,
+        &drafter,
+        "contact",
+        &prepared,
+        plan,
+        Origin::default(),
+    )
+    .unwrap();
     assert_eq!(
         changes::drop_draft(&t.modules, &caller(WS2, ME), &p3.id)
             .unwrap_err()

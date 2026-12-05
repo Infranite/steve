@@ -3420,8 +3420,11 @@ fn handoff_mid_flight_role_change_skips_main_bot_default_and_audits() {
         prev_events
     );
 
-    let audits =
-        steve_store::core_fixture::work::audit(k.db().store(), "bot.handoff_default_skipped", Some("steve"));
+    let audits = steve_store::core_fixture::work::audit(
+        k.db().store(),
+        "bot.handoff_default_skipped",
+        Some("steve"),
+    );
     assert_eq!(audits.len(), 1, "expected 1 skipped default audit row");
     assert_eq!(audits[0].actor, "usr_admin");
     assert_eq!(audits[0].detail["session"], outcome.session.id);

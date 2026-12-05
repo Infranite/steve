@@ -103,11 +103,7 @@ fn is_workspace_owner_live(r: &StoreBackend, ws: &str, actor: &str) -> Result<bo
     Ok(role.as_deref() == Some("owner"))
 }
 
-fn is_bot_owner_live(
-    r: &StoreBackend,
-    owner: Option<&str>,
-    actor: &str,
-) -> Result<bool, ApiError> {
+fn is_bot_owner_live(r: &StoreBackend, owner: Option<&str>, actor: &str) -> Result<bool, ApiError> {
     match owner.filter(|s| !s.is_empty()) {
         Some(owner) => Ok(owner == actor),
         None => r
@@ -1273,8 +1269,7 @@ mod tests {
         let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
             Default::default(),
         )));
-        let domain =
-            crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        let domain = crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
         domain.seed().await.unwrap();
         let mut h = steve_core::harnesses::Harness::declared("claude-code", None);
         h.ready = Some(true);
@@ -1346,7 +1341,10 @@ mod tests {
             let (status, out) = call(ctx, json!({ "reasoning_effort": "high" })).await;
             assert_eq!(
                 (status, out["error"].as_str()),
-                (403, Some(steve_i18n::t!("hub.bot.main_model_owner_only").as_str())),
+                (
+                    403,
+                    Some(steve_i18n::t!("hub.bot.main_model_owner_only").as_str())
+                ),
                 "{label} caller must be refused live in write tx: {out}"
             );
             assert_eq!(

@@ -474,7 +474,9 @@ pub const WORKSPACE_OWNER_SETTINGS: &[&str] = &["awayH", "reduceMotion", "quiet"
 
 /// Returns `true` when `map` touches any setting listed in [`WORKSPACE_OWNER_SETTINGS`].
 pub fn touches_workspace_owner_setting(map: &Map<String, Value>) -> bool {
-    WORKSPACE_OWNER_SETTINGS.iter().any(|k| map.contains_key(*k))
+    WORKSPACE_OWNER_SETTINGS
+        .iter()
+        .any(|k| map.contains_key(*k))
 }
 
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
