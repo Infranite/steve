@@ -11,7 +11,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
 const errors = []
-const open = async (pane, { width = 1440, theme = "light", role = "owner" } = {}) => {
+const open = async (pane, { width = 1440, theme = "light", role = "owner", owner = "0" } = {}) => {
   const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 }, reducedMotion: "reduce", colorScheme: theme })
   page.on("pageerror", (e) => errors.push(e.message))
   const calls = []
@@ -30,6 +30,7 @@ const open = async (pane, { width = 1440, theme = "light", role = "owner" } = {}
   const query = new URLSearchParams()
   if (theme === "dark") query.set("theme", "dark")
   if (role !== "owner") query.set("role", role)
+  if (owner !== "0") query.set("owner", owner)
   const qs = query.toString()
   await page.goto(base + `/test/fixtures/settings-panes.html${qs ? `?${qs}` : ""}#/settings/${pane}`)
   await page.locator(`[data-settings-pane="${pane}"]`).waitFor()
@@ -142,13 +143,19 @@ try {
     await page.close()
   }
 
-  /* 事项与通知: no legacy handoff threshold row, and no untranslated English Choose… placeholder in zh-CN */
+  /* 事项与通知: no legacy handoff threshold row, no untranslated English Choose… placeholder in zh-CN, and noExecutor follows workspace owner rather than st.owner */
   {
-    const { page } = await open("items")
+    const { page } = await open("items", { width: 1440, role: "member", owner: "1" })
     assert.equal(await page.locator('[data-select="handoff"]').count(), 0, "legacy handoff threshold select is removed")
+    assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true, "instance admin who is workspace member cannot change noExecutor")
     const text = await page.locator('[data-settings-pane="items"]').innerText()
     assert.ok(!text.includes("交接阈值"), "no legacy 交接阈值 row in settings")
     assert.ok(!/Choose\s*(\.\.\.|…)/i.test(text), `no English Choose placeholder in zh-CN: ${text}`)
+    await page.close()
+  }
+  {
+    const { page } = await open("items", { width: 1440, role: "owner", owner: "0" })
+    assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), false, "workspace owner who is not instance admin can change noExecutor")
     await page.close()
   }
   assert.deepEqual(errors, [])

@@ -1261,6 +1261,7 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         ("awayH", "4", "8", "2"),
         ("reduceMotion", "关", "开", "关"),
         ("quiet", "23:00 – 08:00", "22:00 – 09:00", "关闭"),
+        ("noExecutor", "ask", "steve", "ask"),
     ] {
         let mut init_map = serde_json::Map::new();
         init_map.insert(key.into(), json!(initial));

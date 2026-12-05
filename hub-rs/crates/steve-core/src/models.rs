@@ -470,7 +470,12 @@ pub fn is_workspace_owner(
 }
 
 /// Workspace-wide settings whose mutation requires a workspace owner (`workspace_members.role == "owner"`).
-pub const WORKSPACE_OWNER_SETTINGS: &[&str] = &["awayH", "reduceMotion", "quiet"];
+pub const WORKSPACE_OWNER_SETTINGS: &[&str] = &[
+    "awayH",
+    "reduceMotion",
+    "quiet",
+    steve_store::bot_dispatch::NO_EXECUTOR_SETTING,
+];
 
 /// Returns `true` when `map` touches any setting listed in [`WORKSPACE_OWNER_SETTINGS`].
 pub fn touches_workspace_owner_setting(map: &Map<String, Value>) -> bool {

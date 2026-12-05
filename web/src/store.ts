@@ -680,6 +680,7 @@ function hasCompletedResearchRun(run: string): boolean {
   return completedResearchRuns.has(run)
 }
 
+/** Active workspace role for display only; falls back to `st.me?.role`, so never use it for authorization checks (use {@link isWorkspaceOwner}). */
 export function currentWorkspaceRole(): string {
   return st.workspaces.find((w) => w.id === st.workspace?.id)?.role ?? st.me?.role ?? ""
 }
@@ -692,7 +693,7 @@ export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_eff
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
-export const WORKSPACE_OWNER_SETTINGS = new Set(["awayH", "reduceMotion", "quiet"])
+export const WORKSPACE_OWNER_SETTINGS = new Set(["awayH", "reduceMotion", "quiet", "noExecutor"])
 export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])

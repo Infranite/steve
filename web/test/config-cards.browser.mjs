@@ -136,13 +136,13 @@ try {
     await page.close()
   }
 
-  /* A5: Shared settings drafts (`awayH`, `reduceMotion`, `quiet`) require workspace owner on apply/undo, while unshared settings (`home`) remain editable for members. */
+  /* A5: Shared settings drafts (`awayH`, `reduceMotion`, `quiet`, `noExecutor`) require workspace owner on apply/undo, while unshared settings (`home`) remain editable for members. */
   {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
     page.on("pageerror", e => errors.push(e.message))
     await page.goto(base + "/test/fixtures/config-cards.html?a5=1&wsRole=member&me=usr_carol&owner=1")
     const cards = page.locator("[data-proposal]")
-    await cards.nth(3).waitFor()
+    await cards.nth(4).waitFor()
     // 0: awayH draft by usr_carol -> apply disabled + owner-only notice, drop still enabled for drafter
     assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), true)
     assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), false)
@@ -158,6 +158,10 @@ try {
     // 3: home draft (unshared) -> apply enabled, no owner-only notice
     assert.equal(await cards.nth(3).locator("[data-apply]").isDisabled(), false)
     assert.equal(await cards.nth(3).locator("[data-proposal-owner-only]").count(), 0)
+    // 4: noExecutor draft by usr_carol -> apply disabled + owner-only notice, drop still enabled for drafter
+    assert.equal(await cards.nth(4).locator("[data-apply]").isDisabled(), true)
+    assert.equal(await cards.nth(4).locator("[data-drop]").isDisabled(), false)
+    assert.match(await cards.nth(4).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
     await page.close()
   }
 
@@ -166,11 +170,12 @@ try {
     page.on("pageerror", e => errors.push(e.message))
     await page.goto(base + "/test/fixtures/config-cards.html?a5=1&wsRole=owner&me=usr_owner&owner=0")
     const cards = page.locator("[data-proposal]")
-    await cards.nth(3).waitFor()
+    await cards.nth(4).waitFor()
     assert.equal(await page.locator("[data-proposal-owner-only]").count(), 0)
     assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), false)
     assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
     assert.equal(await cards.nth(2).locator("[data-undo]").isDisabled(), false)
+    assert.equal(await cards.nth(4).locator("[data-apply]").isDisabled(), false)
     await page.close()
   }
 
