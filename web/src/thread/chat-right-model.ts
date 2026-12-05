@@ -77,23 +77,40 @@ export function targetFromTodoRow(
   }
 }
 
-export function readStoredChatTarget(
+export type StoredChatTargetEntry = {
+  target: SelectedChatTarget | null
+  savedAt: number | null
+}
+
+export function isChatTargetExpired(savedAt: number | null, now = Date.now()): boolean {
+  return savedAt !== null && now - savedAt > CHAT_RIGHT_SELECTION_TTL_MS
+}
+
+function tryRemoveKey(storage: StorageLike, key: string): void {
+  try {
+    storage.removeItem(key)
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function readStoredChatTargetEntry(
   storage: StorageLike | null | undefined,
   workspaceId: string | null | undefined,
   now = Date.now(),
-): SelectedChatTarget | null {
-  if (!storage || !workspaceId) return null
+): StoredChatTargetEntry {
+  if (!storage || !workspaceId) return { target: null, savedAt: null }
   const key = selectionStorageKey(workspaceId)
   try {
     const raw = storage.getItem(key)
-    if (!raw) return null
+    if (!raw) return { target: null, savedAt: null }
     const parsed = JSON.parse(raw) as {
       savedAt?: unknown
       target?: Partial<SelectedChatTarget> | null
     }
     if (typeof parsed.savedAt !== "number" || now - parsed.savedAt > CHAT_RIGHT_SELECTION_TTL_MS) {
-      storage.removeItem(key)
-      return null
+      tryRemoveKey(storage, key)
+      return { target: null, savedAt: null }
     }
     const t = parsed.target
     if (
@@ -104,25 +121,32 @@ export function readStoredChatTarget(
       typeof t.entityId !== "string" ||
       !t.entityId
     ) {
-      storage.removeItem(key)
-      return null
+      tryRemoveKey(storage, key)
+      return { target: null, savedAt: null }
     }
     return {
-      key: t.key,
-      entityKind: t.entityKind,
-      entityId: t.entityId,
-      itemId: typeof t.itemId === "string" && t.itemId ? t.itemId : null,
-      sessionId: typeof t.sessionId === "string" && t.sessionId ? t.sessionId : null,
-      tab: t.tab === "changes" ? "changes" : "overview",
+      target: {
+        key: t.key,
+        entityKind: t.entityKind,
+        entityId: t.entityId,
+        itemId: typeof t.itemId === "string" && t.itemId ? t.itemId : null,
+        sessionId: typeof t.sessionId === "string" && t.sessionId ? t.sessionId : null,
+        tab: t.tab === "changes" ? "changes" : "overview",
+      },
+      savedAt: parsed.savedAt,
     }
   } catch {
-    try {
-      storage.removeItem(key)
-    } catch {
-      /* ignore storage errors */
-    }
-    return null
+    tryRemoveKey(storage, key)
+    return { target: null, savedAt: null }
   }
+}
+
+export function readStoredChatTarget(
+  storage: StorageLike | null | undefined,
+  workspaceId: string | null | undefined,
+  now = Date.now(),
+): SelectedChatTarget | null {
+  return readStoredChatTargetEntry(storage, workspaceId, now).target
 }
 
 export function writeStoredChatTarget(

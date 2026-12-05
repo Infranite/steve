@@ -227,7 +227,7 @@ function buildTranscriptEvents() {
   return events
 }
 
-async function mountFixture(page, { theme = "light", railPref = "unset" } = {}) {
+async function mountFixture(page, { theme = "light", railPref = "unset", initScript = null } = {}) {
   await page.addInitScript(({ theme, railPref }) => {
     localStorage.setItem("steve-lang", "zh-CN")
     localStorage.setItem("steve-onboarded", "1")
@@ -235,6 +235,7 @@ async function mountFixture(page, { theme = "light", railPref = "unset" } = {}) 
     if (railPref === "unset") localStorage.removeItem("steve-chat-rail")
     else localStorage.setItem("steve-chat-rail", railPref)
   }, { theme, railPref })
+  if (initScript) await page.addInitScript(initScript)
 
   await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
     const req = route.request()
@@ -629,6 +630,65 @@ try {
     await page.locator('[data-rail-toggle]').click()
     await page.locator('[data-rail="sheet"]').waitFor()
     await ctx.close()
+  }
+
+  /* ── 4. Blocked / quota-failing sessionStorage keeps right rail selection until 4h TTL expires ── */
+  for (const [label, initScript] of [
+    [
+      "blocked-sessionStorage",
+      () => {
+        Object.defineProperty(window, "sessionStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("blocked", "SecurityError")
+          },
+        })
+      },
+    ],
+    [
+      "quota-setItem",
+      () => {
+        const ss = window.sessionStorage
+        const origSetItem = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (this === ss) throw new DOMException("quota exceeded", "QuotaExceededError")
+          return origSetItem.call(this, key, value)
+        }
+      },
+    ],
+  ]) {
+    const ctx = await browser.newContext({
+      viewport: { width: 1512, height: 982 },
+      colorScheme: "light",
+      reducedMotion: "reduce",
+      locale: "zh-CN",
+      timezoneId: TZ,
+    })
+    try {
+      const page = await ctx.newPage()
+      page.setDefaultTimeout(10_000)
+      await page.clock.setFixedTime(NOW)
+      page.on("pageerror", (e) => errors.push(`${label}: ${e.message}`))
+      await mountFixture(page, { theme: "light", railPref: "unset", initScript })
+      await page.goto(`${base}/#/`)
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-chat-todo-row="item:ST-205"]').click()
+      await page.locator('[data-chat-right-panel="overview"]').waitFor()
+      await page.locator('[data-chat-right-pr="218"]').waitFor()
+
+      await page.clock.setFixedTime(NOW + 60_000)
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+      await page.waitForTimeout(200)
+      assert.equal(await page.locator('[data-chat-right-panel="overview"]').count(), 1, `${label}: selection stays on +1m visibilitychange`)
+      assert.equal(await page.locator('[data-chat-right-panel="today"]').count(), 0, `${label}: must not reset to Today on +1m visibilitychange`)
+
+      await page.clock.setFixedTime(NOW + 4 * 60 * 60 * 1000 + 60_000)
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+      await page.locator('[data-chat-right-panel="today"]').waitFor({ timeout: 2000 })
+      assert.equal(await page.locator('[data-chat-right-panel="overview"]').count(), 0, `${label}: clears overview after 4h TTL expires`)
+    } finally {
+      await ctx.close()
+    }
   }
 
   assert.deepEqual(errors, [])

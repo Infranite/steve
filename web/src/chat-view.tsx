@@ -10,7 +10,8 @@ import { cue, onCue, type HeroCue } from "@/bus"
 import { LiveSteps, NoticeLine, openNoticeSheet, openRail, RailToggle, StepsBlock, TurnInterruption, type ProcessMemory } from "@/chat2"
 import { ChatRightRail } from "@/thread/chat-right-rail"
 import {
-  readStoredChatTarget,
+  isChatTargetExpired,
+  readStoredChatTargetEntry,
   reconcileSelectedChatTarget,
   targetFromTodoRow,
   writeStoredChatTarget,
@@ -291,9 +292,9 @@ export const ChatView = memo(function ChatView() {
   const posKey = st.workspace?.id ?? ""
   const wsId = st.workspace?.id ?? null
   const storage = safeSessionStorage()
-  const [selectedTarget, setSelectedTarget] = useState<SelectedChatTarget | null>(() =>
-    readStoredChatTarget(storage, wsId, Date.now()),
-  )
+  const [initialTargetEntry] = useState(() => readStoredChatTargetEntry(storage, wsId, Date.now()))
+  const [selectedTarget, setSelectedTarget] = useState<SelectedChatTarget | null>(initialTargetEntry.target)
+  const selectedTargetSetAtRef = useRef<number | null>(initialTargetEntry.savedAt)
   const [loadedTargetWs, setLoadedTargetWs] = useState<string | null>(wsId)
   const [todoSummary, setTodoSummary] = useState<ChatTodosSummary>({
     doneToday: [],
@@ -303,16 +304,21 @@ export const ChatView = memo(function ChatView() {
 
   useEffect(() => {
     if (loadedTargetWs === wsId) return
+    const entry = readStoredChatTargetEntry(storage, wsId, Date.now())
+    selectedTargetSetAtRef.current = entry.savedAt
     setLoadedTargetWs(wsId)
-    setSelectedTarget(readStoredChatTarget(storage, wsId, Date.now()))
+    setSelectedTarget(entry.target)
   }, [loadedTargetWs, wsId, storage])
 
   useEffect(() => {
     if (!selectedTarget) return
     const onVis = () => {
       if (document.visibilityState !== "visible") return
-      if (!readStoredChatTarget(storage, wsId, Date.now())) {
+      const currentNow = Date.now()
+      if (isChatTargetExpired(selectedTargetSetAtRef.current, currentNow)) {
+        selectedTargetSetAtRef.current = null
         setSelectedTarget(null)
+        writeStoredChatTarget(storage, wsId, null, currentNow)
       }
     }
     document.addEventListener("visibilitychange", onVis)
@@ -320,15 +326,18 @@ export const ChatView = memo(function ChatView() {
   }, [selectedTarget, storage, wsId])
 
   const clearSelectedTarget = useCallback(() => {
+    selectedTargetSetAtRef.current = null
     setSelectedTarget(null)
     writeStoredChatTarget(storage, wsId, null, Date.now())
   }, [storage, wsId])
 
   const handleSelectRow = useCallback(
     (row: ChatTodoRow) => {
+      const at = Date.now()
+      selectedTargetSetAtRef.current = at
       setSelectedTarget((prev) => {
         const next = targetFromTodoRow(row, prev)
-        writeStoredChatTarget(storage, wsId, next, Date.now())
+        writeStoredChatTarget(storage, wsId, next, at)
         return next
       })
       openRail()
@@ -338,10 +347,12 @@ export const ChatView = memo(function ChatView() {
 
   const handleSelectTab = useCallback(
     (tab: ChatRightTab) => {
+      const at = Date.now()
       setSelectedTarget((prev) => {
         if (!prev || prev.tab === tab) return prev
+        selectedTargetSetAtRef.current = at
         const next = { ...prev, tab }
-        writeStoredChatTarget(storage, wsId, next, Date.now())
+        writeStoredChatTarget(storage, wsId, next, at)
         return next
       })
     },

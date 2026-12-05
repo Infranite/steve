@@ -7,8 +7,10 @@ import {
   extractItemOrigin,
   extractItemPr,
   extractRecentActions,
+  isChatTargetExpired,
   normalizeItemTimeline,
   readStoredChatTarget,
+  readStoredChatTargetEntry,
   reconcileSelectedChatTarget,
   splitUnifiedDiffHunks,
   summarizeFoldedHunks,
@@ -408,4 +410,39 @@ test("buildTodayTimelineModel renders past without strikethrough, now line, done
   assert.equal(model.tomorrowEntries.length, 2)
   assert.equal(model.tomorrowEntries[0].kind, "meeting")
   assert.equal(model.tomorrowEntries[1].kind, "todo")
+})
+
+test("stored chat target entry & expiry tolerate missing or quota-failing sessionStorage", () => {
+  const now = 1_760_000_000_000
+  const target = {
+    key: "item:ST-205",
+    entityKind: "item",
+    entityId: "ST-205",
+    itemId: "ST-205",
+    sessionId: "sess_1",
+    tab: "overview",
+  }
+
+  assert.deepEqual(readStoredChatTargetEntry(null, "ws_c2", now), { target: null, savedAt: null })
+  assert.equal(isChatTargetExpired(null, now), false)
+  assert.equal(isChatTargetExpired(null, now + CHAT_RIGHT_SELECTION_TTL_MS * 10), false)
+  assert.equal(isChatTargetExpired(now, now + 60_000), false)
+  assert.equal(isChatTargetExpired(now, now + CHAT_RIGHT_SELECTION_TTL_MS), false)
+  assert.equal(isChatTargetExpired(now, now + CHAT_RIGHT_SELECTION_TTL_MS + 1), true)
+
+  const throwingStorage = {
+    getItem: () => { throw new Error("SecurityError") },
+    setItem: () => { throw new Error("QuotaExceededError") },
+    removeItem: () => { throw new Error("SecurityError") },
+  }
+  assert.doesNotThrow(() => writeStoredChatTarget(throwingStorage, "ws_c2", target, now))
+  assert.deepEqual(readStoredChatTargetEntry(throwingStorage, "ws_c2", now), { target: null, savedAt: null })
+
+  const storage = memoryStorage()
+  writeStoredChatTarget(storage, "ws_c2", target, now)
+  assert.deepEqual(readStoredChatTargetEntry(storage, "ws_c2", now + 60_000), { target, savedAt: now })
+  assert.deepEqual(readStoredChatTargetEntry(storage, "ws_c2", now + CHAT_RIGHT_SELECTION_TTL_MS + 1), {
+    target: null,
+    savedAt: null,
+  })
 })
