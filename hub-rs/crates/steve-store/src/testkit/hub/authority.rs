@@ -310,10 +310,27 @@ pub fn party_records(store: &Store, ws: &str, user: &str) -> Result<i64> {
     })
 }
 
+pub fn seed_thread_channel(store: &Store, space_id: &str, message_id: &str) -> Result<()> {
+    let conv = format!("chan:{space_id}");
+    store.write(|tx| {
+        tx.conn.execute(
+            "INSERT OR IGNORE INTO spaces (id, workspace_id, system_id, kind, external_id, name, has_external, status, created, updated) VALUES (?1, 'default', 'test', 'group', ?1, ?1, 0, 'active', 1, 1)",
+            [space_id],
+        )?;
+        tx.conn.execute(
+            "INSERT OR IGNORE INTO messages (id, workspace_id, space, author, text, created) VALUES (?1, 'default', ?2, 'u', 'hi', 1)",
+            [message_id, conv.as_str()],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn seed_thread_group(store: &Store, item: &str) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute_batch(
-            "INSERT INTO messages (id, workspace_id, space, author, text, created) VALUES
+            "INSERT OR IGNORE INTO spaces (id, workspace_id, system_id, kind, external_id, name, has_external, status, created, updated) VALUES
+                   ('spc_t', 'default', 'test', 'group', 'spc_t', 'spc_t', 0, 'active', 1, 1);
+             INSERT INTO messages (id, workspace_id, space, author, text, created) VALUES
                    ('msg_grp_1', 'default', 'chan:spc_t', 'u', '帮我把 X 改成 Y', 1),
                    ('msg_grp_2', 'default', 'chan:spc_t', 'u', '进展如何', 2)",
         )?;
