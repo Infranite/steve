@@ -5873,38 +5873,34 @@ mod permission_tests {
         // End-to-end SQLite round-trip (`composer_result` -> `composed_of` -> `allow_internal_skip_later`),
         // covering O1 (syntactically broken raw JSON), G2-1, G2-2, SQL NULL, and normal `keep_composed`.
         let env = TestEnv::new(|_| {});
-        env.store()
-            .write(|w| {
-                let conn = steve_store::testkit::sqlite_writer(w);
-                conn.execute(
-                    "INSERT INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated)
-                     VALUES('spc_g2', ?1, 'feishu', 'group', 'oc_g2', 'G2 Test', 1, 1)",
-                    [WS],
-                )
-                .unwrap();
-                let insert_raw = |id: &str, raw: Option<&str>| {
-                    conn.execute(
-                        "INSERT INTO chan_messages(id, workspace_id, space_id, direction, text, status, created, seen_by, composed)
-                         VALUES(?1, ?2, 'spc_g2', 'out', 'draft', 'draft', 1, 0, ?3)",
-                        (id, WS, raw),
-                    )
-                    .unwrap();
-                };
-                insert_raw("cm_sql_null", None);
-                insert_raw("cm_json_null", Some("null"));
-                insert_raw("cm_str", Some(r#""corrupt""#));
-                insert_raw("cm_arr", Some("[1,2]"));
-                insert_raw("cm_num", Some("42"));
-                insert_raw("cm_bool", Some("true"));
-                insert_raw(
+        steve_store::testkit::channels::seed::messages::seed_outbound_drafts_with_raw_composed(
+            env.store(),
+            WS,
+            "spc_g2",
+            &[
+                ("cm_sql_null", None),
+                ("cm_json_null", Some("null")),
+                ("cm_str", Some(r#""corrupt""#)),
+                ("cm_arr", Some("[1,2]")),
+                ("cm_num", Some("42")),
+                ("cm_bool", Some("true")),
+                (
                     "cm_null_field",
                     Some(r#"{"outcome":"reply","style_samples":["s1"],"untracked_inputs":null}"#),
-                );
-                insert_raw("cm_bad_syntax", Some("{not valid json"));
-                insert_raw("cm_empty_raw", Some(""));
-                insert_raw("cm_clean", None);
-                insert_raw("cm_tracked_research", None);
-
+                ),
+                (
+                    "cm_non_array",
+                    Some(r#"{"outcome":"reply","untracked_inputs":"corrupt"}"#),
+                ),
+                ("cm_bad_syntax", Some("{not valid json")),
+                ("cm_empty_raw", Some("")),
+                ("cm_clean", None),
+                ("cm_tracked_research", None),
+            ],
+        )
+        .unwrap();
+        env.store()
+            .write(|w| {
                 let clean_gen = Generation {
                     outcome: Outcome::Reply,
                     model: "m1".into(),
@@ -5937,6 +5933,7 @@ mod permission_tests {
                     "cm_num",
                     "cm_bool",
                     "cm_null_field",
+                    "cm_non_array",
                     "cm_bad_syntax",
                     "cm_empty_raw",
                     "cm_tracked_research",
@@ -5983,6 +5980,7 @@ mod permission_tests {
         env.store()
             .write(|w| {
                 record_composed_untracked_input(w, "cm_null_field", UntrackedInput::EditedDraft)?;
+                record_composed_untracked_input(w, "cm_non_array", UntrackedInput::EditedDraft)?;
                 record_composed_untracked_input(w, "cm_bad_syntax", UntrackedInput::EditedDraft)?;
                 Ok::<_, crate::ChannelError>(())
             })
@@ -5996,6 +5994,26 @@ mod permission_tests {
                 assert_eq!(updated["outcome"], "reply");
                 assert_eq!(updated["style_samples"], json!(["s1"]));
                 assert_eq!(updated["untracked_inputs"], json!(["edited_draft"]));
+
+                let non_array = steve_store::channel_message_repo::outbound::composer_result(
+                    r,
+                    "cm_non_array",
+                )?;
+                assert_eq!(
+                    non_array,
+                    json!({"outcome": "reply", "untracked_inputs": "corrupt"})
+                );
+                let non_array_meta = composed_of(r, "cm_non_array")?;
+                assert!(non_array_meta.has_untracked_inputs);
+                for mode in [Mode::Own, Mode::Bot] {
+                    assert!(!allow_internal_skip_later(
+                        true,
+                        mode,
+                        "none",
+                        non_array_meta.composed,
+                        non_array_meta.has_untracked_inputs
+                    ));
+                }
 
                 let bad_raw = steve_store::channel_message_repo::outbound::composer_result(
                     r,
