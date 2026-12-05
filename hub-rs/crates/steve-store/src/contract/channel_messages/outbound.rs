@@ -375,6 +375,12 @@ pub fn update_draft_text(w: &mut W<'_>, id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns the persisted composer provenance JSON for `id`, or `Value::Null` when the row or
+/// `composed` column is SQL `NULL` (or valid JSON `null`).
+///
+/// When a non-`NULL` raw value fails JSON parsing, returns `Value::String(raw)` (non-null,
+/// non-object) instead of collapsing to `Value::Null`, so callers checking provenance fail closed
+/// rather than treating corrupt JSON as absent.
 pub fn composer_result(r: &mut impl Read, id: &str) -> Result<Value> {
     let raw: Option<String> = r
         .one(
@@ -385,9 +391,13 @@ pub fn composer_result(r: &mut impl Read, id: &str) -> Result<Value> {
             |row| row.get(0),
         )?
         .flatten();
-    Ok(raw
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default())
+    Ok(match raw {
+        None => Value::Null,
+        Some(raw) => match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => Value::String(raw),
+        },
+    })
 }
 
 pub fn pending_disclosure(r: &mut impl Read, verdict: &str, limit: u64) -> Result<Vec<String>> {
@@ -716,4 +726,60 @@ pub fn resolved_space_suggestions(
             .limit(20),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BusEvent, Store, WS};
+    use serde_json::json;
+
+    #[test]
+    fn composer_result_preserves_malformed_raw_json_as_non_null_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel::<BusEvent>(8);
+        let store = Store::open(dir.path().join("steve.db"), tx).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "INSERT INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated)
+                     VALUES('spc_composed', ?1, 'feishu', 'group', 'oc_composed', 'Test', 1, 1)",
+                    [WS],
+                )?;
+                for (id, raw) in [
+                    ("cm_null", None),
+                    ("cm_json_null", Some("null")),
+                    ("cm_valid", Some(r#"{"outcome":"reply"}"#)),
+                    ("cm_bad_json", Some("{not valid json")),
+                    ("cm_empty", Some("")),
+                ] {
+                    w.conn.execute(
+                        "INSERT INTO chan_messages(id, workspace_id, space_id, direction, text, status, created, seen_by, composed)
+                         VALUES(?1, ?2, 'spc_composed', 'out', 'hi', 'draft', 1, 0, ?3)",
+                        rusqlite::params![id, WS, raw],
+                    )?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        store
+            .read(|r| {
+                assert_eq!(composer_result(r, "cm_missing")?, Value::Null);
+                assert_eq!(composer_result(r, "cm_null")?, Value::Null);
+                assert_eq!(composer_result(r, "cm_json_null")?, Value::Null);
+                assert_eq!(composer_result(r, "cm_valid")?, json!({"outcome": "reply"}));
+                assert_eq!(
+                    composer_result(r, "cm_bad_json")?,
+                    Value::String("{not valid json".into())
+                );
+                assert_eq!(
+                    composer_result(r, "cm_empty")?,
+                    Value::String(String::new())
+                );
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+    }
 }

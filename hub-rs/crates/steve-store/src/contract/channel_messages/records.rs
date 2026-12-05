@@ -244,6 +244,8 @@ pub struct DisclosureStepResult {
     pub verdict: String,
     pub delivery: DisclosureDelivery,
     pub check_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
     pub spans: usize,
     pub rewrites: usize,
     pub entries: usize,
@@ -606,6 +608,7 @@ mod tests {
                 verdict: verdict.into(),
                 delivery: DisclosureDelivery::Draft,
                 check_model: Some("checker-1".into()),
+                skipped: None,
                 spans: usize::from(verdict == "drafted"),
                 rewrites: 0,
                 entries: 2,

@@ -175,6 +175,31 @@ pub const V2_GROUP_AVATAR_ABSENT_TTL: Duration = Duration::from_secs(6 * 60 * 60
 /// connections so multi-group message bursts cannot queue unbounded RPC fan-out.
 pub const V2_GROUP_AVATAR_BACKFILL_CONCURRENCY: usize = 4;
 
+/// Failure/incomplete cooldown TTL keyed by `(connection_id, space_id)` after a `channel.v2`
+/// `list_members` sync fails, times out, or returns an incomplete/truncated snapshot (10 minutes
+/// rather than 60 s so large or flapping groups do not repeatedly storm the gateway). Cleared
+/// immediately on `MembershipChanged` and `SpaceUpdated(Joined | Unarchived |
+/// ExternalBoundaryChanged | MetadataChanged)`.
+pub const V2_MEMBER_SYNC_FAILURE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+/// Maximum concurrent background `channel.v2` member-sync tasks for non-DM spaces (groups,
+/// channels, forums) across all connections.
+pub const V2_MEMBER_SYNC_CONCURRENCY: usize = 4;
+
+/// Separate bounded concurrency pool for `channel.v2` DM member-sync tasks so saturated
+/// multi-page big-group syncs cannot starve urgent 1:1 DM audience verification.
+pub const V2_DM_MEMBER_SYNC_CONCURRENCY: usize = 2;
+
+/// Maximum time the serial live `channel.v2` inbound loop may wait for an in-flight DM member
+/// sync before proceeding fail-closed (`SpaceOnly`) for the current message while the single-flight
+/// task finishes in the background.
+pub const V2_MEMBER_SYNC_INLINE_WAIT: Duration = Duration::from_secs(2);
+
+/// Overall wall-clock deadline across `get_space` + all paginated `list_members` RPCs in one
+/// `channel.v2` member sync so a slow multi-page group cannot hold a concurrency slot for
+/// `V2_MEMBER_SYNC_MAX_PAGES * V2_CALL_TIMEOUT` (300 s).
+pub const V2_MEMBER_SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum messages requested per `list_history` page during bounded `StreamGap` backfill.
 pub const V2_GAP_BACKFILL_PAGE_LIMIT: u32 = 50;
 
@@ -923,8 +948,13 @@ fn clear_connection_membership_verified(ch: &Channels, connection_id: &str) {
             w,
             connection_id,
             now,
-        )
+        )?;
+        // Invalidate inside the SQLite write lock (lock order: store.write -> MemberSyncState)
+        // so no pre-reset background member sync can commit a stale snapshot afterward.
+        ch.member_sync_cache().invalidate_connection(connection_id);
+        Ok::<_, steve_store::StoreError>(())
     }) {
+        ch.member_sync_cache().invalidate_connection(connection_id);
         tracing::warn!(
             connection = connection_id,
             "channel.v2 failed to clear membership verification on connection reset: {err}"
@@ -1039,6 +1069,7 @@ pub async fn run_v2_session_with_liveness(
     .await;
     drop(_stop_gap_on_exit);
     ch.drivers().unregister(&connection_id);
+    ch.member_sync_cache().invalidate_connection(&connection_id);
     ch.live_turns().drop_connection(&connection_id);
     result
 }

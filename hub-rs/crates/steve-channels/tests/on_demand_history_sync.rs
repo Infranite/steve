@@ -624,6 +624,8 @@ fn total_chan_messages(store: &Store) -> i64 {
 }
 
 const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Generous wall-clock deadline for multi-space background recovery waits under heavy CPU load.
+const RECOVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn has_space_event(events: &[BusEvent], space_id: &str) -> bool {
@@ -663,6 +665,58 @@ where
         assert!(Instant::now() < deadline, "timed out waiting for: {desc}");
         tokio::time::sleep(TEST_WAIT_POLL_INTERVAL).await;
     }
+}
+
+async fn wait_until_ready<F>(timeout: Duration, desc: &str, mut check: F)
+where
+    F: FnMut() -> Result<(), String>,
+{
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        match check() {
+            Ok(()) => return,
+            Err(status) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out after {:?} waiting for {desc}: {status}",
+                    started.elapsed()
+                );
+            }
+        }
+        tokio::time::sleep(TEST_WAIT_POLL_INTERVAL).await;
+    }
+}
+
+async fn wait_for_recovery_and_baseline(
+    store: &Store,
+    con: &str,
+    expected_total: usize,
+    expected_baseline_updated: i64,
+    desc: &str,
+) {
+    wait_until_ready(RECOVERY_WAIT_TIMEOUT, desc, || {
+        let got_msgs = total_chan_messages(store) as usize;
+        let got_baseline = store
+            .read(|r| channel_positions::external_cursor(r, con, V2_CURSOR_CONTAINER))
+            .unwrap()
+            .map(|c| c.updated);
+        let msgs_done = got_msgs >= expected_total;
+        let baseline_done = got_baseline == Some(expected_baseline_updated);
+        match (msgs_done, baseline_done) {
+            (true, true) => Ok(()),
+            (false, false) => Err(format!(
+                "messages not reached ({got_msgs}/{expected_total}) and baseline not committed (got={got_baseline:?}, want=Some({expected_baseline_updated}))"
+            )),
+            (false, true) => Err(format!(
+                "messages not reached ({got_msgs}/{expected_total}; baseline committed at {expected_baseline_updated})"
+            )),
+            (true, false) => Err(format!(
+                "baseline not committed (got={got_baseline:?}, want=Some({expected_baseline_updated}); messages={got_msgs}/{expected_total})"
+            )),
+        }
+    })
+    .await;
 }
 
 async fn api_call(
@@ -826,19 +880,14 @@ async fn cursor_reset_recovers_all_36_mixed_oc_and_numeric_spaces_after_90m_outa
     ));
 
     // Wait until all 36 spaces recover AND `advance_external_baseline` commits `updated = t_now`.
-    for _ in 0..200 {
-        let msgs_done = total_chan_messages(h.env.store()) as usize >= expected_total;
-        let baseline_done = h
-            .env
-            .store()
-            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
-            .unwrap()
-            .is_some_and(|c| c.updated == t_now);
-        if msgs_done && baseline_done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_recovery_and_baseline(
+        h.env.store(),
+        &h.con,
+        expected_total,
+        t_now,
+        "36-space 90m cursor_reset recovery",
+    )
+    .await;
     cancel.cancel();
     task.await.unwrap().unwrap();
 
@@ -1030,19 +1079,14 @@ async fn empty_cursor_writes_null_token_baseline_and_recovers_on_subsequent_reco
         cancel2.clone(),
     ));
     // Wait until both missed messages recover AND `advance_external_baseline` commits `updated = t1`.
-    for _ in 0..150 {
-        let msgs_done = total_chan_messages(h.env.store()) >= 2;
-        let baseline_done = h
-            .env
-            .store()
-            .read(|r| channel_positions::external_cursor(r, &h.con, V2_CURSOR_CONTAINER))
-            .unwrap()
-            .is_some_and(|c| c.updated == t1);
-        if msgs_done && baseline_done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_recovery_and_baseline(
+        h.env.store(),
+        &h.con,
+        2,
+        t1,
+        "75m NULL-token baseline reconnect recovery",
+    )
+    .await;
     cancel2.cancel();
     task2.await.unwrap().unwrap();
 
@@ -1377,26 +1421,28 @@ async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() 
     proceed.notify_one();
 
     // Wait for background task to complete and emit ChannelsEvent::Space { ws, id: "spc_od_slow" }.
-    let mut saw_space_event = false;
-    for _ in 0..100 {
-        let evs = h.env.take_events();
-        if evs.iter().any(|e| {
-            matches!(
-                e,
-                BusEvent::Domain(steve_types::DomainEvent::Channels(
-                    ChannelsEvent::Space { ws, id }
-                )) if ws.as_str() == WS && id.as_str() == "spc_od_slow"
-            )
-        }) {
-            saw_space_event = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        saw_space_event,
-        "background completion must emit ChannelsEvent::Space"
-    );
+    let mut seen_events = 0usize;
+    wait_until_ready(
+        RECOVERY_WAIT_TIMEOUT,
+        "background completion ChannelsEvent::Space for spc_od_slow",
+        || {
+            let evs = h.env.take_events();
+            seen_events += evs.len();
+            if has_space_event(&evs, "spc_od_slow") {
+                return Ok(());
+            }
+            let msgs = count_messages_in_space(h.env.store(), "spc_od_slow");
+            let reconciled = h
+                .env
+                .store()
+                .read(|r| channel_positions::space_reconciled_at(r, &h.con, "spc_od_slow"))
+                .unwrap();
+            Err(format!(
+                "ChannelsEvent::Space not emitted yet (seen_events={seen_events}, msgs={msgs}/2, reconciled_at={reconciled:?})"
+            ))
+        },
+    )
+    .await;
     assert_eq!(count_messages_in_space(h.env.store(), "spc_od_slow"), 2);
     assert!(
         h.env
@@ -2144,14 +2190,22 @@ async fn v2_session_gap_backfill_runs_async_without_blocking_live_receive_and_ac
 
     // Release `list_history` gate and wait for background catch-up to finish.
     proceed.notify_one();
-    for _ in 0..150 {
-        if count_messages_in_space(h.env.store(), "spc_nb_1") >= 1
-            && count_messages_in_space(h.env.store(), "spc_nb_2") >= 1
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_ready(
+        RECOVERY_WAIT_TIMEOUT,
+        "StreamGap background catch-up for spc_nb_1 and spc_nb_2",
+        || {
+            let nb1 = count_messages_in_space(h.env.store(), "spc_nb_1");
+            let nb2 = count_messages_in_space(h.env.store(), "spc_nb_2");
+            if nb1 >= 1 && nb2 >= 1 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "messages not reached (spc_nb_1={nb1}/1, spc_nb_2={nb2}/1)"
+                ))
+            }
+        },
+    )
+    .await;
     assert_eq!(count_messages_in_space(h.env.store(), "spc_nb_1"), 1);
     assert_eq!(count_messages_in_space(h.env.store(), "spc_nb_2"), 1);
     assert_eq!(drv.max_concurrent_history_calls(), 1);

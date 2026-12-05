@@ -350,6 +350,9 @@ pub fn keep_composed(
     if !g.style_samples.is_empty() {
         v["style_samples"] = json!(g.style_samples);
     }
+    if !g.untracked_inputs.is_empty() {
+        v["untracked_inputs"] = json!(g.untracked_inputs);
+    }
     let tool_knowledge: Vec<steve_modules::outbound::KnowledgeUse> = g
         .hits
         .iter()

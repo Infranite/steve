@@ -339,13 +339,26 @@ fn audience_said(
         .filter(|text| !text.trim().is_empty()))
 }
 
+struct LoadedKnowledge {
+    entries: Vec<KnowledgeUse>,
+    /// `false` if any non-`party:` anchor referenced by `Generation::anchors` could not be loaded
+    /// in the target workspace (deleted, stale, empty prose, cross-workspace, or unknown prefix).
+    /// Callers MUST fail closed and refuse `internal_skip` when `false`.
+    anchors_complete: bool,
+}
+
 fn knowledge_of(
     r: &mut impl steve_store::Read,
+    ws: &str,
     g: Option<&Generation>,
-) -> ChannelResult<Vec<KnowledgeUse>> {
+) -> ChannelResult<LoadedKnowledge> {
     let Some(g) = g else {
-        return Ok(Vec::new());
+        return Ok(LoadedKnowledge {
+            entries: Vec::new(),
+            anchors_complete: true,
+        });
     };
+    let mut anchors_complete = true;
     let mut out: Vec<KnowledgeUse> = g
         .hits
         .iter()
@@ -372,27 +385,38 @@ fn knowledge_of(
         })
         .collect();
     for a in &g.anchors {
+        if a.starts_with("party:") {
+            continue;
+        }
         if let Some(eid) = a
             .strip_prefix("memory_entry:")
             .or_else(|| a.strip_prefix("me:"))
         {
-            if out.iter().any(|k| k.source_id == eid) {
+            if out
+                .iter()
+                .any(|k| k.source_type == "memory_entry" && k.source_id == eid)
+            {
                 continue;
             }
-            if let Some(entry) = steve_store::knowledge::MemoryEntries(r).get(eid)?
-                && entry.status == steve_store::knowledge::EntryStatus::Active
-            {
-                let text = steve_store::knowledge::Chunks(r)
-                    .disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)?
-                    .map(|(t, _, _)| t)
-                    .or_else(|| {
-                        steve_knowledge::memory_file::read_entry_text_from_disk(r, &entry)
-                            .ok()
-                            .flatten()
-                    })
-                    .unwrap_or_default();
-                if !text.is_empty() {
-                    out.push(KnowledgeUse {
+            let loaded = steve_store::knowledge::MemoryEntries(r)
+                .get(eid)?
+                .filter(|entry| {
+                    entry.workspace_id == ws
+                        && entry.status == steve_store::knowledge::EntryStatus::Active
+                })
+                .and_then(|entry| {
+                    let text = steve_store::knowledge::Chunks(r)
+                        .disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)
+                        .ok()
+                        .flatten()
+                        .map(|(t, _, _)| t)
+                        .or_else(|| {
+                            steve_knowledge::memory_file::read_entry_text_from_disk(r, &entry)
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    (!text.trim().is_empty()).then(|| KnowledgeUse {
                         source_type: "memory_entry".into(),
                         source_id: entry.id.clone(),
                         source_label: entry.rel_path.clone(),
@@ -400,34 +424,73 @@ fn knowledge_of(
                         visibility: entry.visibility.code(),
                         text,
                         seq: Some(0),
-                    });
+                    })
+                });
+            match loaded {
+                Some(k) => out.push(k),
+                None => {
+                    anchors_complete = false;
+                    tracing::warn!(
+                        ws,
+                        anchor = %a,
+                        "disclosure: memory_entry anchor unavailable; failing closed for internal_skip"
+                    );
                 }
             }
             continue;
         }
-        let Some(id) = a.strip_prefix("mem:").or_else(|| a.strip_prefix("mm:")) else {
-            continue;
-        };
-        if out.iter().any(|k| k.source_id == id) {
+        if let Some(id) = a.strip_prefix("mem:").or_else(|| a.strip_prefix("mm:")) {
+            if out
+                .iter()
+                .any(|k| k.source_type == "mem" && k.source_id == id)
+            {
+                continue;
+            }
+            match steve_store::knowledge::Memories(r)
+                .get(id)?
+                .filter(|m| m.workspace_id == ws)
+            {
+                Some(m) => out.push(KnowledgeUse {
+                    source_type: "mem".into(),
+                    source_id: m.id.clone(),
+                    source_label: if m.source_label.is_empty() {
+                        "记忆".into()
+                    } else {
+                        m.source_label.clone()
+                    },
+                    level: m.level,
+                    visibility: m.visibility.code(),
+                    text: m.text.clone(),
+                    seq: None,
+                }),
+                None => {
+                    anchors_complete = false;
+                    tracing::warn!(
+                        ws,
+                        anchor = %a,
+                        "disclosure: mem anchor unavailable; failing closed for internal_skip"
+                    );
+                }
+            }
             continue;
         }
-        if let Some(m) = steve_store::knowledge::Memories(r).get(id)? {
-            out.push(KnowledgeUse {
-                source_type: "mem".into(),
-                source_id: m.id.clone(),
-                source_label: if m.source_label.is_empty() {
-                    "记忆".into()
-                } else {
-                    m.source_label.clone()
-                },
-                level: m.level,
-                visibility: m.visibility.code(),
-                text: m.text.clone(),
-                seq: None,
-            });
+        if out
+            .iter()
+            .any(|k| format!("{}:{}", k.source_type, k.source_id) == *a)
+        {
+            continue;
         }
+        anchors_complete = false;
+        tracing::warn!(
+            ws,
+            anchor = %a,
+            "disclosure: unknown anchor reference; failing closed for internal_skip"
+        );
     }
-    Ok(out)
+    Ok(LoadedKnowledge {
+        entries: out,
+        anchors_complete,
+    })
 }
 
 /// The insert of an outbound row.
@@ -593,14 +656,44 @@ fn source_of_row(
     }
 }
 
+struct ComposedMeta {
+    style_samples: Vec<String>,
+    composed: bool,
+    has_untracked_inputs: bool,
+}
+
+fn has_untracked_inputs_in_json(v: &serde_json::Value) -> bool {
+    if v.is_null() {
+        return false;
+    }
+    let Some(obj) = v.as_object() else {
+        // Any non-null, non-object JSON payload (including raw malformed JSON strings preserved by
+        // `composer_result`) fails closed so neither `Mode::Own` nor `Mode::Bot` can skip step 3.
+        return true;
+    };
+    match obj.get("untracked_inputs") {
+        None => false,
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                return false;
+            }
+            // Deserialize strictly via `UntrackedInput` (with `#[serde(other)] Unknown`) and fail
+            // closed if any element is present or malformed.
+            !serde_json::from_value::<Vec<crate::deliver::UntrackedInput>>(
+                serde_json::Value::Array(items.clone()),
+            )
+            .is_ok_and(|parsed| parsed.is_empty())
+        }
+        Some(_) => true,
+    }
+}
+
 /// What the composer was shown of how you talk, kept with the draft ([`crate::decide::keep_composed`]),
-/// and whether the composer wrote it as its reply.
-fn composed_of(
-    r: &mut impl steve_store::Read,
-    message: &str,
-) -> ChannelResult<(Vec<String>, bool)> {
+/// whether the composer wrote it as its reply, and whether any untracked prompt inputs forbid
+/// skipping step 3 on deferred rechecks.
+fn composed_of(r: &mut impl steve_store::Read, message: &str) -> ChannelResult<ComposedMeta> {
     let v = message_repo::composer_result(r, message)?;
-    let samples = v["style_samples"]
+    let style_samples = v["style_samples"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -608,7 +701,49 @@ fn composed_of(
                 .collect()
         })
         .unwrap_or_default();
-    Ok((samples, v["outcome"] == "reply"))
+    Ok(ComposedMeta {
+        style_samples,
+        composed: v["outcome"] == "reply",
+        has_untracked_inputs: has_untracked_inputs_in_json(&v),
+    })
+}
+
+fn merge_untracked_input_into_json(
+    mut v: Value,
+    input: crate::deliver::UntrackedInput,
+) -> ChannelResult<Option<Value>> {
+    if v.is_null() {
+        v = json!({});
+    }
+    let Some(obj) = v.as_object_mut() else {
+        // Non-null non-object `composed` already fails closed in `has_untracked_inputs_in_json`.
+        return Ok(None);
+    };
+    let marker = serde_json::to_value(input)?;
+    let entry = obj.entry("untracked_inputs").or_insert_with(|| json!([]));
+    if entry.is_null() {
+        *entry = json!([]);
+    }
+    let Some(arr) = entry.as_array_mut() else {
+        // Malformed non-array `untracked_inputs` already fails closed in `has_untracked_inputs_in_json`.
+        return Ok(None);
+    };
+    if !arr.contains(&marker) {
+        arr.push(marker);
+    }
+    Ok(Some(v))
+}
+
+fn record_composed_untracked_input(
+    w: &mut W<'_>,
+    message: &str,
+    input: crate::deliver::UntrackedInput,
+) -> ChannelResult<()> {
+    let cur = message_repo::composer_result(w, message)?;
+    if let Some(updated) = merge_untracked_input_into_json(cur, input)? {
+        message_repo::store_composer_result(w, message, &updated)?;
+    }
+    Ok(())
 }
 
 /// The same choices on initial review, reopening and an asynchronous disclosure result.
@@ -931,7 +1066,8 @@ fn later_of(
             Some((id, _)) => seen_of(r, &row.ws, &row.space_id, id, p.mode, now)?,
             None => None,
         };
-        let (samples, composed) = composed_of(r, &row.id)?;
+        let composed_meta = composed_of(r, &row.id)?;
+        let composed = composed_meta.composed;
         let cx = CheckCx {
             ws: row.ws.clone(),
             actor: match (&p.persona, p.mode) {
@@ -942,10 +1078,18 @@ fn later_of(
             draft_model: b.answer_model.clone(),
             audience_said: said,
             audience_seen: seen,
-            style_samples: samples,
+            style_samples: composed_meta.style_samples,
             skip_model: false,
-            // the model may be left out only when the knowledge is all here, as in the first check
-            internal_skip: complete && p.mode == Mode::Bot && row.on_behalf != "proxy",
+            // the model may be left out only when all original knowledge reloaded, no untracked
+            // prompt inputs were present, never for proxy-on-behalf rows, and on `Mode::Own` only
+            // for composer-generated drafts
+            internal_skip: allow_internal_skip_later(
+                complete,
+                p.mode,
+                &row.on_behalf,
+                composed,
+                composed_meta.has_untracked_inputs,
+            ),
             // a draft waits for you anyway
             patient: true,
         };
@@ -1081,6 +1225,7 @@ async fn check_later(ch: &Channels, message_id: &str) -> ChannelResult<()> {
                     verdict: settled_verdict.into(),
                     answer_model: l.b.answer_model.clone(),
                     check_model: res.check_model.clone(),
+                    skipped: res.skipped,
                     spans: if res.verdict == Verdict::Pass {
                         Vec::new()
                     } else {
@@ -1198,9 +1343,14 @@ async fn rewrite_draft(
             Ok(Some((l, recovering, review, edited)))
         },
     )?;
-    let Some((l, recovering, review, edited)) = loaded else {
+    let Some((mut l, recovering, review, edited)) = loaded else {
         return Ok(());
     };
+    let is_edited = edited.is_some();
+    if is_edited {
+        // Hand-edited replacement text is not backed by composer-tracked knowledge; force step 3.
+        l.cx.internal_skip = false;
+    }
     let row = &l.row;
     let spans: Vec<steve_modules::outbound::Span> =
         serde_json::from_value(l.b.spans.clone()).unwrap_or_default();
@@ -1209,6 +1359,7 @@ async fn rewrite_draft(
         entries: Vec::new(),
         spans,
         check_model: l.b.check_model.clone(),
+        skipped: l.b.skipped,
     };
     // A user's replacement is intentional new content; a model rewrite must only delete.
     let rewrite_t0 = std::time::Instant::now();
@@ -1271,6 +1422,7 @@ async fn rewrite_draft(
                             verdict: verdict_code(r, true).into(),
                             answer_model: l.b.answer_model.clone(),
                             check_model: r.check_model.clone(),
+                            skipped: r.skipped,
                             spans: if leak { r.spans.clone() } else { Vec::new() },
                         },
                         now,
@@ -1284,6 +1436,13 @@ async fn rewrite_draft(
                     q.push_str("（已改写）");
                     q.push_str(&check_note(r));
                     message_repo::update_draft_text(w, &row.id, t)?;
+                    if is_edited {
+                        record_composed_untracked_input(
+                            w,
+                            &row.id,
+                            crate::deliver::UntrackedInput::EditedDraft,
+                        )?;
+                    }
                     let again = r.verdict == Verdict::Leak && !disclosure::not_run(r);
                     open_approval(w, &row.ws, &row.id, q, t, again)?;
                     t.clone()
@@ -1592,6 +1751,7 @@ async fn send_chosen(
                 verdict: verdict.into(),
                 answer_model: None,
                 check_model: res.check_model.clone(),
+                skipped: res.skipped,
                 spans: if leak { res.spans.clone() } else { Vec::new() },
             },
             now,
@@ -2240,6 +2400,7 @@ impl SendAttempt<'_> {
                         reason: b1::R_BASIS_GONE.into(),
                     }],
                     check_model: None,
+                    skipped: None,
                 },
             };
             let old = l.as_ref().map(|l| &l.b);
@@ -2264,6 +2425,7 @@ impl SendAttempt<'_> {
                         verdict: verdict_code(&check, false).into(),
                         answer_model: old.as_ref().and_then(|b| b.answer_model.clone()),
                         check_model: check.check_model.clone(),
+                        skipped: check.skipped,
                         spans: check.spans.clone(),
                     },
                     ch.now(),
@@ -2525,6 +2687,7 @@ struct PreparedDelivery {
     p: Place,
     audience: Audience,
     knowledge: Vec<KnowledgeUse>,
+    anchors_complete: bool,
     cx: CheckCx,
     approve: bool,
     will_draft: bool,
@@ -2552,13 +2715,60 @@ struct DeliveryWrite<'a> {
     verdict: &'a str,
 }
 
+fn allow_internal_skip_route(mode: Mode, req: &OutRequest) -> bool {
+    match mode {
+        Mode::Bot => req.purpose == Purpose::Reply && !matches!(req.auth, Auth::Trigger { .. }),
+        Mode::Own => matches!(req.purpose, Purpose::Reply | Purpose::Trigger),
+    }
+}
+
+/// Whether a delivery may skip step 3 (the disclosure check model) when
+/// [`disclosure::internal_public`] holds. Step 2 local rule checks always run.
+///
+/// Eligible when knowledge was tracked (`req.generation.is_some()`) for:
+/// - a bot's own reply (`Mode::Bot`, `Purpose::Reply`, excluding proxy-on-behalf `Auth::Trigger`),
+/// - an owner-identity reply (`Mode::Own`, `Purpose::Reply`), or
+/// - an owner-account trigger reply (`Mode::Own`, `Purpose::Trigger`).
+pub(crate) fn allow_internal_skip_delivery(mode: Mode, req: &OutRequest) -> bool {
+    let Some(g) = req.generation.as_ref() else {
+        return false;
+    };
+    if g.has_untracked_inputs() {
+        return false;
+    }
+    allow_internal_skip_route(mode, req)
+}
+
+/// Whether a deferred/rechecked draft (`later_of`) may skip step 3 when
+/// [`disclosure::internal_public`] holds.
+///
+/// Keeps `on_behalf == "proxy"` rows and any draft composed with untracked prompt inputs
+/// (`has_untracked_inputs`) ineligible across both `Mode::Bot` and `Mode::Own`, requires every
+/// original knowledge entry to reload (`complete`), and for `Mode::Own` requires a recorded
+/// composer generation (`composed`).
+pub(crate) fn allow_internal_skip_later(
+    complete: bool,
+    mode: Mode,
+    on_behalf: &str,
+    composed: bool,
+    has_untracked_inputs: bool,
+) -> bool {
+    if !complete || on_behalf == "proxy" || has_untracked_inputs {
+        return false;
+    }
+    match mode {
+        Mode::Bot => true,
+        Mode::Own => composed,
+    }
+}
+
 fn prepare_delivery(
     ch: &Channels,
     req: &OutRequest,
     now: i64,
 ) -> ChannelResult<Result<PreparedDelivery, SkipDetail>> {
     let t = &req.target;
-    let (p, audience, knowledge, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
+    let (p, audience, loaded, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
         let p = place(
             r,
             &t.ws,
@@ -2567,7 +2777,7 @@ fn prepare_delivery(
             t.persona_id.as_deref(),
         )?;
         let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
-        let k = knowledge_of(r, req.generation.as_ref())?;
+        let k = knowledge_of(r, &t.ws, req.generation.as_ref())?;
         let said = audience_said(r, t)?;
         let seen = match &t.source_message_id {
             Some(src) => seen_of(r, &t.ws, &t.space_id, src, p.mode, now)?,
@@ -2575,6 +2785,7 @@ fn prepare_delivery(
         };
         Ok((p, a, k, said, seen))
     })?;
+    let knowledge = loaded.entries;
     // only the composer's reply speaks as you, and it waits for you (decided before any check runs)
     if let Some(why) = crate::deliver::not_as_you(p.mode, req) {
         tracing::info!(space = t.space_id, purpose = ?req.purpose, "not said: {why}");
@@ -2604,24 +2815,29 @@ fn prepare_delivery(
             .unwrap_or_default(),
         // a fixed receipt (“收到，已记为 …”, “我请 … 来看。”) no model wrote: the rules only
         skip_model: template(req),
-        // a bot's own reply whose knowledge was tracked (a generation) may skip the model for the
-        // workspace's own people; text without one (an agent's, a flow's) and anything said as you
-        // or on your behalf may not
-        internal_skip: req.generation.is_some()
-            && p.mode == Mode::Bot
-            && req.purpose != Purpose::Trigger,
+        // Tracked replies (with a `Generation`) may skip the check model when `internal_public`
+        // holds for the audience (workspace-only, non-external, >=1 entry, all effectively
+        // `Public`). Step 2 local rule checks always run. Untracked text (`generation.is_none()`)
+        // and bot proxy-on-behalf sends (`Mode::Bot` speaking via `Purpose::Trigger` or
+        // `Auth::Trigger`) always run the model.
+        internal_skip: loaded.anchors_complete && allow_internal_skip_delivery(p.mode, req),
         patient: false,
     };
 
     let will_draft = approve || !direct_ok(p.mode, &req.auth);
-    // On your own account a draft waits for your approval anyway: only the local checks run now (for
-    // the basis), the check model runs after the draft is written, without hurry ([`check_later`]),
-    // and the card says so until it is done
-    let later = p.mode == Mode::Own && will_draft && !cx.skip_model;
+    // On your own account a draft waits for your approval anyway: when the check model must run,
+    // only local checks run now (for the basis) and the model runs asynchronously in
+    // `check_later`. When step 3 is already skipped (`skip_model` or `internal_skip` with
+    // `internal_public`), settle synchronously with zero model calls so the card never sticks on
+    // `checking`.
+    let skip_model_now =
+        cx.skip_model || (cx.internal_skip && disclosure::internal_public(&audience, &knowledge));
+    let later = p.mode == Mode::Own && will_draft && !skip_model_now;
     Ok(Ok(PreparedDelivery {
         p,
         audience,
         knowledge,
+        anchors_complete: loaded.anchors_complete,
         cx,
         approve,
         will_draft,
@@ -2948,6 +3164,7 @@ pub(crate) async fn check_bot_live_turn_disclosure(
             verdict: verdict.into(),
             answer_model: prepared.draft_model,
             check_model: res.check_model,
+            skipped: res.skipped,
             spans: Vec::new(),
         },
         show_ai_mark,
@@ -3016,7 +3233,18 @@ impl DeliveryWrite<'_> {
         let verdict = self.verdict;
         let leak = res.verdict != Verdict::Pass;
         if let Some(g) = &req.generation {
-            crate::decide::keep_composed(w, &id, g)?;
+            let mut persisted = None;
+            if !self.prepared.anchors_complete {
+                persisted
+                    .get_or_insert_with(|| g.clone())
+                    .record_untracked_input(crate::deliver::UntrackedInput::UnresolvedAnchor);
+            }
+            if !allow_internal_skip_route(self.prepared.p.mode, req) {
+                persisted
+                    .get_or_insert_with(|| g.clone())
+                    .record_untracked_input(crate::deliver::UntrackedInput::IneligibleDelivery);
+            }
+            crate::decide::keep_composed(w, &id, persisted.as_ref().unwrap_or(g))?;
         }
         // a direct one is found again under this authorization if the Hub stops before it is out
         if direct {
@@ -3037,6 +3265,11 @@ impl DeliveryWrite<'_> {
                 verdict: verdict.into(),
                 answer_model: draft_model.clone(),
                 check_model: res.check_model.clone(),
+                skipped: if self.prepared.later {
+                    None
+                } else {
+                    res.skipped
+                },
                 spans: if leak { res.spans.clone() } else { Vec::new() },
             },
             now,
@@ -5346,6 +5579,765 @@ mod permission_tests {
         ));
         assert!(!missing_permission("连接超时"));
         assert!(!missing_permission("飞书限流（99991400）"));
+    }
+
+    #[test]
+    fn internal_skip_matrix_covers_owner_trigger_bot_proxy_and_untracked() {
+        use super::{allow_internal_skip_delivery, allow_internal_skip_later};
+        use crate::deliver::{Auth, Generation, OutRequest, OutTarget, Purpose};
+        use crate::spaces::Mode;
+
+        let req = |mode: Mode, purpose: Purpose, auth: Auth, tracked: bool| OutRequest {
+            target: OutTarget {
+                ws: "ws_1".into(),
+                connection_id: "conn_1".into(),
+                mode,
+                space_id: "spc_1".into(),
+                space_name: "DM".into(),
+                reply_to: None,
+                thread_key: None,
+                persona_id: None,
+                source_message_id: Some("cm_in".into()),
+                burst_id: None,
+            },
+            text: "好的".into(),
+            purpose,
+            approve: false,
+            generation: tracked.then(Generation::default),
+            auth,
+            operation_id: None,
+        };
+        let trig_auth = Auth::Trigger {
+            source: "cm_in".into(),
+        };
+
+        // Tracked bot reply (not proxy) -> eligible.
+        assert!(allow_internal_skip_delivery(
+            Mode::Bot,
+            &req(Mode::Bot, Purpose::Reply, Auth::None, true)
+        ));
+        // Bot proxy-on-behalf (`Purpose::Trigger` or `Auth::Trigger`) -> never eligible.
+        assert!(!allow_internal_skip_delivery(
+            Mode::Bot,
+            &req(Mode::Bot, Purpose::Trigger, Auth::None, true)
+        ));
+        assert!(!allow_internal_skip_delivery(
+            Mode::Bot,
+            &req(Mode::Bot, Purpose::Reply, trig_auth.clone(), true)
+        ));
+        // Tracked owner-identity reply and owner-account trigger reply -> eligible.
+        assert!(allow_internal_skip_delivery(
+            Mode::Own,
+            &req(Mode::Own, Purpose::Reply, Auth::None, true)
+        ));
+        assert!(allow_internal_skip_delivery(
+            Mode::Own,
+            &req(Mode::Own, Purpose::Trigger, trig_auth.clone(), true)
+        ));
+        // Owner and bot non-reply/non-trigger purposes (agent updates, flows, done notes, items) -> ineligible.
+        for purpose in [Purpose::Source, Purpose::Flow, Purpose::Done, Purpose::Item] {
+            assert!(!allow_internal_skip_delivery(
+                Mode::Own,
+                &req(Mode::Own, purpose, Auth::None, true)
+            ));
+            assert!(!allow_internal_skip_delivery(
+                Mode::Bot,
+                &req(Mode::Bot, purpose, Auth::None, true)
+            ));
+        }
+        // Untracked text (`generation = None`) -> never eligible regardless of mode/purpose.
+        for (mode, purpose, auth) in [
+            (Mode::Bot, Purpose::Reply, Auth::None),
+            (Mode::Own, Purpose::Reply, Auth::None),
+            (Mode::Own, Purpose::Trigger, trig_auth),
+        ] {
+            assert!(!allow_internal_skip_delivery(
+                mode,
+                &req(mode, purpose, auth, false)
+            ));
+        }
+
+        // Untracked prompt inputs (every variant) -> never eligible for `Mode::Bot` or `Mode::Own`.
+        for marker in [
+            crate::deliver::UntrackedInput::Research,
+            crate::deliver::UntrackedInput::ContactCardAttr,
+            crate::deliver::UntrackedInput::PendingDraft,
+            crate::deliver::UntrackedInput::CrossContextItem,
+            crate::deliver::UntrackedInput::UnresolvedAnchor,
+            crate::deliver::UntrackedInput::IneligibleDelivery,
+            crate::deliver::UntrackedInput::EditedDraft,
+            crate::deliver::UntrackedInput::Unknown,
+        ] {
+            for (mode, purpose, auth) in [
+                (Mode::Bot, Purpose::Reply, Auth::None),
+                (Mode::Own, Purpose::Reply, Auth::None),
+                (
+                    Mode::Own,
+                    Purpose::Trigger,
+                    Auth::Trigger {
+                        source: "cm_in".into(),
+                    },
+                ),
+            ] {
+                let mut r = req(mode, purpose, auth, true);
+                r.generation
+                    .as_mut()
+                    .unwrap()
+                    .record_untracked_input(marker);
+                assert!(
+                    !allow_internal_skip_delivery(mode, &r),
+                    "{mode:?} {purpose:?} with {marker:?} must not skip"
+                );
+            }
+        }
+
+        // Deferred/recheck (`later_of`) matrix (including `has_untracked_inputs` for both modes).
+        assert!(allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "none",
+            false,
+            false
+        ));
+        assert!(allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "persona",
+            false,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "none",
+            true,
+            true
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "persona",
+            true,
+            true
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Bot,
+            "proxy",
+            true,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            false,
+            Mode::Bot,
+            "none",
+            true,
+            false
+        ));
+        assert!(allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "none",
+            true,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "none",
+            true,
+            true
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "none",
+            false,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            true,
+            Mode::Own,
+            "proxy",
+            true,
+            false
+        ));
+        assert!(!allow_internal_skip_later(
+            false,
+            Mode::Own,
+            "none",
+            true,
+            false
+        ));
+
+        // JSON fail-closed parsing for `chan_messages.composed.untracked_inputs`.
+        assert!(!super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply"})
+        ));
+        assert!(!super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": []})
+        ));
+        assert!(super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": ["research"]})
+        ));
+        assert!(super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": ["future_unknown"]})
+        ));
+        assert!(super::has_untracked_inputs_in_json(
+            &serde_json::json!({"outcome": "reply", "untracked_inputs": "corrupt"})
+        ));
+
+        // `merge_untracked_input_into_json` creates/appends idempotently while preserving metadata,
+        // and leaves malformed non-object/non-array payloads untouched so fail-closed holds.
+        let from_null = super::merge_untracked_input_into_json(
+            serde_json::Value::Null,
+            crate::deliver::UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("null composed initializes object");
+        assert_eq!(
+            from_null,
+            serde_json::json!({"untracked_inputs": ["edited_draft"]})
+        );
+
+        let preserved = super::merge_untracked_input_into_json(
+            serde_json::json!({
+                "outcome": "reply",
+                "style_samples": ["sample 1"],
+                "untracked_inputs": ["research"]
+            }),
+            crate::deliver::UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("object composed appends EditedDraft");
+        assert_eq!(preserved["outcome"], "reply");
+        assert_eq!(preserved["style_samples"], serde_json::json!(["sample 1"]));
+        assert_eq!(
+            preserved["untracked_inputs"],
+            serde_json::json!(["research", "edited_draft"])
+        );
+
+        let deduped = super::merge_untracked_input_into_json(
+            preserved,
+            crate::deliver::UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("duplicate append remains valid");
+        assert_eq!(
+            deduped["untracked_inputs"],
+            serde_json::json!(["research", "edited_draft"])
+        );
+        assert!(
+            super::merge_untracked_input_into_json(
+                serde_json::json!({"outcome": "reply", "untracked_inputs": "corrupt"}),
+                crate::deliver::UntrackedInput::EditedDraft,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn composed_json_malformed_and_null_untracked_inputs_fail_closed_in_both_modes() {
+        use super::{
+            allow_internal_skip_later, composed_of, has_untracked_inputs_in_json,
+            merge_untracked_input_into_json, record_composed_untracked_input,
+        };
+        use crate::deliver::{Generation, Outcome, UntrackedInput};
+        use crate::spaces::Mode;
+        use serde_json::json;
+        use steve_modules::testkit::{TestEnv, WS};
+
+        // Whole `composed` = null stays false (absent provenance, not a malformed payload).
+        assert!(!has_untracked_inputs_in_json(&serde_json::Value::Null));
+
+        // Pure JSON checks for G2-1 (`untracked_inputs: null`) and G2-2 (non-object JSON).
+        for bad in [
+            json!("corrupt"),
+            json!([1, 2]),
+            json!(42),
+            json!(true),
+            json!({"outcome": "reply", "untracked_inputs": null}),
+        ] {
+            let has_untracked = has_untracked_inputs_in_json(&bad);
+            assert!(has_untracked, "expected fail-closed for composed={bad}");
+            let composed = bad["outcome"] == "reply";
+            for mode in [Mode::Own, Mode::Bot] {
+                assert!(
+                    !allow_internal_skip_later(true, mode, "none", composed, has_untracked),
+                    "expected no skip for mode={mode:?}, composed={bad}"
+                );
+            }
+        }
+
+        // G2-1: `merge_untracked_input_into_json` normalizes `untracked_inputs: null` to `[]`
+        // before appending `EditedDraft`, preserving `outcome` and `style_samples`.
+        let normalized = merge_untracked_input_into_json(
+            json!({
+                "outcome": "reply",
+                "style_samples": ["sample 1"],
+                "untracked_inputs": null
+            }),
+            UntrackedInput::EditedDraft,
+        )
+        .unwrap()
+        .expect("null untracked_inputs should normalize and append");
+        assert_eq!(normalized["outcome"], "reply");
+        assert_eq!(normalized["style_samples"], json!(["sample 1"]));
+        assert_eq!(normalized["untracked_inputs"], json!(["edited_draft"]));
+        assert!(has_untracked_inputs_in_json(&normalized));
+
+        // G2-2: non-null non-object payloads stay untouched and fail closed.
+        for non_obj in [json!("corrupt"), json!([1, 2]), json!(42), json!(true)] {
+            assert!(
+                merge_untracked_input_into_json(non_obj, UntrackedInput::EditedDraft)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // End-to-end SQLite round-trip (`composer_result` -> `composed_of` -> `allow_internal_skip_later`),
+        // covering O1 (syntactically broken raw JSON), G2-1, G2-2, SQL NULL, and normal `keep_composed`.
+        let env = TestEnv::new(|_| {});
+        steve_store::testkit::channels::seed::messages::seed_outbound_drafts_with_raw_composed(
+            env.store(),
+            WS,
+            "spc_g2",
+            &[
+                ("cm_sql_null", None),
+                ("cm_json_null", Some("null")),
+                ("cm_str", Some(r#""corrupt""#)),
+                ("cm_arr", Some("[1,2]")),
+                ("cm_num", Some("42")),
+                ("cm_bool", Some("true")),
+                (
+                    "cm_null_field",
+                    Some(r#"{"outcome":"reply","style_samples":["s1"],"untracked_inputs":null}"#),
+                ),
+                (
+                    "cm_non_array",
+                    Some(r#"{"outcome":"reply","untracked_inputs":"corrupt"}"#),
+                ),
+                ("cm_bad_syntax", Some("{not valid json")),
+                ("cm_empty_raw", Some("")),
+                ("cm_clean", None),
+                ("cm_tracked_research", None),
+            ],
+        )
+        .unwrap();
+        env.store()
+            .write(|w| {
+                let clean_gen = Generation {
+                    outcome: Outcome::Reply,
+                    model: "m1".into(),
+                    style_samples: vec!["s1".into()],
+                    ..Generation::default()
+                };
+                crate::decide::keep_composed(w, "cm_clean", &clean_gen)?;
+
+                let mut research_gen = clean_gen;
+                research_gen.record_untracked_input(UntrackedInput::Research);
+                crate::decide::keep_composed(w, "cm_tracked_research", &research_gen)?;
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+
+        env.store()
+            .read(|r| {
+                for id in ["cm_sql_null", "cm_json_null"] {
+                    let meta = composed_of(r, id)?;
+                    assert!(!meta.composed, "{id} should not be marked composed");
+                    assert!(
+                        !meta.has_untracked_inputs,
+                        "{id} whole-null composed must stay false"
+                    );
+                }
+
+                for id in [
+                    "cm_str",
+                    "cm_arr",
+                    "cm_num",
+                    "cm_bool",
+                    "cm_null_field",
+                    "cm_non_array",
+                    "cm_bad_syntax",
+                    "cm_empty_raw",
+                    "cm_tracked_research",
+                ] {
+                    let meta = composed_of(r, id)?;
+                    assert!(meta.has_untracked_inputs, "{id} must fail closed");
+                    for mode in [Mode::Own, Mode::Bot] {
+                        assert!(
+                            !allow_internal_skip_later(
+                                true,
+                                mode,
+                                "none",
+                                meta.composed,
+                                meta.has_untracked_inputs
+                            ),
+                            "{id} must refuse internal_skip for mode={mode:?}"
+                        );
+                    }
+                }
+
+                // Normal `keep_composed` output behaves identically to before.
+                let clean = composed_of(r, "cm_clean")?;
+                assert!(clean.composed);
+                assert!(!clean.has_untracked_inputs);
+                assert_eq!(clean.style_samples, ["s1"]);
+                for mode in [Mode::Own, Mode::Bot] {
+                    assert!(
+                        allow_internal_skip_later(
+                            true,
+                            mode,
+                            "none",
+                            clean.composed,
+                            clean.has_untracked_inputs
+                        ),
+                        "clean keep_composed output must remain eligible for mode={mode:?}"
+                    );
+                }
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+
+        // Recording `EditedDraft` normalizes `untracked_inputs: null` in DB and leaves malformed
+        // raw JSON intact while keeping both fail-closed.
+        env.store()
+            .write(|w| {
+                record_composed_untracked_input(w, "cm_null_field", UntrackedInput::EditedDraft)?;
+                record_composed_untracked_input(w, "cm_non_array", UntrackedInput::EditedDraft)?;
+                record_composed_untracked_input(w, "cm_bad_syntax", UntrackedInput::EditedDraft)?;
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+        env.store()
+            .read(|r| {
+                let updated = steve_store::channel_message_repo::outbound::composer_result(
+                    r,
+                    "cm_null_field",
+                )?;
+                assert_eq!(updated["outcome"], "reply");
+                assert_eq!(updated["style_samples"], json!(["s1"]));
+                assert_eq!(updated["untracked_inputs"], json!(["edited_draft"]));
+
+                let non_array = steve_store::channel_message_repo::outbound::composer_result(
+                    r,
+                    "cm_non_array",
+                )?;
+                assert_eq!(
+                    non_array,
+                    json!({"outcome": "reply", "untracked_inputs": "corrupt"})
+                );
+                let non_array_meta = composed_of(r, "cm_non_array")?;
+                assert!(non_array_meta.has_untracked_inputs);
+                for mode in [Mode::Own, Mode::Bot] {
+                    assert!(!allow_internal_skip_later(
+                        true,
+                        mode,
+                        "none",
+                        non_array_meta.composed,
+                        non_array_meta.has_untracked_inputs
+                    ));
+                }
+
+                let bad_raw = steve_store::channel_message_repo::outbound::composer_result(
+                    r,
+                    "cm_bad_syntax",
+                )?;
+                assert_eq!(bad_raw, serde_json::Value::String("{not valid json".into()));
+                let bad_meta = composed_of(r, "cm_bad_syntax")?;
+                assert!(bad_meta.has_untracked_inputs);
+                for mode in [Mode::Own, Mode::Bot] {
+                    assert!(!allow_internal_skip_later(
+                        true,
+                        mode,
+                        "none",
+                        bad_meta.composed,
+                        bad_meta.has_untracked_inputs
+                    ));
+                }
+                Ok::<_, crate::ChannelError>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn contact_card_file_memories_load_as_memory_entry_and_missing_anchors_fail_closed() {
+        use super::knowledge_of;
+        use crate::deliver::Generation;
+        use crate::disclosure;
+        use serde_json::json;
+        use steve_modules::contacts::{CardMemSource, contact_cards};
+        use steve_modules::outbound::Audience;
+        use steve_modules::testkit::{ME, TestEnv, WS, WS2, caller};
+        use steve_store::base::mems::NewMem;
+        use steve_store::base::{Level, ObjRef, Viewer, Visibility};
+        use steve_store::knowledge::{
+            ChunkMeta, Chunks, ConfidenceTier, Documents, EntryStatus, IndexChunk, Memories,
+            MemoryEntries, MemoryKind, NewMemoryEntry, OriginClass, SourceRole, SourceTrustTier,
+            WriteMode,
+        };
+
+        let env = TestEnv::new(|_| {});
+        let now = steve_store::now();
+        let secret_text = "主人私密薪酬底线是每年88万元绝对不对外说";
+        let (owner_party_id, legacy_id, file_entry_id, stale_entry_id, other_ws_entry_id) = env
+            .store()
+            .write(|w| -> steve_modules::ApiResult<_> {
+                let owner = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))?;
+                let legacy = Memories(w).create(
+                    WS,
+                    &NewMem {
+                        kind: "fact".into(),
+                        text: "公开协作习惯：周四下午同步发布清单。".into(),
+                        source_type: "manual".into(),
+                        source_id: None,
+                        source_label: "test".into(),
+                        visibility: Visibility::Workspace,
+                        level: Level::Public,
+                        status: "confirmed".into(),
+                        valid_until: None,
+                        writer: "manual".into(),
+                        decision_id: None,
+                        created_by: ME.into(),
+                        pinned: false,
+                        about: vec![ObjRef::new("party", &owner.id)],
+                    },
+                )?;
+                Documents(w).insert_source(
+                    "src_mem_ws1",
+                    WS,
+                    "folder",
+                    "Owner Memory",
+                    &json!({}),
+                    &Visibility::Private,
+                    Level::Reasoning,
+                    SourceRole::Memory,
+                    WriteMode::DirectWrite,
+                    ME,
+                    now,
+                )?;
+                Documents(w).insert_source(
+                    "src_mem_ws2",
+                    WS2,
+                    "folder",
+                    "Other WS Memory",
+                    &json!({}),
+                    &Visibility::Workspace,
+                    Level::Public,
+                    SourceRole::Memory,
+                    WriteMode::DirectWrite,
+                    ME,
+                    now,
+                )?;
+                let mk_entry =
+                    |id: &'static str,
+                     ws: &'static str,
+                     src: &'static str,
+                     level: Level,
+                     vis: &'static Visibility,
+                     status: EntryStatus| NewMemoryEntry {
+                        id: Some(id),
+                        workspace_id: ws,
+                        source_id: src,
+                        doc_id: None,
+                        rel_path: "me.md",
+                        block_anchor: id,
+                        obsidian_id: None,
+                        heading_path: "me",
+                        line_start: 1,
+                        line_end: 2,
+                        content_sha256: id,
+                        simhash: 1,
+                        bigram_fingerprint: "",
+                        kind: MemoryKind::Fact,
+                        subject_type: "me",
+                        subject_id: "me",
+                        scope_hint: "",
+                        confidence_tier: ConfidenceTier::Verified,
+                        origin_class: OriginClass::OwnerFile,
+                        source_tier: SourceTrustTier::Tier1Owner,
+                        episode_count: 1,
+                        correction_count: 0,
+                        has_conflict: false,
+                        level,
+                        visibility: vis,
+                        pinned: false,
+                        status,
+                        verified_at: Some(now),
+                        created_by: ME,
+                        now,
+                    };
+                static VIS_PRIVATE: Visibility = Visibility::Private;
+                static VIS_WORKSPACE: Visibility = Visibility::Workspace;
+                let file_e = MemoryEntries(w).insert(&mk_entry(
+                    "me_priv_owner",
+                    WS,
+                    "src_mem_ws1",
+                    Level::Reasoning,
+                    &VIS_PRIVATE,
+                    EntryStatus::Active,
+                ))?;
+                Chunks(w).append(
+                    &ChunkMeta {
+                        ws: WS,
+                        kind: "memory_entry",
+                        id: &file_e.id,
+                        visibility: &Visibility::Private,
+                        level: Level::Reasoning,
+                        created_by: ME,
+                        source_kind: "memory",
+                        label: "me.md",
+                        updated: now,
+                    },
+                    "me.md",
+                    IndexChunk {
+                        seq: 0,
+                        heading: "",
+                        text: secret_text.into(),
+                        start: 0,
+                        end: secret_text.len() as i64,
+                        terms: String::new(),
+                    },
+                )?;
+                let stale_e = MemoryEntries(w).insert(&mk_entry(
+                    "me_stale_owner",
+                    WS,
+                    "src_mem_ws1",
+                    Level::Public,
+                    &VIS_WORKSPACE,
+                    EntryStatus::Stale,
+                ))?;
+                let other_e = MemoryEntries(w).insert(&mk_entry(
+                    "me_other_ws",
+                    WS2,
+                    "src_mem_ws2",
+                    Level::Public,
+                    &VIS_WORKSPACE,
+                    EntryStatus::Active,
+                ))?;
+                Chunks(w).append(
+                    &ChunkMeta {
+                        ws: WS2,
+                        kind: "memory_entry",
+                        id: &other_e.id,
+                        visibility: &Visibility::Workspace,
+                        level: Level::Public,
+                        created_by: ME,
+                        source_kind: "memory",
+                        label: "me.md",
+                        updated: now,
+                    },
+                    "me.md",
+                    IndexChunk {
+                        seq: 0,
+                        heading: "",
+                        text: "跨工作区记忆".into(),
+                        start: 0,
+                        end: 18,
+                        terms: String::new(),
+                    },
+                )?;
+                Ok((owner.id, legacy.id, file_e.id, stale_e.id, other_e.id))
+            })
+            .expect("seed d2a memories");
+
+        // 1. Contact card tags legacy vs file-backed memories with distinct `CardMemSource`.
+        let viewer = Viewer::bare(WS, ME);
+        let cards = env
+            .store()
+            .read(|r| contact_cards(r, &viewer, std::slice::from_ref(&owner_party_id)))
+            .expect("contact_cards");
+        let card = cards.first().expect("owner card");
+        let leg = card
+            .mems
+            .iter()
+            .find(|m| m.id == legacy_id)
+            .expect("legacy mem on card");
+        assert_eq!(leg.source, CardMemSource::Memory);
+        assert_eq!(leg.anchor_id(), format!("mem:{legacy_id}"));
+        let fil = card
+            .mems
+            .iter()
+            .find(|m| m.id == file_entry_id)
+            .expect("private file me memory on owner card");
+        assert_eq!(fil.source, CardMemSource::MemoryEntry);
+        assert_eq!(fil.anchor_id(), format!("memory_entry:{file_entry_id}"));
+
+        // 2. `knowledge_of` loads both legacy and file-backed card memories with real level +
+        //    visibility so step 2 (`rule_check`) AND step 3 (`internal_public`) both see them.
+        let mut anchors = vec![format!("party:{owner_party_id}")];
+        anchors.extend(
+            card.mems
+                .iter()
+                .map(steve_modules::contacts::CardMem::anchor_id),
+        );
+        let generation = Generation {
+            anchors,
+            ..Default::default()
+        };
+        let loaded = env
+            .store()
+            .read(|r| knowledge_of(r, WS, Some(&generation)))
+            .expect("knowledge_of");
+        assert!(loaded.anchors_complete);
+        let loaded_file = loaded
+            .entries
+            .iter()
+            .find(|k| k.source_type == "memory_entry" && k.source_id == file_entry_id)
+            .expect("file memory must load into KnowledgeUse");
+        assert_eq!(loaded_file.level, Level::Reasoning);
+        assert_eq!(loaded_file.visibility, "private");
+        let ws_audience = Audience {
+            external: false,
+            description: "内部群".into(),
+            scopes: vec!["workspace".into()],
+            accounts: Vec::new(),
+            parties: Vec::new(),
+        };
+        assert!(
+            !disclosure::internal_public(&ws_audience, &loaded.entries),
+            "private file memory anchor must block internal_public skip"
+        );
+        let (spans, _) = disclosure::rule_check(
+            "其实主人私密薪酬底线是每年88万元。",
+            &ws_audience,
+            &loaded.entries,
+            &disclosure::Names::default(),
+        );
+        assert!(
+            !spans.is_empty(),
+            "step 2 rule_check must catch leaks of file-backed contact card memories"
+        );
+
+        // 3. Any unloadable memory anchor fails closed (`anchors_complete == false`):
+        //    - stale `memory_entry`
+        //    - missing `memory_entry`
+        //    - cross-workspace `memory_entry`
+        //    - missing legacy `mem:` (including legacy-buggy `mem:<file_entry_id>`)
+        //    - unknown prefix
+        for bad in [
+            format!("memory_entry:{stale_entry_id}"),
+            "memory_entry:me_does_not_exist".to_string(),
+            format!("memory_entry:{other_ws_entry_id}"),
+            format!("mem:{file_entry_id}"),
+            "mem:mm_does_not_exist".to_string(),
+            "mystery_anchor:123".to_string(),
+        ] {
+            let g_bad = Generation {
+                anchors: vec![format!("party:{owner_party_id}"), bad.clone()],
+                ..Default::default()
+            };
+            let res = env
+                .store()
+                .read(|r| knowledge_of(r, WS, Some(&g_bad)))
+                .expect("knowledge_of bad anchor");
+            assert!(
+                !res.anchors_complete,
+                "anchor {bad} must fail closed (anchors_complete = false)"
+            );
+        }
     }
 }
 

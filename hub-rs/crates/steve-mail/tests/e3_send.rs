@@ -1223,6 +1223,7 @@ impl steve_modules::outbound::OutboundCheck for Noting {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: (!cx.skip_model).then(|| "check-1".to_string()),
+            skipped: None,
         }
     }
 }
@@ -1277,6 +1278,7 @@ impl steve_modules::outbound::OutboundCheck for Seen {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: Some("check-1".into()),
+            skipped: None,
         }
     }
 }
