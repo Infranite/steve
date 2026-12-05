@@ -40,7 +40,8 @@ const bots = [
   { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
 ]
 
-function makeMocks({ owner = true } = {}) {
+function makeMocks({ owner = true, botPatches = [] } = {}) {
+  const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
   const meUser = owner
     ? { id: "usr_owner", party_id: "p_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: "owner" }
     : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: "member" }
@@ -203,6 +204,36 @@ function makeMocks({ owner = true } = {}) {
     vault_items: [],
     revision: 1,
   }
+  const accountColleague = {
+    id: "acc_colleague_fs",
+    system: { id: "feishu", name: "飞书", kind: "comm" },
+    party: { id: "pty_chenmin", name: "陈敏", type: "contact", is_me: false },
+    kind: "personal",
+    handle: "chenmin",
+    display_name: "陈敏",
+    verified: true,
+    confidence: 1,
+    source: "sync",
+    source_label: "通讯录",
+    connection: null,
+    vault_items: [],
+    revision: 1,
+  }
+  const accountOrg = {
+    id: "acc_org_gh",
+    system: { id: "github", name: "GitHub", kind: "code" },
+    party: { id: "pty_org", name: "示例科技", type: "org", is_me: false },
+    kind: "company",
+    handle: "example-tech",
+    display_name: "示例科技",
+    verified: true,
+    confidence: 1,
+    source: "connect",
+    source_label: "公司接入",
+    connection: null,
+    vault_items: [],
+    revision: 1,
+  }
 
   const vaultItem = {
     id: "vi_1",
@@ -289,8 +320,8 @@ function makeMocks({ owner = true } = {}) {
         user_timezone: { explicit: "Asia/Shanghai", effective: "Asia/Shanghai", hub: "Asia/Shanghai", source: "user" },
         workspace: { ...ws, role: owner ? "owner" : "member" },
         workspaces: [{ ...ws, role: owner ? "owner" : "member" }],
-        bots,
-        allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
+        bots: botList,
+        allBots: botList.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
         projects: [{ id: "prj_1", name: "支付后台", archived: false, color: "#3b82f6", dir: "/tmp/billing", description: "" }],
         tags: [{ id: "bug", name: "修复", cat: "kind", desc: "缺陷修复", by: "builtin", created: "" }],
         tagUses: { bug: 2 },
@@ -351,7 +382,12 @@ function makeMocks({ owner = true } = {}) {
     }
     if (p === "/api/access/oidc") return owner ? json({ source: "none", callback: `${base}/auth/callback`, issuer: "", client_id: "", has_secret: false }) : json({ error: "forbidden" }, 403)
     if (p === "/api/connections/integrations") return json(integrations)
-    if (p === "/api/accounts") return json([accountMine, accountPlain])
+    if (p === "/api/accounts") {
+      const scope = u.searchParams.get("scope")
+      if (scope === "mine") return json([accountMine, accountPlain])
+      if (scope === "company") return json([accountColleague, accountOrg])
+      return json([accountMine, accountPlain, accountColleague, accountOrg])
+    }
     if (p === "/api/accounts/acc_self_fs") return json(accountMine)
     if (p === "/api/connections/con_self_fs") return json({ ...personalConn, auth: "oauth" })
     if (p === "/api/match-rules") return json([{ id: "r_1", kind: "email_prefix", enabled: true, config: { same_org_only: true, exclude: ["admin", "noreply"], min_len: 4 } }])
@@ -383,7 +419,7 @@ function makeMocks({ owner = true } = {}) {
         agents: [{ harness: "claude-code", name: "Claude Code", models: [], value: null, default: "claude-opus-5-5" }],
       })
     }
-    if (p.startsWith("/api/runtimes/") && p.endsWith("/models")) {
+    if (p === "/api/system/models" || (p.startsWith("/api/runtimes/") && p.endsWith("/models"))) {
       return json({ harness: "claude-code", name: "Claude Code", source: "mock", default: "claude-opus-5-5", families: ["main"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].map((id) => ({ id, label: id, family: "main", via: null, note: null, efforts: [] })) })
     }
     if (p === "/api/stats/prices") {
@@ -419,6 +455,21 @@ function makeMocks({ owner = true } = {}) {
     if (p === "/api/todos") return json({ todos: [] })
     if (p === "/api/calendar/events") return json({ events: [] })
     if (p.startsWith("/api/stats/summary")) return json({ agents: { turns: 0, tools: 0 }, throughput: { done: 0, wip: 0 }, quality: { first_pass: 0, first_pass_n: 0 }, time: { lead: { avg: null, p50: null } }, per_item: { est_avg: null }, spend: { est: 0 }, usage: { hit_rate: 0, total: 0 } })
+    if (p.startsWith("/api/bots/") && m === "PATCH") {
+      const id = p.split("/").at(-1)
+      const body = req.postDataJSON() ?? {}
+      botPatches.push({ id, body })
+      const touchesMainModel = ["harness", "model", "reasoning_effort", "fallback_surfaces"].some((k) => k in body)
+      if (id === "steve" && !owner && touchesMainModel) {
+        return json({ error: "Only the instance admin can change the main Bot's model settings" }, 403)
+      }
+      const idx = botList.findIndex((b) => b.id === id)
+      if (idx >= 0) {
+        botList[idx] = { ...botList[idx], ...body, revision: botList[idx].revision + 1 }
+        return json(botList[idx])
+      }
+      return json({ ok: true })
+    }
     if (m === "GET") return json({})
     return json({ ok: true })
   }
@@ -429,17 +480,18 @@ async function openPage({ owner = true, width = 1512, height = 900, scheme = "li
   const page = await ctx.newPage()
   page.setDefaultTimeout(10_000)
   const errors = []
+  const botPatches = []
   page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
-  await page.route("**/*", makeMocks({ owner }))
+  await page.route("**/*", makeMocks({ owner, botPatches }))
   await page.goto(base + hash)
-  return { ctx, page, errors }
+  return { ctx, page, errors, botPatches }
 }
 
 try {
   // 1. Admin desktop: sidebar swap, 3 groups + About = 21 items, collapsed rail restore, Esc blocking, G S chord, ALL 21 pages
   {
-    const { ctx, page, errors } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
+    const { ctx, page, errors, botPatches } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
     try {
       // Collapse main sidebar first (writes sidebar_state=false cookie)
       await page.locator("[data-sidebar-toggle]").click()
@@ -570,6 +622,24 @@ try {
       assert.equal(await page.locator('[data-connection-row="con_self_fs"]').count(), 0, "personal connection excluded from 连接与账号")
       await page.locator('[data-gh-repos-embed] [data-gh-repo="example-org/billing-api"]').waitFor()
       await page.locator("[data-accounts-embed] [data-accounts-view-all]").waitFor()
+      // MF-2: non-self contact and org parties use person/org avatars, never system CpuIcon
+      assert.equal(
+        await page.locator('[data-accounts-person="p_owner"] [data-actor-avatar]').getAttribute("data-actor-kind"),
+        "person",
+        "MF-2: self account row renders person avatar",
+      )
+      assert.equal(
+        await page.locator('[data-accounts-person="pty_chenmin"] [data-actor-avatar]').getAttribute("data-actor-kind"),
+        "person",
+        "MF-2: non-self colleague pty_* renders person avatar, not system CPU",
+      )
+      assert.equal(await page.locator('[data-accounts-person="pty_chenmin"] svg.lucide-cpu').count(), 0, "MF-2: colleague has no CpuIcon")
+      assert.equal(
+        await page.locator('[data-accounts-person="pty_org"] [data-actor-avatar]').getAttribute("data-actor-kind"),
+        "org",
+        "MF-2: non-self org pty_* renders org avatar, not system CPU",
+      )
+      assert.equal(await page.locator('[data-accounts-person="pty_org"] svg.lucide-cpu').count(), 0, "MF-2: org has no CpuIcon")
       // Nested accounts & GitHub views stay inside Settings frame
       await page.locator("[data-accounts-view-all]").click()
       await page.waitForFunction(() => location.hash === "#/settings/connections/accounts")
@@ -640,6 +710,20 @@ try {
       await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
       await page.locator("[data-steve-model-readonly]").waitFor()
       assert.equal(await page.locator('[data-select="bot-harness"]').count(), 0, "Steve model tab has no duplicate harness editor")
+      // MF-1: Hub admin can view & add fallback execution surfaces on main Bot without sending primary model fields
+      assert.equal(await page.locator("[data-bot-fallbacks]").count(), 1, "MF-1: main Bot keeps FallbackSurfacesEditor")
+      await page.locator("[data-bot-fallback-add]").click()
+      await page.locator('[data-bot-fallback-row="0"]').waitFor()
+      await page.locator("[data-save-bot]").click()
+      await page.waitForFunction(() => !document.querySelector("[data-save-bot]"))
+      const adminPatch = botPatches.findLast((x) => x.id === "steve")?.body
+      assert.ok(adminPatch, "admin PATCH /api/bots/steve sent")
+      assert.equal(adminPatch.fallback_surfaces?.length, 1, "admin saves added fallback surface")
+      for (const k of ["harness", "model", "reasoning_effort"]) {
+        assert.equal(k in adminPatch, false, `admin Steve save omits primary model field ${k}`)
+      }
+      await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+      await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
       await page.locator("[data-steve-model-link]").click()
       await page.waitForFunction(() => location.hash === "#/settings/models")
 
@@ -651,7 +735,7 @@ try {
 
   // 2. Non-admin desktop: 16 categories (no `hub` group, no `audit`), visiting admin-only route renders clear forbidden notice
   {
-    const { ctx, page, errors } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
+    const { ctx, page, errors, botPatches } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
     try {
       await page.locator("[data-settings-sidebar]").waitFor()
       const ids = await page.locator("[data-settings-sidebar] [data-settings-cat]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-cat")))
@@ -659,10 +743,26 @@ try {
       for (const hidden of ["audit", "devices", "health", "plugins", "storage"]) {
         assert.equal(ids.includes(hidden), false, `non-admin must not see ${hidden}`)
       }
+      await page.locator('[data-settings-pane="general"]').waitFor()
+      assert.equal((await page.locator('[data-settings-frame="general"] header, [data-settings-pane="general"]').first().innerText()).includes("首次引导"), false, "non-admin general copy omits 首次引导")
       await page.goto(base + "/#/settings/devices")
       await page.locator('[data-settings-fallback="forbidden"]').waitFor()
       await page.goto(base + "/#/settings/audit")
       await page.locator('[data-settings-fallback="forbidden"]').waitFor()
+      // MF-1: non-admin sees main Bot fallback surfaces read-only and saveAll omits all 4 model fields (no 403)
+      await page.goto(base + "/#/bots/steve")
+      await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+      await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+      await page.locator("[data-bot-fallbacks]").waitFor()
+      await page.locator("[data-main-model-owner-only]").waitFor()
+      assert.equal(await page.locator("[data-bot-fallback-add]").count(), 0, "non-admin cannot add main Bot fallback surfaces")
+      await page.locator("[data-save-bot]").click()
+      await page.waitForFunction(() => !document.querySelector("[data-save-bot]"))
+      const memberPatch = botPatches.findLast((x) => x.id === "steve")?.body
+      assert.ok(memberPatch, "member PATCH /api/bots/steve sent")
+      for (const k of ["harness", "model", "reasoning_effort", "fallback_surfaces"]) {
+        assert.equal(k in memberPatch, false, `non-admin Steve save must omit ${k} to avoid 403`)
+      }
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()

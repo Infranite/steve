@@ -593,7 +593,7 @@ export default {
     signIn: "登录方式",
     signInSub: "客户端怎样登录这个 Hub",
     tokens: "用户名 + 访问令牌",
-    tokensSub: "始终可用；令牌在「客户端」里管理",
+    tokensSub: "始终可用；令牌在「我的设备」里管理",
     manage: "管理",
     oidc: "单点登录（OIDC）",
     oidcNone: "没有配置",

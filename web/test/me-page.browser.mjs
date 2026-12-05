@@ -42,7 +42,7 @@ try {
  await page.locator('[data-me-facts]').waitFor()
  await page.locator('[data-platform-account="mail1"]').waitFor()
  assert.equal(await page.getByText('morgan@example.test',{exact:true}).count(),1,'matching account and fact share one address row')
- assert.equal(await page.locator('[data-attr="邮箱"] [data-platform-account="mail1"]').getAttribute('href'),'#/accounts/mail1')
+ assert.equal(await page.locator('[data-attr="邮箱"] [data-platform-account="mail1"]').getAttribute('href'),'#/settings/connections/accounts/mail1')
  assert.match(await page.locator('[data-platform-account="mail2"]').innerText(),/work@example\.test/,'a different account address remains visible')
  // P0-3: three Feishu accounts merge into one readable identity row without leaking raw IDs or 其他聊天工具
  assert.equal(await page.locator('[data-platform-identity="feishu"]').count(),1,'three Feishu accounts merge into one row')

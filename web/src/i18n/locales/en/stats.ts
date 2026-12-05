@@ -463,7 +463,7 @@ export default {
     resetButton: "Restore defaults",
     tzSection: "Time zone for splitting days",
     tz: "Time zone",
-    tzSub: "Days are split in the workspace owner's time zone; changing it in Me automatically rebuilds stats.",
+    tzSub: "Days are split in the workspace owner's time zone; changing it in Profile automatically rebuilds stats.",
     tzSubMember: "Days are split in the workspace owner's time zone; only changes by the workspace owner take effect.",
     tzFollowsOwner: "Follows workspace owner ({{tz}})",
     rebuild: "Rebuild stats",

@@ -70,7 +70,7 @@ export function RecoveryCode({ code, onDone, title }: { code: string; onDone: ()
     </div>
   )
 }
-function EnableVault({ onDone }: { onDone: () => void }) {
+export function EnableVault({ onDone }: { onDone: () => void }) {
   const t = useT()
   const [code, setCode] = useState<string | null>(null), [busy, act] = useBusy()
   if (code) return <RecoveryCode code={code} onDone={() => { setCode(null); onDone() }} />
@@ -124,7 +124,7 @@ function VaultView() {
         <Section label={t("vault:home.rules")}><Panel>
           <Row title={t("vault:home.ruleBotTitle")} sub={t("vault:home.ruleBotSub")} />
           <Row title={t("vault:home.ruleHighTitle")} sub={t("vault:home.ruleHighSub")} />
-          <Row title={t("vault:home.ruleViewTitle")} sub={status.passkeys ? t("vault:home.ruleViewSub") : t("vault:home.ruleViewSubNoPasskey")} onClick={() => go("#/settings/vault")}><Chevron /></Row>
+          <Row title={t("vault:home.ruleViewTitle")} sub={status.passkeys ? t("vault:home.ruleViewSub") : t("vault:home.ruleViewSubNoPasskey")} onClick={() => go("#/settings/mydevices")}><Chevron /></Row>
           <Row icon={<Tile I={LinkIcon} />} title={<span className="text-muted-foreground">{t("vault:home.externalTitle")}</span>} sub={t("vault:home.externalSub")}><Pill>{t("vault:home.reserved")}</Pill></Row>
         </Panel></Section>
       </div>

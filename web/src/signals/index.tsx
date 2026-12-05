@@ -122,7 +122,7 @@ export function SignalsView({ embedded = false }: { embedded?: boolean } = {}) {
         {embedded && modeSeg}
       </div>}
       {bare ? <ConnectPrompt icon={<RadioIcon />} title={t("misc:signals.empty.connectTitle")} sub={t("misc:signals.empty.connectSub")} data-sig-connect
-          action={<><Button size="sm" onClick={() => go("#/accounts")}>{t("misc:signals.empty.connect")}</Button><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/auto/rules")}>{t("misc:signals.empty.toAuto")}</Button></>} />
+          action={<><Button size="sm" onClick={() => go("#/settings/connections/accounts")}>{t("misc:signals.empty.connect")}</Button><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/auto/rules")}>{t("misc:signals.empty.toAuto")}</Button></>} />
         : L.data && !hasAny && <Empty title={query ? t("misc:signals.empty.noMatch") : range === "today" ? t("misc:signals.empty.today") : t("misc:signals.empty.week")}
           sub={query ? undefined : range === "today" ? t("misc:signals.empty.todaySub") : undefined}
           action={!query && range === "today" ? <Button variant="outline" onClick={() => { range = "7d"; r() }} data-sig-week>{t("misc:signals.empty.seeWeek")}</Button> : undefined} />}

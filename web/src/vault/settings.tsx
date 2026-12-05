@@ -22,7 +22,7 @@ import { keyStoreState, vaultApi, type RVaultStatus } from "@/api/vault"
 import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { RegisterPasskey } from "@/vault/reveal"
-import { RecoveryCode } from "@/vault/index"
+import { EnableVault, RecoveryCode } from "@/vault/index"
 import { lazy } from "@/api/accounts"
 import { t as tr, useT } from "@/i18n"
 
@@ -258,20 +258,11 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
 }
 
 export function VaultSettingsPane() {
-  const t = useT()
   const L = useHubQuery(["vault", "settings"], () => vaultApi.status(), { events: ["vault"] })
   if (L.loading) return <Loading />
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
   if (!L.data.initialized) {
-    return (
-      <Panel>
-        <Row title={t("vault:settings.notEnabled")} sub={t("vault:settings.notEnabledSub")} onClick={() => go("#/settings/vault")} controls>
-          <Button size="sm" variant="outline" onClick={() => go("#/settings/vault")}>
-            {t("vault:settings.goEnable")}
-          </Button>
-        </Row>
-      </Panel>
-    )
+    return <EnableVault onDone={() => void L.reload()} />
   }
   return <VaultMasterKeySections status={L.data} onReload={() => void L.reload()} />
 }

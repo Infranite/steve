@@ -11,8 +11,9 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { go, Page, Row, Meta, Empty, StatusDot, Panel, Section, Note, Blank, Notice, Pill, Tile, Chevron, Loading as Spin } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { ActorAvatar } from "@/components/actor-avatar"
+import { partyActor, resolveActor, type Actor } from "@/actor"
 import { Select } from "@/view-shared"
-import { tm, toast } from "@/store"
+import { st, tm, toast } from "@/store"
 import { accountsApi, capLabel, kindLabel, KIND_LABEL, CONN_STATUS, connStatusOf, type RAccount, type RAdapter, type RConnection, type RMatchRule, type RUsage } from "@/api/accounts"
 import { useBusy, report } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -37,6 +38,16 @@ const Failed = ({ title, err, back, embedded }: { title: string; err: string; ba
 
 const ACCOUNTS_PREVIEW_LIMIT = 5
 
+function accountPartyActor(p: { id: string; name: string; type: string; isMe: boolean }): Actor {
+  if (p.isMe) {
+    return resolveActor("me", { me: st.me, members: st.members, bots: st.bots, fallbackName: p.name })
+  }
+  const resolved = resolveActor(p.id, { me: st.me, members: st.members, bots: st.bots, fallbackName: p.name })
+  if (resolved.kind !== "system") return resolved
+  const type = p.type === "org" || p.type === "team" ? p.type : "contact"
+  return partyActor({ id: p.id, name: p.name, type, isMe: false })
+}
+
 /** Accounts overview + recognition rules embedded at the bottom of 设置 · 工作空间 · 连接与账号 (settings-conn-1512-full.png). */
 export function AccountsSummarySection() {
   const t = useT()
@@ -51,7 +62,15 @@ export function AccountsSummarySection() {
     return { mine, company, rules, systems, adapters }
   }, { events: ["account", "connection"] })
   const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
-  if (!L.data || !Array.isArray(L.data.mine) || !Array.isArray(L.data.company)) return null
+  if (L.loading && !L.data) return null
+  if (L.error || !L.data || !Array.isArray(L.data.mine) || !Array.isArray(L.data.company)) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role="status" data-accounts-embed-error>
+        <span>{L.error?.message || t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void L.reload()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
   const { mine, company, rules, systems, adapters } = L.data
   const seen = new Set<string>()
   const combined: RAccount[] = []
@@ -60,9 +79,9 @@ export function AccountsSummarySection() {
     seen.add(a.id)
     combined.push(a)
   }
-  const byParty = new Map<string, { id: string; name: string; isMe: boolean; accounts: RAccount[] }>()
+  const byParty = new Map<string, { id: string; name: string; type: string; isMe: boolean; accounts: RAccount[] }>()
   for (const a of combined) {
-    const entry = byParty.get(a.party.id) ?? { id: a.party.id, name: a.party.name, isMe: a.party.is_me, accounts: [] }
+    const entry = byParty.get(a.party.id) ?? { id: a.party.id, name: a.party.name, type: a.party.type, isMe: a.party.is_me, accounts: [] }
     entry.accounts.push(a)
     byParty.set(a.party.id, entry)
   }
@@ -97,7 +116,7 @@ export function AccountsSummarySection() {
               return (
                 <Row
                   key={p.id}
-                  icon={<ActorAvatar actorId={p.isMe ? "me" : p.id} name={p.name} size={32} tooltip={false} />}
+                  icon={<ActorAvatar actor={accountPartyActor(p)} size={32} tooltip={false} />}
                   title={
                     <span className="inline-flex items-center gap-1.5">
                       <span>{p.name}</span>
@@ -145,7 +164,7 @@ export function AcctRow({ a, showOwner }: { a: RAccount; showOwner?: boolean }) 
     ? (matchesRawHandle(a.party.name, rawHandles) ? t("api:person.unknown") : a.party.name)
     : null
   return (
-    <Row icon={<Tile I={iconOf(a)} />} onClick={() => go("#/accounts/" + a.id)} data-acct-row={a.id}
+    <Row icon={<Tile I={iconOf(a)} />} onClick={() => go("#/settings/connections/accounts/" + a.id)} data-acct-row={a.id}
       title={<span className="inline-flex flex-wrap items-center gap-1.5">{titleText}<span className="type-footnote text-muted-foreground">{a.system.name} · {kindLabel(a.kind)}</span>{!a.verified && <Pill tone="attention">{t("accounts:row.unverified")}</Pill>}</span>}
       sub={<Meta inline>{subtitleHandle && <span className="font-mono">{subtitleHandle}</span>}{ownerName && <span>{ownerName}</span>}
         {c ? <span>{c.caps.length ? t("accounts:row.connectedCaps", { caps: c.caps.map(capLabel).join(t("accounts:listSep")) }) : t("accounts:row.connected")}</span> : <span>{t("accounts:row.source", { source: a.source_label || a.source })}</span>}

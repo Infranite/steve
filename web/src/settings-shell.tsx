@@ -38,6 +38,7 @@ import {
 import { cn } from "cn"
 import { useT } from "@/i18n"
 import { st, useShellSelector } from "@/store"
+import { isEditableKeyboardTarget, keyboardTargetElement } from "@/lib/keyboard"
 import { getSheet, go, textOf, useScrollMore } from "@/ui"
 import {
   SETTINGS_BODY_GROUPS,
@@ -94,7 +95,9 @@ type T = ReturnType<typeof useT>
 export function settingsCategoryCopy(t: T, id: SettingsCatId): { label: string; sub: string; subPhone?: string } {
   switch (id) {
     case "profile": return { label: t("manage:settings.catProfile"), sub: t("manage:settings.catProfileSub") }
-    case "general": return { label: t("manage:settings.catGeneral"), sub: t("manage:settings.catGeneralSub"), subPhone: t("manage:settings.catGeneralSubPhone") }
+    case "general": return st.owner
+      ? { label: t("manage:settings.catGeneral"), sub: t("manage:settings.catGeneralSub"), subPhone: t("manage:settings.catGeneralSubPhone") }
+      : { label: t("manage:settings.catGeneral"), sub: t("manage:settings.catGeneralSubMember"), subPhone: t("manage:settings.catGeneralSubMemberPhone") }
     case "notify": return { label: t("manage:settings.catNotify"), sub: t("manage:settings.catNotifySub") }
     case "look": return { label: t("manage:settings.catLook"), sub: t("manage:settings.catLookSub") }
     case "myconn": return { label: t("manage:settings.catMyConn"), sub: t("manage:settings.catMyConnSub") }
@@ -137,9 +140,6 @@ export function leaveSettings() {
   go(getLastNonSettingsHash())
 }
 
-const EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"]'
-
 const OPEN_OVERLAY_SELECTOR = [
   '[role="dialog"]',
   '[role="alertdialog"]',
@@ -151,27 +151,18 @@ const OPEN_OVERLAY_SELECTOR = [
   '[data-slot="dropdown-menu-content"]',
   '[data-slot="popover-content"]',
   '[data-state="open"][data-slot]',
+  '[data-open][data-slot]',
   "[data-danger-open]",
   "[data-hub-editor]",
   "[data-fact-input]",
 ].join(", ")
 
-function targetElement(target: EventTarget | null): Element | null {
-  if (!target || typeof Element === "undefined") return null
-  if (target instanceof Element) return target
-  if (target instanceof Node) return target.parentElement
-  return null
-}
-
 /** True when pressing Escape should be consumed by an input/popover/dialog rather than leaving Settings. */
 export function isEscapeBlockedInSettings(target: EventTarget | null): boolean {
   if (getSheet()) return true
-  const el = targetElement(target)
-  if (el) {
-    if (el instanceof HTMLElement && el.isContentEditable) return true
-    if (el.closest(EDITABLE_SELECTOR)) return true
-    if (el.closest(OPEN_OVERLAY_SELECTOR)) return true
-  }
+  if (isEditableKeyboardTarget(target)) return true
+  const el = keyboardTargetElement(target)
+  if (el?.closest(OPEN_OVERLAY_SELECTOR)) return true
   if (typeof document !== "undefined" && document.querySelector(OPEN_OVERLAY_SELECTOR)) {
     return true
   }

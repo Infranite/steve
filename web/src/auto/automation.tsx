@@ -142,7 +142,7 @@ function Attention({ tab, flows, schedules, signals, sources }: { tab: Tab; flow
 function Guide({ accounts, onFlow, onSchedule }: { accounts: number; onFlow: () => void; onSchedule: () => void }) {
   const t = useT()
   const steps = [
-    { id: "accounts", done: accounts > 0, title: t("auto:guide.accounts"), sub: accounts ? t("auto:guide.accountsDone", { count: accounts }) : t("auto:guide.accountsSub"), act: accounts ? t("auto:guide.view") : t("auto:guide.connect"), on: () => go("#/accounts") },
+    { id: "accounts", done: accounts > 0, title: t("auto:guide.accounts"), sub: accounts ? t("auto:guide.accountsDone", { count: accounts }) : t("auto:guide.accountsSub"), act: accounts ? t("auto:guide.view") : t("auto:guide.connect"), on: () => go("#/settings/connections/accounts") },
     { id: "flow", done: false, title: t("auto:guide.flow"), sub: t("auto:guide.flowSub"), act: t("auto:guide.create"), on: onFlow },
     { id: "schedule", done: false, title: t("auto:guide.schedule"), sub: t("auto:guide.scheduleSub"), act: t("auto:guide.create"), on: onSchedule },
   ]
@@ -216,7 +216,7 @@ function SourceList({ L }: { L: HubQuery<Source[]> }) {
   /* connected ones first: a source without an account has nothing to show yet */
   const xs = realSources(L.data).sort((a, b) => Number(b.connections.length > 0) - Number(a.connections.length > 0))
   return (
-    <Section note={<Trans t={t} i18nKey="auto:sources.footer" components={{ accounts: <a href="#/accounts" className="steve-link" />, channels: <a href="#/channels" className="steve-link" /> }} />}>
+    <Section note={<Trans t={t} i18nKey="auto:sources.footer" components={{ accounts: <a href="#/settings/connections/accounts" className="steve-link" />, channels: <a href="#/channels" className="steve-link" /> }} />}>
       {xs.length ? <Panel>{xs.map((s) => {
         const bad = s.connections.filter((c) => c.status !== "ok").length, n24 = s.types.filter((x) => x.on).reduce((n, x) => n + x.n24, 0)
         const on = s.connections.length > 0

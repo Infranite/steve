@@ -612,7 +612,7 @@ export default {
     signIn: "Signing in",
     signInSub: "How clients sign in to this Hub",
     tokens: "User name + access token",
-    tokensSub: "Always available; tokens are under Clients",
+    tokensSub: "Always available; tokens are under My devices",
     manage: "Manage",
     oidc: "Single sign-on (OIDC)",
     oidcNone: "Not set up",

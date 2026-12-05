@@ -298,7 +298,15 @@ export let botTab: "概览" | "设置" | "对外身份" | "能力" | "系统提�
 /** open a bot's 设置 tab */
 export function editBot(k: string) { botTab = "设置"; lastBot = k; go("#/bots/" + k) }
 const BOT_TABS = [["概览", "tabOverview"], ["设置", "tabSettings"], ["能力", "tabCaps"], ["系统提示词", "tabPrompt"], ["记忆", "tabMemory"], ["对外身份", "tabPersona"], ["定时与流程", "tabSchedule"]] as const
-function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]; onChange: (next: ExecutionSurface[]) => void }) {
+function FallbackSurfacesEditor({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: ExecutionSurface[]
+  onChange: (next: ExecutionSurface[]) => void
+  disabled?: boolean
+}) {
   const t = useT()
   const runtimes = useRuntimes()
   const updateAt = (idx: number, patch: Partial<ExecutionSurface>) =>
@@ -311,7 +319,7 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
     onChange(next)
   }
   const add = () => {
-    if (value.length >= 8) return
+    if (disabled || value.length >= 8) return
     const pick = runtimes.find((r) => r.ok)?.id ?? runtimes[0]?.id ?? defaultHarness()
     if (!pick) return
     onChange([...value, { harness: pick, model: null, reasoning_effort: "default" }])
@@ -319,9 +327,23 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
   return (
     <F label={t("manage:form.fallbackSurfaces")} hint={t("manage:form.fallbackSurfacesHint")}>
       <div className="flex flex-col gap-2" data-bot-fallbacks>
+        {disabled && <p className="type-footnote text-muted-foreground" data-main-model-owner-only>{t("manage:form.mainModelOwnerOnly")}</p>}
         {value.length === 0 && <div className="type-footnote text-muted-foreground">{t("manage:form.fallbackSurfacesEmpty")}</div>}
         {value.map((s, idx) => {
           const eff = normalizeEffort(s.reasoning_effort)
+          if (disabled) {
+            const summary = [
+              runtimeName(s.harness),
+              s.model || t("pages:models.setup.adapterDefault"),
+              eff !== "default" ? effortShortLabel(t, eff) : null,
+            ].filter(Boolean).join(" · ")
+            return (
+              <div key={idx} className="flex items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 type-callout text-muted-foreground" data-bot-fallback-row={idx}>
+                <span className="type-footnote font-medium">#{idx + 1}</span>
+                <span className="min-w-0 flex-1 truncate">{summary}</span>
+              </div>
+            )
+          }
           return (
             <div key={idx} className="flex flex-col gap-2 rounded-lg border border-border/70 p-3" data-bot-fallback-row={idx}>
               <div className="flex items-center justify-between gap-2">
@@ -340,7 +362,7 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
             </div>
           )
         })}
-        {value.length < 8 && (
+        {!disabled && value.length < 8 && (
           <div><Button type="button" size="sm" variant="outline" onClick={add} data-bot-fallback-add><PlusIcon className="size-3.5" />{t("manage:form.fallbackSurfacesAdd")}</Button></div>
         )}
       </div>
@@ -367,10 +389,13 @@ export function BotView({ k }: { k: string }) {
   const set = (p: any) => setForm({ ...fm, reasoningEffort: effort, ...p })
   const tabs = BOT_TABS.map(([v, l]) => [v, t(`manage:detail.${l}`)] as const)
   const displayName = formatBotName(b.n, b.main)
+  const modelReadOnly = !!b.main && !st.owner
   const saveAll = async () => {
+    const nextFallbacks = fm.fallbackSurfaces ?? []
+    const fallbacksChanged = JSON.stringify(nextFallbacks) !== JSON.stringify(b.fallbackSurfaces ?? [])
     const modelPatch = b.main
-      ? { harness: b.harness, model: b.model ?? null, reasoningEffort: normalizeEffort(b.reasoningEffort), fallbackSurfaces: b.fallbackSurfaces ?? [] }
-      : { harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: fm.fallbackSurfaces ?? [] }
+      ? (!modelReadOnly && fallbacksChanged ? { fallbackSurfaces: nextFallbacks } : {})
+      : { harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: nextFallbacks }
     await saveBot(k, { n: fm.n.trim() || b.n, role: fm.role, specialties, pers: fm.pers, pro: PRO.indexOf(fm.pro), rule: fm.rule, acc: fm.acc, ...modelPatch, color: fm.color, round: fm.round, accessory: fm.accessory ?? null, project: fm.project === "none" ? null : fm.project, permMode: fm.permMode })
     if (!b.main && JSON.stringify([...fm.ws].sort()) !== JSON.stringify([...b.workspaces].sort())) setBotWorkspaces(k, fm.ws)
     setForm(null); botTab = "概览"; r()
@@ -443,6 +468,7 @@ export function BotView({ k }: { k: string }) {
                     <Chevron />
                   </Row>
                 </Panel>
+                <div className="mt-4"><Card className="p-5"><FallbackSurfacesEditor disabled={modelReadOnly} value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} /></Card></div>
                 <div className="mt-4"><Card className="p-5"><SteveJudges harness={b.harness} model={b.model ?? ""} /></Card></div>
               </Section>
             ) : (

@@ -423,7 +423,7 @@ function UpgradeWaiting({ drain, active = true }: { drain: NonNullable<UpdateOpe
       {drain.acp > 0 && <li>{t("pages:upgrade.drain.adapters", { count: drain.acp })}</li>}
       {!drain.blockers?.length && !drain.node && !running && !drain.acp && !drain.source_release_busy && <li>{t("pages:upgrade.drain.confirming")}</li>}
     </ul>}
-    {drain.node > 0 && <a href="#/devices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
+    {drain.node > 0 && <a href="#/settings/mydevices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
     <p className="text-muted-foreground">{t(active ? "pages:upgrade.drain.note" : "pages:upgrade.drain.timedOutNote")}</p>
   </div>
 }

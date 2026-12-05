@@ -443,7 +443,7 @@ export default {
     resetButton: "恢复默认",
     tzSection: "按哪个时区切天",
     tz: "时区",
-    tzSub: "按工作空间所有者的时区切天，在「我」修改后会自动按新时区重建统计。",
+    tzSub: "按工作空间主人的时区切天，在「个人资料」修改后会自动按新时区重建统计。",
     tzSubMember: "按工作空间所有者的时区切天，仅工作空间所有者修改时区后生效。",
     tzFollowsOwner: "跟随工作空间所有者（{{tz}}）",
     rebuild: "重建统计",

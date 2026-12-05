@@ -28,24 +28,24 @@ export function healthAlertHref(prompt: HealthAlertPrompt): { href: string; labe
     case "channel_inbound_silent":
     case "channel_disconnected":
     case "channel_outbound_failures":
-      return { href: "#/integrations", labelKey: "views:decision.healthAlert.goConnections" }
+      return { href: "#/settings/connections", labelKey: "views:decision.healthAlert.goConnections" }
     case "disk_low":
       return d.local
-        ? { href: "#/settings/data", labelKey: "views:decision.healthAlert.goDisk" }
+        ? { href: "#/settings/storage", labelKey: "views:decision.healthAlert.goDisk" }
         : {
-            href: `#/devices/nodes/${encodeURIComponent(d.node_id)}`,
+            href: `#/settings/mydevices/nodes/${encodeURIComponent(d.node_id)}`,
             labelKey: "views:decision.healthAlert.goDevice",
           }
     case "node_outdated":
       return {
         href: d.local
-          ? "#/devices/nodes/local/version"
-          : `#/devices/nodes/${encodeURIComponent(d.node_id)}`,
+          ? "#/settings/mydevices/nodes/local/version"
+          : `#/settings/mydevices/nodes/${encodeURIComponent(d.node_id)}`,
         labelKey: "views:decision.healthAlert.goDeviceUpgrade",
       }
     case "node_offline":
       return {
-        href: `#/devices/nodes/${encodeURIComponent(d.node_id)}`,
+        href: `#/settings/mydevices/nodes/${encodeURIComponent(d.node_id)}`,
         labelKey: "views:decision.healthAlert.goDevice",
       }
     case "orphan_resources":

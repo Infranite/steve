@@ -551,7 +551,7 @@ function DetailBody({
                   hint={t(enabledCaps.includes("msg.send_as_user") ? "accounts:writePolicy.hubOnNote" : "accounts:writePolicy.hubOffNote")}
                   data-hub-write-policy={enabledCaps.includes("msg.send_as_user") ? "on" : "off"}
                 >
-                  <a href={"#/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">
+                  <a href={"#/settings/connections/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">
                     {t("accounts:writePolicy.manage")}<ChevronRightIcon className="size-4 text-tertiary" />
                   </a>
                 </IntegrationRow>

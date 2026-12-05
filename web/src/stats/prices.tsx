@@ -86,8 +86,12 @@ export function StatsSettingsPane({ embedded = false }: { embedded?: boolean }) 
   useEffect(() => { if (valid && d.data) setRows(d.data.prices.map(toDraft)) }, [valid, d.data])
   if (d.loading || (valid && !rows)) return <div className="flex justify-center py-8"><Spinner className="size-5 text-muted-foreground" /></div>
   if (d.error || !valid || !d.data) {
-    if (embedded && !d.error) return null
-    return <div className="type-callout text-muted-foreground" role={embedded ? "status" : "alert"}>{d.error?.message ?? ""}</div>
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role={embedded ? "status" : "alert"} data-stats-prices-error>
+        <span>{d.error?.message || t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void reload()}>{t("common:action.retry")}</Button>
+      </div>
+    )
   }
   const v = d.data, list = rows!, cols = COLS()
   const set = (i: number, k: keyof Draft, val: string) => { setBad(null); setErr(""); setRows(list.map((r, n) => (n === i ? { ...r, [k]: val } : r))) }

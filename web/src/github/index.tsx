@@ -94,9 +94,24 @@ export function GitHubReposSection() {
   const t = useT()
   const [ov, load] = useOverview()
   const [adding, setAdding] = useState<{ project?: string; connection?: string; gh_id?: number } | null>(null)
-  if (ov.s !== "ok") return null
+  if (ov.s === "loading") return null
+  if (ov.s === "error") {
+    return (
+      <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role="status" data-gh-repos-embed-error>
+        <span>{ov.msg || t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void load()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
   const v = ov.v
-  if (!v || !Array.isArray(v.repos) || !Array.isArray(v.suggestions) || !Array.isArray(v.connections)) return null
+  if (!v || !Array.isArray(v.repos) || !Array.isArray(v.suggestions) || !Array.isArray(v.connections)) {
+    return (
+      <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role="status" data-gh-repos-embed-error>
+        <span>{t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void load()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
   const hasAny = v.repos.length > 0 || v.suggestions.length > 0 || v.connections.length > 0 || (v.apps?.length ?? 0) > 0
   if (!hasAny) return null
   return (
