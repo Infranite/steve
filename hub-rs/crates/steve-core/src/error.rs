@@ -8,6 +8,7 @@ pub enum HandoffError {
     ReadonlySession,
     SessionNotBoundToItem,
     AutoBotSwitchForbidden,
+    MainBotDefaultOwnerOnly,
 }
 
 impl HandoffError {
@@ -17,6 +18,7 @@ impl HandoffError {
             Self::ReadonlySession => "handoff.readonly_session",
             Self::SessionNotBoundToItem => "handoff.session_not_bound_to_item",
             Self::AutoBotSwitchForbidden => "handoff.auto_bot_switch_forbidden",
+            Self::MainBotDefaultOwnerOnly => "handoff.main_bot_default_owner_only",
         }
     }
 
@@ -24,6 +26,7 @@ impl HandoffError {
         match self {
             Self::NoEligibleSession | Self::ReadonlySession | Self::SessionNotBoundToItem => 409,
             Self::AutoBotSwitchForbidden => 400,
+            Self::MainBotDefaultOwnerOnly => 403,
         }
     }
 }

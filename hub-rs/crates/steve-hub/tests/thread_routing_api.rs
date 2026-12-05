@@ -915,7 +915,9 @@ async fn research_runs_get_read_only_mcp() {
     };
     let token = "research-token-1";
     let (run_id, run_lease, run_gen) = seed_task("steve", t[0]["id"].as_str().unwrap(), token);
-    // a run answering a message that is not the owner's own (unknown here) gets no sessions
+    // a run answering a message in another active internal channel space gets no workspace sessions
+    steve_store::testkit::hub::authority::seed_thread_channel(&store, "elsewhere", "msg_elsewhere")
+        .unwrap();
     let _other = seed_task("chan:elsewhere", "msg_elsewhere", "research-token-2");
     let rpc = |body: Value, tok: &'static str| {
         let http = e.http.clone();
@@ -1208,7 +1210,7 @@ async fn research_runs_get_read_only_mcp() {
     assert_eq!(v["result"]["isError"], true, "{v}");
     // the item came from a group chat; a run answering in that chat sees it, title, status and goal only
     steve_store::testkit::hub::authority::seed_thread_group(&store, &item).unwrap();
-    let _grp = seed_task("chan:grp", "msg_grp_2", "research-token-3");
+    let _grp = seed_task("chan:spc_t", "msg_grp_2", "research-token-3");
     let (_, v) = rpc(json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "steve_items_search", "arguments": {"query": "改"}}}), "research-token-3").await;
     assert!(
         text(&v).contains(&item) && !text(&v).contains("现在："),
@@ -1248,6 +1250,32 @@ async fn research_runs_get_read_only_mcp() {
     assert_eq!(stopped["capture"]["active"], false);
     let (_, v) = rpc(json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "steve_items_search", "arguments": {"query": "改"}}}), "research-token-2").await;
     assert_eq!(text(&v), "No items match.", "still not for a run elsewhere");
+    // missing origin message fails closed to space-only (refuses workspace item search)
+    let _missing = seed_task("chan:missing", "msg_missing", "research-token-missing");
+    let (_, denied) = rpc(json!({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "steve_items_search", "arguments": {"query": "改"}}}), "research-token-missing").await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(
+        text(&denied),
+        "This tool is not available in a read-only research run."
+    );
+    // origin message exists in `messages`, but `spaces` has no matching row -> fails closed (`conversations.rs` missing-space branch)
+    steve_store::testkit::hub::authority::seed_orphan_channel_message(
+        &store,
+        "missing_space",
+        "msg_orphan",
+    )
+    .unwrap();
+    let _orphan = seed_task("chan:missing_space", "msg_orphan", "research-token-orphan");
+    let (_, orphan_denied) = rpc(
+        json!({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "steve_items_search", "arguments": {"query": "改"}}}),
+        "research-token-orphan",
+    )
+    .await;
+    assert_eq!(orphan_denied["result"]["isError"], true, "{orphan_denied}");
+    assert_eq!(
+        text(&orphan_denied),
+        "This tool is not available in a read-only research run."
+    );
     /* the run ended: the token is dead */
     store
         .write(|w| {
@@ -1367,6 +1395,8 @@ async fn the_first_meeting_writes_through_its_own_tools() {
     assert_eq!(e.thread().await.len(), 1);
 
     let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    steve_store::testkit::hub::authority::seed_thread_channel(&store, "elsewhere", "msg_elsewhere")
+        .unwrap();
     for (space, message, token) in [
         ("steve", hello.as_str(), "meet-token-1"),
         ("chan:elsewhere", "msg_elsewhere", "meet-token-2"),

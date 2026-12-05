@@ -43,6 +43,7 @@ export default {
     title: "Turn on the vault",
     body: "Keep passwords, tokens, bank cards and IDs here. Each item is encrypted on its own, the master key lives in this Hub's system keychain (or keyring), and the database and backups hold only ciphertext. Bots never get the values; they can only request to use them, and Steve injects them at run time. Viewing a value takes local verification.",
     note: "Turning it on creates a recovery code that is shown only once. Be ready to write it down or print it.",
+    ownerOnly: "Only this workspace's owner can enable the vault.",
   },
   keychainBanner: "The vault can't be opened right now: {{state}}",
   recoverWithCode: "Recover with the recovery code",
@@ -143,6 +144,7 @@ export default {
     catSub: "Items (including personal-only); master key, recovery code, rotation",
     notEnabled: "The vault isn't turned on yet",
     notEnabledSub: "Turn it on to register passkeys and manage the recovery code",
+    notEnabledOwnerOnly: "Ask this workspace's owner to enable the vault.",
     goEnable: "Turn on",
     deletePasskeyTitle: "Delete passkey “{{name}}”?",
     deletePasskeyBody: "This device can no longer use it to view values; you'll need to register again.",
@@ -165,6 +167,7 @@ export default {
     recoverPlaceholder: "For a new machine or a lost keychain",
     recover: "Recover",
     recoverNote: "The key is written back to the keychain only if the recovery code matches the vault's master key.",
+    ownerOnly: "Only this workspace's owner can rotate or recover the master key.",
   },
   passkey: {
     registered: "Passkey registered",

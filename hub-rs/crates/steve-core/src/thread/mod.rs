@@ -191,6 +191,12 @@ pub enum GuestStepResult {
         hits: usize,
         anchors: usize,
     },
+    CommandTool {
+        tool: String,
+        source: String,
+        boundary: String,
+        outcome: String,
+    },
 }
 
 /// Structured step reported by a guest conversation host (e.g. channel composer).
@@ -244,6 +250,31 @@ pub trait ConvHost: Send + Sync {
     ) -> std::result::Result<GuestAnswer, steve_modules::gateway::GatewayError>;
 
     fn research_context(&self, ws: &str, space: &str, origin: &str) -> String;
+
+    /// Returns `true` when inline research for `origin` must remain strictly restricted to that
+    /// channel space's own tools (`steve_im_history`, `steve_im_thread`, `steve_im_media`) with
+    /// zero workspace memory, projects, or cross-source tools.
+    fn space_only_research(&self, _ws: &str, _space: &str, _origin: &str) -> bool {
+        false
+    }
+
+    /// Returns `true` when ambient workspace context (`chat_context`) must be omitted because
+    /// the space is external/unknown and relies on explicitly tracked tool outputs instead.
+    fn skip_workspace_context(&self, _ws: &str, _space: &str, _origin: &str) -> bool {
+        false
+    }
+
+    /// Returns secret-free tool steps captured by the channel module for `(origin, run_id)`
+    /// (for example external/unknown `/a` tool calls and `steve_tool_call` inner connector ops).
+    fn command_tool_steps(
+        &self,
+        _ws: &str,
+        _space: &str,
+        _origin: &str,
+        _run_id: &str,
+    ) -> Vec<GuestStep> {
+        vec![]
+    }
 
     async fn research_answer(
         &self,

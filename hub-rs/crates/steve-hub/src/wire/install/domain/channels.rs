@@ -73,6 +73,9 @@ install! { install(reg, cx) [conns, declared, directory, flow, kstore, late, mod
         .build();
     outbox.bind_drivers(channels.drivers());
     channels.set_knowledge_store(kstore.clone());
+    channels.set_allow_external_command_cross_source_tools(
+        cx.allow_external_command_cross_source_tools,
+    );
     late.set(&channels);
     core.set_conv_host(Arc::new(crate::wire::chan::ChanConvHost(channels.downgrade())));
     {

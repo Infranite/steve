@@ -10,7 +10,7 @@ import { useT } from "@/i18n"
 import { nameOf, people, type Attr, type Contact } from "@/api/people"
 import { useHubQuery } from "@/data/use-hub-query"
 import { useMe } from "@/mine"
-import { st, useShellStore } from "@/store"
+import { currentWorkspaceRole, st, useShellStore } from "@/store"
 import { AvatarEdit } from "@/people/avatar-edit"
 import { PEOPLE_EVENTS, act } from "@/people/common"
 import { ScopeHint } from "@/settings-shell"
@@ -164,7 +164,7 @@ export function ProfileSettingsPane() {
   }, [loading])
 
   const wsName = st.workspace?.name
-  const wsRole = st.workspaces.find((w) => w.id === st.workspace?.id)?.role ?? me?.role ?? ""
+  const wsRole = currentWorkspaceRole()
   const roles: string[] = []
   if (me?.login) roles.push(me.login)
   if (me?.email) roles.push(me.email)

@@ -8,7 +8,7 @@ const Impl = lazy(loadImpl)
 
 /** Begin loading the Markdown chunk early so entering the chat view avoids a plain-text flash. */
 export const preloadMarkdown = () => {
-  void loadImpl()
+  void loadImpl().catch(() => {})
 }
 
 /** Markdown for messages, drafts and item text: GFM, Shiki code, Mermaid, sandboxed HTML preview */

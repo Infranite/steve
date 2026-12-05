@@ -38,7 +38,8 @@ import {
   applyProjectFilterAndCap,
   buildChatTodoRows,
   GROUP_VISIBLE_LIMIT,
-  readStoredProjectFilter,
+  isProjectFilterExpired,
+  readStoredProjectFilterEntry,
   reconcileProjectFilter,
   writeStoredProjectFilter,
   type ChatTodoGroupId,
@@ -157,13 +158,17 @@ export function ChatTodosPane({
   const todos = wsId ? wsTodos : null
 
   const storage = safeSessionStorage()
-  const [filter, setFilter] = useState<ProjectFilter>(() => readStoredProjectFilter(storage, wsId, Date.now()))
+  const [initialFilterEntry] = useState(() => readStoredProjectFilterEntry(storage, wsId, Date.now()))
+  const [filter, setFilter] = useState<ProjectFilter>(initialFilterEntry.filter)
+  const filterSetAtRef = useRef<number | null>(initialFilterEntry.savedAt)
   const [loadedWs, setLoadedWs] = useState<string | null>(wsId)
 
   useEffect(() => {
     if (loadedWs === wsId) return
+    const entry = readStoredProjectFilterEntry(storage, wsId, Date.now())
+    filterSetAtRef.current = entry.savedAt
     setLoadedWs(wsId)
-    setFilter(readStoredProjectFilter(storage, wsId, Date.now()))
+    setFilter(entry.filter)
   }, [loadedWs, wsId, storage])
 
   const [menuOpen, setMenuOpen] = useState(false)
@@ -175,17 +180,22 @@ export function ChatTodosPane({
   const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
 
   const selectFilter = (next: ProjectFilter) => {
+    const at = Date.now()
+    filterSetAtRef.current = next.kind === "all" ? null : at
     setFilter(next)
     setExpandedUrgent(new Set())
-    writeStoredProjectFilter(storage, wsId, next, Date.now())
+    writeStoredProjectFilter(storage, wsId, next, at)
   }
 
   useEffect(() => {
     if (filter.kind === "all") return
     const checkExpiry = () => {
-      if (readStoredProjectFilter(storage, wsId, Date.now()).kind === "all") {
+      const currentNow = Date.now()
+      if (isProjectFilterExpired(filterSetAtRef.current, currentNow)) {
+        filterSetAtRef.current = null
         setFilter({ kind: "all" })
         setExpandedUrgent(new Set())
+        writeStoredProjectFilter(storage, wsId, { kind: "all" }, currentNow)
       }
     }
     checkExpiry()
@@ -288,6 +298,7 @@ export function ChatTodosPane({
     const knownIds = new Set(built.projects.map((p) => p.id))
     const reconciled = reconcileProjectFilter(filter, knownIds)
     if (reconciled.kind === "all") {
+      filterSetAtRef.current = null
       setFilter(reconciled)
       writeStoredProjectFilter(storage, wsId, reconciled, Date.now())
     }
@@ -846,7 +857,10 @@ export function ChatTodosPane({
             {hiddenLine} ·{" "}
             <button
               type="button"
-              onClick={() => selectFilter({ kind: "all" })}
+              onClick={() => {
+                pendingTriggerFocusRef.current = true
+                selectFilter({ kind: "all" })
+              }}
               data-chat-todos-hidden-clear
               className="whitespace-nowrap text-muted-foreground underline decoration-border underline-offset-2 hover:text-foreground"
             >

@@ -301,6 +301,7 @@ api POST /personas
 api POST /plugins/installed/x/x
 api POST /plugins/installed/x/x/connect
 api POST /plugins/installed/x/x/rollback
+api POST /plugins/leftovers/remove
 api POST /plugins/stores
 api POST /plugins/stores/reset
 api POST /plugins/stores/x/refresh

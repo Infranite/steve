@@ -91,6 +91,8 @@ pub struct FakeState {
     pub mode_states: HashMap<String, crate::runtime::ModeState>,
     /// Optional BotProposal returned by [`AgentRuntime::propose_bot`].
     pub bot_proposal: Option<steve_types::BotProposal>,
+    /// Optional test hook invoked after a session is created (with `self.st()` lock released).
+    pub on_created: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// Simulated Node load snapshots keyed by `node_id` for placement tests.
     pub node_loads: HashMap<String, crate::runtime::NodeLoadSnapshot>,
 }
@@ -463,20 +465,26 @@ impl AgentRuntime for FakeRuntime {
                 "Node startup must follow the session transaction's commit"
             );
         }
-        let mut st = self.st();
-        st.created.push((sid.into(), after.map(String::from)));
-        if st.makes_worktrees && st.binds_worktrees {
-            if st.binds_existing {
-                let there = self
-                    .store
-                    .session(sid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| std::path::Path::new(&s.cwd).exists());
-                st.bound_with_dir.push(there);
-            } else {
-                st.node_made.insert(sid.into());
+        let on_created = {
+            let mut st = self.st();
+            st.created.push((sid.into(), after.map(String::from)));
+            if st.makes_worktrees && st.binds_worktrees {
+                if st.binds_existing {
+                    let there = self
+                        .store
+                        .session(sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| std::path::Path::new(&s.cwd).exists());
+                    st.bound_with_dir.push(there);
+                } else {
+                    st.node_made.insert(sid.into());
+                }
             }
+            st.on_created.clone()
+        };
+        if let Some(cb) = on_created {
+            cb(sid);
         }
     }
     fn makes_worktrees(&self) -> bool {
