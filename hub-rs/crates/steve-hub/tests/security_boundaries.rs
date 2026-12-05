@@ -2783,8 +2783,8 @@ async fn shared_workspace_settings_require_workspace_owner() {
         json!({ "quiet": "22:00 – 09:00" }),
         json!({ "noExecutor": "steve" }),
         json!({ "awayH": "bogus_invalid" }),
-        json!({ "home": "事项", "awayH": "8" }),
-        json!({ "home": "事项", "noExecutor": "steve" }),
+        json!({ "depsAfter": "提醒我开始", "awayH": "8" }),
+        json!({ "depsAfter": "提醒我开始", "noExecutor": "steve" }),
     ];
     for cookie in [&member_cookie, &admin_member_cookie] {
         for payload in &mixed_payloads {
@@ -2804,13 +2804,13 @@ async fn shared_workspace_settings_require_workspace_owner() {
             );
         }
     }
-    // Mixed patch must not partially update `home`.
-    let initial_home: String = hub
+    // Mixed patch must not partially update non-owner setting `depsAfter`.
+    let initial_deps_after: String = hub
         .store
         .settings()
-        .get("default", "home", String::new())
+        .get("default", "depsAfter", String::new())
         .unwrap();
-    assert_ne!(initial_home, "事项");
+    assert_ne!(initial_deps_after, "提醒我开始");
 
     // English localization on 403.
     let en_resp = hub
@@ -2844,19 +2844,19 @@ async fn shared_workspace_settings_require_workspace_owner() {
         "expected en 403: {en_body}"
     );
 
-    // 2. Unshared workspace setting (e.g. `home`) stays writable by workspace members.
+    // 2. Non-owner workspace setting (e.g. `depsAfter`) stays writable by workspace members.
     let (s, ok_out) = hub
         .call_as(
             &member_cookie,
             Some("default"),
             "PATCH",
             "/api/settings",
-            Some(json!({ "home": "事项" })),
+            Some(json!({ "depsAfter": "提醒我开始" })),
         )
         .await;
     assert_eq!(
         s, 200,
-        "member PATCH /api/settings home must still succeed: {ok_out}"
+        "member PATCH /api/settings depsAfter must still succeed: {ok_out}"
     );
 
     // 3. Workspace owner (users.role = member) succeeds on all 4 shared switches.

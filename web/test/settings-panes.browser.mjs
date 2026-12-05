@@ -115,15 +115,18 @@ try {
     await page.close()
   }
 
-  /* 通用 on a phone: every select has its hook, and sits under its row's words at full width */
+  /* 通用 on a phone: retired workspace lang/home controls are gone; remaining select spans full row width */
   {
     const { page } = await open("general", { width: 390 })
-    for (const id of ["home", "away"]) {
-      const s = page.locator(`[data-select="${id}"]`)
-      assert.equal(await s.getAttribute("role"), "combobox")
-      const [row, box] = await s.evaluate((el) => [el.closest('[data-slot="item"]').getBoundingClientRect().width, el.getBoundingClientRect().width])
-      assert.ok(box > row * 0.8, `${id} select is ${box}px in a ${row}px row`)
-    }
+    assert.equal(await page.locator('[data-select="home"]').count(), 0, "retired home setting select is removed")
+    assert.equal(await page.locator('[data-select="lang"]').count(), 0, "retired workspace lang setting select is removed")
+    const text = await page.locator('[data-settings-pane="general"]').innerText()
+    assert.ok(!text.includes("打开时进入"), "no retired 打开时进入 row in general settings")
+    assert.ok(!text.includes("语言"), "no retired workspace 语言 row in general settings")
+    const s = page.locator('[data-select="away"]')
+    assert.equal(await s.getAttribute("role"), "combobox")
+    const [row, box] = await s.evaluate((el) => [el.closest('[data-slot="item"]').getBoundingClientRect().width, el.getBoundingClientRect().width])
+    assert.ok(box > row * 0.8, `away select is ${box}px in a ${row}px row`)
     if (shots) await page.screenshot({ path: `${shots}/settings-general-390.png`, fullPage: true })
     await page.close()
   }
@@ -137,17 +140,18 @@ try {
     assert.match(awayText, /4 小时/)
     assert.match(awayText, /工作空间主人可改/)
     assert.equal(await page.locator('[data-select="away"]').count(), 0)
-    assert.equal(await page.locator('[data-select="home"]').isDisabled(), false)
+    assert.equal(await page.locator('[data-select="home"]').count(), 0)
     assert.equal(calls.filter((c) => c.method === "PATCH" && c.path === "/api/settings").length, 0)
     if (shots) await page.screenshot({ path: `${shots}/settings-general-member-1440.png`, fullPage: true, animations: "disabled" })
     await page.close()
   }
 
-  /* 事项与通知: no legacy handoff threshold row, no untranslated English Choose… placeholder in zh-CN, and noExecutor follows workspace owner rather than st.owner */
+  /* 事项与通知: no legacy handoff threshold row, no untranslated English Choose… placeholder in zh-CN, and noExecutor follows workspace owner rather than st.owner while non-owner setting depsAfter stays editable */
   {
     const { page } = await open("items", { width: 1440, role: "member", owner: "1" })
     assert.equal(await page.locator('[data-select="handoff"]').count(), 0, "legacy handoff threshold select is removed")
     assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true, "instance admin who is workspace member cannot change noExecutor")
+    assert.equal(await page.locator('[data-select="deps-after"]').isDisabled(), false, "non-owner member can still edit non-owner setting depsAfter")
     const text = await page.locator('[data-settings-pane="items"]').innerText()
     assert.ok(!text.includes("交接阈值"), "no legacy 交接阈值 row in settings")
     assert.ok(!/Choose\s*(\.\.\.|…)/i.test(text), `no English Choose placeholder in zh-CN: ${text}`)

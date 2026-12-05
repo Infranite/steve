@@ -612,8 +612,6 @@ function Pane({ id }: { id: string }) {
   if (id === "models") return <ModelsSettingsPane />
   if (id === "plugins") return <PluginsSettingsPane />
   if (id === "general") {
-    const homeLabels = [t("manage:general.homeChat"), t("manage:general.homeInbox"), t("manage:general.homeItems")]
-    const homeOpts: [string, string][] = WORKSPACE_SETTING_VALUES.home.map((v, i) => [v, homeLabels[i] ?? v])
     const awayOpts: [string, string][] = WORKSPACE_SETTING_VALUES.awayH.map((v) => [
       v,
       v === "0" ? t("manage:general.awayNever") : t("common:dur.hours", { count: Number(v) }),
@@ -624,7 +622,6 @@ function Pane({ id }: { id: string }) {
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:general.assistant")}><Panel><Row icon={<ActorAvatar actorId="steve" size={36} />} title={st.bots.steve?.n} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row></Panel></Section>
       <Panel>
-        <Row title={t("manage:general.home")} sub={t("manage:general.homeSub")}><Sel label={t("manage:general.home")} testId="home" v={c.home ?? WORKSPACE_SETTING_DEFAULTS.home} o={homeOpts} on={(v) => setSetting({ home: v })} /></Row>
         <Row title={t("manage:general.away")} sub={t("manage:general.awaySub")}>
           {wsOwner
             ? <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />

@@ -564,8 +564,6 @@ fn project_field_shown(key: &str) -> Option<String> {
 /// A setting's name as the UI shows it, in the request's language.
 fn setting_label_shown(key: &str) -> Option<String> {
     Some(match key {
-        "lang" => steve_i18n::t!("core.draft.setting.lang"),
-        "home" => steve_i18n::t!("core.draft.setting.home"),
         "awayH" => steve_i18n::t!("core.draft.setting.awayH"),
         "noExecutor" => steve_i18n::t!("core.draft.setting.noExecutor"),
         "accDefault" => steve_i18n::t!("core.draft.setting.accDefault"),
@@ -665,9 +663,6 @@ fn choice_shown(s: String) -> String {
             steve_i18n::t!("core.draft.value.perm_bypass")
         }
         "跟随 Steve" => steve_i18n::t!("core.draft.value.follow"),
-        "对话" => steve_i18n::t!("core.draft.value.home_chat"),
-        "待处理" => steve_i18n::t!("core.draft.value.home_inbox"),
-        "事项" => steve_i18n::t!("core.draft.value.home_items"),
         "自动开始" => steve_i18n::t!("core.draft.value.deps_auto"),
         "提醒我开始" => steve_i18n::t!("core.draft.value.deps_remind"),
         "关闭" => steve_i18n::t!("core.draft.value.closed"),
@@ -1057,9 +1052,7 @@ pub struct ConfigAutoApplyOutcome {
 
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
-const AUTO_SETTINGS: [&str; 8] = [
-    "lang",
-    "home",
+const AUTO_SETTINGS: [&str; 6] = [
     "awayH",
     "depsAfter",
     "archDays",
@@ -1258,7 +1251,7 @@ const CORE_KINDS: [&str; 5] = ["bot", "project", "settings", "models", "tags"];
 /// The option lines of the core targets after the bots and projects (prompt display text).
 fn core_options() -> [&'static str; 7] {
     [
-        "settings:general — 语言、启动页、离开期间汇报",
+        "settings:general — 离开期间汇报",
         "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
         "settings:notify — 免打扰时段",
         "settings:look — 动态效果",
@@ -2713,6 +2706,11 @@ impl ChangeOp for CoreSettingsPatch {
         cur.extend(db.settings_all(cx.ws).map_err(core_err)?);
         let mut rest = patch.clone();
         let prefix = rest.remove("item_prefix");
+        for (k, v) in &rest {
+            if !ws_settings::allowed(k, &jstr(v)) {
+                return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
+            }
+        }
         let mut before = Map::new();
         let mut after = Map::new();
         for k in rest.keys() {
@@ -2940,7 +2938,18 @@ mod tests {
         assert_eq!(d["archDays"], "30");
         assert_eq!(d["quotaAutoHandoff"], "on");
         assert_eq!(d["quotaWaitMinutes"], "10");
-        assert_eq!(d.len(), 14);
+        assert_eq!(d.len(), 12);
+        assert!(!d.contains_key("lang") && !d.contains_key("home"));
+        assert!(
+            !ws_settings::allowed("lang", "简体中文") && !ws_settings::allowed("lang", "English")
+        );
+        assert!(
+            !ws_settings::allowed("home", "对话")
+                && !ws_settings::allowed("home", "待处理")
+                && !ws_settings::allowed("home", "事项")
+        );
+        assert!(!AUTO_SETTINGS.contains(&"lang") && !AUTO_SETTINGS.contains(&"home"));
+        assert!(setting_label_shown("lang").is_none() && setting_label_shown("home").is_none());
         assert!(!ws_settings::allowed("tz", "UTC") && !ws_settings::allowed("tz", "Mars/Base"));
         assert!(
             ws_settings::allowed("quotaAutoHandoff", "on")
@@ -2972,5 +2981,53 @@ mod tests {
         assert_eq!(show(&json!("")), "（空）");
         assert_eq!(show(&json!("a".repeat(41))), format!("{}…", "a".repeat(40)));
         assert_eq!(show(&json!(true)), "true");
+    }
+
+    #[test]
+    fn core_settings_patch_rejects_retired_keys() {
+        let k = crate::testkit::Kit::new();
+        let caller = steve_modules::Caller {
+            ws: crate::repo::WS.into(),
+            me: "me".into(),
+        };
+        for (bad_key, bad_val) in [("lang", "English"), ("home", "事项")] {
+            let prepared = Prepared {
+                target_id: Some("general".into()),
+                revision: None,
+                title: "设置 · 通用".into(),
+                href: "#/settings/general".into(),
+                subject: String::new(),
+                fields: vec![],
+                ops: vec![],
+                free_text: None,
+                context: Value::Null,
+            };
+            let mut patch = Map::new();
+            patch.insert(bad_key.into(), json!(bad_val));
+            let plan = Plan {
+                ops: vec![json!({ "op": OP_SETTINGS_PATCH, "patch": Value::Object(patch) })],
+                changes: vec![Change {
+                    label: bad_key.into(),
+                    from: "—".into(),
+                    to: bad_val.into(),
+                }],
+            };
+            let p = steve_modules::changes::store_plan_with_request(
+                k.core.changes_modules(),
+                &caller,
+                "settings",
+                &prepared,
+                plan,
+                Origin::default(),
+                "test",
+            )
+            .unwrap();
+            assert!(
+                k.core.apply(&p.id, "me", crate::repo::WS).is_err(),
+                "retired setting {bad_key} must fail on CoreSettingsPatch::apply"
+            );
+        }
+        let all = k.db().settings_all(crate::repo::WS).unwrap();
+        assert!(!all.contains_key("lang") && !all.contains_key("home"));
     }
 }

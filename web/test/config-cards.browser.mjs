@@ -136,7 +136,7 @@ try {
     await page.close()
   }
 
-  /* A5: Shared settings drafts (`awayH`, `reduceMotion`, `quiet`, `noExecutor`) require workspace owner on apply/undo, while unshared settings (`home`) remain editable for members. */
+  /* A5: Shared settings drafts (`awayH`, `reduceMotion`, `quiet`, `noExecutor`) require workspace owner on apply/undo, while non-owner settings (`depsAfter`) remain editable for members. */
   {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
     page.on("pageerror", e => errors.push(e.message))
@@ -155,7 +155,7 @@ try {
     // 2: quiet applied -> undo disabled
     assert.equal(await cards.nth(2).locator("[data-undo]").isDisabled(), true)
     assert.match(await cards.nth(2).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
-    // 3: home draft (unshared) -> apply enabled, no owner-only notice
+    // 3: depsAfter draft (non-owner setting) -> apply enabled, no owner-only notice
     assert.equal(await cards.nth(3).locator("[data-apply]").isDisabled(), false)
     assert.equal(await cards.nth(3).locator("[data-proposal-owner-only]").count(), 0)
     // 4: noExecutor draft by usr_carol -> apply disabled + owner-only notice, drop still enabled for drafter
