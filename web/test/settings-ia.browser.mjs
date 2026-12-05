@@ -539,8 +539,8 @@ try {
       // Re-enter via footer settings button and test Esc blocking inside input, dialog, and danger confirm
       await page.locator('[data-sidebar-footer-nav] [data-nav="settings"]').click()
       await page.locator('[data-settings-pane="general"]').waitFor()
-      // Brief #7: "打开时进入" MUST remain untouched
-      assert.equal(await page.locator('[data-select="home"]').count(), 1, "打开时进入 stays untouched in A2")
+      // B1 removed retired workspace `home` ("打开时进入") setting
+      assert.equal(await page.locator('[data-select="home"]').count(), 0, "retired 打开时进入 stays removed")
       assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), true, "desktop general shows shortcuts row")
 
       // Esc inside ShortcutsDialog closes dialog only, stays in Settings
@@ -791,7 +791,7 @@ try {
       await page.locator('[data-settings-mobile-index] [data-settings-cat="general"]').click()
       await page.locator('[data-settings-pane="general"]').waitFor()
       assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), false, "mobile general pane hides keyboard shortcuts")
-      assert.equal(await page.locator('[data-select="home"]').count(), 1)
+      assert.equal(await page.locator('[data-select="home"]').count(), 0)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `general overflow 390 ${scheme}`)
 
       assert.deepEqual(errors, [])

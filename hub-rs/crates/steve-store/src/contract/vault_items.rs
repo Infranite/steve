@@ -360,6 +360,42 @@ impl<C: Read> VaultItems<'_, C> {
         )
     }
 
+    /// Returns active `(item_id, workspace_id)` pairs inside `system`-scoped vaults matching the
+    /// exact `template` and containing at least one secret field row with the exact `label`.
+    /// Ordered deterministically by `(workspace_id, id)`.
+    pub fn system_items_with_secret_label(
+        &mut self,
+        template: &str,
+        label: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let field_exists = Query::select()
+            .from_as("vault_fields", "f")
+            .column(("f", "id"))
+            .and_where(Expr::col(("f", "item_id")).equals(("i", "id")))
+            .and_where(Expr::col(("f", "label")).eq(label))
+            .and_where(Expr::col(("f", "secret")).eq(1_i64))
+            .take();
+        self.0.all(
+            Query::select()
+                .from_as("vault_items", "i")
+                .column(("i", "id"))
+                .column(("i", "workspace_id"))
+                .join_as(
+                    JoinType::InnerJoin,
+                    "vaults",
+                    "v",
+                    Expr::col(("v", "id")).equals(("i", "vault_id")),
+                )
+                .and_where(Expr::col(("v", "scope")).eq("system"))
+                .and_where(Expr::col(("i", "status")).eq("active"))
+                .and_where(Expr::col(("i", "template")).eq(template))
+                .and_where(Expr::exists(field_exists))
+                .order_by(("i", "workspace_id"), Order::Asc)
+                .order_by(("i", "id"), Order::Asc),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
     pub fn list(&mut self, ws: &str, user: &str, filter: &ItemFilter) -> Result<Vec<ItemRow>> {
         let mut query = items();
         query

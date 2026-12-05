@@ -797,7 +797,7 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
 
     // Create Bob (non-owner member) belonging ONLY to `ws_shared`.
     let bob_token = "tok_bob_security_boundary";
-    let _bob_id = steve_store::testkit::hub::api::seed_member_session(
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
         &hub.store,
         "sub_bob",
         "Bob",
@@ -926,8 +926,28 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
         "secret workspace memory leaked in delete response: {body}"
     );
 
-    // 5) Workspace-scoped removal (`DELETE /api/bots/{id}/workspace`) lets Bob detach `bot_shared`
-    // from `ws_shared` without leaking or mutating `ws_secret`.
+    // 5) Workspace-scoped removal (`DELETE /api/bots/{id}/workspace`) refuses plain member Bob
+    // and lets workspace owner Bob in `ws_shared` detach `bot_shared` without leaking or mutating `ws_secret`.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_shared_id),
+            "DELETE",
+            &format!("/api/bots/{bot_shared_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "export" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "plain member cannot remove another owner's bot from workspace: {body}"
+    );
+    hub.store
+        .write(|tx| {
+            steve_store::Members::new(tx).set_role(&ws_shared_id, &bob_id, "owner")?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
     // 5a) Heir outside `ws_shared` is refused.
     let (s, body) = hub
         .call_as(
@@ -1121,6 +1141,119 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
     assert!(
         body["error"].as_str().is_some(),
         "expected structured 403 error on /api/projects/describe: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memories_clear_requires_workspace_owner() {
+    let hub = TestHub::start().await;
+    let m1 = hub
+        .store
+        .memories()
+        .add("steve", "default", "Workspace memory one", "manual")
+        .unwrap();
+    let m2 = hub
+        .store
+        .memories()
+        .add("steve", "default", "Workspace memory two", "manual")
+        .unwrap();
+
+    let member_token = "tok_member_memories_clear";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_mem_clear_m",
+        "MemClearMember",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let hub_admin_token = "tok_admin_memories_clear";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_hub_admin_mem_clear",
+        "sub_hub_admin_mem_clear",
+        "HubAdminMember",
+        "owner",
+        "default",
+        "member",
+        hub_admin_token,
+    )
+    .unwrap();
+    let hub_admin_cookie = format!("steve_session={hub_admin_token}");
+
+    // Non-workspace-owner (both regular user and instance admin who is only a workspace member) gets 403.
+    for cookie in [&member_cookie, &hub_admin_cookie] {
+        let (s, body) = hub
+            .call_as(cookie, Some("default"), "DELETE", "/api/memories", None)
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有工作空间所有者可以清空所有 Bot 的记忆")),
+            "expected workspace-owner 403 for DELETE /api/memories: {body}"
+        );
+    }
+
+    // Verify localized English error on Accept-Language: en.
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/memories")
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{member_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), usize::MAX).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only this workspace's owner can clear all Bot memories")
+        ),
+        "expected localized en 403 error: {en_body}"
+    );
+    assert_eq!(
+        hub.store.memories().list("steve", "default").unwrap().len(),
+        2
+    );
+
+    // Deleting a single memory remains allowed for workspace members.
+    let (s, body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "DELETE",
+            &format!("/api/memories/{m1}"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "single memory delete stays allowed: {body}");
+    let left = hub.store.memories().list("steve", "default").unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, m2);
+
+    // Workspace owner succeeds in clearing all workspace memories.
+    let (s, body) = hub.call("DELETE", "/api/memories", None).await;
+    assert_eq!(s, 200, "workspace owner clear all succeeds: {body}");
+    assert!(
+        hub.store
+            .memories()
+            .list("steve", "default")
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -1388,5 +1521,1627 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
     assert!(
         actions.contains(&"project.release.clear"),
         "missing project.release.clear audit: {actions:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_bot_model_fields_require_instance_admin() {
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_main_bot_model";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_main_bot",
+        "MemberMainBot",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_main_bot_model";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_main_bot",
+        "sub_ws_owner_main_bot",
+        "WsOwnerMainBot",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let before_steve = hub.store.bots().get("steve").unwrap().unwrap();
+
+    // Non-instance-admin callers (both regular member and workspace-only owner) receive 403
+    // when patching any of the four model/runtime fields on the main bot (`steve`).
+    for payload in [
+        json!({ "harness": "codex" }),
+        json!({ "model": "gpt-6.1-sol" }),
+        json!({ "model": Value::Null }),
+        json!({ "reasoning_effort": "high" }),
+        json!({ "reasoning_effort": Value::Null }),
+        json!({ "fallback_surfaces": [] }),
+        json!({ "role": "should-not-write", "model": "gpt-6.1-sol" }),
+    ] {
+        for cookie in [&member_cookie, &ws_owner_cookie] {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "PATCH",
+                    "/api/bots/steve",
+                    Some(payload.clone()),
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+                "expected 403 for payload {payload}: {body}"
+            );
+        }
+    }
+
+    // Verify English localization on Accept-Language: en.
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/bots/steve")
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{member_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::from(json!({ "model": "gpt-6.1-sol" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), usize::MAX).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the instance admin can change the main Bot's model settings")
+        ),
+        "expected localized en 403 error: {en_body}"
+    );
+
+    let after_refused = hub.store.bots().get("steve").unwrap().unwrap();
+    assert_eq!(after_refused.role, before_steve.role);
+    assert_eq!(after_refused.harness, before_steve.harness);
+    assert_eq!(after_refused.model, before_steve.model);
+
+    // Other fields on the main bot remain editable by regular members.
+    let (s, body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({ "role": "Workspace Helper" })),
+        )
+        .await;
+    assert_eq!(s, 200, "non-model edit on main bot should succeed: {body}");
+    assert_eq!(
+        hub.store.bots().get("steve").unwrap().unwrap().role,
+        "Workspace Helper"
+    );
+
+    // Model fields on non-main bots remain editable by workspace members.
+    let (s, other_bot) = hub
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "MemberModelBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "create non-main bot: {other_bot}");
+    let other_id = other_bot["id"].as_str().unwrap().to_string();
+    let (s, body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/bots/{other_id}"),
+            Some(json!({
+                "harness": "codex",
+                "model": Value::Null,
+                "reasoning_effort": "default",
+                "fallback_surfaces": [],
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "non-main bot model edit by member should succeed: {body}"
+    );
+    assert_eq!(
+        hub.store.bots().get(&other_id).unwrap().unwrap().harness,
+        "codex"
+    );
+
+    // Instance admin can change main bot model/runtime settings.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({
+                "harness": "codex",
+                "model": Value::Null,
+                "reasoning_effort": "default",
+                "fallback_surfaces": [],
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "instance admin main bot model edit should succeed: {body}"
+    );
+    assert_eq!(
+        hub.store.bots().get("steve").unwrap().unwrap().harness,
+        "codex"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_changeset_main_bot_model_requires_instance_admin() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_cfg_main_bot";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_cfg",
+        "MemberCfg",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_cfg_main_bot";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_cfg",
+        "sub_ws_owner_cfg",
+        "WsOwnerCfg",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let (s, other_bot) = hub
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "ConfigDraftHelper" })),
+        )
+        .await;
+    assert_eq!(s, 200, "create non-main bot: {other_bot}");
+    let other_id = other_bot["id"].as_str().unwrap().to_string();
+
+    let seed_draft = |bot_id: &str, patch: Value| -> String {
+        hub.store
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        "default",
+                        &NewChangeset {
+                            target_type: "bot".into(),
+                            target_id: Some(bot_id.into()),
+                            target_revision: None,
+                            title: format!("{bot_id} config draft"),
+                            href: format!("#/bots/{bot_id}"),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.bot.patch",
+                                "id": bot_id,
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "steve".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+
+    let status_of = |id: &str| -> String {
+        hub.store
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let post_with_lang = |cookie: String, lang: &'static str, path: String| {
+        let app = hub.app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("host", "127.0.0.1:18701")
+                        .header("cookie", format!("{cookie}; steve_ws=default"))
+                        .header("origin", "http://127.0.0.1:18701")
+                        .header("accept-language", lang)
+                        .header("x-steve-ws", "default")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let code = resp.status().as_u16();
+            let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            (code, body)
+        }
+    };
+
+    let before_steve = hub.store.bots().get("steve").unwrap().unwrap();
+
+    // 1. Non-admins (member + workspace owner) get HTTP 403 in both zh-CN and en on apply
+    // for all 4 main-bot model fields + mixed model/non-model patch.
+    for patch in [
+        json!({ "harness": "codex" }),
+        json!({ "model": "gpt-5.4" }),
+        json!({ "reasoning_effort": "high" }),
+        json!({ "fallback_surfaces": [{ "harness": "codex" }] }),
+        json!({ "role": "ShouldNotApply", "model": "gpt-5.4" }),
+    ] {
+        let cs_id = seed_draft("steve", patch);
+        for (label, cookie) in [("member", &member_cookie), ("ws_owner", &ws_owner_cookie)] {
+            let (s_zh, body_zh) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "POST",
+                    &format!("/api/config/{cs_id}/apply"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                (s_zh, body_zh["error"].as_str()),
+                (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+                "{label} apply main bot model draft must return zh 403: {body_zh}"
+            );
+
+            let (s_en, body_en) =
+                post_with_lang(cookie.clone(), "en", format!("/api/config/{cs_id}/apply")).await;
+            assert_eq!(
+                (s_en, body_en["error"].as_str()),
+                (
+                    403,
+                    Some("Only the instance admin can change the main Bot's model settings")
+                ),
+                "{label} apply main bot model draft must return en 403: {body_en}"
+            );
+            assert_eq!(status_of(&cs_id), "draft");
+            let cur_steve = hub.store.bots().get("steve").unwrap().unwrap();
+            assert_eq!(cur_steve.harness, before_steve.harness);
+            assert_eq!(cur_steve.model, before_steve.model);
+            assert_eq!(cur_steve.role, before_steve.role);
+        }
+    }
+
+    // 2. Instance admin apply succeeds; non-admin undo gets 403 (zh-CN + en) and leaves applied.
+    let admin_cs = seed_draft("steve", json!({ "harness": "codex", "model": Value::Null }));
+    let (s, apply_body) = hub
+        .call("POST", &format!("/api/config/{admin_cs}/apply"), None)
+        .await;
+    assert_eq!(s, 200, "instance admin apply must succeed: {apply_body}");
+    assert_eq!(status_of(&admin_cs), "applied");
+    assert_eq!(
+        hub.store.bots().get("steve").unwrap().unwrap().harness,
+        "codex"
+    );
+
+    for (label, cookie) in [("member", &member_cookie), ("ws_owner", &ws_owner_cookie)] {
+        let (s_zh, body_zh) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{admin_cs}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s_zh, body_zh["error"].as_str()),
+            (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+            "{label} undo main bot model draft must return zh 403: {body_zh}"
+        );
+
+        let (s_en, body_en) =
+            post_with_lang(cookie.clone(), "en", format!("/api/config/{admin_cs}/undo")).await;
+        assert_eq!(
+            (s_en, body_en["error"].as_str()),
+            (
+                403,
+                Some("Only the instance admin can change the main Bot's model settings")
+            ),
+            "{label} undo main bot model draft must return en 403: {body_en}"
+        );
+        assert_eq!(status_of(&admin_cs), "applied");
+        assert_eq!(
+            hub.store.bots().get("steve").unwrap().unwrap().harness,
+            "codex"
+        );
+    }
+
+    // 3. Even after admin overwrites the patched field so `still_ours` would yield an empty
+    // writeback, non-admin undo MUST still return 403 and leave status `applied`.
+    let (s, patch_body) = hub
+        .call(
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({ "harness": "claude-code", "model": Value::Null })),
+        )
+        .await;
+    assert_eq!(s, 200, "admin overwrite steve harness: {patch_body}");
+    for cookie in [&member_cookie, &ws_owner_cookie] {
+        let (s_ow, body_ow) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{admin_cs}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s_ow, body_ow["error"].as_str()),
+            (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+            "non-admin undo after overwrite must still return 403: {body_ow}"
+        );
+        assert_eq!(status_of(&admin_cs), "applied");
+    }
+
+    // Instance admin can still undo cleanly.
+    let (s, undo_body) = hub
+        .call("POST", &format!("/api/config/{admin_cs}/undo"), None)
+        .await;
+    assert_eq!(s, 200, "instance admin undo must succeed: {undo_body}");
+    assert_eq!(status_of(&admin_cs), "undone");
+
+    // 4. Non-model field on `steve` remains apply/undoable by member.
+    let role_cs = seed_draft("steve", json!({ "role": "Workspace Coordinator Helper" }));
+    let (s, role_apply) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{role_cs}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-model steve draft apply: {role_apply}");
+    assert_eq!(status_of(&role_cs), "applied");
+    let (s, role_undo) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{role_cs}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-model steve draft undo: {role_undo}");
+    assert_eq!(status_of(&role_cs), "undone");
+
+    // 5. Non-main bot model draft remains apply/undoable by member.
+    let other_cs = seed_draft(
+        &other_id,
+        json!({ "harness": "codex", "model": Value::Null }),
+    );
+    let (s, other_apply) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{other_cs}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-main bot draft apply: {other_apply}");
+    assert_eq!(status_of(&other_cs), "applied");
+    let (s, other_undo) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{other_cs}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-main bot draft undo: {other_undo}");
+    assert_eq!(status_of(&other_cs), "undone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
+    let hub = TestHub::start().await;
+
+    // Alice (instance admin) creates `ws_a2`.
+    let (s, ws_a2) = hub
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Workspace A2" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{ws_a2}");
+    let ws_a2_id = ws_a2["id"].as_str().unwrap().to_string();
+
+    // Seed Bob (plain member), Carol (plain member), WsOwner (workspace owner only, users.role = member),
+    // and AdminMember (instance owner who is only a plain member of `ws_a2`).
+    let bob_token = "tok_bob_a2";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_a2",
+        "BobA2",
+        &[&ws_a2_id],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    let carol_token = "tok_carol_a2";
+    let carol_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_carol_a2",
+        "CarolA2",
+        &[&ws_a2_id],
+        carol_token,
+    )
+    .unwrap();
+    let carol_cookie = format!("steve_session={carol_token}");
+
+    let ws_owner_token = "tok_ws_owner_a2";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_a2",
+        "sub_ws_owner_a2",
+        "WsOwnerA2",
+        "member",
+        &ws_a2_id,
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let admin_member_token = "tok_admin_member_a2";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_admin_member_a2",
+        "sub_admin_member_a2",
+        "AdminMemberA2",
+        "owner",
+        &ws_a2_id,
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    // Bob creates two non-main bots in `ws_a2` (`bob_export_bot`, `bob_keep_bot`).
+    let (s, bob_export_bot) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "BobExportBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bob_export_bot}");
+    let bob_export_id = bob_export_bot["id"].as_str().unwrap().to_string();
+
+    let (s, bob_keep_bot) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "BobKeepBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bob_keep_bot}");
+    let bob_keep_id = bob_keep_bot["id"].as_str().unwrap().to_string();
+
+    for bid in [&bob_export_id, &bob_keep_id] {
+        let (s, m) = hub
+            .call_as(
+                &bob_cookie,
+                Some(&ws_a2_id),
+                "POST",
+                &format!("/api/bots/{bid}/memories"),
+                Some(json!({ "text": "MEM_STAY" })),
+            )
+            .await;
+        assert_eq!(s, 200, "{m}");
+    }
+
+    // 1. Plain workspace member Carol (not bot owner) is refused on all memory modes.
+    for mem in ["export", "keep", "delete"] {
+        let (s, body) = hub
+            .call_as(
+                &carol_cookie,
+                Some(&ws_a2_id),
+                "DELETE",
+                &format!("/api/bots/{bob_export_id}/workspace"),
+                Some(json!({ "to": "steve", "memory": mem })),
+            )
+            .await;
+        assert_eq!(
+            s, 403,
+            "member carol must be refused for memory={mem}: {body}"
+        );
+        assert!(
+            hub.store
+                .bots()
+                .in_workspace(&bob_export_id, &ws_a2_id)
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&bob_export_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Bot owner Bob (plain workspace member) is refused `memory: "delete"`.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{bob_export_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "delete" })),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (403, Some("只有工作空间主人可以在移出 Bot 时删除记忆")),
+        "bot owner non-ws-owner with memory=delete must return 403: {body}"
+    );
+    assert!(
+        hub.store
+            .bots()
+            .in_workspace(&bob_export_id, &ws_a2_id)
+            .unwrap(),
+        "refused memory=delete must not detach bot"
+    );
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&bob_export_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        1,
+        "refused memory=delete must preserve memories"
+    );
+
+    // 3. Bot owner Bob can detach with `export` or `keep` (still fails if heir outside ws after auth check).
+    let (s, out_export) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{bob_export_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "export" })),
+        )
+        .await;
+    assert_eq!(s, 200, "bot owner export detach: {out_export}");
+    assert_eq!(out_export["memories"].as_array().unwrap().len(), 1);
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(&bob_export_id, &ws_a2_id)
+            .unwrap()
+    );
+
+    let (s, out_keep) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{bob_keep_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "keep" })),
+        )
+        .await;
+    assert_eq!(s, 200, "bot owner keep detach: {out_keep}");
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(&bob_keep_id, &ws_a2_id)
+            .unwrap()
+    );
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&bob_keep_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Alice's bot in `ws_a2`: Carol (plain member) refused; WsOwner (not bot owner) can detach + delete memories.
+    let (s, alice_bot) = hub
+        .call_as(
+            &hub.cookie,
+            Some(&ws_a2_id),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "AliceA2Bot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{alice_bot}");
+    let alice_bot_id = alice_bot["id"].as_str().unwrap().to_string();
+    hub.call_as(
+        &hub.cookie,
+        Some(&ws_a2_id),
+        "POST",
+        &format!("/api/bots/{alice_bot_id}/memories"),
+        Some(json!({ "text": "ALICE_MEM" })),
+    )
+    .await;
+
+    let (s, body) = hub
+        .call_as(
+            &carol_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{alice_bot_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "export" })),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (
+            403,
+            Some("只有工作空间主人或该 Bot 的所有者可以将它移出工作空间")
+        ),
+        "plain member must return 403 on workspace detach: {body}"
+    );
+
+    let (s, ws_owner_out) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{alice_bot_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "delete" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "workspace owner memory=delete detach: {ws_owner_out}"
+    );
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(&alice_bot_id, &ws_a2_id)
+            .unwrap()
+    );
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&alice_bot_id, &ws_a2_id)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 5. Unowned bot (`owner = None` in a workspace with no workspace owner at seed time):
+    //    plain member refused; instance admin (plain ws member) refused `memory: "delete"` (403)
+    //    and allowed `memory: "export"` (200).
+    let ws_no_owner_id = "ws_a2_no_owner";
+    hub.store
+        .write(|tx| {
+            steve_store::Workspaces(tx).insert(ws_no_owner_id, "No Owner WS", 1)?;
+            steve_store::Members::new(tx).add(ws_no_owner_id, &carol_id, "member", 1)?;
+            steve_store::Members::new(tx).add(
+                ws_no_owner_id,
+                "usr_admin_member_a2",
+                "member",
+                2,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let unowned_id = "unowned_a2_bot";
+    let heir_id = "heir_a2_bot";
+    for (bid, name) in [(unowned_id, "UnownedA2Bot"), (heir_id, "HeirA2Bot")] {
+        hub.store
+            .bots()
+            .seed(
+                bid,
+                false,
+                &steve_store::NewBot {
+                    name: name.into(),
+                    harness: "claude-code".into(),
+                    ..Default::default()
+                },
+                ws_no_owner_id,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        hub.store.bots().owner(unowned_id).unwrap(),
+        Some(None),
+        "seeded bot in ownerless workspace must have owner=None"
+    );
+
+    let (s, body) = hub
+        .call_as(
+            &carol_cookie,
+            Some(ws_no_owner_id),
+            "DELETE",
+            &format!("/api/bots/{unowned_id}/workspace"),
+            Some(json!({ "to": heir_id, "memory": "export" })),
+        )
+        .await;
+    assert_eq!(s, 403, "plain member cannot detach unowned bot: {body}");
+
+    let (s, body) = hub
+        .call_as(
+            &admin_member_cookie,
+            Some(ws_no_owner_id),
+            "DELETE",
+            &format!("/api/bots/{unowned_id}/workspace"),
+            Some(json!({ "to": heir_id, "memory": "delete" })),
+        )
+        .await;
+    assert_eq!(s, 403, "non-ws-owner admin cannot delete memories: {body}");
+
+    let (s, out_admin) = hub
+        .call_as(
+            &admin_member_cookie,
+            Some(ws_no_owner_id),
+            "DELETE",
+            &format!("/api/bots/{unowned_id}/workspace"),
+            Some(json!({ "to": heir_id, "memory": "export" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "instance admin fallback owner for unowned bot export detach: {out_admin}"
+    );
+    assert!(
+        !hub.store
+            .bots()
+            .in_workspace(unowned_id, ws_no_owner_id)
+            .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_settings_and_drafts_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_models_a1";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_models_a1",
+        "MemberModelsA1",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let admin_member_token = "tok_admin_member_models_a1";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_admin_member_models_a1",
+        "sub_admin_member_models_a1",
+        "AdminMemberModelsA1",
+        "owner",
+        "default",
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    let ws_owner_token = "tok_ws_owner_models_a1";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_models_a1",
+        "sub_ws_owner_models_a1",
+        "WsOwnerModelsA1",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let patch_models_en = |cookie: &str, body: Value| {
+        let app = hub.app.clone();
+        let cookie = cookie.to_string();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/settings/models")
+                        .header("host", "127.0.0.1:18701")
+                        .header("cookie", format!("{cookie}; steve_ws=default"))
+                        .header("origin", "http://127.0.0.1:18701")
+                        .header("accept-language", "en")
+                        .header("x-steve-ws", "default")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let s = resp.status().as_u16();
+            let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            (s, v)
+        }
+    };
+
+    // 1. Plain member and instance-admin-who-is-ws-member are refused on PATCH /api/settings/models
+    //    (including invalid payloads refused with 403 before 400 validation).
+    for payload in [
+        json!({ "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } } }),
+        json!({ "agents": { "codex": "gpt-6-sol" } }),
+        json!({ "purposes": { "nope": null } }),
+    ] {
+        for (label, cookie) in [
+            ("member", &member_cookie),
+            ("admin_member", &admin_member_cookie),
+        ] {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "PATCH",
+                    "/api/settings/models",
+                    Some(payload.clone()),
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改模型设置")),
+                "{label} PATCH /api/settings/models must return 403 for {payload}: {body}"
+            );
+        }
+    }
+    let (s_en, en_body) = patch_models_en(
+        &member_cookie,
+        json!({ "agents": { "codex": "gpt-6-sol" } }),
+    )
+    .await;
+    assert_eq!(
+        (s_en, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only this workspace's owner can change model settings")
+        ),
+        "expected en 403: {en_body}"
+    );
+
+    // 2. Workspace owner (even with users.role = member) succeeds on PATCH /api/settings/models.
+    let (s, ok_view) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings/models",
+            Some(json!({ "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } }, "agents": { "codex": "gpt-6-sol" } })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "workspace owner PATCH /api/settings/models: {ok_view}"
+    );
+    assert_eq!(ok_view["purposes"][0]["effective"]["harness"], "codex");
+
+    // 3. Seeded `core.models.patch` draft apply & undo require workspace owner over HTTP.
+    let draft_id = hub
+        .store
+        .write::<_, steve_store::StoreError>(|w| {
+            Ok(ChangeSets(w)
+                .create(
+                    "default",
+                    &NewChangeset {
+                        target_type: "models".into(),
+                        target_id: None,
+                        target_revision: None,
+                        title: "设置 · 模型".into(),
+                        href: "#/settings/models".into(),
+                        changes: vec![],
+                        ops: vec![json!({
+                            "op": "core.models.patch",
+                            "patch": {
+                                "models.route": { "harness": "claude-code", "models": ["claude-sonnet-5-5"], "effort": "high" },
+                            },
+                        })],
+                        origin: "steve".into(),
+                        request: "test".into(),
+                        basis: "test".into(),
+                        created_by: "usr_ws_owner_models_a1".into(),
+                    },
+                )?
+                .id)
+        })
+        .unwrap();
+
+    for cookie in [&member_cookie, &admin_member_cookie] {
+        let (s, body) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/apply"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有工作空间主人可以修改模型设置")),
+            "non-ws-owner apply models draft must return 403: {body}"
+        );
+    }
+
+    let (s, applied) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{draft_id}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "ws owner apply models draft: {applied}");
+
+    for cookie in [&member_cookie, &admin_member_cookie] {
+        let (s, body) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有工作空间主人可以修改模型设置")),
+            "non-ws-owner undo models draft must return 403: {body}"
+        );
+    }
+
+    let (s, undone) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{draft_id}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "ws owner undo models draft: {undone}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_drop_requires_drafter_or_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let bob_token = "tok_bob_drop_a4";
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_drop_a4",
+        "BobDropA4",
+        &["default"],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    let carol_token = "tok_carol_drop_a4";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_carol_drop_a4",
+        "CarolDropA4",
+        &["default"],
+        carol_token,
+    )
+    .unwrap();
+    let carol_cookie = format!("steve_session={carol_token}");
+
+    let ws_owner_token = "tok_ws_owner_drop_a4";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_drop_a4",
+        "sub_ws_owner_drop_a4",
+        "WsOwnerDropA4",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let seed = |target_type: &str, created_by: &str| -> String {
+        hub.store
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        "default",
+                        &NewChangeset {
+                            target_type: target_type.into(),
+                            target_id: Some("general".into()),
+                            target_revision: None,
+                            title: "Drop draft test".into(),
+                            href: "#/settings/general".into(),
+                            changes: vec![],
+                            ops: vec![],
+                            origin: "me".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: created_by.into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+    let status_of = |id: &str| -> String {
+        hub.store
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let bob_core_1 = seed("settings", &bob_id);
+    let bob_core_2 = seed("settings", &bob_id);
+    let bob_mod_1 = seed("schedule", &bob_id);
+    let legacy_me = seed("settings", "me");
+
+    // 1. Non-drafter non-owner Carol is refused 403 on Bob's drafts (and localized in en too).
+    for id in [&bob_core_1, &bob_mod_1, &legacy_me] {
+        let (s, body) = hub
+            .call_as(
+                &carol_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{id}/drop"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有起草人本人或工作空间主人可以放弃这份草稿")),
+            "carol must return 403 dropping {id}: {body}"
+        );
+        assert_eq!(status_of(id), "draft");
+    }
+
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/config/{bob_core_1}/drop"))
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{carol_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), 1024 * 1024).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the person who drafted this change or this workspace's owner can drop it")
+        ),
+        "expected en 403 error: {en_body}"
+    );
+
+    // 2. Drafter Bob cannot drop unattributed legacy `"me"` draft, but CAN drop his own drafts.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{legacy_me}/drop"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "member cannot drop unattributed legacy draft: {body}"
+    );
+
+    for id in [&bob_core_1, &bob_mod_1] {
+        let (s, ok_out) = hub
+            .call_as(
+                &bob_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{id}/drop"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "drafter bob drop {id}: {ok_out}");
+        assert_eq!(status_of(id), "dropped");
+    }
+
+    // 3. Workspace owner (users.role = member) can drop Bob's draft and unattributed legacy draft.
+    for id in [&bob_core_2, &legacy_me] {
+        let (s, ok_out) = hub
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{id}/drop"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "ws owner drop {id}: {ok_out}");
+        assert_eq!(status_of(id), "dropped");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_workspace_settings_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_settings_a5";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_settings_a5",
+        "MemberSettingsA5",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let admin_member_token = "tok_admin_member_settings_a5";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_admin_member_settings_a5",
+        "sub_admin_member_settings_a5",
+        "AdminMemberSettingsA5",
+        "owner",
+        "default",
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    let ws_owner_token = "tok_ws_owner_settings_a5";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_settings_a5",
+        "sub_ws_owner_settings_a5",
+        "WsOwnerSettingsA5",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    // 1. All 4 shared switches, invalid value on shared switch, and mixed patch refuse non-owners with 403.
+    let mut mixed_payloads = vec![
+        json!({ "awayH": "8" }),
+        json!({ "reduceMotion": "开" }),
+        json!({ "quiet": "22:00 – 09:00" }),
+        json!({ "noExecutor": "steve" }),
+        json!({ "awayH": "bogus_invalid" }),
+        json!({ "depsAfter": "提醒我开始", "awayH": "8" }),
+        json!({ "depsAfter": "提醒我开始", "noExecutor": "steve" }),
+    ];
+    for cookie in [&member_cookie, &admin_member_cookie] {
+        for payload in &mixed_payloads {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "PATCH",
+                    "/api/settings",
+                    Some(payload.clone()),
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+                "non-ws-owner PATCH /api/settings {payload} must return 403: {body}"
+            );
+        }
+    }
+    // Mixed patch must not partially update non-owner setting `depsAfter`.
+    let initial_deps_after: String = hub
+        .store
+        .settings()
+        .get("default", "depsAfter", String::new())
+        .unwrap();
+    assert_ne!(initial_deps_after, "提醒我开始");
+
+    // English localization on 403.
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{member_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::from(json!({ "awayH": "8" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), 1024 * 1024).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only this workspace's owner can change this workspace setting")
+        ),
+        "expected en 403: {en_body}"
+    );
+
+    // 2. Non-owner workspace setting (e.g. `depsAfter`) stays writable by workspace members.
+    let (s, ok_out) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "depsAfter": "提醒我开始" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "member PATCH /api/settings depsAfter must still succeed: {ok_out}"
+    );
+
+    // 3. Workspace owner (users.role = member) succeeds on all 4 shared switches.
+    for payload in mixed_payloads.drain(..4) {
+        let (s, ok_out) = hub
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "PATCH",
+                "/api/settings",
+                Some(payload.clone()),
+            )
+            .await;
+        assert_eq!(s, 200, "ws owner PATCH /api/settings {payload}: {ok_out}");
+    }
+
+    // 4. Draft apply & undo over HTTP for all 4 shared switches require workspace owner.
+    for patch in [
+        json!({ "awayH": "2" }),
+        json!({ "reduceMotion": "关" }),
+        json!({ "quiet": "关闭" }),
+        json!({ "noExecutor": "steve" }),
+    ] {
+        let draft_id = hub
+            .store
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        "default",
+                        &NewChangeset {
+                            target_type: "settings".into(),
+                            target_id: Some("general".into()),
+                            target_revision: None,
+                            title: "设置 · 通用".into(),
+                            href: "#/settings/general".into(),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.settings.patch",
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "usr_ws_owner_settings_a5".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap();
+
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "POST",
+                    &format!("/api/config/{draft_id}/apply"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+                "non-ws-owner apply {patch}: {body}"
+            );
+        }
+
+        let (s, ok_out) = hub
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/apply"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "ws owner apply {patch}: {ok_out}");
+
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "POST",
+                    &format!("/api/config/{draft_id}/undo"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+                "non-ws-owner undo {patch}: {body}"
+            );
+        }
+
+        let (s, ok_out) = hub
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{draft_id}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "ws owner undo {patch}: {ok_out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_patch_refuses_concurrently_demoted_owner_inside_write_tx() {
+    let hub = TestHub::start().await;
+
+    let ws_owner_token = "tok_ws_owner_models_tx";
+    let ws_owner_id = "usr_ws_owner_models_tx";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        ws_owner_id,
+        "sub_ws_owner_models_tx",
+        "WsOwnerModelsTx",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    // Warm harness discovery so the concurrent call crosses `st.read` quickly while write lock is held.
+    let (warm_s, warm_v) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings/models",
+            Some(json!({ "purposes": { "title": null } })),
+        )
+        .await;
+    assert_eq!(warm_s, 200, "warm models patch failed: {warm_v}");
+
+    let store = hub.store.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        store
+            .write(|w| {
+                ready_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                steve_store::Members::new(w).set_role("default", ws_owner_id, "member")
+            })
+            .unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    let (status, body) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings/models",
+            Some(json!({
+                "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } }
+            })),
+        )
+        .await;
+    writer.join().unwrap();
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("只有工作空间主人可以修改模型设置")),
+        "concurrently demoted owner must be refused inside write tx: {body}"
+    );
+    let stored = hub
+        .store
+        .settings()
+        .get("default", "models.route", Value::Null)
+        .unwrap();
+    assert_eq!(
+        stored,
+        Value::Null,
+        "models.route must not be mutated after demotion: {stored}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_bot_remove_delete_concurrent_demotion_leaves_no_partial_state() {
+    let hub = TestHub::start().await;
+
+    let (s, bot) = hub
+        .call_as(
+            &hub.cookie,
+            Some("default"),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "A2TxBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bot}");
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+
+    let (s, mem) = hub
+        .call_as(
+            &hub.cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/bots/{bot_id}/memories"),
+            Some(json!({ "text": "A2_TX_MEM" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{mem}");
+
+    steve_store::testkit::hub::api::seed_bot_item(&hub.store, "default", "item_a2_tx", &bot_id)
+        .unwrap();
+
+    let ws_owner_token = "tok_ws_owner_a2_tx";
+    let ws_owner_id = "usr_ws_owner_a2_tx";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        ws_owner_id,
+        "sub_ws_owner_a2_tx",
+        "WsOwnerA2Tx",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let store = hub.store.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        store
+            .write(|w| {
+                ready_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                steve_store::Members::new(w).set_role("default", ws_owner_id, "member")
+            })
+            .unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    let (status, body) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "DELETE",
+            &format!("/api/bots/{bot_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "delete" })),
+        )
+        .await;
+    writer.join().unwrap();
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("只有工作空间主人可以在移出 Bot 时删除记忆")),
+        "concurrently demoted owner must receive 403: {body}"
+    );
+    assert!(
+        hub.store.bots().in_workspace(&bot_id, "default").unwrap(),
+        "403 removal must not detach bot from workspace"
+    );
+    assert_eq!(
+        hub.store
+            .items()
+            .get("item_a2_tx")
+            .unwrap()
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some(bot_id.as_str()),
+        "403 removal must not hand over assigned item"
+    );
+    assert_eq!(
+        hub.store.memories().list(&bot_id, "default").unwrap().len(),
+        1,
+        "403 removal must preserve bot memories"
+    );
+    let audits = hub
+        .store
+        .audit_page("default", "owner", None, 50)
+        .unwrap()
+        .entries;
+    assert!(
+        !audits
+            .iter()
+            .any(|a| a.action == "bot.remove_workspace" && a.target == bot_id),
+        "403 removal must not record bot.remove_workspace audit: {audits:?}"
     );
 }

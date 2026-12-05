@@ -12,7 +12,7 @@ import { isMacNativeApp } from "@/native-shell"
 import { useT } from "@/i18n"
 import { isChatRoute, MOBILE_TAB_KEYS, SIDEBAR_NAV, SIDEBAR_SCROLL_GROUPS, type SidebarNavKey } from "@/nav"
 import { useItemRunCounts } from "@/running-pill"
-import { LOADED_WEB_VERSION, st, useDecisionBadgeCount, useShellSelector } from "@/store"
+import { currentWorkspaceRole, LOADED_WEB_VERSION, st, useDecisionBadgeCount, useShellSelector } from "@/store"
 import { memberActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { useMe } from "@/mine"
@@ -146,7 +146,7 @@ function Account({ route, meOn, macApp }: { route: string; meOn: boolean; macApp
   const name = me?.name || t("core:sidebar.account")
   const actor = me ? memberActor(me, true) : { kind: "person" as const, name: "" }
   /* the role in the workspace open now (a workspace switch does not reload the page), the instance role until it is known */
-  const r = st.workspaces.find((w) => w.id === st.workspace?.id)?.role ?? me?.role ?? ""
+  const r = currentWorkspaceRole()
   const rolesLine = accountRolesLine(t, hubAdmin, r, st.workspace?.name, me?.email)
   const tooltip = rolesLine ? `${name} · ${rolesLine}` : `${name} · ${t("common:actor.kind.person")}`
   const on = meOn || route === "publications"

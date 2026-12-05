@@ -123,6 +123,17 @@ impl Members<'_, W<'_>> {
         )?;
         Ok(())
     }
+
+    pub fn set_role(&mut self, ws: &str, user: &str, role: &str) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("workspace_members")
+                .value("role", role)
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("user_id").eq(user)),
+        )?;
+        Ok(())
+    }
 }
 
 /// Instance upgrade requests from MCP require the sole member to be an instance owner.

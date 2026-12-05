@@ -60,8 +60,8 @@ export function UsedMark({ u, className }: { u?: Used; className?: string }) {
  * A searchable model select. `value` "" is the default (shown as `defaultLabel` when `allowDefault`).
  * Picking calls `onChange` with the id ("" for the default).
  */
-export function ModelPicker({ harness, value, onChange, allowDefault, defaultLabel, testId, className, placeholder, exclude = [], field }: {
-  harness: string; value: string; onChange: (m: string) => void; allowDefault?: boolean; defaultLabel?: string; testId?: string; className?: string; placeholder?: string; exclude?: string[]
+export function ModelPicker({ harness, value, onChange, allowDefault, defaultLabel, testId, className, placeholder, exclude = [], field, disabled }: {
+  harness: string; value: string; onChange: (m: string) => void; allowDefault?: boolean; defaultLabel?: string; testId?: string; className?: string; placeholder?: string; exclude?: string[]; disabled?: boolean
   /** the trigger as the affectUI Select field (settings-controls SetSelect, wide) beside which it sits; its styles come
    *  with that Select, so only pass it where a SetSelect is on the same page */
   field?: boolean
@@ -82,17 +82,17 @@ export function ModelPicker({ harness, value, onChange, allowDefault, defaultLab
   const markOf = (m: string) => (m && modelKind(m) !== "other" ? <ModelMark model={m} /> : <HarnessMark harness={harness} />)
   const mark = value || allowDefault ? markOf(value || (cat?.default ?? "")) : null
   return (
-    <Popover open={open} onOpenChange={(o) => { setOpen(o); if (!o) { setOther(false); setQ("") } }}>
+    <Popover open={disabled ? false : open} onOpenChange={(o) => { if (disabled) return; setOpen(o); if (!o) { setOther(false); setQ("") } }}>
       {field ? (
-        <div className={cn("ui-selc", className)} data-size="md" data-open={open || undefined}>
-          <PopoverTrigger render={<button type="button" role="combobox" aria-expanded={open} className="ui-selc__trigger" data-model-picker={testId ?? harness} />}>
+        <div className={cn("ui-selc", className)} data-size="md" data-open={(!disabled && open) || undefined} data-disabled={disabled ? "" : undefined}>
+          <PopoverTrigger render={<button type="button" role="combobox" disabled={disabled} aria-expanded={!disabled && open} className="ui-selc__trigger" data-model-picker={testId ?? harness} />}>
             {mark && <span className="ui-selc__icon" aria-hidden="true">{mark}</span>}
             <span className={cn("ui-selc__value", value && "type-code")} data-empty={value || allowDefault ? undefined : ""}>{shown}</span>
             <span className="ui-selc__chevron" aria-hidden="true"><ChevronDownIcon className="size-3.5" /></span>
           </PopoverTrigger>
         </div>
       ) : (
-        <PopoverTrigger render={<Button variant="outline" size="sm" role="combobox" aria-expanded={open} className={cn("h-8 w-full min-w-0 justify-between gap-2 rounded-lg px-2.5 font-normal", className)} data-model-picker={testId ?? harness} />}>
+        <PopoverTrigger render={<Button variant="outline" size="sm" role="combobox" disabled={disabled} aria-expanded={!disabled && open} className={cn("h-8 w-full min-w-0 justify-between gap-2 rounded-lg px-2.5 font-normal", className)} data-model-picker={testId ?? harness} />}>
           <span className="flex min-w-0 items-center gap-2">{mark}<span className={cn("min-w-0 truncate text-left", value ? "type-code" : "text-muted-foreground")}>{shown}</span></span>
           <ChevronsUpDownIcon className="size-3.5 shrink-0 opacity-50" />
         </PopoverTrigger>
