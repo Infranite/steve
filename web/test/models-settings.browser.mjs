@@ -34,12 +34,12 @@ const view = () => ({
   agents: [{ harness: 'claude-code', name: 'Claude Code', models: [], default: 'claude-sonnet-5-5', value: null }, { harness: 'codex', name: 'Codex', models: [], default: null, value: null }],
 })
 const catalog = (h) => ({ harness: h, name: h, source: 'mock', default: harnesses.find((x) => x.id === h).default_models[0], families: ['main'], models: (h === 'codex' ? ['gpt-6-astra', 'gpt-7'] : ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5']).map((id) => ({ id, label: id, family: 'main', via: null, note: null, efforts: [] })) })
-/* the Hub's state as far as the pane reads it: the harnesses by name */
-const state = () => ({ version: 'fixture', web_version: 'fixture', workspace: { id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }, workspaces: [], items: [], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: {}, sessions: [], devices: [],
+const wsObj = (role = 'owner') => ({ id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0, role })
+const state = (wsRole = 'owner', owner = true) => ({ version: 'fixture', web_version: 'fixture', owner, workspace: wsObj(wsRole), workspaces: [wsObj(wsRole)], items: [], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: {}, sessions: [], devices: [],
   runtimes: harnesses.map((h) => ({ id: h.id, name: h.name, ok: true, version: '', path: '', models: h.default_models, note: '' })) })
 const patches = []
 
-const run = async ({ width, height, scheme, flow }) => {
+const run = async ({ width, height, scheme, flow, wsRole = 'owner', owner = true }) => {
   const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height }, colorScheme: scheme, reducedMotion: 'reduce' })
   page.setDefaultTimeout(10000)
   const errors = []; page.on('pageerror', (e) => errors.push(e.message))
@@ -53,8 +53,8 @@ const run = async ({ width, height, scheme, flow }) => {
       data = view()
     } else if (u.pathname === '/api/settings/models') data = view()
     else if (u.pathname === '/api/system/models') data = catalog(u.searchParams.get('harness'))
-    else if (u.pathname === '/api/runtimes') data = state().runtimes
-    else if (u.pathname === '/api/shell') data = state()
+    else if (u.pathname === '/api/runtimes') data = state(wsRole, owner).runtimes
+    else if (u.pathname === '/api/shell') data = state(wsRole, owner)
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) })
   })
   const fits = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `overflow at ${width}px`)
@@ -134,5 +134,35 @@ try {
   await run({ width: 1280, height: 900, scheme: 'light', flow: true })
   steve.model = 'gpt-6-astra'; steve.models = ['gpt-6-astra']; custom = { route: fast, title: fast, disclosure: fast, flow: fast }
   for (const [width, height] of [[1280, 900], [390, 844]]) for (const scheme of ['light', 'dark']) await run({ width, height, scheme, flow: false })
-  console.log('PASS: default + exceptions, folded followers, side panel with fallbacks under 高级选项, save/inherit/revert, 运行记录 apart from config, 1280/390 × light/dark')
+
+  /* Non-workspace-owner (even instance admin): model overrides & agent defaults are read-only with owner-only notice. */
+  {
+    const beforePatches = patches.length
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce' })
+    const errors = []; page.on('pageerror', (e) => errors.push(e.message))
+    await page.route('**/*', async (route) => {
+      const u = new URL(route.request().url()); if (u.origin !== base) return route.abort(); if (!u.pathname.startsWith('/api/')) return route.continue()
+      if (u.pathname === '/api/settings/models' && route.request().method() === 'PATCH') { patches.push(route.request().postDataJSON()); return route.fulfill({ status: 403, json: {} }) }
+      if (u.pathname === '/api/settings/models') return route.fulfill({ status: 200, json: view() })
+      if (u.pathname === '/api/system/models') return route.fulfill({ status: 200, json: catalog(u.searchParams.get('harness')) })
+      if (u.pathname === '/api/runtimes') return route.fulfill({ status: 200, json: state('member', true).runtimes })
+      if (u.pathname === '/api/shell') return route.fulfill({ status: 200, json: state('member', true) })
+      return route.fulfill({ status: 404, json: {} })
+    })
+    await page.goto(base + '/test/fixtures/models-settings.html')
+    const ownerNote = page.locator('[data-models-owner-only]')
+    await ownerNote.waitFor()
+    assert.match(await ownerNote.innerText(), /工作空间主人/)
+    await page.locator('[data-models-advanced-toggle]').click()
+    assert.equal(await page.locator('[data-add-override]').count(), 0)
+    await page.locator('[data-purpose=route]').click()
+    assert.equal(await page.locator('[data-slot="sheet-content"]').count(), 0, 'non-ws-owner cannot open override editor sheet')
+    assert.equal(await page.locator('[data-model-picker="agent-claude-code"]').isDisabled(), true)
+    assert.equal(await page.locator('[data-model-picker="agent-codex"]').isDisabled(), true)
+    assert.equal(patches.length, beforePatches)
+    if (shots) await page.screenshot({ path: `${shots}/models-non-ws-owner-1280-light.png`, fullPage: true })
+    assert.deepEqual(errors, [])
+    await page.close()
+  }
+  console.log('PASS: default + exceptions, folded followers, side panel with fallbacks under 高级选项, save/inherit/revert, 运行记录 apart from config, 1280/390 × light/dark + non-ws-owner read-only')
 } finally { await browser.close() }

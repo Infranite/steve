@@ -11,7 +11,7 @@ import { go, Page, Row, Segmented, Meta, Empty, Chips, Panel, Section, Note, Bla
 import { ActorAvatar } from "@/components/actor-avatar"
 import { cn } from "cn"
 import { Select } from "@/view-shared"
-import { st, tm, botName, toast, useShellStore } from "@/store"
+import { isWorkspaceOwner, st, tm, botName, toast, useShellStore } from "@/store"
 import { accountsApi, type RAccount } from "@/api/accounts"
 import { vaultApi, keyStoreState, SENS_LABEL, MODE_LABEL, USE_STATUS, type RItem, type RField, type RUse, type RVaultStatus, type Sensitivity } from "@/api/vault"
 import { useBusy, report } from "@/accounts/load"
@@ -66,14 +66,10 @@ export function RecoveryCode({ code, onDone, title }: { code: string; onDone: ()
     </div>
   )
 }
-function isWsOwner() {
-  return st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
-}
-
 function EnableVault({ onDone }: { onDone: () => void }) {
   const t = useT()
   useShellStore()
-  const wsOwner = isWsOwner()
+  const wsOwner = isWorkspaceOwner()
   const [code, setCode] = useState<string | null>(null), [busy, act] = useBusy()
   if (code) return <RecoveryCode code={code} onDone={() => { setCode(null); onDone() }} />
   return (
@@ -90,7 +86,7 @@ function EnableVault({ onDone }: { onDone: () => void }) {
 function KeychainBanner({ s }: { s: RVaultStatus }) {
   const t = useT()
   useShellStore()
-  const wsOwner = isWsOwner()
+  const wsOwner = isWorkspaceOwner()
   return s.initialized && s.keychain !== "ok" ? <Notice tone="attention" className="mb-8" role="alert" data-keychain={s.keychain}>{t("vault:keychainBanner", { state: keyStoreState(s) })}{s.keychain === "missing" && (wsOwner ? <> · <a className="font-medium steve-link" href="#/settings/vault">{t("vault:recoverWithCode")}</a></> : <> · {t("vault:settings.ownerOnly")}</>)}</Notice> : null
 }
 

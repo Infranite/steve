@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { TextField } from "@/components/ui/input"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Row, Empty, go, Panel, Section, Loading, FieldRow, Notice } from "@/ui"
-import { st, tm, useShellStore } from "@/store"
+import { isWorkspaceOwner, tm, useShellStore } from "@/store"
 import { vaultApi, keyStoreState } from "@/api/vault"
 import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -20,7 +20,7 @@ export const VAULT_CAT: [string, string, any, string] = lazy<[string, string, an
 export function VaultSettingsPane() {
   const t = useT()
   useShellStore()
-  const wsOwner = st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
+  const wsOwner = isWorkspaceOwner()
   const L = useHubQuery(["vault", "settings"], async () => {
     const status = await vaultApi.status()
     const passkeys = status.initialized ? await vaultApi.passkeys().then(
@@ -42,7 +42,7 @@ export function VaultSettingsPane() {
     <Panel>{wsOwner ? <FieldRow autoComplete="off" onSubmit={async (e) => { e.preventDefault(); const r = await act(() => vaultApi.recover(code.trim()), t("vault:settings.recovered")); setCode(""); if (r) void L.reload() }}>
       <TextField size="sm" className="min-w-0 flex-1" inputClassName="font-mono" aria-label={t("vault:recovery.label")} type="password" autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} placeholder={t("vault:settings.recoverPlaceholder")} data-recover-code />
       <Button size="sm" variant={bad ? "default" : "outline"} type="submit" disabled={busy || !code.trim()} data-recover>{t("vault:settings.recover")}</Button>
-    </FieldRow> : <div className="px-3 py-3 type-callout text-muted-foreground" data-vault-recover-owner-only>{t("vault:settings.ownerOnly")}</div>}</Panel>
+    </FieldRow> : <Row title={t("vault:settings.recover")} sub={t("vault:settings.ownerOnly")} data-vault-recover-owner-only />}</Panel>
   </Section>
   return (
     <div className="flex flex-col gap-8" data-vault-settings-pane>

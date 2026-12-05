@@ -462,6 +462,8 @@ export default {
     addRow: "Add row",
     reset: "Default prices restored",
     resetButton: "Restore defaults",
+    ownerOnly: "Only this workspace's owner can edit the price table.",
+    rebuildOwnerOnly: "Only this workspace's owner can rebuild stats.",
     tzSection: "Time zone for splitting days",
     tz: "Time zone",
     tzSub: "Days are split in the workspace owner's time zone; changing it in Me automatically rebuilds stats.",

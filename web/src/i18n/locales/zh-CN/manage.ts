@@ -169,6 +169,8 @@ export default {
     handTo: "交给",
     itsMemories_other: "它的 {{count}} 条记忆",
     export: "导出",
+    ownerOnlyMenu: "仅工作空间主人或 Bot 所有者可移除",
+    memoryExportOnly: "导出（仅工作空间主人可在移出时直接删除记忆）",
   },
   /* the three starter bots; their name, role and rules become the new bot's own text */
   tpl: {

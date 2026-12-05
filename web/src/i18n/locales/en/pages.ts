@@ -58,6 +58,7 @@ export default {
     pairExpired: "The QR code has expired; refresh to make a new one",
   },
   models: {
+    ownerOnly: "Only this workspace's owner can change model overrides and new-conversation defaults for this workspace.",
     roles: {
       judgesFollow: "Purposes without individual overrides follow the primary/lightweight allocation.",
       primary: "Primary model",

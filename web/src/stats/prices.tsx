@@ -8,7 +8,7 @@ import { TextField } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { stats, type Price, type Prices, type Quote } from "@/api/stats"
 import { TimezoneFollowInline } from "@/timezone"
-import { st, toast, useShellStore } from "@/store"
+import { isWorkspaceOwner, st, toast, useShellStore } from "@/store"
 import { Group, Notice, Row, SectionLabel } from "@/ui"
 import { t, useT } from "@/i18n"
 import { num } from "@/i18n/format"
@@ -79,6 +79,8 @@ const badField = (msg: string): [number, string] | null => { const m = msg.match
 
 export function StatsSettingsPane() {
   const t = useT()
+  useShellStore()
+  const wsOwner = isWorkspaceOwner()
   const d = useHubQuery(["stats", "prices"], () => stats.prices())
   const reload = d.reload
   const [rows, setRows] = useState<Draft[] | null>(null)
@@ -128,7 +130,7 @@ export function StatsSettingsPane() {
                     </td>
                     {cols.map(([k]) => <td key={k} className="py-2 pl-3 text-right tabular-nums">{q ? money(q[k] as number) : "—"}</td>)}
                     <td className="py-2 pl-3 text-right tabular-nums text-muted-foreground">{fmtN(m.tokens)}</td>
-                    <td className="py-2 pl-1 text-right">{m.model && q?.source !== "table" && <Button size="xs" variant="ghost" className="text-blue" disabled={inTable(m.model)} onClick={() => add(m.model, q)} data-price-override={m.model}>{q ? t("stats:prices.override") : t("stats:prices.addPrice")}</Button>}</td>
+                    <td className="py-2 pl-1 text-right">{wsOwner && m.model && q?.source !== "table" && <Button size="xs" variant="ghost" className="text-blue" disabled={inTable(m.model)} onClick={() => add(m.model, q)} data-price-override={m.model}>{q ? t("stats:prices.override") : t("stats:prices.addPrice")}</Button>}</td>
                   </tr>
                 )
               })}</tbody>
@@ -140,26 +142,29 @@ export function StatsSettingsPane() {
       <section>
         <SectionLabel right={v.custom ? <span className="type-footnote">{t("stats:prices.custom")}</span> : <span className="type-footnote">{t("stats:prices.default")}</span>}>{t("stats:prices.table")} <span className="font-normal">{t("stats:prices.tableSub")}</span></SectionLabel>
         <p className="mb-3 type-callout text-muted-foreground">{t("stats:prices.tableIntro")}</p>
+        {!wsOwner && <Notice tone="neutral" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</Notice>}
         <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
           <table className="w-full min-w-[620px] type-callout" aria-label={t("stats:prices.table")}>
             <thead className="border-b text-left type-footnote text-muted-foreground"><tr><th className="py-2 font-medium">{t("stats:col.model")}</th>{cols.map(([, l]) => <th key={l} className="w-20 py-2 pl-2 font-medium">{l}</th>)}<th className="py-2 pl-2 font-medium">{t("stats:col.note")}</th><th className="w-8" /></tr></thead>
             <tbody>{list.map((r, i) => (
               <tr key={i} className="border-b last:border-0" data-price-row={i}>
-                <td className="py-1.5"><TextField size="sm" value={r.match} onChange={(e) => set(i, "match", e.target.value)} aria-label={t("stats:prices.rowModel", { n: i + 1 })} error={bad?.[0] === i && bad[1] === "match"} inputClassName="type-code" placeholder={t("stats:prices.matchPlaceholder")} /></td>
-                {cols.map(([k, l]) => <td key={k} className="py-1.5 pl-2"><TextField size="sm" inputMode="decimal" value={r[k as keyof Draft]} onChange={(e) => set(i, k as keyof Draft, e.target.value)} aria-label={t("stats:prices.rowPrice", { n: i + 1, col: l })} error={bad?.[0] === i && bad[1] === k} inputClassName="text-right tabular-nums" /></td>)}
-                <td className="py-1.5 pl-2"><TextField size="sm" value={r.note} onChange={(e) => set(i, "note", e.target.value)} aria-label={t("stats:prices.rowNote", { n: i + 1 })} /></td>
-                <td className="py-1.5 pl-1"><Button size="icon-xs" variant="ghost" className="text-muted-foreground" aria-label={t("stats:prices.rowDelete", { n: i + 1 })} onClick={() => setRows(list.filter((_, n) => n !== i))}><TrashIcon /></Button></td>
+                <td className="py-1.5"><TextField size="sm" disabled={!wsOwner} value={r.match} onChange={(e) => set(i, "match", e.target.value)} aria-label={t("stats:prices.rowModel", { n: i + 1 })} error={bad?.[0] === i && bad[1] === "match"} inputClassName="type-code" placeholder={t("stats:prices.matchPlaceholder")} /></td>
+                {cols.map(([k, l]) => <td key={k} className="py-1.5 pl-2"><TextField size="sm" disabled={!wsOwner} inputMode="decimal" value={r[k as keyof Draft]} onChange={(e) => set(i, k as keyof Draft, e.target.value)} aria-label={t("stats:prices.rowPrice", { n: i + 1, col: l })} error={bad?.[0] === i && bad[1] === k} inputClassName="text-right tabular-nums" /></td>)}
+                <td className="py-1.5 pl-2"><TextField size="sm" disabled={!wsOwner} value={r.note} onChange={(e) => set(i, "note", e.target.value)} aria-label={t("stats:prices.rowNote", { n: i + 1 })} /></td>
+                <td className="py-1.5 pl-1">{wsOwner && <Button size="icon-xs" variant="ghost" className="text-muted-foreground" aria-label={t("stats:prices.rowDelete", { n: i + 1 })} onClick={() => setRows(list.filter((_, n) => n !== i))}><TrashIcon /></Button>}</td>
               </tr>
             ))}</tbody>
           </table>
         </div>
         {err && <div className="mt-2 type-footnote text-destructive" role="alert" data-price-error>{err}</div>}
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={() => add()} data-price-add><PlusIcon />{t("stats:prices.addRow")}</Button>
-          <span className="flex-1" />
-          {v.custom && <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void save(null, t("stats:prices.reset"))} data-price-reset>{t("stats:prices.resetButton")}</Button>}
-          <Button size="sm" disabled={busy || !dirty} onClick={submit} data-price-save>{busy && <Spinner />}{t("common:action.save")}</Button>
-        </div>
+        {wsOwner && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="ghost" onClick={() => add()} data-price-add><PlusIcon />{t("stats:prices.addRow")}</Button>
+            <span className="flex-1" />
+            {v.custom && <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void save(null, t("stats:prices.reset"))} data-price-reset>{t("stats:prices.resetButton")}</Button>}
+            <Button size="sm" disabled={busy || !dirty} onClick={submit} data-price-save>{busy && <Spinner />}{t("common:action.save")}</Button>
+          </div>
+        )}
       </section>
       <section>
         <SectionLabel>{t("stats:prices.tzSection")}</SectionLabel>
@@ -174,7 +179,9 @@ export function StatsSettingsPane() {
             )}
           </Row>
           <Row title={t("stats:prices.rebuild")} sub={t("stats:prices.rebuildSub")}>
-            <Button size="sm" variant="outline" onClick={() => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e)))} data-stats-rebuild>{t("stats:prices.rebuildButton")}</Button>
+            {wsOwner
+              ? <Button size="sm" variant="outline" onClick={() => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e)))} data-stats-rebuild>{t("stats:prices.rebuildButton")}</Button>
+              : <span className="type-footnote text-muted-foreground" data-stats-rebuild-owner-only>{t("stats:prices.rebuildOwnerOnly")}</span>}
           </Row>
         </Group>
       </section>

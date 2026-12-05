@@ -222,7 +222,7 @@ export type RNodeHarnessReport = NodeHarnessReportView
 export type RMissingCommandDiagnostic = MissingCommandDiagnostic
 export type RTranscriptPage = { events: REvent[]; next: number | null }
 export type REvent = { seq: number; ts: number; kind: string; data: any }
-export type Proposal = { id: string; title: string; target: { kind: string; id?: string }; href: string; changes: { label: string; from: string; to: string }[]; patch?: Record<string, unknown> }
+export type Proposal = { id: string; title: string; target: { kind: string; id?: string }; href: string; changes: { label: string; from: string; to: string }[]; created_by?: string; patch?: Record<string, unknown> }
 export type LocalSession = { key: string; harness: string; title: string; cwd: string; when: number; size: number; imported: boolean }
 /** a newer Steve release the Hub's last version check found (`owner`: this user may install it) */
 export type StateUpdate = { version: string; owner: boolean }

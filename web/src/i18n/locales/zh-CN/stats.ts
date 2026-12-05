@@ -442,6 +442,8 @@ export default {
     addRow: "加一行",
     reset: "已恢复默认价格",
     resetButton: "恢复默认",
+    ownerOnly: "只有工作空间主人可以修改价格表。",
+    rebuildOwnerOnly: "只有工作空间主人可以重建统计。",
     tzSection: "按哪个时区切天",
     tz: "时区",
     tzSub: "按工作空间所有者的时区切天，在「我」修改后会自动按新时区重建统计。",

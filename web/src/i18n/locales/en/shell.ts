@@ -617,6 +617,8 @@ export default {
     drop: "Discard",
     apply: "Apply",
     mainBotModelOwnerOnly: "Only the instance admin can apply or undo main Bot model changes",
+    modelsOwnerOnly: "Only this workspace's owner can apply or undo model setting changes",
+    dropOwnerOnly: "Only the person who drafted this change or this workspace's owner can drop it",
     noChange: "Couldn't tell what to change in “{{title}}”. Try putting it another way?",
     askDraft: "Ask Steve to draft",
     drafting: "Steve is drafting…",

@@ -61,6 +61,7 @@ export default {
   },
   /* Settings · 模型 (models-settings.tsx) */
   models: {
+    ownerOnly: "只有工作空间主人可以修改当前工作空间的模型配置与新会话默认模型。",
     roles: {
       judgesFollow: "未逐项覆盖的用途按主力／轻量分配运行。",
       primary: "主力模型",

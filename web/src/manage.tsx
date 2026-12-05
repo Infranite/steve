@@ -28,11 +28,11 @@ import { MemoryPanel, type Memory } from "@/components/affect/memory-panel"
 import { AutonomyChoice } from "@/components/affect/agent-permissions"
 import { PermissionPolicyPanel } from "@/approval"
 import {
-  st, botName, formatBotName, ownsBot, PRO, ACC, PERM, permModes, runtimeName, defaultHarness, saveBot, makeBot, draftBot, deleteBot, removeBotFromWorkspace, dupBot, addMem, editMem, delMem, setBotWorkspaces, tag, tagLabel, tagDesc, tagUses, TAG_CATS, KIND_CAT, DOMAIN_CATS, isKind, kindTags, makeTag, saveTag, deleteTag, mergeTag, setTags, it,
+  st, botName, formatBotName, isWorkspaceOwner, ownsBot, PRO, ACC, PERM, permModes, runtimeName, defaultHarness, saveBot, makeBot, draftBot, deleteBot, removeBotFromWorkspace, dupBot, addMem, editMem, delMem, setBotWorkspaces, tag, tagLabel, tagDesc, tagUses, TAG_CATS, KIND_CAT, DOMAIN_CATS, isKind, kindTags, makeTag, saveTag, deleteTag, mergeTag, setTags, it,
   setSetting, toast, emit, closedSt, type ExecutionSurface,
 } from "@/store"
 import { api } from "@/api"
-import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Pill, Tile, Chevron, Loading, LIFT, Blank, Strip, EASE } from "@/ui"
+import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Notice, Pill, Tile, Chevron, Loading, LIFT, Blank, Strip, EASE } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { PersonasSection } from "@/channels/persona"
 import { OwnerChip } from "@/people/owner-chip"
@@ -140,15 +140,22 @@ function BotCard({ k, teams, title, sub, meta, action, off, size = 36, as }: { k
   )
 }
 function BotMenu({ k, align = "end" }: { k: string; align?: "end" | "start" }) {
+  useShellStore()
   const t = useT()
   const b = st.bots[k]
+  const canRemove = isWorkspaceOwner() || ownsBot(b?.owner)
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("common:action.more")} className="text-muted-foreground" data-bot-menu={k} />}><MoreHorizontalIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align={align} className="min-w-40">
         <DropdownMenuItem onClick={() => { botTab = "设置"; go("#/bots/" + k) }}><PencilIcon />{t("common:action.edit")}</DropdownMenuItem>
         <DropdownMenuItem onClick={async () => { const nk = await dupBot(k); if (nk) { botTab = "设置"; go("#/bots/" + nk) } }} data-dup-bot><CopyIcon />{t("common:action.copy")}</DropdownMenuItem>
-        {!b?.main && <><DropdownMenuSeparator /><DropdownMenuItem variant="destructive" onClick={() => openSheet("deleteBot", { k })} data-del-bot={k}><TrashIcon />{t("common:action.delete")}</DropdownMenuItem></>}
+        {!b?.main && <>
+          <DropdownMenuSeparator />
+          {canRemove
+            ? <DropdownMenuItem variant="destructive" onClick={() => openSheet("deleteBot", { k })} data-del-bot={k}><TrashIcon />{t("common:action.delete")}</DropdownMenuItem>
+            : <DropdownMenuItem disabled data-del-bot-owner-only={k}><TrashIcon /><span>{t("common:action.delete")} · {t("manage:del.ownerOnlyMenu")}</span></DropdownMenuItem>}
+        </>}
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -159,18 +166,23 @@ export function DeleteBotDialog({ k }: { k: string }) {
   const memories = useBotMemories(k)
   const t = useT()
   const b = st.bots[k]
+  const wsOwner = isWorkspaceOwner()
   const canDeleteGlobally = b ? ownsBot(b.owner) : false
+  const canRemove = wsOwner || canDeleteGlobally
   const multiWorkspace = (b?.workspaces.length ?? 0) > 1
   const [scope, setScope] = useState<"workspace" | "global">(() => (canDeleteGlobally && !multiWorkspace ? "global" : "workspace"))
   const [to, setTo] = useState("steve"), [mem, setMem] = useState<"delete" | "export">("export")
   if (!b) return null
   const effectiveScope: "workspace" | "global" = canDeleteGlobally ? scope : "workspace"
+  const canDeleteMemories = effectiveScope === "global" ? canDeleteGlobally : wsOwner
+  const effectiveMem: "delete" | "export" = canDeleteMemories ? mem : "export"
   const mine = getItems().filter((i) => i.b === k && !closedSt(i.st))
   const confirm = () => {
+    if (!canRemove) return
     closeSheet()
     go("#/bots")
-    if (effectiveScope === "global") void deleteBot(k, to, mem)
-    else void removeBotFromWorkspace(k, to, mem)
+    if (effectiveScope === "global") void deleteBot(k, to, effectiveMem)
+    else void removeBotFromWorkspace(k, to, effectiveMem)
   }
   return (
     <AlertDialog open onOpenChange={(o) => !o && closeSheet()}>
@@ -178,16 +190,20 @@ export function DeleteBotDialog({ k }: { k: string }) {
         <AlertDialogHeader><AlertDialogTitle>{effectiveScope === "global" ? t("manage:del.title", { name: b.n }) : t("manage:del.removeTitle", { name: b.n })}</AlertDialogTitle>
           <AlertDialogDescription>{effectiveScope === "global" ? t("manage:del.desc", { count: mine.length }) : t("manage:del.removeDesc", { count: mine.length })}</AlertDialogDescription></AlertDialogHeader>
         <FieldGroup className="gap-4">
+          {!canRemove && <Notice tone="neutral" data-del-bot-owner-only={k}>{t("manage:del.ownerOnlyMenu")}</Notice>}
           {canDeleteGlobally && (
             <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.scope")}</FieldLabel>
               <Segmented size="sm" value={effectiveScope} onChange={setScope} options={[["workspace", t("manage:del.scopeWorkspace")], ["global", t("manage:del.scopeGlobal")]] as const} /></Field>
           )}
           <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.handTo")}</FieldLabel>
             <SetSelect testId="del-to" label={t("manage:del.handTo")} value={to} onChange={setTo} options={Object.keys(st.bots).filter((x) => x !== k && st.bots[x].on).map((x) => ({ v: x, l: botName(x) }))} /></Field>
-          <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.itsMemories", { count: memories?.length ?? 0 })}</FieldLabel><Segmented size="sm" value={mem} onChange={setMem} options={[["export", t("manage:del.export")], ["delete", t("common:action.delete")]] as const} /></Field>
+          <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.itsMemories", { count: memories?.length ?? 0 })}</FieldLabel>
+            {canDeleteMemories
+              ? <Segmented size="sm" value={effectiveMem} onChange={setMem} options={[["export", t("manage:del.export")], ["delete", t("common:action.delete")]] as const} />
+              : <span className="type-footnote text-muted-foreground" data-del-memory-owner-only>{t("manage:del.memoryExportOnly")}</span>}</Field>
         </FieldGroup>
         <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" data-del-bot-confirm onClick={confirm}>{effectiveScope === "global" ? t("common:action.delete") : t("manage:del.removeAction")}</AlertDialogAction></AlertDialogFooter>
+          <AlertDialogAction variant="destructive" disabled={!canRemove} data-del-bot-confirm onClick={confirm}>{effectiveScope === "global" ? t("common:action.delete") : t("manage:del.removeAction")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   )
@@ -666,7 +682,7 @@ function Pane({ id }: { id: string }) {
   if (id === "data") {
     const [keep90d, keep1y, keepForever] = WORKSPACE_SETTING_VALUES.keepSess
     const keepSess = c.keepSess || WORKSPACE_SETTING_DEFAULTS.keepSess
-    const wsOwner = st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
+    const wsOwner = isWorkspaceOwner()
     return <div className="flex flex-col gap-8">
       <HubData />
       <WorkspaceDisk />

@@ -680,10 +680,19 @@ function hasCompletedResearchRun(run: string): boolean {
   return completedResearchRuns.has(run)
 }
 
+export function currentWorkspaceRole(): string {
+  return st.workspaces.find((w) => w.id === st.workspace?.id)?.role ?? st.me?.role ?? ""
+}
+
+export function isWorkspaceOwner(): boolean {
+  return st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
+}
+
 export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_effort", "fallback_surfaces"])
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
+export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
 
 export function proposalRequiresInstanceAdmin(p: {
   targetRef?: { kind?: string; id?: string } | null
@@ -695,6 +704,26 @@ export function proposalRequiresInstanceAdmin(p: {
   return target?.kind === "bot" && isMainBotId(target.id) && touchesMainBotModel(p.patch)
 }
 
+export function proposalRequiresWorkspaceOwner(p: {
+  targetRef?: { kind?: string; id?: string } | null
+  target?: { kind?: string; id?: string } | string | null
+  patch?: Record<string, unknown> | null
+} | null | undefined): boolean {
+  if (!p) return false
+  const target = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
+  return target?.kind === "models"
+}
+
+export function canDropProposal(p: {
+  createdBy?: string | null
+  created_by?: string | null
+} | null | undefined): boolean {
+  if (isWorkspaceOwner()) return true
+  const creator = p?.createdBy ?? p?.created_by ?? ""
+  if (!creator || UNATTRIBUTED_DRAFT_CREATORS.has(creator)) return false
+  return !!st.me?.user_id && creator === st.me.user_id
+}
+
 const proposals = new Map<string, any>()
 /** a drafted change as the prototype's Proposal: apply/undo/drop call the Hub. The Hub keeps what became of a
  * conversation card (`state`); until it says so, what this page just did stands. */
@@ -703,10 +732,11 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
   if (cur) {
     if (p.target !== undefined) cur.targetRef = p.target
     if (p.patch !== undefined) cur.patch = p.patch
+    if (p.created_by !== undefined) cur.createdBy = p.created_by
     if (!cur.touched || state === cur.state) { cur.state = state; cur.touched = false }
     return cur
   }
-  const x: any = { title: p.title, target: p.title, targetRef: p.target, href: p.href, changes: p.changes, patch: p.patch, state, id: p.id, touched: false }
+  const x: any = { title: p.title, target: p.title, targetRef: p.target, href: p.href, changes: p.changes, createdBy: p.created_by, patch: p.patch, state, id: p.id, touched: false }
   const set = (s: typeof state) => { x.state = s; x.touched = true; emit() }
   /* a field changed again since this change keeps its value: the Hub names it (`kept`) */
   x.undo = async () => {
@@ -717,7 +747,7 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
     const r = await call(api.apply(p.id))
     if (r) {
       set("applied")
-      const canUndo = !proposalRequiresInstanceAdmin(x) || st.owner
+      const canUndo = (!proposalRequiresInstanceAdmin(x) || st.owner) && (!proposalRequiresWorkspaceOwner(x) || isWorkspaceOwner())
       toast(t("core:toast.applied"), canUndo ? { action: { label: t("core:toast.undo"), onClick: () => void x.undo() } } : undefined)
     }
   }

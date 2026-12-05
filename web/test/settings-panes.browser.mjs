@@ -21,6 +21,8 @@ const open = async (pane, { width = 1440, theme = "light", role = "owner" } = {}
     calls.push({ method: r.method(), path: u.pathname, body: r.postData() ? JSON.parse(r.postData()) : null })
     // a save's refresh never lands by itself here: the test lands it with __land when it wants to
     if (u.pathname === "/api/shell") return
+    if (u.pathname === "/api/vault/status" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ initialized: true, keychain: "locked", kek_version: 1, rotating: false }) })
+    if (u.pathname === "/api/vault/passkeys" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
     if (u.pathname === "/api/permission-policy" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
     if (["PATCH", "DELETE", "POST"].includes(r.method())) return route.fulfill({ contentType: "application/json", body: "{}" })
     return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
@@ -99,6 +101,16 @@ try {
     assert.match(await note.innerText(), /只有工作空间所有者可以清除/)
     assert.equal(await page.locator('[data-danger="clear-mem"] [data-danger-open-btn]').count(), 0)
     assert.equal(calls.filter((c) => c.method === "DELETE").length, 0)
+    await page.close()
+  }
+
+  /* S4: VaultSettingsPane uses <Row role="listitem"> for non-owner recovery notice. */
+  {
+    const { page } = await open("vault", { width: 1440, role: "member" })
+    const row = page.locator("[data-vault-recover-owner-only]")
+    await row.waitFor()
+    assert.equal(await row.getAttribute("role"), "listitem")
+    if (shots) await page.screenshot({ path: `${shots}/settings-vault-member-1440.png`, fullPage: true, animations: "disabled" })
     await page.close()
   }
 

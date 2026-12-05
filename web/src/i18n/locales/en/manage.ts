@@ -174,6 +174,8 @@ export default {
     itsMemories_one: "Its {{count}} memory",
     itsMemories_other: "Its {{count}} memories",
     export: "Export",
+    ownerOnlyMenu: "Only this workspace's owner or the bot owner can remove",
+    memoryExportOnly: "Export (only this workspace's owner can delete memories on removal)",
   },
   tpl: {
     reviewName: "Review",
