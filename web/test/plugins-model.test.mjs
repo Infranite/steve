@@ -545,10 +545,10 @@ test("unsupportedReasonSpec distinguishes retired protocols from newer Hub requi
 
 test("pluginLeftovers sorts installs before instances, builds typed removal targets, and rolls into attention indicators", () => {
   const leftovers = [
-    { kind: "instance", key: "inst_b", id: "inst_b", reason: "unreadable" },
-    { kind: "install", key: "z-lib/old-im", store: "z-lib", plugin: "old-im", reason: "invalid_manifest" },
-    { kind: "instance", key: "inst_a", id: "inst_a", reason: "missing_manifest" },
-    { kind: "install", key: "a-lib/bad.pkg", store: "a-lib", plugin: "bad.pkg", reason: "invalid_id" },
+    { kind: "instance", key: "inst_b", id: "inst_b", reason: "unreadable", removable: true },
+    { kind: "install", key: "z-lib/old-im", store: "z-lib", plugin: "old-im", reason: "invalid_manifest", removable: true },
+    { kind: "instance", key: "inst_a", id: "inst_a", reason: "missing_manifest", removable: true },
+    { kind: "install", key: "a-lib/bad.pkg", store: "a-lib", plugin: "bad.pkg", reason: "invalid_id", removable: true },
   ]
   const view = { target: "aarch64-apple-darwin", owner: true, stores: [], leftovers }
   const sorted = m.pluginLeftovers(view)
@@ -558,7 +558,10 @@ test("pluginLeftovers sorts installs before instances, builds typed removal targ
   )
   assert.deepEqual(m.pluginLeftoverTarget(sorted[0]), { kind: "install", store: "a-lib", plugin: "bad.pkg" })
   assert.deepEqual(m.pluginLeftoverTarget(sorted[2]), { kind: "instance", id: "inst_a" })
-  assert.equal(m.pluginLeftoverTarget({ kind: "install", key: "broken", reason: "invalid_manifest" }), null)
+  assert.equal(
+    m.pluginLeftoverTarget({ kind: "install", key: "broken", reason: "invalid_manifest", removable: true }),
+    null,
+  )
   assert.equal(m.leftoverReasonKey("missing_manifest"), "pages:plugins.leftoverReason.missingManifest")
   assert.equal(m.leftoverReasonKey("unreadable"), "pages:plugins.leftoverReason.unreadable")
   assert.equal(
@@ -580,6 +583,13 @@ test("pluginLeftovers sorts installs before instances, builds typed removal targ
   assert.equal(
     m.canRemoveLeftover(
       { kind: "instance", key: "inst_temp_default", id: "inst_temp_default", reason: "temporarily_unreadable" },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_missing_flag", id: "inst_missing_flag", reason: "invalid_manifest" },
       true,
     ),
     false,

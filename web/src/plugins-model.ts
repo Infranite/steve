@@ -603,7 +603,7 @@ export function canRemoveLeftover(item: PluginLeftover, owner: boolean): boolean
   return (
     owner &&
     item.reason !== "temporarily_unreadable" &&
-    item.removable !== false &&
+    item.removable === true &&
     pluginLeftoverTarget(item) !== null
   )
 }

@@ -81,7 +81,7 @@ export type PluginLeftover = {
   id?: string
   reason: PluginLeftoverReason
   /** `false` when manifest probing hit a transient I/O error or the entry is still active/referenced. */
-  removable?: boolean
+  removable: boolean
 }
 export type PluginLeftoverTarget =
   | { kind: "install"; store: string; plugin: string }
