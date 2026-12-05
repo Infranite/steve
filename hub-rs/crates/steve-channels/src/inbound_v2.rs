@@ -1374,11 +1374,66 @@ pub fn member_sync_inflight_waiters(ch: &Channels, conn: &str, space_ext: &str) 
     ch.member_sync_cache().inflight_waiters(conn, space_ext)
 }
 
+#[doc(hidden)]
+pub use crate::membership::MemberSyncOutcome;
+
 /// Returns `true` while an uninvalidated member sync entry for `(conn, space_ext)` is present
 /// in `in_flight`. Exposed only for deterministic integration test synchronization.
 #[doc(hidden)]
 pub fn member_sync_is_inflight(ch: &Channels, conn: &str, space_ext: &str) -> bool {
     ch.member_sync_cache().is_inflight(conn, space_ext)
+}
+
+/// Returns `true` when `GroupAvatarBackfillCache` currently suppresses `(conn, space_ext)` via an
+/// active in-flight fetch or unexpired failure/absent cooldown. Exposed only for tests.
+#[doc(hidden)]
+pub fn group_avatar_backfill_is_suppressed(ch: &Channels, conn: &str, space_ext: &str) -> bool {
+    ch.group_avatar_backfill().is_suppressed(conn, space_ext)
+}
+
+/// Runs one member sync pass using `MemberSyncCache` ticket & `stale_check` tracking **without**
+/// selecting on the task `CancellationToken`, allowing tests to pin the race between async RPC
+/// completion (`get_space` / `list_members`) and concurrent DB-level invalidation (`is_stale()`).
+#[doc(hidden)]
+pub async fn run_member_sync_v2_uncancelled_for_test(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_ext: &str,
+    is_dm: bool,
+    call_timeout: Duration,
+) -> ChannelResult<Option<MemberSyncOutcome>> {
+    let MemberSyncTicket::Lead {
+        guard,
+        cancel: _cancel,
+    } = ch
+        .member_sync_cache()
+        .begin_or_join(conn, space_ext, is_dm, None)
+    else {
+        return Ok(None);
+    };
+    let stale_check = guard.stale_check();
+    let res = crate::membership::sync_space_members_v2_with_bound(
+        &ch.downgrade(),
+        ws,
+        conn,
+        bound,
+        space_ext,
+        "test_uncancelled",
+        call_timeout,
+        None,
+        Some(&stale_check),
+    )
+    .await;
+    match &res {
+        Ok(MemberSyncOutcome::Complete) => guard.finish(true, false),
+        Ok(MemberSyncOutcome::Unavailable | MemberSyncOutcome::Stale) | Err(_) => {
+            guard.finish(false, false);
+        }
+        Ok(MemberSyncOutcome::Incomplete) => guard.finish(false, true),
+    }
+    res.map(Some)
 }
 
 /// Invalidates cooldowns, queued re-syncs, and active in-flight member syncs for `receiving_conn`
@@ -1398,6 +1453,27 @@ pub(crate) fn invalidate_space_member_syncs(
         conns.push(receiving_conn.to_owned());
     }
     ch.member_sync_cache()
+        .clear_cooldown_for_connections(&conns, space_ext);
+    Ok(())
+}
+
+/// Invalidates group avatar backfill cooldowns, marks in-flight backfills stale, and advances
+/// invalidation revisions for `receiving_conn` and every currently active connection linked to
+/// `space_id` via `space_identities` (`left_at IS NULL`).
+///
+/// Must run inside `store.write` (lock order: `store.write -> AvatarBackfillState`).
+pub(crate) fn invalidate_space_avatar_backfills(
+    w: &mut steve_store::W<'_>,
+    ch: &Channels,
+    space_id: &str,
+    receiving_conn: &str,
+    space_ext: &str,
+) -> ChannelResult<()> {
+    let mut conns = steve_store::channel_spaces::active_connections(w, space_id)?;
+    if !conns.iter().any(|c| c == receiving_conn) {
+        conns.push(receiving_conn.to_owned());
+    }
+    ch.group_avatar_backfill()
         .clear_cooldown_for_connections(&conns, space_ext);
     Ok(())
 }
@@ -1827,13 +1903,25 @@ impl GroupAvatarBackfillCache {
     }
 
     pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
-        let key = (conn.to_owned(), space_id.to_owned());
+        self.clear_cooldown_for_connections([conn], space_id);
+    }
+
+    /// Atomically clears cooldowns, flags in-flight backfills as invalidated, and bumps revisions
+    /// for all `conns` linked to `space_id` under one `state` lock acquisition.
+    pub(crate) fn clear_cooldown_for_connections<I, S>(&self, conns: I, space_id: &str)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.cooldowns.remove(&key);
-        if let Some(invalidated) = st.in_flight.get_mut(&key) {
-            *invalidated = true;
+        for conn in conns {
+            let key = (conn.as_ref().to_owned(), space_id.to_owned());
+            st.cooldowns.remove(&key);
+            if let Some(invalidated) = st.in_flight.get_mut(&key) {
+                *invalidated = true;
+            }
+            st.bump_revision(key);
         }
-        st.bump_revision(key);
     }
 }
 
@@ -2848,7 +2936,7 @@ async fn handle_space_updated(
                         crate::avatars::sync_space_v2_metadata(
                             w, ws, &space_id, meta, false, None, now,
                         )?;
-                        ch.group_avatar_backfill().clear_cooldown(conn, ext);
+                        invalidate_space_avatar_backfills(w, ch, &space_id, conn, ext)?;
                         invalidate_space_member_syncs(w, ch, &space_id, conn, ext)?;
                         Ok::<_, crate::ChannelError>(())
                     })?;
@@ -2978,7 +3066,7 @@ async fn handle_space_updated(
                 | SpaceChangeKind::MetadataChanged
                 | SpaceChangeKind::Unarchived
         ) {
-            ch.group_avatar_backfill().clear_cooldown(conn, ext);
+            invalidate_space_avatar_backfills(w, ch, &space.id, conn, ext)?;
         }
         if matches!(
             ev.change,
@@ -3971,7 +4059,19 @@ async fn handle_membership_changed(
     let has_external = ev
         .external_boundary
         .map(|b| b == ExternalBoundary::HasExternal);
+    let finalize = crate::membership::V2MembershipMetaFinalize {
+        external_boundary: ev.external_boundary,
+        member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
+        has_external_member: ev
+            .members
+            .iter()
+            .any(|m| m.principal.is_external || m.principal.kind == PrincipalKind::ExternalGuest),
+        now,
+    };
 
+    // Perform member row updates, fail-closed metadata invalidation (`members_complete = false`,
+    // `verified_conn = None`), and cross-connection cache invalidation in a single SQLite write
+    // transaction per event so no in-flight sync can observe the new roster with stale validity.
     let space_id = match ev.change {
         MembershipChangeKind::Added => {
             let members = ev
@@ -3996,14 +4096,13 @@ async fn handle_membership_changed(
                     }
                 })
                 .collect();
-            ch.on_space_event(
+            ch.apply_v2_membership_change(
                 ws,
                 conn,
-                SpaceEvent::MembersAdded {
-                    space_ext_id: space_ext.to_owned(),
-                    members,
-                    has_external,
-                },
+                space_ext,
+                crate::membership::V2MembershipMutation::Added(members),
+                has_external,
+                finalize,
             )
             .await?
             .map(|c| c.space_id)
@@ -4014,24 +4113,71 @@ async fn handle_membership_changed(
                 .iter()
                 .map(|m| principal_to_handle(&system_id, realm, &m.principal))
                 .collect();
-            ch.on_space_event(
+            ch.apply_v2_membership_change(
                 ws,
                 conn,
-                SpaceEvent::MembersRemoved {
-                    space_ext_id: space_ext.to_owned(),
-                    members: handles,
-                    has_external,
-                },
+                space_ext,
+                crate::membership::V2MembershipMutation::Removed(handles),
+                has_external,
+                finalize,
             )
             .await?
             .map(|c| c.space_id)
         }
         MembershipChangeKind::RoleChanged => {
-            ch.store().read(|r| -> ChannelResult<Option<String>> {
-                Ok(
-                    spaces::find_as(r, ws, conn, space_ext, facts.platform.as_deref())?
-                        .map(|s| s.id),
-                )
+            let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+            let source_label = format!("channel:{}", facts.adapter);
+            ch.store().write(|w| -> ChannelResult<Option<String>> {
+                let Some(space) =
+                    spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?
+                else {
+                    return Ok(None);
+                };
+                let prev = space_v2::get_meta(w, &space.id)?;
+                crate::membership::finalize_v2_membership_meta(
+                    w,
+                    ws,
+                    &space.id,
+                    prev.as_ref(),
+                    false,
+                    &finalize,
+                )?;
+                for m in &ev.members {
+                    if is_self_bot_principal(&hello, &m.principal) {
+                        continue;
+                    }
+                    let Some(asset_id) = crate::avatars::sanitize_avatar_asset_id(
+                        m.principal.avatar_asset_id.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    let sender = principal_to_sender(&system_id, realm, &m.principal);
+                    let is_bot =
+                        m.principal.kind == PrincipalKind::Bot || map_member_role(m.role) == "bot";
+                    if let Some(id) = identify_with_aliases(
+                        w,
+                        ws,
+                        conn,
+                        &facts.created_by,
+                        &sender.handle,
+                        &sender.aliases,
+                        m.principal.display_name.as_deref(),
+                        &source_label,
+                        is_bot,
+                    ) {
+                        crate::avatars::persist_v2_account_avatar(
+                            w,
+                            ch.party_hooks(),
+                            ws,
+                            owner_actor,
+                            conn,
+                            &id.account_id,
+                            Some(&asset_id),
+                        );
+                    }
+                }
+                invalidate_space_member_syncs(w, ch, &space.id, conn, space_ext)?;
+                Ok(Some(space.id))
             })?
         }
     };
@@ -4039,79 +4185,6 @@ async fn handle_membership_changed(
     let Some(space_id) = space_id else {
         return Ok(InboundV2Outcome::Ignored("membership_unknown_space"));
     };
-
-    // Any membership change invalidates prior `members_complete`, `human_member_count`, and
-    // `membership_verified_*` fail-closed (never refreshing `verified_conn` from stale state).
-    ch.store().write(|w| -> ChannelResult<()> {
-        let prev = space_v2::get_meta(w, &space_id)?;
-        let boundary = if ev.external_boundary == Some(ExternalBoundary::HasExternal)
-            || prev
-                .as_ref()
-                .is_some_and(|p| p.external_boundary == ExternalBoundary::HasExternal)
-            || ev.members.iter().any(|m| {
-                m.principal.is_external || m.principal.kind == PrincipalKind::ExternalGuest
-            }) {
-            ExternalBoundary::HasExternal
-        } else {
-            ExternalBoundary::Unknown
-        };
-        space_v2::update_meta(
-            w,
-            ws,
-            &space_id,
-            &space_v2::SpaceV2MetaUpdate {
-                avatar_asset_id: prev.as_ref().and_then(|p| p.avatar_asset_id.as_deref()),
-                native_url: prev.as_ref().and_then(|p| p.native_url.as_deref()),
-                external_boundary: boundary,
-                members_complete: false,
-                member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
-                human_member_count: None,
-                bot_member_count: None,
-                verified_conn: None,
-            },
-            now,
-        )?;
-        if matches!(ev.change, MembershipChangeKind::RoleChanged) {
-            let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
-            let source_label = format!("channel:{}", facts.adapter);
-            for m in &ev.members {
-                if is_self_bot_principal(&hello, &m.principal) {
-                    continue;
-                }
-                let Some(asset_id) =
-                    crate::avatars::sanitize_avatar_asset_id(m.principal.avatar_asset_id.as_ref())
-                else {
-                    continue;
-                };
-                let sender = principal_to_sender(&system_id, realm, &m.principal);
-                let is_bot =
-                    m.principal.kind == PrincipalKind::Bot || map_member_role(m.role) == "bot";
-                if let Some(id) = identify_with_aliases(
-                    w,
-                    ws,
-                    conn,
-                    &facts.created_by,
-                    &sender.handle,
-                    &sender.aliases,
-                    m.principal.display_name.as_deref(),
-                    &source_label,
-                    is_bot,
-                ) {
-                    crate::avatars::persist_v2_account_avatar(
-                        w,
-                        ch.party_hooks(),
-                        ws,
-                        owner_actor,
-                        conn,
-                        &id.account_id,
-                        Some(&asset_id),
-                    );
-                }
-            }
-        }
-        invalidate_space_member_syncs(w, ch, &space_id, conn, space_ext)?;
-        Ok(())
-    })?;
 
     ch.space_prefetch().clear_cooldown(conn, space_ext);
 
@@ -5348,5 +5421,47 @@ mod tests {
             cache.begin_or_join("c1", "sp_overflow", false, None),
             MemberSyncTicket::Lead { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn group_avatar_backfill_clear_cooldown_for_connections_batches_and_isolates() {
+        let cache = GroupAvatarBackfillCache::with_config(
+            Duration::from_secs(30),
+            Duration::from_secs(600),
+            2,
+        );
+        let rev_c1 = cache.revision("c1", "sp_shared");
+        let rev_c3 = cache.revision("c3", "sp_shared");
+        let rev_other = cache.revision("c1", "sp_other");
+
+        assert!(cache.record_absent_if_unchanged("c1", "sp_shared", rev_c1));
+        assert!(cache.record_absent_if_unchanged("c3", "sp_shared", rev_c3));
+        assert!(cache.record_absent_if_unchanged("c1", "sp_other", rev_other));
+        assert!(cache.is_suppressed("c1", "sp_shared"));
+
+        let guard_c2 = cache
+            .try_begin("c2", "sp_shared")
+            .expect("c2 acquires in-flight slot");
+
+        cache.clear_cooldown_for_connections(["c1", "c2"], "sp_shared");
+
+        assert!(!cache.is_suppressed("c1", "sp_shared"));
+        assert!(cache.has_changed_since("c1", "sp_shared", rev_c1));
+        assert!(
+            !cache.record_absent_if_unchanged("c1", "sp_shared", rev_c1),
+            "stale pre-invalidation revision must not re-arm absent cooldown"
+        );
+        assert!(!cache.is_suppressed("c1", "sp_shared"));
+
+        guard_c2.finish(AvatarBackfillOutcome::Absent);
+        assert!(
+            !cache.is_suppressed("c2", "sp_shared"),
+            "invalidated in-flight avatar backfill must not re-arm absent cooldown"
+        );
+
+        assert!(cache.is_suppressed("c3", "sp_shared"));
+        assert!(!cache.has_changed_since("c3", "sp_shared", rev_c3));
+        assert!(cache.is_suppressed("c1", "sp_other"));
+        assert!(!cache.has_changed_since("c1", "sp_other", rev_other));
     }
 }
