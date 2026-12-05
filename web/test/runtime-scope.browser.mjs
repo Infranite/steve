@@ -9,7 +9,7 @@ const port = Number(process.env.STEVE_TEST_API_PORT || 0)
 const before = process.env.STEVE_SCOPE_BEFORE === '1'
 const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
-const ws = { id: 'fixture', name: 'Scope fixture', description: '', item_prefix: 'ST', sort: 0, created: 0 }
+const ws = { id: 'fixture', name: 'Scope fixture', description: '', item_prefix: 'ST', sort: 0, created: 0, role: 'owner' }
 const device = { id: 'hub', name: 'Fixture Hub', roles: ['Hub'], node_id: 'local', connected: true, can_configure: true, revision: 0, os: 'fixture', version: 'fixture', status: 'active', max_sessions: 4, seen: 0, created: 0 }
 const runtime = state => ({ id: 'registry-fixture', name: 'Registry fixture', ok: false, models: [], version: '', path: '', modes: state === 'unavailable' ? [] : ['full_access'], error: `Local probe: ${state}`, setup: { state, can_install: state === 'not_installed', reason: `Local probe: ${state}`, help: 'Review local Node setup', components: [] } })
 const bot = (id = 'scope-bot') => ({ id, name: id, role: 'Fixture Bot', main: false, harness: 'registry-fixture', model: 'existing-target-model', rules: '', persona: '', proactive: 1, accept_mode: 'inherit', perm_mode: 'full_access', avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ['fixture'], memories: 0 })
