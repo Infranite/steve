@@ -771,15 +771,38 @@ fn parse_prices(v: &Value) -> Result<Option<Vec<Price>>, ApiError> {
     Ok(Some(out))
 }
 
-fn save_setting(
+fn is_workspace_owner(
+    db: &mut impl steve_store::Read,
+    ws: &str,
+    me: &str,
+) -> steve_store::Result<bool> {
+    Ok(Members::new(db).role(ws, me)?.as_deref() == Some("owner"))
+}
+
+fn prices_owner_only_err() -> ApiError {
+    ::metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "stats_prices",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    ApiError::Json(403, steve_i18n::t!("hub.stats.prices_owner_only"))
+}
+
+fn save_prices_if_owner(
     store: &Store,
     ws: &str,
     me: &str,
-    setting: Setting,
     value: Option<&Value>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     store
-        .write(|w| StatsSettings(w).save(ws, me, setting, value, now()))
+        .write(|w| {
+            if !is_workspace_owner(w, ws, me)? {
+                return Ok(false);
+            }
+            StatsSettings(w).save(ws, me, Setting::Prices, value, now())?;
+            Ok(true)
+        })
         .map_err(serr)
 }
 
@@ -788,6 +811,13 @@ async fn prices_put(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let owner = api
+        .read(move |db| is_workspace_owner(db, &ws, &me).map_err(serr))
+        .await?;
+    if !owner {
+        return Err(prices_owner_only_err());
+    }
     let v = body(&b)?;
     let prices = parse_prices(&v)?;
     let stored = prices.as_deref().map(steve_stats::prices::rows_stored);
@@ -795,7 +825,11 @@ async fn prices_put(
         .as_ref()
         .map(|p| serde_json::to_value(p).unwrap_or(Value::Null));
     let s = api.0.store.clone();
-    blocking(move || save_setting(&s, &c.ws, &c.me, Setting::Prices, value.as_ref())).await?;
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let saved = blocking(move || save_prices_if_owner(&s, &ws, &me, value.as_ref())).await?;
+    if !saved {
+        return Err(prices_owner_only_err());
+    }
     api.forget();
     let shown = steve_stats::prices::rows_shown(stored.as_deref().unwrap_or(&default_prices()));
     ok(json!({ "ok": true, "prices": shown }))
@@ -853,10 +887,7 @@ pub(crate) fn spawn_rebuild(store: Store, ws: String) {
 async fn rebuild(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -> ApiResult {
     let (ws, me) = (c.ws.clone(), c.me.clone());
     let owner = api
-        .read(move |db| {
-            let role = Members::new(db).role(&ws, &me).map_err(serr)?;
-            Ok(role.as_deref() == Some("owner"))
-        })
+        .read(move |db| is_workspace_owner(db, &ws, &me).map_err(serr))
         .await?;
     if !owner {
         return Ok(json_response(
