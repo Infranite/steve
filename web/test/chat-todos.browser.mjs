@@ -252,6 +252,11 @@ try {
       }
       assert.ok(!paneText.includes("没有在运行"), "running group must never show 没有在运行")
 
+      // Chat ItemRef subtitles omit trailing middot when progress is empty
+      for (const id of ["ST-205", "ST-201"]) {
+        const refText = (await page.locator(`[data-item-ref="${id}"]`).innerText()).trim()
+        assert.doesNotMatch(refText, /·\s*$/m, `${id} ItemRef must not end with trailing middot`)
+      }
 
       if (shots) await page.screenshot({ path: `${shots}/1512-light.png`, animations: "disabled" })
 

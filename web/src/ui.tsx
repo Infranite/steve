@@ -631,12 +631,18 @@ export function useCommandShortcut(enabled: boolean) {
 export function ItemRef({ id }: { id: string }) {
   const i = getItem(id)
   if (!i) return null
+  const bot = botName(i.b)
+  const progress = i.progress.trim()
   return (
     <UIItem variant="outline" size="sm" render={<button type="button" onClick={() => go("#/items/" + id)} />} data-item-ref={id} className="mt-3 w-full max-w-md rounded-xl border-transparent bg-card text-left shadow-[var(--lift)] hover:bg-card hover:shadow-[var(--lift-hover)] anim-in">
       <ItemMedia variant="icon" className="rounded-lg bg-muted text-muted-foreground"><ListTodoIcon className="size-4" strokeWidth={1.5} /></ItemMedia>
       <ItemContent className="min-w-0 gap-0.5">
         <ItemTitle className="w-full min-w-0 type-body"><span className="min-w-0 truncate">{i.t}</span></ItemTitle>
-        <ItemDescription className="truncate type-footnote"><span className="font-mono tabular-nums">{i.id}</span> · {botName(i.b)} · {i.progress}</ItemDescription>
+        <ItemDescription className="truncate type-footnote">
+          <span className="font-mono tabular-nums">{i.id}</span>
+          {bot ? ` · ${bot}` : ""}
+          {progress ? ` · ${progress}` : ""}
+        </ItemDescription>
       </ItemContent>
       <ItemActions><Status s={itemDisplayStatus(i)} /></ItemActions>
     </UIItem>
