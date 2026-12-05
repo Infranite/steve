@@ -318,6 +318,7 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
     if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} embedded />
     if (seg1 === "github") return <GitHubView repo={seg2} embedded />
     return (
+      // Pass raw `c`/`d` so IntegrationsRoute preserves query parameters such as `?focus=calendar`.
       <IntegrationsRoute
         id={c}
         sub={d}

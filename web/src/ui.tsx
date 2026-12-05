@@ -26,6 +26,7 @@ import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sor
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { nativeBridge } from "@/hub"
 import { isMacNativeApp } from "@/native-shell"
+import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import { getRouteHash, go, replaceRoute, setRouteNotifier, subscribeRoute } from "@/route"
 
@@ -582,16 +583,6 @@ export const openSheet = (kind: string, payload?: any) => { sheet = { kind, payl
 export const closeSheet = () => { sheet = null; emit() }
 export const getSheet = () => sheet
 const SETTINGS_CHORD_WINDOW_MS = 800
-const CHORD_EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'
-
-function isEditableShortcutTarget(target: EventTarget | null): boolean {
-  if (!target || typeof Element === "undefined") return false
-  const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null
-  if (!el) return false
-  if (el instanceof HTMLElement && el.isContentEditable) return true
-  return el.closest(CHORD_EDITABLE_SELECTOR) !== null
-}
 
 export function useCommandShortcut(enabled: boolean) {
   useEffect(() => {
@@ -608,14 +599,14 @@ export function useCommandShortcut(enabled: boolean) {
           else openSheet("command")
           return
         }
-        if (key === "," && !isMacNativeApp(nativeBridge())) {
+        if (key === "," && !isMacNativeApp(nativeBridge()) && !isEditableKeyboardTarget(event.target)) {
           event.preventDefault()
           if (getSheet()) closeSheet()
           go("#/settings")
         }
         return
       }
-      if (event.metaKey || event.ctrlKey || event.shiftKey || getSheet() || isEditableShortcutTarget(event.target)) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || getSheet() || isEditableKeyboardTarget(event.target)) {
         gAt = 0
         return
       }

@@ -492,7 +492,7 @@ try {
       assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), true, "desktop general shows shortcuts row")
 
       // Esc inside ShortcutsDialog closes dialog only, stays in Settings
-      await page.locator("[data-general-shortcuts] button, [data-general-shortcuts] [role=button]").first().click()
+      await page.locator("[data-general-shortcuts]").click()
       await page.locator("[data-shortcuts-dialog]").waitFor()
       await page.keyboard.press("Escape")
       await page.locator("[data-shortcuts-dialog]").waitFor({ state: "detached" })
