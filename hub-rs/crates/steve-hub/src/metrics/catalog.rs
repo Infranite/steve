@@ -1073,6 +1073,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
     ),
+    MetricSpec::counter(
+        "steve_member_settings_updates_total",
+        Count,
+        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api).",
+    ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",
         Count,

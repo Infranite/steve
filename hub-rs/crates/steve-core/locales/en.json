@@ -319,6 +319,7 @@
   "core.release.schema_unknown": "It does not say which schema it knows (release.json has none), so it cannot open a schema v%{schema} database",
   "core.release.schema_unreadable": "Cannot read the database schema (%{error})",
   "core.release.timed_out": "The release step exceeded its %{limit} time limit and its process group was terminated",
+  "core.settings.member_only_self": "Personal settings can only be changed or undone by that member",
   "core.settings.no_category": "No such settings category",
   "core.settings.not_found": "No such setting",
   "core.settings_cat.data": "Data and privacy",

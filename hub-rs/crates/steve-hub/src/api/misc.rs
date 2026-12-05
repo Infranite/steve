@@ -393,7 +393,18 @@ async fn shell_with_build(
         let mut settings: Obj = steve_types::settings::defaults()
             .map(|(k, v)| (k.into(), json!(v)))
             .collect();
-        settings.extend(r.settings_all(ws)?);
+        for (key, value) in r.settings_all(ws)? {
+            if !steve_types::settings::is_member_scoped(&key) {
+                settings.insert(key, value);
+            }
+        }
+        let away_hours = r
+            .member_away_hours(ws, &c.me)?
+            .unwrap_or_else(|| steve_types::settings::AWAY_HOURS_DEFAULT.into());
+        settings.insert(
+            steve_types::settings::AWAY_HOURS_KEY.into(),
+            json!(away_hours),
+        );
         let members = r.member_identities(ws)?;
         let me = members
             .iter()
@@ -422,7 +433,7 @@ async fn shell_with_build(
                 settings,
                 harness_names,
                 modules,
-                notify_seen: crate::notify::seen(r, ws)?,
+                notify_seen: crate::notify::seen(r, ws, &c.me)?,
                 dismissed_alerts: crate::notify::dismissed(r, ws)?,
             },
         )
@@ -806,8 +817,16 @@ pub async fn notifications_read(
     let now = now_ms();
     let at = req.at.map(|a| a.min(now)).unwrap_or(now);
     let bus = st.bus.clone();
-    st.write(move |r| ok(json!({ "seen": crate::notify::mark_seen(r, &bus, &c.ws, at)? })))
-        .await
+    let seen = st
+        .write(move |r| Ok(crate::notify::mark_seen(r, &bus, &c.ws, &c.me, at)?))
+        .await?;
+    metrics::counter!(
+        "steve_member_settings_updates_total",
+        "setting" => "notify_seen",
+        "source" => "api",
+    )
+    .increment(1);
+    ok(json!({ "seen": seen }))
 }
 
 /// Notifications: the user closes one (its id, or its line in the conversation).
@@ -1306,21 +1325,26 @@ pub async fn settings_patch(
     let Value::Object(p) = body(&b)? else {
         return Err(ApiError::Invalid(vec![String::new()]));
     };
-    let mut values = Obj::new();
+    let mut workspace_values = Obj::new();
+    let mut away_hours: Option<String> = None;
     for (key, val) in &p {
         let s = crate::js::string(val);
-        if steve_types::settings::allowed(key, &s) {
-            values.insert(key.clone(), json!(s));
-        } else {
+        if !steve_types::settings::allowed(key, &s) {
             return Err(ApiError::bad_request(steve_i18n::t!(
                 "hub.settings.bad_key",
                 key = key
             )));
         }
+        if steve_types::settings::is_member_scoped(key) {
+            away_hours = Some(s);
+        } else {
+            workspace_values.insert(key.clone(), json!(s));
+        }
     }
-    if values.contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING)
-        && let Some(store) = super::bot_dispatch::store(&st).cloned()
-    {
+    if workspace_values.contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING) {
+        let store = super::bot_dispatch::store(&st)
+            .cloned()
+            .unwrap_or_else(|| st.backend.raw_store());
         let ws = c.ws.clone();
         let me = c.me.clone();
         let owner = tokio::task::spawn_blocking(move || {
@@ -1340,11 +1364,26 @@ pub async fn settings_patch(
             ));
         }
     }
+    let updated_away = away_hours.is_some();
     st.write(move |r| {
-        r.settings_set(&c.ws, &values, &c.me)?;
+        if let Some(hours) = away_hours.as_deref() {
+            r.set_member_away_hours(&c.ws, &c.me, hours)?;
+        }
+        if !workspace_values.is_empty() {
+            r.settings_set(&c.ws, &workspace_values, &c.me)?;
+        }
         ok_true()
     })
-    .await
+    .await?;
+    if updated_away {
+        metrics::counter!(
+            "steve_member_settings_updates_total",
+            "setting" => "away_hours",
+            "source" => "api",
+        )
+        .increment(1);
+    }
+    ok_true()
 }
 
 /// 设置 · 模型: which models each of Steve's own decisions uses, and the agent defaults.
@@ -1494,7 +1533,7 @@ pub async fn config_draft(
         );
     }
     ok(Value::Object(
-        st.domain.config_draft(&c.ws, &target, &text).await?,
+        st.domain.config_draft(&c.ws, &c.me, &target, &text).await?,
     ))
 }
 
@@ -2477,5 +2516,247 @@ mod tests {
         let sh_200 = resp_json(resp_200).await;
         assert_eq!(sh_200["build_commit"], json!(sha_b));
         assert_eq!(sh_200["build_channel"], json!("pre-online"));
+    }
+
+    #[tokio::test]
+    async fn away_hours_and_notify_seen_are_per_member_with_no_workspace_fallback() {
+        let (_dir, st, owner_cx) = test_app_state();
+        let raw_store = st.backend.raw_store();
+        let member_id = raw_store
+            .users()
+            .create("member-sub", "Member", None, "member")
+            .unwrap();
+        let member_cx = Ctx {
+            user: serde_json::from_value(json!({"id": member_id, "role": "member"})).unwrap(),
+            me: member_id.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        st.backend
+            .notices_post(steve_store::WS, "system", "info", "Notice", None, false)
+            .unwrap();
+
+        // Both members start with default awayH ("4") and independent initial notifySeen cursors.
+        let sh_owner_0 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_0 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let owner_seen_0 = sh_owner_0["notifySeen"].as_i64().unwrap();
+        let member_seen_0 = sh_member_0["notifySeen"].as_i64().unwrap();
+        assert_eq!(sh_owner_0["settings"]["awayH"], "4");
+        assert_eq!(sh_member_0["settings"]["awayH"], "4");
+        assert!(owner_seen_0 >= 0);
+        assert!(member_seen_0 > 0);
+
+        // Owner sets awayH = "8"; member stays on "4".
+        let resp = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"8"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let sh_owner_1 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_1 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_owner_1["settings"]["awayH"], "8");
+        assert_eq!(sh_member_1["settings"]["awayH"], "4");
+
+        // Non-owner member sets their own awayH = "2"; succeeds and leaves owner at "8".
+        let resp = settings_patch(
+            State(st.clone()),
+            Extension(member_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"2"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let sh_owner_2 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_2 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_owner_2["settings"]["awayH"], "8");
+        assert_eq!(sh_member_2["settings"]["awayH"], "2");
+
+        // Invalid value returns 400; mixed member + owner-only key from non-owner fails 403 atomically.
+        let bad_resp = settings_patch(
+            State(st.clone()),
+            Extension(member_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"99"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let forbidden_resp = settings_patch(
+            State(st.clone()),
+            Extension(member_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"0","noExecutor":"steve"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+        let sh_member_after_err = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_member_after_err["settings"]["awayH"], "2");
+
+        // Notifications read cursor: owner advances past both initial cursors; member remains unchanged.
+        let base_seen = owner_seen_0.max(member_seen_0);
+        for _ in 0..50 {
+            if now_ms() >= base_seen + 10 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(
+            now_ms() >= base_seen + 5,
+            "clock did not advance past initial cursor"
+        );
+        let next_seen = base_seen + 5;
+        let read_owner = resp_json(
+            notifications_read(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                Bytes::from(json!({"at": next_seen}).to_string()),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(read_owner, json!({"seen": next_seen}));
+
+        // Monotonic cursor: an older tab sending a lower timestamp never moves owner's cursor backward.
+        let stale_seen = next_seen - 2;
+        let stale_owner = resp_json(
+            notifications_read(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                Bytes::from(json!({"at": stale_seen}).to_string()),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(stale_owner, json!({"seen": next_seen}));
+
+        let sh_owner_3 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_3 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_owner_3["notifySeen"], next_seen);
+        assert_eq!(sh_member_3["notifySeen"], member_seen_0);
+
+        // No workspace-level rows are written to `settings`; stray rows in `settings` are ignored.
+        assert!(
+            !raw_store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("awayH")
+        );
+        assert!(
+            !raw_store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("notifySeen")
+        );
+
+        let stray: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "awayH": "0",
+            "notifySeen": 9_999_999_999_999_i64,
+        }))
+        .unwrap();
+        raw_store
+            .settings()
+            .set(steve_store::WS, &stray, "test")
+            .unwrap();
+        let sh_member_stray = resp_json(
+            shell(State(st.clone()), Extension(member_cx), HeaderMap::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_member_stray["settings"]["awayH"], "2");
+        assert_eq!(sh_member_stray["notifySeen"], member_seen_0);
     }
 }

@@ -32,6 +32,16 @@ pub fn setting_defaults() -> Map<String, Value> {
         .collect()
 }
 
+fn workspace_settings_snapshot(db: &crate::repo::Db, ws: &str) -> Result<Map<String, Value>> {
+    let mut cur = setting_defaults();
+    for (k, v) in db.settings_all(ws)? {
+        if !ws_settings::is_member_scoped(&k) {
+            cur.insert(k, v);
+        }
+    }
+    Ok(cur)
+}
+
 fn tag_cat_shown(cat: &str) -> String {
     match cat {
         "project" => steve_i18n::t!("core.tag_cat.project"),
@@ -1255,8 +1265,14 @@ fn core_options() -> [&'static str; 7] {
 
 impl Core {
     /// Draft a change of `target` from a request in plain words (`kind: global` lets the model pick the target).
-    pub async fn draft(&self, ws: &str, target: Target, request: &str) -> Result<Proposal> {
-        crate::stats::tagged("draft", ws, self.draft_untagged(ws, target, request)).await
+    pub async fn draft(
+        &self,
+        ws: &str,
+        target: Target,
+        request: &str,
+        who: Option<&str>,
+    ) -> Result<Proposal> {
+        crate::stats::tagged("draft", ws, self.draft_untagged(ws, target, request, who)).await
     }
 
     /// The settings of category `cat` as draft fields, and their schema entries (for value labels).
@@ -1264,12 +1280,19 @@ impl Core {
         &self,
         ws: &str,
         cat: &str,
+        who: Option<&str>,
     ) -> Result<(&'static [SettingSpec], Vec<FieldSpec>)> {
         let db = self.store();
         let specs = ws_settings::category(cat)
             .ok_or_else(|| msg(steve_i18n::t!("core.settings.no_category")))?;
-        let mut cur = setting_defaults();
-        cur.extend(db.settings_all(ws)?);
+        let mut cur = workspace_settings_snapshot(db, ws)?;
+        let away_hours = match who {
+            Some(user) => db
+                .member_away_hours(ws, user)?
+                .unwrap_or_else(|| ws_settings::AWAY_HOURS_DEFAULT.into()),
+            None => ws_settings::AWAY_HOURS_DEFAULT.into(),
+        };
+        cur.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(away_hours));
         let w = db
             .workspace(ws)?
             .ok_or_else(|| msg(steve_i18n::t!("core.space.not_found")))?;
@@ -1307,7 +1330,12 @@ impl Core {
     }
 
     /// How a core `target` is set now, without a model call: its card title, link and current values.
-    pub fn describe(&self, ws: &str, target: &Target) -> Result<(String, String, Vec<Current>)> {
+    pub fn describe(
+        &self,
+        ws: &str,
+        target: &Target,
+        who: Option<&str>,
+    ) -> Result<(String, String, Vec<Current>)> {
         let db = self.store();
         let harnesses = self.models().harnesses();
         let tid = target.id.clone().unwrap_or_default();
@@ -1362,7 +1390,7 @@ impl Core {
             }
             "settings" => {
                 let cat = target.id.clone().unwrap_or_else(|| "general".into());
-                let (specs, fs) = self.settings_fields(ws, &cat)?;
+                let (specs, fs) = self.settings_fields(ws, &cat, who)?;
                 let cur = fs
                     .iter()
                     .map(|f| {
@@ -1483,14 +1511,21 @@ impl Core {
                 changes,
                 patch,
                 request,
+                None,
             )
         })
         .await
     }
 
-    async fn draft_untagged(&self, ws: &str, target: Target, request: &str) -> Result<Proposal> {
+    async fn draft_untagged(
+        &self,
+        ws: &str,
+        target: Target,
+        request: &str,
+        who: Option<&str>,
+    ) -> Result<Proposal> {
         let target = if target.kind == "global" {
-            self.pick_targets(ws, request, None)
+            self.pick_targets(ws, request, who)
                 .await?
                 .targets
                 .into_iter()
@@ -1502,7 +1537,7 @@ impl Core {
         } else {
             target
         };
-        let (title, href, _) = self.describe(ws, &target)?;
+        let (title, href, _) = self.describe(ws, &target, who)?;
         let db = self.store();
         let gw = self.gw();
         let harnesses = self.models().harnesses();
@@ -1648,7 +1683,7 @@ impl Core {
             }
             "settings" => {
                 let cat = target.id.clone().unwrap_or_else(|| "general".into());
-                let (specs, fs) = self.settings_fields(ws, &cat)?;
+                let (specs, fs) = self.settings_fields(ws, &cat, who)?;
                 let said = match try_draft_setting_deterministic(&specs, request) {
                     Some(deterministic) => {
                         steve_runtime::jobs::record_model_calls_avoided(
@@ -1704,7 +1739,7 @@ impl Core {
             }
             _ => {}
         }
-        self.store_core_draft(ws, &target, title, href, changes, patch, request)
+        self.store_core_draft(ws, &target, title, href, changes, patch, request, who)
     }
 
     /// The tags draft: new tags, and existing ones renamed, moved to another category, described anew or
@@ -1988,7 +2023,7 @@ impl Core {
         let mut first_err = None;
         for t in &picked.targets {
             let r = if CORE_KINDS.contains(&t.kind.as_str()) {
-                self.core_drafted(ws, t, request, picked.ask).await
+                self.core_drafted(ws, t, request, who, picked.ask).await
             } else {
                 self.module_drafted(ws, t, request, who, picked.ask).await
             };
@@ -2011,10 +2046,11 @@ impl Core {
         ws: &str,
         t: &Target,
         request: &str,
+        who: Option<&str>,
         ask: bool,
     ) -> Result<Drafted> {
         if ask {
-            let (title, href, current) = self.describe(ws, t)?;
+            let (title, href, current) = self.describe(ws, t, who)?;
             return Ok(Drafted {
                 title,
                 href,
@@ -2022,10 +2058,10 @@ impl Core {
                 current,
             });
         }
-        let p = self.draft(ws, t.clone(), request).await?;
+        let p = self.draft(ws, t.clone(), request, who).await?;
         if p.changes.is_empty() {
             let _ = self.drop_draft(&p.id, ws);
-            let (title, href, current) = self.describe(ws, t)?;
+            let (title, href, current) = self.describe(ws, t, who)?;
             return Ok(Drafted {
                 title,
                 href,
@@ -2121,6 +2157,7 @@ impl Core {
                 ws: ws.into(),
                 me: who.unwrap_or("me").into(),
             };
+            let has_caller = who.is_some();
             let cid = id.to_string();
             let ok = m
                 .blocking(move |m| {
@@ -2138,6 +2175,8 @@ impl Core {
                             && op.get("patch").and_then(Value::as_object).is_some_and(|m| {
                                 !m.is_empty()
                                     && m.keys().all(|k| AUTO_SETTINGS.contains(&k.as_str()))
+                                    && (!m.keys().any(|k| ws_settings::is_member_scoped(k))
+                                        || has_caller)
                             })
                     });
                     let auto_module = cs.ops.iter().all(|op| {
@@ -2192,11 +2231,12 @@ impl Core {
         changes: Vec<Change>,
         patch: Map<String, Value>,
         request: &str,
+        who: Option<&str>,
     ) -> Result<Proposal> {
         let m = self.changes_modules();
         let caller = steve_modules::Caller {
             ws: ws.into(),
-            me: "me".into(),
+            me: who.unwrap_or("me").into(),
         };
         let tid = target.id.clone().unwrap_or_default();
         let ops = if changes.is_empty() {
@@ -2213,7 +2253,15 @@ impl Core {
                     json!({ "op": OP_PROJECT_PATCH, "id": tid, "patch": Value::Object(patch.clone()) }),
                 ],
                 "settings" => {
-                    vec![json!({ "op": OP_SETTINGS_PATCH, "patch": Value::Object(patch.clone()) })]
+                    let mut entry =
+                        json!({ "op": OP_SETTINGS_PATCH, "patch": Value::Object(patch.clone()) });
+                    if patch.keys().any(|k| ws_settings::is_member_scoped(k)) {
+                        let Some(uid) = who else {
+                            return Err(msg(steve_i18n::t!("core.settings.member_only_self")));
+                        };
+                        entry["user_id"] = json!(uid);
+                    }
+                    vec![entry]
                 }
                 "tags" => {
                     vec![json!({ "op": OP_TAGS_APPLY, "patch": Value::Object(patch.clone()) })]
@@ -2563,24 +2611,64 @@ impl ChangeOp for CoreProjectPatch {
     }
 }
 
+fn verify_member_setting_actor(
+    tx: &mut steve_store::W<'_>,
+    cx: &OpCx<'_>,
+    owner: Option<&str>,
+) -> ApiResult<String> {
+    let target_user = owner.unwrap_or(cx.actor);
+    if cx.actor != target_user
+        || !steve_store::settings::user_is_member(tx, cx.ws, target_user).map_err(core_err)?
+    {
+        return Err(ApiError::forbidden(steve_i18n::t!(
+            "core.settings.member_only_self"
+        )));
+    }
+    Ok(target_user.to_string())
+}
+
 struct CoreSettingsPatch(Core);
 impl ChangeOp for CoreSettingsPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
         let patch = patch_map(op)?;
         let db = self.0.store();
-        let mut cur = setting_defaults();
-        cur.extend(db.settings_all(cx.ws).map_err(core_err)?);
+        let cur = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
         let mut rest = patch.clone();
         let prefix = rest.remove("item_prefix");
+        let away_h = rest.remove(ws_settings::AWAY_HOURS_KEY);
         let mut before = Map::new();
         let mut after = Map::new();
+        let mut member_user: Option<String> = None;
+        if let Some(val) = away_h {
+            let target_user =
+                verify_member_setting_actor(tx, cx, op.get("user_id").and_then(Value::as_str))?;
+            let new_hours = jstr(&val);
+            if !ws_settings::allowed(ws_settings::AWAY_HOURS_KEY, &new_hours) {
+                return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
+            }
+            let prev_hours = steve_store::MemberSettings(tx)
+                .away_hours(cx.ws, &target_user)
+                .map_err(core_err)?
+                .unwrap_or_else(|| ws_settings::AWAY_HOURS_DEFAULT.into());
+            before.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(prev_hours));
+            steve_store::MemberSettings(tx)
+                .set_away_hours(cx.ws, &target_user, &new_hours, steve_store::now())
+                .map_err(core_err)?;
+            tx.emit(steve_types::DomainEvent::from(
+                steve_types::ConfigEvent::Settings {
+                    ws: cx.ws.into(),
+                    id: cx.ws.into(),
+                },
+            ));
+            after.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(new_hours));
+            member_user = Some(target_user);
+        }
         for k in rest.keys() {
             before.insert(k.clone(), cur.get(k).cloned().unwrap_or(Value::Null));
         }
         if !rest.is_empty() {
             db.settings_set(cx.ws, &rest, cx.actor).map_err(core_err)?;
-            let mut now = setting_defaults();
-            now.extend(db.settings_all(cx.ws).map_err(core_err)?);
+            let now = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
             for k in rest.keys() {
                 after.insert(k.clone(), now.get(k).cloned().unwrap_or(Value::Null));
             }
@@ -2597,20 +2685,43 @@ impl ChangeOp for CoreSettingsPatch {
                 after.insert("item_prefix".into(), json!(w.item_prefix));
             }
         }
-        Ok(json!({ "before": before, "after": after }))
+        let mut out = json!({ "before": before, "after": after });
+        if let Some(uid) = member_user {
+            out["member_user"] = json!(uid);
+        }
+        Ok(out)
     }
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
-        _op: &Value,
+        op: &Value,
         before: &Value,
     ) -> ApiResult<()> {
         let (before_map, after_map) = before_after(before);
         let db = self.0.store();
-        let mut now = setting_defaults();
-        now.extend(db.settings_all(cx.ws).map_err(core_err)?);
+        let mut now = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
+        let touches_away = before_map.contains_key(ws_settings::AWAY_HOURS_KEY)
+            || after_map.contains_key(ws_settings::AWAY_HOURS_KEY);
+        let member_user = if touches_away {
+            let target_user = verify_member_setting_actor(
+                tx,
+                cx,
+                before
+                    .get("member_user")
+                    .or_else(|| op.get("user_id"))
+                    .and_then(Value::as_str),
+            )?;
+            let current_hours = steve_store::MemberSettings(tx)
+                .away_hours(cx.ws, &target_user)
+                .map_err(core_err)?
+                .unwrap_or_else(|| ws_settings::AWAY_HOURS_DEFAULT.into());
+            now.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(current_hours));
+            Some(target_user)
+        } else {
+            None
+        };
         if let Some(w) = db.workspace(cx.ws).map_err(core_err)? {
             now.insert("item_prefix".into(), json!(w.item_prefix));
         }
@@ -2619,6 +2730,23 @@ impl ChangeOp for CoreSettingsPatch {
             field_shown("settings", k, false, k, &harnesses)
         });
         let prefix = back.remove("item_prefix");
+        let away_back = back.remove(ws_settings::AWAY_HOURS_KEY);
+        if let Some(prev) = away_back {
+            let target_user = verify_member_setting_actor(tx, cx, member_user.as_deref())?;
+            let prev_hours = jstr(&prev);
+            if !ws_settings::allowed(ws_settings::AWAY_HOURS_KEY, &prev_hours) {
+                return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
+            }
+            steve_store::MemberSettings(tx)
+                .set_away_hours(cx.ws, &target_user, &prev_hours, steve_store::now())
+                .map_err(core_err)?;
+            tx.emit(steve_types::DomainEvent::from(
+                steve_types::ConfigEvent::Settings {
+                    ws: cx.ws.into(),
+                    id: cx.ws.into(),
+                },
+            ));
+        }
         if !back.is_empty() {
             db.settings_set(cx.ws, &back, cx.actor).map_err(core_err)?;
         }

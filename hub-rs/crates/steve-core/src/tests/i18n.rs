@@ -22,7 +22,7 @@ async fn describe_in_english() {
     let k = Kit::new();
     let (title, _, now) = en(|| {
         k.core
-            .describe(WS, &target("settings", Some("items")))
+            .describe(WS, &target("settings", Some("items")), None)
             .unwrap()
     })
     .await;
@@ -40,12 +40,17 @@ async fn describe_in_english() {
         ]
         .map(|(a, b)| (a.to_string(), b.to_string()))
     );
-    let e = en(|| k.core.describe(WS, &target("nope", None)).unwrap_err()).await;
+    let e = en(|| {
+        k.core
+            .describe(WS, &target("nope", None), None)
+            .unwrap_err()
+    })
+    .await;
     assert_eq!(e.to_string(), "No such setting");
     // the same in zh-CN, as before
     let (title, _, now) = k
         .core
-        .describe(WS, &target("settings", Some("items")))
+        .describe(WS, &target("settings", Some("items")), None)
         .unwrap();
     assert_eq!(title, "设置 · 事项与验收");
     assert_eq!(
@@ -68,7 +73,7 @@ async fn describe_in_english() {
     k.db().settings_set(WS, &overrides, "me").unwrap();
     let (_, _, en_over) = en(|| {
         k.core
-            .describe(WS, &target("settings", Some("items")))
+            .describe(WS, &target("settings", Some("items")), None)
             .unwrap()
     })
     .await;
@@ -76,7 +81,7 @@ async fn describe_in_english() {
     assert!(en_over.contains(&("Quota recovery wait threshold".into(), "Don't wait".into())));
     let (_, _, zh_over) = k
         .core
-        .describe(WS, &target("settings", Some("items")))
+        .describe(WS, &target("settings", Some("items")), None)
         .unwrap();
     assert!(zh_over.contains(&("额度不足自动交接".into(), "关".into())));
     assert!(zh_over.contains(&("额度恢复等待阈值".into(), "不等待".into())));

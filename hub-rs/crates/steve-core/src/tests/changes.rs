@@ -39,7 +39,7 @@ async fn bot_card_apply_rechecks_current_catalogue_and_keeps_rejected_draft_retr
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"},{"key":"role","value":"changed"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "换模型和职责")
+        .draft(WS, target("bot", Some("dev")), "换模型和职责", None)
         .await
         .unwrap();
     let before = serde_json::to_value(k.db().bot("dev").unwrap()).unwrap();
@@ -73,7 +73,7 @@ async fn new_bot_card_cannot_create_an_unsupported_model() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"not-offered"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("new:Selection")), "创建 Bot")
+        .draft(WS, target("bot", Some("new:Selection")), "创建 Bot", None)
         .await
         .unwrap();
     let before = k.db().bots(WS).unwrap().len();
@@ -88,7 +88,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"reasoning_effort","value":"high"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "提高强度")
+        .draft(WS, target("bot", Some("dev")), "提高强度", None)
         .await
         .unwrap();
     // Canonical effort stays valid even when a harness only offers a subset (adapter maps it).
@@ -108,7 +108,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"a note"}]}"#.into()));
     let note = k
         .core
-        .draft(WS, target("bot", Some("dev")), "改备注")
+        .draft(WS, target("bot", Some("dev")), "改备注", None)
         .await
         .unwrap();
     k.core.apply(&note.id, "me", WS).unwrap();
@@ -129,7 +129,12 @@ async fn a_bot_draft_encodes_labels_and_undo_restores() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "以后自动验收，积极一点")
+        .draft(
+            WS,
+            target("bot", Some("dev")),
+            "以后自动验收，积极一点",
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(p.title, "Steve 开发 Bot 的设置");
@@ -223,7 +228,7 @@ async fn a_new_bot_is_drafted_made_and_undone() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("new:验收")), "加一个验收 Bot")
+        .draft(WS, target("bot", Some("new:验收")), "加一个验收 Bot", None)
         .await
         .unwrap();
     assert_eq!(
@@ -271,13 +276,18 @@ async fn a_new_bot_needs_a_name_nobody_has() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"写代码"}]}"#.into()));
     let e = k
         .core
-        .draft(WS, target("bot", Some("new:Steve 开发")), "再加一个开发")
+        .draft(
+            WS,
+            target("bot", Some("new:Steve 开发")),
+            "再加一个开发",
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "已经有叫「Steve 开发」的 Bot，改它就行");
     let e = k
         .core
-        .draft(WS, target("bot", Some("new")), "加一个 Bot")
+        .draft(WS, target("bot", Some("new")), "加一个 Bot", None)
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "新 Bot 要有个名字");
@@ -289,13 +299,13 @@ async fn a_draft_of_another_workspace_cannot_be_applied() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"persona","value":"热情"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("steve")), "热情点")
+        .draft(WS, target("bot", Some("steve")), "热情点", None)
         .await
         .unwrap();
     assert!(k.core.apply(&p.id, "me", "other").is_err());
     assert!(
         k.core
-            .draft(WS, target("bot", Some("ghost")), "x")
+            .draft(WS, target("bot", Some("ghost")), "x", None)
             .await
             .is_err()
     );
@@ -315,6 +325,7 @@ async fn a_project_draft() {
             WS,
             target("project", Some(&pr.id)),
             "默认交给开发，开 worktree",
+            None,
         )
         .await
         .unwrap();
@@ -350,7 +361,7 @@ async fn a_settings_draft_with_the_item_prefix() {
     });
     let p = k
         .core
-        .draft(WS, target("settings", Some("items")), "x")
+        .draft(WS, target("settings", Some("items")), "x", None)
         .await
         .unwrap();
     assert_eq!(
@@ -381,7 +392,7 @@ async fn tags_are_created_and_described_then_undone() {
     k.gw.set(|_, _| Ok(r#"{"create":[{"name":"健康","cat":"domain","description":"身体"},{"name":"坏","cat":"不存在","description":"x"},{"name":"财务","cat":"domain","description":"重复"}],"edit":[{"name":"财务","description":"钱和账"},{"name":"没有","description":"x"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("tags", None), "加个健康标签")
+        .draft(WS, target("tags", None), "加个健康标签", None)
         .await
         .unwrap();
     assert_eq!(
@@ -409,7 +420,7 @@ async fn global_requests_pick_a_target_and_fall_back_to_general() {
     });
     let p = k
         .core
-        .draft(WS, target("global", None), "随便")
+        .draft(WS, target("global", None), "随便", None)
         .await
         .unwrap();
     assert_eq!(p.title, "设置 · 通用");
@@ -488,6 +499,7 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
             WS,
             target("models", None),
             "分流用 sonnet，不行再 haiku；对话用 Codex；研究想深一点；Codex 默认 gpt-6-sol",
+            None,
         )
         .await
         .unwrap();
@@ -555,6 +567,7 @@ async fn tags_are_renamed_moved_and_removed_only_when_unused_then_undone() {
             WS,
             target("tags", None),
             "UI 改名前端放到主题里，删掉旧的和在用的",
+            None,
         )
         .await
         .unwrap();
@@ -601,7 +614,7 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     });
     let b = k
         .core
-        .draft(WS, target("bot", Some("dev")), "停用开发 Bot")
+        .draft(WS, target("bot", Some("dev")), "停用开发 Bot", None)
         .await
         .unwrap();
     assert_eq!(
@@ -612,7 +625,7 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     assert!(!k.db().bot("dev").unwrap().unwrap().enabled);
     let p = k
         .core
-        .draft(WS, target("project", Some(&pr.id)), "归档 Web")
+        .draft(WS, target("project", Some(&pr.id)), "归档 Web", None)
         .await
         .unwrap();
     assert_eq!(
@@ -624,7 +637,10 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     k.core.undo(&p.id, "me", WS).unwrap();
     assert!(!k.db().project(Some(&pr.id)).unwrap().unwrap().archived);
     /* the main bot has no switch */
-    let (_, _, now) = k.core.describe(WS, &target("bot", Some("steve"))).unwrap();
+    let (_, _, now) = k
+        .core
+        .describe(WS, &target("bot", Some("steve")), None)
+        .unwrap();
     assert!(!now.iter().any(|(l, _)| l == "启用状态"));
 }
 
@@ -633,7 +649,7 @@ async fn describe_shows_settings_as_the_user_sees_them() {
     let k = Kit::new();
     let (title, href, now) = k
         .core
-        .describe(WS, &target("settings", Some("items")))
+        .describe(WS, &target("settings", Some("items")), None)
         .unwrap();
     assert_eq!(
         (title.as_str(), href.as_str()),
@@ -654,7 +670,7 @@ async fn describe_shows_settings_as_the_user_sees_them() {
     );
     assert!(
         k.core
-            .describe(WS, &target("settings", Some("nope")))
+            .describe(WS, &target("settings", Some("nope")), None)
             .is_err()
     );
 }
@@ -669,7 +685,12 @@ async fn an_undo_keeps_a_field_changed_since() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "以后自动验收，积极一点")
+        .draft(
+            WS,
+            target("bot", Some("dev")),
+            "以后自动验收，积极一点",
+            None,
+        )
         .await
         .unwrap();
     k.core.apply(&p.id, "me", WS).unwrap();
@@ -688,7 +709,7 @@ async fn an_undo_keeps_a_field_changed_since() {
     });
     let p = k
         .core
-        .draft(WS, target("settings", Some("items")), "x")
+        .draft(WS, target("settings", Some("items")), "x", None)
         .await
         .unwrap();
     k.core.apply(&p.id, "me", WS).unwrap();
@@ -708,7 +729,7 @@ async fn bot_card_apply_uses_the_target_node_instead_of_a_different_nodes_offer(
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "换模型")
+        .draft(WS, target("bot", Some("dev")), "换模型", None)
         .await
         .unwrap();
     let mut target = crate::harnesses::Harness::declared("claude-code", None);
@@ -746,7 +767,7 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"accept_mode","value":"自动验收"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "自动验收")
+        .draft(WS, target("bot", Some("dev")), "自动验收", None)
         .await
         .unwrap();
     // Restart before apply: draft is persisted in SQLite `changesets`.
@@ -757,4 +778,113 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     let after_second_restart = k.reopened();
     after_second_restart.undo(&p.id, "me", WS).unwrap();
     assert_eq!(k.db().bot("dev").unwrap().unwrap().accept_mode, "inherit");
+}
+
+#[tokio::test]
+async fn away_hours_conversational_config_is_scoped_to_speaker_with_undo() {
+    let k = Kit::new();
+    k.gw.set(|p, _| panic!("deterministic setting change must not call gateway: {p}"));
+
+    let store = k.db().store();
+    let alice = store
+        .users()
+        .create("sub-alice", "Alice", None, "owner")
+        .unwrap();
+    let bob = store
+        .users()
+        .create("sub-bob", "Bob", None, "member")
+        .unwrap();
+
+    // Missing caller identity cannot draft/persist a personal setting.
+    let anon_err = k
+        .core
+        .config_request(WS, "离开期间汇报：8 小时", None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        anon_err.to_string(),
+        steve_i18n::t!("core.settings.member_only_self")
+    );
+    assert_eq!(k.db().member_away_hours(WS, &alice).unwrap(), None);
+    assert!(!k.db().settings_all(WS).unwrap().contains_key("awayH"));
+
+    // Alice changes her own threshold -> auto-applied only for Alice; Bob remains on default "4".
+    let (ask, drafted_alice) = k
+        .core
+        .config_request(WS, "离开期间汇报：8 小时", Some(&alice))
+        .await
+        .unwrap();
+    assert!(!ask);
+    assert_eq!(drafted_alice.len(), 1);
+    let proposal_alice = drafted_alice[0].proposal.as_ref().expect("alice proposal");
+    let alice_id = proposal_alice["id"].as_str().unwrap().to_string();
+    let applied = k
+        .core
+        .config_auto_apply(WS, Some(&alice), &drafted_alice)
+        .await;
+    assert_eq!(applied, vec![alice_id.clone()]);
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("8")
+    );
+    assert_eq!(k.db().member_away_hours(WS, &bob).unwrap(), None);
+    assert!(!k.db().settings_all(WS).unwrap().contains_key("awayH"));
+
+    let (_, _, alice_desc) = k
+        .core
+        .describe(WS, &target("settings", Some("general")), Some(&alice))
+        .unwrap();
+    let (_, _, bob_desc) = k
+        .core
+        .describe(WS, &target("settings", Some("general")), Some(&bob))
+        .unwrap();
+    assert!(alice_desc.contains(&("离开期间汇报".into(), "8 小时".into())));
+    assert!(bob_desc.contains(&("离开期间汇报".into(), "4 小时".into())));
+
+    // Bob sets his own threshold -> does not affect Alice.
+    let (_, drafted_bob) = k
+        .core
+        .config_request(WS, "离开期间汇报：2 小时", Some(&bob))
+        .await
+        .unwrap();
+    let bob_id = drafted_bob[0].proposal.as_ref().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        k.core.config_auto_apply(WS, Some(&bob), &drafted_bob).await,
+        vec![bob_id]
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("8")
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &bob).unwrap().as_deref(),
+        Some("2")
+    );
+
+    // Bob cannot undo Alice's personal setting card.
+    let cross_undo = k.core.undo(&alice_id, &bob, WS).unwrap_err();
+    assert!(
+        cross_undo
+            .to_string()
+            .contains(&steve_i18n::t!("core.settings.member_only_self")),
+        "{cross_undo}"
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("8")
+    );
+
+    // Alice undoes her own card -> restores Alice to "4", Bob stays "2".
+    k.core.undo(&alice_id, &alice, WS).unwrap();
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &bob).unwrap().as_deref(),
+        Some("2")
+    );
 }

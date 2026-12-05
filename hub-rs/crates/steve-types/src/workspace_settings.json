@@ -20,6 +20,7 @@
       "values": ["2", "4", "8", "0"],
       "def": "4",
       "live": true,
+      "scope": "member",
       "labels": {
         "0": "不汇报",
         "2": "2 小时",

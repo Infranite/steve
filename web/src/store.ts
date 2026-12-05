@@ -21,6 +21,7 @@ import { decisionText } from "./i18n/decision"
 import type { StateUpdate, RFile, PlanStep, RHold, RLocalNodeUpdating, RQueued, A2uiRecord, A2uiSubmit, RAnnotation } from "./api"
 import type { Cite } from "./api/knowledge"
 import { applyLook } from "./lib/motion"
+import { nextNoticeSeen, reconcileReadNotificationsAck, scopeOfShell } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
@@ -699,6 +700,8 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
 }
 
 function applyShell(s: Shell) {
+  const prevScope = scopeOfShell(st.me, st.workspace)
+  const nextScope = scopeOfShell(s.me ?? null, s.workspace)
   st.version = s.version; st.webVersion = s.web_version ?? ""; st.buildCommit = s.build_commit ?? null; st.buildChannel = s.build_channel ?? null; st.update = s.update ?? null; announceUpdate(st.update); st.workspace = s.workspace; st.workspaces = s.workspaces; st.prefix = s.workspace.item_prefix; st.projects = s.projects
   st.me = s.me ?? null
   st.members = s.members ?? []
@@ -706,7 +709,7 @@ function applyShell(s: Shell) {
   waitsByView = new WeakMap(); orphansByView = new WeakMap()
   st.bots = Object.fromEntries(s.bots.map((b) => [b.id, botOf(b)])); st.allBots = s.allBots
   st.tags = s.tags.map((t) => ({ id: t.id, name: t.name, cat: t.cat, desc: t.description, by: t.created_by === "Steve" ? "Steve" : "user", created: tm(t.created) }))
-  st.noticeSeen = Math.max(st.noticeSeen, s.notifySeen ?? 0)
+  st.noticeSeen = nextNoticeSeen(st.noticeSeen, prevScope, s.notifySeen ?? 0, nextScope)
   st.dismissedAlerts = s.dismissedAlerts ?? []
   st.settings = s.settings
   st.modules = s.modules
@@ -1344,7 +1347,13 @@ export const notices = () => noticeList().map((n) => n.level === "fail" && !n.cl
 export const unreadNotices = () => notices().filter((n) => n.created > st.noticeSeen)
 export function readNotices() {
   const at = noticeList()[0]?.created ?? 0; if (at <= st.noticeSeen) return
-  st.noticeSeen = at; emit(); void api.readNotifications(at).catch(fail)
+  const reqScope = scopeOfShell(st.me, st.workspace)
+  st.noticeSeen = at; emit()
+  void api.readNotifications(at).then((res) => {
+    if (!res) return
+    const next = reconcileReadNotificationsAck(st.noticeSeen, scopeOfShell(st.me, st.workspace), reqScope, res.seen)
+    if (next !== st.noticeSeen) { st.noticeSeen = next; emit() }
+  }).catch(fail)
 }
 /** close a failure notice: its line leaves the conversation and it is no longer pinned; the Hub remembers it */
 export function dismissNotice(id: string) { closeAlerts([id]) }

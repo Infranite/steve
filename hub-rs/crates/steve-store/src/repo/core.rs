@@ -158,7 +158,6 @@ impl Store {
             }
             super::kinds::ensure(w, WS)?;
             if created {
-                initialize_notice_cursor(c, WS)?;
                 super::kinds::seed_deliveries(w, WS)?;
             }
             Ok(())
@@ -196,13 +195,16 @@ pub struct WorkspacePatch {
     pub item_prefix: Option<String>,
 }
 
-pub const NOTIFY_SEEN: &str = "notifySeen";
-
-fn initialize_notice_cursor(c: &rusqlite::Connection, ws: &str) -> Result<()> {
-    let at = now();
+fn init_member_notice_cursor(
+    c: &rusqlite::Connection,
+    ws: &str,
+    user: &str,
+    at: i64,
+) -> Result<()> {
+    let clamped = at.max(0);
     c.execute(
-        "INSERT INTO settings (workspace_id, key, value, updated) VALUES (?, ?, ?, ?)",
-        params![ws, NOTIFY_SEEN, at.to_string(), at],
+        "INSERT OR IGNORE INTO member_settings (workspace_id, user_id, notify_seen_at, updated) VALUES (?, ?, ?, ?)",
+        params![ws, user, clamped, clamped],
     )?;
     Ok(())
 }
@@ -263,7 +265,7 @@ impl Workspaces<'_> {
                 params![id, owner_id, t],
             )?;
             ensure_member_party(w.c, &id, owner_id, None, t)?;
-            initialize_notice_cursor(w.c, &id)?;
+            init_member_notice_cursor(w.c, &id, owner_id, t)?;
             super::kinds::ensure(w, &id)?;
             super::kinds::seed_deliveries(w, &id)?;
             w.publish(steve_types::DomainEvent::from(
@@ -415,6 +417,7 @@ impl Users<'_> {
                 params![WS, id, role, t],
             )?;
             ensure_member_party(w.c, WS, &id, Some(name), t)?;
+            init_member_notice_cursor(w.c, WS, &id, t)?;
             if role == "owner" {
                 w.publish(steve_types::DomainEvent::from(steve_types::ConfigEvent::Workspace {
                     id: WS.into(),

@@ -447,7 +447,7 @@ export default {
     homeInbox: "待我决定",
     homeItems: "事项",
     away: "离开期间汇报",
-    awaySub: "离开超过这么久再打开对话时，Steve 先汇报",
+    awaySub: "离开超过这么久再打开对话时，Steve 先汇报 · 只影响你，每个工作空间各一份",
     awayNever: "不汇报",
     onboard: "首次引导",
     onboardSub: "运行环境、项目、和 Steve 互相认识",

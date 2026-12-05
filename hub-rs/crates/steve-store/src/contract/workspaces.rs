@@ -121,6 +121,7 @@ impl Members<'_, W<'_>> {
                 .columns(["workspace_id", "user_id", "role", "created"])
                 .values_panic([ws.into(), user.into(), role.into(), created.into()]),
         )?;
+        crate::MemberSettings(self.0).init_notify_seen(ws, user, created)?;
         Ok(())
     }
 }

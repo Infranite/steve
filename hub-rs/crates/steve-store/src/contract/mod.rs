@@ -61,6 +61,7 @@ mod knowledge_references;
 pub mod links;
 pub mod mail;
 mod match_rules;
+pub mod member_settings;
 mod memory_index;
 mod merge_proposals;
 pub(crate) mod message_sources;
@@ -132,6 +133,7 @@ pub use knowledge_references::{
     FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
 };
 pub use match_rules::{MatchRule, MatchRules, PrefixConfig};
+pub use member_settings::MemberSettings;
 pub use memory_index::{
     Added as AddedMemoryIndex, Index as MemoryIndexData, IndexedRange, MemoryIndex,
     Range as MemoryRange,

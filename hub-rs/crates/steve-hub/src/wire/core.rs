@@ -2280,7 +2280,13 @@ impl CoreDomain {
         let (c, ws, actor) = (self.core.clone(), ws.to_string(), actor.to_string());
         blocking(move || c.onboard_end(&ws, &actor, steve_core::thread::onboard::SKIPPED)).await
     }
-    pub async fn config_draft(&self, ws: &str, target: &Obj, text: &str) -> BResult<Obj> {
+    pub async fn config_draft(
+        &self,
+        ws: &str,
+        user: &str,
+        target: &Obj,
+        text: &str,
+    ) -> BResult<Obj> {
         let t = steve_core::changes::Target {
             kind: target
                 .get("kind")
@@ -2302,7 +2308,12 @@ impl CoreDomain {
                     .map_err(cerr)?,
             );
         }
-        to_obj(self.core.draft(ws, t, text).await.map_err(cerr)?)
+        to_obj(
+            self.core
+                .draft(ws, t, text, Some(user))
+                .await
+                .map_err(cerr)?,
+        )
     }
     pub async fn config_mark(&self, ws: &str, id: &str, state: Option<&str>) -> BResult<()> {
         let (c, id, ws, state) = (

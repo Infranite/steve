@@ -157,7 +157,17 @@ fn workspaces_users_auth() {
         )
         .unwrap();
     assert_eq!((w.sort, w.item_prefix.as_str()), (1, "WK"));
-    assert!(s.settings().get(&w.id, NOTIFY_SEEN, 0_i64).unwrap() >= w.created);
+    assert!(
+        s.read(|r| steve_store::MemberSettings(r).notify_seen_at(&w.id, &me))
+            .unwrap()
+            >= w.created
+    );
+    assert!(
+        s.read(|r| steve_store::MemberSettings(r).notify_seen_at(WS, &me))
+            .unwrap()
+            > 0
+    );
+    assert!(!s.settings().all(&w.id).unwrap().contains_key("notifySeen"));
     // a new workspace comes with six item categories and six delivery tags
     let ev = t.events.take();
     assert_eq!(
@@ -288,8 +298,9 @@ fn settings() {
         0,
         "undecodable → default"
     );
-    let mut all = s.settings().all(WS).unwrap();
-    assert!(all.remove(NOTIFY_SEEN).and_then(|at| at.as_i64()).unwrap() > 0);
+    let all = s.settings().all(WS).unwrap();
+    assert!(!all.contains_key("notifySeen"));
+    assert!(!all.contains_key("awayH"));
     assert_eq!(
         serde_json::to_value(all).unwrap(),
         json!({"archDays": "7", "handoff": {"a": 1}})

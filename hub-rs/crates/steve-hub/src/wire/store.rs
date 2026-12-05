@@ -330,6 +330,49 @@ impl StoreBackend {
     pub fn settings_set(&self, ws: &str, values: &Obj, author: &str) -> BResult<()> {
         self.0.settings().set(ws, values, author).map_err(err)
     }
+    pub fn member_away_hours(&self, ws: &str, user: &str) -> BResult<Option<String>> {
+        self.0
+            .read(|r| steve_store::MemberSettings(r).away_hours(ws, user))
+            .map_err(err)
+    }
+    pub fn set_member_away_hours(&self, ws: &str, user: &str, hours: &str) -> BResult<()> {
+        self.0
+            .write(|w| {
+                steve_store::MemberSettings(w).set_away_hours(
+                    ws,
+                    user,
+                    hours,
+                    steve_store::now(),
+                )?;
+                w.audit(
+                    ws,
+                    user,
+                    "member.settings.updated",
+                    user,
+                    &serde_json::json!({ steve_types::settings::AWAY_HOURS_KEY: hours }),
+                )?;
+                w.emit(steve_types::DomainEvent::from(
+                    steve_types::ConfigEvent::Settings {
+                        ws: ws.into(),
+                        id: ws.into(),
+                    },
+                ));
+                Ok(())
+            })
+            .map_err(err)
+    }
+    pub fn member_notify_seen_at(&self, ws: &str, user: &str) -> BResult<i64> {
+        self.0
+            .read(|r| steve_store::MemberSettings(r).notify_seen_at(ws, user))
+            .map_err(err)
+    }
+    pub fn mark_member_notify_seen(&self, ws: &str, user: &str, at: i64) -> BResult<i64> {
+        self.0
+            .write(|w| {
+                steve_store::MemberSettings(w).mark_notify_seen(ws, user, at, steve_store::now())
+            })
+            .map_err(err)
+    }
 
     pub fn projects_list(&self, ws: &str) -> BResult<Vec<Obj>> {
         objs(self.0.projects().list(ws, false).map_err(err)?)
@@ -829,11 +872,6 @@ impl StoreBackend {
             .add(ws, author, text, item, meta, space)
             .map_err(err)
     }
-    pub fn setting_raw(&self, ws: &str, key: &str) -> BResult<Option<String>> {
-        self.0
-            .read(|r| steve_store::WorkspaceSettings(r).get(ws, key))
-            .map_err(err)
-    }
     pub fn node_env_list(&self, me: &str, ws: &str, node: &str, principal: &str) -> BResult<Value> {
         use super::node_env as ne;
         use steve_store::node_environment as env;
@@ -900,11 +938,6 @@ impl StoreBackend {
                 status: 403,
                 message: why,
             })
-    }
-    pub fn setting_put_raw(&self, ws: &str, key: &str, value: &str) -> BResult<()> {
-        self.0
-            .write(|w| steve_store::WorkspaceSettings(w).set(ws, key, value, steve_store::now()))
-            .map_err(err)
     }
     pub fn notices_post(
         &self,

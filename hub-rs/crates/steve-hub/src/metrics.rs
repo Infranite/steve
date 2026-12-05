@@ -1949,6 +1949,10 @@ mod tests {
             .auth_sessions()
             .create(&owner, "fixture-session", 60_000)
             .unwrap();
+        let initial_seen = store
+            .read(|r| steve_store::MemberSettings(r).notify_seen_at(steve_store::WS, &owner))
+            .unwrap();
+        assert!(initial_seen > 0);
         let cfg = crate::config::Config::from_vars(|key| match key {
             "STEVE_HOME" | "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
             "STEVE_PORT" => Some("18710".into()),
@@ -2010,17 +2014,23 @@ mod tests {
                     let bytes = response.into_body().collect().await.unwrap().to_bytes();
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                        serde_json::json!({"seen":1})
+                        serde_json::json!({"seen": initial_seen})
                     );
                 }
             })
         });
         assert_eq!(
             store
-                .settings()
-                .get::<u64>(steve_store::WS, "notifySeen", 0)
+                .read(|r| steve_store::MemberSettings(r).notify_seen_at(steve_store::WS, &owner))
                 .unwrap(),
-            1
+            initial_seen
+        );
+        assert!(
+            !store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("notifySeen")
         );
         let text = handle.render();
         assert!(
