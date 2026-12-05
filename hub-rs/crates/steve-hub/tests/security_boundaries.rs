@@ -3129,11 +3129,7 @@ async fn workspace_bot_remove_delete_concurrent_demotion_leaves_no_partial_state
         "403 removal must not hand over assigned item"
     );
     assert_eq!(
-        hub.store
-            .memories()
-            .list(&bot_id, "default")
-            .unwrap()
-            .len(),
+        hub.store.memories().list(&bot_id, "default").unwrap().len(),
         1,
         "403 removal must preserve bot memories"
     );

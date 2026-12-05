@@ -2208,9 +2208,9 @@ impl Core {
                                 .is_some_and(crate::models::touches_workspace_owner_setting)
                     });
                     if owner_only_setting
-                        && !m
-                            .store
-                            .read(|r| crate::models::is_workspace_owner(r, &caller.ws, &caller.me))?
+                        && !m.store.read(|r| {
+                            crate::models::is_workspace_owner(r, &caller.ws, &caller.me)
+                        })?
                     {
                         return Ok(Step::Refused(steve_i18n::t!("core.settings.owner_only")));
                     }

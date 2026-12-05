@@ -1664,7 +1664,10 @@ fn removing_bot_from_one_workspace_preserves_other_workspaces_and_refuses_foreig
             .as_deref(),
         Some("dev")
     );
-    assert_eq!(k.db().store().memories().list("dev", &ws2).unwrap().len(), 1);
+    assert_eq!(
+        k.db().store().memories().list("dev", &ws2).unwrap().len(),
+        1
+    );
 
     let removed = k
         .core
@@ -1681,7 +1684,10 @@ fn removing_bot_from_one_workspace_preserves_other_workspaces_and_refuses_foreig
     assert!(k.db().bot("dev").unwrap().is_some());
     assert!(!k.db().bot_in_workspace("dev", &ws2).unwrap());
     assert!(k.db().bot_in_workspace("dev", WS).unwrap());
-    assert_eq!(k.db().store().memories().list("dev", &ws2).unwrap().len(), 0);
+    assert_eq!(
+        k.db().store().memories().list("dev", &ws2).unwrap().len(),
+        0
+    );
     assert_eq!(
         k.db()
             .item(&item_ws1.id)

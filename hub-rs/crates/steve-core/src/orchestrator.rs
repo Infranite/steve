@@ -1323,7 +1323,8 @@ impl Core {
         actor: &str,
         memory: WorkspaceBotMemoryMode,
     ) -> Result<WorkspaceBotRemoval> {
-        self.tx().remove_bot_from_workspace(ws, id, to, actor, memory)
+        self.tx()
+            .remove_bot_from_workspace(ws, id, to, actor, memory)
     }
     /// Boot: report a landed release, expire stale cards, and durably prepare interrupted turns.
     /// Only `ready` starts them after the listener is bound.
@@ -8019,8 +8020,7 @@ impl Tx<'_> {
         }
         let modules = self.c.modules().cloned();
         let (b, target, exported_memories) = db.store().write::<_, CoreError>(|w| {
-            let (b, target) =
-                verify_remove_bot_from_workspace(w, &db, ws, id, to, actor, memory)?;
+            let (b, target) = verify_remove_bot_from_workspace(w, &db, ws, id, to, actor, memory)?;
             let exported = if memory == WorkspaceBotMemoryMode::Export {
                 db.store().memories().list(id, ws)?
             } else {

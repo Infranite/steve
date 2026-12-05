@@ -2046,7 +2046,9 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            s.settings().get("default", "models.route", Value::Null).unwrap(),
+            s.settings()
+                .get("default", "models.route", Value::Null)
+                .unwrap(),
             Value::Null
         );
         assert!(
@@ -2054,7 +2056,9 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            s.settings().get("default", "models.route", Value::Null).unwrap(),
+            s.settings()
+                .get("default", "models.route", Value::Null)
+                .unwrap(),
             json!({"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]})
         );
     }
