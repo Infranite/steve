@@ -50,7 +50,7 @@ use steve_modules::outbound::{CheckCx, KnowledgeUse, OutboundCheck, Verdict};
 use steve_modules::testkit::{ME, OTHER, WS, caller};
 use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
-use steve_runtime::testkit::eventually;
+use steve_runtime::testkit::{EVENTUALLY, eventually};
 use steve_store::base::Level;
 use steve_store::channel_spaces::{registration, v2 as space_v2};
 use steve_store::testkit::channels::seed;
@@ -6567,7 +6567,7 @@ async fn s1_shared_space_joined_without_metadata_clears_peer_avatar_cooldown() {
     );
     bot_driver.set_space(
         mk_test_group_meta(oc_s1_rename, "共群改名校验", None),
-        page(two_members, true),
+        page(two_members.clone(), true),
     );
     assert_eq!(
         inbound_v2::run_member_sync_v2_uncancelled_for_test(
@@ -6647,6 +6647,179 @@ async fn s1_shared_space_joined_without_metadata_clears_peer_avatar_cooldown() {
             .and_then(|m| m.avatar_asset_id)
             .as_deref(),
         Some("ast_s1_renamed_new")
+    );
+
+    // Sub-case C (R3 / N4): an empty-name `Renamed` carrying a new sanitized `avatar_asset_id`
+    // must clear `space_prefetch` cooldown on the receiving connection, whereas an empty-name
+    // `Renamed` without a new avatar must preserve it.
+    let oc_s1_prefetch = "oc_s1_renamed_prefetch_0000001";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_bot,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_s1_prefetch,
+                    name: "",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: Some(&conn_bot),
+                    muted: false,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            let _ = sp;
+            Ok(())
+        })
+        .unwrap();
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_prefetch, "", None),
+        page(two_members.clone(), true),
+    );
+    let peer = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_1",
+            oc_s1_prefetch,
+            peer.clone(),
+            ActorOrigin::Peer,
+            "prefetch seed",
+            false,
+            now + 50,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bot_driver.get_space_calls(oc_s1_prefetch), 1);
+
+    // Second message while cached empty-name cooldown is active must not call `get_space` again.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_2",
+            oc_s1_prefetch,
+            peer.clone(),
+            ActorOrigin::Peer,
+            "prefetch suppressed",
+            false,
+            now + 60,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bot_driver.get_space_calls(oc_s1_prefetch),
+        1,
+        "unnamed space prefetch must stay suppressed during cooldown"
+    );
+
+    // Empty-name `Renamed` without a new avatar must keep `space_prefetch` cooldown intact.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_pf_renamed_no_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 65),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 65),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_prefetch),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(oc_s1_prefetch, "", None)),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_3",
+            oc_s1_prefetch,
+            peer.clone(),
+            ActorOrigin::Peer,
+            "still suppressed after avatarless empty Renamed",
+            false,
+            now + 70,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bot_driver.get_space_calls(oc_s1_prefetch),
+        1,
+        "empty-name Renamed without new avatar must preserve space_prefetch cooldown"
+    );
+
+    // Empty-name `Renamed` with a new sanitized avatar must clear `space_prefetch` cooldown so the
+    // next inbound message performs a fresh `get_space` call.
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_prefetch, "", Some("ast_s1_pf_new")),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_pf_renamed_with_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 75),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 75),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_prefetch),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(
+                    oc_s1_prefetch,
+                    "",
+                    Some("ast_s1_pf_new"),
+                )),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_4",
+            oc_s1_prefetch,
+            peer,
+            ActorOrigin::Peer,
+            "refetch after empty Renamed with new avatar",
+            false,
+            now + 80,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bot_driver.get_space_calls(oc_s1_prefetch),
+        2,
+        "empty-name Renamed with new avatar_asset_id must clear space_prefetch cooldown"
     );
 }
 
@@ -7044,7 +7217,7 @@ async fn m2_abort_during_configure_capabilities_rolls_back_driver() {
         v2_test_session_cfg(),
         cancel_a,
     ));
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    tokio::time::timeout(EVENTUALLY, entered.notified())
         .await
         .expect("entered configure_capabilities");
 
@@ -7079,7 +7252,7 @@ async fn m2_abort_during_configure_capabilities_rolls_back_driver() {
         v2_test_session_cfg(),
         cancel_a2,
     ));
-    tokio::time::timeout(Duration::from_secs(5), entered2.notified())
+    tokio::time::timeout(EVENTUALLY, entered2.notified())
         .await
         .expect("entered configure_capabilities for sess_a2");
 
@@ -7120,27 +7293,26 @@ async fn n5_session_exit_order_matrix_and_live_turns() {
     let h = Harness::new();
     h.seed_owner_and_peer_workspace_accounts();
     let now = h.channels.now();
-    let (fake_a, driver_a) = setup_member_sync_bot_group_driver();
-    let (fake_b, driver_b) = setup_member_sync_bot_group_driver();
-    let (fake_c, driver_c) = setup_member_sync_bot_group_driver();
+    let (_fake_seed, driver_seed) = setup_member_sync_bot_group_driver();
 
     let (conn_bot, _) = h
-        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_a.clone())
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_seed)
         .await;
     h.channels.drivers().unregister(&conn_bot);
 
     // Order 1: normal sequential graceful exit (`A_reg -> A_drop -> B_reg -> B_drop`).
+    let (fake_a1, driver_a1) = setup_member_sync_bot_group_driver();
     let cancel_a1 = tokio_util::sync::CancellationToken::new();
     let sess_a1 = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_a.clone(),
+        driver_a1,
         v2_test_session_cfg(),
         cancel_a1.clone(),
     ));
     eventually("order1 sess_a1 ready", || async {
-        h.channels.drivers().get(&conn_bot).is_some() && fake_a.subscriber_count() > 0
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a1.subscriber_count() > 0
     })
     .await;
     let bound_a1 = h.channels.drivers().get(&conn_bot).unwrap();
@@ -7154,17 +7326,18 @@ async fn n5_session_exit_order_matrix_and_live_turns() {
     assert!(!h.channels.live_turns().has_pending_decision(&apr_a1));
     assert!(!h.channels.live_turns().has_pending_decision(&inp_a1));
 
+    let (fake_b1, driver_b1) = setup_member_sync_bot_group_driver();
     let cancel_b1 = tokio_util::sync::CancellationToken::new();
     let sess_b1 = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_b.clone(),
+        driver_b1,
         v2_test_session_cfg(),
         cancel_b1.clone(),
     ));
     eventually("order1 sess_b1 ready", || async {
-        h.channels.drivers().get(&conn_bot).is_some() && fake_b.subscriber_count() > 0
+        h.channels.drivers().get(&conn_bot).is_some() && fake_b1.subscriber_count() > 0
     })
     .await;
     let bound_b1 = h.channels.drivers().get(&conn_bot).unwrap();
@@ -7179,27 +7352,29 @@ async fn n5_session_exit_order_matrix_and_live_turns() {
     assert!(!h.channels.live_turns().has_pending_decision(&inp_b1));
 
     // Order 3: overlap, replacement exits first (`A_reg -> B_reg -> B_drop -> A_drop`).
+    let (fake_a3, driver_a3) = setup_member_sync_bot_group_driver();
     let cancel_a3 = tokio_util::sync::CancellationToken::new();
     let sess_a3 = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_a.clone(),
+        driver_a3,
         v2_test_session_cfg(),
         cancel_a3,
     ));
     eventually("order3 sess_a3 ready", || async {
-        h.channels.drivers().get(&conn_bot).is_some() && fake_a.subscriber_count() > 0
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a3.subscriber_count() > 0
     })
     .await;
     let bound_a3 = h.channels.drivers().get(&conn_bot).unwrap();
 
+    let (fake_b3, driver_b3) = setup_member_sync_bot_group_driver();
     let cancel_b3 = tokio_util::sync::CancellationToken::new();
     let sess_b3 = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_b.clone(),
+        driver_b3,
         v2_test_session_cfg(),
         cancel_b3.clone(),
     ));
@@ -7208,7 +7383,7 @@ async fn n5_session_exit_order_matrix_and_live_turns() {
             .drivers()
             .get(&conn_bot)
             .is_some_and(|cur| !Arc::ptr_eq(&cur, &bound_a3))
-            && fake_b.subscriber_count() > 0
+            && fake_b3.subscriber_count() > 0
     })
     .await;
     let bound_b3 = h.channels.drivers().get(&conn_bot).unwrap();
@@ -7228,27 +7403,29 @@ async fn n5_session_exit_order_matrix_and_live_turns() {
     assert!(h.channels.drivers().get(&conn_bot).is_none());
 
     // 3-session chain (`A_reg -> B_reg -> B_drop -> C_reg -> A_drop -> C_drop`).
+    let (fake_a_chain, driver_a_chain) = setup_member_sync_bot_group_driver();
     let cancel_a_chain = tokio_util::sync::CancellationToken::new();
     let sess_a_chain = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_a.clone(),
+        driver_a_chain,
         v2_test_session_cfg(),
         cancel_a_chain,
     ));
     eventually("chain sess_a ready", || async {
-        h.channels.drivers().get(&conn_bot).is_some() && fake_a.subscriber_count() > 0
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a_chain.subscriber_count() > 0
     })
     .await;
     let bound_a_chain = h.channels.drivers().get(&conn_bot).unwrap();
 
+    let (fake_b_chain, driver_b_chain) = setup_member_sync_bot_group_driver();
     let cancel_b_chain = tokio_util::sync::CancellationToken::new();
     let sess_b_chain = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_b.clone(),
+        driver_b_chain,
         v2_test_session_cfg(),
         cancel_b_chain.clone(),
     ));
@@ -7257,24 +7434,25 @@ async fn n5_session_exit_order_matrix_and_live_turns() {
             .drivers()
             .get(&conn_bot)
             .is_some_and(|cur| !Arc::ptr_eq(&cur, &bound_a_chain))
-            && fake_b.subscriber_count() > 0
+            && fake_b_chain.subscriber_count() > 0
     })
     .await;
     cancel_b_chain.cancel();
     sess_b_chain.await.unwrap().unwrap();
     assert!(h.channels.drivers().get(&conn_bot).is_none());
 
+    let (fake_c_chain, driver_c_chain) = setup_member_sync_bot_group_driver();
     let cancel_c_chain = tokio_util::sync::CancellationToken::new();
     let sess_c_chain = tokio::spawn(v2_session::run_v2_session(
         h.channels.clone(),
         WS.to_owned(),
         conn_bot.clone(),
-        driver_c.clone(),
+        driver_c_chain,
         v2_test_session_cfg(),
         cancel_c_chain.clone(),
     ));
     eventually("chain sess_c ready", || async {
-        h.channels.drivers().get(&conn_bot).is_some() && fake_c.subscriber_count() > 0
+        h.channels.drivers().get(&conn_bot).is_some() && fake_c_chain.subscriber_count() > 0
     })
     .await;
     let bound_c_chain = h.channels.drivers().get(&conn_bot).unwrap();
