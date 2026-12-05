@@ -392,6 +392,7 @@ export default {
       search: "Search and command menu",
       sidebar: "Collapse or expand sidebar",
       settings: "Open settings",
+      settingsChord: "Open settings (press G then S)",
       itemRef: "Reference an item",
       mention: "Pick a Bot or mention a contact",
       slash: "Composer slash commands",

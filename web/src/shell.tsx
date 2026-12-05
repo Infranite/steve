@@ -104,6 +104,7 @@ export function ShortcutsDialog() {
     ["⌘K", t("core:sidebar.shortcuts.search")],
     ["⌘B", t("core:sidebar.shortcuts.sidebar")],
     ...(!macApp ? [["⌘,", t("core:sidebar.shortcuts.settings")] as [string, string]] : []),
+    ["G S", t("core:sidebar.shortcuts.settingsChord")],
     ["#", t("core:sidebar.shortcuts.itemRef")],
     ["@", t("core:sidebar.shortcuts.mention")],
     ["/", t("core:sidebar.shortcuts.slash")],

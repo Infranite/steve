@@ -234,7 +234,8 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const title = (sub: string, live = false) => <><Robot k="steve" size={72} live={live} /><div><h1 className="flex items-center justify-center"><SteveLogo variant="wordmark" className="h-7 w-auto" decorative /><span className="sr-only">Steve</span></h1><div className="mt-1 type-callout text-muted-foreground">{sub}</div></div></>
   const list = others || intent === "add"
   if (pairing) return <Splash><PairClaim /></Splash>
-  if (((a === "settings" && (b === "hub" || b === "devices")) || (a === "devices" && b === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
+  const bBase = b?.split("?")[0]
+  if (((a === "settings" && (bBase === "hub" || bBase === "devices")) || (a === "devices" && bBase === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
   if (hub === "missing") return (
     <Splash>{title(t("shell:app.connectTitle"))}<HubsOffer className="max-w-xs" /><HubChooser down className="max-w-xs" /></Splash>
   )
@@ -269,7 +270,8 @@ function SettingsSubRoute({ b, c, d, e, rawHash }: { b?: string; c?: string; d?:
   if (cat === "connections") {
     if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
     if (seg1 === "github") return <GitHubView repo={seg2} />
-    return <IntegrationsRoute id={seg1} sub={seg2} />
+    // Pass raw `c`/`d` so IntegrationsRoute keeps query parameters such as `?focus=calendar`.
+    return <IntegrationsRoute id={c} sub={d} />
   }
   if (cat === "caps") return <CapabilitiesView tab={seg1} />
   if (cat === "vault" && seg1) return <VaultRoute id={seg1 === "items" ? undefined : seg1} />
@@ -287,7 +289,9 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
   const sh = useShellSelector(getSheet)
   const owner = useShellSelector(() => st.owner)
   const rawHash = getRouteHash() || (location.hash || "#/")
-  const legacyTarget = resolveLegacyHash(rawHash, { hubAdmin: owner })
+  const settingsCat = a.split("?")[0] === "settings" ? (b ?? "").split("?")[0] : ""
+  const nonAdminSettingsTarget = !owner && (settingsCat === "devices" || settingsCat === "health") ? "#/settings/about" : null
+  const legacyTarget = resolveLegacyHash(rawHash, { hubAdmin: owner }) ?? nonAdminSettingsTarget
   useLayoutEffect(() => {
     if (legacyTarget) replaceRoute(legacyTarget)
   }, [legacyTarget])

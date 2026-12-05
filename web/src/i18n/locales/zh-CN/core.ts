@@ -400,6 +400,7 @@ export default {
       search: "搜索与命令面板",
       sidebar: "收起或展开侧栏",
       settings: "打开设置",
+      settingsChord: "打开设置（先按 G 再按 S）",
       itemRef: "引用事项",
       mention: "指定 Bot 或提及联系人",
       slash: "输入框斜杠命令",

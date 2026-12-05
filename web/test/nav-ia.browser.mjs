@@ -117,7 +117,41 @@ async function open({ lang = "zh-CN", width = 1440, height = 900, hash = "/#/inb
     if (path === "/api/permission-policy") return json({ policy: { mode: "ask", revision: 1, actor: null }, editable: owner, harnesses: [], unconfined_harnesses: ["Codex"] })
     if (path === "/api/github/repos") return json([])
     if (path === "/api/github/overview") return json({ connections: [], apps: [], repos: [], suggestions: [] })
-    if (path === "/api/connections/integrations") return json({ areas: [], domains: [], providers: [], callback_urls: [], installations: [] })
+    if (path === "/api/connections/integrations") {
+      const conMulti = {
+        id: "con_multi",
+        account_id: "acc_multi",
+        adapter: "feishu_user",
+        adapter_name: "飞书",
+        identity: "self",
+        name: "Alex Lin",
+        handle: "alex",
+        provider: "feishu",
+        provider_name: "飞书",
+        status: "ok",
+        health: { last_ok: Date.now() - 60_000, last_error: "", error_at: 0 },
+        last_sync: Date.now() - 60_000,
+        capabilities: [
+          { area: "send_as_you", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] },
+          { area: "calendar", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["cal.read"] },
+        ],
+        caps: ["msg.receive", "cal.read"],
+        available_caps: ["msg.receive", "cal.read"],
+        owner: { party_id: "p_alex", name: "Alex Lin", is_me: true },
+        linked: [],
+        installed: true,
+      }
+      return json({
+        areas: [],
+        domains: [],
+        providers: [{ id: "feishu", name: "飞书", status: "supported", adapters: [], areas: [{ area: "channel", state: "supported" }, { area: "calendar", state: "supported" }], connections: [conMulti] }],
+        callback_urls: [],
+        installations: [],
+      })
+    }
+    if (path === "/api/connections/con_multi") {
+      return json({ id: "con_multi", account_id: "acc_multi", adapter: "feishu_user", status: "ok", auth: "oauth", caps: ["msg.receive", "cal.read"] })
+    }
     if (path === "/api/accounts") return json([])
     if (path === "/api/accounts/rules") return json([])
     if (path === "/api/accounts/systems") return json([])
@@ -331,17 +365,47 @@ try {
       await page.waitForTimeout(100)
       assert.equal(await state(), "expanded", "⌘B ignored inside textarea")
 
-      // Synthetic <input> and contentEditable element
+      // Synthetic <input>, <select>, and contentEditable element
       await page.evaluate(() => {
         const i = document.createElement("input")
         i.id = "test-cmdb-input"
         document.body.appendChild(i)
+        const s = document.createElement("select")
+        s.id = "test-cmdb-select"
+        const o = document.createElement("option")
+        o.value = "a"
+        o.textContent = "A"
+        s.appendChild(o)
+        document.body.appendChild(s)
         const ce = document.createElement("div")
         ce.id = "test-cmdb-ce"
         ce.contentEditable = "true"
         ce.textContent = "hello"
         document.body.appendChild(ce)
       })
+      // MF1: ⌘, / Ctrl+, must NOT close dialogs or navigate away while inside editable targets
+      for (const sel of ["textarea", "#test-cmdb-input", "#test-cmdb-select", "#test-cmdb-ce"]) {
+        await page.locator(sel).first().focus()
+        await page.keyboard.press("Control+,")
+        await page.waitForTimeout(80)
+        assert.equal(await page.evaluate(() => location.hash || "#/"), "#/", `Ctrl+, ignored inside ${sel}`)
+        await page.keyboard.press("Meta+,")
+        await page.waitForTimeout(80)
+        assert.equal(await page.evaluate(() => location.hash || "#/"), "#/", `Meta+, ignored inside ${sel}`)
+      }
+      // Inside an open dialog input (NewItem / command sheet), ⌘, must NOT close the dialog or leave
+      await page.keyboard.press("ControlOrMeta+k")
+      const cmdPalette = page.locator("[data-command-palette]")
+      await cmdPalette.waitFor()
+      const cmdInput = cmdPalette.locator("input").first()
+      await cmdInput.focus()
+      await page.keyboard.press("Control+,")
+      await page.waitForTimeout(80)
+      assert.equal(await cmdPalette.count(), 1, "Ctrl+, inside command palette input keeps dialog open")
+      assert.equal(await page.evaluate(() => location.hash || "#/"), "#/", "Ctrl+, inside dialog input does not navigate")
+      await page.keyboard.press("Escape")
+      await cmdPalette.waitFor({ state: "detached" })
+
       await page.locator("#test-cmdb-input").focus()
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForTimeout(100)
@@ -352,10 +416,18 @@ try {
       await page.waitForTimeout(100)
       assert.equal(await state(), "expanded", "⌘B ignored inside contentEditable")
 
-      // Outside editable controls, ⌘B toggles cleanly
+      // Outside editable controls, ⌘B toggles cleanly and ⌘, / G S open Settings
       await page.evaluate(() => { (document.activeElement)?.blur?.() })
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "collapsed")
+      await page.keyboard.press("ControlOrMeta+,")
+      await page.waitForFunction(() => location.hash.startsWith("#/settings"), null, { timeout: 5000 })
+      await page.evaluate(() => { location.hash = "#/" })
+      await page.waitForFunction(() => location.hash === "#/")
+      await page.evaluate(() => { (document.activeElement)?.blur?.() })
+      await page.keyboard.press("g")
+      await page.keyboard.press("s")
+      await page.waitForFunction(() => location.hash.startsWith("#/settings"), null, { timeout: 5000 })
     } finally { await f.close() }
   }
 
@@ -462,17 +534,28 @@ try {
             assert.fail(`blank page on ${legacy} -> ${expected}; html=${html}; errors=${JSON.stringify(errors)}`)
           })
       }
+      // MF2: ?focus=calendar survives #/integrations/connections/<id>?focus=calendar redirect into ConnectionDetailView
+      await page.evaluate(() => { location.hash = "#/integrations/connections/con_multi?focus=calendar" })
+      await page.waitForFunction(() => location.hash === "#/settings/connections/connections/con_multi?focus=calendar", null, { timeout: 5000 })
+      const calSec = page.locator('section[data-detail-section="calendar"]')
+      await calSec.waitFor()
+      assert.match((await calSec.getAttribute("class")) ?? "", /\bscroll-mt-6\b/, "MF2: calendar section receives focus class scroll-mt-6")
+
       // OAuth error callback toast preserved across #/accounts?error=... redirect
       await page.evaluate(() => { location.hash = "#/accounts?error=oauth+denied" })
       await page.waitForFunction(() => location.hash === "#/settings/connections/accounts", null, { timeout: 5000 })
       await page.getByText("oauth denied").first().waitFor()
     } finally { await f.close() }
 
-    // Non-admin #/devices/hub and #/devices/monitor land on #/settings/about
+    // Non-admin #/devices/hub, #/devices/monitor, and direct #/settings/health & #/settings/devices all land on #/settings/about
     const m = await open({ lang: "zh-CN", hash: "/#/devices/hub", owner: false })
     try {
       await m.page.waitForFunction(() => location.hash === "#/settings/about", null, { timeout: 5000 })
       await m.page.evaluate(() => { location.hash = "#/devices/monitor" })
+      await m.page.waitForFunction(() => location.hash === "#/settings/about", null, { timeout: 5000 })
+      await m.page.evaluate(() => { location.hash = "#/settings/health" })
+      await m.page.waitForFunction(() => location.hash === "#/settings/about", null, { timeout: 5000 })
+      await m.page.evaluate(() => { location.hash = "#/settings/devices" })
       await m.page.waitForFunction(() => location.hash === "#/settings/about", null, { timeout: 5000 })
     } finally { await m.close() }
   }

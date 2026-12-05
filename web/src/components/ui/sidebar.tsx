@@ -23,6 +23,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { PanelLeftIcon } from "lucide-react"
+import { isEditableKeyboardTarget } from "@/lib/keyboard"
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
@@ -30,9 +31,6 @@ const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
-
-const EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'
 
 function readSidebarCookie(): boolean | undefined {
   if (typeof document === "undefined" || !document.cookie) return undefined
@@ -45,18 +43,6 @@ function readSidebarCookie(): boolean | undefined {
     if (val === "false") return false
   }
   return undefined
-}
-
-function isEditableKeyboardTarget(target: EventTarget | null): boolean {
-  if (!target || typeof Element === "undefined") return false
-  const el = target instanceof Element
-    ? target
-    : target instanceof Node
-      ? target.parentElement
-      : null
-  if (!el) return false
-  if (el instanceof HTMLElement && el.isContentEditable) return true
-  return el.closest(EDITABLE_SELECTOR) !== null
 }
 
 type SidebarContextProps = {
@@ -110,7 +96,7 @@ function SidebarProvider({
       }
 
       // This sets the cookie to keep the sidebar state.
-      document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}`
+      document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax`
     },
     [setOpenProp, open]
   )

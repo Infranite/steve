@@ -26,6 +26,7 @@ import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sor
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { nativeBridge } from "@/hub"
 import { isMacNativeApp } from "@/native-shell"
+import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import { getRouteHash, go, replaceRoute, setRouteNotifier, subscribeRoute } from "@/route"
 
@@ -581,23 +582,46 @@ let sheet: SheetState = null
 export const openSheet = (kind: string, payload?: any) => { sheet = { kind, payload }; emit() }
 export const closeSheet = () => { sheet = null; emit() }
 export const getSheet = () => sheet
+const SETTINGS_CHORD_WINDOW_MS = 800
+
 export function useCommandShortcut(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return
+    let gAt = 0
     const keydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey)) return
+      if (event.defaultPrevented || event.isComposing || event.altKey) return
       const key = event.key.toLowerCase()
-      if (key === "k") {
-        event.preventDefault()
-        if (getSheet()?.kind === "command") closeSheet()
-        else openSheet("command")
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
+        gAt = 0
+        if (key === "k") {
+          event.preventDefault()
+          if (getSheet()?.kind === "command") closeSheet()
+          else openSheet("command")
+          return
+        }
+        if (key === "," && !isMacNativeApp(nativeBridge()) && !isEditableKeyboardTarget(event.target)) {
+          event.preventDefault()
+          if (getSheet()) closeSheet()
+          go("#/settings")
+        }
         return
       }
-      if (key === "," && !isMacNativeApp(nativeBridge())) {
-        event.preventDefault()
-        if (getSheet()) closeSheet()
-        go("#/settings")
+      if (event.metaKey || event.ctrlKey || event.shiftKey || getSheet() || isEditableKeyboardTarget(event.target)) {
+        gAt = 0
+        return
       }
+      const now = Date.now()
+      if (key === "g") {
+        gAt = now
+        return
+      }
+      if (key === "s" && gAt && now - gAt <= SETTINGS_CHORD_WINDOW_MS) {
+        gAt = 0
+        event.preventDefault()
+        go("#/settings")
+        return
+      }
+      gAt = 0
     }
     window.addEventListener("keydown", keydown)
     return () => window.removeEventListener("keydown", keydown)
