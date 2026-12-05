@@ -440,22 +440,7 @@ try {
       assert.equal(await page.locator('[data-offer="m_rep"]').count(), 0)
       assert.equal(await page.locator('[data-offer="m_dismiss"]').count(), 0)
       assert.equal(await page.locator('[data-offer="m_rev"]').count(), 0)
-      // Wait for saved reading-position restore (`requestAnimationFrame(show)` -> `preserveAnchor`)
-      // to mount `[data-jump-bar]`, then cancel both `preserving` and bottom-follow (`stuck`) via
-      // an upward wheel event before jumping to top (matches the pre-reload wheel at line 366).
-      const hasSavedAnchor = await page.evaluate(() => {
-        try {
-          const raw = localStorage.getItem("steve:read:v1:default")
-          return raw ? JSON.parse(raw)?.bottom === false : false
-        } catch {
-          return false
-        }
-      })
-      if (hasSavedAnchor) await page.locator('[data-jump-bar]').waitFor()
-      await page.locator('[data-chat-scroll]').evaluate((el) => {
-        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -400 }))
-        el.scrollTop = 0
-      })
+      await page.locator('[data-chat-scroll]').evaluate((el) => { el.scrollTop = 0 })
       await page.locator('[data-item-card="ST-10"]').waitFor()
       assert.equal(await page.locator('[data-offer="m_code"]').count(), 0)
 
