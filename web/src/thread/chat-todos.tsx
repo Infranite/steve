@@ -1,6 +1,6 @@
 /* Chat page left-hand global todos column (UX v2 Phase 1 C1): groups decisions, personal todos, running work,
  * and today's completed items across projects and channels with stateful project filtering and per-group collapse. */
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import {
   ArrowUpRightIcon,
@@ -23,12 +23,13 @@ import {
 import { HarnessMark } from "@/components/harness-mark"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
-import { openDecisions, itemViews, sessionViews, useViewKinds } from "@/data/sync"
+import { openDecisions, sessionViews } from "@/data/sync"
 import { useT } from "@/i18n"
 import { decisionText } from "@/i18n/decision"
 import { hm, monthDayShort, span } from "@/i18n/format"
 import { permissionQuestion } from "@/permission-question"
-import { getItems, itemRunning, st, useShellSelector, useStore } from "@/store"
+import { useWorkSummary } from "@/running-pill"
+import { getItems, itemRunning, st, useShellSelector } from "@/store"
 import { loadTodos, useMinute, useTodos } from "@/todos/data"
 import { dueWhen, type Todo } from "@/todos/model"
 import { QuickAdd, complete, useDueText } from "@/todos/parts"
@@ -119,6 +120,14 @@ function useRowTimeFormatter() {
   }
 }
 
+function safeSessionStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.sessionStorage : null
+  } catch {
+    return null
+  }
+}
+
 export type ChatTodosSummary = {
   doneToday: ChatTodoRow[]
   todoIds: string[]
@@ -137,8 +146,7 @@ export function ChatTodosPane({
   const t = useT()
   const now = useMinute()
   const formatTime = useRowTimeFormatter()
-  useStore()
-  useViewKinds(["item", "session", "decision"])
+  const workVer = useWorkSummary()
 
   const wsId = useShellSelector(() => st.workspace?.id ?? null)
   const ready = useShellSelector(() => st.ready)
@@ -148,7 +156,7 @@ export function ChatTodosPane({
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
   const todos = wsId ? wsTodos : null
 
-  const storage = typeof window !== "undefined" ? window.sessionStorage : null
+  const storage = safeSessionStorage()
   const [filter, setFilter] = useState<ProjectFilter>(() => readStoredProjectFilter(storage, wsId, Date.now()))
   const [loadedWs, setLoadedWs] = useState<string | null>(wsId)
 
@@ -158,11 +166,6 @@ export function ChatTodosPane({
     setFilter(readStoredProjectFilter(storage, wsId, Date.now()))
   }, [loadedWs, wsId, storage])
 
-  const selectFilter = (next: ProjectFilter) => {
-    setFilter(next)
-    writeStoredProjectFilter(storage, wsId, next, Date.now())
-  }
-
   const [menuOpen, setMenuOpen] = useState(false)
   const [addingTodo, setAddingTodo] = useState(false)
   const [doneOpen, setDoneOpen] = useState(false)
@@ -171,12 +174,58 @@ export function ChatTodosPane({
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
   const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
 
+  const selectFilter = (next: ProjectFilter) => {
+    setFilter(next)
+    setExpandedUrgent(new Set())
+    writeStoredProjectFilter(storage, wsId, next, Date.now())
+  }
+
+  useEffect(() => {
+    if (filter.kind === "all") return
+    const checkExpiry = () => {
+      if (readStoredProjectFilter(storage, wsId, Date.now()).kind === "all") {
+        setFilter({ kind: "all" })
+        setExpandedUrgent(new Set())
+      }
+    }
+    checkExpiry()
+    const onVis = () => {
+      if (document.visibilityState === "visible") checkExpiry()
+    }
+    document.addEventListener("visibilitychange", onVis)
+    return () => document.removeEventListener("visibilitychange", onVis)
+  }, [now, filter.kind, storage, wsId])
+
   const activeSelected = controlledSelected !== undefined ? controlledSelected : internalSelected
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const clearRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const menuFocusTargetRef = useRef<"checked" | "first" | "last">("checked")
+  const pendingTriggerFocusRef = useRef(false)
   const [scrollRef, scrollMore] = useScrollMore<HTMLDivElement>("y")
+
+  useLayoutEffect(() => {
+    if (menuOpen) {
+      pendingTriggerFocusRef.current = false
+      const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+      if (!items?.length) return
+      const target = menuFocusTargetRef.current
+      if (target === "first") {
+        items[0]?.focus()
+      } else if (target === "last") {
+        items[items.length - 1]?.focus()
+      } else {
+        const checked = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]')
+        ;(checked ?? items[0])?.focus()
+      }
+      return
+    }
+    if (pendingTriggerFocusRef.current) {
+      pendingTriggerFocusRef.current = false
+      triggerRef.current?.focus()
+    }
+  }, [menuOpen, filter.kind])
 
   useEffect(() => {
     if (!menuOpen) return
@@ -186,13 +235,14 @@ export function ChatTodosPane({
       if (menuRef.current?.contains(target) || triggerRef.current?.contains(target) || clearRef.current?.contains(target)) {
         return
       }
+      pendingTriggerFocusRef.current = false
       setMenuOpen(false)
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault()
+        pendingTriggerFocusRef.current = true
         setMenuOpen(false)
-        triggerRef.current?.focus()
       }
     }
     document.addEventListener("pointerdown", onPointerDown)
@@ -225,23 +275,23 @@ export function ChatTodosPane({
           stepText: (done, total) => t("pages:chatTodos.planStep", { done, total }),
           itemStateText: (kind) => t(`views:itemState.${kind}`),
           runningStateText: t("views:itemState.working"),
+          idleNote: t("pages:chatTodos.idleNote"),
           orphanTitle: t("core:orphan.title"),
           noProject: t("common:state.none"),
         },
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [decisions, items, sessions, todos, projects, bots, now, t, itemViews()],
+    [workVer, decisions, items, sessions, todos, projects, bots, now, t],
   )
 
   useEffect(() => {
-    if (!ready || filter.kind !== "project") return
+    if (!ready || loadedWs !== wsId || filter.kind !== "project") return
     const knownIds = new Set(built.projects.map((p) => p.id))
     const reconciled = reconcileProjectFilter(filter, knownIds)
     if (reconciled.kind === "all") {
       setFilter(reconciled)
       writeStoredProjectFilter(storage, wsId, reconciled, Date.now())
     }
-  }, [ready, filter, built.projects, storage, wsId])
+  }, [ready, loadedWs, filter, built.projects, storage, wsId])
 
   const snapshot = useMemo(
     () => applyProjectFilterAndCap(built, filter, expandedGroups, GROUP_VISIBLE_LIMIT),
@@ -346,7 +396,12 @@ export function ChatTodosPane({
           </button>
         ) : (
           <span className="flex h-5 items-center justify-center" aria-hidden>
-            <span className={cn("size-2 rounded-full", row.group === "decide" ? "bg-attention" : "bg-blue")} />
+            <span
+              className={cn(
+                "size-2 rounded-full",
+                row.group === "decide" ? "bg-attention" : row.group === "idle" ? "bg-tertiary/70" : "bg-blue",
+              )}
+            />
           </span>
         )}
 
@@ -360,9 +415,12 @@ export function ChatTodosPane({
               onSelectRow(row)
             }
           }}
-          className="min-w-0 text-left focus-visible:outline-none"
+          className="group/link min-w-0 text-left focus-visible:outline-none"
         >
-          <span className="absolute inset-0 rounded-[inherit]" aria-hidden />
+          <span
+            className="absolute inset-0 rounded-[inherit] group-focus-visible/link:ring-2 group-focus-visible/link:ring-ring group-focus-visible/link:ring-inset"
+            aria-hidden
+          />
           <span
             className={cn(
               "block truncate type-callout",
@@ -409,21 +467,35 @@ export function ChatTodosPane({
       {wsId && <WorkspaceTodosReader onTodos={setWsTodos} />}
 
       {/* Header: title + single "All projects" filter + New todo button */}
-      <div className="flex h-12 shrink-0 items-center gap-1 px-3.5" data-chat-todos-header>
+      <div className="flex h-13 shrink-0 items-center gap-1 px-3.5" data-chat-todos-header>
         <span className="shrink-0 type-headline">{t("pages:chatTodos.title")}</span>
 
         {filter.kind === "all" ? (
           <button
             ref={triggerRef}
             type="button"
-            onClick={() => setMenuOpen((o) => !o)}
+            onClick={() => {
+              menuFocusTargetRef.current = "checked"
+              setMenuOpen((o) => !o)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault()
+                menuFocusTargetRef.current = "first"
+                setMenuOpen(true)
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault()
+                menuFocusTargetRef.current = "last"
+                setMenuOpen(true)
+              }
+            }}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             aria-label={t("pages:chatTodos.filterLabel")}
             data-chat-todos-filter-trigger
             data-filter-kind="all"
             className={cn(
-              "ml-1 flex h-6 min-w-0 items-center gap-1 rounded-md px-1.5 type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground",
+              "ml-1 flex h-6 min-w-0 items-center gap-1 rounded-md px-1.5 type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               menuOpen && "bg-sidebar-accent text-foreground",
             )}
           >
@@ -438,13 +510,27 @@ export function ChatTodosPane({
             <button
               ref={triggerRef}
               type="button"
-              onClick={() => setMenuOpen((o) => !o)}
+              onClick={() => {
+                menuFocusTargetRef.current = "checked"
+                setMenuOpen((o) => !o)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault()
+                  menuFocusTargetRef.current = "first"
+                  setMenuOpen(true)
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault()
+                  menuFocusTargetRef.current = "last"
+                  setMenuOpen(true)
+                }
+              }}
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               aria-label={t("pages:chatTodos.filterLabel")}
               data-chat-todos-filter-trigger
               data-filter-kind={filter.kind}
-              className="flex min-w-0 items-center gap-1 type-footnote font-medium text-foreground focus-visible:outline-none"
+              className="flex min-w-0 items-center gap-1 rounded-md type-footnote font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {filter.kind === "project" && selectedProject ? (
                 <>
@@ -463,12 +549,13 @@ export function ChatTodosPane({
               ref={clearRef}
               type="button"
               onClick={() => {
+                pendingTriggerFocusRef.current = true
                 setMenuOpen(false)
                 selectFilter({ kind: "all" })
               }}
               aria-label={t("pages:chatTodos.clearFilter")}
               data-chat-todos-filter-clear
-              className="ml-0.5 flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground"
+              className="ml-0.5 flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <XIcon className="size-3" />
             </button>
@@ -504,10 +591,26 @@ export function ChatTodosPane({
             } else if (e.key === "ArrowUp") {
               e.preventDefault()
               moveMenuFocus(-1)
+            } else if (e.key === "Home") {
+              e.preventDefault()
+              const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+              items?.[0]?.focus()
+            } else if (e.key === "End") {
+              e.preventDefault()
+              const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+              if (items?.length) items[items.length - 1]?.focus()
+            } else if (e.key === "Escape") {
+              e.preventDefault()
+              e.stopPropagation()
+              pendingTriggerFocusRef.current = true
+              setMenuOpen(false)
+            } else if (e.key === "Tab") {
+              pendingTriggerFocusRef.current = false
+              setMenuOpen(false)
             }
           }}
           data-chat-todos-filter-menu
-          className="absolute top-11 right-3 left-3 z-20 rounded-xl bg-popover p-1 shadow-[var(--sh-lg)] ring-1 ring-border/70"
+          className="absolute top-12 right-3 left-3 z-20 rounded-xl bg-popover p-1 shadow-[var(--sh-lg)] ring-1 ring-border/70"
         >
           <button
             type="button"
@@ -515,11 +618,12 @@ export function ChatTodosPane({
             aria-checked={filter.kind === "all"}
             data-filter-option="all"
             onClick={() => {
+              pendingTriggerFocusRef.current = true
               selectFilter({ kind: "all" })
               setMenuOpen(false)
             }}
             className={cn(
-              "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left type-callout transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none",
+              "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left type-callout transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
               filter.kind === "all" && "bg-accent/70 font-medium",
             )}
           >
@@ -543,11 +647,12 @@ export function ChatTodosPane({
                 aria-checked={active}
                 data-filter-option={`project:${p.id}`}
                 onClick={() => {
+                  pendingTriggerFocusRef.current = true
                   selectFilter({ kind: "project", projectId: p.id })
                   setMenuOpen(false)
                 }}
                 className={cn(
-                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left type-callout transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none",
+                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left type-callout transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
                   active && "bg-accent/70 font-medium",
                 )}
               >
@@ -571,11 +676,12 @@ export function ChatTodosPane({
             aria-checked={filter.kind === "none"}
             data-filter-option="none"
             onClick={() => {
+              pendingTriggerFocusRef.current = true
               selectFilter({ kind: "none" })
               setMenuOpen(false)
             }}
             className={cn(
-              "flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left type-callout transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none",
+              "flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left type-callout transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
               filter.kind === "none" && "bg-accent/70 font-medium",
             )}
           >

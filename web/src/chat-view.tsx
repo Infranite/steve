@@ -21,7 +21,7 @@ import { ChatTodosPane, type ChatTodosSummary } from "@/thread/chat-todos"
 import type { ChatTodoRow } from "@/thread/chat-todos-model"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
-import { Markdown } from "@/components/markdown"
+import { Markdown, preloadMarkdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
@@ -267,6 +267,9 @@ function ChatTargetReconciler({
 }
 
 export const ChatView = memo(function ChatView() {
+  useEffect(() => {
+    preloadMarkdown()
+  }, [])
   const { channels, error: channelsError, retry: retryChannels } = useChannels()
   useShellSelector(() => st.bots.steve)
   const focusId = useShellSelector(() => st.focus?.item)
