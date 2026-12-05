@@ -43,7 +43,7 @@ use steve_store::W;
 use crate::ApiResult;
 
 pub use api::routes;
-pub use cards::{ContactCard, contact_cards, item_contact_cards};
+pub use cards::{CardAttr, CardMem, CardMemSource, ContactCard, contact_cards, item_contact_cards};
 pub use item_people::{
     Mention, TimelineEntry, TimelineSource, check_mentions, infer_item_people, link_mentions,
     mention_note,
