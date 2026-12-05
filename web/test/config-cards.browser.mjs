@@ -31,6 +31,61 @@ try {
     }
     await page.close()
   }
+
+  for (const width of [1440, 390]) {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: width === 390 ? 844 : 1000 }, reducedMotion: "reduce", colorScheme: "light" })
+    page.on("pageerror", e => errors.push(e.message))
+    const calls = []
+    await page.route("**/api/config/**", route => { calls.push(new URL(route.request().url()).pathname); return route.fulfill({ json: { ok: true } }) })
+    await page.goto(base + "/test/fixtures/config-cards.html?main=1&owner=0")
+    const cards = page.locator("[data-proposal]")
+    await cards.nth(3).waitFor()
+    assert.deepEqual(await cards.evaluateAll(els => els.map(e => e.getAttribute("data-proposal"))), ["draft", "applied", "draft", "draft"])
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `non-admin main-bot config cards never widen ${width}px`)
+
+    // 0: steve model draft -> Apply disabled + owner-only notice + Drop enabled
+    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), true)
+    assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), false)
+    assert.match(await cards.nth(0).locator("[data-proposal-owner-only]").innerText(), /仅实例管理员/)
+
+    // 1: steve model applied (collapsed then expanded) -> Undo disabled + owner-only notice
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /仅实例管理员/)
+    await cards.nth(1).locator("[data-proposal-open]").click()
+    await cards.nth(1).locator("[data-proposal-close]").waitFor()
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /仅实例管理员/)
+
+    // 2: steve non-model draft & 3: dev model draft -> Apply enabled + no owner-only notice
+    assert.equal(await cards.nth(2).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(2).locator("[data-proposal-owner-only]").count(), 0)
+    assert.equal(await cards.nth(3).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(3).locator("[data-proposal-owner-only]").count(), 0)
+
+    await page.waitForTimeout(300)
+    if (shots && width === 1440) await page.screenshot({ path: `${shots}/config-cards-non-admin.png`, animations: "disabled" })
+
+    if (width === 1440) {
+      await cards.nth(0).locator("[data-drop]").click()
+      await page.locator('[data-proposal="dropped"]').waitFor()
+      assert.equal(await cards.nth(0).getAttribute("data-proposal"), "dropped")
+      assert.deepEqual(calls, ["/api/config/chg_steve_model_draft/drop"])
+    }
+    await page.close()
+  }
+
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
+    page.on("pageerror", e => errors.push(e.message))
+    await page.goto(base + "/test/fixtures/config-cards.html?main=1&owner=1")
+    const cards = page.locator("[data-proposal]")
+    await cards.nth(3).waitFor()
+    assert.equal(await page.locator("[data-proposal-owner-only]").count(), 0)
+    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
+    await page.close()
+  }
+
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ passed: true, scenarios: ["1440/390px × light/dark", "several drafts in one reply", "applied state from meta", "drop / apply / undo call the Hub", "no horizontal overflow"] }))
 } finally { await browser.close() }

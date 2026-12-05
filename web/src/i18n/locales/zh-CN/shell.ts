@@ -596,6 +596,7 @@ export default {
     more_other: "（另 {{count}} 处）",
     drop: "放弃",
     apply: "应用",
+    mainBotModelOwnerOnly: "仅实例管理员可以应用或撤销主 Bot 的模型修改",
     noChange: "没看出要改「{{title}}」的哪一项，换个说法试试？",
     askDraft: "让 Steve 起草",
     drafting: "Steve 在起草…",

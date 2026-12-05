@@ -758,3 +758,228 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     after_second_restart.undo(&p.id, "me", WS).unwrap();
     assert_eq!(k.db().bot("dev").unwrap().unwrap().accept_mode, "inherit");
 }
+
+#[test]
+fn core_bot_patch_main_model_requires_instance_admin() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+    use steve_types::ReasoningEffort;
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_member",
+                "MemberChanges",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_ws_owner",
+                "WsOwnerChanges",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin",
+                WS,
+                "sub_admin",
+                "AdminChanges",
+                "owner",
+                3,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut claude = crate::harnesses::Harness::declared("claude-code", None);
+    claude.ready = Some(true);
+    claude.models = vec![
+        crate::harnesses::HarnessModel {
+            id: "claude-opus-5-5".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+        crate::harnesses::HarnessModel {
+            id: "claude-sonnet-5-5".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+    ];
+    claude.efforts = vec!["default".into(), "low".into(), "high".into()];
+    let mut codex = crate::harnesses::Harness::declared("codex", None);
+    codex.ready = Some(true);
+    codex.models = vec![crate::harnesses::HarnessModel {
+        id: "gpt-5.4".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    codex.efforts = vec!["default".into(), "high".into()];
+    let hs = vec![claude, codex];
+    k.core
+        .models()
+        .set_harnesses(std::sync::Arc::new(move || hs.clone()));
+
+    k.db()
+        .bot_patch(
+            "steve",
+            &crate::patch![
+                harness: "claude-code",
+                model: "claude-opus-5-5",
+                reasoning_effort: "low",
+                fallback_surfaces: Vec::<serde_json::Value>::new(),
+                persona: "沉稳清晰"
+            ],
+            "usr_admin",
+        )
+        .unwrap();
+
+    let seed_draft = |bot_id: &str, patch: serde_json::Value| -> String {
+        k.core
+            .store()
+            .store()
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        WS,
+                        &NewChangeset {
+                            target_type: "bot".into(),
+                            target_id: Some(bot_id.into()),
+                            target_revision: None,
+                            title: format!("{bot_id} config draft"),
+                            href: format!("#/bots/{bot_id}"),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.bot.patch",
+                                "id": bot_id,
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "steve".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+
+    let status_of = |id: &str| -> String {
+        k.core
+            .store()
+            .store()
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let before_steve = k.db().bot("steve").unwrap().unwrap();
+
+    // 1. All 4 model fields + mixed model/non-model patch on main bot `steve` fail 403 on apply
+    // for both instance member and workspace owner, leaving draft status and steve untouched.
+    for patch in [
+        json!({ "harness": "codex", "model": "gpt-5.4" }),
+        json!({ "model": "claude-sonnet-5-5" }),
+        json!({ "reasoning_effort": "high" }),
+        json!({ "fallback_surfaces": [{ "harness": "codex", "model": "gpt-5.4" }] }),
+        json!({ "harness": "codex", "model": "gpt-5.4", "persona": "简洁严谨" }),
+    ] {
+        let cs_id = seed_draft("steve", patch);
+        for actor in ["usr_member", "usr_ws_owner"] {
+            let err = k.core.apply(&cs_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "non-admin {actor} apply on main bot model draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&cs_id), "draft");
+            let cur_steve = k.db().bot("steve").unwrap().unwrap();
+            assert_eq!(cur_steve.harness, before_steve.harness);
+            assert_eq!(cur_steve.model, before_steve.model);
+            assert_eq!(cur_steve.reasoning_effort, before_steve.reasoning_effort);
+            assert_eq!(cur_steve.revision, before_steve.revision);
+            assert_eq!(cur_steve.persona, before_steve.persona);
+        }
+    }
+
+    // 2. Admin applies steve model draft; non-admin cannot undo it; admin can undo it cleanly.
+    let model_cs = seed_draft("steve", json!({ "model": "claude-sonnet-5-5" }));
+    k.core.apply(&model_cs, "usr_admin", WS).unwrap();
+    assert_eq!(status_of(&model_cs), "applied");
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+    for actor in ["usr_member", "usr_ws_owner"] {
+        let err = k.core.undo(&model_cs, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "non-admin {actor} undo on main bot model draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&model_cs), "applied");
+        assert_eq!(
+            k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+    }
+    k.core.undo(&model_cs, "usr_admin", WS).unwrap();
+    assert_eq!(status_of(&model_cs), "undone");
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+
+    // 3. Even if the patched model field was overwritten so `still_ours` yields an empty writeback,
+    // non-admin undo STILL refuses with 403 and keeps status `applied`.
+    let overwritten_cs = seed_draft("steve", json!({ "reasoning_effort": "high" }));
+    k.core.apply(&overwritten_cs, "usr_admin", WS).unwrap();
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().reasoning_effort,
+        ReasoningEffort::High
+    );
+    k.db()
+        .bot_patch(
+            "steve",
+            &crate::patch![reasoning_effort: "low"],
+            "usr_admin",
+        )
+        .unwrap();
+    for actor in ["usr_member", "usr_ws_owner"] {
+        let err = k.core.undo(&overwritten_cs, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "non-admin {actor} undo on overwritten main bot model draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&overwritten_cs), "applied");
+    }
+    k.core.undo(&overwritten_cs, "usr_admin", WS).unwrap();
+    assert_eq!(status_of(&overwritten_cs), "undone");
+
+    // 4. Non-model field (`persona`) on main bot `steve` remains editable/undoable by member.
+    let persona_cs = seed_draft("steve", json!({ "persona": "温和简洁" }));
+    k.core.apply(&persona_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&persona_cs), "applied");
+    assert_eq!(k.db().bot("steve").unwrap().unwrap().persona, "温和简洁");
+    k.core.undo(&persona_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&persona_cs), "undone");
+    assert_eq!(k.db().bot("steve").unwrap().unwrap().persona, "沉稳清晰");
+
+    // 5. Non-main bot (`dev`) model drafts remain apply/undoable by member.
+    let dev_cs = seed_draft("dev", json!({ "harness": "codex", "model": "gpt-5.4" }));
+    k.core.apply(&dev_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&dev_cs), "applied");
+    assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "codex");
+    k.core.undo(&dev_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&dev_cs), "undone");
+    assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "claude-code");
+}

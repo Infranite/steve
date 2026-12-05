@@ -20,6 +20,7 @@
   "core.blocker.turn": "正在结束：等 Agent 这一轮结束",
   "core.blocker.unknown_effect": "%{label}：结果未知，待核对",
   "core.bot.invalid_selection": "Bot 配置值无效：%{field}",
+  "core.bot.main_model_owner_only": "仅实例管理员可以修改主 Bot 的模型设置",
   "core.bot.main_undeletable": "主 Bot 不能删除",
   "core.bot.name_taken": "已经有叫「%{name}」的 Bot，改它就行",
   "core.bot.new_needs_name": "新 Bot 要有个名字",

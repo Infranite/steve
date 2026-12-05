@@ -616,6 +616,7 @@ export default {
     more_one: "(+{{count}} more)", more_other: "(+{{count}} more)",
     drop: "Discard",
     apply: "Apply",
+    mainBotModelOwnerOnly: "Only the instance admin can apply or undo main Bot model changes",
     noChange: "Couldn't tell what to change in “{{title}}”. Try putting it another way?",
     askDraft: "Ask Steve to draft",
     drafting: "Steve is drafting…",

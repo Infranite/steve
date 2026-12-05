@@ -20,6 +20,7 @@
   "core.blocker.turn": "Ending: waiting for the agent to finish this turn",
   "core.blocker.unknown_effect": "%{label}: result unknown, needs checking",
   "core.bot.invalid_selection": "Invalid Bot selection: %{field}",
+  "core.bot.main_model_owner_only": "Only the instance admin can change the main Bot's model settings",
   "core.bot.main_undeletable": "The main bot cannot be deleted",
   "core.bot.name_taken": "There is already a bot named “%{name}”; change that one instead",
   "core.bot.new_needs_name": "A new bot needs a name",

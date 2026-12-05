@@ -2255,7 +2255,7 @@ impl Core {
             ws: ws.into(),
             me: actor.into(),
         };
-        let r = steve_modules::changes::apply(m, &caller, id).map_err(|e| msg(e.to_string()))?;
+        let r = steve_modules::changes::apply(m, &caller, id)?;
         self.mark_proposal(ws, id, Some("applied"));
         Ok(r)
     }
@@ -2320,7 +2320,7 @@ impl Core {
             ws: ws.into(),
             me: actor.into(),
         };
-        let r = steve_modules::changes::undo(m, &caller, id).map_err(|e| msg(e.to_string()))?;
+        let r = steve_modules::changes::undo(m, &caller, id)?;
         self.mark_proposal(ws, id, None);
         Ok(r)
     }
@@ -2406,9 +2406,24 @@ impl ChangeOp for CoreBotCreate {
     }
 }
 
+fn require_main_bot_model_admin(tx: &mut steve_store::W<'_>, actor: &str) -> ApiResult<()> {
+    if crate::models::is_instance_admin(tx, actor).map_err(core_err)? {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "main_bot_model",
+        "reason" => "instance_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::forbidden(steve_i18n::t!(
+        "core.bot.main_model_owner_only"
+    )))
+}
+
 struct CoreBotPatch(Core);
 impl ChangeOp for CoreBotPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
         let tid = op_id(op)?;
         let patch = patch_map(op)?;
         let db = self.0.store();
@@ -2416,6 +2431,9 @@ impl ChangeOp for CoreBotPatch {
             .bot(tid)
             .map_err(core_err)?
             .ok_or_else(|| ApiError::rule(steve_i18n::t!("core.bot.not_found")))?;
+        if cur_bot.main && crate::models::touches_main_bot_model(patch) {
+            require_main_bot_model_admin(tx, cx.actor)?;
+        }
         let mut b = serde_json::to_value(&cur_bot).map_err(core_err)?;
         if let Value::Object(ref mut obj) = b {
             obj.insert(
@@ -2431,6 +2449,9 @@ impl ChangeOp for CoreBotPatch {
         let mut bp = patch.clone();
         crate::models::reconcile_bot_perm_mode(b.as_object(), &mut bp, &hs)
             .map_err(ApiError::invalid)?;
+        if cur_bot.main && crate::models::touches_main_bot_model(&bp) {
+            require_main_bot_model_admin(tx, cx.actor)?;
+        }
         let mut before = Map::new();
         for k in bp.keys() {
             before.insert(k.clone(), b.get(k).cloned().unwrap_or(Value::Null));
@@ -2457,7 +2478,7 @@ impl ChangeOp for CoreBotPatch {
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
         op: &Value,
         before: &Value,
@@ -2465,9 +2486,17 @@ impl ChangeOp for CoreBotPatch {
         let tid = op_id(op)?;
         let (before_map, after_map) = before_after(before);
         let db = self.0.store();
-        let mut now = db
-            .bot(tid)
-            .map_err(core_err)?
+        let cur_bot = db.bot(tid).map_err(core_err)?;
+        let touches_model = crate::models::touches_main_bot_model(before_map)
+            || crate::models::touches_main_bot_model(after_map)
+            || op
+                .get("patch")
+                .and_then(Value::as_object)
+                .is_some_and(crate::models::touches_main_bot_model);
+        if cur_bot.as_ref().is_some_and(|bot| bot.main) && touches_model {
+            require_main_bot_model_admin(tx, cx.actor)?;
+        }
+        let mut now = cur_bot
             .map(serde_json::to_value)
             .transpose()
             .map_err(core_err)?

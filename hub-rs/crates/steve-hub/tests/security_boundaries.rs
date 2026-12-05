@@ -1672,3 +1672,288 @@ async fn main_bot_model_fields_require_instance_admin() {
         "codex"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_changeset_main_bot_model_requires_instance_admin() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_cfg_main_bot";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_cfg",
+        "MemberCfg",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_cfg_main_bot";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_cfg",
+        "sub_ws_owner_cfg",
+        "WsOwnerCfg",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let (s, other_bot) = hub
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "ConfigDraftHelper" })),
+        )
+        .await;
+    assert_eq!(s, 200, "create non-main bot: {other_bot}");
+    let other_id = other_bot["id"].as_str().unwrap().to_string();
+
+    let seed_draft = |bot_id: &str, patch: Value| -> String {
+        hub.store
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        "default",
+                        &NewChangeset {
+                            target_type: "bot".into(),
+                            target_id: Some(bot_id.into()),
+                            target_revision: None,
+                            title: format!("{bot_id} config draft"),
+                            href: format!("#/bots/{bot_id}"),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.bot.patch",
+                                "id": bot_id,
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "steve".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+
+    let status_of = |id: &str| -> String {
+        hub.store
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let post_with_lang = |cookie: String, lang: &'static str, path: String| {
+        let app = hub.app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("host", "127.0.0.1:18701")
+                        .header("cookie", format!("{cookie}; steve_ws=default"))
+                        .header("origin", "http://127.0.0.1:18701")
+                        .header("accept-language", lang)
+                        .header("x-steve-ws", "default")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let code = resp.status().as_u16();
+            let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            (code, body)
+        }
+    };
+
+    let before_steve = hub.store.bots().get("steve").unwrap().unwrap();
+
+    // 1. Non-admins (member + workspace owner) get HTTP 403 in both zh-CN and en on apply
+    // for all 4 main-bot model fields + mixed model/non-model patch.
+    for patch in [
+        json!({ "harness": "codex" }),
+        json!({ "model": "gpt-5.4" }),
+        json!({ "reasoning_effort": "high" }),
+        json!({ "fallback_surfaces": [{ "harness": "codex" }] }),
+        json!({ "role": "ShouldNotApply", "model": "gpt-5.4" }),
+    ] {
+        let cs_id = seed_draft("steve", patch);
+        for (label, cookie) in [("member", &member_cookie), ("ws_owner", &ws_owner_cookie)] {
+            let (s_zh, body_zh) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "POST",
+                    &format!("/api/config/{cs_id}/apply"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                (s_zh, body_zh["error"].as_str()),
+                (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+                "{label} apply main bot model draft must return zh 403: {body_zh}"
+            );
+
+            let (s_en, body_en) =
+                post_with_lang(cookie.clone(), "en", format!("/api/config/{cs_id}/apply")).await;
+            assert_eq!(
+                (s_en, body_en["error"].as_str()),
+                (
+                    403,
+                    Some("Only the instance admin can change the main Bot's model settings")
+                ),
+                "{label} apply main bot model draft must return en 403: {body_en}"
+            );
+            assert_eq!(status_of(&cs_id), "draft");
+            let cur_steve = hub.store.bots().get("steve").unwrap().unwrap();
+            assert_eq!(cur_steve.harness, before_steve.harness);
+            assert_eq!(cur_steve.model, before_steve.model);
+            assert_eq!(cur_steve.role, before_steve.role);
+        }
+    }
+
+    // 2. Instance admin apply succeeds; non-admin undo gets 403 (zh-CN + en) and leaves applied.
+    let admin_cs = seed_draft("steve", json!({ "harness": "codex", "model": Value::Null }));
+    let (s, apply_body) = hub
+        .call("POST", &format!("/api/config/{admin_cs}/apply"), None)
+        .await;
+    assert_eq!(s, 200, "instance admin apply must succeed: {apply_body}");
+    assert_eq!(status_of(&admin_cs), "applied");
+    assert_eq!(
+        hub.store.bots().get("steve").unwrap().unwrap().harness,
+        "codex"
+    );
+
+    for (label, cookie) in [("member", &member_cookie), ("ws_owner", &ws_owner_cookie)] {
+        let (s_zh, body_zh) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{admin_cs}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s_zh, body_zh["error"].as_str()),
+            (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+            "{label} undo main bot model draft must return zh 403: {body_zh}"
+        );
+
+        let (s_en, body_en) =
+            post_with_lang(cookie.clone(), "en", format!("/api/config/{admin_cs}/undo")).await;
+        assert_eq!(
+            (s_en, body_en["error"].as_str()),
+            (
+                403,
+                Some("Only the instance admin can change the main Bot's model settings")
+            ),
+            "{label} undo main bot model draft must return en 403: {body_en}"
+        );
+        assert_eq!(status_of(&admin_cs), "applied");
+        assert_eq!(
+            hub.store.bots().get("steve").unwrap().unwrap().harness,
+            "codex"
+        );
+    }
+
+    // 3. Even after admin overwrites the patched field so `still_ours` would yield an empty
+    // writeback, non-admin undo MUST still return 403 and leave status `applied`.
+    let (s, patch_body) = hub
+        .call(
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({ "harness": "claude-code", "model": Value::Null })),
+        )
+        .await;
+    assert_eq!(s, 200, "admin overwrite steve harness: {patch_body}");
+    for cookie in [&member_cookie, &ws_owner_cookie] {
+        let (s_ow, body_ow) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{admin_cs}/undo"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s_ow, body_ow["error"].as_str()),
+            (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+            "non-admin undo after overwrite must still return 403: {body_ow}"
+        );
+        assert_eq!(status_of(&admin_cs), "applied");
+    }
+
+    // Instance admin can still undo cleanly.
+    let (s, undo_body) = hub
+        .call("POST", &format!("/api/config/{admin_cs}/undo"), None)
+        .await;
+    assert_eq!(s, 200, "instance admin undo must succeed: {undo_body}");
+    assert_eq!(status_of(&admin_cs), "undone");
+
+    // 4. Non-model field on `steve` remains apply/undoable by member.
+    let role_cs = seed_draft("steve", json!({ "role": "Workspace Coordinator Helper" }));
+    let (s, role_apply) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{role_cs}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-model steve draft apply: {role_apply}");
+    assert_eq!(status_of(&role_cs), "applied");
+    let (s, role_undo) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{role_cs}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-model steve draft undo: {role_undo}");
+    assert_eq!(status_of(&role_cs), "undone");
+
+    // 5. Non-main bot model draft remains apply/undoable by member.
+    let other_cs = seed_draft(
+        &other_id,
+        json!({ "harness": "codex", "model": Value::Null }),
+    );
+    let (s, other_apply) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{other_cs}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-main bot draft apply: {other_apply}");
+    assert_eq!(status_of(&other_cs), "applied");
+    let (s, other_undo) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{other_cs}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "member non-main bot draft undo: {other_undo}");
+    assert_eq!(status_of(&other_cs), "undone");
+}
