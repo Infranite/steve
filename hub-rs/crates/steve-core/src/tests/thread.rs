@@ -398,6 +398,107 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
 }
 
 #[tokio::test]
+async fn non_owner_shared_settings_request_explains_owner_requirement() {
+    let k = Kit::new();
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member_cfg",
+                WS,
+                "sub_member_cfg",
+                "MemberCfg",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_member_cfg", "member", 1)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. `quiet` (in `AUTO_SETTINGS`): auto-apply returns 403; reply must explain owner-only refusal.
+    let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"config","title":"x"}"#.into())
+        } else if p.starts_with("Which Steve configuration") {
+            Ok(r#"{"targets":["settings:notify"]}"#.into())
+        } else {
+            assert!(
+                p.contains("Steve settings · notify"),
+                "unexpected quiet prompt: {p}"
+            );
+            Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
+        }
+    });
+    k.core
+        .say_as(
+            WS,
+            Some("usr_member_cfg"),
+            "免打扰改成 22 点到 9 点",
+            &[],
+            &[],
+        )
+        .unwrap();
+    let ms = settle(&k, 2).await;
+    let owner_reason = steve_i18n::t!("core.settings.owner_only");
+    assert!(
+        ms[1].text.contains(owner_reason.as_str()),
+        "non-owner quiet reply must explain owner requirement: {}",
+        ms[1].text
+    );
+    assert!(
+        !ms[1].text.contains("确认后应用到"),
+        "non-owner quiet reply must not tell member to confirm and apply: {}",
+        ms[1].text
+    );
+    assert_eq!(
+        k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
+        quiet_before
+    );
+
+    // 2. `noExecutor` (not in `AUTO_SETTINGS`): stays draft; reply must still explain owner requirement.
+    let no_exec_before = k.db().setting(WS, "noExecutor", "ask").unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"config","title":"x"}"#.into())
+        } else if p.starts_with("Which Steve configuration") {
+            Ok(r#"{"targets":["settings:items"]}"#.into())
+        } else {
+            assert!(
+                p.contains("Steve settings · items"),
+                "unexpected items prompt: {p}"
+            );
+            Ok(r#"{"changes":[{"key":"noExecutor","value":"steve"}]}"#.into())
+        }
+    });
+    k.core
+        .say_as(
+            WS,
+            Some("usr_member_cfg"),
+            "无人可接时改成 Steve 自己做",
+            &[],
+            &[],
+        )
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    assert!(
+        ms2[3].text.contains(owner_reason.as_str()),
+        "non-owner noExecutor reply must explain owner requirement: {}",
+        ms2[3].text
+    );
+    assert!(
+        !ms2[3].text.contains("确认后应用到"),
+        "non-owner noExecutor reply must not tell member to confirm and apply: {}",
+        ms2[3].text
+    );
+    assert_eq!(
+        k.db().setting(WS, "noExecutor", "ask").unwrap(),
+        no_exec_before
+    );
+}
+
+#[tokio::test]
 async fn following_steves_proposal_drafts_new_and_existing_bots_from_it() {
     let k = Kit::new();
     k.db()

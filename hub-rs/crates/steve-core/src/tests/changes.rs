@@ -1338,8 +1338,13 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         .config_auto_apply(WS, Some("usr_member"), &ds_member)
         .await;
     assert!(
-        applied_member.is_empty(),
+        applied_member.applied.is_empty(),
         "non-owner quiet draft must not auto-apply: {applied_member:?}"
+    );
+    assert_eq!(applied_member.refused.len(), 1);
+    assert_eq!(
+        applied_member.refused[0].reason,
+        steve_i18n::t!("core.settings.owner_only")
     );
     assert_eq!(
         k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
@@ -1356,10 +1361,11 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
         .config_auto_apply(WS, Some("usr_ws_owner"), &ds_owner)
         .await;
     assert_eq!(
-        applied_owner.len(),
+        applied_owner.applied.len(),
         1,
         "ws owner quiet draft must auto-apply"
     );
+    assert!(applied_owner.refused.is_empty());
     assert_eq!(
         k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
         "22:00 – 09:00"

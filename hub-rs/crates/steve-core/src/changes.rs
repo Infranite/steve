@@ -1040,6 +1040,21 @@ pub struct Drafted {
     pub current: Vec<Current>,
 }
 
+/// A non-`applied` draft refused during auto-apply (e.g. non-owner requesting a shared setting).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigAutoApplyRefusal {
+    pub id: String,
+    pub reason: String,
+}
+
+/// Outcome of [`Core::config_auto_apply`]: ids applied right away, and drafts refused by an
+/// ownership check so conversational replies can tell the user instead of asking them to confirm.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigAutoApplyOutcome {
+    pub applied: Vec<String>,
+    pub refused: Vec<ConfigAutoApplyRefusal>,
+}
+
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
 const AUTO_SETTINGS: [&str; 8] = [
@@ -2124,15 +2139,22 @@ impl Core {
 
     /// Drafts of a request said in the conversation that touch only L0 configuration — the settings
     /// in [`AUTO_SETTINGS`], field edits of contacts, organizations and teams — apply at once; their
-    /// card says so and offers the undo. Returns the ids applied; the rest stay cards to apply.
+    /// card says so and offers the undo. Returns applied ids plus explicit ownership refusals.
     pub async fn config_auto_apply(
         &self,
         ws: &str,
         who: Option<&str>,
         ds: &[Drafted],
-    ) -> Vec<String> {
+    ) -> ConfigAutoApplyOutcome {
+        #[derive(Debug)]
+        enum Step {
+            Applied,
+            Refused(String),
+            Skipped,
+        }
+
         let m = self.changes_modules();
-        let mut done = vec![];
+        let mut outcome = ConfigAutoApplyOutcome::default();
         for p in ds.iter().filter_map(|d| d.proposal.as_ref()) {
             let (Some(id), Some(kind)) = (p["id"].as_str(), p["target"]["kind"].as_str()) else {
                 continue;
@@ -2148,16 +2170,16 @@ impl Core {
                 me: who.unwrap_or("me").into(),
             };
             let cid = id.to_string();
-            let ok = m
+            let step = m
                 .blocking(move |m| {
                     let Some(cs) = m
                         .store
                         .read(|r| steve_store::base::changesets::ChangeSets(r).get(&cid))?
                     else {
-                        return Ok(false);
+                        return Ok(Step::Skipped);
                     };
                     if cs.ops.is_empty() {
-                        return Ok(false);
+                        return Ok(Step::Skipped);
                     }
                     let auto_settings = cs.ops.iter().all(|op| {
                         op.get("op").and_then(Value::as_str) == Some(OP_SETTINGS_PATCH)
@@ -2171,21 +2193,44 @@ impl Core {
                             .and_then(Value::as_str)
                             .is_some_and(|n| AUTO_MODULE_OPS.contains(&n))
                     });
-                    if !auto_settings && !auto_module {
-                        return Ok(false);
+                    if auto_settings || auto_module {
+                        return match steve_modules::changes::apply(m, &caller, &cid) {
+                            Ok(_) => Ok(Step::Applied),
+                            Err(e) if e.status() == 403 => Ok(Step::Refused(e.to_string())),
+                            Err(e) => Err(e),
+                        };
                     }
-                    steve_modules::changes::apply(m, &caller, &cid).map(|_| true)
+                    let owner_only_setting = cs.ops.iter().any(|op| {
+                        op.get("op").and_then(Value::as_str) == Some(OP_SETTINGS_PATCH)
+                            && op
+                                .get("patch")
+                                .and_then(Value::as_object)
+                                .is_some_and(crate::models::touches_workspace_owner_setting)
+                    });
+                    if owner_only_setting
+                        && !m
+                            .store
+                            .read(|r| crate::models::is_workspace_owner(r, &caller.ws, &caller.me))?
+                    {
+                        return Ok(Step::Refused(steve_i18n::t!("core.settings.owner_only")));
+                    }
+                    Ok(Step::Skipped)
                 })
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!("config auto-apply {kind}: {e}");
-                    false
+                    Step::Skipped
                 });
-            if ok {
-                done.push(id.to_string());
+            match step {
+                Step::Applied => outcome.applied.push(id.to_string()),
+                Step::Refused(reason) => outcome.refused.push(ConfigAutoApplyRefusal {
+                    id: id.to_string(),
+                    reason,
+                }),
+                Step::Skipped => {}
             }
         }
-        done
+        outcome
     }
 
     /// Registers core's conversational configuration operations (`core.*`) into `steve-modules`'s

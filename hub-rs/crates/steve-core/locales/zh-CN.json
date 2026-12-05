@@ -95,6 +95,7 @@
   "core.draft.project.description": "说明",
   "core.draft.project.name": "名称",
   "core.draft.project.worktree": "每个事项单独开 worktree 分支",
+  "core.draft.reply.refused": "「%{title}」暂未应用：%{reason}，草稿已保留供主人确认。",
   "core.draft.setting.accDefault": "默认验收方式",
   "core.draft.setting.archDays": "完成后自动归档",
   "core.draft.setting.awayH": "离开期间汇报",

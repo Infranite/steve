@@ -95,6 +95,7 @@
   "core.draft.project.description": "Description",
   "core.draft.project.name": "Name",
   "core.draft.project.worktree": "A worktree branch per item",
+  "core.draft.reply.refused": "\"%{title}\" was not applied: %{reason}. The draft is saved for an owner to confirm.",
   "core.draft.setting.accDefault": "Default acceptance",
   "core.draft.setting.archDays": "Archive automatically after finishing",
   "core.draft.setting.awayH": "Reports while away",
