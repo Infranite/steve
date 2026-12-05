@@ -1038,13 +1038,17 @@ pub async fn run_v2_session_with_liveness(
     impl Drop for SessionExitGuard {
         fn drop(&mut self) {
             self.session_cancel.cancel();
-            self.ch
+            let removed_self = self
+                .ch
                 .drivers()
-                .unregister_if(&self.connection_id, &self.bound);
+                .unregister_if(&self.connection_id, &self.bound)
+                .is_some();
             self.ch
                 .member_sync_cache()
                 .invalidate_connection(&self.connection_id);
-            self.ch.live_turns().drop_connection(&self.connection_id);
+            if removed_self {
+                self.ch.live_turns().drop_connection(&self.connection_id);
+            }
         }
     }
 
