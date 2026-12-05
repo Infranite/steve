@@ -913,41 +913,57 @@ impl Vault {
     /// `(label, expected_value)` matches, revoking any grants and writing `vault_item.delete`
     /// audit rows. Returns the number of destroyed items.
     ///
-    /// Never inspects personal or shared vaults, never writes secret-use log entries, and never
-    /// matches by title prefix. Returns `Ok(0)` without touching vault encryption keys when no
-    /// active system credential carries `label`.
+    /// Rejects empty `label` or `expected_value`. Never inspects personal or shared vaults,
+    /// decrypts ONLY the target `label` field (never sibling secret fields), never writes
+    /// secret-use log entries, never matches by title prefix, and re-checks `(workspace_id,
+    /// status == "active", updated)` inside the write transaction. Returns `Ok(0)` without
+    /// touching vault encryption keys when no active system credential carries `label`.
     pub fn destroy_system_credentials_by_field(
         &self,
         actor: &str,
         label: &str,
         expected_value: &str,
     ) -> VaultResult<usize> {
+        self.destroy_system_credentials_by_field_before_write(actor, label, expected_value, || {})
+    }
+
+    pub(super) fn destroy_system_credentials_by_field_before_write(
+        &self,
+        actor: &str,
+        label: &str,
+        expected_value: &str,
+        before_write: impl FnOnce(),
+    ) -> VaultResult<usize> {
+        if label.is_empty() || expected_value.is_empty() {
+            return Err(ApiError::rule("label and expected_value must not be empty").into());
+        }
         let candidates = self
             .store()
             .read(|r| VaultItems(r).system_items_with_secret_label(CONNECTION_CREDENTIAL, label))?;
         if candidates.is_empty() {
             return Ok(0);
         }
-        let mut matched: Vec<(String, String)> = Vec::new();
+        let mut matched: Vec<(String, String, i64)> = Vec::new();
         for (item_id, ws) in candidates {
-            let opened = match self.open_credential(&ws, &item_id, Some("system")) {
-                Ok((_, opened)) => opened?,
-                Err(err) if err.status() == 404 => continue,
-                Err(err) => return Err(err),
-            };
-            if opened.text(label) == Some(expected_value) {
-                matched.push((item_id, ws));
+            if let Some((updated, true)) =
+                self.system_credential_field_matches(&ws, &item_id, label, expected_value)?
+            {
+                matched.push((item_id, ws, updated));
             }
         }
         if matched.is_empty() {
             return Ok(0);
         }
+        before_write();
         self.store().write(|tx| {
             let mut destroyed = 0usize;
-            for (item_id, ws) in &matched {
+            for (item_id, ws, expected_updated) in &matched {
                 if matches!(
                     VaultItems(tx).item(item_id)?,
-                    Some(i) if i.workspace_id == *ws && i.status == "active"
+                    Some(i)
+                        if i.workspace_id == *ws
+                            && i.status == "active"
+                            && i.updated == *expected_updated
                 ) {
                     destroy(tx, ws, actor, item_id)?;
                     destroyed += 1;

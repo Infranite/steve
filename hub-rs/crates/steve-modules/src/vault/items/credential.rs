@@ -1,6 +1,7 @@
 //! In-process use of an item's secrets: the vault side
 //! of `ConnCx::with_credential`. The values are lent to a closure and zeroed when it returns, so an
-//! adapter never holds a copy it could keep. One of the three decryption sites.
+//! adapter never holds a copy it could keep. One of the three decryption sites (including the
+//! narrow single-label system-vault equality check [`Vault::system_credential_field_matches`]).
 
 use std::fmt;
 
@@ -58,7 +59,7 @@ impl Vault {
         purpose: &str,
         f: impl FnOnce(&Credential) -> R,
     ) -> VaultResult<R> {
-        let (labels, opened) = self.open_credential(ws, item_id, None)?;
+        let (_, labels, opened) = self.open_credential(ws, item_id, None, None)?;
         self.log_use(ws, item_id, actor, purpose, &labels, opened.is_ok())?;
         let cred = opened?;
         Ok(f(&cred))
@@ -76,7 +77,7 @@ impl Vault {
         item_id: &str,
         f: impl FnOnce(&Credential) -> R,
     ) -> VaultResult<R> {
-        let (_, opened) = self.open_credential(ws, item_id, Some("system"))?;
+        let (_, _, opened) = self.open_credential(ws, item_id, Some("system"), None)?;
         Ok(f(&opened?))
     }
 
@@ -99,14 +100,43 @@ impl Vault {
         self.log_use(ws, item_id, actor, purpose, &labels, true)
     }
 
-    /// Decrypts the secret fields: `(labels, credential or why not)`. `Err` only when the item is not
-    /// an active item of `ws`.
-    pub(super) fn open_credential(
+    /// Checks whether active `system`-vault item `item_id` in `ws` carries a secret field matching
+    /// exact `(label, expected_value)`, decrypting ONLY secret field(s) named `label` and writing
+    /// no secret-use log entry.
+    ///
+    /// Returns `Ok(None)` when the item is absent, inactive, or outside the workspace's `system`
+    /// vault; `Ok(Some((item.updated, matched)))` otherwise; and `Err` fail-closed when the vault
+    /// is locked or decryption fails.
+    pub(super) fn system_credential_field_matches(
+        &self,
+        ws: &str,
+        item_id: &str,
+        label: &str,
+        expected_value: &str,
+    ) -> VaultResult<Option<(i64, bool)>> {
+        let (updated, _, opened) =
+            match self.open_credential(ws, item_id, Some("system"), Some(label)) {
+                Ok(res) => res,
+                Err(err) if err.status() == 404 => return Ok(None),
+                Err(err) => return Err(err),
+            };
+        let cred = opened?;
+        let matched = cred.fields.iter().any(|(l, v)| {
+            l == label && std::str::from_utf8(v.expose()).ok() == Some(expected_value)
+        });
+        Ok(Some((updated, matched)))
+    }
+
+    /// Decrypts secret fields: `(item.updated, labels, credential or why not)`. `only_label`
+    /// restricts decryption to field rows matching that exact label so callers never open
+    /// unrelated secrets. `Err` only when the item is not an active item of `ws` (and `scope`).
+    fn open_credential(
         &self,
         ws: &str,
         item_id: &str,
         scope: Option<&str>,
-    ) -> VaultResult<(Vec<String>, VaultResult<Credential>)> {
+        only_label: Option<&str>,
+    ) -> VaultResult<(i64, Vec<String>, VaultResult<Credential>)> {
         let (item, rows) = self
             .store()
             .read::<_, steve_store::StoreError>(|r| {
@@ -133,7 +163,10 @@ impl Vault {
                 .dek_of(&item)?
                 .ok_or_else(|| VaultError::internal("vault item without a data key"))?;
             let mut fields = Vec::new();
-            for r in rows.iter().filter(|r| r.secret) {
+            for r in rows
+                .iter()
+                .filter(|r| r.secret && only_label.is_none_or(|want| r.label == want))
+            {
                 let ct = r.value_ct.as_deref().unwrap_or_default();
                 fields.push((r.label.clone(), open_field(&dek, ws, item_id, &r.id, ct)?));
             }
@@ -144,7 +177,7 @@ impl Vault {
             .filter(|r| r.secret)
             .map(|r| r.label.clone())
             .collect();
-        Ok((labels, opened))
+        Ok((item.updated, labels, opened))
     }
 
     fn log_use(
