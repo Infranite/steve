@@ -350,6 +350,9 @@ pub fn keep_composed(
     if !g.style_samples.is_empty() {
         v["style_samples"] = json!(g.style_samples);
     }
+    if !g.untracked_inputs.is_empty() {
+        v["untracked_inputs"] = json!(g.untracked_inputs);
+    }
     steve_store::channel_message_repo::outbound::store_composer_result(w, message, &v)?;
     Ok(())
 }

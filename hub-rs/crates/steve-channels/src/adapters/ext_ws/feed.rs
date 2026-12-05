@@ -294,13 +294,20 @@ impl ExtWsHook {
         let _ = self
             .channels
             .blocking(move |ch| {
-                ch.store().write(|w| {
+                if let Err(err) = ch.store().write(|w| {
                     steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
                         w,
                         &conn_id,
                         now,
-                    )
-                })?;
+                    )?;
+                    // Invalidate inside SQLite write lock (`store.write -> MemberSyncState`)
+                    // before live inbound events flow on this fresh handshake.
+                    ch.member_sync_cache().invalidate_connection(&conn_id);
+                    Ok::<_, steve_store::StoreError>(())
+                }) {
+                    ch.member_sync_cache().invalidate_connection(&conn_id);
+                    return Err(err.into());
+                }
                 Ok(())
             })
             .await;

@@ -142,6 +142,7 @@ pub(crate) fn build_disclosure_step(
     verdict: &str,
     delivery: steve_store::channel_message_repo::records::DisclosureDelivery,
     check_model: Option<String>,
+    skipped: Option<String>,
     spans: usize,
     rewrites: usize,
     entries: usize,
@@ -152,6 +153,11 @@ pub(crate) fn build_disclosure_step(
         DisclosureStepResult, PersistedStepResult, PersistedStepTool, StepToolStatus,
     };
     let mut parts = vec![format!("verdict={verdict}")];
+    if let Some(ref reason) = skipped
+        && !reason.trim().is_empty()
+    {
+        parts.push(format!("skipped={}", reason.trim()));
+    }
     if spans > 0 {
         parts.push(format!("spans={spans}"));
     }
@@ -183,6 +189,7 @@ pub(crate) fn build_disclosure_step(
             verdict: verdict.into(),
             delivery,
             check_model,
+            skipped,
             spans,
             rewrites,
             entries,
@@ -205,6 +212,7 @@ fn disclosure_step_from_basis(
         &b.verdict,
         delivery,
         b.check_model,
+        b.skipped.map(|r| r.code().to_string()),
         b.spans.as_array().map_or(0, Vec::len),
         b.rewrites.as_array().map_or(0, Vec::len),
         b.entries.as_array().map_or(0, Vec::len),
@@ -240,7 +248,7 @@ fn disclosure_step_for_delivery(
                 d,
                 Delivered::Sent { .. } | Delivered::Queued { .. } | Delivered::Drafted { .. }
             );
-            build_disclosure_step(verdict, delivery, None, 0, 0, 0, ok, ms)
+            build_disclosure_step(verdict, delivery, None, None, 0, 0, 0, ok, ms)
         }
     }
 }
@@ -3751,6 +3759,45 @@ mod tests {
         assert_eq!(space_of_conv("chan:spc_1"), Some("spc_1"));
         assert_eq!(space_of_conv("steve"), None);
         assert_eq!(space_of_conv("chan:"), None);
+    }
+
+    #[test]
+    fn disclosure_step_formats_skipped_reason_in_brief_and_result() {
+        use steve_store::channel_message_repo::records::DisclosureDelivery;
+        let skipped = build_disclosure_step(
+            "pass",
+            DisclosureDelivery::Sent,
+            None,
+            Some("all_public".into()),
+            0,
+            0,
+            29,
+            true,
+            1,
+        );
+        assert_eq!(skipped.brief, "verdict=pass skipped=all_public entries=29");
+        assert_eq!(skipped.description, skipped.brief);
+        let j = skipped.to_json().unwrap();
+        assert_eq!(j["result"]["skipped"], json!("all_public"));
+        assert!(j["result"]["check_model"].is_null());
+
+        let normal = build_disclosure_step(
+            "pass",
+            DisclosureDelivery::Sent,
+            Some("claude-haiku-5-5".into()),
+            None,
+            0,
+            0,
+            29,
+            true,
+            420,
+        );
+        assert_eq!(
+            normal.brief,
+            "verdict=pass entries=29 model=claude-haiku-5-5"
+        );
+        let j2 = normal.to_json().unwrap();
+        assert!(j2["result"].get("skipped").is_none());
     }
 
     #[test]
