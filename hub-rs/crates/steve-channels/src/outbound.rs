@@ -4107,6 +4107,16 @@ impl Outbox {
                 return Ok(None);
             };
             let plan = plan_in(r, &item.workspace_id, &msg)?;
+            // Items originated by a bot (including G0 `decide::bot_notice` proposals later approved
+            // by the owner) stay silent in the originating chat for their whole life: no Done
+            // message or draft.
+            if crate::membership::is_bot_sender(
+                r,
+                plan.sender_account_id.as_deref(),
+                plan.sender_party_id.as_deref(),
+            )? {
+                return Ok(None);
+            }
             // the chat's own message was handed to Steve by a reply rule (its conversation turn says so): the
             // report goes where that answer went
             let replied = channel_message_repo::records::has_turn(

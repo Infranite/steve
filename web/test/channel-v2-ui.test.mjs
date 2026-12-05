@@ -751,6 +751,8 @@ test("SemanticCardView renders structured tones, fields, actions, footer, and cl
   assert.match(richHtml, /<hr/)
   assert.match(richHtml, /kubectl get pods/)
   assert.match(richHtml, /data-v2-card-fields/)
+  assert.match(richHtml, /border-b border-border\/60 pb-3/)
+  assert.ok(richHtml.indexOf("data-v2-card-fields") < richHtml.indexOf("Owner:"), "fields must render before card body")
   assert.match(richHtml, /sm:col-span-2/)
   assert.match(richHtml, /data-v2-action-style="primary"/)
   assert.match(richHtml, /data-v2-action-style="danger"/)
@@ -794,4 +796,128 @@ test("ImRow uses single card frame without outer bubble chrome for standalone ca
   assert.match(imSrc, /isStandaloneCardMessage\(r\)/)
   assert.match(imSrc, /data-im-card-frame/)
   assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*cn\("rounded-2xl px-3\.5 py-2"/)
+})
+
+test("ReactionPills displays actor names visibly and summarizes overflow and unnamed reactors", () => {
+  const mk = (id, name, emoji = "👍") => ({
+    actor: { name, party_id: `p_${id}`, account_id: `acc_${id}` },
+    emoji,
+    emoji_ref: { kind: "unicode", glyph: emoji },
+    origin: "manual",
+    at: 100,
+  })
+
+  // 1 named -> name visible, no >1< count
+  const oneHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: { id: "rx_1", text: "One", status: "received", purged: null, reactions: [mk("a", "Alice")] },
+    }),
+  )
+  assert.match(oneHtml, /data-reaction-actors[^>]*>Alice</)
+  assert.doesNotMatch(oneHtml, />1</)
+
+  // 3 named -> all 3 visible + count 3
+  const threeHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "rx_3",
+        text: "Three",
+        status: "received",
+        purged: null,
+        reactions: [mk("a", "Alice"), mk("b", "Bob"), mk("c", "Carol")],
+      },
+    }),
+  )
+  assert.match(threeHtml, /data-reaction-actors[^>]*>Alicechannels:reactions\.nameSeparatorBobchannels:reactions\.nameSeparatorCarol</)
+  assert.match(threeHtml, />3</)
+
+  // 5 named -> capped to 3 visible + andMore count 2 + full title + total count 5
+  const fiveHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "rx_5",
+        text: "Five",
+        status: "received",
+        purged: null,
+        reactions: [mk("a", "Alice"), mk("b", "Bob"), mk("c", "Carol"), mk("d", "Dave"), mk("e", "Eve")],
+      },
+    }),
+  )
+  assert.match(fiveHtml, /title="Alice, Bob, Carol, Dave, Eve"/)
+  assert.match(fiveHtml, /channels:reactions\.andMore:\{&quot;names&quot;:&quot;Alicechannels:reactions\.nameSeparatorBobchannels:reactions\.nameSeparatorCarol&quot;,&quot;count&quot;:2\}/)
+  assert.match(fiveHtml, />5</)
+
+  // 2 named + 2 unnamed -> 2 named + andMore count 2 + total count 4
+  const mixedHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "rx_mix",
+        text: "Mix",
+        status: "received",
+        purged: null,
+        reactions: [mk("a", "Alice"), mk("b", "Bob"), mk("u1", ""), mk("u2", "")],
+      },
+    }),
+  )
+  assert.match(mixedHtml, /channels:reactions\.andMore:\{&quot;names&quot;:&quot;Alicechannels:reactions\.nameSeparatorBob&quot;,&quot;count&quot;:2\}/)
+  assert.match(mixedHtml, />4</)
+
+  // All unnamed -> no data-reaction-actors, count preserved
+  const unnamedHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: { id: "rx_none", text: "None", status: "received", purged: null, reactions: [mk("u1", ""), mk("u2", "")] },
+    }),
+  )
+  assert.doesNotMatch(unnamedHtml, /data-reaction-actors/)
+  assert.match(unnamedHtml, />2</)
+})
+
+test("Inline card links wrap naturally and heading/note/blockquote hierarchy stays distinct", () => {
+  const { ContentBlocks } = contentBlocksMod
+  const html = renderToStaticMarkup(
+    React.createElement(ContentBlocks, {
+      app: "Feishu",
+      content: {
+        blocks: [
+          {
+            type: "card",
+            card: {
+              header: { title: "Metric Alert", subtitle: "edge-cluster · P1", tone: "danger" },
+              body: [
+                { type: "heading", level: 1, inlines: [{ type: "text", text: "Overview" }] },
+                { type: "heading", level: 3, inlines: [{ type: "text", text: "Metric Image" }] },
+                { type: "heading", level: 4, inlines: [{ type: "text", text: "Collapsed Section" }] },
+                {
+                  type: "paragraph",
+                  inlines: [
+                    { type: "text", text: "Policy: " },
+                    {
+                      type: "link",
+                      url: "https://ops.example.invalid/runbooks/1",
+                      label: [{ type: "text", text: "[P1][RS] Long Alert Policy Link Label Spanning Lines" }],
+                    },
+                  ],
+                },
+                {
+                  type: "block_quote",
+                  blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Panel detail" }] }],
+                },
+                { type: "footer", inlines: [{ type: "text", text: "Inline note caption" }] },
+              ],
+            },
+          },
+        ],
+        plain_fallback: "Metric Alert",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+  )
+  assert.match(html, /class="[^"]*\binline break-words\b/)
+  assert.doesNotMatch(html, /href="https:\/\/ops\.example\.invalid\/runbooks\/1"[^>]*inline-flex/)
+  assert.match(html, />\[P1\]\[RS\] Long Alert Policy Link Label Spanning Lines<\/a>/)
+  assert.doesNotMatch(html, /\]\(https:\/\//)
+  assert.match(html, /type-title/)
+  assert.match(html, /type-callout/)
+  assert.match(html, /bg-muted\/30/)
+  assert.match(html, /data-v2-note/)
 })

@@ -500,7 +500,25 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
         .await
         .unwrap();
 
-    // Finish the item in SQLite.
+    // Finish the item with a real `accept` decision (internal `closed_reason` is ignored).
+    store
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: WS.to_owned(),
+            kind: "accept".to_owned(),
+            subject_type: "item".to_owned(),
+            subject_id: item.id.clone(),
+            item_id: Some(item.id.clone()),
+            session_id: None,
+            question: "交付验收".to_owned(),
+            question_template: None,
+            draft: Some("Final summary preserved via outbox fallback".into()),
+            options: None,
+            requested_by: "steve".to_owned(),
+            source: None,
+            wait: None,
+        })
+        .unwrap();
     store
         .write(|w| {
             lifecycle_write_in(
@@ -514,7 +532,7 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
                     acceptance: None,
                     closing: None,
                     closed_at: Some(now + 500),
-                    closed_reason: Some("Final summary preserved via outbox fallback".into()),
+                    closed_reason: Some("owner_finished".into()),
                 },
             )?;
             Ok::<_, StoreError>(())

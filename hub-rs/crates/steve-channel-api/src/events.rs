@@ -166,6 +166,10 @@ pub struct MessageReactionSummary {
     pub count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactors: Vec<PrincipalId>,
+    /// Optional resolved actor profiles for `reactors` (display names, avatars, cross-app keys)
+    /// carried on historical/fetched snapshots so cold reactors persist readable names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactor_profiles: Vec<PrincipalRef>,
     #[serde(default)]
     pub includes_self: bool,
 }
