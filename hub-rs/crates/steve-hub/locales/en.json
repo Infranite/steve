@@ -34,6 +34,7 @@
   "hub.avatar.unreadable": "This image can't be read",
   "hub.bot.copy_name": "%{name} copy",
   "hub.bot.draft_name": "New bot",
+  "hub.bot.main_model_owner_only": "Only the instance admin can change the main Bot's model settings",
   "hub.calendar.demo.field_tz": "Time zone",
   "hub.calendar.demo.field_tz_hint": "Demo events are scheduled during working hours in this time zone",
   "hub.calendar.demo.name": "Demo calendar",

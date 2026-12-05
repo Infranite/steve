@@ -293,7 +293,7 @@ export let botTab: "概览" | "设置" | "对外身份" | "能力" | "系统提�
 /** open a bot's 设置 tab */
 export function editBot(k: string) { botTab = "设置"; lastBot = k; go("#/bots/" + k) }
 const BOT_TABS = [["概览", "tabOverview"], ["设置", "tabSettings"], ["能力", "tabCaps"], ["系统提示词", "tabPrompt"], ["记忆", "tabMemory"], ["对外身份", "tabPersona"], ["定时与流程", "tabSchedule"]] as const
-function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]; onChange: (next: ExecutionSurface[]) => void }) {
+function FallbackSurfacesEditor({ value, onChange, disabled }: { value: ExecutionSurface[]; onChange: (next: ExecutionSurface[]) => void; disabled?: boolean }) {
   const t = useT()
   const runtimes = useRuntimes()
   const updateAt = (idx: number, patch: Partial<ExecutionSurface>) =>
@@ -306,7 +306,7 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
     onChange(next)
   }
   const add = () => {
-    if (value.length >= 8) return
+    if (disabled || value.length >= 8) return
     const pick = runtimes.find((r) => r.ok)?.id ?? runtimes[0]?.id ?? defaultHarness()
     if (!pick) return
     onChange([...value, { harness: pick, model: null, reasoning_effort: "default" }])
@@ -321,21 +321,23 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
             <div key={idx} className="flex flex-col gap-2 rounded-lg border border-border/70 p-3" data-bot-fallback-row={idx}>
               <div className="flex items-center justify-between gap-2">
                 <span className="type-footnote font-medium text-muted-foreground">#{idx + 1}</span>
-                <div className="flex items-center gap-1">
-                  <Button type="button" size="icon-xs" variant="ghost" disabled={idx === 0} aria-label={t("manage:form.fallbackSurfaceMoveUp")} onClick={() => move(idx, -1)}><ArrowUpIcon className="size-3.5" /></Button>
-                  <Button type="button" size="icon-xs" variant="ghost" disabled={idx === value.length - 1} aria-label={t("manage:form.fallbackSurfaceMoveDown")} onClick={() => move(idx, 1)}><ArrowDownIcon className="size-3.5" /></Button>
-                  <Button type="button" size="icon-xs" variant="ghost" aria-label={t("manage:form.fallbackSurfaceRemove")} onClick={() => onChange(value.filter((_, n) => n !== idx))} data-bot-fallback-remove={idx}><TrashIcon className="size-3.5" /></Button>
-                </div>
+                {!disabled && (
+                  <div className="flex items-center gap-1">
+                    <Button type="button" size="icon-xs" variant="ghost" disabled={idx === 0} aria-label={t("manage:form.fallbackSurfaceMoveUp")} onClick={() => move(idx, -1)}><ArrowUpIcon className="size-3.5" /></Button>
+                    <Button type="button" size="icon-xs" variant="ghost" disabled={idx === value.length - 1} aria-label={t("manage:form.fallbackSurfaceMoveDown")} onClick={() => move(idx, 1)}><ArrowDownIcon className="size-3.5" /></Button>
+                    <Button type="button" size="icon-xs" variant="ghost" aria-label={t("manage:form.fallbackSurfaceRemove")} onClick={() => onChange(value.filter((_, n) => n !== idx))} data-bot-fallback-remove={idx}><TrashIcon className="size-3.5" /></Button>
+                  </div>
+                )}
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
-                <RuntimeSelect testId={`bot-fallback-harness-${idx}`} value={s.harness} onChange={(h) => updateAt(idx, { harness: h, model: null })} />
-                <ModelPicker field testId={`bot-fallback-model-${idx}`} harness={s.harness} value={s.model ?? ""} allowDefault onChange={(m) => updateAt(idx, { model: m || null })} />
-                <EffortPicker wide testId={`bot-fallback-effort-${idx}`} label={t("manage:form.effort")} harness={s.harness} model={s.model} value={eff} onChange={(v) => updateAt(idx, { reasoning_effort: v })} />
+                <RuntimeSelect disabled={disabled} testId={`bot-fallback-harness-${idx}`} value={s.harness} onChange={(h) => updateAt(idx, { harness: h, model: null })} />
+                <ModelPicker disabled={disabled} field testId={`bot-fallback-model-${idx}`} harness={s.harness} value={s.model ?? ""} allowDefault onChange={(m) => updateAt(idx, { model: m || null })} />
+                <EffortPicker disabled={disabled} wide testId={`bot-fallback-effort-${idx}`} label={t("manage:form.effort")} harness={s.harness} model={s.model} value={eff} onChange={(v) => updateAt(idx, { reasoning_effort: v })} />
               </div>
             </div>
           )
         })}
-        {value.length < 8 && (
+        {!disabled && value.length < 8 && (
           <div><Button type="button" size="sm" variant="outline" onClick={add} data-bot-fallback-add><PlusIcon className="size-3.5" />{t("manage:form.fallbackSurfacesAdd")}</Button></div>
         )}
       </div>
@@ -362,8 +364,23 @@ export function BotView({ k }: { k: string }) {
   const set = (p: any) => setForm({ ...fm, reasoningEffort: effort, ...p })
   const tabs = BOT_TABS.map(([v, l]) => [v, t(`manage:detail.${l}`)] as const)
   const displayName = formatBotName(b.n, b.main)
+  const modelReadOnly = !!b.main && !st.owner
   const saveAll = async () => {
-    await saveBot(k, { n: fm.n.trim() || b.n, role: fm.role, specialties, pers: fm.pers, pro: PRO.indexOf(fm.pro), rule: fm.rule, acc: fm.acc, harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: fm.fallbackSurfaces ?? [], color: fm.color, round: fm.round, accessory: fm.accessory ?? null, project: fm.project === "none" ? null : fm.project, permMode: fm.permMode })
+    await saveBot(k, {
+      n: fm.n.trim() || b.n,
+      role: fm.role,
+      specialties,
+      pers: fm.pers,
+      pro: PRO.indexOf(fm.pro),
+      rule: fm.rule,
+      acc: fm.acc,
+      ...(modelReadOnly ? {} : { harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: fm.fallbackSurfaces ?? [] }),
+      color: fm.color,
+      round: fm.round,
+      accessory: fm.accessory ?? null,
+      project: fm.project === "none" ? null : fm.project,
+      permMode: fm.permMode,
+    })
     if (!b.main && JSON.stringify([...fm.ws].sort()) !== JSON.stringify([...b.workspaces].sort())) setBotWorkspaces(k, fm.ws)
     setForm(null); botTab = "概览"; r()
   }
@@ -423,13 +440,14 @@ export function BotView({ k }: { k: string }) {
           {settingsTab === "model" && (
             <>
               <Section label={t("manage:form.run")}><Card className="flex flex-col gap-5 p-5">
+                {modelReadOnly && <p className="type-footnote text-muted-foreground" data-main-model-owner-only>{t("manage:form.mainModelOwnerOnly")}</p>}
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <F label="Harness"><RuntimeSelect testId="bot-harness" value={fm.harness} onChange={(v) => set({ harness: v, model: "" })} /><RuntimeSetupLink /></F>
-                  <F label={t("manage:form.model")}><ModelPicker field harness={fm.harness} value={fm.model ?? ""} allowDefault testId="bot-model" onChange={(m) => set({ model: m })} /></F>
-                  <F label={t("manage:form.effort")} hint={b.main ? t("manage:form.effortHintMain") : t("manage:form.effortHint")}><EffortPicker wide testId="bot-effort" label={t("manage:form.effort")} harness={fm.harness} model={fm.model} value={effort} onChange={(v) => set({ reasoningEffort: v })} /></F>
+                  <F label="Harness"><RuntimeSelect disabled={modelReadOnly} testId="bot-harness" value={fm.harness} onChange={(v) => set({ harness: v, model: "" })} />{!modelReadOnly && <RuntimeSetupLink />}</F>
+                  <F label={t("manage:form.model")}><ModelPicker disabled={modelReadOnly} field harness={fm.harness} value={fm.model ?? ""} allowDefault testId="bot-model" onChange={(m) => set({ model: m })} /></F>
+                  <F label={t("manage:form.effort")} hint={b.main ? t("manage:form.effortHintMain") : t("manage:form.effortHint")}><EffortPicker disabled={modelReadOnly} wide testId="bot-effort" label={t("manage:form.effort")} harness={fm.harness} model={fm.model} value={effort} onChange={(v) => set({ reasoningEffort: v })} /></F>
                 </div>
                 <RuntimeAvailability harness={fm.harness} />
-                <FallbackSurfacesEditor value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} />
+                <FallbackSurfacesEditor disabled={modelReadOnly} value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} />
                 {b.main && <SteveJudges harness={fm.harness} model={fm.model ?? ""} />}
               </Card></Section>
               {!b.main && <ExecutionNodes key={`${st.workspace?.id}:${k}`} bot={k} />}

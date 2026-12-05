@@ -1503,3 +1503,172 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
         "missing project.release.clear audit: {actions:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_bot_model_fields_require_instance_admin() {
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_main_bot_model";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_main_bot",
+        "MemberMainBot",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_main_bot_model";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_main_bot",
+        "sub_ws_owner_main_bot",
+        "WsOwnerMainBot",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let before_steve = hub.store.bots().get("steve").unwrap().unwrap();
+
+    // Non-instance-admin callers (both regular member and workspace-only owner) receive 403
+    // when patching any of the four model/runtime fields on the main bot (`steve`).
+    for payload in [
+        json!({ "harness": "codex" }),
+        json!({ "model": "gpt-6.1-sol" }),
+        json!({ "model": Value::Null }),
+        json!({ "reasoning_effort": "high" }),
+        json!({ "reasoning_effort": Value::Null }),
+        json!({ "fallback_surfaces": [] }),
+        json!({ "role": "should-not-write", "model": "gpt-6.1-sol" }),
+    ] {
+        for cookie in [&member_cookie, &ws_owner_cookie] {
+            let (s, body) = hub
+                .call_as(
+                    cookie,
+                    Some("default"),
+                    "PATCH",
+                    "/api/bots/steve",
+                    Some(payload.clone()),
+                )
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+                "expected 403 for payload {payload}: {body}"
+            );
+        }
+    }
+
+    // Verify English localization on Accept-Language: en.
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/bots/steve")
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{member_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::from(json!({ "model": "gpt-6.1-sol" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), usize::MAX).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the instance admin can change the main Bot's model settings")
+        ),
+        "expected localized en 403 error: {en_body}"
+    );
+
+    let after_refused = hub.store.bots().get("steve").unwrap().unwrap();
+    assert_eq!(after_refused.role, before_steve.role);
+    assert_eq!(after_refused.harness, before_steve.harness);
+    assert_eq!(after_refused.model, before_steve.model);
+
+    // Other fields on the main bot remain editable by regular members.
+    let (s, body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({ "role": "Workspace Helper" })),
+        )
+        .await;
+    assert_eq!(s, 200, "non-model edit on main bot should succeed: {body}");
+    assert_eq!(
+        hub.store.bots().get("steve").unwrap().unwrap().role,
+        "Workspace Helper"
+    );
+
+    // Model fields on non-main bots remain editable by workspace members.
+    let (s, other_bot) = hub
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "MemberModelBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "create non-main bot: {other_bot}");
+    let other_id = other_bot["id"].as_str().unwrap().to_string();
+    let (s, body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/bots/{other_id}"),
+            Some(json!({
+                "harness": "codex",
+                "model": Value::Null,
+                "reasoning_effort": "default",
+                "fallback_surfaces": [],
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "non-main bot model edit by member should succeed: {body}"
+    );
+    assert_eq!(
+        hub.store.bots().get(&other_id).unwrap().unwrap().harness,
+        "codex"
+    );
+
+    // Instance admin can change main bot model/runtime settings.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({
+                "harness": "codex",
+                "model": Value::Null,
+                "reasoning_effort": "default",
+                "fallback_surfaces": [],
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "instance admin main bot model edit should succeed: {body}"
+    );
+    assert_eq!(
+        hub.store.bots().get("steve").unwrap().unwrap().harness,
+        "codex"
+    );
+}

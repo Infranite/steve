@@ -583,6 +583,32 @@ pub async fn draft(
         .await
 }
 
+const MAIN_BOT_MODEL_FIELDS: &[&str] =
+    &["harness", "model", "reasoning_effort", "fallback_surfaces"];
+
+fn is_main_bot(bot: &Obj) -> bool {
+    bot.get("main").and_then(Value::as_bool) == Some(true)
+        || bot.get("main").and_then(Value::as_i64) == Some(1)
+}
+
+fn touches_main_bot_model(obj: &Obj) -> bool {
+    MAIN_BOT_MODEL_FIELDS
+        .iter()
+        .any(|field| obj.contains_key(*field))
+}
+
+fn require_main_bot_model_admin(c: &Ctx) -> Result<(), ApiError> {
+    super::misc::owner_or(c, || {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "main_bot_model",
+            "reason" => "instance_owner_required"
+        )
+        .increment(1);
+        steve_i18n::t!("hub.bot.main_model_owner_only")
+    })
+}
+
 pub async fn patch_one(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -590,14 +616,33 @@ pub async fn patch_one(
     b: Bytes,
 ) -> ApiResult {
     check_bot(&st, &c.ws, &id).await?;
+    let raw = body(&b)?;
+    let raw_touches_model = raw.as_object().is_some_and(touches_main_bot_model);
+    if raw_touches_model && c.user.get("role").and_then(Value::as_str) != Some("owner") {
+        let check_id = id.clone();
+        let main = st
+            .read(move |r| {
+                let Some(cur) = r.bot_get(&check_id)? else {
+                    return Err(ApiError::not_found(Noun::Bot.missing()));
+                };
+                Ok(is_main_bot(&cur))
+            })
+            .await?;
+        if main {
+            require_main_bot_model_admin(&c)?;
+        }
+    }
     let harnesses = st.domain.bot_harnesses(Some(&id)).await?;
     let allowed = known_harness_ids(&st.cfg, &harnesses);
-    let mut p = bot_in(&body(&b)?, false, &allowed)?;
+    let mut p = bot_in(&raw, false, &allowed)?;
     st.write(move |r| {
         own_bot(r, &id, &c.ws)?;
         let Some(cur) = r.bot_get(&id)? else {
             return Err(ApiError::not_found(Noun::Bot.missing()));
         };
+        if is_main_bot(&cur) && (raw_touches_model || touches_main_bot_model(&p)) {
+            require_main_bot_model_admin(&c)?;
+        }
         steve_core::models::reconcile_bot_perm_mode(Some(&cur), &mut p, &harnesses)
             .map_err(|f| ApiError::Invalid(vec![f.into()]))?;
         if let Some(Value::String(dp)) = p.get("default_project")

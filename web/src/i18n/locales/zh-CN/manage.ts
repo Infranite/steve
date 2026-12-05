@@ -382,6 +382,7 @@ export default {
     fallbackSurfaceMoveUp: "上移",
     fallbackSurfaceMoveDown: "下移",
     fallbackSurfaceRemove: "移除",
+    mainModelOwnerOnly: "主 Bot 由所有工作空间共享，仅实例管理员可修改它的模型与执行面设置。",
     project: "默认项目",
     projectHint: "没指定项目的事项，交给它时默认放进这个项目",
     projectInfer: "按事项推断",

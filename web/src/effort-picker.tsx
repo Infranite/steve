@@ -97,6 +97,7 @@ export function EffortPicker({
   defaultLabel,
   harnessEffortMap,
   wide = true,
+  disabled,
   className,
 }: {
   harness: string
@@ -108,6 +109,7 @@ export function EffortPicker({
   defaultLabel?: string
   harnessEffortMap?: EffortMapping[] | null
   wide?: boolean
+  disabled?: boolean
   className?: string
 }) {
   const t = useT()
@@ -157,6 +159,7 @@ export function EffortPicker({
         value={value}
         onChange={(v) => onChange(normalizeEffort(v))}
         options={options}
+        disabled={disabled}
       />
       {note && (
         <p className="type-footnote text-muted-foreground" data-effort-note="unsupported">

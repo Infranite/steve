@@ -34,6 +34,7 @@
   "hub.avatar.unreadable": "读不出这张图片",
   "hub.bot.copy_name": "%{name} 副本",
   "hub.bot.draft_name": "新 Bot",
+  "hub.bot.main_model_owner_only": "仅实例管理员可以修改主 Bot 的模型设置",
   "hub.calendar.demo.field_tz": "时区",
   "hub.calendar.demo.field_tz_hint": "示例日程排在这个时区的工作时间里",
   "hub.calendar.demo.name": "示例日历",

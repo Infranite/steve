@@ -1683,7 +1683,7 @@ fn instance_owner(c: &Ctx) -> Result<(), ApiError> {
     owner_or(c, || steve_i18n::t!("hub.workspaces.owner_only"))
 }
 
-fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
+pub(super) fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
     if c.user.get("role").and_then(Value::as_str) == Some("owner") {
         Ok(())
     } else {

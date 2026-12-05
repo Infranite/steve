@@ -387,6 +387,7 @@ export default {
     fallbackSurfaceMoveUp: "Move up",
     fallbackSurfaceMoveDown: "Move down",
     fallbackSurfaceRemove: "Remove",
+    mainModelOwnerOnly: "The main Bot is shared across workspaces. Only the instance admin can change its model and runtime settings.",
     project: "Default project",
     projectHint: "Items without a project go into this one when handed to it",
     projectInfer: "Infer from the item",

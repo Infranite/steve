@@ -12,9 +12,10 @@ const shots = process.env.STEVE_TEST_SHOTS; if (shots) mkdirSync(shots, { recurs
  * entries the Bot uses, 设置's permission choices (Agent / Permissions) saved
  * with the form, and 记忆 as the Memory Panel with add and forget/undo. */
 const bot = (id, name, extra = {}) => ({ id, name, role: name + '的职责', main: id === 'steve', harness: 'claude-code', model: null, reasoning_effort: null, rules: '', persona: '', proactive: 1, accept_mode: 'inherit', perm_mode: 'ask', avatar: { color: '#8b7cf6' }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ['default'], memories: 1, ...extra })
-let bots, teams, memories, patches, deletes, posts, hub
+let bots, teams, memories, patches, deletes, posts, hub, owner
 const reset = () => {
-  bots = [bot('steve', 'Steve'), bot('dev', '开发'), bot('doc', '文档', { harness: 'codex', enabled: false })]
+  owner = true
+  bots = [bot('steve', 'Steve', { fallback_surfaces: [{ harness: 'codex', model: null, reasoning_effort: 'default' }] }), bot('dev', '开发'), bot('doc', '文档', { harness: 'codex', enabled: false })]
   teams = { default: 'daily', editable: true, teams: [
     { id: 'daily', name: '日常', members: [{ bot: 'dev', nodes: null }] },
     { id: 'delivery', name: '跨项目交付与质量检查协作 Team', members: [{ bot: 'dev', nodes: null }] },
@@ -23,7 +24,7 @@ const reset = () => {
   patches = []; deletes = []; posts = []
   hub = capsHub({ mcp: [mcpServer('bmcp_1', 'github', 'stdio', { command: 'npx', args: ['-y', 'server-github'], bots: [{ id: 'dev', enabled: true }] })], skill: [], a2a: [] })
 }
-const state = () => ({ version: 'fixture', web_version: 'fixture', workspace: { id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }, workspaces: [{ id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }], items: [], decisions: [], recent: [], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, thread: [], settings: {}, sessions: [], devices: [],
+const state = () => ({ version: 'fixture', web_version: 'fixture', owner, workspace: { id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }, workspaces: [{ id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }], items: [], decisions: [], recent: [], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, thread: [], settings: {}, sessions: [], devices: [],
   runtimes: [{ id: 'claude-code', name: 'Claude Code', ok: true, version: '', path: '', models: [], note: '', modes: ['plan', 'ask', 'accept_edits', 'auto', 'full_access'] }, { id: 'codex', name: 'Codex', ok: true, version: '', path: '', models: [], note: '' }] })
 const breakdown = { by: 'tool', rows: [
   { key: 'exec', label: 'exec', dim: 'kind', count: 40 }, { key: 'tool:Bash', label: 'Bash', dim: 'tool', count: 40 },
@@ -193,6 +194,48 @@ const run = async ({ width, height, scheme }) => {
   await membership('dev').getByText('Team 加载失败', { exact: true }).waitFor()
   assert.doesNotMatch(await membership('dev').innerText(), /未加入 Team/)
   await fits()
+
+  /* Non-admin sees main bot's model & fallback settings as read-only and saves other fields without model keys,
+   * while non-main bot model settings remain editable. */
+  teamFailure = false
+  owner = false
+  await page.goto(base + '/#/bots/steve')
+  await page.reload()
+  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+  const ownerNote = page.locator('[data-main-model-owner-only]')
+  await ownerNote.waitFor()
+  assert.match(await ownerNote.innerText(), /仅实例管理员可修改主 Bot|仅实例管理员可修改它的模型/)
+  assert.equal(await page.locator('[data-select="bot-harness"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-model-picker="bot-model"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-select="bot-effort"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-select="bot-fallback-harness-0"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-model-picker="bot-fallback-model-0"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-select="bot-fallback-effort-0"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-bot-fallback-add]').count(), 0)
+  assert.equal(await page.locator('[data-bot-fallback-remove="0"]').count(), 0)
+  assert.equal(await page.locator('[data-runtime-setup-link]').count(), 0)
+
+  await page.locator('[data-bot-settings-tabs] [data-seg="identity"]').click()
+  await page.locator('[data-bot-role]').fill('协作助手')
+  const beforeStevePatches = patches.length
+  await page.locator('[data-save-bot]').click()
+  await page.locator('[data-save-bot]').waitFor({ state: 'detached' })
+  assert.equal(patches.length, beforeStevePatches + 1)
+  const stevePatch = patches[patches.length - 1]
+  assert.equal(stevePatch.id, 'steve')
+  assert.equal(stevePatch.role, '协作助手')
+  for (const k of ['harness', 'model', 'reasoning_effort', 'fallback_surfaces']) {
+    assert.equal(k in stevePatch, false, `non-admin steve save must omit ${k}`)
+  }
+
+  await page.goto(base + '/#/bots/dev')
+  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+  await page.locator('[data-select="bot-harness"]').waitFor()
+  assert.equal(await page.locator('[data-main-model-owner-only]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-harness"]').isDisabled(), false)
+
   assert.deepEqual(errors, [])
   await page.close()
 }
