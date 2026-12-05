@@ -1596,20 +1596,21 @@ async fn inbound_v2_empty_space_backfill_cas_timeout_failures_and_metrics() {
             Ok(())
         })
         .unwrap();
-    // SF2: prefetched `SpaceMetadata` is reused by `run_member_sync_v2`, so `get_space` runs once.
-    assert_eq!(faulty.get_space_calls(oc_mem_fail), 1);
-    // SF3: one member-sync failure increments `steve_channel_v2_member_sync_failures_total` once.
-    assert_eq!(
+    // SF3: one background member-sync failure increments `steve_channel_v2_member_sync_failures_total` once.
+    steve_runtime::testkit::eventually("background group member sync failure recorded", || async {
         metric_count(
             counts,
             "steve_channel_v2_member_sync_failures_total",
             &[
                 ("source", "message_created"),
-                ("reason", "list_members_error")
+                ("reason", "list_members_error"),
             ],
-        ) - before_msg_list_err,
-        1
-    );
+        ) - before_msg_list_err
+            == 1
+    })
+    .await;
+    // SF2: prefetched `SpaceMetadata` is reused by `run_member_sync_v2`, so `get_space` runs once.
+    assert_eq!(faulty.get_space_calls(oc_mem_fail), 1);
     assert_eq!(
         metric_count(
             counts,
