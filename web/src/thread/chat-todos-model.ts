@@ -1,0 +1,707 @@
+/* Pure data model for the Chat view's left-hand global todos pane (UX v2 Phase 1 C1).
+ * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
+import { laneOf } from "../item-lanes.ts"
+import { itemState, type StateKind } from "../item-state.ts"
+import { byUrgency, dayOf, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
+import type { DecisionView } from "../gen/DecisionView.ts"
+import type { SessionView } from "../gen/SessionView.ts"
+
+export const GROUP_VISIBLE_LIMIT = 5
+export const FILTER_TTL_MS = 4 * 60 * 60 * 1000
+export const FILTER_STORAGE_PREFIX = "steve-chat-todo-filter:"
+export const ONE_MINUTE_MS = 60_000
+export const ONE_HOUR_MS = 60 * 60_000
+
+export type ChatTodoGroupId = "decide" | "todo" | "running" | "done"
+export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal"
+export type ProjectFilter =
+  | { kind: "all" }
+  | { kind: "none" }
+  | { kind: "project"; projectId: string }
+
+export type ChatTodoTime =
+  | { kind: "none" }
+  | { kind: "minutes"; count: number }
+  | { kind: "hm"; at: number }
+  | { kind: "date"; at: number }
+  | { kind: "due"; due: number | null; dueDate: string | null }
+  | { kind: "span"; ms: number }
+
+export type ChatTodoItemInput = {
+  id: string
+  t: string
+  b: string
+  st: string
+  phase?: "ready" | "active" | "paused" | "closing" | "closed"
+  src: readonly [string, string]
+  project: string | null
+  progress: string
+  planDone?: number
+  planTotal?: number
+  arch?: boolean
+  snoozeUntil?: number
+  waits?: { q: string }[]
+  queued?: number
+  q?: unknown[] | null
+  dispatching?: boolean
+  waitingSubtasks?: boolean
+  created: number
+  updated: number
+  ss?: readonly string[]
+}
+
+export type ChatTodoProjectInput = {
+  id: string
+  name: string
+  path: string
+  archived: boolean
+}
+
+export type ChatTodoBotInput = {
+  id: string
+  main?: boolean
+  harness?: string
+}
+
+export type ChatTodoRow = {
+  key: string
+  group: ChatTodoGroupId
+  entityKind: "decision" | "todo" | "item" | "session"
+  entityId: string
+  title: string
+  note: string
+  projectId: string | null
+  projectName: string | null
+  projectTag: string | null
+  sourceKind: ChatTodoSourceKind
+  sourceLabel?: string
+  href: string
+  harness: string | null
+  time: ChatTodoTime
+  dueUrgent: boolean
+  urgent: boolean
+  urgentDetail?: string
+  todo?: Todo
+  sortAt: number
+  priorityRank: number
+}
+
+export type ProjectOption = {
+  id: string
+  name: string
+  tag: string
+  openCount: number
+}
+
+export type BuiltChatTodos = {
+  decide: ChatTodoRow[]
+  todo: ChatTodoRow[]
+  running: ChatTodoRow[]
+  doneToday: ChatTodoRow[]
+  projects: ProjectOption[]
+  unattachedOpenCount: number
+  totalOpenCount: number
+}
+
+export type FilteredGroup = {
+  id: Exclude<ChatTodoGroupId, "done">
+  visibleRows: ChatTodoRow[]
+  totalMatching: number
+  overflowCount: number
+  foldedUrgent: ChatTodoRow[]
+}
+
+export type ChatTodosSnapshot = {
+  groups: FilteredGroup[]
+  doneToday: ChatTodoRow[]
+  projects: ProjectOption[]
+  unattachedOpenCount: number
+  totalOpenCount: number
+  totalDecideCount: number
+  hiddenOtherProjects: number
+  hiddenUnattached: number
+}
+
+export type BuildChatTodosLabels = {
+  formatDecisionQuestion?: (d: DecisionView) => string
+  cleanPermissionQuestion?: (text: string) => string
+  draftReady?: string
+  stepText?: (done: number, total: number) => string
+  itemStateText?: (kind: StateKind) => string
+  runningStateText?: string
+  orphanTitle?: string
+  noProject?: string
+}
+
+export type BuildChatTodosInput = {
+  decisions: readonly DecisionView[]
+  items: readonly ChatTodoItemInput[]
+  sessions: readonly SessionView[]
+  todos: readonly Todo[] | null | undefined
+  projects: readonly ChatTodoProjectInput[]
+  bots: Readonly<Record<string, ChatTodoBotInput>>
+  now: number
+  isItemRunning?: (itemId: string) => boolean
+  labels?: BuildChatTodosLabels
+}
+
+export type StorageLike = {
+  getItem: (key: string) => string | null
+  setItem: (key: string, value: string) => void
+  removeItem: (key: string) => void
+}
+
+const ASCII_LEAD_RE = /^[A-Za-z0-9]/
+const MULTI_WORD_SPLIT_RE = /[\s._/-]+/
+
+/** Deterministic two-letter gray project badge (e.g. `billing-api` -> `BA`, `webSite` -> `WS`). */
+export function projectTag(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return "PR"
+  if (!ASCII_LEAD_RE.test(trimmed)) {
+    const [first] = Array.from(trimmed)
+    return first ?? "PR"
+  }
+  const parts = trimmed
+    .split(MULTI_WORD_SPLIT_RE)
+    .map((p) => p.replace(/[^A-Za-z0-9]/g, ""))
+    .filter(Boolean)
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase()
+  }
+  const word = parts[0] ?? trimmed.replace(/[^A-Za-z0-9]/g, "")
+  if (!word) return "PR"
+  const camelSecond = word.slice(1).match(/[A-Z]/)?.[0]
+  if (camelSecond) return (word[0] + camelSecond).toUpperCase()
+  return word.slice(0, 2).toUpperCase()
+}
+
+export function normalizePath(path: string): string {
+  const trimmed = path.trim()
+  if (trimmed === "/") return "/"
+  return trimmed.replace(/\/+$/, "")
+}
+
+export function matchSessionProject(
+  cwd: string,
+  projects: readonly ChatTodoProjectInput[],
+): string | null {
+  const norm = normalizePath(cwd)
+  if (!norm) return null
+  for (const p of projects) {
+    if (!p.path) continue
+    if (normalizePath(p.path) === norm) return p.id
+  }
+  return null
+}
+
+export function sourceKindForTodo(todo: Todo): { kind: ChatTodoSourceKind; label?: string } {
+  const first = todo.sources?.[0]
+  const conv = first?.conv ?? ""
+  const href = first?.href ?? ""
+  if (
+    todo.block_event ||
+    conv.startsWith("calendar:") ||
+    conv.startsWith("cal:") ||
+    href.startsWith("#/calendar")
+  ) {
+    return { kind: "calendar", label: first?.name ?? undefined }
+  }
+  if (conv.startsWith("mail_thread:") || conv.startsWith("mail:") || href.startsWith("#/mail")) {
+    return { kind: "mail", label: first?.name ?? undefined }
+  }
+  if (conv.startsWith("space:") || href.startsWith("#/channels") || href.startsWith("#/c/")) {
+    return { kind: "chat", label: first?.name ?? undefined }
+  }
+  if (first?.name) return { kind: "doc", label: first.name }
+  if (todo.matter?.title) return { kind: "doc", label: todo.matter.title }
+  return { kind: "personal" }
+}
+
+export function sourceKindForItem(source: string): ChatTodoSourceKind {
+  switch (source) {
+    case "mail":
+    case "mail_thread":
+      return "mail"
+    case "calendar":
+    case "cal":
+      return "calendar"
+    case "meeting":
+    case "doc":
+      return "doc"
+    case "session":
+      return "session"
+    default:
+      return "chat"
+  }
+}
+
+export function sourceKindForDecision(
+  subjectType: string,
+  spaceId: string | null,
+  itemSource?: string,
+): ChatTodoSourceKind {
+  if (subjectType === "mail_draft") return "mail"
+  if (subjectType === "chan_message" || spaceId) return "chat"
+  if (itemSource) return sourceKindForItem(itemSource)
+  if (subjectType === "tool_call") return "session"
+  return "chat"
+}
+
+export function decisionTime(created: number, now: number): ChatTodoTime {
+  if (!created) return { kind: "none" }
+  if (dayOf(created) !== dayOf(now)) return { kind: "date", at: created }
+  const ageMs = Math.max(0, now - created)
+  if (ageMs < ONE_HOUR_MS) {
+    return { kind: "minutes", count: Math.max(1, Math.round(ageMs / ONE_MINUTE_MS)) }
+  }
+  return { kind: "hm", at: created }
+}
+
+export function runningTime(startedAt: number, now: number): ChatTodoTime {
+  if (!startedAt) return { kind: "none" }
+  return { kind: "span", ms: Math.max(ONE_MINUTE_MS, now - startedAt) }
+}
+
+function visibleHarness(
+  harness: string | undefined | null,
+  botId: string | undefined | null,
+  bots: Readonly<Record<string, ChatTodoBotInput>>,
+): string | null {
+  if (harness && harness.trim()) return harness
+  if (!botId) return null
+  const bot = bots[botId]
+  if (!bot || bot.main) return null
+  return bot.harness?.trim() || null
+}
+
+function activeSessionForItem(
+  itemId: string,
+  sessions: readonly SessionView[],
+): SessionView | undefined {
+  let best: SessionView | undefined
+  for (const s of sessions) {
+    if (s.item_id !== itemId || s.status === "ended") continue
+    if (!best || s.no > best.no || (s.no === best.no && s.created > best.created)) {
+      best = s
+    }
+  }
+  return best
+}
+
+function isMemDecision(d: DecisionView): boolean {
+  return d.kind === "confirm" && d.subject_type === "mem"
+}
+
+function defaultDecisionQuestion(d: DecisionView): string {
+  return d.question.kind === "raw" ? d.question.text : d.question.template.code
+}
+
+function isDecideEscalated(d: DecisionView): boolean {
+  if (d.subject_type !== "chan_message" || d.kind !== "approve") return false
+  const res = d.result
+  return typeof res === "object" && res !== null && (res as Record<string, unknown>).escalated === true
+}
+
+export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
+  const {
+    decisions,
+    items,
+    sessions,
+    todos,
+    projects,
+    bots,
+    now,
+    isItemRunning,
+    labels = {},
+  } = input
+  const itemById = new Map<string, ChatTodoItemInput>()
+  for (const it of items) itemById.set(it.id, it)
+  const sessionById = new Map<string, SessionView>()
+  for (const s of sessions) sessionById.set(s.id, s)
+  const projectById = new Map<string, ChatTodoProjectInput>()
+  for (const p of projects) projectById.set(p.id, p)
+
+  const projectInfo = (projectId: string | null) => {
+    const p = projectId ? projectById.get(projectId) : undefined
+    if (!p) return { projectId: null, projectName: null, projectTag: null }
+    return { projectId: p.id, projectName: p.name, projectTag: projectTag(p.name) }
+  }
+
+  const formatQ = labels.formatDecisionQuestion ?? defaultDecisionQuestion
+  const cleanQ = labels.cleanPermissionQuestion ?? ((x: string) => x)
+
+  /* 1. 待我决定 */
+  const decideCandidates: { row: ChatTodoRow; escalated: boolean }[] = []
+  const decideItemIds = new Set<string>()
+  for (const d of decisions) {
+    if (d.status !== "open" || d.tier !== "decide" || isMemDecision(d)) continue
+    const linked = d.item_id ? itemById.get(d.item_id) : undefined
+    if (linked?.arch || (linked?.snoozeUntil ?? 0) > now) continue
+    if (linked) decideItemIds.add(linked.id)
+
+    const session = d.session_id ? sessionById.get(d.session_id) : undefined
+    const question = cleanQ(formatQ(d))
+    const title = linked?.t || session?.title || question || labels.orphanTitle || d.id
+    const hasDraft = Boolean(
+      d.draft?.trim() && (d.subject_type === "chan_message" || d.subject_type === "mail_draft"),
+    )
+    const note = hasDraft
+      ? (labels.draftReady ?? "Draft ready")
+      : (question && question !== title ? question : "")
+    const proj = projectInfo(linked?.project ?? null)
+    const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.src[0])
+    const harness = visibleHarness(
+      session?.harness,
+      session?.bot_id ?? linked?.b ?? d.requested_by,
+      bots,
+    )
+    const href = linked
+      ? `#/items/${linked.id}`
+      : session
+        ? `#/sessions/${session.id}`
+        : "#/inbox"
+    const escalated = isDecideEscalated(d)
+
+    decideCandidates.push({
+      escalated,
+      row: {
+        key: `decision:${d.id}`,
+        group: "decide",
+        entityKind: "decision",
+        entityId: d.id,
+        title,
+        note,
+        ...proj,
+        sourceKind: srcKind,
+        href,
+        harness,
+        time: decisionTime(d.created, now),
+        dueUrgent: false,
+        urgent: true,
+        urgentDetail: note || undefined,
+        sortAt: d.created,
+        priorityRank: escalated ? 0 : 1,
+      },
+    })
+  }
+  decideCandidates.sort(
+    (a, b) =>
+      Number(b.escalated) - Number(a.escalated) ||
+      b.row.sortAt - a.row.sortAt ||
+      a.row.entityId.localeCompare(b.row.entityId),
+  )
+  const decide = decideCandidates.map((x) => x.row)
+
+  /* 2. 我的待办 & 4a. 今日完成个人待办 */
+  const openTodos: Todo[] = []
+  const doneToday: ChatTodoRow[] = []
+  const today = dayOf(now)
+  for (const td of todos ?? []) {
+    if (td.kind !== "todo") continue
+    if (td.state === "done") {
+      const closedAt = td.closed ?? td.updated
+      if (closedAt && dayOf(closedAt) === today) {
+        const linked = td.item_id ? itemById.get(td.item_id) : undefined
+        const proj = projectInfo(linked?.project ?? null)
+        const src = sourceKindForTodo(td)
+        doneToday.push({
+          key: `done:todo:${td.id}`,
+          group: "done",
+          entityKind: "todo",
+          entityId: td.id,
+          title: td.text,
+          note: linked ? `${linked.id}` : "",
+          ...proj,
+          sourceKind: src.kind,
+          sourceLabel: src.label,
+          href: `#/todos/${td.id}`,
+          harness: null,
+          time: { kind: "hm", at: closedAt },
+          dueUrgent: false,
+          urgent: false,
+          todo: td,
+          sortAt: closedAt,
+          priorityRank: 0,
+        })
+      }
+      continue
+    }
+    if (td.state === "open" && !isSnoozed(td, now)) {
+      openTodos.push(td)
+    }
+  }
+  const todoUrgencyBucket = (td: Todo): number => {
+    if (isOverdue(td, now)) return 0
+    const dd = dueDay(td)
+    if (dd != null && dd <= today) return 1
+    return 2
+  }
+  openTodos.sort((a, b) => todoUrgencyBucket(a) - todoUrgencyBucket(b) || byUrgency(a, b))
+  const todo: ChatTodoRow[] = openTodos.map((td) => {
+    const linked = td.item_id ? itemById.get(td.item_id) : undefined
+    const proj = projectInfo(linked?.project ?? null)
+    const src = sourceKindForTodo(td)
+    const dd = dueDay(td)
+    const dueUrgent = dd != null && (isOverdue(td, now) || dd <= today)
+    const note = linked
+      ? (linked.t ? `${linked.id} · ${linked.t}` : linked.id)
+      : (td.matter?.title && td.matter.title !== src.label ? td.matter.title : "")
+    return {
+      key: `todo:${td.id}`,
+      group: "todo",
+      entityKind: "todo",
+      entityId: td.id,
+      title: td.text,
+      note,
+      ...proj,
+      sourceKind: src.kind,
+      sourceLabel: src.label,
+      href: `#/todos/${td.id}`,
+      harness: null,
+      time: { kind: "due", due: td.due, dueDate: td.due_date },
+      dueUrgent,
+      urgent: dueUrgent,
+      urgentDetail: note || undefined,
+      todo: td,
+      sortAt: td.due ?? td.updated,
+      priorityRank: todoUrgencyBucket(td),
+    }
+  })
+
+  /* 3. 进行中（运行中事项 + 独立运行中会话） & 4b. 今日已完成事项 */
+  const running: ChatTodoRow[] = []
+  const itemRunningFromSessions = (itemId: string): boolean =>
+    sessions.some(
+      (s) => s.item_id === itemId && (s.status === "running" || s.status === "starting"),
+    )
+
+  for (const item of items) {
+    if (item.arch) continue
+    if (item.st === "done" && item.updated && dayOf(item.updated) === today) {
+      const proj = projectInfo(item.project)
+      doneToday.push({
+        key: `done:item:${item.id}`,
+        group: "done",
+        entityKind: "item",
+        entityId: item.id,
+        title: item.t,
+        note: item.id,
+        ...proj,
+        sourceKind: sourceKindForItem(item.src[0]),
+        href: `#/items/${item.id}`,
+        harness: visibleHarness(null, item.b, bots),
+        time: { kind: "hm", at: item.updated },
+        dueUrgent: false,
+        urgent: false,
+        sortAt: item.updated,
+        priorityRank: 0,
+      })
+      continue
+    }
+    if (decideItemIds.has(item.id)) continue
+    const live = isItemRunning ? isItemRunning(item.id) : itemRunningFromSessions(item.id)
+    const state = itemState(item, live)
+    if (laneOf(state) !== "running") continue
+
+    const active = activeSessionForItem(item.id, sessions)
+    const proj = projectInfo(item.project)
+    const step = item.planTotal ? (labels.stepText?.(item.planDone ?? 0, item.planTotal) ?? `${item.planDone ?? 0}/${item.planTotal}`) : ""
+    const fallbackState = labels.itemStateText?.(state.kind) ?? state.kind
+    const rawProgress = item.progress.trim()
+    const note = rawProgress
+      ? (step && !rawProgress.includes(step) ? `${rawProgress} · ${step}` : rawProgress)
+      : (step || fallbackState)
+    const startedAt = active ? (active.updated || active.created) : (item.updated || item.created)
+    running.push({
+      key: `item:${item.id}`,
+      group: "running",
+      entityKind: "item",
+      entityId: item.id,
+      title: item.t,
+      note,
+      ...proj,
+      sourceKind: sourceKindForItem(item.src[0]),
+      href: `#/items/${item.id}`,
+      harness: visibleHarness(active?.harness, active?.bot_id ?? item.b, bots),
+      time: runningTime(startedAt, now),
+      dueUrgent: false,
+      urgent: false,
+      sortAt: startedAt,
+      priorityRank: state.kind === "idle" ? 1 : 0,
+    })
+  }
+
+  for (const s of sessions) {
+    if (s.item_id) continue
+    if (s.status !== "running" && s.status !== "starting" && !s.busy) continue
+    const proj = projectInfo(matchSessionProject(s.cwd, projects))
+    const note = [visibleHarness(s.harness, s.bot_id, bots), s.model].filter(Boolean).join(" · ") || labels.runningStateText || ""
+    const startedAt = s.created || s.updated
+    running.push({
+      key: `session:${s.id}`,
+      group: "running",
+      entityKind: "session",
+      entityId: s.id,
+      title: s.title || s.id,
+      note,
+      ...proj,
+      sourceKind: "session",
+      href: `#/sessions/${s.id}`,
+      harness: visibleHarness(s.harness, s.bot_id, bots),
+      time: runningTime(startedAt, now),
+      dueUrgent: false,
+      urgent: false,
+      sortAt: s.updated || s.created,
+      priorityRank: 0,
+    })
+  }
+  running.sort(
+    (a, b) => a.priorityRank - b.priorityRank || b.sortAt - a.sortAt || a.key.localeCompare(b.key),
+  )
+
+  doneToday.sort((a, b) => b.sortAt - a.sortAt || a.key.localeCompare(b.key))
+
+  /* Project counts across all 3 open groups — fixed alphabetical order regardless of count */
+  const openRows = [...decide, ...todo, ...running]
+  const countsByProject = new Map<string, number>()
+  let unattachedOpenCount = 0
+  for (const r of openRows) {
+    if (r.projectId) countsByProject.set(r.projectId, (countsByProject.get(r.projectId) ?? 0) + 1)
+    else unattachedOpenCount++
+  }
+
+  const projectOptions: ProjectOption[] = projects
+    .filter((p) => !p.archived || (countsByProject.get(p.id) ?? 0) > 0)
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      tag: projectTag(p.name),
+      openCount: countsByProject.get(p.id) ?? 0,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+
+  return {
+    decide,
+    todo,
+    running,
+    doneToday,
+    projects: projectOptions,
+    unattachedOpenCount,
+    totalOpenCount: openRows.length,
+  }
+}
+
+function matchesProjectFilter(row: ChatTodoRow, filter: ProjectFilter): boolean {
+  if (filter.kind === "all") return true
+  if (filter.kind === "none") return row.projectId === null
+  return row.projectId === filter.projectId
+}
+
+export function applyProjectFilterAndCap(
+  built: BuiltChatTodos,
+  filter: ProjectFilter,
+  expandedGroups: ReadonlySet<ChatTodoGroupId>,
+  limit = GROUP_VISIBLE_LIMIT,
+): ChatTodosSnapshot {
+  const openGroups: { id: Exclude<ChatTodoGroupId, "done">; rows: ChatTodoRow[] }[] = [
+    { id: "decide", rows: built.decide },
+    { id: "todo", rows: built.todo },
+    { id: "running", rows: built.running },
+  ]
+  let hiddenOtherProjects = 0
+  let hiddenUnattached = 0
+
+  const groups: FilteredGroup[] = openGroups.map(({ id, rows }) => {
+    const matching: ChatTodoRow[] = []
+    const foldedUrgent: ChatTodoRow[] = []
+    for (const r of rows) {
+      if (matchesProjectFilter(r, filter)) {
+        matching.push(r)
+      } else if (id === "decide" || (id === "todo" && r.dueUrgent)) {
+        foldedUrgent.push(r)
+      } else if (r.projectId) {
+        hiddenOtherProjects++
+      } else {
+        hiddenUnattached++
+      }
+    }
+    const expanded = expandedGroups.has(id)
+    const visibleRows = expanded ? matching : matching.slice(0, limit)
+    const overflowCount = Math.max(0, matching.length - visibleRows.length)
+    return {
+      id,
+      visibleRows,
+      totalMatching: matching.length,
+      overflowCount,
+      foldedUrgent,
+    }
+  })
+
+  return {
+    groups,
+    doneToday: built.doneToday,
+    projects: built.projects,
+    unattachedOpenCount: built.unattachedOpenCount,
+    totalOpenCount: built.totalOpenCount,
+    totalDecideCount: built.decide.length,
+    hiddenOtherProjects,
+    hiddenUnattached,
+  }
+}
+
+function filterStorageKey(workspaceId: string): string {
+  return `${FILTER_STORAGE_PREFIX}${workspaceId}`
+}
+
+export function readStoredProjectFilter(
+  storage: StorageLike | null | undefined,
+  workspaceId: string | null | undefined,
+  now = Date.now(),
+): ProjectFilter {
+  if (!storage || !workspaceId) return { kind: "all" }
+  const key = filterStorageKey(workspaceId)
+  try {
+    const raw = storage.getItem(key)
+    if (!raw) return { kind: "all" }
+    const parsed = JSON.parse(raw) as { kind?: unknown; projectId?: unknown; savedAt?: unknown }
+    if (typeof parsed.savedAt !== "number" || now - parsed.savedAt > FILTER_TTL_MS) {
+      storage.removeItem(key)
+      return { kind: "all" }
+    }
+    if (parsed.kind === "none") return { kind: "none" }
+    if (parsed.kind === "project" && typeof parsed.projectId === "string" && parsed.projectId.trim()) {
+      return { kind: "project", projectId: parsed.projectId }
+    }
+    return { kind: "all" }
+  } catch {
+    return { kind: "all" }
+  }
+}
+
+export function writeStoredProjectFilter(
+  storage: StorageLike | null | undefined,
+  workspaceId: string | null | undefined,
+  filter: ProjectFilter,
+  now = Date.now(),
+): void {
+  if (!storage || !workspaceId) return
+  const key = filterStorageKey(workspaceId)
+  try {
+    if (filter.kind === "all") {
+      storage.removeItem(key)
+      return
+    }
+    storage.setItem(key, JSON.stringify({ ...filter, savedAt: now }))
+  } catch {
+    /* ignore storage quota / restricted context */
+  }
+}
+
+export function reconcileProjectFilter(
+  filter: ProjectFilter,
+  knownProjectIds: ReadonlySet<string>,
+): ProjectFilter {
+  if (filter.kind !== "project") return filter
+  return knownProjectIds.has(filter.projectId) ? filter : { kind: "all" }
+}

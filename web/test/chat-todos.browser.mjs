@@ -1,0 +1,410 @@
+// Browser smoke for UX v2 Phase 1 C1 (Chat left global todos pane): 4 status groups, gray two-letter
+// project tags, source icons for unattached items, project filter menu (fixed alphabetical order, bounded
+// inside the left column), urgent cross-project fold lines, bottom hidden summary, rail badge invariance,
+// reload filter persistence, per-group collapse at N=5, Done Today drawer, inline QuickAdd, en locale, and mobile layout.
+// Runs against synthetic Hub responses only; optional STEVE_TEST_SHOTS writes local comparison screenshots.
+import assert from "node:assert/strict"
+import { mkdir } from "node:fs/promises"
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
+const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
+const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
+const shots = process.env.STEVE_TEST_SHOTS || ""
+if (shots) await mkdir(shots, { recursive: true })
+
+const TZ = "Asia/Shanghai"
+const at = (h, m) => Date.UTC(2026, 11, 6, h - 8, m, 0)
+const NOW = at(9, 41)
+
+const ws = { id: "ws_1", name: "Acme Engineering", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
+const projects = [
+  { id: "proj_we", workspace_id: "ws_1", name: "website", description: "Marketing site", device_id: "dev_1", path: "/srv/website", kind: "git", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+  { id: "proj_ba", workspace_id: "ws_1", name: "billing-api", description: "Payments & reconciliation", device_id: "dev_1", path: "/srv/billing-api", kind: "git", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+  { id: "proj_oh", workspace_id: "ws_1", name: "ops-handbook", description: "OnCall runbooks", device_id: "dev_1", path: "/srv/ops-handbook", kind: "git", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+]
+const bots = [
+  { id: "steve", name: "Steve", role: "Assistant", main: true, harness: "claude", model: "claude-opus-4", rules: "", persona: "", proactive: 1, accept_mode: "manual", perm_mode: "ask", avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["ws_1"] },
+  { id: "bot_codex", name: "Codex", role: "Engineer", main: false, harness: "codex", model: "gpt-5", rules: "", persona: "", proactive: 1, accept_mode: "manual", perm_mode: "ask", avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["ws_1"] },
+  { id: "bot_claude", name: "Claude Code", role: "Engineer", main: false, harness: "claude", model: "claude-opus-4", rules: "", persona: "", proactive: 1, accept_mode: "manual", perm_mode: "ask", avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["ws_1"] },
+]
+
+const baseDecisions = [
+  { id: "dec_rate", ws: "ws_1", kind: "ask", subject_type: "item", subject_id: "ST-201", item_id: "ST-201", session_id: null, question: { kind: "raw", text: "两个方案，等你选" }, draft: "", options: ["按商户限流", "按来源 IP 限流"], status: "open", result: null, requested_by: "steve", created: NOW - 1 * 60_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
+  { id: "dec_win", ws: "ws_1", kind: "approve", subject_type: "chan_message", subject_id: "cm_win", item_id: null, session_id: null, question: { kind: "raw", text: "下周三变更窗口" }, draft: "下周三 15:30 之后都可以", options: ["send", "no"], status: "open", result: null, requested_by: "steve", created: NOW - 11 * 60_000, resolved: null, undo_until: null, space_id: "sp_db_sre", tier: "decide", folded: null, revision: 1 },
+  { id: "dec_pr", ws: "ws_1", kind: "approve", subject_type: "release", subject_id: "rel_204", item_id: "ST-204", session_id: "sess_pr", question: { kind: "raw", text: "PR #204 等你批准" }, draft: "", options: ["approve"], status: "open", result: null, requested_by: "bot_codex", created: NOW - 32 * 60_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
+  { id: "dec_fold", ws: "ws_1", kind: "confirm", subject_type: "party_merge", subject_id: "mp_1", item_id: null, session_id: null, question: { kind: "raw", text: "低优先级合并" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 45 * 60_000, resolved: null, undo_until: null, space_id: null, tier: "folded", folded: "low_priority", revision: 1 },
+]
+
+const baseItems = [
+  { id: "ST-201", ws: "ws_1", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_rate"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 50 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-204", ws: "ws_1", no: 204, title: "订单导出分页", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_pr"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_codex", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 32 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-205", ws: "ws_1", no: 205, title: "修复对账任务凌晨超时", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "high", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 10 * 60_000, updated: NOW - 5 * 60_000, goals: 1, tags: [], plan_done: 3, plan_total: 5, detail_stamp: 0, has_branch: true },
+  { id: "ST-206", ws: "ws_1", no: 206, title: "和财务对齐预算", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "steve", source: "calendar", created: NOW - 25 * 60_000, updated: NOW - 21 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-207", ws: "ws_1", no: 207, title: "Q4 OnCall 复盘要点", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "bot_codex", source: "chat", created: NOW - 15 * 60_000, updated: NOW - 6 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-208", ws: "ws_1", no: 208, title: "官网定价页改版", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_we", bot_id: "bot_codex", source: "chat", created: NOW - 45 * 60_000, updated: NOW - 41 * 60_000, goals: 1, tags: [], plan_done: 2, plan_total: 4, detail_stamp: 0, has_branch: false },
+  { id: "ST-190", ws: "ws_1", no: 190, title: "修复流水回调幂等键", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_codex", source: "chat", created: at(8, 30), updated: at(9, 10), goals: 1, tags: [], plan_done: 3, plan_total: 3, detail_stamp: 0, has_branch: false },
+  { id: "ST-191", ws: "ws_1", no: 191, title: "更新值班故障升级路径", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "steve", source: "chat", created: at(8, 10), updated: at(9, 25), goals: 1, tags: [], plan_done: 2, plan_total: 2, detail_stamp: 0, has_branch: false },
+  { id: "ST-192", ws: "ws_1", no: 192, title: "汇总周报重点", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "steve", source: "mail", created: at(8, 0), updated: at(9, 32), goals: 1, tags: [], plan_done: 1, plan_total: 1, detail_stamp: 0, has_branch: false },
+]
+
+const baseSessions = [
+  { id: "sess_claude", ws: "ws_1", no: 12, item_id: "ST-205", bot_id: "bot_claude", harness: "claude", model: "claude-opus-4", cwd: "/srv/billing-api", title: "修复对账任务凌晨超时", status: "running", created: NOW - 5 * 60_000, updated: NOW - 5 * 60_000, readonly: false, busy: true, queued: 0 },
+  { id: "sess_pr", ws: "ws_1", no: 11, item_id: "ST-204", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/billing-api", title: "订单导出分页", status: "idle", created: NOW - 35 * 60_000, updated: NOW - 32 * 60_000, readonly: false, busy: false, queued: 0 },
+]
+
+const baseTodos = [
+  { id: "td_1", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(15, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(8, 0), updated: at(8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "1", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
+  { id: "td_2", text: "回复李娜的架构评审邀请", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-06", source: "steve", writer: "steve", created: at(8, 10), updated: at(8, 10), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "mail_thread:m_arch", message: "2", name: "邮件", href: "#/mail/t/m_arch", excerpt: null }], people: [] },
+  { id: "td_3", text: "交 Q1 招聘计划", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", source: "you", writer: "u1", created: at(8, 20), updated: at(8, 20), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [{ conv: "doc:weekly", message: "3", name: "周会纪要", href: null, excerpt: null }], people: [] },
+  { id: "td_done1", text: "确认预发环境配额", state: "done", item_id: "ST-190", matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-12-06", source: "you", writer: "u1", created: at(7, 30), updated: at(9, 15), closed: at(9, 15), kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
+]
+
+const chatMessages = [
+  { id: "m1", ws: "ws_1", author: "me", text: "昨晚对账任务又超时了，看下什么原因，能修就直接修。", item_id: "ST-205", created: NOW - 8 * 60_000, meta: null },
+  {
+    id: "m2",
+    ws: "ws_1",
+    author: "steve",
+    text: "这周第三次了。凌晨 2 点那次对账跑了 **47 分钟**，慢在第 3 步按页串行拉取渠道流水。\n\n我让 Claude Code 改成并发拉取并加上退避重试，测完回来找你。",
+    item_id: "ST-205",
+    created: NOW - 7 * 60_000,
+    meta: { steps: { tools: [], ms: 8200 } },
+  },
+  { id: "m3", ws: "ws_1", author: "steve", text: "退款接口限流的两个方案原型压测已完成，可以在决策面板定下要上线的版本。", item_id: "ST-201", created: NOW - 1 * 60_000, meta: null },
+]
+
+const errors = []
+
+async function openChat({
+  lang = "zh-CN",
+  theme = "light",
+  width = 1512,
+  height = 982,
+  sidebarCollapsed = false,
+  todosSeed = baseTodos,
+} = {}) {
+  const todos = todosSeed.map((x) => ({ ...x }))
+  const addedTodos = []
+  const context = await browser.newContext({
+    viewport: { width, height },
+    colorScheme: theme,
+    reducedMotion: "reduce",
+    locale: lang,
+    timezoneId: TZ,
+  })
+  const page = await context.newPage()
+  page.setDefaultTimeout(12_000)
+  await page.clock.setFixedTime(NOW)
+  page.on("pageerror", (e) => errors.push(e.message))
+
+  await page.addInitScript(({ lang, theme, sidebarCollapsed }) => {
+    localStorage.setItem("steve-lang", lang)
+    localStorage.setItem("steve-onboarded", "1")
+    localStorage.setItem("steve-theme", theme)
+    localStorage.setItem("steve-chat-rail", "0")
+    document.cookie = `sidebar_state=${sidebarCollapsed ? "false" : "true"}; path=/`
+  }, { lang, theme, sidebarCollapsed })
+
+  await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname
+    const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
+    if (path === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
+    if (path === "/api/shell") {
+      return json({
+        version: "0.4.12",
+        web_version: "0.4.12",
+        owner: true,
+        update: null,
+        workspace: ws,
+        workspaces: [ws],
+        bots,
+        allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_1"] })),
+        projects,
+        tags: [],
+        tagUses: {},
+        settings: { theme, onboard: "done" },
+        devices: [],
+        runtimes: [],
+        notifications: [],
+        notifySeen: 0,
+      })
+    }
+    if (path === "/api/snapshot") {
+      return json({
+        epoch: "ep1",
+        rev: 1,
+        cursor: "1",
+        views: {
+          decision: baseDecisions,
+          item: baseItems,
+          session: baseSessions,
+          message: { views: chatMessages, next: null, rev: 1 },
+        },
+      })
+    }
+    if (path === "/api/views") return json({ rev: 1, views: [], missing: [] })
+    if (path === "/api/stream") return
+    if (path === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
+    if (path === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
+    if (path === "/api/plugins/themes") return json({ themes: [] })
+    if (path === "/api/summary") return json({ ws: "ws_1", workspace_name: ws.name, thinking: false, hold: null })
+    if (path === "/api/notifications") return json([])
+    if (path === "/api/conversations/channels") return json({ channels: [] })
+    if (path === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
+    if (path === "/api/calendar/sources") return json([])
+    if (path === "/api/calendar/events") return json({ range: { from: "2026-12-06 00:00", to: "2026-12-06 24:00", tz: TZ, from_ms: 0, to_ms: 0 }, events: [], calendars: [] })
+    if (path === "/api/settings/models") {
+      return json({
+        steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null },
+        harnesses: [],
+        max: 3,
+        purposes: [],
+        agents: [],
+      })
+    }
+    if (path === "/api/digest/todos" && req.method() === "GET") return json({ todos })
+    if (path === "/api/digest/todos" && req.method() === "POST") {
+      const body = req.postDataJSON()
+      const created = {
+        id: `td_new_${todos.length + 1}`,
+        text: body.text,
+        state: "open",
+        item_id: null,
+        matter: null,
+        due: body.due ?? null,
+        due_quote: null,
+        due_kind: body.due ? "time" : body.due_date ? "date" : null,
+        due_date: body.due_date ?? null,
+        source: "you",
+        writer: "u1",
+        created: NOW,
+        updated: NOW,
+        closed: null,
+        kind: body.kind ?? "todo",
+        parent: null,
+        target_date: null,
+        remind_at: null,
+        snooze_until: null,
+        block_event: null,
+        pri: body.pri ?? 0,
+        star: false,
+        recur: null,
+        progress: null,
+        sources: [],
+        people: [],
+      }
+      todos.unshift(created)
+      addedTodos.push(body)
+      return json({ id: created.id, change: `chg_${todos.length}` })
+    }
+    if (path.startsWith("/api/digest/todos/") && req.method() === "POST") {
+      const id = path.split("/").pop()
+      const body = req.postDataJSON()
+      const found = todos.find((x) => x.id === id)
+      if (found) {
+        found.state = body.state
+        found.closed = body.state === "done" ? NOW : null
+      }
+      return json({ ok: true, change: `chg_${id}`, next: null })
+    }
+    if (path === "/api/system/web-perf") return json({ ok: true })
+    return json({ error: "fixture" }, 404)
+  })
+
+  await page.goto(base + "/#/")
+  await page.locator("[data-chat-page]").waitFor()
+  return { context, page, addedTodos }
+}
+
+try {
+  // 1. Desktop zh-CN (1512, collapsed rail matching wide-1512.png): 4 groups, project tags, filter menu, reload persistence
+  {
+    const { context, page, addedTodos } = await openChat({ width: 1512, height: 982, theme: "light", sidebarCollapsed: true })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.waitFor()
+      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      await page.evaluate(() => document.fonts.ready)
+
+      // 4 groups and expected counts
+      assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "3")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+      assert.equal((await pane.locator('[data-chat-todos-done-count]').innerText()).trim(), "4")
+
+      // Project tags BA, OH, WE and unattached source icon rendered
+      const paneText = await pane.innerText()
+      for (const expected of ["BA", "OH", "WE", "billing-api", "ops-handbook", "website", "日程", "邮件", "周会纪要"]) {
+        assert.ok(paneText.includes(expected), `missing ${expected} in pane`)
+      }
+
+      if (shots) await page.screenshot({ path: `${shots}/1512-light.png`, animations: "disabled" })
+
+      // Open filter menu: stays strictly inside left column and lists projects alphabetically
+      await pane.locator("[data-chat-todos-filter-trigger]").click()
+      const menu = pane.locator("[data-chat-todos-filter-menu]")
+      await menu.waitFor()
+      const paneBox = await pane.boundingBox()
+      const menuBox = await menu.boundingBox()
+      const paneRight = paneBox.x + paneBox.width
+      const menuRight = menuBox.x + menuBox.width
+      assert.ok(menuRight <= paneRight + 1, `menu (${menuRight}) must stay inside left column (${paneRight})`)
+
+      const options = await menu.locator('[role="menuitemradio"]').allInnerTexts()
+      assert.ok(options[0].includes("全部项目"))
+      assert.ok(options[1].includes("billing-api"))
+      assert.ok(options[2].includes("ops-handbook"))
+      assert.ok(options[3].includes("website"))
+      assert.ok(options[4].includes("不属于项目") && options[4].includes("日程、邮件、聊天和会议纪要里来的"))
+
+      if (shots) await page.screenshot({ path: `${shots}/1512-filtermenu-light.png`, animations: "disabled" })
+
+      // Select billing-api: urgent folds, zero-match omits 0, hidden summary appears, badge and Done Today stay invariant
+      await menu.locator('[data-filter-option="project:proj_ba"]').click()
+      await menu.waitFor({ state: "detached" })
+      assert.ok((await pane.locator("[data-chat-todos-filter-trigger]").innerText()).includes("billing-api"))
+      assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "2 · 另 1")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "· 另 2")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "1")
+      assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), "3", "icon rail badge must ignore project filter")
+      assert.equal((await pane.locator("[data-chat-todos-done-count]").innerText()).trim(), "4", "done today count stays global")
+
+      const decideFold = pane.locator('[data-chat-todos-urgent-fold="decide"]')
+      assert.ok((await decideFold.innerText()).includes("另有 1 件：下周三变更窗口"))
+      const todoFold = pane.locator('[data-chat-todos-urgent-fold="todo"]')
+      assert.ok((await todoFold.innerText()).includes("另有 2 条到期：看 OnCall 交接文档、回复李娜的架构评审邀请"))
+
+      const hiddenFooter = pane.locator("[data-chat-todos-hidden]")
+      assert.ok((await hiddenFooter.innerText()).includes("另 4 条没显示：其他项目 2 · 不属于项目\u00A02"))
+
+      if (shots) await page.screenshot({ path: `${shots}/1512-filter-light.png`, animations: "disabled" })
+
+      // Clicking urgent fold expands hidden urgent rows inline
+      await decideFold.click()
+      await pane.locator('[data-chat-todos-urgent-expanded="decide"] [data-chat-todo-row="decision:dec_win"]').waitFor()
+
+      // Reload persists selected project filter in active session!
+      await page.reload()
+      await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "project")
+      assert.ok((await pane.locator("[data-chat-todos-filter-trigger]").innerText()).includes("billing-api"))
+      assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), "3")
+
+      // Switch to 不属于项目, then clear via ×
+      await pane.locator("[data-chat-todos-filter-trigger]").click()
+      await pane.locator('[data-filter-option="none"]').click()
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "none")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
+      await pane.locator("[data-chat-todos-filter-clear]").click()
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "all")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+
+      // Done Today drawer toggles cleanly
+      await pane.locator("[data-chat-todos-done-toggle]").click()
+      const doneList = pane.locator("[data-chat-todos-done-list]")
+      await doneList.waitFor()
+      assert.equal(await doneList.locator("[data-chat-todo-row]").count(), 4)
+      await pane.locator("[data-chat-todos-done-toggle]").click()
+      await doneList.waitFor({ state: "detached" })
+
+      // Inline QuickAdd adds a todo
+      await pane.locator("[data-chat-todos-add]").click()
+      const quickInput = pane.locator("[data-chat-todos-quickadd] [data-quick-input]")
+      await quickInput.fill("明天 14:00 核对灰度指标")
+      await quickInput.press("Enter")
+      await pane.locator('[data-chat-todo-row="todo:td_new_5"]').waitFor()
+      assert.equal(addedTodos.length, 1)
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 2. Per-group cap N=5 & "另有 N 条没显示" expand/collapse
+  {
+    const manyTodos = Array.from({ length: 7 }, (_, i) => ({
+      id: `td_cap_${i}`,
+      text: `核对账单分片 #${i + 1}`,
+      state: "open",
+      item_id: "ST-205",
+      matter: null,
+      due: at(10 + i, 0),
+      due_quote: null,
+      due_kind: "time",
+      due_date: null,
+      source: "you",
+      writer: "u1",
+      created: NOW - (i + 1) * 60_000,
+      updated: NOW - (i + 1) * 60_000,
+      closed: null,
+      kind: "todo",
+      parent: null,
+      target_date: null,
+      remind_at: null,
+      snooze_until: null,
+      block_event: null,
+      pri: 0,
+      star: false,
+      recur: null,
+      progress: null,
+      sources: [],
+      people: [],
+    }))
+    const { context, page } = await openChat({ width: 1512, height: 982, sidebarCollapsed: true, todosSeed: manyTodos })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todos-overflow="todo"]').waitFor()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 5)
+      assert.ok((await pane.locator('[data-chat-todos-overflow="todo"]').innerText()).includes("另有 2 条没显示"))
+      await pane.locator('[data-chat-todos-overflow="todo"]').click()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 7)
+      await pane.locator('[data-chat-todos-overflow="todo"]').click()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 5)
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 3. Dark theme (1512), compact desktop (1280 light + dark), mobile (390 light + dark), English locale
+  for (const [width, height, theme, shot] of [
+    [1512, 982, "dark", "1512-dark.png"],
+    [1280, 800, "light", "1280-light.png"],
+    [1280, 800, "dark", "1280-dark.png"],
+    [390, 844, "light", "390-light.png"],
+    [390, 844, "dark", "390-dark.png"],
+  ]) {
+    const { context, page } = await openChat({ width, height, theme, sidebarCollapsed: width >= 1024 })
+    try {
+      if (width >= 1024) {
+        await page.locator("[data-chat-todos]").waitFor()
+        assert.equal(await page.locator("[data-chat-todos]").isVisible(), true)
+      } else {
+        assert.equal(await page.locator("[data-chat-todos]").isVisible(), false, "mobile keeps existing mobile chat layout")
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+        assert.equal(overflow, 0, "no mobile horizontal overflow")
+      }
+      await page.evaluate(() => document.fonts.ready)
+      if (shots) await page.screenshot({ path: `${shots}/${shot}`, animations: "disabled" })
+    } finally {
+      await context.close()
+    }
+  }
+
+  {
+    const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, sidebarCollapsed: true })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      const txt = await pane.innerText()
+      for (const word of ["All todos", "All projects", "Decisions", "My todos", "In progress", "Done today", "All items"]) {
+        assert.ok(txt.includes(word), `missing English label ${word}`)
+      }
+      assert.doesNotMatch(txt, /chatTodos\./)
+    } finally {
+      await context.close()
+    }
+  }
+
+  assert.deepEqual(errors, [])
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en"] }))
+} finally {
+  await browser.close()
+}
