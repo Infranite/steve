@@ -5171,6 +5171,12 @@ async fn r2_4_membership_changed_single_txn_closes_prune_window() {
 
     let probe_ref = Arc::clone(&active_probe);
     let snaps_ref = Arc::clone(&snapshots);
+    struct ProbeResetGuard(Arc<Mutex<Option<CommitProbe>>>);
+    impl Drop for ProbeResetGuard {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
     let h = Harness::observing(move |ev| {
         let BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { id, .. })) = ev else {
             return;
@@ -5208,6 +5214,7 @@ async fn r2_4_membership_changed_single_txn_closes_prune_window() {
         });
         probe.release.notify_waiters();
     });
+    let _active_probe_guard = ProbeResetGuard(Arc::clone(&active_probe));
 
     h.seed_owner_and_peer_workspace_accounts();
     let now = h.channels.now();
@@ -5811,8 +5818,8 @@ async fn r2_4_membership_changed_single_txn_closes_prune_window() {
     }
     assert!(has_member_handle(&dm_space_id, &dm_extra_handle));
 
-    // Break observer Arc -> Channels cycle before `Harness` drop.
-    *active_probe.lock().unwrap() = None;
+    // Break observer Arc -> Channels cycle before `Harness` drop (also guarded on panic unwind).
+    drop(_active_probe_guard);
 }
 
 /// R2-5a regression: (1) a member sync invalidated before `get_space` returns `avatar_asset_id: None`
