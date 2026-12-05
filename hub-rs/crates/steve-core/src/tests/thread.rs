@@ -331,6 +331,30 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
             Ok(r#"{"changes":[{"key":"reasoning_effort","value":"high"}]}"#.into())
         }
     });
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_thread_ws_owner",
+                "ThreadWsOwner",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_thread_member",
+                "ThreadMember",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_member", "member", 2)?;
+            Ok(())
+        })
+        .unwrap();
     k.core
         .say(
             WS,
@@ -354,7 +378,11 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
     let (a, b) = (ps[0]["id"].as_str().unwrap(), ps[1]["id"].as_str().unwrap());
     assert_eq!(ms[1].meta["cfg_state"], json!({a: "applied"}));
     assert_eq!(k.db().setting(WS, "quiet", "x").unwrap(), "22:00 – 09:00");
-    k.core.drop_draft(b, WS).unwrap();
+    assert!(
+        k.core.drop_draft(b, "usr_member", WS).is_err(),
+        "non-drafter member cannot drop unattributed draft"
+    );
+    k.core.drop_draft(b, "usr_ws_owner", WS).unwrap();
     let m = k.db().message(&ms[1].id).unwrap().unwrap();
     assert_eq!(m.meta["cfg_state"], json!({a: "applied", b: "dropped"}));
     assert!(

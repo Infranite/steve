@@ -2485,3 +2485,173 @@ async fn models_settings_and_drafts_require_workspace_owner() {
         .await;
     assert_eq!(s, 200, "ws owner undo models draft: {undone}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_drop_requires_drafter_or_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let bob_token = "tok_bob_drop_a4";
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_drop_a4",
+        "BobDropA4",
+        &["default"],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    let carol_token = "tok_carol_drop_a4";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_carol_drop_a4",
+        "CarolDropA4",
+        &["default"],
+        carol_token,
+    )
+    .unwrap();
+    let carol_cookie = format!("steve_session={carol_token}");
+
+    let ws_owner_token = "tok_ws_owner_drop_a4";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_drop_a4",
+        "sub_ws_owner_drop_a4",
+        "WsOwnerDropA4",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let seed = |target_type: &str, created_by: &str| -> String {
+        hub.store
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        "default",
+                        &NewChangeset {
+                            target_type: target_type.into(),
+                            target_id: Some("general".into()),
+                            target_revision: None,
+                            title: "Drop draft test".into(),
+                            href: "#/settings/general".into(),
+                            changes: vec![],
+                            ops: vec![],
+                            origin: "me".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: created_by.into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+    let status_of = |id: &str| -> String {
+        hub.store
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let bob_core_1 = seed("settings", &bob_id);
+    let bob_core_2 = seed("settings", &bob_id);
+    let bob_mod_1 = seed("schedule", &bob_id);
+    let legacy_me = seed("settings", "me");
+
+    // 1. Non-drafter non-owner Carol is refused 403 on Bob's drafts (and localized in en too).
+    for id in [&bob_core_1, &bob_mod_1, &legacy_me] {
+        let (s, body) = hub
+            .call_as(
+                &carol_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{id}/drop"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("只有起草人本人或工作空间主人可以放弃这份草稿")),
+            "carol must return 403 dropping {id}: {body}"
+        );
+        assert_eq!(status_of(id), "draft");
+    }
+
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/config/{bob_core_1}/drop"))
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{carol_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), 1024 * 1024).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the person who drafted this change or this workspace's owner can drop it")
+        ),
+        "expected en 403 error: {en_body}"
+    );
+
+    // 2. Drafter Bob cannot drop unattributed legacy `"me"` draft, but CAN drop his own drafts.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/config/{legacy_me}/drop"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 403, "member cannot drop unattributed legacy draft: {body}");
+
+    for id in [&bob_core_1, &bob_mod_1] {
+        let (s, ok_out) = hub
+            .call_as(
+                &bob_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{id}/drop"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "drafter bob drop {id}: {ok_out}");
+        assert_eq!(status_of(id), "dropped");
+    }
+
+    // 3. Workspace owner (users.role = member) can drop Bob's draft and unattributed legacy draft.
+    for id in [&bob_core_2, &legacy_me] {
+        let (s, ok_out) = hub
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "POST",
+                &format!("/api/config/{id}/drop"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "ws owner drop {id}: {ok_out}");
+        assert_eq!(status_of(id), "dropped");
+    }
+}

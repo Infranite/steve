@@ -1255,8 +1255,19 @@ fn core_options() -> [&'static str; 7] {
 
 impl Core {
     /// Draft a change of `target` from a request in plain words (`kind: global` lets the model pick the target).
-    pub async fn draft(&self, ws: &str, target: Target, request: &str) -> Result<Proposal> {
-        crate::stats::tagged("draft", ws, self.draft_untagged(ws, target, request)).await
+    pub async fn draft(
+        &self,
+        ws: &str,
+        actor: &str,
+        target: Target,
+        request: &str,
+    ) -> Result<Proposal> {
+        crate::stats::tagged(
+            "draft",
+            ws,
+            self.draft_untagged(ws, actor, target, request),
+        )
+        .await
     }
 
     /// The settings of category `cat` as draft fields, and their schema entries (for value labels).
@@ -1421,6 +1432,7 @@ impl Core {
     pub async fn draft_bot_text(
         &self,
         ws: &str,
+        actor: &str,
         id: &str,
         field: &str,
         base: Option<&str>,
@@ -1477,6 +1489,7 @@ impl Core {
             };
             self.store_core_draft(
                 ws,
+                actor,
                 &target,
                 steve_i18n::t!("core.draft.title.bot", bot = b.display()),
                 format!("#/bots/{}", b.id),
@@ -1488,7 +1501,13 @@ impl Core {
         .await
     }
 
-    async fn draft_untagged(&self, ws: &str, target: Target, request: &str) -> Result<Proposal> {
+    async fn draft_untagged(
+        &self,
+        ws: &str,
+        actor: &str,
+        target: Target,
+        request: &str,
+    ) -> Result<Proposal> {
         let target = if target.kind == "global" {
             self.pick_targets(ws, request, None)
                 .await?
@@ -1704,7 +1723,7 @@ impl Core {
             }
             _ => {}
         }
-        self.store_core_draft(ws, &target, title, href, changes, patch, request)
+        self.store_core_draft(ws, actor, &target, title, href, changes, patch, request)
     }
 
     /// The tags draft: new tags, and existing ones renamed, moved to another category, described anew or
@@ -1988,7 +2007,7 @@ impl Core {
         let mut first_err = None;
         for t in &picked.targets {
             let r = if CORE_KINDS.contains(&t.kind.as_str()) {
-                self.core_drafted(ws, t, request, picked.ask).await
+                self.core_drafted(ws, t, request, who, picked.ask).await
             } else {
                 self.module_drafted(ws, t, request, who, picked.ask).await
             };
@@ -2011,6 +2030,7 @@ impl Core {
         ws: &str,
         t: &Target,
         request: &str,
+        who: Option<&str>,
         ask: bool,
     ) -> Result<Drafted> {
         if ask {
@@ -2022,9 +2042,18 @@ impl Core {
                 current,
             });
         }
-        let p = self.draft(ws, t.clone(), request).await?;
+        let p = self.draft(ws, who.unwrap_or(""), t.clone(), request).await?;
         if p.changes.is_empty() {
-            let _ = self.drop_draft(&p.id, ws);
+            if who.is_none_or(|actor| self.drop_draft(&p.id, actor, ws).is_err()) {
+                let _ = self.changes_modules().store.write(|tx| {
+                    if let Some(cs) = steve_store::base::changesets::ChangeSets(tx).get(&p.id)? {
+                        let _ = steve_store::base::changesets::ChangeSets(tx)
+                            .close_draft(&cs, "dropped")?;
+                    }
+                    Ok::<_, steve_store::StoreError>(())
+                });
+                self.mark_proposal(ws, &p.id, Some("dropped"));
+            }
             let (title, href, current) = self.describe(ws, t)?;
             return Ok(Drafted {
                 title,
@@ -2186,6 +2215,7 @@ impl Core {
     fn store_core_draft(
         &self,
         ws: &str,
+        actor: &str,
         target: &Target,
         title: String,
         href: String,
@@ -2196,7 +2226,7 @@ impl Core {
         let m = self.changes_modules();
         let caller = steve_modules::Caller {
             ws: ws.into(),
-            me: "me".into(),
+            me: actor.into(),
         };
         let tid = target.id.clone().unwrap_or_default();
         let ops = if changes.is_empty() {
@@ -2261,11 +2291,11 @@ impl Core {
     }
 
     /// Throws a stored draft of this workspace away; its conversation card says so.
-    pub fn drop_draft(&self, id: &str, ws: &str) -> Result<Value> {
+    pub fn drop_draft(&self, id: &str, actor: &str, ws: &str) -> Result<Value> {
         let m = self.changes_modules();
         let caller = steve_modules::Caller {
             ws: ws.into(),
-            me: "me".into(),
+            me: actor.into(),
         };
         let r =
             steve_modules::changes::drop_draft(m, &caller, id).map_err(|e| msg(e.to_string()))?;

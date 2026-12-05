@@ -1517,7 +1517,7 @@ pub async fn config_draft(
         );
     }
     ok(Value::Object(
-        st.domain.config_draft(&c.ws, &target, &text).await?,
+        st.domain.config_draft(&c.ws, &c.me, &target, &text).await?,
     ))
 }
 

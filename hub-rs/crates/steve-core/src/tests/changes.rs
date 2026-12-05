@@ -39,7 +39,7 @@ async fn bot_card_apply_rechecks_current_catalogue_and_keeps_rejected_draft_retr
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"},{"key":"role","value":"changed"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "换模型和职责")
+        .draft(WS, "usr_dev", target("bot", Some("dev")), "换模型和职责")
         .await
         .unwrap();
     let before = serde_json::to_value(k.db().bot("dev").unwrap()).unwrap();
@@ -73,7 +73,7 @@ async fn new_bot_card_cannot_create_an_unsupported_model() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"not-offered"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("new:Selection")), "创建 Bot")
+        .draft(WS, "usr_dev", target("bot", Some("new:Selection")), "创建 Bot")
         .await
         .unwrap();
     let before = k.db().bots(WS).unwrap().len();
@@ -88,7 +88,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"reasoning_effort","value":"high"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "提高强度")
+        .draft(WS, "usr_dev", target("bot", Some("dev")), "提高强度")
         .await
         .unwrap();
     // Canonical effort stays valid even when a harness only offers a subset (adapter maps it).
@@ -108,7 +108,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"a note"}]}"#.into()));
     let note = k
         .core
-        .draft(WS, target("bot", Some("dev")), "改备注")
+        .draft(WS, "usr_dev", target("bot", Some("dev")), "改备注")
         .await
         .unwrap();
     k.core.apply(&note.id, "me", WS).unwrap();
@@ -129,10 +129,16 @@ async fn a_bot_draft_encodes_labels_and_undo_restores() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "以后自动验收，积极一点")
+        .draft(
+            WS,
+            "usr_dev",
+            target("bot", Some("dev")),
+            "以后自动验收，积极一点",
+        )
         .await
         .unwrap();
     assert_eq!(p.title, "Steve 开发 Bot 的设置");
+    assert_eq!(p.created_by.as_deref(), Some("usr_dev"));
     assert_eq!(p.href, "#/bots/dev");
     assert_eq!(
         p.patch,
@@ -178,7 +184,7 @@ async fn a_bot_text_draft_starts_from_the_editor_and_carries_the_whole_text() {
     });
     let p = k
         .core
-        .draft_bot_text(WS, "dev", "prompt", Some("你是开发助手"), "回答先给结论")
+        .draft_bot_text(WS, "usr_dev", "dev", "prompt", Some("你是开发助手"), "回答先给结论")
         .await
         .unwrap();
     assert_eq!(p.href, "#/bots/dev");
@@ -195,19 +201,19 @@ async fn a_bot_text_draft_starts_from_the_editor_and_carries_the_whole_text() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"rules","value":"先跑测试"}]}"#.into()));
     let same = k
         .core
-        .draft_bot_text(WS, "dev", "rules", Some("先跑测试"), "测试先跑")
+        .draft_bot_text(WS, "usr_dev", "dev", "rules", Some("先跑测试"), "测试先跑")
         .await
         .unwrap();
     assert!(same.changes.is_empty() && same.patch.as_ref().is_none_or(serde_json::Map::is_empty));
     assert!(
         k.core
-            .draft_bot_text(WS, "dev", "name", None, "x")
+            .draft_bot_text(WS, "usr_dev", "dev", "name", None, "x")
             .await
             .is_err()
     );
     assert!(
         k.core
-            .draft_bot_text("other", "dev", "rules", None, "x")
+            .draft_bot_text("other", "usr_dev", "dev", "rules", None, "x")
             .await
             .is_err()
     );
@@ -223,7 +229,7 @@ async fn a_new_bot_is_drafted_made_and_undone() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("new:验收")), "加一个验收 Bot")
+        .draft(WS, "usr_dev", target("bot", Some("new:验收")), "加一个验收 Bot")
         .await
         .unwrap();
     assert_eq!(
@@ -271,13 +277,13 @@ async fn a_new_bot_needs_a_name_nobody_has() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"写代码"}]}"#.into()));
     let e = k
         .core
-        .draft(WS, target("bot", Some("new:Steve 开发")), "再加一个开发")
+        .draft(WS, "usr_dev", target("bot", Some("new:Steve 开发")), "再加一个开发")
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "已经有叫「Steve 开发」的 Bot，改它就行");
     let e = k
         .core
-        .draft(WS, target("bot", Some("new")), "加一个 Bot")
+        .draft(WS, "usr_dev", target("bot", Some("new")), "加一个 Bot")
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "新 Bot 要有个名字");
@@ -289,13 +295,13 @@ async fn a_draft_of_another_workspace_cannot_be_applied() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"persona","value":"热情"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("steve")), "热情点")
+        .draft(WS, "usr_dev", target("bot", Some("steve")), "热情点")
         .await
         .unwrap();
     assert!(k.core.apply(&p.id, "me", "other").is_err());
     assert!(
         k.core
-            .draft(WS, target("bot", Some("ghost")), "x")
+            .draft(WS, "usr_dev", target("bot", Some("ghost")), "x")
             .await
             .is_err()
     );
@@ -313,6 +319,7 @@ async fn a_project_draft() {
         .core
         .draft(
             WS,
+            "usr_dev",
             target("project", Some(&pr.id)),
             "默认交给开发，开 worktree",
         )
@@ -350,7 +357,7 @@ async fn a_settings_draft_with_the_item_prefix() {
     });
     let p = k
         .core
-        .draft(WS, target("settings", Some("items")), "x")
+        .draft(WS, "usr_dev", target("settings", Some("items")), "x")
         .await
         .unwrap();
     assert_eq!(
@@ -381,7 +388,7 @@ async fn tags_are_created_and_described_then_undone() {
     k.gw.set(|_, _| Ok(r#"{"create":[{"name":"健康","cat":"domain","description":"身体"},{"name":"坏","cat":"不存在","description":"x"},{"name":"财务","cat":"domain","description":"重复"}],"edit":[{"name":"财务","description":"钱和账"},{"name":"没有","description":"x"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("tags", None), "加个健康标签")
+        .draft(WS, "usr_dev", target("tags", None), "加个健康标签")
         .await
         .unwrap();
     assert_eq!(
@@ -409,7 +416,7 @@ async fn global_requests_pick_a_target_and_fall_back_to_general() {
     });
     let p = k
         .core
-        .draft(WS, target("global", None), "随便")
+        .draft(WS, "usr_dev", target("global", None), "随便")
         .await
         .unwrap();
     assert_eq!(p.title, "设置 · 通用");
@@ -486,6 +493,7 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
         .core
         .draft(
             WS,
+            "usr_dev",
             target("models", None),
             "分流用 sonnet，不行再 haiku；对话用 Codex；研究想深一点；Codex 默认 gpt-6-sol",
         )
@@ -569,6 +577,7 @@ async fn tags_are_renamed_moved_and_removed_only_when_unused_then_undone() {
         .core
         .draft(
             WS,
+            "usr_dev",
             target("tags", None),
             "UI 改名前端放到主题里，删掉旧的和在用的",
         )
@@ -617,7 +626,7 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     });
     let b = k
         .core
-        .draft(WS, target("bot", Some("dev")), "停用开发 Bot")
+        .draft(WS, "usr_dev", target("bot", Some("dev")), "停用开发 Bot")
         .await
         .unwrap();
     assert_eq!(
@@ -628,7 +637,7 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     assert!(!k.db().bot("dev").unwrap().unwrap().enabled);
     let p = k
         .core
-        .draft(WS, target("project", Some(&pr.id)), "归档 Web")
+        .draft(WS, "usr_dev", target("project", Some(&pr.id)), "归档 Web")
         .await
         .unwrap();
     assert_eq!(
@@ -685,7 +694,12 @@ async fn an_undo_keeps_a_field_changed_since() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "以后自动验收，积极一点")
+        .draft(
+            WS,
+            "usr_dev",
+            target("bot", Some("dev")),
+            "以后自动验收，积极一点",
+        )
         .await
         .unwrap();
     k.core.apply(&p.id, "me", WS).unwrap();
@@ -704,7 +718,7 @@ async fn an_undo_keeps_a_field_changed_since() {
     });
     let p = k
         .core
-        .draft(WS, target("settings", Some("items")), "x")
+        .draft(WS, "usr_dev", target("settings", Some("items")), "x")
         .await
         .unwrap();
     k.core.apply(&p.id, "me", WS).unwrap();
@@ -724,7 +738,7 @@ async fn bot_card_apply_uses_the_target_node_instead_of_a_different_nodes_offer(
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "换模型")
+        .draft(WS, "usr_dev", target("bot", Some("dev")), "换模型")
         .await
         .unwrap();
     let mut target = crate::harnesses::Harness::declared("claude-code", None);
@@ -762,7 +776,7 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"accept_mode","value":"自动验收"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "自动验收")
+        .draft(WS, "usr_dev", target("bot", Some("dev")), "自动验收")
         .await
         .unwrap();
     // Restart before apply: draft is persisted in SQLite `changesets`.
