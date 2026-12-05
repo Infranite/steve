@@ -432,6 +432,7 @@ export default {
     catalogIntro: "Models not in the price table are matched by provider and model ID against Models.dev's public prices (open data, MIT license). Price changes take effect the day after a sync; days already counted stay the same.",
     syncStatus: "Sync status",
     syncNow: "Sync now",
+    syncOwnerOnly: "Only the instance admin can sync manually.",
     syncErrorKeep: "Sync failed: {{error}}. Still using the last synced prices.",
     syncErrorTable: "Sync failed: {{error}}. Using only the price table for now.",
     syncErrorKeepAt: "Sync failed at {{time}}: {{error}}. Still using the last synced prices.",

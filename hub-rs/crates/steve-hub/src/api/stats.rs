@@ -66,6 +66,8 @@ struct Inner {
     harnesses: Option<steve_core::harnesses::HarnessSource>,
     /// key → (stats generation, computed at, answer)
     cache: steve_runtime::cache::Cached<StatsKey, Value>,
+    /// Serializes manual `POST /stats/prices/sync` calls per `StatsApi` instance.
+    price_sync_running: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl StatsApi {
@@ -77,6 +79,7 @@ impl StatsApi {
             price_url,
             harnesses: None,
             cache,
+            price_sync_running: Arc::new(tokio::sync::Mutex::new(())),
         }))
     }
 
@@ -87,6 +90,7 @@ impl StatsApi {
             price_url: self.0.price_url.clone(),
             harnesses: Some(harnesses),
             cache: self.0.cache.clone(),
+            price_sync_running: self.0.price_sync_running.clone(),
         }))
     }
 
@@ -797,17 +801,28 @@ async fn prices_put(
     ok(json!({ "ok": true, "prices": shown }))
 }
 
-/// `POST /stats/prices/sync`: syncs the Models.dev prices now and answers with the outcome (`409` while
-/// a sync is running). A failure keeps the prices of the last sync.
-async fn prices_sync(State(api): State<StatsApi>) -> ApiResult {
-    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// `POST /stats/prices/sync`: instance admin only; syncs the Models.dev prices now and answers with
+/// the outcome (`409` while a sync is running). A failure keeps the prices of the last sync.
+async fn prices_sync(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -> ApiResult {
+    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+        ::metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "stats_prices",
+            "reason" => "instance_owner_required"
+        )
+        .increment(1);
+        return Ok(json_response(
+            403,
+            &json!({ "error": steve_i18n::t!("hub.prices.sync_owner_only") }),
+        ));
+    }
     let Some(url) = api.0.price_url.clone() else {
         return Ok(json_response(
             409,
             &json!({ "error": steve_i18n::t!("hub.prices.sync_off") }),
         ));
     };
-    let Ok(_running) = RUNNING.try_lock() else {
+    let Ok(_running) = api.0.price_sync_running.try_lock() else {
         return Ok(json_response(
             409,
             &json!({ "error": steve_i18n::t!("hub.prices.syncing") }),

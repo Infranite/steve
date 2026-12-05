@@ -377,6 +377,7 @@
   "hub.price_sync.too_large": "Models.dev response is too large",
   "hub.prices.sync_failed": "%{error}; keeping the prices from the last sync",
   "hub.prices.sync_off": "Price sync is off (STEVE_PRICE_CATALOG_URL=off)",
+  "hub.prices.sync_owner_only": "Only the instance admin can sync the price catalog",
   "hub.prices.syncing": "Syncing, one moment",
   "hub.project.already_project": "This directory is already a project",
   "hub.project.binding_archived": "Archived projects cannot change Node bindings; restore the project first.",

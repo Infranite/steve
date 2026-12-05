@@ -91,6 +91,27 @@ try {
     assert.ok(await page.locator("[data-price-save]").isEnabled())
     await page.close()
   }
+
+  /* Non-admin sees read-only owner-only note instead of interactive sync button. */
+  {
+    let synced = 0
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" })
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const u = new URL(route.request().url())
+      if (u.pathname === "/api/stats/prices") return route.fulfill({ contentType: "application/json", body: JSON.stringify(prices(false)) })
+      if (u.pathname === "/api/stats/prices/sync") { synced++; return route.fulfill({ status: 403, contentType: "application/json", body: "{}" }) }
+      return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
+    })
+    await page.goto(base + "/test/fixtures/stats-prices.html?owner=0")
+    await page.locator("[data-stats-settings]").waitFor()
+    const note = page.locator("[data-catalog-sync-owner-only]")
+    await note.waitFor()
+    assert.match(await note.innerText(), /仅实例管理员可手动同步/)
+    assert.equal(await page.locator("[data-catalog-sync]").count(), 0)
+    assert.equal(synced, 0)
+    await page.close()
+  }
   assert.deepEqual(errors, [])
   console.log("stats prices browser: ok")
 } finally {

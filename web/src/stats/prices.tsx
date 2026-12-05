@@ -8,7 +8,7 @@ import { TextField } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { stats, type Price, type Prices, type Quote } from "@/api/stats"
 import { TimezoneFollowInline } from "@/timezone"
-import { st, toast } from "@/store"
+import { st, toast, useShellStore } from "@/store"
 import { Group, Notice, Row, SectionLabel } from "@/ui"
 import { t, useT } from "@/i18n"
 import { num } from "@/i18n/format"
@@ -38,6 +38,7 @@ export function sourceText(q: Quote | null | undefined): string {
 /** Models.dev 自动同步：上次同步、失败原因（继续用上次的价格）、立即同步 */
 function CatalogSync({ v, reload }: { v: Prices; reload: () => void }) {
   const t = useT()
+  useShellStore()
   const [busy, setBusy] = useState(false)
   const c = v.catalog
   if (!c) return null
@@ -57,7 +58,9 @@ function CatalogSync({ v, reload }: { v: Prices; reload: () => void }) {
       <p className="mb-2 type-callout text-muted-foreground">{t("stats:prices.catalogIntro")}</p>
       <Group>
         <Row title={t("stats:prices.syncStatus")} sub={<span data-catalog-status>{status}</span>}>
-          {c.enabled && <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync()} data-catalog-sync>{busy ? <Spinner /> : <RefreshCwIcon />}{t("stats:prices.syncNow")}</Button>}
+          {c.enabled && (st.owner
+            ? <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync()} data-catalog-sync>{busy ? <Spinner /> : <RefreshCwIcon />}{t("stats:prices.syncNow")}</Button>
+            : <span className="type-footnote text-muted-foreground" data-catalog-sync-owner-only>{t("stats:prices.syncOwnerOnly")}</span>)}
         </Row>
       </Group>
       {c.enabled && c.error && (

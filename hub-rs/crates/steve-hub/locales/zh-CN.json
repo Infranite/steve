@@ -377,6 +377,7 @@
   "hub.price_sync.too_large": "Models.dev 返回的内容过大",
   "hub.prices.sync_failed": "%{error}；继续使用上次同步的价格",
   "hub.prices.sync_off": "价格同步已关闭（STEVE_PRICE_CATALOG_URL=off）",
+  "hub.prices.sync_owner_only": "仅实例管理员可以手动同步价格表",
   "hub.prices.syncing": "正在同步，稍等",
   "hub.project.already_project": "这个目录已经是一个项目",
   "hub.project.binding_archived": "已归档项目不能修改 Node 绑定，请先恢复项目。",

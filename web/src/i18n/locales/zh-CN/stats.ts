@@ -413,6 +413,7 @@ export default {
     catalogIntro: "价格表里没有的模型，按供应商和模型编号匹配 Models.dev 的公开价格（开源数据，MIT 许可）。价格有变动时从同步后的第二天起生效，已经统计的日子不变。",
     syncStatus: "同步状态",
     syncNow: "立即同步",
+    syncOwnerOnly: "仅实例管理员可手动同步。",
     syncErrorKeep: "同步失败：{{error}}。继续使用上次同步的价格。",
     syncErrorTable: "同步失败：{{error}}。暂时只用价格表的价格。",
     syncErrorKeepAt: "{{time}} 同步失败：{{error}}。继续使用上次同步的价格。",
