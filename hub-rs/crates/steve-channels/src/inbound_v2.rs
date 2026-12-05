@@ -2997,6 +2997,7 @@ async fn handle_space_updated(
         if matches!(ev.change, SpaceChangeKind::Unarchived) {
             registration::set_state(w, &space.id, registration::State::Active, now)?;
         }
+        let mut renamed_avatar_changed = false;
         if let Some(meta) = ev.metadata.as_ref() {
             match ev.change {
                 SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged => {
@@ -3005,7 +3006,19 @@ async fn handle_space_updated(
                     if !meta.name.trim().is_empty() {
                         registration::rename_only(w, &space.id, meta.name.trim(), now)?;
                     }
+                    let prev_avatar = if ev.change == SpaceChangeKind::Renamed {
+                        space_v2::get_meta(w, &space.id)?.and_then(|p| p.avatar_asset_id)
+                    } else {
+                        None
+                    };
                     update_presentation_only(w, ws, &space.id, meta, now)?;
+                    if ev.change == SpaceChangeKind::Renamed
+                        && let Some(incoming_avatar) =
+                            crate::avatars::sanitize_avatar_asset_id(meta.avatar_asset_id.as_ref())
+                        && prev_avatar.as_deref() != Some(incoming_avatar.as_str())
+                    {
+                        renamed_avatar_changed = true;
+                    }
                     // Fail-closed escalation if the update reports external members.
                     if meta.external_boundary == ExternalBoundary::HasExternal {
                         crate::avatars::sync_space_v2_metadata(
@@ -3059,13 +3072,15 @@ async fn handle_space_updated(
         // Invalidate caches *inside* the SQLite write transaction (lock order:
         // `store.write -> cache state`) so no in-flight background task can observe stale valid
         // state after this commit.
-        if matches!(
-            ev.change,
-            SpaceChangeKind::AvatarChanged
-                | SpaceChangeKind::Joined
-                | SpaceChangeKind::MetadataChanged
-                | SpaceChangeKind::Unarchived
-        ) {
+        if renamed_avatar_changed
+            || matches!(
+                ev.change,
+                SpaceChangeKind::AvatarChanged
+                    | SpaceChangeKind::Joined
+                    | SpaceChangeKind::MetadataChanged
+                    | SpaceChangeKind::Unarchived
+            )
+        {
             invalidate_space_avatar_backfills(w, ch, &space.id, conn, ext)?;
         }
         if matches!(

@@ -6370,3 +6370,259 @@ async fn r3_n2_aborted_v2_session_drop_guard_invalidates_member_sync() {
         AudienceScope::SpaceOnly
     );
 }
+
+/// S1 regression: (a) a peer connection's `SpaceUpdated(Joined, metadata: None)` on a shared group
+/// must clear every active connection's absent-avatar cooldown so other connections do not wait
+/// 6 hours before backfilling; (b) `SpaceUpdated(Renamed)` only invalidates absent-avatar cooldowns
+/// when it actually introduces a new sanitized `avatar_asset_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_shared_space_joined_without_metadata_clears_peer_avatar_cooldown() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+
+    let (_own_fake, own_driver) = setup_member_sync_group_driver();
+    let (conn_own, own_bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, own_driver.clone())
+        .await;
+    let (_bot_fake, bot_driver) = setup_member_sync_bot_group_driver();
+    let (conn_bot, bot_bound) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, bot_driver.clone())
+        .await;
+
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // Sub-case A: `Joined` without `metadata` on `conn_bot` must clear `conn_own`'s 6 h absent
+    // avatar cooldown in the same `space_joined` SQLite write transaction.
+    let oc_s1_joined = "oc_s1_joined_shared_000000001";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_own,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_s1_joined,
+                    name: "共群加入清冷却",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: None,
+                    muted: false,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+            Ok(())
+        })
+        .unwrap();
+    own_driver.set_space(
+        mk_test_group_meta(oc_s1_joined, "共群加入清冷却", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_joined, "共群加入清冷却", None),
+        page(two_members.clone(), true),
+    );
+
+    assert_eq!(
+        inbound_v2::run_member_sync_v2_uncancelled_for_test(
+            &h.channels,
+            WS,
+            &conn_own,
+            &own_bound,
+            oc_s1_joined,
+            false,
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Complete)
+    );
+    assert!(
+        inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_joined),
+        "conn_own must start in 6 h absent-avatar cooldown"
+    );
+
+    // Update ONLY `own_driver` so `bot_driver`'s follow-up sync inside `SpaceChangeKind::Joined`
+    // continues to observe no avatar.
+    own_driver.set_space(
+        mk_test_group_meta(oc_s1_joined, "共群加入清冷却", Some("ast_s1_joined_new")),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_bot_joined_no_meta"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 10),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 10),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_joined),
+                change: SpaceChangeKind::Joined,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_joined),
+        "bot-received Joined(metadata: None) must clear conn_own absent-avatar cooldown"
+    );
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_s1_own_msg",
+            oc_s1_joined,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "backfill after peer joined",
+            false,
+            now + 20,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually(
+        "s1 backfills shared avatar on conn_own after peer Joined",
+        || async {
+            h.v2_meta(&conn_own, oc_s1_joined)
+                .and_then(|m| m.avatar_asset_id)
+                .as_deref()
+                == Some("ast_s1_joined_new")
+        },
+    )
+    .await;
+
+    // Sub-case B: `Renamed` without a new avatar preserves cooldown; `Renamed` carrying a new
+    // sanitized `avatar_asset_id` clears peer cooldowns immediately.
+    let oc_s1_rename = "oc_s1_rename_shared_000000002";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_own,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_s1_rename,
+                    name: "共群改名校验",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: None,
+                    muted: false,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+            Ok(())
+        })
+        .unwrap();
+    own_driver.set_space(
+        mk_test_group_meta(oc_s1_rename, "共群改名校验", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_rename, "共群改名校验", None),
+        page(two_members, true),
+    );
+    assert_eq!(
+        inbound_v2::run_member_sync_v2_uncancelled_for_test(
+            &h.channels,
+            WS,
+            &conn_own,
+            &own_bound,
+            oc_s1_rename,
+            false,
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Complete)
+    );
+    assert!(inbound_v2::group_avatar_backfill_is_suppressed(
+        &h.channels,
+        &conn_own,
+        oc_s1_rename
+    ));
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_renamed_no_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 30),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 30),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_rename),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(oc_s1_rename, "改名无头像", None)),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_rename),
+        "pure Renamed without avatar must preserve conn_own cooldown"
+    );
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_renamed_with_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 40),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 40),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_rename),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(
+                    oc_s1_rename,
+                    "改名带新头像",
+                    Some("ast_s1_renamed_new"),
+                )),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_rename),
+        "bot-received Renamed with new avatar_asset_id must clear conn_own absent-avatar cooldown"
+    );
+    assert_eq!(
+        h.v2_meta(&conn_own, oc_s1_rename)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref(),
+        Some("ast_s1_renamed_new")
+    );
+}

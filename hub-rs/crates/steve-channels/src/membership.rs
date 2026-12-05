@@ -716,6 +716,13 @@ impl Channels {
                             ..SpaceChange::of(&updated)
                         };
                     }
+                    crate::inbound_v2::invalidate_space_avatar_backfills(
+                        w,
+                        ch,
+                        &change.space_id,
+                        &cx.conn,
+                        &cx.ext,
+                    )?;
                     crate::inbound_v2::invalidate_space_member_syncs(
                         w,
                         ch,
