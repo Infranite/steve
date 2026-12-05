@@ -913,34 +913,57 @@ impl Tx<'_> {
                     "reason" => "instance_owner_required"
                 )
                 .increment(1);
-                return Err(CoreError::Handoff(HandoffError::MainBotDefaultOwnerOnly));
+                tracing::warn!(
+                    actor,
+                    workspace_id = %item.workspace_id,
+                    item_id = %item.id,
+                    bot_id = %next_bot.id,
+                    from_session_id = %prev.id,
+                    next_session_id = %next_session.id,
+                    "skipping main bot default update after handoff because caller is no longer instance admin"
+                );
+                self.db().audit(
+                    actor,
+                    "bot.handoff_default_skipped",
+                    &next_bot.id,
+                    &json!({
+                        "item": item.id,
+                        "from_session": prev.id,
+                        "session": next_session.id,
+                        "reason": "instance_owner_required",
+                        "attempted": patch,
+                    }),
+                    &item.workspace_id,
+                )?;
+                None
+            } else {
+                let previous = BotDefaultSnapshot {
+                    harness: next_bot.harness.clone(),
+                    model: next_bot.model.clone(),
+                    reasoning_effort: next_bot.reasoning_effort,
+                };
+                self.db().bot_patch(&next_bot.id, patch, actor)?;
+                self.db().audit(
+                    actor,
+                    "bot.handoff_default",
+                    &next_bot.id,
+                    &json!({
+                        "item": item.id,
+                        "session": next_session.id,
+                        "before": previous,
+                        "after": {
+                            "harness": choice.harness,
+                            "model": choice.model,
+                            "reasoning_effort": effective_effort,
+                        },
+                    }),
+                    &item.workspace_id,
+                )?;
+                Some(BotDefaultUpdated {
+                    bot: next_bot.id.clone(),
+                    previous,
+                })
             }
-            let previous = BotDefaultSnapshot {
-                harness: next_bot.harness.clone(),
-                model: next_bot.model.clone(),
-                reasoning_effort: next_bot.reasoning_effort,
-            };
-            self.db().bot_patch(&next_bot.id, patch, actor)?;
-            self.db().audit(
-                actor,
-                "bot.handoff_default",
-                &next_bot.id,
-                &json!({
-                    "item": item.id,
-                    "session": next_session.id,
-                    "before": previous,
-                    "after": {
-                        "harness": choice.harness,
-                        "model": choice.model,
-                        "reasoning_effort": effective_effort,
-                    },
-                }),
-                &item.workspace_id,
-            )?;
-            Some(BotDefaultUpdated {
-                bot: next_bot.id.clone(),
-                previous,
-            })
         } else {
             None
         };
