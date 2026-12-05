@@ -70,6 +70,25 @@ test("sessionStorage target persists within TTL and resets on expiry or corrupt 
 
   storage.setItem("steve-chat-right-selection:ws_1", "{bad json")
   assert.equal(readStoredChatTarget(storage, "ws_1", now), null)
+
+  // SecurityError on getItem + removeItem must not throw out of readStoredChatTarget
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error("SecurityError")
+    },
+    setItem: () => {
+      throw new Error("SecurityError")
+    },
+    removeItem: () => {
+      throw new Error("SecurityError")
+    },
+  }
+  assert.equal(readStoredChatTarget(throwingStorage, "ws_1", now), null)
+
+  // Idle row also carries itemId/sessionId for right rail overview + git lookup
+  const idleTarget = targetFromTodoRow({ ...row, group: "idle" })
+  assert.equal(idleTarget.itemId, "ST-205")
+  assert.equal(idleTarget.sessionId, "sess_1")
 })
 
 test("reconcileSelectedChatTarget waits for ready/todosReady and drops stale targets afterward", () => {

@@ -922,6 +922,7 @@ export default {
       recentActions: "最近动作",
     },
     noProgress: "暂无进展步骤",
+    originYou: "你",
     noOrigin: "暂未记录起因消息",
     noOutputs: "暂时还没有产出",
     noActions: "暂时还没有工具动作",
@@ -943,6 +944,12 @@ export default {
     loadingItem: "正在载入详情…",
     missingItem: "该事项已不可用或已清理",
     sessionNote: "独立会话（未关联事项）",
+    sessionState: {
+      run: "进行中",
+      wait: "等待中",
+      idle: "空闲",
+      ended: "已结束",
+    },
     todoMeta: "我的待办",
     decideMeta: "待我决定",
     today: {

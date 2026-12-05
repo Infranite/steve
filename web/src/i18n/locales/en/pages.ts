@@ -953,6 +953,7 @@ export default {
       recentActions: "Recent actions",
     },
     noProgress: "No progress steps yet",
+    originYou: "You",
     noOrigin: "No origin recorded",
     noOutputs: "No outputs yet",
     noActions: "No recent actions yet",
@@ -976,6 +977,12 @@ export default {
     loadingItem: "Loading item details…",
     missingItem: "This item is no longer available",
     sessionNote: "Standalone session without a linked item",
+    sessionState: {
+      run: "Running",
+      wait: "Waiting",
+      idle: "Idle",
+      ended: "Ended",
+    },
     todoMeta: "Personal todo",
     decideMeta: "Decision",
     today: {

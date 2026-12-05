@@ -306,7 +306,15 @@ export function toggleRail() {
   bump()
 }
 export function openRail() {
-  if (wide()) { historyOpen = false; railOpen = true; localStorage.setItem(RAIL, "1") } else sheetOpen = true
+  if (wide()) {
+    historyOpen = false
+    railOpen = true
+    try {
+      localStorage.setItem(RAIL, "1")
+    } catch {
+      /* ignore storage errors */
+    }
+  } else sheetOpen = true
   bump()
 }
 export function setHistory(open: boolean) { historyOpen = open; if (open && !wide()) sheetOpen = false; bump() }

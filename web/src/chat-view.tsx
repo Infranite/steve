@@ -17,7 +17,7 @@ import {
   type ChatRightTab,
   type SelectedChatTarget,
 } from "@/thread/chat-right-model"
-import { ChatTodosPane, type ChatTodosSummary } from "@/thread/chat-todos"
+import { ChatTodosPane, safeSessionStorage, type ChatTodosSummary } from "@/thread/chat-todos"
 import type { ChatTodoRow } from "@/thread/chat-todos-model"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
@@ -290,7 +290,7 @@ export const ChatView = memo(function ChatView() {
   useReplyReading(scroller, ids)
   const posKey = st.workspace?.id ?? ""
   const wsId = st.workspace?.id ?? null
-  const storage = typeof window !== "undefined" ? window.sessionStorage : null
+  const storage = safeSessionStorage()
   const [selectedTarget, setSelectedTarget] = useState<SelectedChatTarget | null>(() =>
     readStoredChatTarget(storage, wsId, Date.now()),
   )
@@ -306,6 +306,18 @@ export const ChatView = memo(function ChatView() {
     setLoadedTargetWs(wsId)
     setSelectedTarget(readStoredChatTarget(storage, wsId, Date.now()))
   }, [loadedTargetWs, wsId, storage])
+
+  useEffect(() => {
+    if (!selectedTarget) return
+    const onVis = () => {
+      if (document.visibilityState !== "visible") return
+      if (!readStoredChatTarget(storage, wsId, Date.now())) {
+        setSelectedTarget(null)
+      }
+    }
+    document.addEventListener("visibilitychange", onVis)
+    return () => document.removeEventListener("visibilitychange", onVis)
+  }, [selectedTarget, storage, wsId])
 
   const clearSelectedTarget = useCallback(() => {
     setSelectedTarget(null)
@@ -594,7 +606,7 @@ export const ChatView = memo(function ChatView() {
   const lastMe = list.findLast((m) => m.k === "me")?.id, lastSteve = list.findLast((m) => m.k === "steve" && !m.notice)?.id
   const fresh = unread ? list.filter((m) => m.created && m.created > leftAt.current && m.k !== "thinking").length : 0
   return (
-    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane selectedKey={selectedTarget?.key ?? null} onSelectRow={handleSelectRow} onSummary={setTodoSummary} />{selectedTarget && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}<div className="relative flex min-w-0 flex-1 flex-col">
+    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane selectedKey={selectedTarget?.key ?? null} onSelectRow={handleSelectRow} onSummary={setTodoSummary} />{selectedTarget && loadedTargetWs === wsId && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}<div className="relative flex min-w-0 flex-1 flex-col">
       <header className="flex h-13 shrink-0 items-center gap-2 border-b border-border/70 px-3 sm:px-5" data-chat-header>
         <MineButton />
         <Hero />

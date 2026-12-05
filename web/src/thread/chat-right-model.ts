@@ -116,7 +116,11 @@ export function readStoredChatTarget(
       tab: t.tab === "changes" ? "changes" : "overview",
     }
   } catch {
-    storage.removeItem(key)
+    try {
+      storage.removeItem(key)
+    } catch {
+      /* ignore storage errors */
+    }
     return null
   }
 }

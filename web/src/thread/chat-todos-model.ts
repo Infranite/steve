@@ -585,6 +585,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         group: "idle",
         entityKind: "item",
         entityId: item.id,
+        itemId: item.id,
+        sessionId: item.ss?.[0] ?? null,
         title: item.t,
         note: step ? `${idleLabel} · ${step}` : idleLabel,
         ...proj,

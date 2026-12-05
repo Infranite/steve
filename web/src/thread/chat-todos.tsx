@@ -120,7 +120,7 @@ function useRowTimeFormatter() {
   }
 }
 
-function safeSessionStorage(): Storage | null {
+export function safeSessionStorage(): Storage | null {
   try {
     return typeof window !== "undefined" ? window.sessionStorage : null
   } catch {

@@ -1,6 +1,5 @@
 import {
   ArrowUpRightIcon,
-  CheckIcon,
   ChevronDownIcon,
   CircleCheckIcon,
   ExternalLinkIcon,
@@ -26,7 +25,7 @@ import {
 } from "react"
 import { cn } from "cn"
 import { calendarApi } from "@/api/calendar"
-import { dateForName, type Agenda } from "@/calendar/model"
+import { browserTz, dateForName, dayIn, hmIn, type Agenda } from "@/calendar/model"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -58,6 +57,7 @@ import {
   useStore,
   useUserTimezone,
   type Item,
+  type Sess,
 } from "@/store"
 import { useMinute, useTodos } from "@/todos/data"
 import type { Todo } from "@/todos/model"
@@ -163,6 +163,19 @@ function ciText(t: ReturnType<typeof useT>, pr: ItemPrSummary): string {
   if (pr.ciStatus === "running") return t("pages:chatRight.ciRunning")
   if (pr.ciStatus === "failed") return t("pages:chatRight.ciFailed")
   return pr.statusLabel || ""
+}
+
+function sessionStateLabel(t: ReturnType<typeof useT>, state: Sess["st"]): string {
+  switch (state) {
+    case "run":
+      return t("pages:chatRight.sessionState.run")
+    case "wait":
+      return t("pages:chatRight.sessionState.wait")
+    case "idle":
+      return t("pages:chatRight.sessionState.idle")
+    case "ended":
+      return t("pages:chatRight.sessionState.ended")
+  }
 }
 
 function CalendarRangeReader({
@@ -398,7 +411,7 @@ function RecentActionsSection({
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="type-footnote text-muted-foreground transition-colors hover:text-foreground"
+              className="rounded type-footnote text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-chat-right-actions-toggle
             >
               {expanded ? t("pages:chatRight.actionCollapse") : t("pages:chatRight.actionExpand")}
@@ -479,6 +492,8 @@ function ItemOverviewView({
   const transcripts = useTranscripts(sessionIds, loadIds)
   const gitQuery = useItemGit(item.id, `${item.updated}:${sessionKey}`, true)
   const git = gitQuery.data ?? null
+  const userTz = useUserTimezone()?.effective || browserTz()
+  const branch = git?.branch ?? item.branch ?? null
 
   const projectName = useShellSelector(
     () => (item.project ? st.projects.find((p) => p.id === item.project)?.name ?? null : null),
@@ -507,7 +522,7 @@ function ItemOverviewView({
     [item.outs, item.rel],
   )
 
-  const sessionFiles = useMemo(() => aggregateSessionFiles(sessionIds), [sessionIds])
+  const sessionFiles = useMemo(() => aggregateSessionFiles(sessionIds), [sessionIds, transcripts])
   const totalFiles = git?.status === "ready" ? git.total_files : sessionFiles.length
   const totalAdded =
     git?.status === "ready"
@@ -551,6 +566,20 @@ function ItemOverviewView({
     : ""
 
   const metaParts = [item.id, projectName, bot].filter(Boolean)
+  const originAuthor = origin?.author
+    ? origin.author === "me"
+      ? t("pages:chatRight.originYou")
+      : origin.author === "steve"
+        ? botName("steve") || "Steve"
+        : origin.author
+    : ""
+  const originTime =
+    origin?.created && origin.created > 0
+      ? dayIn(origin.created, userTz) === dayIn(Date.now(), userTz)
+        ? hmIn(origin.created, userTz)
+        : `${dayIn(origin.created, userTz).slice(5)} ${hmIn(origin.created, userTz)}`
+      : ""
+  const originMeta = [originAuthor, originTime].filter(Boolean).join(" · ")
 
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
@@ -605,7 +634,15 @@ function ItemOverviewView({
           <SectionLabel>{t("pages:chatRight.section.origin")}</SectionLabel>
           {origin ? (
             <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout break-words text-foreground/90">
-              {origin.text}
+              {originMeta && (
+                <div
+                  className="mb-1 type-footnote tabular-nums text-muted-foreground"
+                  data-chat-right-origin-meta
+                >
+                  {originMeta}
+                </div>
+              )}
+              <div>{origin.text}</div>
             </div>
           ) : (
             <Blank className="px-3 py-2.5 type-footnote">
@@ -617,19 +654,34 @@ function ItemOverviewView({
         {/* 3. 产出 */}
         <section className="min-w-0" data-chat-right-section="outputs">
           <SectionLabel>{t("pages:chatRight.section.outputs")}</SectionLabel>
-          {!pr && totalFiles === 0 && nonPrOutputs.length === 0 ? (
+          {!branch && !pr && totalFiles === 0 && nonPrOutputs.length === 0 ? (
             <Blank className="px-3 py-2.5 type-footnote">
               {t("pages:chatRight.noOutputs")}
             </Blank>
           ) : (
             <div className="flex flex-col gap-2">
+              {branch && (
+                <div
+                  className="flex min-w-0 items-center gap-2 rounded-xl border border-border/70 bg-card px-3 py-2 shadow-[var(--lift)]"
+                  data-chat-right-branch
+                >
+                  <GitBranchIcon
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                    strokeWidth={1.75}
+                    aria-hidden
+                  />
+                  <span className="min-w-0 flex-1 truncate font-mono type-footnote font-medium text-foreground">
+                    {branch}
+                  </span>
+                </div>
+              )}
               {pr && <PrPillCard pr={pr} />}
               {totalFiles > 0 && (
                 <button
                   type="button"
                   onClick={() => onSelectTab("changes")}
                   data-chat-right-open-changes
-                  className="flex w-full items-center gap-2 rounded-xl border border-border/70 bg-card px-3 py-2 text-left shadow-[var(--lift)] transition-colors hover:bg-accent/50"
+                  className="flex w-full items-center gap-2 rounded-xl border border-border/70 bg-card px-3 py-2 text-left shadow-[var(--lift)] transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <FileCodeIcon
                     className="size-3.5 shrink-0 text-muted-foreground"
@@ -659,7 +711,7 @@ function ItemOverviewView({
                       go(`#/items/${item.id}`)
                     }
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg bg-muted/50 px-3 py-1.5 text-left type-footnote transition-colors hover:bg-muted"
+                  className="flex w-full items-center gap-2 rounded-lg bg-muted/50 px-3 py-1.5 text-left type-footnote transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <FileTextIcon
                     className="size-3.5 shrink-0 text-muted-foreground"
@@ -784,7 +836,7 @@ function SessionOrTodoFallbackOverview({
             <div className="flex items-start justify-between gap-2">
               <h2 className="type-headline text-foreground">{session.title || session.id}</h2>
               <Badge tone={session.st === "run" ? "info" : "neutral"} size="sm">
-                {session.st}
+                {sessionStateLabel(t, session.st)}
               </Badge>
             </div>
             <div className="flex flex-wrap gap-1.5 type-footnote text-muted-foreground">
@@ -835,7 +887,7 @@ function HunkedDiffContent({ path, patch }: { path: string; patch: string }) {
           type="button"
           onClick={() => setExpanded(true)}
           data-chat-right-hunk-fold={path}
-          className="flex w-full items-center gap-2 border-t border-border/60 bg-muted/45 px-3 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
+          className="flex w-full items-center gap-2 border-t border-border/60 bg-muted/45 px-3 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         >
           <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
           <span className="tabular-nums">
@@ -860,7 +912,7 @@ function HunkedDiffContent({ path, patch }: { path: string; patch: string }) {
           <button
             type="button"
             onClick={() => setExpanded(false)}
-            className="flex w-full items-center gap-1.5 border-t border-border/60 bg-muted/35 px-3 py-1 type-footnote text-muted-foreground hover:text-foreground"
+            className="flex w-full items-center gap-1.5 border-t border-border/60 bg-muted/35 px-3 py-1 type-footnote text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
           >
             {t("pages:chatRight.collapseHunks")}
           </button>
@@ -981,8 +1033,15 @@ function ItemChangesView({
     !!item,
   )
   const git = gitQuery.data ?? null
+  const latestSession = sessionIds.at(-1)
+  const needsTranscriptFallback = !item || (git !== null && git.status !== "ready")
+  const loadIds = useMemo(
+    () => (needsTranscriptFallback && latestSession ? [latestSession] : []),
+    [needsTranscriptFallback, latestSession],
+  )
+  const transcripts = useTranscripts(sessionIds, loadIds)
 
-  const sessionFiles = useMemo(() => aggregateSessionFiles(sessionIds), [sessionIds])
+  const sessionFiles = useMemo(() => aggregateSessionFiles(sessionIds), [sessionIds, transcripts])
   const files: Array<ItemGitDiffFile | SessionFileSummary> =
     git?.status === "ready" ? git.files : sessionFiles
 
@@ -1055,7 +1114,7 @@ function ItemChangesView({
                   type="button"
                   onClick={() => scrollToFile(f.path)}
                   data-chat-right-file-jump={f.path}
-                  className="flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-1 text-left transition-colors hover:bg-accent"
+                  className="flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-1 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <span className="min-w-0 flex-1 truncate font-mono type-footnote text-foreground">
                     {f.path}
@@ -1107,11 +1166,12 @@ function TodayRightView({
   const currentLang = lang()
   const now = useMinute()
   const wsId = useShellSelector(() => st.workspace?.id ?? null)
-  const userTz = useUserTimezone()?.effective ?? ""
+  const userTz = useUserTimezone()?.effective || ""
 
   const [agenda, setAgenda] = useState<Agenda | null>(null)
   const [calError, setCalError] = useState<string | null>(null)
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
+  const nowTz = agenda?.range?.tz || userTz || browserTz()
 
   const preModel = useMemo(
     () =>
@@ -1120,9 +1180,9 @@ function TodayRightView({
         todos: wsTodos ?? [],
         doneRows,
         nowMs: now,
-        tz: agenda?.range?.tz || userTz || null,
+        tz: nowTz,
       }),
-    [agenda, wsTodos, doneRows, now, userTz],
+    [agenda, wsTodos, doneRows, now, nowTz],
   )
 
   const tomorrowWeekday = useMemo(() => {
@@ -1308,7 +1368,7 @@ function TodayRightView({
                       onClick={() => onSelectRow(m.row)}
                       data-chat-right-done-marker={m.key}
                       className={cn(
-                        "absolute z-10 flex -translate-y-1/2 items-center gap-1.5 rounded-full border border-success/35 bg-background/95 px-2.5 py-0.5 type-label text-foreground shadow-xs transition-colors hover:border-success hover:bg-accent",
+                        "absolute z-10 flex -translate-y-1/2 items-center gap-1.5 rounded-full border border-success/35 bg-background/95 px-2.5 py-0.5 type-label text-foreground shadow-xs transition-colors hover:border-success hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         hasEventNear
                           ? cn("right-0 max-w-[180px]", m.lane === 1 && "right-16")
                           : "left-0 max-w-full",
@@ -1331,26 +1391,28 @@ function TodayRightView({
                   )
                 })}
 
-                {/* Red Now indicator line */}
-                {preModel.showNowLine && (
-                  <div
-                    className="pointer-events-none absolute inset-x-0 z-20 flex items-center"
-                    style={{
-                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                    }}
-                    data-chat-right-now-line
-                  >
-                    <span
-                      className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
-                      aria-hidden
-                    />
-                    <div className="h-[1.5px] flex-1 bg-destructive" />
-                    <span className="ml-1 rounded bg-destructive px-1.5 py-px font-mono type-label tabular-nums text-destructive-foreground shadow-xs">
-                      {t("pages:chatRight.today.now")}
-                    </span>
-                  </div>
-                )}
               </div>
+
+              {/* Red Now indicator line across gutter & timeline */}
+              {preModel.showNowLine && (
+                <div
+                  className="pointer-events-none absolute inset-x-0 z-20 flex -translate-y-1/2 items-center"
+                  style={{
+                    top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
+                  }}
+                  aria-label={t("pages:chatRight.today.now")}
+                  data-chat-right-now-line
+                >
+                  <span className="w-11 shrink-0 bg-sidebar pr-2 text-right font-mono type-label font-medium tabular-nums text-destructive">
+                    {hmIn(now, nowTz)}
+                  </span>
+                  <span
+                    className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
+                    aria-hidden
+                  />
+                  <div className="h-[1.5px] flex-1 bg-destructive" />
+                </div>
+              )}
             </div>
 
             {preModel.timedEvents.length === 0 &&
@@ -1385,9 +1447,8 @@ function TodayRightView({
                     {entry.kind === "meeting" ? (
                       <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-hidden />
                     ) : (
-                      <CheckIcon
-                        className="size-3 shrink-0 text-tertiary"
-                        strokeWidth={2}
+                      <span
+                        className="size-3 shrink-0 rounded-full border border-tertiary/80"
                         aria-hidden
                       />
                     )}
