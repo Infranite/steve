@@ -35,8 +35,6 @@
   "hub.bot.copy_name": "%{name} copy",
   "hub.bot.draft_name": "New bot",
   "hub.bot.main_model_owner_only": "Only the instance admin can change the main Bot's model settings",
-  "hub.bot.workspace_remove_delete_owner_only": "Only this workspace's owner can delete a Bot's memories when removing it from the workspace",
-  "hub.bot.workspace_remove_owner_only": "Only this workspace's owner or the Bot's owner can remove this Bot from the workspace",
   "hub.calendar.demo.field_tz": "Time zone",
   "hub.calendar.demo.field_tz_hint": "Demo events are scheduled during working hours in this time zone",
   "hub.calendar.demo.name": "Demo calendar",

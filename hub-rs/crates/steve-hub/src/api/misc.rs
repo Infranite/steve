@@ -1342,23 +1342,21 @@ pub async fn settings_patch(
         }
     }
     st.write(move |r| {
-        if let Some(msg) = owner_only_msg {
-            let owner = r
-                .raw_store()
-                .read(|db| steve_core::models::is_workspace_owner(db, &c.ws, &c.me))
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            if !owner {
-                metrics::counter!(
-                    "steve_security_refusals_total",
-                    "boundary" => "workspace_settings",
-                    "reason" => "workspace_owner_required"
-                )
-                .increment(1);
-                return Err(ApiError::Json(403, msg));
+        r.raw_store().write::<_, ApiError>(|w| {
+            if let Some(msg) = owner_only_msg {
+                if !steve_core::models::is_workspace_owner(w, &c.ws, &c.me)? {
+                    metrics::counter!(
+                        "steve_security_refusals_total",
+                        "boundary" => "workspace_settings",
+                        "reason" => "workspace_owner_required"
+                    )
+                    .increment(1);
+                    return Err(ApiError::Json(403, msg));
+                }
             }
-        }
-        r.settings_set(&c.ws, &values, &c.me)?;
-        ok_true()
+            r.settings_set(&c.ws, &values, &c.me)?;
+            ok_true()
+        })
     })
     .await
 }
@@ -1400,8 +1398,19 @@ pub async fn models_patch(
     let v = body(&b)?;
     let harnesses = st.domain.harnesses(false).await?;
     let values = steve_core::models::validate(&v, &harnesses).map_err(ApiError::bad_request)?;
-    require_models_workspace_owner(&st, &c).await?;
-    st.domain.models_write(&c.ws, &values, &c.me).await?;
+    if !st
+        .domain
+        .models_write_if_owner(&c.ws, &values, &c.me)
+        .await?
+    {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "models_settings",
+            "reason" => "workspace_owner_required"
+        )
+        .increment(1);
+        return Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")));
+    }
     ok(st.domain.models_view(&c.ws).await?)
 }
 

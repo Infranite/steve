@@ -95,24 +95,6 @@ fn is_bot_owner(owner: Option<&str>, caller: &Ctx) -> bool {
     }
 }
 
-fn is_workspace_owner_live(r: &StoreBackend, ws: &str, actor: &str) -> Result<bool, ApiError> {
-    let role = r
-        .raw_store()
-        .read(|db| steve_store::Members::new(db).role(ws, actor))
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(role.as_deref() == Some("owner"))
-}
-
-fn is_bot_owner_live(r: &StoreBackend, owner: Option<&str>, actor: &str) -> Result<bool, ApiError> {
-    match owner.filter(|s| !s.is_empty()) {
-        Some(owner) => Ok(owner == actor),
-        None => r
-            .raw_store()
-            .read(|db| steve_core::models::is_instance_admin(db, actor))
-            .map_err(|e| ApiError::internal(e.to_string())),
-    }
-}
-
 fn check_default_project(r: &StoreBackend, ws: &str, project_id: &str) -> Result<(), ApiError> {
     let belongs = r
         .project_get(project_id)?
@@ -611,25 +593,6 @@ fn main_bot_model_admin_err() -> ApiError {
     ApiError::Json(403, steve_i18n::t!("hub.bot.main_model_owner_only"))
 }
 
-fn require_main_bot_model_admin(c: &Ctx) -> Result<(), ApiError> {
-    if c.user.get("role").and_then(Value::as_str) == Some("owner") {
-        Ok(())
-    } else {
-        Err(main_bot_model_admin_err())
-    }
-}
-
-fn require_main_bot_model_admin_live(r: &StoreBackend, c: &Ctx) -> Result<(), ApiError> {
-    let is_admin = r
-        .raw_store()
-        .read(|db| steve_core::models::is_instance_admin(db, &c.me))
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if is_admin {
-        return Ok(());
-    }
-    Err(main_bot_model_admin_err())
-}
-
 pub async fn patch_one(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -641,46 +604,56 @@ pub async fn patch_one(
     let raw_touches_model = raw
         .as_object()
         .is_some_and(steve_core::models::touches_main_bot_model);
-    if raw_touches_model && c.user.get("role").and_then(Value::as_str) != Some("owner") {
-        let check_id = id.clone();
-        let main = st
+    if raw_touches_model {
+        let (check_id, me) = (id.clone(), c.me.clone());
+        let refused = st
             .read(move |r| {
                 let Some(cur) = r.bot_get(&check_id)? else {
                     return Err(ApiError::not_found(Noun::Bot.missing()));
                 };
-                Ok(steve_core::models::is_main_bot_obj(&cur))
+                if !steve_core::models::is_main_bot_obj(&cur) {
+                    return Ok(false);
+                }
+                let is_admin = r
+                    .raw_store()
+                    .read(|db| steve_core::models::is_instance_admin(db, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(!is_admin)
             })
             .await?;
-        if main {
-            require_main_bot_model_admin(&c)?;
+        if refused {
+            return Err(main_bot_model_admin_err());
         }
     }
     let harnesses = st.domain.bot_harnesses(Some(&id)).await?;
     let allowed = known_harness_ids(&st.cfg, &harnesses);
     let mut p = bot_in(&raw, false, &allowed)?;
     st.write(move |r| {
-        own_bot(r, &id, &c.ws)?;
-        let Some(cur) = r.bot_get(&id)? else {
-            return Err(ApiError::not_found(Noun::Bot.missing()));
-        };
-        if steve_core::models::is_main_bot_obj(&cur)
-            && (raw_touches_model || steve_core::models::touches_main_bot_model(&p))
-        {
-            require_main_bot_model_admin_live(r, &c)?;
-        }
-        steve_core::models::reconcile_bot_perm_mode(Some(&cur), &mut p, &harnesses)
-            .map_err(|f| ApiError::Invalid(vec![f.into()]))?;
-        if let Some(Value::String(dp)) = p.get("default_project")
-            && !dp.is_empty()
-        {
-            check_default_project(r, &c.ws, dp)?;
-        }
-        let b = r.bot_patch_checked(&c.ws, &id, &p, &c.me, &harnesses)?;
-        let allowed_ws = user_workspace_ids(r, &c.me)?;
-        ok(Value::Object(selection_out(
-            bot_out(r, b, &c.ws, &allowed_ws)?,
-            &harnesses,
-        )))
+        r.raw_store().write::<_, ApiError>(|w| {
+            own_bot(r, &id, &c.ws)?;
+            let Some(cur) = r.bot_get(&id)? else {
+                return Err(ApiError::not_found(Noun::Bot.missing()));
+            };
+            if steve_core::models::is_main_bot_obj(&cur)
+                && (raw_touches_model || steve_core::models::touches_main_bot_model(&p))
+                && !steve_core::models::is_instance_admin(w, &c.me)?
+            {
+                return Err(main_bot_model_admin_err());
+            }
+            steve_core::models::reconcile_bot_perm_mode(Some(&cur), &mut p, &harnesses)
+                .map_err(|f| ApiError::Invalid(vec![f.into()]))?;
+            if let Some(Value::String(dp)) = p.get("default_project")
+                && !dp.is_empty()
+            {
+                check_default_project(r, &c.ws, dp)?;
+            }
+            let b = r.bot_patch_checked(&c.ws, &id, &p, &c.me, &harnesses)?;
+            let allowed_ws = user_workspace_ids(r, &c.me)?;
+            ok(Value::Object(selection_out(
+                bot_out(r, b, &c.ws, &allowed_ws)?,
+                &harnesses,
+            )))
+        })
     })
     .await
 }
@@ -847,88 +820,16 @@ pub async fn remove_from_workspace(
     b: Bytes,
 ) -> ApiResult {
     let req: DeleteBody = json_body(&b)?;
-    let memory = req.memory.unwrap_or_else(|| "export".into());
-    if !matches!(memory.as_str(), "delete" | "export" | "keep") {
-        return Err(ApiError::Invalid(vec!["memory".into()]));
-    }
-    let to = req.to;
-    let (i, t, ws, me, mode) = (
-        id.clone(),
-        to.clone(),
-        c.ws.clone(),
-        c.me.clone(),
-        memory.clone(),
-    );
-    let mem = st
-        .read(move |r| {
-            own_bot(r, &i, &ws)?;
-            let Some(bot) = r.bot_get(&i)? else {
-                return Err(ApiError::not_found(Noun::Bot.missing()));
-            };
-            let ws_owner = is_workspace_owner_live(r, &ws, &me)?;
-            if mode == "delete" {
-                if !ws_owner {
-                    record_workspace_bot_refusal("workspace_owner_required");
-                    return Err(ApiError::Json(
-                        403,
-                        steve_i18n::t!("hub.bot.workspace_remove_delete_owner_only"),
-                    ));
-                }
-            } else if !ws_owner
-                && !is_bot_owner_live(r, bot.get("owner").and_then(Value::as_str), &me)?
-            {
-                record_workspace_bot_refusal("workspace_or_bot_owner_required");
-                return Err(ApiError::Json(
-                    403,
-                    steve_i18n::t!("hub.bot.workspace_remove_owner_only"),
-                ));
-            }
-            if t == i || r.bot_get(&t)?.is_none() {
-                return Err(ApiError::not_found(Noun::Bot.missing()));
-            }
-            if !r.bot_in_workspace(&t, &ws)? {
-                record_workspace_bot_refusal("heir_outside_workspace");
-                return Err(ApiError::Contract(
-                    ConfigReason::bot_heir_outside_workspace(
-                        "handover bot must belong to the current workspace",
-                    ),
-                ));
-            }
-            Ok(r.memories_list(&i, &ws)?)
-        })
-        .await?;
+    let mode = match req.memory.as_deref().unwrap_or("export") {
+        "delete" => steve_core::WorkspaceBotMemoryMode::Delete,
+        "export" => steve_core::WorkspaceBotMemoryMode::Export,
+        "keep" => steve_core::WorkspaceBotMemoryMode::Keep,
+        _ => return Err(ApiError::Invalid(vec!["memory".into()])),
+    };
     let mut out = st
         .domain
-        .remove_bot_from_workspace(&c.ws, &id, &to, &c.me)
+        .remove_bot_from_workspace(&c.ws, &id, &req.to, &c.me, mode)
         .await?;
-    if memory == "delete" {
-        let (i, ws, me) = (id.clone(), c.ws.clone(), c.me.clone());
-        st.write(move |r| {
-            if !is_workspace_owner_live(r, &ws, &me)? {
-                record_workspace_bot_refusal("workspace_owner_required");
-                tracing::warn!(
-                    actor = %me,
-                    bot_id = %i,
-                    workspace_id = %ws,
-                    "skipping workspace bot memory deletion because caller is no longer workspace owner"
-                );
-                return Err(ApiError::Json(
-                    403,
-                    steve_i18n::t!("hub.bot.workspace_remove_delete_owner_only"),
-                ));
-            }
-            Ok(r.memories_delete_of_bot_in_workspace(&i, &ws)?)
-        })
-        .await?;
-    }
-    let exported: Vec<Value> = if memory == "export" {
-        mem.iter()
-            .map(|m| json!({ "text": m.get("text"), "source": m.get("source"), "created": m.get("created") }))
-            .collect()
-    } else {
-        vec![]
-    };
-    out.insert("memories".into(), Value::Array(exported));
     out.insert("removed_workspace".into(), json!(c.ws));
     ok(Value::Object(out))
 }
@@ -1363,13 +1264,31 @@ mod tests {
         live_owner_user.insert("role".into(), json!("owner"));
         let live_ctx = Ctx {
             user: live_owner_user,
-            me: owner_uid,
+            me: owner_uid.clone(),
             ws: steve_store::WS.into(),
             client: None,
         };
         let (status, out) = call(live_ctx, json!({ "reasoning_effort": "high" })).await;
         assert_eq!(status, 200, "live admin patch should succeed: {out}");
         assert_eq!(out["reasoning_effort"], "high");
+
+        // 4. Newly promoted instance admin (`users.role == "owner"`) whose session `Ctx` still
+        //    carries `role == "member"` must succeed without consulting stale `c.user["role"]`.
+        let mut promoted_stale_user = Obj::new();
+        promoted_stale_user.insert("id".into(), json!(owner_uid));
+        promoted_stale_user.insert("role".into(), json!("member"));
+        let promoted_stale_ctx = Ctx {
+            user: promoted_stale_user,
+            me: owner_uid,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        let (status, out) = call(promoted_stale_ctx, json!({ "reasoning_effort": "low" })).await;
+        assert_eq!(
+            status, 200,
+            "newly promoted admin with stale Ctx role must succeed: {out}"
+        );
+        assert_eq!(out["reasoning_effort"], "low");
     }
 }
 

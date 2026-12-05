@@ -1226,6 +1226,25 @@ impl Models {
             ws,
         )
     }
+
+    /// Atomically verifies `actor` owns `ws` inside the same [`Store::write`] transaction that
+    /// writes `values` and records the audit entry. Returns `Ok(false)` without mutating state
+    /// when `actor` is not an owner of `ws`.
+    pub fn write_if_workspace_owner(
+        &self,
+        ws: &str,
+        values: &Map<String, Value>,
+        actor: &str,
+        action: &str,
+    ) -> steve_store::Result<bool> {
+        self.store.write(|w| {
+            if !is_workspace_owner(w, ws, actor)? {
+                return Ok(false);
+            }
+            self.write(ws, values, actor, action)?;
+            Ok(true)
+        })
+    }
 }
 
 /// Checks a `PATCH /api/settings/models` body and turns it into settings keys:
@@ -1985,6 +2004,58 @@ mod tests {
                 &["claude-opus-5-5"],
                 Some(ReasoningEffort::High)
             )
+        );
+    }
+
+    #[test]
+    fn write_if_workspace_owner_guards_and_writes_in_one_tx() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member_models",
+                "default",
+                "sub_member_models",
+                "Member",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add("default", "usr_member_models", "member", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_owner_models",
+                "default",
+                "sub_owner_models",
+                "Owner",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add("default", "usr_owner_models", "owner", 2)?;
+            Ok(())
+        })
+        .unwrap();
+        let m = Models::new(s.clone(), Defaults::default());
+        probed(&m, CLAUDE_CODE, &["claude-opus-5-5", "claude-haiku-5-5"]);
+        let values = validate(
+            &json!({"purposes": {"route": {"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]}}}),
+            &m.harnesses(),
+        )
+        .unwrap();
+
+        assert!(
+            !m.write_if_workspace_owner("default", &values, "usr_member_models", "settings.models")
+                .unwrap()
+        );
+        assert_eq!(
+            s.settings().get("default", "models.route", Value::Null).unwrap(),
+            Value::Null
+        );
+        assert!(
+            m.write_if_workspace_owner("default", &values, "usr_owner_models", "settings.models")
+                .unwrap()
+        );
+        assert_eq!(
+            s.settings().get("default", "models.route", Value::Null).unwrap(),
+            json!({"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]})
         );
     }
 }

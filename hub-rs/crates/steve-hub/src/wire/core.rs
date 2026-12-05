@@ -214,6 +214,39 @@ fn cerr(e: CoreError) -> BackendError {
     }
 }
 
+fn handoff_outcome_json(out: steve_core::HandoffOutcome) -> Value {
+    let mut body = json!({ "session": out.session.id });
+    if let Some(updated) = out.bot_default_updated {
+        body["bot_default_updated"] = serde_json::to_value(updated).unwrap_or(Value::Null);
+    }
+    if let Some(skipped) = out.bot_default_skipped {
+        body["bot_default_skipped"] = serde_json::to_value(skipped).unwrap_or(Value::Null);
+    }
+    body
+}
+
+fn map_handoff_core_error(error: CoreError) -> crate::error::ApiError {
+    match error {
+        CoreError::Placement(blocked) => crate::error::ApiError::Placement {
+            blocked,
+            proposal: None,
+            offer_id: None,
+            offer_title: None,
+        },
+        CoreError::OfferPlacement {
+            offer_id,
+            offer_title,
+            blocked,
+        } => crate::error::ApiError::Placement {
+            blocked,
+            proposal: None,
+            offer_id: Some(offer_id),
+            offer_title: Some(offer_title),
+        },
+        other => cerr(other).into(),
+    }
+}
+
 /// A thread action's result and whether it had been handled before.
 fn handled(h: steve_core::thread::Handled) -> BResult<(Obj, bool)> {
     let already = h.already;
@@ -1712,33 +1745,8 @@ impl CoreDomain {
         let result =
             tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
                 c.handoff_item(&id, target, &actor)
-                    .map(|out| {
-                        let mut body = json!({ "session": out.session.id });
-                        if let Some(updated) = out.bot_default_updated {
-                            body["bot_default_updated"] =
-                                serde_json::to_value(updated).unwrap_or(Value::Null);
-                        }
-                        body
-                    })
-                    .map_err(|error| match error {
-                        CoreError::Placement(blocked) => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: None,
-                            offer_title: None,
-                        },
-                        CoreError::OfferPlacement {
-                            offer_id,
-                            offer_title,
-                            blocked,
-                        } => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: Some(offer_id),
-                            offer_title: Some(offer_title),
-                        },
-                        other => cerr(other).into(),
-                    })
+                    .map(handoff_outcome_json)
+                    .map_err(map_handoff_core_error)
             })))
             .await
             .map_err(|e| BackendError::msg(format!("task failed: {e}")))?;
@@ -1754,33 +1762,8 @@ impl CoreDomain {
         let result =
             tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
                 c.handoff_session(&sid, target, &actor)
-                    .map(|out| {
-                        let mut body = json!({ "session": out.session.id });
-                        if let Some(updated) = out.bot_default_updated {
-                            body["bot_default_updated"] =
-                                serde_json::to_value(updated).unwrap_or(Value::Null);
-                        }
-                        body
-                    })
-                    .map_err(|error| match error {
-                        CoreError::Placement(blocked) => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: None,
-                            offer_title: None,
-                        },
-                        CoreError::OfferPlacement {
-                            offer_id,
-                            offer_title,
-                            blocked,
-                        } => crate::error::ApiError::Placement {
-                            blocked,
-                            proposal: None,
-                            offer_id: Some(offer_id),
-                            offer_title: Some(offer_title),
-                        },
-                        other => cerr(other).into(),
-                    })
+                    .map(handoff_outcome_json)
+                    .map_err(map_handoff_core_error)
             })))
             .await
             .map_err(|e| BackendError::msg(format!("task failed: {e}")))?;
@@ -1989,7 +1972,8 @@ impl CoreDomain {
         id: &str,
         to: &str,
         actor: &str,
-    ) -> BResult<Obj> {
+        memory: steve_core::WorkspaceBotMemoryMode,
+    ) -> Result<Obj, crate::error::ApiError> {
         let (c, ws, id, to, actor) = (
             self.core.clone(),
             ws.to_string(),
@@ -1997,8 +1981,24 @@ impl CoreDomain {
             to.to_string(),
             actor.to_string(),
         );
-        let moved = blocking(move || c.remove_bot_from_workspace(&ws, &id, &to, &actor)).await?;
-        to_obj(json!({ "moved": moved }))
+        tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
+            let out = c
+                .remove_bot_from_workspace(&ws, &id, &to, &actor, memory)
+                .map_err(|error| match error {
+                    CoreError::Contract(e) => crate::error::ApiError::Contract(e),
+                    other => cerr(other).into(),
+                })?;
+            let exported: Vec<Value> = out
+                .exported_memories
+                .iter()
+                .map(|m| json!({ "text": m.text, "source": m.source, "created": m.created }))
+                .collect();
+            to_obj(json!({ "moved": out.moved, "memories": exported }))
+                .map_err(crate::error::ApiError::from)
+        })))
+        .await
+        .map_err(|e| BackendError::msg(format!("task failed: {e}")).into())
+        .and_then(|r| r)
     }
 
     pub async fn say(
@@ -2252,14 +2252,23 @@ impl CoreDomain {
         })
         .await
     }
-    pub async fn models_write(&self, ws: &str, values: &Obj, actor: &str) -> BResult<()> {
+    pub async fn models_write_if_owner(
+        &self,
+        ws: &str,
+        values: &Obj,
+        actor: &str,
+    ) -> BResult<bool> {
         let (c, ws, values, actor) = (
             self.core.clone(),
             ws.to_string(),
             values.clone(),
             actor.to_string(),
         );
-        blocking(move || Ok(c.models().write(&ws, &values, &actor, "settings.models")?)).await
+        blocking(move || {
+            Ok(c.models()
+                .write_if_workspace_owner(&ws, &values, &actor, "settings.models")?)
+        })
+        .await
     }
     pub async fn models_select(
         &self,

@@ -1621,14 +1621,67 @@ fn removing_bot_from_one_workspace_preserves_other_workspaces_and_refuses_foreig
     );
 
     // Removing `dev` from `ws2` only hands over `item_ws2` and leaves `WS` untouched.
-    let moved = k
-        .core
-        .remove_bot_from_workspace(&ws2, "dev", "steve", "me")
+    let mem_ws2 = k
+        .db()
+        .store()
+        .memories()
+        .add("dev", &ws2, "WS2_MEM_STAY", "manual")
         .unwrap();
-    assert_eq!(moved, vec![item_ws2.id.clone()]);
+    assert!(!mem_ws2.is_empty());
+    let member_id = k
+        .db()
+        .store()
+        .users()
+        .create("sub_member_ws2", "MemberWs2", None, "member")
+        .unwrap();
+    k.db()
+        .store()
+        .write(|w| steve_store::Members::new(w).add(&ws2, &member_id, "member", 1))
+        .unwrap();
+
+    // Non-owner member cannot remove `dev` from `ws2` (with delete or keep), leaving no partial state.
+    let err = k
+        .core
+        .remove_bot_from_workspace(
+            &ws2,
+            "dev",
+            "steve",
+            &member_id,
+            crate::WorkspaceBotMemoryMode::Delete,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(403, _)),
+        "non-owner memory delete must return 403, got {err:?}"
+    );
+    assert!(k.db().bot_in_workspace("dev", &ws2).unwrap());
+    assert_eq!(
+        k.db()
+            .item(&item_ws2.id)
+            .unwrap()
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some("dev")
+    );
+    assert_eq!(k.db().store().memories().list("dev", &ws2).unwrap().len(), 1);
+
+    let removed = k
+        .core
+        .remove_bot_from_workspace(
+            &ws2,
+            "dev",
+            "steve",
+            &owner_id,
+            crate::WorkspaceBotMemoryMode::Delete,
+        )
+        .unwrap();
+    assert_eq!(removed.moved, vec![item_ws2.id.clone()]);
+    assert!(removed.exported_memories.is_empty());
     assert!(k.db().bot("dev").unwrap().is_some());
     assert!(!k.db().bot_in_workspace("dev", &ws2).unwrap());
     assert!(k.db().bot_in_workspace("dev", WS).unwrap());
+    assert_eq!(k.db().store().memories().list("dev", &ws2).unwrap().len(), 0);
     assert_eq!(
         k.db()
             .item(&item_ws1.id)
@@ -3404,6 +3457,10 @@ fn handoff_mid_flight_role_change_skips_main_bot_default_and_audits() {
         )
         .expect("already-started handoff session must complete while skipping default update");
     assert!(outcome.bot_default_updated.is_none());
+    assert_eq!(
+        outcome.bot_default_skipped,
+        Some(crate::BotDefaultSkippedReason::InstanceOwnerRequired)
+    );
 
     let after_mid = k.db().bot("steve").unwrap().unwrap();
     assert_eq!(after_mid.harness, before_steve.harness);
@@ -3457,5 +3514,6 @@ fn handoff_mid_flight_role_change_skips_main_bot_default_and_audits() {
         ok_out.bot_default_updated.as_ref().map(|u| u.bot.as_str()),
         Some("steve")
     );
+    assert!(ok_out.bot_default_skipped.is_none());
     assert_eq!(k.db().bot("steve").unwrap().unwrap().harness, "codex");
 }

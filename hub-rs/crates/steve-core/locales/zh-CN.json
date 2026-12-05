@@ -29,6 +29,8 @@
   "core.bot.not_found": "没有这个 Bot",
   "core.bot.not_in_workspace": "这个 Bot 不在当前工作空间",
   "core.bot.unsupported_selection": "%{harness} 未提供 %{field} `%{value}`；请选择实报值或重置为默认（null）。",
+  "core.bot.workspace_remove_delete_owner_only": "只有工作空间主人可以在移出 Bot 时删除记忆",
+  "core.bot.workspace_remove_owner_only": "只有工作空间主人或该 Bot 的所有者可以将它移出工作空间",
   "core.conversation.not_found": "没有这个会话",
   "core.decision.handled": "这个决定已经处理过了",
   "core.decision.not_found": "没有这个决定",

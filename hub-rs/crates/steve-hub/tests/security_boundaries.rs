@@ -2964,3 +2964,188 @@ async fn shared_workspace_settings_require_workspace_owner() {
         assert_eq!(s, 200, "ws owner undo {patch}: {ok_out}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_patch_refuses_concurrently_demoted_owner_inside_write_tx() {
+    let hub = TestHub::start().await;
+
+    let ws_owner_token = "tok_ws_owner_models_tx";
+    let ws_owner_id = "usr_ws_owner_models_tx";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        ws_owner_id,
+        "sub_ws_owner_models_tx",
+        "WsOwnerModelsTx",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    // Warm harness discovery so the concurrent call crosses `st.read` quickly while write lock is held.
+    let (warm_s, warm_v) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings/models",
+            Some(json!({ "purposes": { "title": null } })),
+        )
+        .await;
+    assert_eq!(warm_s, 200, "warm models patch failed: {warm_v}");
+
+    let store = hub.store.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        store
+            .write(|w| {
+                ready_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                steve_store::Members::new(w).set_role("default", ws_owner_id, "member")
+            })
+            .unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    let (status, body) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings/models",
+            Some(json!({
+                "purposes": { "route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "low" } }
+            })),
+        )
+        .await;
+    writer.join().unwrap();
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("只有工作空间主人可以修改模型设置")),
+        "concurrently demoted owner must be refused inside write tx: {body}"
+    );
+    let stored = hub
+        .store
+        .settings()
+        .get("default", "models.route", Value::Null)
+        .unwrap();
+    assert_eq!(
+        stored,
+        Value::Null,
+        "models.route must not be mutated after demotion: {stored}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_bot_remove_delete_concurrent_demotion_leaves_no_partial_state() {
+    let hub = TestHub::start().await;
+
+    let (s, bot) = hub
+        .call_as(
+            &hub.cookie,
+            Some("default"),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "A2TxBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bot}");
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+
+    let (s, mem) = hub
+        .call_as(
+            &hub.cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/bots/{bot_id}/memories"),
+            Some(json!({ "text": "A2_TX_MEM" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{mem}");
+
+    steve_store::testkit::hub::api::seed_bot_item(&hub.store, "default", "item_a2_tx", &bot_id)
+        .unwrap();
+
+    let ws_owner_token = "tok_ws_owner_a2_tx";
+    let ws_owner_id = "usr_ws_owner_a2_tx";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        ws_owner_id,
+        "sub_ws_owner_a2_tx",
+        "WsOwnerA2Tx",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let store = hub.store.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        store
+            .write(|w| {
+                ready_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                steve_store::Members::new(w).set_role("default", ws_owner_id, "member")
+            })
+            .unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    let (status, body) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            "DELETE",
+            &format!("/api/bots/{bot_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "delete" })),
+        )
+        .await;
+    writer.join().unwrap();
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("只有工作空间主人可以在移出 Bot 时删除记忆")),
+        "concurrently demoted owner must receive 403: {body}"
+    );
+    assert!(
+        hub.store.bots().in_workspace(&bot_id, "default").unwrap(),
+        "403 removal must not detach bot from workspace"
+    );
+    assert_eq!(
+        hub.store
+            .items()
+            .get("item_a2_tx")
+            .unwrap()
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some(bot_id.as_str()),
+        "403 removal must not hand over assigned item"
+    );
+    assert_eq!(
+        hub.store
+            .memories()
+            .list(&bot_id, "default")
+            .unwrap()
+            .len(),
+        1,
+        "403 removal must preserve bot memories"
+    );
+    let audits = hub
+        .store
+        .audit_page("default", "owner", None, 50)
+        .unwrap()
+        .entries;
+    assert!(
+        !audits
+            .iter()
+            .any(|a| a.action == "bot.remove_workspace" && a.target == bot_id),
+        "403 removal must not record bot.remove_workspace audit: {audits:?}"
+    );
+}
