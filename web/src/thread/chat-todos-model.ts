@@ -12,7 +12,7 @@ export const FILTER_STORAGE_PREFIX = "steve-chat-todo-filter:"
 export const ONE_MINUTE_MS = 60_000
 export const ONE_HOUR_MS = 60 * 60_000
 
-export type ChatTodoGroupId = "decide" | "todo" | "running" | "done"
+export type ChatTodoGroupId = "decide" | "todo" | "running" | "idle" | "done"
 export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal"
 export type ProjectFilter =
   | { kind: "all" }
@@ -97,6 +97,7 @@ export type BuiltChatTodos = {
   decide: ChatTodoRow[]
   todo: ChatTodoRow[]
   running: ChatTodoRow[]
+  idle: ChatTodoRow[]
   doneToday: ChatTodoRow[]
   projects: ProjectOption[]
   unattachedOpenCount: number
@@ -129,6 +130,7 @@ export type BuildChatTodosLabels = {
   stepText?: (done: number, total: number) => string
   itemStateText?: (kind: StateKind) => string
   runningStateText?: string
+  idleNote?: string
   orphanTitle?: string
   noProject?: string
 }
@@ -253,7 +255,7 @@ export function decisionTime(created: number, now: number): ChatTodoTime {
   if (dayOf(created) !== dayOf(now)) return { kind: "date", at: created }
   const ageMs = Math.max(0, now - created)
   if (ageMs < ONE_HOUR_MS) {
-    return { kind: "minutes", count: Math.max(1, Math.round(ageMs / ONE_MINUTE_MS)) }
+    return { kind: "minutes", count: Math.max(1, Math.floor(ageMs / ONE_MINUTE_MS)) }
   }
   return { kind: "hm", at: created }
 }
@@ -275,20 +277,6 @@ function visibleHarness(
   return bot.harness?.trim() || null
 }
 
-function activeSessionForItem(
-  itemId: string,
-  sessions: readonly SessionView[],
-): SessionView | undefined {
-  let best: SessionView | undefined
-  for (const s of sessions) {
-    if (s.item_id !== itemId || s.status === "ended") continue
-    if (!best || s.no > best.no || (s.no === best.no && s.created > best.created)) {
-      best = s
-    }
-  }
-  return best
-}
-
 function isMemDecision(d: DecisionView): boolean {
   return d.kind === "confirm" && d.subject_type === "mem"
 }
@@ -301,6 +289,78 @@ function isDecideEscalated(d: DecisionView): boolean {
   if (d.subject_type !== "chan_message" || d.kind !== "approve") return false
   const res = d.result
   return typeof res === "object" && res !== null && (res as Record<string, unknown>).escalated === true
+}
+
+export function isStandaloneSessionActive(
+  s: Pick<SessionView, "item_id" | "status" | "busy">,
+): boolean {
+  return !s.item_id && (s.status === "running" || s.status === "starting" || !!s.busy)
+}
+
+function indexSessionsByItem(sessions: readonly SessionView[]): {
+  bestActiveByItem: Map<string, SessionView>
+  runningItemIds: Set<string>
+} {
+  const bestActiveByItem = new Map<string, SessionView>()
+  const runningItemIds = new Set<string>()
+  for (const s of sessions) {
+    if (!s.item_id) continue
+    if (s.status === "running" || s.status === "starting") {
+      runningItemIds.add(s.item_id)
+    }
+    if (s.status === "ended") continue
+    const prev = bestActiveByItem.get(s.item_id)
+    if (!prev || s.no > prev.no || (s.no === prev.no && s.created > prev.created)) {
+      bestActiveByItem.set(s.item_id, s)
+    }
+  }
+  return { bestActiveByItem, runningItemIds }
+}
+
+/** Shared active-work counter powering the sidebar 事项 badge so it always equals running + idle in C1. */
+export function countActiveItemWork(params: {
+  items: readonly ChatTodoItemInput[]
+  sessions: readonly SessionView[]
+  decisions: readonly DecisionView[]
+  now?: number
+  isItemRunning?: (itemId: string) => boolean
+}): { running: number; waiting: number } {
+  const { items, sessions, decisions, now = Date.now(), isItemRunning } = params
+  const itemById = new Map<string, ChatTodoItemInput>()
+  for (const it of items) itemById.set(it.id, it)
+
+  const decideItemIds = new Set<string>()
+  const decideSessionIds = new Set<string>()
+  for (const d of decisions) {
+    if (d.status !== "open" || d.tier !== "decide" || isMemDecision(d)) continue
+    const linked = d.item_id ? itemById.get(d.item_id) : undefined
+    if (linked?.arch || (linked?.snoozeUntil ?? 0) > now) continue
+    if (linked) decideItemIds.add(linked.id)
+    if (d.session_id) decideSessionIds.add(d.session_id)
+  }
+
+  const { runningItemIds } = indexSessionsByItem(sessions)
+  let running = 0
+  let waiting = 0
+
+  for (const item of items) {
+    if (item.arch || (item.snoozeUntil ?? 0) > now) continue
+    if (decideItemIds.has(item.id)) {
+      waiting++
+      continue
+    }
+    const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
+    const lane = laneOf(itemState(item, live))
+    if (lane === "running") running++
+    else if (lane === "needs") waiting++
+  }
+
+  for (const s of sessions) {
+    if (decideSessionIds.has(s.id)) continue
+    if (isStandaloneSessionActive(s)) running++
+  }
+
+  return { running, waiting }
 }
 
 export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
@@ -319,6 +379,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   for (const it of items) itemById.set(it.id, it)
   const sessionById = new Map<string, SessionView>()
   for (const s of sessions) sessionById.set(s.id, s)
+  const { bestActiveByItem, runningItemIds } = indexSessionsByItem(sessions)
   const projectById = new Map<string, ChatTodoProjectInput>()
   for (const p of projects) projectById.set(p.id, p)
 
@@ -334,11 +395,13 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   /* 1. 待我决定 */
   const decideCandidates: { row: ChatTodoRow; escalated: boolean }[] = []
   const decideItemIds = new Set<string>()
+  const decideSessionIds = new Set<string>()
   for (const d of decisions) {
     if (d.status !== "open" || d.tier !== "decide" || isMemDecision(d)) continue
     const linked = d.item_id ? itemById.get(d.item_id) : undefined
     if (linked?.arch || (linked?.snoozeUntil ?? 0) > now) continue
     if (linked) decideItemIds.add(linked.id)
+    if (d.session_id) decideSessionIds.add(d.session_id)
 
     const session = d.session_id ? sessionById.get(d.session_id) : undefined
     const question = cleanQ(formatQ(d))
@@ -349,7 +412,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const note = hasDraft
       ? (labels.draftReady ?? "Draft ready")
       : (question && question !== title ? question : "")
-    const proj = projectInfo(linked?.project ?? null)
+    const proj = projectInfo(linked?.project ?? (session ? matchSessionProject(session.cwd, projects) : null))
     const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.src[0])
     const harness = visibleHarness(
       session?.harness,
@@ -469,12 +532,9 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
   })
 
-  /* 3. 进行中（运行中事项 + 独立运行中会话） & 4b. 今日已完成事项 */
+  /* 3. 进行中（运行中事项 + 独立运行中会话） & 4. 待推进（active 但 idle） & 5b. 今日已完成事项 */
   const running: ChatTodoRow[] = []
-  const itemRunningFromSessions = (itemId: string): boolean =>
-    sessions.some(
-      (s) => s.item_id === itemId && (s.status === "running" || s.status === "starting"),
-    )
+  const idle: ChatTodoRow[] = []
 
   for (const item of items) {
     if (item.arch) continue
@@ -499,22 +559,44 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       })
       continue
     }
+    if ((item.snoozeUntil ?? 0) > now) continue
     if (decideItemIds.has(item.id)) continue
-    const live = isItemRunning ? isItemRunning(item.id) : itemRunningFromSessions(item.id)
+    const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
     const state = itemState(item, live)
-    // "idle" items have no active session, queue, dispatch, subtasks, or closeout; exclude them from "进行中"
-    // so the list never contradicts itself with "没有在运行" (users can still reach them via 全部事项).
-    if (laneOf(state) !== "running" || state.kind === "idle") continue
+    if (laneOf(state) !== "running") continue
 
-    const active = activeSessionForItem(item.id, sessions)
     const proj = projectInfo(item.project)
     const step = item.planTotal ? (labels.stepText?.(item.planDone ?? 0, item.planTotal) ?? `${item.planDone ?? 0}/${item.planTotal}`) : ""
+    if (state.kind === "idle") {
+      const idleLabel = labels.idleNote ?? "No one working on it"
+      const stalledAt = item.updated || item.created
+      idle.push({
+        key: `item:${item.id}`,
+        group: "idle",
+        entityKind: "item",
+        entityId: item.id,
+        title: item.t,
+        note: step ? `${idleLabel} · ${step}` : idleLabel,
+        ...proj,
+        sourceKind: sourceKindForItem(item.src[0]),
+        href: `#/items/${item.id}`,
+        harness: visibleHarness(null, item.b, bots),
+        time: decisionTime(stalledAt, now),
+        dueUrgent: false,
+        urgent: false,
+        sortAt: stalledAt,
+        priorityRank: 0,
+      })
+      continue
+    }
+
+    const active = bestActiveByItem.get(item.id)
     const fallbackState = labels.itemStateText?.(state.kind) ?? state.kind
     const rawProgress = item.progress.trim()
     const note = rawProgress
       ? (step && !rawProgress.includes(step) ? `${rawProgress} · ${step}` : rawProgress)
       : (step || fallbackState)
-    const startedAt = active ? (active.updated || active.created) : (item.updated || item.created)
+    const startedAt = active ? (active.created || active.updated) : (item.created || item.updated)
     running.push({
       key: `item:${item.id}`,
       group: "running",
@@ -535,8 +617,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   }
 
   for (const s of sessions) {
-    if (s.item_id) continue
-    if (s.status !== "running" && s.status !== "starting" && !s.busy) continue
+    if (decideSessionIds.has(s.id)) continue
+    if (!isStandaloneSessionActive(s)) continue
     const proj = projectInfo(matchSessionProject(s.cwd, projects))
     const note = [visibleHarness(s.harness, s.bot_id, bots), s.model].filter(Boolean).join(" · ") || labels.runningStateText || ""
     const startedAt = s.created || s.updated
@@ -558,14 +640,15 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       priorityRank: 0,
     })
   }
-  running.sort(
-    (a, b) => a.priorityRank - b.priorityRank || b.sortAt - a.sortAt || a.key.localeCompare(b.key),
-  )
+  const byRecent = (a: ChatTodoRow, b: ChatTodoRow) =>
+    a.priorityRank - b.priorityRank || b.sortAt - a.sortAt || a.key.localeCompare(b.key)
+  running.sort(byRecent)
+  idle.sort(byRecent)
 
   doneToday.sort((a, b) => b.sortAt - a.sortAt || a.key.localeCompare(b.key))
 
-  /* Project counts across all 3 open groups — fixed alphabetical order regardless of count */
-  const openRows = [...decide, ...todo, ...running]
+  /* Project counts across all 4 open groups — fixed alphabetical order regardless of count */
+  const openRows = [...decide, ...todo, ...running, ...idle]
   const countsByProject = new Map<string, number>()
   let unattachedOpenCount = 0
   for (const r of openRows) {
@@ -587,6 +670,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     decide,
     todo,
     running,
+    idle,
     doneToday,
     projects: projectOptions,
     unattachedOpenCount,
@@ -610,6 +694,7 @@ export function applyProjectFilterAndCap(
     { id: "decide", rows: built.decide },
     { id: "todo", rows: built.todo },
     { id: "running", rows: built.running },
+    { id: "idle", rows: built.idle },
   ]
   let hiddenOtherProjects = 0
   let hiddenUnattached = 0

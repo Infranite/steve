@@ -1,7 +1,8 @@
 import { itemViews, onViewKinds, openDecisions, sessionViews, table } from "@/data/sync"
 import { deepEqual } from "@/data/table"
 import type { DecisionView, ItemView, SessionView } from "@/gen"
-import { actOnItem, getItems, itemDisplayState, st, useShellSelector, type Item } from "@/store"
+import { actOnItem, getItems, itemDisplayState, itemRunning, st, useShellSelector, type Item } from "@/store"
+import { countActiveItemWork } from "@/thread/chat-todos-model"
 /* The running-status pill, on affectUI's Running Now, with Steve's own data: every open item's one state (item-state.ts
  * via itemDisplayState) sorted as the items page sorts it (item-lanes.ts). The trigger shows only running / paused /
  * idle counts so the sidebar Inbox badge stays the sole waiting-on-you counter; clicking opens the full popover. */
@@ -74,20 +75,19 @@ function workSummaryVersion(): number {
 const onWorkViews = (cb: () => void) => onViewKinds(["item", "session", "decision"], cb)
 export const useWorkSummary = () => useSyncExternalStore(onWorkViews, workSummaryVersion)
 
-/** Whole-workspace counts for the sidebar's 事项 gray count and tooltip (same classifier as ItemsView and RunningNowPill). */
+/** Whole-workspace counts for the sidebar's 事项 gray count and tooltip (matches C1 running + idle). */
 export function useItemRunCounts(): { running: number; waiting: number } {
   const work = useWorkSummary()
-  return useMemo(() => {
-    let running = 0
-    let waiting = 0
-    for (const i of getItems()) {
-      if (i.arch) continue
-      const state = runStateOf(itemDisplayState(i))
-      if (state === "running") running++
-      else if (state === "needs-you") waiting++
-    }
-    return { running, waiting }
-  }, [work])
+  return useMemo(
+    () =>
+      countActiveItemWork({
+        items: getItems(),
+        sessions: sessionViews(),
+        decisions: openDecisions(),
+        isItemRunning: itemRunning,
+      }),
+    [work],
+  )
 }
 
 /** `quiet`: nothing at all when no item is open (a phone's page header has no room to say so) */

@@ -239,10 +239,11 @@ try {
       await page.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
       await page.evaluate(() => document.fonts.ready)
 
-      // 4 groups and expected counts
+      // 4 groups and expected counts + icon rail items badge parity
       assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "3")
       assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+      assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "4")
       assert.equal((await pane.locator('[data-chat-todos-done-count]').innerText()).trim(), "4")
 
       // Project tags BA, OH, WE and active subtitles (zero "没有在运行")
@@ -295,7 +296,7 @@ try {
       assert.ok((await todoFold.innerText()).includes("另有 2 条到期：看 OnCall 交接文档、回复李娜的架构评审邀请"))
 
       const hiddenFooter = pane.locator("[data-chat-todos-hidden]")
-      assert.ok((await hiddenFooter.innerText()).includes("另 4 条没显示：其他项目 2 · 不属于项目\u00A02"))
+      assert.ok((await hiddenFooter.innerText()).includes("另 4 条没显示：其他项目\u00A02 · 不属于项目\u00A02"))
 
       if (shots) await page.screenshot({ path: `${shots}/1512-filter-light.png`, animations: "disabled" })
 
@@ -318,6 +319,55 @@ try {
       await pane.locator("[data-chat-todos-filter-clear]").click()
       assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "all")
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+
+      // MF-4: Keyboard navigation, focus restoration, and visible focus rings on filter trigger/menu/clear/rows
+      const triggerBtn = pane.locator("[data-chat-todos-filter-trigger]")
+      await triggerBtn.focus()
+      await page.keyboard.press("Enter")
+      await menu.waitFor()
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("role")), "menuitemradio", "opening filter menu moves focus to first/checked menuitemradio")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "all")
+      await page.keyboard.press("ArrowDown")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "project:proj_ba")
+      await page.keyboard.press("End")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "none")
+      await page.keyboard.press("Home")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "all")
+      await page.keyboard.press("ArrowDown")
+      await page.keyboard.press("Enter")
+      await menu.waitFor({ state: "detached" })
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "selecting filter option restores focus to trigger button")
+
+      await page.keyboard.press("Tab")
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-clear")), true, "Tab moves onto filter clear button")
+      const clearRing = await page.locator("[data-chat-todos-filter-clear]").evaluate((el) => getComputedStyle(el).boxShadow)
+      assert.notEqual(clearRing, "none", "clear button shows visible focus ring on Tab")
+      await page.keyboard.press("Enter")
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "all")
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "clearing filter restores focus to trigger button")
+
+      await page.keyboard.press("ArrowUp")
+      await menu.waitFor()
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "none")
+      await page.keyboard.press("Escape")
+      await menu.waitFor({ state: "detached" })
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "Escape closes menu and restores focus to trigger button")
+
+      const searchRingOk = await page.evaluate(() => {
+        const trigger = document.querySelector("[data-chat-todos-filter-trigger]")
+        return getComputedStyle(trigger).boxShadow !== "none"
+      })
+      assert.equal(searchRingOk, true, "keyboard-focused filter trigger has visible focus ring")
+      await page.locator('[data-chat-todos-add]').focus()
+      await page.keyboard.press("Tab") // search
+      await page.keyboard.press("Tab") // first group toggle
+      await page.keyboard.press("Tab") // first row link
+      const focusedRowRing = await page.evaluate(() => {
+        const a = document.activeElement
+        const overlay = a?.querySelector('span[aria-hidden]')
+        return Boolean(a && a.tagName === "A" && overlay && getComputedStyle(overlay).boxShadow !== "none")
+      })
+      assert.equal(focusedRowRing, true, "Tab onto todo row link reveals visible focus ring")
 
       // Done Today drawer toggles cleanly
       await pane.locator("[data-chat-todos-done-toggle]").click()
@@ -374,7 +424,7 @@ try {
       const pane = page.locator("[data-chat-todos]")
       await pane.locator('[data-chat-todos-overflow="todo"]').waitFor()
       assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 5)
-      assert.ok((await pane.locator('[data-chat-todos-overflow="todo"]').innerText()).includes("另有 2 条没显示"))
+      assert.ok((await pane.locator('[data-chat-todos-overflow="todo"]').innerText()).includes("展开其余 2 条"))
       await pane.locator('[data-chat-todos-overflow="todo"]').click()
       assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 7)
       await pane.locator('[data-chat-todos-overflow="todo"]').click()
@@ -411,23 +461,46 @@ try {
     }
   }
 
-  // 4. English locale + idle items excluded from "In progress"
+  // 4. MF-2 idle group ("待推进" / "Needs pickup"): English + zh-CN checks, icon rail badge parity, and 1512-idle-light shot
   {
-    const idleItem = { id: "ST-209", ws: "ws_1", no: 209, title: "Idle background audit", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 90 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
-    const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, extraItems: [idleItem] })
+    const idleItemEn = { id: "ST-209", ws: "ws_1", no: 209, title: "Idle background audit", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 45 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
+    const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, extraItems: [idleItemEn] })
     try {
       const pane = page.locator("[data-chat-todos]")
       await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
       const txt = await pane.innerText()
-      for (const word of ["All todos", "All projects", "Decisions", "My todos", "In progress", "Done today", "All items"]) {
+      for (const word of ["All todos", "All projects", "Decisions", "My todos", "In progress", "Needs pickup", "Done today", "All items"]) {
         assert.ok(txt.includes(word), `missing English label ${word}`)
       }
       assert.ok(!txt.includes("Nothing running"), "idle items must not show Nothing running in In progress")
-      assert.equal(await pane.locator('[data-chat-todo-row="item:ST-209"]').count(), 0)
+      assert.equal(await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').count(), 1)
+      assert.ok((await pane.locator('[data-chat-todo-row="item:ST-209"]').innerText()).includes("No one working on it"))
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="idle"]').innerText()).trim(), "1")
+      assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "5", "sidebar items badge equals running + idle (4 + 1)")
       assert.doesNotMatch(txt, /chatTodos\./)
+      await pane.locator('[data-chat-todos-group-toggle="idle"]').click()
+      assert.equal(await pane.locator('[data-chat-todo-row="item:ST-209"]').count(), 0, "idle group can be collapsed")
     } finally {
       await context.close()
+    }
+
+    const idleItemZh = { id: "ST-209", ws: "ws_1", no: 209, title: "补齐上季对账异常根因", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 45 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
+    const { context: zhCtx, page: zhPage } = await openChat({ lang: "zh-CN", width: 1512, height: 982, extraItems: [idleItemZh] })
+    try {
+      const pane = zhPage.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').waitFor()
+      const idleRow = pane.locator('[data-chat-todo-row="item:ST-209"]')
+      const idleTxt = await idleRow.innerText()
+      assert.ok(idleTxt.includes("没人在做"), "zh-CN idle subtitle renders")
+      assert.ok(idleTxt.includes("45 分钟") && !idleTxt.includes("刚刚"), "idle time shows stalled duration, never 刚刚")
+      assert.equal(await pane.locator('[data-chat-todos-group="idle"] .bg-tertiary\\/70').count(), 1, "idle row renders gray dot")
+      assert.equal((await zhPage.locator('[data-nav-count="items"]').innerText()).trim(), "5", "sidebar items badge equals running + idle (4 + 1)")
+      await zhPage.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
+      await zhPage.evaluate(() => document.fonts.ready)
+      if (shots) await zhPage.screenshot({ path: `${shots}/1512-idle-light.png`, animations: "disabled" })
+    } finally {
+      await zhCtx.close()
     }
   }
 

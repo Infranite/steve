@@ -3,6 +3,7 @@ import { test } from "node:test"
 import {
   applyProjectFilterAndCap,
   buildChatTodoRows,
+  countActiveItemWork,
   decisionTime,
   FILTER_TTL_MS,
   GROUP_VISIBLE_LIMIT,
@@ -166,7 +167,7 @@ test("buildChatTodoRows classifies all 4 groups, inherits todo project from link
       item({ id: "ST-1", t: "退款接口限流方案", b: "codex_bot", st: "wait", waits: [{ q: "选方案" }], project: "p_bill" }),
       item({ id: "ST-2", t: "已推迟事项", st: "wait", snoozeUntil: NOW + 60 * MIN, waits: [{ q: "等会儿" }] }),
       item({ id: "ST-3", t: "修复对账任务超时", b: "claude_bot", st: "run", project: "p_bill", progress: "测试", planDone: 3, planTotal: 5, updated: NOW - 5 * MIN }),
-      item({ id: "ST-4", t: "待合并交付", b: "codex_bot", st: "run", phase: "closing", project: "p_web", updated: NOW - 2 * MIN }),
+      item({ id: "ST-4", t: "待合并交付", b: "codex_bot", st: "run", phase: "closing", project: "p_web", created: NOW - 2 * MIN, updated: NOW - 2 * MIN }),
       item({ id: "ST-5", t: "昨日已完成", st: "done", updated: new Date(2026, 11, 5, 17, 0).getTime() }),
       item({ id: "ST-6", t: "今日已完成事项", st: "done", project: "p_bill", updated: new Date(2026, 11, 6, 9, 10).getTime() }),
     ],
@@ -201,6 +202,7 @@ test("buildChatTodoRows classifies all 4 groups, inherits todo project from link
   // Running includes ST-3 (not duplicated with d_bill/s_bound), ST-4 (closing), and standalone running session matched by normalized cwd
   assert.deepEqual(built.running.map((r) => r.entityId), ["ST-4", "ST-3", "s_standalone"])
   assert.equal(built.running[2].projectId, "p_web")
+  assert.equal(built.idle.length, 0)
 
   // Done today excludes closing items and yesterday's closures
   assert.deepEqual(built.doneToday.map((r) => r.entityId), ["ST-6", "td_done_today"])
@@ -316,36 +318,97 @@ test("sessionStorage project filter persistence respects workspace isolation, TT
   assert.deepEqual(reconcileProjectFilter({ kind: "none" }, new Set(["p_bill"])), { kind: "none" })
 })
 
-test("buildChatTodoRows excludes idle items from running while keeping genuinely active items", () => {
-  const projects = [{ id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false }]
+test("buildChatTodoRows separates idle items into idle group and matches countActiveItemWork", () => {
+  const projects = [
+    { id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false },
+    { id: "p_web", name: "website", path: "/srv/website", archived: false },
+  ]
+  const items = [
+    item({ id: "ST-IDLE", t: "无人推进事项", st: "run", project: "p_bill", created: NOW - 90 * MIN, updated: NOW - 45 * MIN }),
+    item({ id: "ST-WORK", t: "正在跑会话", st: "run", project: "p_bill", updated: NOW - 4 * MIN }),
+    item({ id: "ST-DISP", t: "正在分配执行者", st: "run", project: "p_bill", dispatching: true, created: NOW - 5 * MIN, updated: NOW - 5 * MIN }),
+    item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", queued: 1, created: NOW - 6 * MIN, updated: NOW - 6 * MIN }),
+    item({ id: "ST-SUB", t: "等待子任务", st: "run", project: "p_bill", waitingSubtasks: true, created: NOW - 7 * MIN, updated: NOW - 7 * MIN }),
+    item({ id: "ST-CLOSE", t: "收尾合入中", st: "run", phase: "closing", project: "p_bill", created: NOW - 8 * MIN, updated: NOW - 8 * MIN }),
+    item({ id: "ST-SNOOZE", t: "暂缓事项", st: "run", project: "p_web", snoozeUntil: NOW + 60 * MIN, created: NOW - 1 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const sessions = [
+    session({ id: "s_work", item_id: "ST-WORK", status: "running", created: NOW - 28 * MIN, updated: NOW - 5_000 }),
+    session({ id: "s_ended", item_id: "ST-IDLE", status: "idle", busy: false, created: NOW - 10 * MIN, updated: NOW - 10 * MIN }),
+  ]
   const built = buildChatTodoRows({
     now: NOW,
     projects,
     bots: {},
     decisions: [],
-    items: [
-      item({ id: "ST-IDLE", t: "没有在运行的空闲事项", st: "run", project: "p_bill", updated: NOW - 3 * MIN }),
-      item({ id: "ST-WORK", t: "正在跑会话", st: "run", project: "p_bill", updated: NOW - 4 * MIN }),
-      item({ id: "ST-DISP", t: "正在分配执行者", st: "run", project: "p_bill", dispatching: true, updated: NOW - 5 * MIN }),
-      item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", queued: 1, updated: NOW - 6 * MIN }),
-      item({ id: "ST-SUB", t: "等待子任务", st: "run", project: "p_bill", waitingSubtasks: true, updated: NOW - 7 * MIN }),
-      item({ id: "ST-CLOSE", t: "收尾合入中", st: "run", phase: "closing", project: "p_bill", updated: NOW - 8 * MIN }),
-    ],
-    sessions: [
-      session({ id: "s_work", item_id: "ST-WORK", status: "running", created: NOW - 4 * MIN, updated: NOW - 4 * MIN }),
-      session({ id: "s_ended", item_id: "ST-IDLE", status: "idle", busy: false, created: NOW - 10 * MIN, updated: NOW - 10 * MIN }),
-    ],
+    items,
+    sessions,
     todos: [],
     labels: {
       itemStateText: (kind) => `state:${kind}`,
+      idleNote: "没人在做",
     },
   })
 
   assert.deepEqual(
     built.running.map((r) => r.entityId),
-    ["ST-WORK", "ST-DISP", "ST-QUEUE", "ST-SUB", "ST-CLOSE"],
+    ["ST-DISP", "ST-QUEUE", "ST-SUB", "ST-CLOSE", "ST-WORK"],
   )
-  assert.ok(built.running.every((r) => !r.note.includes("state:idle")))
-  assert.equal(built.totalOpenCount, 5)
-  assert.equal(built.projects[0].openCount, 5)
+  // MF-1: running item uses session created timestamp (28m), not recent heartbeat updated (5s -> 1m)
+  assert.deepEqual(built.running[4].time, { kind: "span", ms: 28 * MIN })
+  assert.deepEqual(built.idle.map((r) => r.entityId), ["ST-IDLE"])
+  assert.equal(built.idle[0].note, "没人在做")
+  assert.deepEqual(built.idle[0].time, { kind: "minutes", count: 45 })
+  assert.equal(built.totalOpenCount, 6)
+  assert.equal(built.projects.find((p) => p.id === "p_bill").openCount, 6)
+
+  // Filter to website excludes billing-api's idle item into hiddenOtherProjects
+  const filteredWeb = applyProjectFilterAndCap(built, { kind: "project", projectId: "p_web" }, new Set())
+  assert.equal(filteredWeb.groups.find((g) => g.id === "idle").totalMatching, 0)
+  assert.equal(filteredWeb.hiddenOtherProjects, 6)
+
+  // MF-2 + S7: sidebar items count === running + idle, snoozed excluded
+  const counts = countActiveItemWork({ items, sessions, decisions: [], now: NOW })
+  assert.equal(counts.running, built.running.length + built.idle.length)
+})
+
+test("MF-3 & S1 & S6: standalone decide session dedup, cwd project attribution, 59m floor, and running item with empty waits", () => {
+  const projects = [
+    { id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false },
+    { id: "p_web", name: "website", path: "/srv/website", archived: false },
+  ]
+  // S1: 59m45s stays 59m (never 60m); 60m00s becomes clock time
+  assert.deepEqual(decisionTime(NOW - (59 * MIN + 45_000), NOW), { kind: "minutes", count: 59 })
+  assert.deepEqual(decisionTime(NOW - 60 * MIN, NOW), { kind: "hm", at: NOW - 60 * MIN })
+
+  const items = [
+    // S6: running item with empty waits[] + active session, plus an open decide decision pointing to it
+    item({ id: "ST-DEC", t: "运行中待决定", st: "run", waits: [], project: "p_bill" }),
+  ]
+  const sessions = [
+    session({ id: "s_dec_item", item_id: "ST-DEC", status: "running", created: NOW - 10 * MIN, updated: NOW - 2 * MIN }),
+    session({ id: "s_stand_wait", item_id: null, status: "running", cwd: "/srv/website/", title: "独立审批会话", created: NOW - 12 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const decisions = [
+    decision({ id: "d_item_empty_waits", item_id: "ST-DEC", subject_type: "release", subject_id: "rel_1", tier: "decide", created: NOW - 2 * MIN }),
+    decision({ id: "d_stand_tool", item_id: null, session_id: "s_stand_wait", subject_type: "tool_call", subject_id: "tc_1", tier: "decide", created: NOW - 3 * MIN }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions,
+    items,
+    sessions,
+    todos: [],
+  })
+
+  // Both appear exclusively in decide, zero duplicates in running; standalone decision gets project from session cwd
+  assert.deepEqual(built.decide.map((r) => r.entityId), ["d_item_empty_waits", "d_stand_tool"])
+  assert.equal(built.decide[1].projectId, "p_web")
+  assert.equal(built.running.length, 0)
+  assert.equal(built.idle.length, 0)
+
+  const counts = countActiveItemWork({ items, sessions, decisions, now: NOW })
+  assert.deepEqual(counts, { running: 0, waiting: 1 })
 })
