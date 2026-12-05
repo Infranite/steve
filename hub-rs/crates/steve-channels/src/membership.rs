@@ -270,6 +270,92 @@ async fn described_members(
     }
 }
 
+/// Metadata update payload carried into a single-transaction `channel.v2` membership change.
+pub(crate) struct V2MembershipMetaFinalize {
+    pub external_boundary: Option<ExternalBoundary>,
+    pub member_count: Option<u32>,
+    pub has_external_member: bool,
+    pub now: i64,
+}
+
+/// Member delta applied through [`Channels::apply_v2_membership_change`].
+pub(crate) enum V2MembershipMutation {
+    Added(Vec<MemberInfo>),
+    Removed(Vec<HandleRef>),
+}
+
+/// Persists fail-closed `channel.v2` metadata invalidation inside the caller's write transaction.
+///
+/// Clears `members_complete`, `human_member_count`, `bot_count`, and `membership_verified_*` while
+/// preserving sticky `ExternalBoundary::HasExternal`, `avatar_asset_id`, and `native_url`.
+pub(crate) fn finalize_v2_membership_meta(
+    w: &mut W<'_>,
+    ws: &str,
+    space_id: &str,
+    prev: Option<&space_v2::SpaceV2Meta>,
+    described_has_external: bool,
+    fin: &V2MembershipMetaFinalize,
+) -> ChannelResult<bool> {
+    let boundary = if fin.external_boundary == Some(ExternalBoundary::HasExternal)
+        || prev.is_some_and(|p| p.external_boundary == ExternalBoundary::HasExternal)
+        || fin.has_external_member
+        || described_has_external
+    {
+        ExternalBoundary::HasExternal
+    } else {
+        ExternalBoundary::Unknown
+    };
+    Ok(space_v2::update_meta(
+        w,
+        ws,
+        space_id,
+        &space_v2::SpaceV2MetaUpdate {
+            avatar_asset_id: prev.and_then(|p| p.avatar_asset_id.as_deref()),
+            native_url: prev.and_then(|p| p.native_url.as_deref()),
+            external_boundary: boundary,
+            members_complete: false,
+            member_count: fin.member_count,
+            human_member_count: None,
+            bot_member_count: None,
+            verified_conn: None,
+        },
+        fin.now,
+    )?)
+}
+
+/// Persists fail-closed `channel.v2` metadata invalidation, emits the space update when
+/// metadata changed (or falls back to `registration::emit`), and invalidates in-flight member
+/// syncs for all active connections on `space_id` within the caller's write transaction.
+fn finish_member_delta_in_write(
+    w: &mut W<'_>,
+    ch: &Channels,
+    cx: &SpaceEventCx,
+    space_id: &str,
+    prev_v2_meta: Option<&space_v2::SpaceV2Meta>,
+    described_has_external: bool,
+    v2_finalize: Option<&V2MembershipMetaFinalize>,
+) -> ChannelResult<()> {
+    let emitted = match v2_finalize {
+        Some(fin) => finalize_v2_membership_meta(
+            w,
+            &cx.ws,
+            space_id,
+            prev_v2_meta,
+            described_has_external,
+            fin,
+        )?,
+        None => false,
+    };
+    if !emitted {
+        registration::emit(w, &cx.ws, space_id);
+    }
+    // Invalidate inside the same `store.write` transaction as member row mutations
+    // (lock order: `store.write -> MemberSyncState`) so an in-flight sync sees
+    // `is_stale()` immediately with zero two-phase prune/resurrect window.
+    crate::inbound_v2::invalidate_space_member_syncs(w, ch, space_id, &cx.conn, &cx.ext)?;
+    Ok(())
+}
+
 impl Channels {
     /// What the adapter of `conn` says about a space and its members (best effort), plus whether
     /// the adapter pushes live membership events.
@@ -429,20 +515,17 @@ impl Channels {
         Ok(completed)
     }
 
-    /// Applies one space event received through connection `conn` of `ws`. `Ok(None)` when the
-    /// space is unknown and the event is not one that creates it (only `Joined` does).
-    pub async fn on_space_event(
+    async fn prepare_space_event(
         &self,
         ws: &str,
         conn: &str,
-        ev: SpaceEvent,
-    ) -> ChannelResult<Option<SpaceChange>> {
-        let ext = ev.space_ext_id().to_string();
+        ext: &str,
+        is_joined: bool,
+    ) -> ChannelResult<Option<SpaceEventCx>> {
         let mut c = steve_modules::Check::new();
-        c.len("space_ext_id", &ext, 1, 500);
+        c.len("space_ext_id", ext, 1, 500);
         c.done()?;
-        let is_joined = matches!(ev, SpaceEvent::Joined { .. });
-        let (ws_owned, conn_owned, ext_owned) = (ws.to_string(), conn.to_string(), ext.clone());
+        let (ws_owned, conn_owned, ext_owned) = (ws.to_string(), conn.to_string(), ext.to_string());
         let pre = self
             .blocking(move |ch| {
                 let facts = ch.facts(&ws_owned, &conn_owned)?;
@@ -482,12 +565,27 @@ impl Channels {
                 }))
             })
             .await?;
-        let Some(cx) = pre else {
+        if pre.is_none() {
             tracing::debug!(
                 conn,
                 space = ext,
                 "channel space event for an unknown space"
             );
+        }
+        Ok(pre)
+    }
+
+    /// Applies one space event received through connection `conn` of `ws`. `Ok(None)` when the
+    /// space is unknown and the event is not one that creates it (only `Joined` does).
+    pub async fn on_space_event(
+        &self,
+        ws: &str,
+        conn: &str,
+        ev: SpaceEvent,
+    ) -> ChannelResult<Option<SpaceChange>> {
+        let ext = ev.space_ext_id().to_string();
+        let is_joined = matches!(ev, SpaceEvent::Joined { .. });
+        let Some(cx) = self.prepare_space_event(ws, conn, &ext, is_joined).await? else {
             return Ok(None);
         };
         match ev {
@@ -499,15 +597,50 @@ impl Channels {
                 members,
                 has_external,
                 ..
-            } => self.space_members_added(cx, members, has_external).await,
+            } => {
+                self.space_members_added(cx, members, has_external, None)
+                    .await
+            }
             SpaceEvent::MembersRemoved {
                 members,
                 has_external,
                 ..
-            } => self.space_members_removed(cx, members, has_external).await,
+            } => {
+                self.space_members_removed(cx, members, has_external, None)
+                    .await
+            }
             SpaceEvent::Updated {
                 name, has_external, ..
             } => self.space_updated(cx, name, has_external).await,
+        }
+    }
+
+    /// Applies a `channel.v2` member add/remove delta together with v2 metadata invalidation and
+    /// cross-connection member-sync cache invalidation in a single SQLite write transaction.
+    pub(crate) async fn apply_v2_membership_change(
+        &self,
+        ws: &str,
+        conn: &str,
+        space_ext_id: &str,
+        mutation: V2MembershipMutation,
+        has_external: Option<bool>,
+        finalize: V2MembershipMetaFinalize,
+    ) -> ChannelResult<Option<SpaceChange>> {
+        let Some(cx) = self
+            .prepare_space_event(ws, conn, space_ext_id, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match mutation {
+            V2MembershipMutation::Added(members) => {
+                self.space_members_added(cx, members, has_external, Some(finalize))
+                    .await
+            }
+            V2MembershipMutation::Removed(handles) => {
+                self.space_members_removed(cx, handles, has_external, Some(finalize))
+                    .await
+            }
         }
     }
 
@@ -661,6 +794,7 @@ impl Channels {
         cx: SpaceEventCx,
         members: Vec<MemberInfo>,
         has_external: Option<bool>,
+        v2_finalize: Option<V2MembershipMetaFinalize>,
     ) -> ChannelResult<Option<SpaceChange>> {
         let (info, v2_meta, _, tracks_membership) = self
             .describe(
@@ -678,7 +812,15 @@ impl Channels {
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                    let is_v2 = v2_meta.is_some()
+                    // Capture v2 metadata before `clear_membership_verified` resets
+                    // `external_boundary = "unknown"` so sticky `HasExternal` is preserved.
+                    let prev_v2_meta = if v2_finalize.is_some() {
+                        space_v2::get_meta(w, &s.id)?
+                    } else {
+                        None
+                    };
+                    let is_v2 = v2_finalize.is_some()
+                        || v2_meta.is_some()
                         || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
                     let (n, humans_added) = add_members(
                         w,
@@ -727,7 +869,15 @@ impl Channels {
                             }
                         }
                     }
-                    registration::emit(w, &cx.ws, &s.id);
+                    finish_member_delta_in_write(
+                        w,
+                        ch,
+                        &cx,
+                        &s.id,
+                        prev_v2_meta.as_ref(),
+                        info.as_ref().is_some_and(|i| i.has_external),
+                        v2_finalize.as_ref(),
+                    )?;
                     let mut out = SpaceChange::of(&reload(w, &s.id)?);
                     out.members_changed = n;
                     Ok(out)
@@ -742,6 +892,7 @@ impl Channels {
         cx: SpaceEventCx,
         members: Vec<HandleRef>,
         has_external: Option<bool>,
+        v2_finalize: Option<V2MembershipMetaFinalize>,
     ) -> ChannelResult<Option<SpaceChange>> {
         let (info, v2_meta, _, tracks_membership) = self
             .describe(
@@ -759,7 +910,15 @@ impl Channels {
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                    let is_v2 = v2_meta.is_some()
+                    // Capture v2 metadata before `clear_membership_verified` resets
+                    // `external_boundary = "unknown"` so sticky `HasExternal` is preserved.
+                    let prev_v2_meta = if v2_finalize.is_some() {
+                        space_v2::get_meta(w, &s.id)?
+                    } else {
+                        None
+                    };
+                    let is_v2 = v2_finalize.is_some()
+                        || v2_meta.is_some()
                         || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
                     let mut n = 0;
                     let mut humans_removed = 0;
@@ -806,7 +965,15 @@ impl Channels {
                             }
                         }
                     }
-                    registration::emit(w, &cx.ws, &s.id);
+                    finish_member_delta_in_write(
+                        w,
+                        ch,
+                        &cx,
+                        &s.id,
+                        prev_v2_meta.as_ref(),
+                        info.as_ref().is_some_and(|i| i.has_external),
+                        v2_finalize.as_ref(),
+                    )?;
                     let mut out = SpaceChange::of(&reload(w, &s.id)?);
                     out.members_changed = n;
                     Ok(out)
@@ -1169,8 +1336,9 @@ fn reconcile_v2_member_snapshot(
 }
 
 /// Outcome of a bounded `channel.v2` `get_space` + `list_members` sync pass.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemberSyncOutcome {
+pub enum MemberSyncOutcome {
     /// Complete roster reconciled and persisted.
     Complete,
     /// Fetch or pagination failed/incomplete; caller should arm the retry cooldown unless stale.
@@ -1255,6 +1423,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
             .await
             {
                 crate::inbound_v2::SpaceMetaFetch::Ok(m) => {
+                    if is_stale() {
+                        return Ok(MemberSyncOutcome::Stale);
+                    }
                     let m = *m;
                     // Record group avatar presence/absence immediately after our own fresh
                     // `get_space` using the pre-fetch revision guard (never after up to 30 s of
@@ -1517,13 +1688,14 @@ pub(crate) async fn sync_space_members_v2_with_bound(
         {
             write_meta.name.clear();
         }
-        // Preserve any concurrent `SpaceUpdated(AvatarChanged)` update (replacement or clearing)
-        // so stale metadata from before pagination never rolls back `avatar_asset_id`.
+        // Preserve any concurrent `SpaceUpdated(AvatarChanged)` update or cold-start row creation
+        // (`initial_name.is_none()`, `initial_avatar == None`) that established a newer or
+        // explicitly cleared `avatar_asset_id` so pre-pagination metadata never rolls it back.
         let cur_avatar = space_v2::get_meta(w, &space.id)?.and_then(|m| m.avatar_asset_id);
         if ch
             .group_avatar_backfill()
             .has_changed_since(conn, space_ext_id, avatar_rev)
-            || (initial_name.is_some() && cur_avatar != initial_avatar)
+            || cur_avatar != initial_avatar
         {
             write_meta.avatar_asset_id = None;
         }

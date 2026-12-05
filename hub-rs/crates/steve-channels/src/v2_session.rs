@@ -1029,6 +1029,29 @@ pub async fn run_v2_session_with_liveness(
     )
     .await?;
 
+    struct SessionExitGuard {
+        ch: Channels,
+        connection_id: String,
+        session_cancel: CancellationToken,
+    }
+    impl Drop for SessionExitGuard {
+        fn drop(&mut self) {
+            self.session_cancel.cancel();
+            self.ch.drivers().unregister(&self.connection_id);
+            self.ch
+                .member_sync_cache()
+                .invalidate_connection(&self.connection_id);
+            self.ch.live_turns().drop_connection(&self.connection_id);
+        }
+    }
+
+    let session_cancel = cancel.child_token();
+    let _cleanup_on_exit = SessionExitGuard {
+        ch: ch.clone(),
+        connection_id: connection_id.clone(),
+        session_cancel: session_cancel.clone(),
+    };
+
     if !cancel.is_cancelled() {
         let _ = ch
             .live_turns()
@@ -1047,16 +1070,6 @@ pub async fn run_v2_session_with_liveness(
                 .await;
     }
 
-    struct CancelOnDrop(CancellationToken);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
-    }
-
-    let session_cancel = cancel.child_token();
-    let _stop_gap_on_exit = CancelOnDrop(session_cancel.clone());
-
     let result = run_subscription_loop(
         &ch,
         &ws,
@@ -1067,10 +1080,7 @@ pub async fn run_v2_session_with_liveness(
         &transport_closed,
     )
     .await;
-    drop(_stop_gap_on_exit);
-    ch.drivers().unregister(&connection_id);
-    ch.member_sync_cache().invalidate_connection(&connection_id);
-    ch.live_turns().drop_connection(&connection_id);
+    drop(_cleanup_on_exit);
     result
 }
 
