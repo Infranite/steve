@@ -1154,3 +1154,23 @@ test("Item classifications (waits, projNext, release_status, queued, source) rea
   assert.equal(noWaitItem.source, "mcp")
   assert.equal(noWaitItem.rel, undefined)
 })
+
+test("msgOf preserves route error metadata for one-click retry", () => {
+  const h = harness(), s = h.store
+  const msg = s.msgOf({
+    id: "m_err",
+    author: "steve",
+    text: "（消息判断失败）",
+    item_id: null,
+    created: 1000,
+    meta: {
+      origin: "m_user",
+      error: true,
+      error_code: "route_needs_tools",
+      system: true,
+    },
+  })
+  assert.equal(msg.error, true)
+  assert.equal(msg.errorCode, "route_needs_tools")
+  assert.equal(msg.origin, "m_user")
+})

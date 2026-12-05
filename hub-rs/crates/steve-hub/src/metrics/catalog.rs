@@ -2247,12 +2247,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_router_failures_total",
         Count,
-        "Thread router calls that failed without producing a valid route. Label: reason (model_call, local_node_updating, unusable_output).",
+        "Thread router calls that failed without producing a valid route. Label: reason (model_call, local_node_updating, needs_tools, unusable_output).",
     ),
     MetricSpec::counter(
         "steve_router_retries_total",
         Count,
-        "Thread router calls retried after unusable output. Label: reason (unusable_output).",
+        "Thread router calls retried after unusable output or tool refusal under tools_off. Label: reason (unusable_output, needs_tools).",
+    ),
+    MetricSpec::counter(
+        "steve_router_tool_refused_total",
+        Count,
+        "Thread router calls aborted because the model attempted tool use with tools_off. Labels: harness, model.",
     ),
     MetricSpec::counter(
         "steve_security_refusals_total",

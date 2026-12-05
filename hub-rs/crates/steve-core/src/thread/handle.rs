@@ -37,6 +37,10 @@ const REROUTE_WINDOW: i64 = 10 * 60 * 1000;
 /// Maximum retries when the thread router returns unusable (malformed/invalid) output.
 /// One retry recovers occasional bad JSON without hiding persistent failures or stalling turns.
 const ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES: u32 = 1;
+/// Maximum retries when a tool-less router call fails with `GatewayError::NeedsTools`.
+/// One deterministic retry (preferring an alternate model if available, plus an explicit tool-ban
+/// reminder) recovers occasional model slips without looping or falling back to research.
+const ROUTE_NEEDS_TOOLS_MAX_RETRIES: u32 = 1;
 
 fn structured_relations(
     refs: &[ThreadRef],
@@ -1121,7 +1125,7 @@ impl Core {
 
         // 7. Ambiguous or plain-text-referenced message -> bounded router model call raced against stop.
         enum RouteAttempt {
-            Routed(Result<Route>),
+            Routed(Result<std::result::Result<Route, crate::gateway::RouteAttemptError>>),
             Stopped,
         }
         let r0 = now();
@@ -1145,7 +1149,14 @@ impl Core {
                     })
                     .filter(|c| !c.offers.is_empty());
                 let mut unusable_retries = 0u32;
+                let mut needs_tools_retries = 0u32;
+                let mut excluded_model: Option<String> = None;
+                let mut no_tools_reminder = false;
                 let r = loop {
+                    let options = crate::gateway::RouteOptions {
+                        exclude_model: excluded_model.as_deref(),
+                        no_tools_reminder,
+                    };
                     let attempt = tokio::select! {
                         res = self.route_in_with_context(
                             ws,
@@ -1156,6 +1167,7 @@ impl Core {
                             super::RouteTurnContext {
                                 active_offers: active_offers.clone(),
                                 refs: &to.refs,
+                                options,
                             },
                         ) => RouteAttempt::Routed(res),
                         _ = stop.stopped() => RouteAttempt::Stopped,
@@ -1177,22 +1189,59 @@ impl Core {
                                 &RouteInfo::default(),
                             );
                         }
-                        RouteAttempt::Routed(Ok(r)) => break r,
-                        RouteAttempt::Routed(Err(crate::CoreError::Route(
-                            crate::gateway::RouteError::UnusableOutput(ref raw),
-                        ))) if unusable_retries < ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES => {
+                        RouteAttempt::Routed(Ok(Ok(r))) => break r,
+                        RouteAttempt::Routed(Ok(Err(ref attempt_err)))
+                            if matches!(
+                                attempt_err.error,
+                                crate::gateway::RouteError::UnusableOutput(_)
+                            ) && unusable_retries < ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES =>
+                        {
                             unusable_retries += 1;
                             tracing::warn!(
                                 run = %task.id,
                                 ws = %task.workspace_id,
                                 attempt = unusable_retries,
-                                "thread router returned unusable output ({raw}); retrying"
+                                "thread router returned unusable output ({}); retrying",
+                                attempt_err.error
                             );
                             metrics::counter!(
                                 "steve_router_retries_total",
                                 "reason" => "unusable_output"
                             )
                             .increment(1);
+                        }
+                        RouteAttempt::Routed(Ok(Err(ref attempt_err)))
+                            if matches!(
+                                attempt_err.error,
+                                crate::gateway::RouteError::ModelCall(
+                                    crate::gateway::GatewayError::NeedsTools
+                                )
+                            ) && needs_tools_retries < ROUTE_NEEDS_TOOLS_MAX_RETRIES =>
+                        {
+                            needs_tools_retries += 1;
+                            excluded_model =
+                                (!attempt_err.model.is_empty()).then(|| attempt_err.model.clone());
+                            no_tools_reminder = true;
+                            tracing::warn!(
+                                run = %task.id,
+                                ws = %task.workspace_id,
+                                attempt = needs_tools_retries,
+                                harness = %attempt_err.harness,
+                                model = %attempt_err.model,
+                                exclude_model = ?excluded_model,
+                                "thread router attempted tool use under tools_off; retrying once"
+                            );
+                            metrics::counter!(
+                                "steve_router_retries_total",
+                                "reason" => "needs_tools"
+                            )
+                            .increment(1);
+                        }
+                        RouteAttempt::Routed(Ok(Err(attempt_err))) => {
+                            lock(&self.0.thread.running_phase)
+                                .remove(&(ws.to_string(), space.to_string()));
+                            let err: crate::CoreError = attempt_err.error.into();
+                            return self.commit_route_failed(task, lease, steps, t0, guest, &err);
                         }
                         RouteAttempt::Routed(Err(e)) => {
                             lock(&self.0.thread.running_phase)

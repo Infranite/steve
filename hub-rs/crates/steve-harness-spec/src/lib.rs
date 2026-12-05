@@ -680,6 +680,13 @@ impl AdapterProperties {
     pub fn supports_full_access(&self) -> bool {
         self.full_access_mode().is_some()
     }
+
+    /// Whether this adapter enforces `tools_off` natively via `tools_off_meta` or
+    /// `tools_off_args` (instead of relying on ACP permission rejection alone).
+    pub fn tools_off_enforced(&self) -> bool {
+        self.tools_off_meta.as_ref().is_some_and(|v| !v.is_null())
+            || !self.tools_off_args.is_empty()
+    }
 }
 
 adapter_properties! {
@@ -741,6 +748,9 @@ adapter_properties! {
     /// What `session/new|load` adds to its `_meta` to switch the harness's built-in tools off for
     /// a call that uses none (a model call of Steve's own: cheaper, and nothing to guard).
     tools_off_meta: Option<Value> = None => Option<Value>, "Option::is_none", json;
+    /// Extra CLI flags appended on launch when `tools_off` is active (for adapters whose tool-off
+    /// switch is a verified CLI flag rather than `tools_off_meta`).
+    tools_off_args: Vec<String> = vec![] => Option<Vec<String>>, "Option::is_none", cloned;
     /// Its `inputTokens` include the cache reads (OpenAI's convention).
     usage_input_includes_cache: bool = false => Option<bool>, "Option::is_none", copied;
     /// Its `PromptResponse.usage` reports cumulative session token totals rather than per-turn

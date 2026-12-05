@@ -747,10 +747,29 @@ impl Models {
         if self.named() {
             return None;
         }
-        let h = self.harness(&self.steve().runs_on)?;
+        let primary = self.harness(&self.steve().runs_on);
+        if let Some(c) = primary
+            .as_ref()
+            .filter(|h| h.tools_off_enforced)
+            .and_then(Self::fast_choice)
+        {
+            return Some(c);
+        }
+        if let Some(c) = self
+            .harnesses()
+            .into_iter()
+            .filter(|h| h.ready == Some(true) && h.tools_off_enforced)
+            .find_map(|h| Self::fast_choice(&h))
+        {
+            return Some(c);
+        }
+        primary.as_ref().and_then(Self::fast_choice)
+    }
+
+    fn fast_choice(h: &Harness) -> Option<Choice> {
         Some(Choice {
             models: vec![h.fast_model()?],
-            harness: h.id,
+            harness: h.id.clone(),
             effort: None,
         })
     }
@@ -1115,6 +1134,7 @@ impl Models {
                 json!({
                     "id": h.id, "name": h.name, "builtin": h.builtin, "ready": h.ready,
                     "modes": h.modes,
+                    "tools_off_enforced": h.tools_off_enforced,
                     "judgments": h.offers_mode(steve_node_api::PermissionMode::Plan),
                     "efforts": canonical_efforts_shown(),
                     "effort_mode": h.effort_mode,
@@ -2103,5 +2123,59 @@ mod tests {
         assert!(touches_workspace_owner_setting_in(&schema, &custom_patch));
         assert!(!touches_workspace_owner_setting(&custom_patch));
         assert!(!touches_workspace_owner_setting_in(&schema, &member_patch));
+    }
+
+    #[test]
+    fn recommended_route_prefers_ready_tools_off_enforced_harness_and_exposes_flag() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, "antigravity", Some("gemini-pro"));
+        let m = Models::new(s, Defaults::default());
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.models = ["gemini-pro", "gemini-flash"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.models = ["claude-opus-5-5", "claude-haiku-5-5"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+
+        let rec = m
+            .recommended(purpose_of("route").unwrap())
+            .expect("route recommendation");
+        assert_eq!(rec.harness, CLAUDE_CODE);
+        assert_eq!(rec.models, vec!["claude-haiku-5-5"]);
+
+        let view = m.view("default");
+        let harnesses = view["harnesses"].as_array().unwrap();
+        let claude = harnesses.iter().find(|h| h["id"] == CLAUDE_CODE).unwrap();
+        let agy = harnesses.iter().find(|h| h["id"] == "antigravity").unwrap();
+        assert_eq!(claude["tools_off_enforced"], json!(true));
+        assert_eq!(agy["tools_off_enforced"], json!(false));
     }
 }
