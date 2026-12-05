@@ -301,6 +301,7 @@
   "modules.vault.need_passkey": "Register Touch ID or a passkey on this device first",
   "modules.vault.no_execution_node": "No execution Node is available for this session; secret-injected commands cannot run on the Hub",
   "modules.vault.not_initialized": "The vault isn't set up yet",
+  "modules.vault.owner_only": "Only this workspace's owner can manage the vault master key",
   "modules.vault.rotate_unreadable": "%{n} item(s) have a data key that does not open; the master key was not rotated",
   "modules.vault.rotating": "The master key is being rotated, please try again later",
   "modules.vault.scope.project": "Project %{name}",

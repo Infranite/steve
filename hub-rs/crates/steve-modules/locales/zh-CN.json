@@ -301,6 +301,7 @@
   "modules.vault.need_passkey": "先在这台设备上登记 Touch ID 或通行密钥",
   "modules.vault.no_execution_node": "当前会话没有可用的执行 Node，机密注入命令不能在 Hub 进程内运行",
   "modules.vault.not_initialized": "保险箱还没有启用",
+  "modules.vault.owner_only": "只有工作空间所有者可以管理保险箱主密钥",
   "modules.vault.rotate_unreadable": "有 %{n} 个条目的数据密钥打不开，没有轮换主密钥",
   "modules.vault.rotating": "主密钥正在轮换，请稍后再试",
   "modules.vault.scope.project": "项目 %{name}",

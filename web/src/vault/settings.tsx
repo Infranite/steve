@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { TextField } from "@/components/ui/input"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Row, Empty, go, Panel, Section, Loading, FieldRow, Notice } from "@/ui"
-import { tm } from "@/store"
+import { st, tm, useShellStore } from "@/store"
 import { vaultApi, keyStoreState } from "@/api/vault"
 import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -19,6 +19,8 @@ export const VAULT_CAT: [string, string, any, string] = lazy<[string, string, an
 
 export function VaultSettingsPane() {
   const t = useT()
+  useShellStore()
+  const wsOwner = st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
   const L = useHubQuery(["vault", "settings"], async () => {
     const status = await vaultApi.status()
     const passkeys = status.initialized ? await vaultApi.passkeys().then(
@@ -31,14 +33,16 @@ export function VaultSettingsPane() {
   if (L.loading) return <Loading />
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
   const { status: s, passkeys } = L.data
-  if (!s.initialized) return <Panel><Row title={t("vault:settings.notEnabled")} sub={t("vault:settings.notEnabledSub")} onClick={() => go("#/vault")} controls><Button size="sm" variant="outline" onClick={() => go("#/vault")}>{t("vault:settings.goEnable")}</Button></Row></Panel>
+  if (!s.initialized) return wsOwner
+    ? <Panel><Row title={t("vault:settings.notEnabled")} sub={t("vault:settings.notEnabledSub")} onClick={() => go("#/vault")} controls><Button size="sm" variant="outline" onClick={() => go("#/vault")}>{t("vault:settings.goEnable")}</Button></Row></Panel>
+    : <Panel><Row title={t("vault:settings.notEnabled")} sub={t("vault:settings.notEnabledOwnerOnly")} data-vault-owner-only /></Panel>
   if (rotated) return <RecoveryCode title={t("vault:recovery.newTitle")} code={rotated} onDone={() => { setRotated(null); void L.reload() }} />
   const bad = s.keychain !== "ok"
   const recover = <Section label={t("vault:settings.recoverSection")} note={t("vault:settings.recoverNote")} data-vault-recover>
-    <Panel><FieldRow autoComplete="off" onSubmit={async (e) => { e.preventDefault(); const r = await act(() => vaultApi.recover(code.trim()), t("vault:settings.recovered")); setCode(""); if (r) void L.reload() }}>
+    <Panel>{wsOwner ? <FieldRow autoComplete="off" onSubmit={async (e) => { e.preventDefault(); const r = await act(() => vaultApi.recover(code.trim()), t("vault:settings.recovered")); setCode(""); if (r) void L.reload() }}>
       <TextField size="sm" className="min-w-0 flex-1" inputClassName="font-mono" aria-label={t("vault:recovery.label")} type="password" autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} placeholder={t("vault:settings.recoverPlaceholder")} data-recover-code />
       <Button size="sm" variant={bad ? "default" : "outline"} type="submit" disabled={busy || !code.trim()} data-recover>{t("vault:settings.recover")}</Button>
-    </FieldRow></Panel>
+    </FieldRow> : <div className="px-3 py-3 type-callout text-muted-foreground" data-vault-recover-owner-only>{t("vault:settings.ownerOnly")}</div>}</Panel>
   </Section>
   return (
     <div className="flex flex-col gap-8" data-vault-settings-pane>
@@ -46,7 +50,7 @@ export function VaultSettingsPane() {
         <AlertDialogHeader><AlertDialogTitle>{t("vault:settings.deletePasskeyTitle", { name: rm?.name })}</AlertDialogTitle><AlertDialogDescription>{t("vault:settings.deletePasskeyBody")}</AlertDialogDescription></AlertDialogHeader>
         <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={async () => { if (rm && await act(() => vaultApi.deletePasskey(rm.id), t("vault:item.deleted"))) void L.reload() }}>{t("common:action.delete")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent></AlertDialog>
-      <AlertDialog open={ask} onOpenChange={setAsk}><AlertDialogContent>
+      <AlertDialog open={wsOwner && ask} onOpenChange={setAsk}><AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>{t("vault:settings.rotateTitle")}</AlertDialogTitle><AlertDialogDescription>{t("vault:settings.rotateBody")}</AlertDialogDescription></AlertDialogHeader>
         <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction onClick={async () => { const r = await act(() => vaultApi.rotate()); if (r) setRotated(r.recovery_code) }} data-rotate-confirm>{t("vault:settings.rotate")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent></AlertDialog>
@@ -64,7 +68,9 @@ export function VaultSettingsPane() {
       {/* where the key is, its version and the rotation: one row, not four that repeat the store's name */}
       <Section label={t("vault:settings.masterKey")} note={t("vault:settings.rotateRowSub")}><Panel>
         <Row title={s.keystore?.label ?? t("vault:settings.macKeychain")} sub={s.rotating ? t("vault:settings.rotating") : t("vault:settings.keySub", { v: s.kek_version })} data-keystore={s.keystore?.kind ?? "keychain"} data-keychain-state={s.keychain}>
-          <Button size="sm" variant="outline" disabled={busy || s.rotating || bad} onClick={() => setAsk(true)} data-rotate>{t("vault:settings.rotate")}</Button></Row>
+          {wsOwner
+            ? <Button size="sm" variant="outline" disabled={busy || s.rotating || bad} onClick={() => setAsk(true)} data-rotate>{t("vault:settings.rotate")}</Button>
+            : <span className="type-footnote text-muted-foreground" data-vault-rotate-owner-only>{t("vault:settings.ownerOnly")}</span>}</Row>
       </Panel></Section>
       {!bad && recover}
     </div>
