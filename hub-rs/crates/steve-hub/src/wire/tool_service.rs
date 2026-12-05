@@ -139,6 +139,7 @@ pub(super) async fn research_registry(
         .into_iter()
         .filter(|t| t.read_only)
         .filter(|t| !SESSION_ONLY_READ_TOOLS.contains(&t.name.as_str()))
+        .filter(|t| t.name != super::diagnostics::TOOL)
         .filter(|t| scope.has_cal_read || !steve_calendar::tools::handles(&t.name))
         .filter(|t| scope.owner_only || t.name != "steve_secret_list")
         .collect();
@@ -186,7 +187,7 @@ pub(super) fn authorize_cached_research_builtin(
     if target == "steve_secret_list" && !scope.owner_only {
         return false;
     }
-    if steve_calendar::tools::handles(target) {
+    if target == super::diagnostics::TOOL || steve_calendar::tools::handles(target) {
         return false;
     }
     if matches!(
@@ -242,6 +243,9 @@ pub(super) async fn call_research_builtin(
     if target == "steve_secret_list" && !scope.owner_only {
         return Err(super::research_mcp::REFUSED.into());
     }
+    if target == super::diagnostics::TOOL {
+        return Err(format!("Call {target} directly instead of through {CALL}."));
+    }
     if steve_calendar::tools::handles(target) {
         return Err(if scope.has_cal_read {
             format!("Call {target} directly instead of through {CALL}.")
@@ -254,8 +258,7 @@ pub(super) async fn call_research_builtin(
     }
     if matches!(
         target,
-        super::diagnostics::TOOL
-            | super::research_mcp::ITEMS_SEARCH
+        super::research_mcp::ITEMS_SEARCH
             | super::research_mcp::ITEM_READ
             | super::research_mcp::SESSIONS_LIST
             | steve_knowledge::tools::SEARCH

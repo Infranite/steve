@@ -943,11 +943,10 @@ async fn record_command_audit_with_channels(
         .ok()
         .filter(|_| meta.records_knowledge)
         .map(|text| build_tool_knowledge(scope, &meta.tool, meta.source, text));
-    let requires_private_audit = !scope.owner_only
-        && knowledge.as_ref().is_some_and(|k| {
-            !matches!(k.visibility, steve_store::base::Visibility::Space(_))
-                && !k.text.trim().is_empty()
-        });
+    let requires_private_audit = knowledge.as_ref().is_some_and(|k| {
+        !matches!(k.visibility, steve_store::base::Visibility::Space(_))
+            && !k.text.trim().is_empty()
+    });
     let ws = run.workspace_id.clone();
     let origin = run.origin_message_id.clone();
     let run_id = run.id.clone();
@@ -1326,7 +1325,7 @@ async fn call_tools_call(
             msg,
         );
     }
-    if steve_channels::im_conv_mcp::handles(&inner) {
+    if inner == super::diagnostics::TOOL || steve_channels::im_conv_mcp::handles(&inner) {
         let msg = format!("Call {inner} directly instead of through {TOOLS_CALL}.");
         return registry_error(
             inner.clone(),
@@ -1877,6 +1876,14 @@ pub(super) async fn authorize_cached_tool(
         else {
             return false;
         };
+        if audit.iter().any(|a| {
+            a.via_registry
+                && a.tool == super::diagnostics::TOOL
+                && a.outcome != CallOutcomeKind::Refused.as_str()
+                && a.outcome != CallOutcomeKind::Error.as_str()
+        }) {
+            return false;
+        }
         let audited_connectors: Vec<String> = audit
             .into_iter()
             .filter(|a| a.via_registry && a.source == "connector")
@@ -2744,6 +2751,39 @@ mod tests {
                 assert!(
                     audit_res.is_err(),
                     "MUST-3: missing origin during private external audit must fail closed"
+                );
+
+                let dm_scope = CommandToolScope {
+                    tier: CommandToolTier::FullReadOnly,
+                    boundary: CommandBoundary::Internal,
+                    space_disclosure: Level::Public,
+                    ws: "default".into(),
+                    space_id: "spc_dm".into(),
+                    connection_id: "con_1".into(),
+                    user_id: "usr_owner".into(),
+                    owner_only: true,
+                    has_cal_read: false,
+                    external_or_unknown: false,
+                };
+                let dm_audit_res = record_command_audit_with_channels(
+                    w.tools.channels.clone(),
+                    &run,
+                    &dm_scope,
+                    CallAuditMeta {
+                        tool: "connector:fixture/con_1/search".into(),
+                        metric_tool: TOOLS_CALL.into(),
+                        source: "connector",
+                        via_registry: true,
+                        records_knowledge: true,
+                        refused: false,
+                    },
+                    &Ok("PRIVATE_DM_PAYLOAD_MUST_AUDIT".into()),
+                    10,
+                )
+                .await;
+                assert!(
+                    dm_audit_res.is_err(),
+                    "OBS-3: missing origin during owner_only private audit must also fail closed"
                 );
                 w.domain.shutdown().await;
             });
