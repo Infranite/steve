@@ -144,6 +144,7 @@ export default {
     catSub: "Items (including personal-only); master key, recovery code, rotation",
     notEnabled: "The vault isn't turned on yet",
     notEnabledSub: "Turn it on to register passkeys and manage the recovery code",
+    notEnabledOwnerOnly: "Ask this workspace's owner to enable the vault.",
     goEnable: "Turn on",
     deletePasskeyTitle: "Delete passkey “{{name}}”?",
     deletePasskeyBody: "This device can no longer use it to view values; you'll need to register again.",

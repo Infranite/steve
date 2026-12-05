@@ -8,7 +8,7 @@
  * 5. G then S keyboard chord opens Settings.
  * 6. Opens EVERY single one of the 21 categories (+ nested sub-routes: node detail, account detail, GitHub, vault item)
  *    with zero pageerrors and verifies non-blank expected DOM, including:
- *    - `general` still keeps "打开时进入" (`data-select="home"`) untouched (brief #7)
+ *    - `general` omits retired B1 `home` ("打开时进入", `data-select="home"`) setting
  *    - `profile` renders avatar, call, call_external, lang, timezone (`UserTimezoneControl`)
  *    - `myconn` shows ONLY personal connections; `connections` shows ONLY shared/company connections + GitHub repos + accounts & match rules
  *    - `mydevices` shows Nodes + Clients + Passkeys (local verification) + Access tokens
@@ -40,7 +40,7 @@ const bots = [
   { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
 ]
 
-function makeMocks({ owner = true, botPatches = [] } = {}) {
+function makeMocks({ owner = true, botPatches = [], vaultInitialized = true } = {}) {
   const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
   const meUser = owner
     ? { id: "usr_owner", party_id: "p_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: "owner" }
@@ -395,7 +395,11 @@ function makeMocks({ owner = true, botPatches = [] } = {}) {
     if (p === "/api/connections/adapters") return json([])
     if (p === "/api/github") return json(ghOverview)
     if (p.startsWith("/api/github/ghr_1/")) return json([])
-    if (p === "/api/vault/status") return json({ initialized: true, keychain: "ok", kek_version: 2, rotating: false, passkeys: 1, keystore: { kind: "keychain", label: "macOS 钥匙串" } })
+    if (p === "/api/vault/status") {
+      return json(vaultInitialized
+        ? { initialized: true, keychain: "ok", kek_version: 2, rotating: false, passkeys: 1, keystore: { kind: "keychain", label: "macOS 钥匙串" } }
+        : { initialized: false, keychain: "ok", kek_version: null, rotating: false, passkeys: 0 })
+    }
     if (p === "/api/vaults") return json([{ id: "v_shared", name: "共享保险箱", scope: "shared", backend: "local", items: 1 }])
     if (p === "/api/vault/templates") return json([{ id: "login", name: "网站登录", fields: [], default_sensitivity: "normal", source: "builtin" }])
     if (p === "/api/vault/items") return json([vaultItem])
@@ -475,7 +479,7 @@ function makeMocks({ owner = true, botPatches = [] } = {}) {
   }
 }
 
-async function openPage({ owner = true, width = 1512, height = 900, scheme = "light", hash = "/#/items" } = {}) {
+async function openPage({ owner = true, width = 1512, height = 900, scheme = "light", hash = "/#/items", vaultInitialized = true } = {}) {
   const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width, height }, reducedMotion: "reduce", colorScheme: scheme })
   const page = await ctx.newPage()
   page.setDefaultTimeout(10_000)
@@ -483,7 +487,7 @@ async function openPage({ owner = true, width = 1512, height = 900, scheme = "li
   const botPatches = []
   page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
-  await page.route("**/*", makeMocks({ owner, botPatches }))
+  await page.route("**/*", makeMocks({ owner, botPatches, vaultInitialized }))
   await page.goto(base + hash)
   return { ctx, page, errors, botPatches }
 }
@@ -763,6 +767,64 @@ try {
       for (const k of ["harness", "model", "reasoning_effort", "fallback_surfaces"]) {
         assert.equal(k in memberPatch, false, `non-admin Steve save must omit ${k} to avoid 403`)
       }
+      // S-4: unified #/settings/vault shows read-only owner-only notices for recovery and rotation when not workspace owner
+      await page.goto(base + "/#/settings/vault")
+      await page.locator('[data-settings-pane="vault"] [data-vault-unified]').waitFor()
+      const recoverOwnerOnly = page.locator("[data-vault-recover-owner-only]")
+      await recoverOwnerOnly.waitFor()
+      assert.equal(await recoverOwnerOnly.getAttribute("role"), "listitem")
+      assert.match(await recoverOwnerOnly.innerText(), /只有工作空间所有者可以轮换或恢复主密钥/)
+      const rotateOwnerOnly = page.locator("[data-vault-rotate-owner-only]")
+      await rotateOwnerOnly.waitFor()
+      assert.match(await rotateOwnerOnly.innerText(), /只有工作空间所有者可以轮换或恢复主密钥/)
+      assert.equal(await page.locator("[data-rotate]").count(), 0, "non-owner sees no rotate button on unified vault page")
+      assert.equal(await page.locator("[data-recover]").count(), 0, "non-owner sees no recover button on unified vault page")
+      assert.equal(await page.locator("[data-recover-code]").count(), 0, "non-owner sees no recover input on unified vault page")
+      // Initialized PasskeysSection stays ungated for personal passkeys on #/settings/mydevices
+      await page.goto(base + "/#/settings/mydevices")
+      await page.locator("[data-passkeys-section]").waitFor()
+      const memberPasskey = page.locator('[data-passkeys-section] [data-passkey="MacBook Pro Touch ID"]')
+      await memberPasskey.waitFor()
+      assert.equal(await memberPasskey.locator("button").isDisabled(), false, "member can delete own passkey")
+      assert.equal(await page.locator("[data-passkeys-section] [data-vault-owner-only]").count(), 0)
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 2b. Uninitialized vault on #/settings/mydevices: non-owner gets read-only owner-only hint (no click / no 去启用 / no chevron); workspace owner keeps 去启用 link
+  {
+    const { ctx, page, errors } = await openPage({ owner: false, width: 1512, hash: "/#/settings/mydevices", vaultInitialized: false })
+    try {
+      await page.locator("[data-passkeys-section]").waitFor()
+      const ownerOnlyRow = page.locator("[data-passkeys-section] [data-vault-owner-only]")
+      await ownerOnlyRow.waitFor()
+      assert.equal(await ownerOnlyRow.getAttribute("role"), "listitem")
+      assert.equal(await ownerOnlyRow.getAttribute("tabindex"), null, "owner-only hint row must not be focusable/clickable")
+      const rowText = await ownerOnlyRow.innerText()
+      assert.match(rowText, /保险箱还没有启用/)
+      assert.match(rowText, /请联系工作空间所有者启用保险箱/)
+      assert.equal(rowText.includes("去启用"), false, "non-owner must not see 去启用 on #/settings/mydevices")
+      assert.equal(await ownerOnlyRow.locator("svg").count(), 1, "only tile icon rendered, no chevron")
+      await ownerOnlyRow.click()
+      assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices", "clicking owner-only hint does not navigate")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, width: 1512, hash: "/#/settings/mydevices", vaultInitialized: false })
+    try {
+      const section = page.locator("[data-passkeys-section]")
+      await section.waitFor()
+      assert.equal(await section.locator("[data-vault-owner-only]").count(), 0)
+      const enableRow = section.locator('[role="button"], [role="listitem"]').filter({ hasText: "去启用" }).first()
+      await enableRow.waitFor()
+      await enableRow.click()
+      await page.waitForFunction(() => location.hash === "#/settings/vault")
+      await page.locator("[data-vault-init]").waitFor()
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()

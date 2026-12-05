@@ -140,6 +140,7 @@ export default {
     catSub: "条目（可以只给自己用）；主密钥、恢复码、轮换",
     notEnabled: "保险箱还没有启用",
     notEnabledSub: "启用后可以登记通行密钥、管理恢复码",
+    notEnabledOwnerOnly: "请联系工作空间所有者启用保险箱。",
     goEnable: "去启用",
     deletePasskeyTitle: "删除通行密钥“{{name}}”？",
     deletePasskeyBody: "删除后这台设备上不能再用它查看原值，要重新登记。",

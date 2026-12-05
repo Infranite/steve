@@ -37,6 +37,8 @@ export const VAULT_CAT: [string, string, any, string] = lazy<[string, string, an
 /** Local verification (Touch ID / passkeys), living exclusively in 设置 · 我的 · 我的设备 (Appendix D). */
 export function PasskeysSection() {
   const t = useT()
+  useShellStore()
+  const wsOwner = isWorkspaceOwner()
   const L = useHubQuery(
     ["vault", "passkeys-section"],
     async () => {
@@ -93,15 +95,24 @@ export function PasskeysSection() {
             </Button>
           </Row>
         ) : !L.data?.status.initialized ? (
-          <Row
-            icon={<Tile I={FingerprintIcon} />}
-            title={t("vault:settings.notEnabled")}
-            sub={t("vault:settings.notEnabledSub")}
-            onClick={() => go("#/settings/vault")}
-          >
-            <span className="type-footnote text-muted-foreground">{t("vault:settings.goEnable")}</span>
-            <Chevron />
-          </Row>
+          wsOwner ? (
+            <Row
+              icon={<Tile I={FingerprintIcon} />}
+              title={t("vault:settings.notEnabled")}
+              sub={t("vault:settings.notEnabledSub")}
+              onClick={() => go("#/settings/vault")}
+            >
+              <span className="type-footnote text-muted-foreground">{t("vault:settings.goEnable")}</span>
+              <Chevron />
+            </Row>
+          ) : (
+            <Row
+              icon={<Tile I={FingerprintIcon} />}
+              title={t("vault:settings.notEnabled")}
+              sub={t("vault:settings.notEnabledOwnerOnly")}
+              data-vault-owner-only
+            />
+          )
         ) : (
           <>
             {L.data.error ? (
