@@ -3,7 +3,7 @@ import { lazyView } from "@/lazy"
 import { useEffect, useLayoutEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
-import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { CHAT_SIDEBAR_COOKIE_NAME, SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Input } from "@/components/ui/input"
@@ -402,7 +402,7 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
   if (legacyTarget) return null
   const resolvedSettings = inSettings ? resolveSettingsCategory(b, { hubAdmin: owner, isDesktop }) : null
   const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
-  const view =
+  const nonChatView =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
     a === "inbox" ? <InboxView /> :
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
@@ -426,15 +426,23 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
         const target = a === "c" && b ? parseImRouteSegment(b) : undefined
         return <ImPage space={target?.space} focusMessage={target?.messageId} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
       })()
-      : <ChatView />
+      : null
+  const inChat = !nonChatView
+  const view = nonChatView ?? <ChatView />
   const insetRoute =
     (a === "c" && b) || a === "im" ? "im"
     : a.split("?")[0] === "calendar" ? "calendar"
     : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
-      {/* Entering Settings forces the desktop sidebar expanded without overwriting sidebar_state cookie; leaving restores the rail. */}
-      <SidebarProvider open={inSettings ? true : undefined} className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">
+      {/* Chat defaults collapsed via sidebar_state_chat so the todos pane + chat stay roomy; other pages default
+       * expanded via sidebar_state; Settings locks expanded without overwriting either cookie. */}
+      <SidebarProvider
+        cookieName={inChat ? CHAT_SIDEBAR_COOKIE_NAME : SIDEBAR_COOKIE_NAME}
+        defaultOpen={!inChat}
+        open={inSettings ? true : undefined}
+        className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]"
+      >
         {inSettings ? <SettingsSidebar activeCat={activeSettingsCat} /> : <Sidebar route={a} />}
         <SidebarInset className="relative min-w-0 overflow-hidden [view-transition-name:page]" key={currentHub() + "/" + workspace + "/" + insetRoute}><HubLostBanner /><HoldBanner /><LocalNodeBanner /><div className="min-h-0 flex-1">{view}</div></SidebarInset>
         <MobileTabs route={a} />

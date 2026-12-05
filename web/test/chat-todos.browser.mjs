@@ -38,7 +38,8 @@ const baseItems = [
   { id: "ST-201", ws: "ws_1", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_rate"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 50 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-204", ws: "ws_1", no: 204, title: "订单导出分页", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_pr"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_codex", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 32 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-205", ws: "ws_1", no: 205, title: "修复对账任务凌晨超时", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "high", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 10 * 60_000, updated: NOW - 5 * 60_000, goals: 1, tags: [], plan_done: 3, plan_total: 5, detail_stamp: 0, has_branch: true },
-  { id: "ST-206", ws: "ws_1", no: 206, title: "和财务对齐预算", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "steve", source: "calendar", created: NOW - 25 * 60_000, updated: NOW - 21 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  // ST-206 & ST-207 stay active (subtasks / live session) so running shows zero "没有在运行".
+  { id: "ST-206", ws: "ws_1", no: 206, title: "和财务对齐预算", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["workflow"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "steve", source: "calendar", created: NOW - 25 * 60_000, updated: NOW - 21 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-207", ws: "ws_1", no: 207, title: "Q4 OnCall 复盘要点", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "bot_codex", source: "chat", created: NOW - 15 * 60_000, updated: NOW - 6 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-208", ws: "ws_1", no: 208, title: "官网定价页改版", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_we", bot_id: "bot_codex", source: "chat", created: NOW - 45 * 60_000, updated: NOW - 41 * 60_000, goals: 1, tags: [], plan_done: 2, plan_total: 4, detail_stamp: 0, has_branch: false },
   { id: "ST-190", ws: "ws_1", no: 190, title: "修复流水回调幂等键", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_codex", source: "chat", created: at(8, 30), updated: at(9, 10), goals: 1, tags: [], plan_done: 3, plan_total: 3, detail_stamp: 0, has_branch: false },
@@ -48,6 +49,8 @@ const baseItems = [
 
 const baseSessions = [
   { id: "sess_claude", ws: "ws_1", no: 12, item_id: "ST-205", bot_id: "bot_claude", harness: "claude", model: "claude-opus-4", cwd: "/srv/billing-api", title: "修复对账任务凌晨超时", status: "running", created: NOW - 5 * 60_000, updated: NOW - 5 * 60_000, readonly: false, busy: true, queued: 0 },
+  { id: "sess_oncall", ws: "ws_1", no: 13, item_id: "ST-207", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/ops-handbook", title: "Q4 OnCall 复盘要点", status: "running", created: NOW - 6 * 60_000, updated: NOW - 6 * 60_000, readonly: false, busy: true, queued: 0 },
+  { id: "sess_web", ws: "ws_1", no: 14, item_id: "ST-208", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/website", title: "官网定价页改版", status: "running", created: NOW - 41 * 60_000, updated: NOW - 41 * 60_000, readonly: false, busy: true, queued: 0 },
   { id: "sess_pr", ws: "ws_1", no: 11, item_id: "ST-204", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/billing-api", title: "订单导出分页", status: "idle", created: NOW - 35 * 60_000, updated: NOW - 32 * 60_000, readonly: false, busy: false, queued: 0 },
 ]
 
@@ -79,10 +82,12 @@ async function openChat({
   theme = "light",
   width = 1512,
   height = 982,
-  sidebarCollapsed = false,
   todosSeed = baseTodos,
+  extraItems = [],
+  hash = "/#/",
 } = {}) {
   const todos = todosSeed.map((x) => ({ ...x }))
+  const itemsPayload = [...baseItems, ...extraItems]
   const addedTodos = []
   const context = await browser.newContext({
     viewport: { width, height },
@@ -96,13 +101,12 @@ async function openChat({
   await page.clock.setFixedTime(NOW)
   page.on("pageerror", (e) => errors.push(e.message))
 
-  await page.addInitScript(({ lang, theme, sidebarCollapsed }) => {
+  await page.addInitScript(({ lang, theme }) => {
     localStorage.setItem("steve-lang", lang)
     localStorage.setItem("steve-onboarded", "1")
     localStorage.setItem("steve-theme", theme)
     localStorage.setItem("steve-chat-rail", "0")
-    document.cookie = `sidebar_state=${sidebarCollapsed ? "false" : "true"}; path=/`
-  }, { lang, theme, sidebarCollapsed })
+  }, { lang, theme })
 
   await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname
@@ -135,7 +139,7 @@ async function openChat({
         cursor: "1",
         views: {
           decision: baseDecisions,
-          item: baseItems,
+          item: itemsPayload,
           session: baseSessions,
           message: { views: chatMessages, next: null, rev: 1 },
         },
@@ -210,19 +214,29 @@ async function openChat({
     return json({ error: "fixture" }, 404)
   })
 
-  await page.goto(base + "/#/")
-  await page.locator("[data-chat-page]").waitFor()
+  await page.goto(base + hash)
+  if (hash === "/#/") await page.locator("[data-chat-page]").waitFor()
+  else await page.locator("[data-slot=sidebar]").waitFor()
   return { context, page, addedTodos }
 }
 
 try {
-  // 1. Desktop zh-CN (1512, collapsed rail matching wide-1512.png): 4 groups, project tags, filter menu, reload persistence
+  // 1. Desktop zh-CN (1512, collapsed rail BY DEFAULT with zero cookies): 4 groups, zero "没有在运行",
+  // ItemRef has no trailing middot, lazy Markdown finishes rendering, filter menu, reload persistence
   {
-    const { context, page, addedTodos } = await openChat({ width: 1512, height: 982, theme: "light", sidebarCollapsed: true })
+    const { context, page, addedTodos } = await openChat({ width: 1512, height: 982, theme: "light" })
     try {
+      assert.equal(
+        await page.locator("[data-slot=sidebar]").getAttribute("data-state"),
+        "collapsed",
+        "Chat page must default to collapsed icon rail without preset cookie",
+      )
+      assert.equal(await page.evaluate(() => document.cookie), "", "initial Chat load must not set cookies")
       const pane = page.locator("[data-chat-todos]")
       await pane.waitFor()
       await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      // Wait for lazy markdown chunk so "**47 分钟**" renders bold deterministically.
+      await page.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
       await page.evaluate(() => document.fonts.ready)
 
       // 4 groups and expected counts
@@ -231,11 +245,13 @@ try {
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
       assert.equal((await pane.locator('[data-chat-todos-done-count]').innerText()).trim(), "4")
 
-      // Project tags BA, OH, WE and unattached source icon rendered
+      // Project tags BA, OH, WE and active subtitles (zero "没有在运行")
       const paneText = await pane.innerText()
-      for (const expected of ["BA", "OH", "WE", "billing-api", "ops-handbook", "website", "日程", "邮件", "周会纪要"]) {
+      for (const expected of ["BA", "OH", "WE", "billing-api", "ops-handbook", "website", "日程", "邮件", "周会纪要", "正在做", "等子任务完成"]) {
         assert.ok(paneText.includes(expected), `missing ${expected} in pane`)
       }
+      assert.ok(!paneText.includes("没有在运行"), "running group must never show 没有在运行")
+
 
       if (shots) await page.screenshot({ path: `${shots}/1512-light.png`, animations: "disabled" })
 
@@ -348,7 +364,7 @@ try {
       sources: [],
       people: [],
     }))
-    const { context, page } = await openChat({ width: 1512, height: 982, sidebarCollapsed: true, todosSeed: manyTodos })
+    const { context, page } = await openChat({ width: 1512, height: 982, todosSeed: manyTodos })
     try {
       const pane = page.locator("[data-chat-todos]")
       await pane.locator('[data-chat-todos-overflow="todo"]').waitFor()
@@ -371,16 +387,18 @@ try {
     [390, 844, "light", "390-light.png"],
     [390, 844, "dark", "390-dark.png"],
   ]) {
-    const { context, page } = await openChat({ width, height, theme, sidebarCollapsed: width >= 1024 })
+    const { context, page } = await openChat({ width, height, theme })
     try {
       if (width >= 1024) {
         await page.locator("[data-chat-todos]").waitFor()
         assert.equal(await page.locator("[data-chat-todos]").isVisible(), true)
+        assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "collapsed")
       } else {
         assert.equal(await page.locator("[data-chat-todos]").isVisible(), false, "mobile keeps existing mobile chat layout")
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
         assert.equal(overflow, 0, "no mobile horizontal overflow")
       }
+      await page.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
       await page.evaluate(() => document.fonts.ready)
       if (shots) await page.screenshot({ path: `${shots}/${shot}`, animations: "disabled" })
     } finally {
@@ -388,8 +406,10 @@ try {
     }
   }
 
+  // 4. English locale + idle items excluded from "In progress"
   {
-    const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, sidebarCollapsed: true })
+    const idleItem = { id: "ST-209", ws: "ws_1", no: 209, title: "Idle background audit", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 90 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
+    const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, extraItems: [idleItem] })
     try {
       const pane = page.locator("[data-chat-todos]")
       await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
@@ -397,9 +417,68 @@ try {
       for (const word of ["All todos", "All projects", "Decisions", "My todos", "In progress", "Done today", "All items"]) {
         assert.ok(txt.includes(word), `missing English label ${word}`)
       }
+      assert.ok(!txt.includes("Nothing running"), "idle items must not show Nothing running in In progress")
+      assert.equal(await pane.locator('[data-chat-todo-row="item:ST-209"]').count(), 0)
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
       assert.doesNotMatch(txt, /chatTodos\./)
     } finally {
       await context.close()
+    }
+  }
+
+  // 5. Chat sidebar cookie independence: ⌘B expand survives reload on Chat, other pages stay expanded until
+  // toggled separately, and Settings locks expanded without overwriting sidebar_state_chat
+  {
+    const { context, page } = await openChat({ width: 1512, height: 982 })
+    try {
+      const state = () => page.locator("[data-slot=sidebar]").getAttribute("data-state")
+      assert.equal(await state(), "collapsed")
+
+      // Expand on Chat via ⌘B -> writes sidebar_state_chat=true, keeps sidebar_state unset, survives reload
+      await page.keyboard.press("ControlOrMeta+b")
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
+      await page.reload()
+      await page.locator("[data-chat-todos]").waitFor()
+      assert.equal(await state(), "expanded", "Chat expansion survives reload")
+
+      // Switch to #/items -> independent cookie (defaults expanded), collapsing it leaves Chat expanded
+      await page.locator('[data-nav="items"]').click()
+      await page.locator('[data-nav="items"][aria-current="page"]').waitFor()
+      assert.equal(await state(), "expanded")
+      await page.keyboard.press("ControlOrMeta+b")
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "collapsed")
+      assert.match(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=false/)
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      await page.locator('[data-nav="chat"]').click()
+      await page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+      await page.locator("[data-chat-page]").waitFor()
+      assert.equal(await state(), "expanded", "collapsing Items does not overwrite Chat sidebar memory")
+    } finally {
+      await context.close()
+    }
+
+    // Starting on Items (expanded) -> Chat (collapsed) -> Settings (locked expanded) -> Esc back to Chat (still collapsed)
+    const s2 = await openChat({ width: 1512, height: 982, hash: "/#/items" })
+    try {
+      const state = () => s2.page.locator("[data-slot=sidebar]").getAttribute("data-state")
+      assert.equal(await state(), "expanded", "Items starts expanded")
+      await s2.page.locator('[data-nav="chat"]').click()
+      await s2.page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+      await s2.page.locator("[data-chat-page]").waitFor()
+      assert.equal(await state(), "collapsed", "navigating from Items to Chat defaults Chat collapsed")
+      await s2.page.keyboard.press("g")
+      await s2.page.keyboard.press("s")
+      await s2.page.locator("[data-settings-sidebar]").waitFor()
+      assert.equal(await state(), "expanded", "Settings forces sidebar expanded")
+      assert.doesNotMatch(await s2.page.evaluate(() => document.cookie), /sidebar_state_chat/)
+      await s2.page.keyboard.press("Escape")
+      await s2.page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+      await s2.page.locator("[data-chat-page]").waitFor()
+      assert.equal(await state(), "collapsed", "leaving Settings restores Chat collapsed rail")
+    } finally {
+      await s2.context.close()
     }
   }
 

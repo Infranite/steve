@@ -502,7 +502,9 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     if (decideItemIds.has(item.id)) continue
     const live = isItemRunning ? isItemRunning(item.id) : itemRunningFromSessions(item.id)
     const state = itemState(item, live)
-    if (laneOf(state) !== "running") continue
+    // "idle" items have no active session, queue, dispatch, subtasks, or closeout; exclude them from "进行中"
+    // so the list never contradicts itself with "没有在运行" (users can still reach them via 全部事项).
+    if (laneOf(state) !== "running" || state.kind === "idle") continue
 
     const active = activeSessionForItem(item.id, sessions)
     const proj = projectInfo(item.project)
@@ -528,7 +530,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       dueUrgent: false,
       urgent: false,
       sortAt: startedAt,
-      priorityRank: state.kind === "idle" ? 1 : 0,
+      priorityRank: 0,
     })
   }
 

@@ -243,10 +243,12 @@ test("applyProjectFilterAndCap folds urgent rows from other sources, counts accu
       item({ id: "ST-A", t: "Alpha review", st: "wait", project: "p_a" }),
       item({ id: "ST-A2", t: "Alpha task", st: "run", project: "p_a" }),
       item({ id: "ST-B", t: "Beta review", st: "wait", project: "p_b" }),
-      item({ id: "ST-B2", t: "Beta task", st: "run", project: "p_b" }),
-      item({ id: "ST-UN", t: "Unattached task", st: "run", project: null }),
+      item({ id: "ST-B2", t: "Beta task", st: "run", project: "p_b", dispatching: true }),
+      item({ id: "ST-UN", t: "Unattached task", st: "run", project: null, waitingSubtasks: true }),
     ],
-    sessions: [],
+    sessions: [
+      session({ id: "s_a2", item_id: "ST-A2", status: "running", created: NOW - 10 * MIN, updated: NOW - 10 * MIN }),
+    ],
     todos,
   })
 
@@ -312,4 +314,38 @@ test("sessionStorage project filter persistence respects workspace isolation, TT
   // Reconciles missing project back to "all"
   assert.deepEqual(reconcileProjectFilter({ kind: "project", projectId: "gone" }, new Set(["p_bill"])), { kind: "all" })
   assert.deepEqual(reconcileProjectFilter({ kind: "none" }, new Set(["p_bill"])), { kind: "none" })
+})
+
+test("buildChatTodoRows excludes idle items from running while keeping genuinely active items", () => {
+  const projects = [{ id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false }]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions: [],
+    items: [
+      item({ id: "ST-IDLE", t: "没有在运行的空闲事项", st: "run", project: "p_bill", updated: NOW - 3 * MIN }),
+      item({ id: "ST-WORK", t: "正在跑会话", st: "run", project: "p_bill", updated: NOW - 4 * MIN }),
+      item({ id: "ST-DISP", t: "正在分配执行者", st: "run", project: "p_bill", dispatching: true, updated: NOW - 5 * MIN }),
+      item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", queued: 1, updated: NOW - 6 * MIN }),
+      item({ id: "ST-SUB", t: "等待子任务", st: "run", project: "p_bill", waitingSubtasks: true, updated: NOW - 7 * MIN }),
+      item({ id: "ST-CLOSE", t: "收尾合入中", st: "run", phase: "closing", project: "p_bill", updated: NOW - 8 * MIN }),
+    ],
+    sessions: [
+      session({ id: "s_work", item_id: "ST-WORK", status: "running", created: NOW - 4 * MIN, updated: NOW - 4 * MIN }),
+      session({ id: "s_ended", item_id: "ST-IDLE", status: "idle", busy: false, created: NOW - 10 * MIN, updated: NOW - 10 * MIN }),
+    ],
+    todos: [],
+    labels: {
+      itemStateText: (kind) => `state:${kind}`,
+    },
+  })
+
+  assert.deepEqual(
+    built.running.map((r) => r.entityId),
+    ["ST-WORK", "ST-DISP", "ST-QUEUE", "ST-SUB", "ST-CLOSE"],
+  )
+  assert.ok(built.running.every((r) => !r.note.includes("state:idle")))
+  assert.equal(built.totalOpenCount, 5)
+  assert.equal(built.projects[0].openCount, 5)
 })
