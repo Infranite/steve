@@ -771,6 +771,30 @@ impl Tx<'_> {
         let (next_bot, choice, placement) =
             self.resolve_handoff_placement(item, prev, &target, reason)?;
 
+        let default_patch = (target.make_bot_default
+            && matches!(reason, HandoffReason::OwnerRequest))
+        .then(|| handoff_default_patch(&next_bot, &choice))
+        .filter(|patch| !patch.is_empty());
+
+        // Enforce main Bot default update authorization BEFORE stopping/ending the previous
+        // session so a refused handoff leaves the active session untouched.
+        if let Some(ref patch) = default_patch
+            && next_bot.main
+            && crate::models::touches_main_bot_model(patch)
+            && !self
+                .db()
+                .store()
+                .read(|r| crate::models::is_instance_admin(r, actor))?
+        {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "main_bot_model",
+                "reason" => "instance_owner_required"
+            )
+            .increment(1);
+            return Err(CoreError::Handoff(HandoffError::MainBotDefaultOwnerOnly));
+        }
+
         // Admission check BEFORE stopping or ending the previous session so a rejected target
         // leaves the existing session untouched.
         self.rt().can_run_choice(&item.id, &next_bot.id, &choice)?;
@@ -875,22 +899,28 @@ impl Tx<'_> {
 
         // Optional explicit default update ("以后这个 Bot 都用这个"), audited and reversible.
         let effective_effort = choice.effective_effort();
-        let bot_default_updated = if target.make_bot_default
-            && matches!(reason, HandoffReason::OwnerRequest)
-            && (next_bot.harness.as_str().ne(choice.harness.as_str())
-                || next_bot.model != choice.model
-                || next_bot.reasoning_effort != effective_effort)
-        {
+        let bot_default_updated = if let Some(ref patch) = default_patch {
+            if next_bot.main
+                && crate::models::touches_main_bot_model(patch)
+                && !self
+                    .db()
+                    .store()
+                    .read(|r| crate::models::is_instance_admin(r, actor))?
+            {
+                metrics::counter!(
+                    "steve_security_refusals_total",
+                    "boundary" => "main_bot_model",
+                    "reason" => "instance_owner_required"
+                )
+                .increment(1);
+                return Err(CoreError::Handoff(HandoffError::MainBotDefaultOwnerOnly));
+            }
             let previous = BotDefaultSnapshot {
                 harness: next_bot.harness.clone(),
                 model: next_bot.model.clone(),
                 reasoning_effort: next_bot.reasoning_effort,
             };
-            let mut patch = serde_json::Map::new();
-            patch.insert("harness".into(), json!(choice.harness));
-            patch.insert("model".into(), json!(choice.model));
-            patch.insert("reasoning_effort".into(), json!(effective_effort));
-            self.db().bot_patch(&next_bot.id, &patch, actor)?;
+            self.db().bot_patch(&next_bot.id, patch, actor)?;
             self.db().audit(
                 actor,
                 "bot.handoff_default",
@@ -1310,6 +1340,24 @@ impl Tx<'_> {
     }
 }
 
+fn handoff_default_patch(
+    next_bot: &Bot,
+    choice: &HarnessChoice,
+) -> serde_json::Map<String, serde_json::Value> {
+    let effective_effort = choice.effective_effort();
+    let mut patch = serde_json::Map::new();
+    if next_bot.harness.as_str() != choice.harness.as_str() {
+        patch.insert("harness".into(), json!(choice.harness));
+    }
+    if next_bot.model != choice.model {
+        patch.insert("model".into(), json!(choice.model));
+    }
+    if next_bot.reasoning_effort != effective_effort {
+        patch.insert("reasoning_effort".into(), json!(effective_effort));
+    }
+    patch
+}
+
 fn format_handoff_opening(working_memory: &str, reason: HandoffReason, last: &str) -> String {
     let tail = if last.is_empty() {
         String::new()
@@ -1373,6 +1421,11 @@ mod tests {
                 HandoffError::AutoBotSwitchForbidden,
                 "handoff.auto_bot_switch_forbidden",
                 400,
+            ),
+            (
+                HandoffError::MainBotDefaultOwnerOnly,
+                "handoff.main_bot_default_owner_only",
+                403,
             ),
         ] {
             let text = CoreError::Handoff(err).to_string();

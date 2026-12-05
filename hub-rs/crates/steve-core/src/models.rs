@@ -437,6 +437,29 @@ fn validate_surface_field(h: &Harness, key: &str, value: &Value) -> Result<(), S
     Ok(())
 }
 
+/// Field names on a Bot that configure its execution surface/model and require instance admin
+/// for the shared main Bot (`steve`).
+pub const MAIN_BOT_MODEL_FIELDS: &[&str] =
+    &["harness", "model", "reasoning_effort", "fallback_surfaces"];
+
+/// Returns `true` when a serialized Bot object marks the shared main Bot (`steve`).
+pub fn is_main_bot_obj(bot: &Map<String, Value>) -> bool {
+    bot.get("main").and_then(Value::as_bool) == Some(true)
+        || bot.get("main").and_then(Value::as_i64) == Some(1)
+}
+
+/// Returns `true` when a Bot patch/change payload touches any model or runtime field.
+pub fn touches_main_bot_model(patch: &Map<String, Value>) -> bool {
+    MAIN_BOT_MODEL_FIELDS
+        .iter()
+        .any(|field| patch.contains_key(*field))
+}
+
+/// Fail-closed check that `actor` holds instance-wide admin (`users.role = 'owner'`).
+pub fn is_instance_admin(c: &mut impl steve_store::Read, actor: &str) -> steve_store::Result<bool> {
+    Ok(steve_store::UserRows(c).role(actor)?.as_deref() == Some("owner"))
+}
+
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
 /// specifying a new `perm_mode`, resets an incompatible carried-over mode to the target harness's
 /// default. Returns `Err("perm_mode")` when an explicitly provided `perm_mode` is not offered.

@@ -119,6 +119,9 @@ fn handoff_error_text(error: steve_core::HandoffError) -> String {
         steve_core::HandoffError::AutoBotSwitchForbidden => {
             steve_i18n::t!("hub.handoff.auto_bot_switch_forbidden")
         }
+        steve_core::HandoffError::MainBotDefaultOwnerOnly => {
+            steve_i18n::t!("hub.bot.main_model_owner_only")
+        }
     }
 }
 
@@ -2880,6 +2883,12 @@ mod routed_tests {
                 400,
                 "自动交接不更换 Bot，只切换当前 Bot 的执行面",
                 "Automatic handoff does not switch Bots; it only switches the current Bot's execution surface",
+            ),
+            (
+                steve_core::HandoffError::MainBotDefaultOwnerOnly,
+                403,
+                "仅实例管理员可以修改主 Bot 的模型设置",
+                "Only the instance admin can change the main Bot's model settings",
             ),
         ];
         for (err, status, zh, en) in cases {

@@ -680,6 +680,11 @@ function hasCompletedResearchRun(run: string): boolean {
   return completedResearchRuns.has(run)
 }
 
+export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_effort", "fallback_surfaces"])
+export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
+export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
+  !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
+
 const proposals = new Map<string, any>()
 /** a drafted change as the prototype's Proposal: apply/undo/drop call the Hub. The Hub keeps what became of a
  * conversation card (`state`); until it says so, what this page just did stands. */
@@ -1567,12 +1572,13 @@ export async function handoff(
       : await api.handoffItem(where.item, choice)
     if (r.bot_default_updated) {
       const { bot, previous } = r.bot_default_updated
-      toast(t("core:toast.handedOffAndSavedDefault", { bot: botName(bot) }), {
+      const canUndoDefault = !isMainBotId(bot) || st.owner
+      toast(t("core:toast.handedOffAndSavedDefault", { bot: botName(bot) }), canUndoDefault ? {
         action: {
           label: t("core:toast.undo"),
           onClick: () => void call(api.patchBot(bot, { harness: previous.harness, model: previous.model, reasoning_effort: previous.reasoning_effort }), t("core:toast.undone")),
         },
-      })
+      } : undefined)
     } else {
       toast(t("core:toast.handedOff"))
     }
