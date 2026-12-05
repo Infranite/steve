@@ -1621,14 +1621,73 @@ fn removing_bot_from_one_workspace_preserves_other_workspaces_and_refuses_foreig
     );
 
     // Removing `dev` from `ws2` only hands over `item_ws2` and leaves `WS` untouched.
-    let moved = k
-        .core
-        .remove_bot_from_workspace(&ws2, "dev", "steve", "me")
+    let mem_ws2 = k
+        .db()
+        .store()
+        .memories()
+        .add("dev", &ws2, "WS2_MEM_STAY", "manual")
         .unwrap();
-    assert_eq!(moved, vec![item_ws2.id.clone()]);
+    assert!(!mem_ws2.is_empty());
+    let member_id = k
+        .db()
+        .store()
+        .users()
+        .create("sub_member_ws2", "MemberWs2", None, "member")
+        .unwrap();
+    k.db()
+        .store()
+        .write(|w| steve_store::Members::new(w).add(&ws2, &member_id, "member", 1))
+        .unwrap();
+
+    // Non-owner member cannot remove `dev` from `ws2` (with delete or keep), leaving no partial state.
+    let err = k
+        .core
+        .remove_bot_from_workspace(
+            &ws2,
+            "dev",
+            "steve",
+            &member_id,
+            crate::WorkspaceBotMemoryMode::Delete,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(403, _)),
+        "non-owner memory delete must return 403, got {err:?}"
+    );
+    assert!(k.db().bot_in_workspace("dev", &ws2).unwrap());
+    assert_eq!(
+        k.db()
+            .item(&item_ws2.id)
+            .unwrap()
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some("dev")
+    );
+    assert_eq!(
+        k.db().store().memories().list("dev", &ws2).unwrap().len(),
+        1
+    );
+
+    let removed = k
+        .core
+        .remove_bot_from_workspace(
+            &ws2,
+            "dev",
+            "steve",
+            &owner_id,
+            crate::WorkspaceBotMemoryMode::Delete,
+        )
+        .unwrap();
+    assert_eq!(removed.moved, vec![item_ws2.id.clone()]);
+    assert!(removed.exported_memories.is_empty());
     assert!(k.db().bot("dev").unwrap().is_some());
     assert!(!k.db().bot_in_workspace("dev", &ws2).unwrap());
     assert!(k.db().bot_in_workspace("dev", WS).unwrap());
+    assert_eq!(
+        k.db().store().memories().list("dev", &ws2).unwrap().len(),
+        0
+    );
     assert_eq!(
         k.db()
             .item(&item_ws1.id)
@@ -3003,6 +3062,466 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_and_distinguish_chan
         2,
         "different failed job sets on the same head_sha must leave 2 distinct open cards"
     );
+}
+
+#[test]
+fn handoff_main_bot_default_requires_instance_admin() {
+    use steve_types::ReasoningEffort;
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_member",
+                "MemberHandoff",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_ws_owner",
+                "WsOwnerHandoff",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin",
+                WS,
+                "sub_admin",
+                "AdminHandoff",
+                "owner",
+                3,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut claude = crate::harnesses::Harness::declared("claude-code", None);
+    claude.ready = Some(true);
+    claude.models = vec![
+        crate::harnesses::HarnessModel {
+            id: "claude-sonnet".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+        crate::harnesses::HarnessModel {
+            id: "claude-opus".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+    ];
+    claude.efforts = vec!["default".into(), "high".into()];
+    let mut codex = crate::harnesses::Harness::declared("codex", None);
+    codex.ready = Some(true);
+    codex.models = vec![crate::harnesses::HarnessModel {
+        id: "gpt-5.4".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    codex.efforts = vec!["default".into(), "high".into()];
+    let hs = vec![claude, codex];
+    k.core
+        .models()
+        .set_harnesses(std::sync::Arc::new(move || hs.clone()));
+
+    let steve_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "主 Bot 交接权限测试".into(),
+            title: "Steve handoff".into(),
+            bot: Some("steve".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let steve_s1 = only_session(&k, &steve_item.id);
+    k.rt.end_turn(&k.core, &steve_s1.id, "cancelled", None);
+
+    let dev_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "普通 Bot 交接权限测试".into(),
+            title: "Dev handoff".into(),
+            bot: Some("dev".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let dev_s1 = only_session(&k, &dev_item.id);
+    k.rt.end_turn(&k.core, &dev_s1.id, "cancelled", None);
+
+    let before_steve = k.db().bot("steve").unwrap().unwrap();
+
+    for actor in ["usr_member", "usr_ws_owner"] {
+        let err = k
+            .core
+            .handoff_item(
+                &steve_item.id,
+                crate::HandoffTarget {
+                    harness: Some("codex".into()),
+                    model: Some("gpt-5.4".into()),
+                    make_bot_default: true,
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+            ),
+            "non-admin {actor} must get MainBotDefaultOwnerOnly via item handoff, got {err:?}"
+        );
+
+        let err_sess = k
+            .core
+            .handoff_session(
+                &steve_s1.id,
+                crate::HandoffTarget {
+                    effort: Some(ReasoningEffort::High),
+                    make_bot_default: true,
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_sess,
+                crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+            ),
+            "non-admin {actor} must get MainBotDefaultOwnerOnly via session handoff, got {err_sess:?}"
+        );
+
+        let err_switch = k
+            .core
+            .handoff_item(
+                &dev_item.id,
+                crate::HandoffTarget {
+                    bot: Some("steve".into()),
+                    model: Some("claude-opus".into()),
+                    make_bot_default: true,
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_switch,
+                crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+            ),
+            "non-admin {actor} switching to steve with make_bot_default must get MainBotDefaultOwnerOnly, got {err_switch:?}"
+        );
+
+        let cur_steve = k.db().bot("steve").unwrap().unwrap();
+        assert_eq!(cur_steve.harness, before_steve.harness);
+        assert_eq!(cur_steve.model, before_steve.model);
+        assert_eq!(cur_steve.reasoning_effort, before_steve.reasoning_effort);
+        assert_eq!(k.db().sessions_of_item(&steve_item.id).unwrap().len(), 1);
+    }
+
+    // When steve has `model = None` and the harness configures a `default_models` entry, setting
+    // `make_bot_default: true` would pin `steve`'s model to that default, so non-admin is refused.
+    let implicit_pin_err = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some(before_steve.harness.clone()),
+                model: before_steve.model.clone(),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            implicit_pin_err,
+            crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+        ),
+        "implicit default pinning via handoff must return MainBotDefaultOwnerOnly, got {implicit_pin_err:?}"
+    );
+    assert!(k.db().bot("steve").unwrap().unwrap().model.is_none());
+    assert_eq!(k.db().sessions_of_item(&steve_item.id).unwrap().len(), 1);
+
+    // Same-surface handoff without changing steve's explicit defaults succeeds even with flag set.
+    k.db()
+        .bot_patch("steve", &crate::patch![model: "claude-sonnet"], "usr_admin")
+        .unwrap();
+    let same_out = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some("claude-code".into()),
+                model: Some("claude-sonnet".into()),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap();
+    assert!(same_out.bot_default_updated.is_none());
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+        Some("claude-sonnet")
+    );
+    k.rt.end_turn(&k.core, &same_out.session.id, "cancelled", None);
+
+    // Non-admin handoff on steve without `make_bot_default` succeeds without mutating steve.
+    let one_off = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                make_bot_default: false,
+                ..Default::default()
+            },
+            "usr_ws_owner",
+        )
+        .unwrap();
+    assert!(one_off.bot_default_updated.is_none());
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().harness,
+        before_steve.harness
+    );
+    k.rt.end_turn(&k.core, &one_off.session.id, "cancelled", None);
+
+    // Non-admin handoff updating a non-main bot's defaults succeeds.
+    let dev_out = k
+        .core
+        .handoff_item(
+            &dev_item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap();
+    assert_eq!(
+        dev_out.bot_default_updated.as_ref().map(|u| u.bot.as_str()),
+        Some("dev")
+    );
+    assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "codex");
+
+    // Instance admin can update steve defaults via handoff.
+    let admin_out = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some(ReasoningEffort::High),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_admin",
+        )
+        .unwrap();
+    assert_eq!(
+        admin_out
+            .bot_default_updated
+            .as_ref()
+            .map(|u| u.bot.as_str()),
+        Some("steve")
+    );
+    let after_steve = k.db().bot("steve").unwrap().unwrap();
+    assert_eq!(after_steve.harness, "codex");
+    assert_eq!(after_steve.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(after_steve.reasoning_effort, ReasoningEffort::High);
+}
+
+#[test]
+fn handoff_mid_flight_role_change_skips_main_bot_default_and_audits() {
+    use steve_types::ReasoningEffort;
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_member_mid",
+                "MemberMid",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_admin",
+                WS,
+                "sub_admin_mid",
+                "AdminMid",
+                "owner",
+                2,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut claude = crate::harnesses::Harness::declared("claude-code", None);
+    claude.ready = Some(true);
+    claude.models = vec![crate::harnesses::HarnessModel {
+        id: "claude-sonnet".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    claude.efforts = vec!["default".into(), "high".into()];
+    let mut codex = crate::harnesses::Harness::declared("codex", None);
+    codex.ready = Some(true);
+    codex.models = vec![crate::harnesses::HarnessModel {
+        id: "gpt-5.4".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    codex.efforts = vec!["default".into(), "high".into()];
+    let hs = vec![claude, codex];
+    k.core
+        .models()
+        .set_harnesses(std::sync::Arc::new(move || hs.clone()));
+
+    let item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "Mid-flight handoff authorization check".into(),
+            title: "Mid-flight handoff".into(),
+            bot: Some("steve".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let s1 = only_session(&k, &item.id);
+    k.rt.end_turn(&k.core, &s1.id, "cancelled", None);
+
+    let before_steve = k.db().bot("steve").unwrap().unwrap();
+
+    // Pre-admission 403 still rejects a member before ending or creating a session.
+    let pre_err = k
+        .core
+        .handoff_item(
+            &item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            pre_err,
+            crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+        ),
+        "pre-admission refusal must stay 403 MainBotDefaultOwnerOnly: {pre_err:?}"
+    );
+    assert_eq!(k.db().sessions_of_item(&item.id).unwrap().len(), 1);
+
+    // Demote `usr_admin` in SQLite right after the successor session is created,
+    // simulating an admin demotion between pre-admission and default-update checks.
+    let store = k.db().store().clone();
+    k.rt.st().on_created = Some(std::sync::Arc::new(move |_| {
+        store
+            .write(|w| steve_store::UserRows(w).set_role("usr_admin", "member"))
+            .unwrap();
+    }));
+
+    let outcome = k
+        .core
+        .handoff_item(
+            &item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some(ReasoningEffort::High),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_admin",
+        )
+        .expect("already-started handoff session must complete while skipping default update");
+    assert!(outcome.bot_default_updated.is_none());
+    assert_eq!(
+        outcome.bot_default_skipped,
+        Some(crate::BotDefaultSkippedReason::InstanceOwnerRequired)
+    );
+
+    let after_mid = k.db().bot("steve").unwrap().unwrap();
+    assert_eq!(after_mid.harness, before_steve.harness);
+    assert_eq!(after_mid.model, before_steve.model);
+    assert_eq!(after_mid.reasoning_effort, before_steve.reasoning_effort);
+
+    let prev_events = k.db().events_after(&s1.id, 0).unwrap();
+    assert!(
+        prev_events.iter().any(|ev| {
+            ev.kind == "system" && ev.data["handoff"]["to_session"] == outcome.session.id
+        }),
+        "previous session must still record handoff timeline event for {}: {:?}",
+        outcome.session.id,
+        prev_events
+    );
+
+    let audits = steve_store::core_fixture::work::audit(
+        k.db().store(),
+        "bot.handoff_default_skipped",
+        Some("steve"),
+    );
+    assert_eq!(audits.len(), 1, "expected 1 skipped default audit row");
+    assert_eq!(audits[0].actor, "usr_admin");
+    assert_eq!(audits[0].detail["session"], outcome.session.id);
+    assert_eq!(audits[0].detail["item"], item.id);
+    assert_eq!(audits[0].detail["reason"], "instance_owner_required");
+
+    // Restore admin role and verify a fresh handoff applies the default update cleanly.
+    k.rt.st().on_created = None;
+    k.rt.end_turn(&k.core, &outcome.session.id, "cancelled", None);
+    k.core
+        .store()
+        .store()
+        .write(|w| steve_store::UserRows(w).set_role("usr_admin", "owner"))
+        .unwrap();
+    let ok_out = k
+        .core
+        .handoff_item(
+            &item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some(ReasoningEffort::High),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_admin",
+        )
+        .unwrap();
+    assert_eq!(
+        ok_out.bot_default_updated.as_ref().map(|u| u.bot.as_str()),
+        Some("steve")
+    );
+    assert!(ok_out.bot_default_skipped.is_none());
+    assert_eq!(k.db().bot("steve").unwrap().unwrap().harness, "codex");
 }
 
 #[test]

@@ -302,6 +302,10 @@ pub trait ChangeOp: Send + Sync {
     ) -> ApiResult<()>;
 }
 
+/// Legacy/system placeholder creator values that do not identify a real user account.
+/// Drafts with one of these creators fail closed and require a workspace owner to drop.
+const UNATTRIBUTED_CREATORS: &[&str] = &["", "me", "steve", "Steve"];
+
 /// The response of `POST /api/config/draft`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Proposal {
@@ -310,6 +314,8 @@ pub struct Proposal {
     pub target: Value,
     pub href: String,
     pub changes: Vec<Change>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<Map<String, Value>>,
 }
@@ -327,6 +333,7 @@ impl Proposal {
             target: Value::Object(target),
             href: cs.href.clone(),
             changes: cs.changes.clone(),
+            created_by: (!cs.created_by.is_empty()).then(|| cs.created_by.clone()),
             patch: None,
         }
     }
@@ -721,16 +728,34 @@ pub fn undo_at(m: &Modules, caller: &Caller, id: &str, at: i64) -> ApiResult<Val
     })
 }
 
-/// Throws a draft away (`dropped`); `409` if missing, another workspace, or no longer a draft.
+/// Throws a draft away (`dropped`). Check order: `409` if missing or another workspace; `403`
+/// unless `caller.me` is the non-sentinel drafter (`changesets.created_by`) or an owner of
+/// `caller.ws`; `409` if no longer a draft.
 pub fn drop_draft(m: &Modules, caller: &Caller, id: &str) -> ApiResult<Value> {
-    let cs = m
-        .store
-        .read(|c| ChangeSets(c).get(id))?
-        .ok_or_else(|| ApiError::conflict(stale()))?;
-    if cs.workspace_id != caller.ws {
-        return Err(ApiError::conflict(stale()));
-    }
     m.store.write(|tx| {
+        let cs = ChangeSets(tx)
+            .get(id)?
+            .ok_or_else(|| ApiError::conflict(stale()))?;
+        if cs.workspace_id != caller.ws {
+            return Err(ApiError::conflict(stale()));
+        }
+        let is_drafter =
+            !UNATTRIBUTED_CREATORS.contains(&cs.created_by.as_str()) && cs.created_by == caller.me;
+        let is_ws_owner = steve_store::Members::new(tx)
+            .role(&caller.ws, &caller.me)?
+            .as_deref()
+            == Some("owner");
+        if !is_drafter && !is_ws_owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "config_draft",
+                "reason" => "drafter_or_workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::forbidden(steve_i18n::t!(
+                "modules.changes.drop_owner_only"
+            )));
+        }
         if !ChangeSets(tx).close_draft(&cs, "dropped")? {
             return Err(ApiError::conflict(stale()));
         }

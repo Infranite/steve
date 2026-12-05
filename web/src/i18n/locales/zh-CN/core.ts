@@ -177,6 +177,7 @@ export default {
     handedTo: "已交给 {{bot}}",
     handedOff: "已带工作记忆交接至新会话",
     handedOffAndSavedDefault: "已交接至新会话，并更新了 {{bot}} 的默认执行面",
+    handedOffDefaultSkipped: "已交接至新会话；仅实例管理员可修改主 Bot 默认执行面，未更新默认设置",
     paused: "已暂停",
     dropped: "已放弃",
     reopened: "已重新打开",
