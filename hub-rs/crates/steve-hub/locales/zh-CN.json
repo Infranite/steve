@@ -35,6 +35,8 @@
   "hub.bot.copy_name": "%{name} 副本",
   "hub.bot.draft_name": "新 Bot",
   "hub.bot.main_model_owner_only": "仅实例管理员可以修改主 Bot 的模型设置",
+  "hub.bot.workspace_remove_delete_owner_only": "只有工作空间主人可以在移出 Bot 时删除记忆",
+  "hub.bot.workspace_remove_owner_only": "只有工作空间主人或该 Bot 的所有者可以将它移出工作空间",
   "hub.calendar.demo.field_tz": "时区",
   "hub.calendar.demo.field_tz_hint": "示例日程排在这个时区的工作时间里",
   "hub.calendar.demo.name": "示例日历",

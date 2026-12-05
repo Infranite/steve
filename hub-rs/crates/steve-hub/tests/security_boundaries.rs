@@ -797,7 +797,7 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
 
     // Create Bob (non-owner member) belonging ONLY to `ws_shared`.
     let bob_token = "tok_bob_security_boundary";
-    let _bob_id = steve_store::testkit::hub::api::seed_member_session(
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
         &hub.store,
         "sub_bob",
         "Bob",
@@ -926,8 +926,28 @@ async fn p0_04_cross_workspace_bot_leak_and_unauthorized_mutations() {
         "secret workspace memory leaked in delete response: {body}"
     );
 
-    // 5) Workspace-scoped removal (`DELETE /api/bots/{id}/workspace`) lets Bob detach `bot_shared`
-    // from `ws_shared` without leaking or mutating `ws_secret`.
+    // 5) Workspace-scoped removal (`DELETE /api/bots/{id}/workspace`) refuses plain member Bob
+    // and lets workspace owner Bob in `ws_shared` detach `bot_shared` without leaking or mutating `ws_secret`.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_shared_id),
+            "DELETE",
+            &format!("/api/bots/{bot_shared_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "export" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "plain member cannot remove another owner's bot from workspace: {body}"
+    );
+    hub.store
+        .write(|tx| {
+            steve_store::Members::new(tx).set_role(&ws_shared_id, &bob_id, "owner")?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
     // 5a) Heir outside `ws_shared` is refused.
     let (s, body) = hub
         .call_as(
@@ -1956,4 +1976,305 @@ async fn config_changeset_main_bot_model_requires_instance_admin() {
         .await;
     assert_eq!(s, 200, "member non-main bot draft undo: {other_undo}");
     assert_eq!(status_of(&other_cs), "undone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_bot_removal_requires_workspace_or_bot_owner() {
+    let hub = TestHub::start().await;
+
+    // Alice (instance admin) creates `ws_a2`.
+    let (s, ws_a2) = hub
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Workspace A2" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{ws_a2}");
+    let ws_a2_id = ws_a2["id"].as_str().unwrap().to_string();
+
+    // Seed Bob (plain member), Carol (plain member), WsOwner (workspace owner only, users.role = member),
+    // and AdminMember (instance owner who is only a plain member of `ws_a2`).
+    let bob_token = "tok_bob_a2";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_a2",
+        "BobA2",
+        &[&ws_a2_id],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    let carol_token = "tok_carol_a2";
+    let carol_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_carol_a2",
+        "CarolA2",
+        &[&ws_a2_id],
+        carol_token,
+    )
+    .unwrap();
+    let carol_cookie = format!("steve_session={carol_token}");
+
+    let ws_owner_token = "tok_ws_owner_a2";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_a2",
+        "sub_ws_owner_a2",
+        "WsOwnerA2",
+        "member",
+        &ws_a2_id,
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let admin_member_token = "tok_admin_member_a2";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_admin_member_a2",
+        "sub_admin_member_a2",
+        "AdminMemberA2",
+        "owner",
+        &ws_a2_id,
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    // Bob creates two non-main bots in `ws_a2` (`bob_export_bot`, `bob_keep_bot`).
+    let (s, bob_export_bot) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "BobExportBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bob_export_bot}");
+    let bob_export_id = bob_export_bot["id"].as_str().unwrap().to_string();
+
+    let (s, bob_keep_bot) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "BobKeepBot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bob_keep_bot}");
+    let bob_keep_id = bob_keep_bot["id"].as_str().unwrap().to_string();
+
+    for bid in [&bob_export_id, &bob_keep_id] {
+        let (s, m) = hub
+            .call_as(
+                &bob_cookie,
+                Some(&ws_a2_id),
+                "POST",
+                &format!("/api/bots/{bid}/memories"),
+                Some(json!({ "text": "MEM_STAY" })),
+            )
+            .await;
+        assert_eq!(s, 200, "{m}");
+    }
+
+    // 1. Plain workspace member Carol (not bot owner) is refused on all memory modes.
+    for mem in ["export", "keep", "delete"] {
+        let (s, body) = hub
+            .call_as(
+                &carol_cookie,
+                Some(&ws_a2_id),
+                "DELETE",
+                &format!("/api/bots/{bob_export_id}/workspace"),
+                Some(json!({ "to": "steve", "memory": mem })),
+            )
+            .await;
+        assert_eq!(s, 403, "member carol must be refused for memory={mem}: {body}");
+        assert!(hub.store.bots().in_workspace(&bob_export_id, &ws_a2_id).unwrap());
+    }
+    assert_eq!(hub.store.memories().list(&bob_export_id, &ws_a2_id).unwrap().len(), 1);
+
+    // 2. Bot owner Bob (plain workspace member) is refused `memory: "delete"`.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{bob_export_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "delete" })),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (403, Some("只有工作空间主人可以在移出 Bot 时删除记忆")),
+        "bot owner non-ws-owner with memory=delete must return 403: {body}"
+    );
+    assert!(
+        hub.store.bots().in_workspace(&bob_export_id, &ws_a2_id).unwrap(),
+        "refused memory=delete must not detach bot"
+    );
+    assert_eq!(
+        hub.store.memories().list(&bob_export_id, &ws_a2_id).unwrap().len(),
+        1,
+        "refused memory=delete must preserve memories"
+    );
+
+    // 3. Bot owner Bob can detach with `export` or `keep` (still fails if heir outside ws after auth check).
+    let (s, out_export) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{bob_export_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "export" })),
+        )
+        .await;
+    assert_eq!(s, 200, "bot owner export detach: {out_export}");
+    assert_eq!(out_export["memories"].as_array().unwrap().len(), 1);
+    assert!(!hub.store.bots().in_workspace(&bob_export_id, &ws_a2_id).unwrap());
+
+    let (s, out_keep) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{bob_keep_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "keep" })),
+        )
+        .await;
+    assert_eq!(s, 200, "bot owner keep detach: {out_keep}");
+    assert!(!hub.store.bots().in_workspace(&bob_keep_id, &ws_a2_id).unwrap());
+    assert_eq!(hub.store.memories().list(&bob_keep_id, &ws_a2_id).unwrap().len(), 1);
+
+    // 4. Alice's bot in `ws_a2`: Carol (plain member) refused; WsOwner (not bot owner) can detach + delete memories.
+    let (s, alice_bot) = hub
+        .call_as(
+            &hub.cookie,
+            Some(&ws_a2_id),
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "AliceA2Bot" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{alice_bot}");
+    let alice_bot_id = alice_bot["id"].as_str().unwrap().to_string();
+    hub.call_as(
+        &hub.cookie,
+        Some(&ws_a2_id),
+        "POST",
+        &format!("/api/bots/{alice_bot_id}/memories"),
+        Some(json!({ "text": "ALICE_MEM" })),
+    )
+    .await;
+
+    let (s, body) = hub
+        .call_as(
+            &carol_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{alice_bot_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "export" })),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (403, Some("只有工作空间主人或该 Bot 的所有者可以将它移出工作空间")),
+        "plain member must return 403 on workspace detach: {body}"
+    );
+
+    let (s, ws_owner_out) = hub
+        .call_as(
+            &ws_owner_cookie,
+            Some(&ws_a2_id),
+            "DELETE",
+            &format!("/api/bots/{alice_bot_id}/workspace"),
+            Some(json!({ "to": "steve", "memory": "delete" })),
+        )
+        .await;
+    assert_eq!(s, 200, "workspace owner memory=delete detach: {ws_owner_out}");
+    assert!(!hub.store.bots().in_workspace(&alice_bot_id, &ws_a2_id).unwrap());
+    assert_eq!(hub.store.memories().list(&alice_bot_id, &ws_a2_id).unwrap().len(), 0);
+
+    // 5. Unowned bot (`owner = None` in a workspace with no workspace owner at seed time):
+    //    plain member refused; instance admin (plain ws member) refused `memory: "delete"` (403)
+    //    and allowed `memory: "export"` (200).
+    let ws_no_owner_id = "ws_a2_no_owner";
+    hub.store
+        .write(|tx| {
+            steve_store::Workspaces(tx).insert(ws_no_owner_id, "No Owner WS", 1)?;
+            steve_store::Members::new(tx).add(ws_no_owner_id, &carol_id, "member", 1)?;
+            steve_store::Members::new(tx).add(
+                ws_no_owner_id,
+                "usr_admin_member_a2",
+                "member",
+                2,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let unowned_id = "unowned_a2_bot";
+    let heir_id = "heir_a2_bot";
+    for (bid, name) in [(unowned_id, "UnownedA2Bot"), (heir_id, "HeirA2Bot")] {
+        hub.store
+            .bots()
+            .seed(
+                bid,
+                false,
+                &steve_store::NewBot {
+                    name: name.into(),
+                    harness: "claude-code".into(),
+                    ..Default::default()
+                },
+                ws_no_owner_id,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        hub.store.bots().owner(unowned_id).unwrap(),
+        Some(None),
+        "seeded bot in ownerless workspace must have owner=None"
+    );
+
+    let (s, body) = hub
+        .call_as(
+            &carol_cookie,
+            Some(ws_no_owner_id),
+            "DELETE",
+            &format!("/api/bots/{unowned_id}/workspace"),
+            Some(json!({ "to": heir_id, "memory": "export" })),
+        )
+        .await;
+    assert_eq!(s, 403, "plain member cannot detach unowned bot: {body}");
+
+    let (s, body) = hub
+        .call_as(
+            &admin_member_cookie,
+            Some(ws_no_owner_id),
+            "DELETE",
+            &format!("/api/bots/{unowned_id}/workspace"),
+            Some(json!({ "to": heir_id, "memory": "delete" })),
+        )
+        .await;
+    assert_eq!(s, 403, "non-ws-owner admin cannot delete memories: {body}");
+
+    let (s, out_admin) = hub
+        .call_as(
+            &admin_member_cookie,
+            Some(ws_no_owner_id),
+            "DELETE",
+            &format!("/api/bots/{unowned_id}/workspace"),
+            Some(json!({ "to": heir_id, "memory": "export" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "instance admin fallback owner for unowned bot export detach: {out_admin}"
+    );
+    assert!(!hub.store.bots().in_workspace(unowned_id, ws_no_owner_id).unwrap());
 }

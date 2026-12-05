@@ -95,6 +95,28 @@ fn is_bot_owner(owner: Option<&str>, caller: &Ctx) -> bool {
     }
 }
 
+fn is_workspace_owner_live(r: &StoreBackend, ws: &str, actor: &str) -> Result<bool, ApiError> {
+    let role = r
+        .raw_store()
+        .read(|db| steve_store::Members::new(db).role(ws, actor))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(role.as_deref() == Some("owner"))
+}
+
+fn is_bot_owner_live(
+    r: &StoreBackend,
+    owner: Option<&str>,
+    actor: &str,
+) -> Result<bool, ApiError> {
+    match owner.filter(|s| !s.is_empty()) {
+        Some(owner) => Ok(owner == actor),
+        None => r
+            .raw_store()
+            .read(|db| steve_core::models::is_instance_admin(db, actor))
+            .map_err(|e| ApiError::internal(e.to_string())),
+    }
+}
+
 fn check_default_project(r: &StoreBackend, ws: &str, project_id: &str) -> Result<(), ApiError> {
     let belongs = r
         .project_get(project_id)?
@@ -834,10 +856,37 @@ pub async fn remove_from_workspace(
         return Err(ApiError::Invalid(vec!["memory".into()]));
     }
     let to = req.to;
-    let (i, t, ws) = (id.clone(), to.clone(), c.ws.clone());
+    let (i, t, ws, me, mode) = (
+        id.clone(),
+        to.clone(),
+        c.ws.clone(),
+        c.me.clone(),
+        memory.clone(),
+    );
     let mem = st
         .read(move |r| {
             own_bot(r, &i, &ws)?;
+            let Some(bot) = r.bot_get(&i)? else {
+                return Err(ApiError::not_found(Noun::Bot.missing()));
+            };
+            let ws_owner = is_workspace_owner_live(r, &ws, &me)?;
+            if mode == "delete" {
+                if !ws_owner {
+                    record_workspace_bot_refusal("workspace_owner_required");
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.bot.workspace_remove_delete_owner_only"),
+                    ));
+                }
+            } else if !ws_owner
+                && !is_bot_owner_live(r, bot.get("owner").and_then(Value::as_str), &me)?
+            {
+                record_workspace_bot_refusal("workspace_or_bot_owner_required");
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.bot.workspace_remove_owner_only"),
+                ));
+            }
             if t == i || r.bot_get(&t)?.is_none() {
                 return Err(ApiError::not_found(Noun::Bot.missing()));
             }
@@ -857,9 +906,24 @@ pub async fn remove_from_workspace(
         .remove_bot_from_workspace(&c.ws, &id, &to, &c.me)
         .await?;
     if memory == "delete" {
-        let (i, ws) = (id.clone(), c.ws.clone());
-        st.write(move |r| Ok(r.memories_delete_of_bot_in_workspace(&i, &ws)?))
-            .await?;
+        let (i, ws, me) = (id.clone(), c.ws.clone(), c.me.clone());
+        st.write(move |r| {
+            if !is_workspace_owner_live(r, &ws, &me)? {
+                record_workspace_bot_refusal("workspace_owner_required");
+                tracing::warn!(
+                    actor = %me,
+                    bot_id = %i,
+                    workspace_id = %ws,
+                    "skipping workspace bot memory deletion because caller is no longer workspace owner"
+                );
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.bot.workspace_remove_delete_owner_only"),
+                ));
+            }
+            Ok(r.memories_delete_of_bot_in_workspace(&i, &ws)?)
+        })
+        .await?;
     }
     let exported: Vec<Value> = if memory == "export" {
         mem.iter()
