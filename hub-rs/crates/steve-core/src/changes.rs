@@ -2339,8 +2339,7 @@ impl Core {
             ws: ws.into(),
             me: actor.into(),
         };
-        let r =
-            steve_modules::changes::drop_draft(m, &caller, id).map_err(|e| msg(e.to_string()))?;
+        let r = steve_modules::changes::drop_draft(m, &caller, id)?;
         self.mark_proposal(ws, id, Some("dropped"));
         Ok(r)
     }

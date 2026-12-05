@@ -380,9 +380,10 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
     let (a, b) = (ps[0]["id"].as_str().unwrap(), ps[1]["id"].as_str().unwrap());
     assert_eq!(ms[1].meta["cfg_state"], json!({a: "applied"}));
     assert_eq!(k.db().setting(WS, "quiet", "x").unwrap(), "22:00 – 09:00");
+    let drop_err = k.core.drop_draft(b, "usr_member", WS).unwrap_err();
     assert!(
-        k.core.drop_draft(b, "usr_member", WS).is_err(),
-        "non-drafter member cannot drop unattributed draft"
+        matches!(drop_err, crate::CoreError::Module(ref api) if api.status() == 403),
+        "non-drafter member cannot drop unattributed draft (expected 403 Module error): {drop_err:?}"
     );
     k.core.drop_draft(b, "usr_ws_owner", WS).unwrap();
     let m = k.db().message(&ms[1].id).unwrap().unwrap();

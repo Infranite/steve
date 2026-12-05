@@ -728,9 +728,9 @@ pub fn undo_at(m: &Modules, caller: &Caller, id: &str, at: i64) -> ApiResult<Val
     })
 }
 
-/// Throws a draft away (`dropped`); `409` if missing, another workspace, or no longer a draft;
-/// `403` unless `caller.me` is the non-sentinel drafter (`changesets.created_by`) or an owner of
-/// `caller.ws`.
+/// Throws a draft away (`dropped`). Check order: `409` if missing or another workspace; `403`
+/// unless `caller.me` is the non-sentinel drafter (`changesets.created_by`) or an owner of
+/// `caller.ws`; `409` if no longer a draft.
 pub fn drop_draft(m: &Modules, caller: &Caller, id: &str) -> ApiResult<Value> {
     m.store.write(|tx| {
         let cs = ChangeSets(tx)
