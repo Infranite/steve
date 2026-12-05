@@ -257,6 +257,7 @@ export const ChatView = memo(function ChatView() {
   const [back, setBack] = useState<Anchor | "latest" | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
   const preserving = useRef<Anchor | null>(null)
+  const cancelPreserveOnScroll = useRef(false)
   const autoScroll = useRef<AutoScrollSnapshot | null>(null)
   const jumpRequest = useRef<symbol | null>(null)
   /* handlers set up once read the list as it is now */
@@ -265,10 +266,10 @@ export const ChatView = memo(function ChatView() {
   const snapshotScroll = (el: HTMLElement): AutoScrollSnapshot => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight })
   const recordAutoScroll = useCallback(() => {
     const el = scroller.current
-    if (!el || (!preserving.current && !restoring.current)) return
+    if (!el || (!restoring.current && !cancelPreserveOnScroll.current)) return
     autoScroll.current = snapshotScroll(el)
   }, [])
-  const stopPreserving = () => { preserving.current = null; autoScroll.current = null }
+  const stopPreserving = () => { preserving.current = null; cancelPreserveOnScroll.current = false; autoScroll.current = null }
   const cancelRestore = () => { restoreCancelled.current = true; restoring.current = false; stopPreserving() }
   const isExternalScroll = (el: HTMLElement): boolean => {
     const expected = autoScroll.current
@@ -323,9 +324,10 @@ export const ChatView = memo(function ChatView() {
     else if (!held.current && scroller.current && scroller.current.scrollHeight <= scroller.current.clientHeight) bottom()
     else if (list.some((m) => m.created && m.created > leftAt.current && m.k !== "thinking")) setUnread(true)
   }, [list.length, list.at(-1)?.id])
-  const preserveAnchor = (anchor: Anchor) => {
+  const preserveAnchor = (anchor: Anchor, cancelOnScroll = false) => {
     if (preserving.current === anchor) return
     preserving.current = anchor
+    cancelPreserveOnScroll.current = cancelOnScroll
     autoScroll.current = null
     const selector = `[data-msg="${CSS.escape(anchor.id)}"]`
     const settleAt = performance.now() + PRESERVE_SETTLE_MS
@@ -333,7 +335,7 @@ export const ChatView = memo(function ChatView() {
     const position = () => {
       const el = scroller.current, list = virtual.current
       if (preserving.current !== anchor || !el || !list) return
-      if (frames > 0 && isExternalScroll(el)) { stopPreserving(); return }
+      if (frames > 0 && cancelPreserveOnScroll.current && isExternalScroll(el)) { stopPreserving(); return }
       // A page prepend can move this key while the previous layout is settling.
       if (entryIndex.current[index]?.id !== anchor.id) {
         index = entryIndex.current.findIndex((row) => row.id === anchor.id)
@@ -346,7 +348,7 @@ export const ChatView = memo(function ChatView() {
       const offset = row && item ? item.start + row.offsetTop - anchor.offset : list.getOffsetForIndex(index, "start")?.[0]
       const moved = offset !== undefined && Math.abs(el.scrollTop - offset) > 1
       if (moved) list.scrollToOffset(offset)
-      autoScroll.current = snapshotScroll(el)
+      if (cancelPreserveOnScroll.current) autoScroll.current = snapshotScroll(el)
       const landed = item && row && !moved && Math.abs(row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset) <= 1
       aligned = landed ? aligned + 1 : 0
       if ((aligned < PRESERVE_ALIGNED_FRAMES || performance.now() < settleAt) && ++frames < PRESERVE_MAX_FRAMES) requestAnimationFrame(position)
@@ -365,7 +367,7 @@ export const ChatView = memo(function ChatView() {
       if (!restoring.current && !stuck.current && towardLatest.current && gap() < 40) bottom()
     }
     const onScroll = () => {
-      if ((preserving.current || restoring.current) && isExternalScroll(el)) cancelRestore()
+      if ((restoring.current || cancelPreserveOnScroll.current) && isExternalScroll(el)) cancelRestore()
       near()
     }
     // A scroll begun in the bounded process must never change the outer conversation's follow mode.
@@ -470,7 +472,7 @@ export const ChatView = memo(function ChatView() {
       restoring.current = false
       autoScroll.current = null
       if (entryIndex.current.some((row) => row.id === pos.id)) {
-        preserveAnchor(pos)
+        preserveAnchor(pos, true)
         setBack("latest")
       } else {
         bottom()
