@@ -11,7 +11,7 @@ import { ChatRail, LiveSteps, NoticeLine, RailToggle, showNotices, StepsBlock, T
 import { ChatTodosPane } from "@/thread/chat-todos"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
-import { Markdown } from "@/components/markdown"
+import { Markdown, preloadMarkdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
@@ -223,6 +223,9 @@ const estimateMessage = ({ m }: { m: Msg }) => {
 const Onboarding = lazy(() => import("@/onboarding").then((m) => ({ default: m.Onboarding })))
 
 export const ChatView = memo(function ChatView() {
+  useEffect(() => {
+    preloadMarkdown()
+  }, [])
   const { channels, error: channelsError, retry: retryChannels } = useChannels()
   useShellSelector(() => st.bots.steve)
   const focusId = useShellSelector(() => st.focus?.item)
