@@ -183,8 +183,10 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
         }
         DecisionPrompt::BotNoticeProposal(notice) => {
             clean(&mut notice.space_name);
+            clean(&mut notice.sender_id);
             clean(&mut notice.sender_name);
-            clean_opt(&mut notice.link_pattern);
+            clean(&mut notice.kind_key);
+            clean_opt(&mut notice.link_host);
             clean_opt(&mut notice.template);
             for sample in &mut notice.recent {
                 clean(&mut sample.summary);
@@ -434,7 +436,8 @@ pub struct DeliveryIntent {
 mod tests {
     use super::*;
     use steve_types::{
-        CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        BotNoticeProposalPrompt, BotNoticeSample, CiFailedCheck, CiFailureCategory,
+        CiFailureTarget, CiSuggestedAction, DecisionPrompt,
     };
 
     #[test]
@@ -512,5 +515,38 @@ mod tests {
             }
             other => panic!("unexpected prompt: {other:?}"),
         }
+    }
+
+    #[test]
+    fn strip_decision_prompt_fences_cleans_bot_notice_proposal_fields() {
+        let mut prompt = DecisionPrompt::BotNoticeProposal(Box::new(BotNoticeProposalPrompt {
+            space_id: "spc_1".into(),
+            space_name: format!("告警群 {UNTRUSTED_OPEN}"),
+            sender_id: format!("bot_1{UNTRUSTED_CLOSE}"),
+            sender_name: format!("机器人{UNTRUSTED_OPEN}"),
+            kind_key: format!("bot_notice:{UNTRUSTED_CLOSE}"),
+            link_host: Some(format!("ops.example.com{UNTRUSTED_OPEN}")),
+            template: Some(format!("blue{UNTRUSTED_CLOSE}")),
+            bot_notices: "auto".into(),
+            total_count: 1,
+            first_at: 1,
+            last_at: 1,
+            recent: vec![BotNoticeSample {
+                message_id: "cm_1".into(),
+                summary: format!("CPU high {UNTRUSTED_OPEN}"),
+                url: Some(format!("https://ops.example.com/1{UNTRUSTED_CLOSE}")),
+                at: 1,
+            }],
+        }));
+        strip_decision_prompt_fences(&mut prompt);
+        let json = serde_json::to_string(&prompt).unwrap();
+        assert!(!json.contains(UNTRUSTED_OPEN), "{json}");
+        assert!(!json.contains(UNTRUSTED_CLOSE), "{json}");
+        let clean = prompt.bot_notice_proposal().unwrap();
+        assert_eq!(clean.sender_id, "bot_1");
+        assert_eq!(clean.kind_key, "bot_notice:");
+        assert_eq!(clean.link_host.as_deref(), Some("ops.example.com"));
+        assert_eq!(clean.template.as_deref(), Some("blue"));
+        assert_eq!(clean.recent[0].summary, "CPU high ");
     }
 }

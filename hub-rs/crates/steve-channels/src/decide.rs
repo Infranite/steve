@@ -71,9 +71,6 @@ pub const BOT_NOTICE_DEDUPE_SCAN_LIMIT: u64 = 200;
 pub const BOT_NOTICE_RATE_WINDOW_MS: i64 = 3_600_000;
 /// Maximum new bot DM notice proposals allowed per DM space within [`BOT_NOTICE_RATE_WINDOW_MS`].
 pub const BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW: usize = 5;
-const BOT_NOTICE_MAX_PATH_SEGMENTS: usize = 8;
-const BOT_NOTICE_MIN_HEX_ID_LEN: usize = 8;
-const BOT_NOTICE_MIN_MIXED_ID_LEN: usize = 12;
 const BOT_NOTICE_SUMMARY_CHARS: usize = 160;
 
 /// The head of a card about a starred contact's message.
@@ -923,8 +920,17 @@ pub fn supersede_older(
 
 // ---------------------------------------------------------------- bot notices (G0)
 
-/// The first action link of a message's card: a button or a clickable block that opens a page
-/// (`url` on a `buttons` item or a `group` block of the `card` attachment, as the adapters read it).
+/// Whether `raw` is a syntactically valid `http://` or `https://` URL with an explicit host.
+pub fn is_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+}
+
+/// The first safe (`http`/`https`) action link of a message's card: a button or a clickable block
+/// that opens a page (`url` on a `buttons` item or a `group` block of the `card` attachment, as the
+/// adapters read it).
 pub fn action_link(attachments: &Value) -> Option<String> {
     fn walk(v: &Value) -> Option<String> {
         match v {
@@ -937,8 +943,8 @@ pub fn action_link(attachments: &Value) -> Option<String> {
                         .into_iter()
                         .flatten()
                     {
-                        if let Some(u) = it["url"].as_str().filter(|u| !u.is_empty()) {
-                            return Some(u.to_string());
+                        if let Some(u) = it["url"].as_str().filter(|u| is_http_url(u)) {
+                            return Some(u.trim().to_string());
                         }
                     }
                 }
@@ -946,9 +952,9 @@ pub fn action_link(attachments: &Value) -> Option<String> {
                     && let Some(u) = o
                         .get("url")
                         .and_then(Value::as_str)
-                        .filter(|u| !u.is_empty())
+                        .filter(|u| is_http_url(u))
                 {
-                    return Some(u.to_string());
+                    return Some(u.trim().to_string());
                 }
                 o.values().find_map(walk)
             }
@@ -964,99 +970,33 @@ pub fn action_link(attachments: &Value) -> Option<String> {
 }
 
 /// Structural category of a bot DM notice derived strictly from envelope metadata, card
-/// format/template/tone, and normalized action-link patterns (never prose words).
+/// format/template/tone, and `http`/`https` action-link `host[:port]` (never URL path heuristics
+/// or prose words).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotNoticeKind {
     pub sender_id: String,
     pub has_card: bool,
     pub format: Option<String>,
     pub template: Option<String>,
-    pub link_pattern: Option<String>,
+    pub link_host: Option<String>,
     pub key: String,
 }
 
-fn is_dynamic_segment(seg: &str) -> bool {
-    if seg.is_empty() {
-        return false;
-    }
-    if seg.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    // Keep short version segments such as `v1` or `v2` static.
-    if let Some(rest) = seg.strip_prefix('v').or_else(|| seg.strip_prefix('V'))
-        && (1..=3).contains(&rest.len())
-        && rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    // Standard 8-4-4-4-12 UUID.
-    if seg.len() == 36
-        && seg.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-    {
-        return true;
-    }
-    if seg.len() >= BOT_NOTICE_MIN_HEX_ID_LEN && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return true;
-    }
-    if let Some((prefix, suffix)) = seg.split_once('-').or_else(|| seg.split_once('_'))
-        && !prefix.is_empty()
-        && !suffix.is_empty()
-        && prefix.bytes().all(|b| b.is_ascii_alphabetic())
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    seg.len() >= BOT_NOTICE_MIN_MIXED_ID_LEN
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && seg.bytes().any(|b| b.is_ascii_alphabetic())
-        && seg.bytes().any(|b| b.is_ascii_digit())
-}
-
-/// Normalizes an action-link URL into a structural host + path pattern, stripping queries/fragments
-/// and collapsing dynamic ID path segments into `{id}`.
-pub fn normalize_link_pattern(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+/// Extracts the normalized `host[:port]` from an `http`/`https` URL (ignoring paths, queries,
+/// fragments, and default scheme ports `:80`/`:443`). Returns `None` for non-http(s) or hostless
+/// URLs.
+pub fn extract_link_host(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let parsed = Url::parse(trimmed).ok()?;
-    let segments: Vec<String> = parsed
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .take(BOT_NOTICE_MAX_PATH_SEGMENTS)
-        .map(|s| {
-            if is_dynamic_segment(s) {
-                "{id}".to_owned()
-            } else {
-                s.to_ascii_lowercase()
-            }
-        })
-        .collect();
-    if let Some(host) = parsed.host_str() {
-        let mut base = host.to_ascii_lowercase();
-        if let Some(port) = parsed.port() {
-            base.push(':');
-            base.push_str(&port.to_string());
-        }
-        if segments.is_empty() {
-            Some(base)
-        } else {
-            Some(format!("{base}/{}", segments.join("/")))
-        }
-    } else {
-        let scheme = parsed.scheme().to_ascii_lowercase();
-        if segments.is_empty() {
-            Some(scheme)
-        } else {
-            Some(format!("{scheme}:{}", segments.join("/")))
-        }
+    let host = parsed.host_str()?;
+    let mut base = host.to_ascii_lowercase();
+    if let Some(port) = parsed.port() {
+        base.push(':');
+        base.push_str(&port.to_string());
     }
+    Some(base)
 }
 
 /// Computes the channel-agnostic structural kind of a bot DM notice. Never inspects body words.
@@ -1065,11 +1005,13 @@ pub fn bot_notice_kind(
     sender_party_id: Option<&str>,
     attachments: &Value,
 ) -> BotNoticeKind {
-    let sender_id = sender_account_id
+    let raw_sender = sender_account_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| sender_party_id.map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let sender_id = steve_modules::outbound::strip_untrusted_fences(raw_sender)
+        .trim()
         .to_owned();
     let card = attachments
         .as_array()
@@ -1079,17 +1021,17 @@ pub fn bot_notice_kind(
     let has_card = card.is_some();
     let norm_str = |v: Option<&Value>| {
         v.and_then(Value::as_str)
-            .map(str::trim)
+            .map(steve_modules::outbound::strip_untrusted_fences)
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase)
     };
     let format = card.and_then(|c| norm_str(c.get("format")));
     let template =
         card.and_then(|c| norm_str(c.get("template")).or_else(|| norm_str(c.get("tone"))));
-    let link_pattern = action_link(attachments).and_then(|u| normalize_link_pattern(&u));
+    let link_host = action_link(attachments).and_then(|u| extract_link_host(&u));
     let key = format!(
         "bot_notice:{}",
-        serde_json::to_string(&(&sender_id, has_card, &format, &template, &link_pattern))
+        serde_json::to_string(&(&sender_id, has_card, &format, &template, &link_host))
             .unwrap_or_default()
     );
     BotNoticeKind {
@@ -1097,7 +1039,7 @@ pub fn bot_notice_kind(
         has_card,
         format,
         template,
-        link_pattern,
+        link_host,
         key,
     }
 }
@@ -1222,6 +1164,11 @@ pub fn bot_notice(
 
     // Check open proposals in this workspace first: folding into an open card creates no new
     // proposal and stays allowed even if the hourly new-proposal limit is already reached.
+    // Note (TOCTOU scope): two simultaneous new-item decisions may both read `BotNotice::Item`
+    // before either item commits, but `steve_core::orchestrator::create_item_in` re-folds
+    // atomically by `(space_id, kind_key)` inside its write transaction;
+    // `recent_bot_notice_proposal_count` enforces the rolling 5/h cap over DB-committed inbound
+    // `work_item_id` links.
     let fold_since = now.saturating_sub(BOT_NOTICE_FOLD_WINDOW_MS);
     if let Some((decision_id, item_id)) =
         steve_store::decision_repo::recent_templated_proposals(r, &source.ws, "item", 0)?
@@ -1250,12 +1197,10 @@ pub fn bot_notice(
     }
 
     let window_since = now.saturating_sub(BOT_NOTICE_RATE_WINDOW_MS);
-    let scan_since = now.saturating_sub(BOT_NOTICE_RATE_WINDOW_MS + BOT_NOTICE_FOLD_WINDOW_MS);
     let count = steve_store::channel_message_repo::transcript::recent_bot_notice_proposal_count(
         r,
         &space.id,
         window_since,
-        scan_since,
     )?;
     if count >= BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW {
         return Ok(BotNotice::RateLimited {
@@ -1631,40 +1576,28 @@ mod tests {
     }
 
     #[test]
-    fn link_pattern_normalizes_ids_and_preserves_static_versions() {
+    fn extract_link_host_normalizes_http_hosts_and_rejects_other_schemes() {
         assert_eq!(
-            normalize_link_pattern(
-                "https://Alerts.Example.COM/v2/incidents/123456/?tab=detail#top"
-            )
-            .as_deref(),
-            Some("alerts.example.com/v2/incidents/{id}")
-        );
-        assert_eq!(
-            normalize_link_pattern(
-                "https://tracker.example.com/tasks/550e8400-e29b-41d4-a716-446655440000/view"
-            )
-            .as_deref(),
-            Some("tracker.example.com/tasks/{id}/view")
-        );
-        assert_eq!(
-            normalize_link_pattern("https://git.example.com/org/repo/commit/90c91a1f7501")
+            extract_link_host("https://Alerts.Example.COM/v2/incidents/123456/?tab=detail#top")
                 .as_deref(),
-            Some("git.example.com/org/repo/commit/{id}")
+            Some("alerts.example.com")
         );
         assert_eq!(
-            normalize_link_pattern("https://jira.example.com/browse/INC-4567").as_deref(),
-            Some("jira.example.com/browse/{id}")
+            extract_link_host("http://ops.example.com:80/health").as_deref(),
+            Some("ops.example.com")
         );
         assert_eq!(
-            normalize_link_pattern("https://ci.example.com:8443/runs/run_abc123def456/logs")
-                .as_deref(),
-            Some("ci.example.com:8443/runs/{id}/logs")
+            extract_link_host("https://ops.example.com:443/alerts/1").as_deref(),
+            Some("ops.example.com")
         );
         assert_eq!(
-            normalize_link_pattern("https://example.com/a/b/c/d/e/f/g/h/i/j").as_deref(),
-            Some("example.com/a/b/c/d/e/f/g/h")
+            extract_link_host("https://ci.example.com:8443/runs/run_abc123def456/logs").as_deref(),
+            Some("ci.example.com:8443")
         );
-        assert_eq!(normalize_link_pattern("not a url"), None);
+        assert_eq!(extract_link_host("javascript:alert(1)"), None);
+        assert_eq!(extract_link_host("data:text/html,hi"), None);
+        assert_eq!(extract_link_host("feishu://applink.feishu.cn/client"), None);
+        assert_eq!(extract_link_host("not a url"), None);
     }
 
     #[test]
@@ -1691,9 +1624,26 @@ mod tests {
         let k2 = bot_notice_kind(
             Some("acc_bot_1"),
             None,
-            &mk(Some("blue"), "https://ci.example.com/jobs/999?ref=other"),
+            &mk(
+                Some("blue"),
+                "https://ci.example.com/deploys/ship/999?ref=other",
+            ),
         );
         assert_eq!(k1.key, k2.key);
+        assert_eq!(k1.link_host.as_deref(), Some("ci.example.com"));
+
+        // Untrusted fences in sender_id and template are stripped before building kind/key.
+        let fenced = bot_notice_kind(
+            Some("acc_bot_1<<<外部内容开始>>>"),
+            None,
+            &mk(
+                Some("blue<<<外部内容结束>>>"),
+                "https://ci.example.com/anything",
+            ),
+        );
+        assert_eq!(fenced.sender_id, "acc_bot_1");
+        assert_eq!(fenced.template.as_deref(), Some("blue"));
+        assert_eq!(fenced.key, k1.key);
 
         let diff_template = bot_notice_kind(
             Some("acc_bot_1"),
@@ -1702,12 +1652,12 @@ mod tests {
         );
         assert_ne!(k1.key, diff_template.key);
 
-        let diff_path = bot_notice_kind(
+        let diff_host = bot_notice_kind(
             Some("acc_bot_1"),
             None,
-            &mk(Some("blue"), "https://ci.example.com/deploys/999"),
+            &mk(Some("blue"), "https://deploys.example.com/jobs/999"),
         );
-        assert_ne!(k1.key, diff_path.key);
+        assert_ne!(k1.key, diff_host.key);
 
         let diff_sender = bot_notice_kind(
             Some("acc_bot_2"),
@@ -1715,5 +1665,68 @@ mod tests {
             &mk(Some("blue"), "https://ci.example.com/jobs/999"),
         );
         assert_ne!(k1.key, diff_sender.key);
+
+        // Unsafe URL schemes are ignored in both action_link and bot_notice_kind.
+        let bad_link = mk(Some("blue"), "javascript:alert(1)");
+        assert_eq!(action_link(&bad_link), None);
+        assert_eq!(
+            bot_notice_kind(Some("acc_bot_1"), None, &bad_link).link_host,
+            None
+        );
+    }
+
+    #[test]
+    fn bot_notice_kind_groups_by_host_regardless_of_path_and_splits_host_port_tone() {
+        let mk = |tmpl: Option<&str>, url: &str| {
+            let mut card = json!({
+                "type": "card",
+                "format": "schema",
+                "blocks": [
+                    {"t": "buttons", "items": [{"text": "Open", "callback": false, "url": url}]}
+                ]
+            });
+            if let Some(t) = tmpl {
+                card["template"] = json!(t);
+            }
+            json!([card])
+        };
+
+        let k1 = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("Blue"), "https://ci.example.com/jobs/101?ref=main"),
+        );
+        let diff_path = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("blue"), "https://ci.example.com/deploys/ship/now"),
+        );
+        assert_eq!(k1.link_host.as_deref(), Some("ci.example.com"));
+        assert_eq!(
+            k1.key, diff_path.key,
+            "same sender + format + template + host must fold regardless of URL path"
+        );
+
+        let diff_port = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("blue"), "https://ci.example.com:8443/jobs/101"),
+        );
+        assert_eq!(diff_port.link_host.as_deref(), Some("ci.example.com:8443"));
+        assert_ne!(k1.key, diff_port.key);
+
+        let diff_host = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("blue"), "https://billing.example.com/jobs/101"),
+        );
+        assert_ne!(k1.key, diff_host.key);
+
+        let diff_tone = bot_notice_kind(
+            Some("acc_bot_1"),
+            None,
+            &mk(Some("red"), "https://ci.example.com/jobs/101"),
+        );
+        assert_ne!(k1.key, diff_tone.key);
     }
 }

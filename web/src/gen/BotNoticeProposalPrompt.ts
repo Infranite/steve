@@ -5,4 +5,4 @@ import type { BotNoticeSample } from "./BotNoticeSample";
 /**
  * Structured machine-authored payload for `DecisionPrompt::BotNoticeProposal`.
  */
-export type BotNoticeProposalPrompt = { space_id: string, space_name: string, sender_id: string, sender_name: string, kind_key: string, link_pattern?: string, template?: string, bot_notices: string, total_count: number, first_at: number, last_at: number, recent: Array<BotNoticeSample>, };
+export type BotNoticeProposalPrompt = { space_id: string, space_name: string, sender_id: string, sender_name: string, kind_key: string, link_host?: string, template?: string, bot_notices: string, total_count: number, first_at: number, last_at: number, recent: Array<BotNoticeSample>, };

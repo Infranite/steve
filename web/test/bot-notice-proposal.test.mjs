@@ -22,7 +22,7 @@ test("decisionText formats bot_notice_proposal for single and folded counts in z
     sender_id: "bot_1",
     sender_name: "告警机器人",
     kind_key: "bot_notice:k",
-    link_pattern: "ops.example.com/alerts/{id}",
+    link_host: "ops.example.com",
     bot_notices: "auto",
     total_count: 1,
     first_at: 1_700_000_000_000,

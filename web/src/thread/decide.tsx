@@ -333,10 +333,12 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       opt("no", tr("core:card.notNeeded")),
     ]
     if (w.prompt?.code === "bot_notice_proposal") {
-      if (w.options.includes("set_record")) {
+      const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
+      const canChangeBotNotices = wsRole === undefined || wsRole === "owner"
+      if (canChangeBotNotices && w.options.includes("set_record")) {
         rows.push(opt("set_record", tr("views:decision.botNoticeSetRecord"), { "data-propose-set-record": "" }))
       }
-      if (w.options.includes("set_item") && w.prompt.bot_notices !== "item") {
+      if (canChangeBotNotices && w.options.includes("set_item") && w.prompt.bot_notices !== "item") {
         rows.push(opt("set_item", tr("views:decision.botNoticeSetItem"), { "data-propose-set-item": "" }))
       }
     }

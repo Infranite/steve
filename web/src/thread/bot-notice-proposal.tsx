@@ -34,9 +34,9 @@ export function BotNoticeProposalDetail({ prompt }: { prompt: BotNoticeProposalP
         )}
       </div>
 
-      {prompt.link_pattern && (
-        <div className="break-all font-mono type-footnote text-muted-foreground" data-bot-notice-pattern>
-          {prompt.link_pattern}
+      {prompt.link_host && (
+        <div className="break-all font-mono type-footnote text-muted-foreground" data-bot-notice-host>
+          {prompt.link_host}
         </div>
       )}
 

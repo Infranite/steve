@@ -1038,6 +1038,7 @@ async fn bot_notices_with_same_structure_fold_into_one_open_proposal_card() {
 
     for idx in 2..=7 {
         h.env.clock.advance(10_000);
+        let path_kind = if idx % 2 == 0 { "alerts" } else { "deploys" };
         let r = push(
             &h,
             bot_card_msg(
@@ -1045,7 +1046,7 @@ async fn bot_notices_with_same_structure_fold_into_one_open_proposal_card() {
                 &format!("f{idx}"),
                 &format!("Completely unrelated wording sample #{idx}"),
                 Some("blue"),
-                Some(&format!("https://ops.example.com/alerts/{idx}")),
+                Some(&format!("https://ops.example.com/{path_kind}/{idx}")),
             ),
         )
         .await
@@ -1065,7 +1066,7 @@ async fn bot_notices_with_same_structure_fold_into_one_open_proposal_card() {
             "f7_repeat",
             "Repeated alert 7",
             Some("blue"),
-            Some("https://ops.example.com/alerts/7"),
+            Some("https://ops.example.com/deploys/7"),
         ),
     )
     .await
@@ -1093,16 +1094,16 @@ async fn bot_notices_with_same_structure_fold_into_one_open_proposal_card() {
             .filter_map(|s| s.url.as_deref())
             .collect::<Vec<_>>(),
         vec![
-            "https://ops.example.com/alerts/7",
+            "https://ops.example.com/deploys/7",
             "https://ops.example.com/alerts/6",
-            "https://ops.example.com/alerts/5",
+            "https://ops.example.com/deploys/5",
             "https://ops.example.com/alerts/4",
-            "https://ops.example.com/alerts/3",
+            "https://ops.example.com/deploys/3",
         ]
     );
     assert_eq!(open[0].options, vec!["yes", "no", "set_record", "set_item"]);
 
-    // Different structural kind (template or path) opens a distinct second proposal.
+    // Different structural kind (template or host) opens a distinct second proposal.
     h.env.clock.advance(10_000);
     let diff = push(
         &h,
@@ -1120,6 +1121,24 @@ async fn bot_notices_with_same_structure_fold_into_one_open_proposal_card() {
     assert_eq!(diff.label, LABEL_BOT_ITEM);
     assert_ne!(diff.item_id.as_deref(), Some(item_id.as_str()));
     assert_eq!(h.core.created().len(), 2);
+
+    h.env.clock.advance(10_000);
+    let diff_host = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f_diff_host",
+            "Billing host outage",
+            Some("blue"),
+            Some("https://billing.example.com/alerts/1"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(diff_host.label, LABEL_BOT_ITEM);
+    assert_ne!(diff_host.item_id.as_deref(), Some(item_id.as_str()));
+    assert_eq!(h.core.created().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1134,7 +1153,7 @@ async fn bot_dm_notices_rate_limit_to_five_new_proposals_per_hour_and_summarize(
                 &format!("rl_ok_{idx}"),
                 &format!("Category {idx} alert"),
                 Some("blue"),
-                Some(&format!("https://ops.example.com/cat{idx}/1")),
+                Some(&format!("https://cat{idx}.ops.example.com/1")),
             ),
         )
         .await
@@ -1155,7 +1174,7 @@ async fn bot_dm_notices_rate_limit_to_five_new_proposals_per_hour_and_summarize(
                 &ext_id,
                 &format!("Rate-limited notice {extra}"),
                 Some("blue"),
-                Some(&format!("https://ops.example.com/cat{extra}/1")),
+                Some(&format!("https://cat{extra}.ops.example.com/1")),
             ),
         )
         .await;
@@ -1199,7 +1218,7 @@ async fn bot_dm_notices_rate_limit_to_five_new_proposals_per_hour_and_summarize(
             "rl_fold_cat1",
             "Follow-up for cat1",
             Some("blue"),
-            Some("https://ops.example.com/cat1/2"),
+            Some("https://cat1.ops.example.com/2"),
         ),
     )
     .await
@@ -1220,7 +1239,7 @@ async fn bot_dm_notices_rate_limit_to_five_new_proposals_per_hour_and_summarize(
             "rl_after_window",
             "New notice after window",
             Some("blue"),
-            Some("https://ops.example.com/cat8/1"),
+            Some("https://cat8.ops.example.com/1"),
         ),
     )
     .await
@@ -1231,4 +1250,83 @@ async fn bot_dm_notices_rate_limit_to_five_new_proposals_per_hour_and_summarize(
         h.core.created().len(),
         BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW + 1
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_bot_notice_proposal_count_ignores_old_item_folded_after_25h() {
+    let h = setup().await;
+
+    // T0: open one proposal item linked to a channel message at t0.
+    let first = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "old_m1",
+            "Legacy alert category",
+            Some("blue"),
+            Some("https://legacy.example.com/alerts/1"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(first.label, LABEL_BOT_ITEM);
+    let old_item_id = first.item_id.clone().expect("old item created");
+
+    // T0 + 25h30m (> 25h scan_since lookback): link a new message in the same space to old_item_id.
+    h.env.clock.advance(25 * 3_600_000 + 30 * 60_000);
+    let late = push(
+        &h,
+        bot_msg(&h, "old_late_follow", "Late follow-up on old item", None),
+    )
+    .await;
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::ingress::link_item(w, &late.message_id, &old_item_id)
+        })
+        .unwrap();
+
+    // T0 + 25h35m: create 4 distinct new items inside the current 1h window (total actually created
+    // in window = 4, well below the limit of 5).
+    for idx in 1..=4 {
+        h.env.clock.advance(10_000);
+        let r = push(
+            &h,
+            bot_card_msg(
+                &h,
+                &format!("new_h_{idx}"),
+                &format!("Fresh host alert {idx}"),
+                Some("blue"),
+                Some(&format!("https://fresh{idx}.example.com/alerts/1")),
+            ),
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(r.label, LABEL_BOT_ITEM);
+    }
+    assert_eq!(h.core.created().len(), 5);
+
+    // T0 + 25h36m: `scan_since = now - 25h = T0 + 36m > T0`, so a buggy `WHERE created >= scan_since`
+    // drops `old_m1` before `MIN(created)` and miscounts `old_item_id` as 5th new item in this 1h window.
+    h.env.clock.advance(60_000);
+    let fifth_new = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "new_h_5",
+            "Fifth fresh host alert",
+            Some("blue"),
+            Some("https://fresh5.example.com/alerts/1"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(
+        fifth_new.label, LABEL_BOT_ITEM,
+        "item first proposed >25h ago must not consume the 5/h new-proposal budget when linked again"
+    );
+    assert_eq!(h.core.created().len(), 6);
 }

@@ -310,7 +310,7 @@ pub(crate) fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()>
     Ok(())
 }
 
-fn apply_bot_notices_pref_in(
+pub(crate) fn apply_bot_notices_pref_in(
     w: &mut steve_store::W<'_>,
     ws: &str,
     space_id: &str,
@@ -319,6 +319,15 @@ fn apply_bot_notices_pref_in(
     decision_id: &str,
     now: i64,
 ) -> Result<()> {
+    if !steve_store::approval::owner(w, ws, actor)? {
+        return Err(CoreError::Status(
+            403,
+            "only the workspace owner can change bot notice settings".into(),
+        ));
+    }
+    if steve_store::channel_spaces::rows::get_in_workspace(w, ws, space_id)?.is_none() {
+        return Err(steve_modules::ApiError::not_found("空间").into());
+    }
     steve_store::channel_spaces::preferences::set(
         w,
         ws,
@@ -6141,24 +6150,6 @@ impl Tx<'_> {
                     else {
                         return Err(steve_modules::ApiError::invalid("choice").into());
                     };
-                    let (is_owner, in_ws) = store.read(|r| -> Result<(bool, bool)> {
-                        let owner = steve_store::approval::owner(r, &d.workspace_id, actor)?;
-                        let space = steve_store::channel_spaces::rows::get_in_workspace(
-                            r,
-                            &d.workspace_id,
-                            &prompt.space_id,
-                        )?;
-                        Ok((owner, space.is_some()))
-                    })?;
-                    if !is_owner {
-                        return Err(CoreError::Status(
-                            403,
-                            "only the workspace owner can change bot notice settings".into(),
-                        ));
-                    }
-                    if !in_ws {
-                        return Err(steve_modules::ApiError::not_found("空间").into());
-                    }
                     Some((prompt.space_id.clone(), target_mode))
                 } else {
                     None

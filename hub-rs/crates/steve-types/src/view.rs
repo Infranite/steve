@@ -607,7 +607,7 @@ pub struct BotNoticeProposalPrompt {
     pub kind_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub link_pattern: Option<String>,
+    pub link_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub template: Option<String>,
@@ -646,8 +646,8 @@ impl BotNoticeProposalPrompt {
             out.sender_name = incoming.sender_name.clone();
         }
         out.bot_notices = incoming.bot_notices.clone();
-        if out.link_pattern.is_none() {
-            out.link_pattern = incoming.link_pattern.clone();
+        if out.link_host.is_none() {
+            out.link_host = incoming.link_host.clone();
         }
         if out.template.is_none() {
             out.template = incoming.template.clone();
@@ -670,7 +670,7 @@ impl BotNoticeProposalPrompt {
             out.total_count = self.total_count.saturating_add(delta);
             let mut combined = new_samples;
             combined.extend(self.recent.iter().cloned());
-            combined.sort_by(|a, b| b.at.cmp(&a.at));
+            combined.sort_by_key(|a| std::cmp::Reverse(a.at));
             combined.truncate(max_recent.max(1));
             out.recent = combined;
         } else {
@@ -695,8 +695,8 @@ impl BotNoticeProposalPrompt {
         } else {
             format!("来自 {who} 的同类机器人通知（共 {} 条）", self.total_count)
         };
-        if let Some(ref pat) = self.link_pattern {
-            out.push_str(&format!("\n链接模式：{pat}"));
+        if let Some(ref host) = self.link_host {
+            out.push_str(&format!("\n链接域名：{host}"));
         }
         for sample in &self.recent {
             let line = sample.summary.trim();

@@ -3013,6 +3013,7 @@ fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setti
     use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
 
     let k = Kit::new();
+    steve_store::core_fixture::workspace(k.db().store(), "ws_other", "别处", "OT", 1, 0);
     let store = k.db().store();
     let (space_1, space_2) = store
         .write(|w| {
@@ -3098,9 +3099,8 @@ fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setti
             space_name: space_name.into(),
             sender_id: "bot_1".into(),
             sender_name: space_name.into(),
-            kind_key: "bot_notice:[\"bot_1\",true,\"schema\",null,\"example.com/alerts/{id}\"]"
-                .into(),
-            link_pattern: Some("example.com/alerts/{id}".into()),
+            kind_key: "bot_notice:[\"bot_1\",true,\"schema\",null,\"example.com\"]".into(),
+            link_host: Some("example.com".into()),
             template: None,
             bot_notices: "auto".into(),
             total_count: 1,
@@ -3284,4 +3284,337 @@ fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setti
         !k.db().sessions_of_item(&item_2.id).unwrap().is_empty(),
         "set_item must start the proposed item"
     );
+}
+
+#[test]
+fn apply_bot_notices_pref_in_enforces_owner_and_space_in_write_tx() {
+    use steve_store::account_rows::{Account, NewAccount};
+    use steve_store::channel_spaces::{preferences, registration, rows};
+    use steve_store::{ConnRow, HealthState, NewParty};
+
+    let k = Kit::new();
+    steve_store::core_fixture::workspace(k.db().store(), "ws_other", "别处", "OT", 1, 0);
+    let store = k.db().store();
+    let (space_ws, space_other) = store
+        .write(|w| {
+            steve_store::UserRows(w).insert("me", WS, "sub_me", "Owner", "owner", 1)?;
+            steve_store::UserRows(w).insert("member", WS, "sub_member", "Member", "member", 2)?;
+            w.members().add(WS, "me", "owner", 1)?;
+            w.members().add(WS, "member", "member", 2)?;
+            let own_org = match w.contacts().own_org(WS)? {
+                Some(org) => org,
+                None => {
+                    let mut row = NewParty::new("org", "Self", "me");
+                    row.org_kind = Some("self".into());
+                    w.contacts().insert(WS, &row)?
+                }
+            };
+            let acct: Account = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "fake".into(),
+                    family: "slack_user".into(),
+                    party_id: own_org.id,
+                    kind: "personal".into(),
+                    handle: "owner_handle".into(),
+                    handle_display: "owner_handle".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let conn_id = steve_store::uid("con");
+            steve_store::Connections(w).insert(&ConnRow {
+                id: conn_id.clone(),
+                workspace_id: WS.into(),
+                account_id: acct.id,
+                adapter: "fake".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: "me".into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: "fake",
+                    connection: &conn_id,
+                    kind: "dm",
+                    external: "dm_owner_chk",
+                    name: "Bot One",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: false,
+                    disclosure: "private",
+                    muted: false,
+                    platform: Some("example"),
+                    now: 1,
+                },
+            )?;
+            let s_ws = rows::by_chat(w, WS, "dm_owner_chk")?.pop().unwrap().id;
+
+            // Foreign workspace + space: must fail 404 inside apply_bot_notices_pref_in.
+            let other_org = {
+                let mut row = NewParty::new("org", "OtherOrg", "me");
+                row.org_kind = Some("self".into());
+                w.contacts().insert("ws_other", &row)?
+            };
+            let acct_other = steve_store::Accounts(w).insert(
+                "ws_other",
+                &NewAccount {
+                    system_id: "fake".into(),
+                    family: "slack_user".into(),
+                    party_id: other_org.id,
+                    kind: "personal".into(),
+                    handle: "other_handle".into(),
+                    handle_display: "other_handle".into(),
+                    display_name: "Other".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let conn_other = steve_store::uid("con");
+            steve_store::Connections(w).insert(&ConnRow {
+                id: conn_other.clone(),
+                workspace_id: "ws_other".into(),
+                account_id: acct_other.id,
+                adapter: "fake".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: "me".into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: "ws_other",
+                    system: "fake",
+                    connection: &conn_other,
+                    kind: "dm",
+                    external: "dm_other_ws",
+                    name: "Bot Other",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(&conn_other),
+                    has_external: false,
+                    disclosure: "private",
+                    muted: false,
+                    platform: Some("example"),
+                    now: 1,
+                },
+            )?;
+            let s_other = rows::by_chat(w, "ws_other", "dm_other_ws")?
+                .pop()
+                .unwrap()
+                .id;
+            Ok::<_, steve_store::StoreError>((s_ws, s_other))
+        })
+        .unwrap();
+
+    // 1. Direct write-tx helper refuses non-owner ("member") with 403 and leaves pref + audit untouched.
+    let err = store
+        .write(|w| {
+            crate::orchestrator::apply_bot_notices_pref_in(
+                w, WS, &space_ws, "record", "member", "dec_test", 10,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(err, crate::CoreError::Status(403, _)), "{err:?}");
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_ws))
+            .unwrap(),
+        None
+    );
+
+    // 2. Direct write-tx helper refuses space belonging to another workspace (404).
+    let err_foreign = store
+        .write(|w| {
+            crate::orchestrator::apply_bot_notices_pref_in(
+                w,
+                WS,
+                &space_other,
+                "record",
+                "me",
+                "dec_foreign",
+                20,
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_foreign,
+            crate::CoreError::Module(steve_modules::ApiError::NotFound(_))
+        ),
+        "{err_foreign:?}"
+    );
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_other))
+            .unwrap(),
+        None
+    );
+
+    let count_space_patch_audits = || -> i64 {
+        steve_store::testkit::channels::inspect::audit::count_audit_by_space_patch(store).unwrap()
+    };
+    assert_eq!(count_space_patch_audits(), 0);
+
+    // 3. End-to-end `decision_command` for `set_record` and `set_item` when targeting a foreign
+    //    workspace space or called by a member must fail atomically with zero partial writes.
+    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
+    let mk_foreign_item = |mid: &str| {
+        k.core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                goal: "foreign space bot notice".into(),
+                title: "Foreign bot".into(),
+                bot: Some("steve".into()),
+                source: Some(("Bot".into(), "chan".into())),
+                propose: true,
+                proposal_prompt: Some(DecisionPrompt::BotNoticeProposal(Box::new(
+                    BotNoticeProposalPrompt {
+                        space_id: space_other.clone(),
+                        space_name: "Bot Other".into(),
+                        sender_id: "bot_other".into(),
+                        sender_name: "Bot Other".into(),
+                        kind_key: "bot_notice:other".into(),
+                        link_host: Some("other.example.com".into()),
+                        template: None,
+                        bot_notices: "auto".into(),
+                        total_count: 1,
+                        first_at: 100,
+                        last_at: 100,
+                        recent: vec![BotNoticeSample {
+                            message_id: mid.into(),
+                            summary: "Alert".into(),
+                            url: Some("https://other.example.com/1".into()),
+                            at: 100,
+                        }],
+                    },
+                ))),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+
+    let owner = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let member = steve_modules::Caller {
+        ws: WS.into(),
+        me: "member".into(),
+    };
+
+    let itm_rec = mk_foreign_item("m_rec");
+    let dec_rec = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item_id.as_deref() == Some(itm_rec.id.as_str()))
+        .unwrap();
+    let e_rec = k
+        .core
+        .decision_command(
+            &owner,
+            &dec_rec.id,
+            Some(dec_rec.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_record".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e_rec,
+            crate::CoreError::Module(steve_modules::ApiError::NotFound(_))
+        ),
+        "{e_rec:?}"
+    );
+    assert_eq!(
+        k.db()
+            .decisions_open(WS)
+            .unwrap()
+            .iter()
+            .filter(|d| d.id == dec_rec.id)
+            .count(),
+        1,
+        "failed set_record must leave decision Open cleanly rolled back"
+    );
+    assert_ne!(
+        k.db().item(&itm_rec.id).unwrap().unwrap().phase,
+        steve_types::ItemPhase::Closed
+    );
+
+    // Also check member calling `set_item` leaves `bot_notices`, decision, sessions, and audit untouched.
+    let e_mem = k
+        .core
+        .decision_command(
+            &member,
+            &dec_rec.id,
+            Some(dec_rec.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_item".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e_mem, crate::CoreError::Status(403, _)),
+        "{e_mem:?}"
+    );
+    let e_item = k
+        .core
+        .decision_command(
+            &owner,
+            &dec_rec.id,
+            Some(dec_rec.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_item".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e_item,
+            crate::CoreError::Module(steve_modules::ApiError::NotFound(_))
+        ),
+        "{e_item:?}"
+    );
+    assert!(k.db().sessions_of_item(&itm_rec.id).unwrap().is_empty());
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_other))
+            .unwrap(),
+        None
+    );
+    assert_eq!(count_space_patch_audits(), 0);
 }
