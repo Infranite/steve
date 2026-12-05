@@ -758,3 +758,63 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     after_second_restart.undo(&p.id, "me", WS).unwrap();
     assert_eq!(k.db().bot("dev").unwrap().unwrap().accept_mode, "inherit");
 }
+
+#[tokio::test]
+async fn retired_lang_and_home_settings_are_omitted_and_rejected() {
+    let k = Kit::new();
+    let (title, href, now) = k
+        .core
+        .describe(WS, &target("settings", Some("general")))
+        .unwrap();
+    assert_eq!(
+        (title.as_str(), href.as_str()),
+        ("设置 · 通用", "#/settings/general")
+    );
+    assert_eq!(
+        now,
+        vec![("离开期间汇报".to_string(), "4 小时".to_string())]
+    );
+
+    // Deterministic matching must not accept retired `lang` or `home` keys; model-returned retired
+    // keys are dropped while valid `awayH` is still drafted, applied, and undone.
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            assert!(!p.contains("语言、启动页"));
+            Ok(r#"{"targets":["settings:general"],"ask":false}"#.into())
+        } else {
+            assert!(!p.contains("\n  lang ") && !p.contains("\n  home "));
+            Ok(
+                r#"{"changes":[{"key":"lang","value":"English"},{"key":"home","value":"事项"}]}"#
+                    .into(),
+            )
+        }
+    });
+    let (_, drafted) = k.core.config_request(WS, "home=事项", None).await.unwrap();
+    assert_eq!(drafted.len(), 1);
+    assert!(
+        drafted[0].proposal.is_none(),
+        "retired-only setting draft must emit no proposal: {drafted:?}"
+    );
+
+    k.gw.set(|_, _| {
+        Ok(
+            r#"{"changes":[{"key":"lang","value":"English"},{"key":"home","value":"事项"},{"key":"awayH","value":"8"}]}"#
+                .into(),
+        )
+    });
+    let p = k
+        .core
+        .draft(WS, target("settings", Some("general")), "改通用设置")
+        .await
+        .unwrap();
+    assert_eq!(
+        p.patch,
+        Some(json!({ "awayH": "8" }).as_object().unwrap().clone())
+    );
+    k.core.apply(&p.id, "me", WS).unwrap();
+    assert_eq!(k.db().setting(WS, "awayH", "").unwrap(), "8");
+    let all = k.db().settings_all(WS).unwrap();
+    assert!(!all.contains_key("lang") && !all.contains_key("home"));
+    k.core.undo(&p.id, "me", WS).unwrap();
+    assert_eq!(k.db().setting(WS, "awayH", "").unwrap(), "4");
+}
