@@ -77,6 +77,32 @@ pub fn set_message_composed(store: &Store, old: &str) -> Result<()> {
     })
 }
 
+/// Seeds a minimal space (if absent) and outbound draft rows whose `composed` column holds
+/// verbatim raw text (including malformed JSON) so channel tests can check fail-closed provenance
+/// parsing without calling SQLite engine fixtures outside `steve-store`.
+pub fn seed_outbound_drafts_with_raw_composed(
+    store: &Store,
+    ws: &str,
+    space_id: &str,
+    rows: &[(&str, Option<&str>)],
+) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            r#"INSERT OR IGNORE INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated)
+               VALUES(?1, ?2, 'feishu', 'group', ?1, 'Composed Fixture', 1, 1)"#,
+            params![space_id, ws],
+        )?;
+        for (id, raw) in rows {
+            c.execute(
+                r#"INSERT INTO chan_messages(id, workspace_id, space_id, direction, text, status, created, seen_by, composed)
+                   VALUES(?1, ?2, ?3, 'out', 'draft', 'draft', 1, 0, ?4)"#,
+                params![id, ws, space_id, raw],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 pub fn set_message_sent(store: &Store, now: i64) -> Result<()> {
     project_write(store, |c| {
         c.execute(

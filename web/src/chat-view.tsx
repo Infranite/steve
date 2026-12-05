@@ -39,7 +39,7 @@ import { Composer, type ComposerHandle } from "@/composer"
 import { go, ItemRef, openSheet } from "@/ui"
 import { cn } from "cn"
 import { ArrowDownIcon, ListChecksIcon, MessageCircleIcon, MessageSquareReplyIcon, RouteIcon, Undo2Icon } from "lucide-react"
-import { Component, lazy, memo, startTransition, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { Component, lazy, memo, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { lang, t as tr, useT } from "@/i18n"
 import { hubBase } from "@/hub"
 
@@ -202,6 +202,11 @@ class ReadingPosition extends Component<{
 /** Steve's messages this close together read as one run under one name */
 const RUN_GAP = 10 * 60_000
 const FLASH_MS = 1600
+const SCROLL_DRIFT_TOLERANCE_PX = 2
+const PRESERVE_SETTLE_MS = 150
+const PRESERVE_ALIGNED_FRAMES = 3
+const PRESERVE_MAX_FRAMES = 30
+type AutoScrollSnapshot = { top: number; height: number; client: number }
 const estimateMessage = ({ m }: { m: Msg }) => {
   // Count hard line breaks and block spacing too. Capping every reply at a
   // small estimate moves the history by whole viewports when a long row lands.
@@ -245,16 +250,43 @@ export const ChatView = memo(function ChatView() {
   // Resizing the virtual sizer while it mounts must not turn it into follow mode.
   const held = useRef(!stuck.current), towardLatest = useRef(false)
   const restoring = useRef(!stuck.current)
+  const restoreCancelled = useRef(false)
   /* new messages since you left the bottom: everything said after the latest one you had */
   const leftAt = useRef(0)
   /* where a jump came from (ST-50): back to that message, or to the latest when you were there */
   const [back, setBack] = useState<Anchor | "latest" | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
   const preserving = useRef<Anchor | null>(null)
+  const cancelPreserveOnScroll = useRef(false)
+  const autoScroll = useRef<AutoScrollSnapshot | null>(null)
   const jumpRequest = useRef<symbol | null>(null)
   /* handlers set up once read the list as it is now */
   const shown = useRef(list); shown.current = list
   const latest = () => shown.current.findLast((m) => m.created)?.created ?? 0
+  const snapshotScroll = (el: HTMLElement): AutoScrollSnapshot => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight })
+  const recordAutoScroll = useCallback(() => {
+    const el = scroller.current
+    if (!el || (!restoring.current && !cancelPreserveOnScroll.current)) return
+    autoScroll.current = snapshotScroll(el)
+  }, [])
+  const stopPreserving = () => { preserving.current = null; cancelPreserveOnScroll.current = false; autoScroll.current = null }
+  const cancelRestore = () => { restoreCancelled.current = true; restoring.current = false; stopPreserving() }
+  const isExternalScroll = (el: HTMLElement): boolean => {
+    const expected = autoScroll.current
+    if (!expected) return false
+    const next = snapshotScroll(el)
+    if (Math.abs(next.top - expected.top) <= SCROLL_DRIFT_TOLERANCE_PX) {
+      autoScroll.current = next
+      return false
+    }
+    // Clamping when content shrinks or the viewport grows is layout-driven, not a user scroll.
+    const maxTop = Math.max(0, next.height - next.client)
+    if (expected.top > maxTop + SCROLL_DRIFT_TOLERANCE_PX && Math.abs(next.top - maxTop) <= SCROLL_DRIFT_TOLERANCE_PX) {
+      autoScroll.current = next
+      return false
+    }
+    return true
+  }
   const scrollToEnd = () => {
     // The live reply is outside the virtual list. Use the actual content end, not a
     // virtualizer command that keeps reconciling offsets as draft lines arrive.
@@ -263,7 +295,7 @@ export const ChatView = memo(function ChatView() {
   }
   const bottom = () => {
     const jump = !stuck.current && virtual.current?.scrollElement ? virtual.current : null
-    preserving.current = null
+    cancelRestore()
     stuck.current = true; held.current = false; towardLatest.current = false
     setUnread(false); setBack(null)
     // Let the virtualizer supersede a history scroll and settle the newly mounted tail.
@@ -282,7 +314,7 @@ export const ChatView = memo(function ChatView() {
   }
   const leave = () => { if (stuck.current) leftAt.current = latest(); stuck.current = false }
   // An explicit quote jump or drill-down is a reading action, not a request to follow.
-  const hold = () => { leave(); held.current = true; towardLatest.current = false }
+  const hold = () => { cancelRestore(); leave(); held.current = true; towardLatest.current = false }
   useEffect(() => {
     if (stuck.current) bottom()
     else if (restoring.current) return
@@ -292,15 +324,18 @@ export const ChatView = memo(function ChatView() {
     else if (!held.current && scroller.current && scroller.current.scrollHeight <= scroller.current.clientHeight) bottom()
     else if (list.some((m) => m.created && m.created > leftAt.current && m.k !== "thinking")) setUnread(true)
   }, [list.length, list.at(-1)?.id])
-  const preserveAnchor = (anchor: Anchor) => {
+  const preserveAnchor = (anchor: Anchor, cancelOnScroll = false) => {
     if (preserving.current === anchor) return
     preserving.current = anchor
+    cancelPreserveOnScroll.current = cancelOnScroll
+    autoScroll.current = null
     const selector = `[data-msg="${CSS.escape(anchor.id)}"]`
-    const settleAt = performance.now() + 150
+    const settleAt = performance.now() + PRESERVE_SETTLE_MS
     let index = -1, aligned = 0, frames = 0
     const position = () => {
       const el = scroller.current, list = virtual.current
       if (preserving.current !== anchor || !el || !list) return
+      if (frames > 0 && cancelPreserveOnScroll.current && isExternalScroll(el)) { stopPreserving(); return }
       // A page prepend can move this key while the previous layout is settling.
       if (entryIndex.current[index]?.id !== anchor.id) {
         index = entryIndex.current.findIndex((row) => row.id === anchor.id)
@@ -313,10 +348,11 @@ export const ChatView = memo(function ChatView() {
       const offset = row && item ? item.start + row.offsetTop - anchor.offset : list.getOffsetForIndex(index, "start")?.[0]
       const moved = offset !== undefined && Math.abs(el.scrollTop - offset) > 1
       if (moved) list.scrollToOffset(offset)
+      if (cancelPreserveOnScroll.current) autoScroll.current = snapshotScroll(el)
       const landed = item && row && !moved && Math.abs(row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset) <= 1
       aligned = landed ? aligned + 1 : 0
-      if ((aligned < 3 || performance.now() < settleAt) && ++frames < 30) requestAnimationFrame(position)
-      else preserving.current = null
+      if ((aligned < PRESERVE_ALIGNED_FRAMES || performance.now() < settleAt) && ++frames < PRESERVE_MAX_FRAMES) requestAnimationFrame(position)
+      else stopPreserving()
     }
     // Try in the same commit as the prepend. Keep reconciling on later frames
     // if newly mounted rows still need to be measured.
@@ -325,14 +361,19 @@ export const ChatView = memo(function ChatView() {
   /* rendered Markdown and folded steps grow after the first scroll: stay at the bottom until the user scrolls away */
   useEffect(() => {
     const el = scroller.current, inner = el?.firstElementChild; if (!el || !inner) return
+    if (restoring.current) autoScroll.current = snapshotScroll(el)
     const gap = () => el.scrollHeight - el.scrollTop - el.clientHeight
     const near = () => {
       if (!restoring.current && !stuck.current && towardLatest.current && gap() < 40) bottom()
     }
+    const onScroll = () => {
+      if ((restoring.current || cancelPreserveOnScroll.current) && isExternalScroll(el)) cancelRestore()
+      near()
+    }
     // A scroll begun in the bounded process must never change the outer conversation's follow mode.
     const inProcess = (e: Event) => (e.target as HTMLElement)?.closest?.("[data-chat-process-scroll]")
-    const upward = () => { preserving.current = null; if (el.scrollTop > 0) { towardLatest.current = false; leave() } }
-    const downward = () => { preserving.current = null; towardLatest.current = true; if (!stuck.current && gap() < 40) bottom() }
+    const upward = () => { cancelRestore(); if (el.scrollTop > 0) { towardLatest.current = false; leave() } }
+    const downward = () => { cancelRestore(); towardLatest.current = true; if (!stuck.current && gap() < 40) bottom() }
     let y = 0
     const wheel = (e: WheelEvent) => { if (!inProcess(e)) { if (e.deltaY < 0) upward(); else if (e.deltaY > 0) downward() } }
     const dragScrollbar = (e: PointerEvent) => {
@@ -348,7 +389,7 @@ export const ChatView = memo(function ChatView() {
       if (["PageUp", "ArrowUp", "Home"].includes(e.key)) upward()
       else if (["PageDown", "ArrowDown", "End"].includes(e.key)) downward()
     }
-    el.addEventListener("wheel", wheel, { passive: true }); el.addEventListener("pointerdown", dragScrollbar); el.addEventListener("touchstart", touch, { passive: true }); el.addEventListener("touchmove", swipe, { passive: true }); el.addEventListener("scroll", near); el.addEventListener("keydown", key)
+    el.addEventListener("wheel", wheel, { passive: true }); el.addEventListener("pointerdown", dragScrollbar); el.addEventListener("touchstart", touch, { passive: true }); el.addEventListener("touchmove", swipe, { passive: true }); el.addEventListener("scroll", onScroll); el.addEventListener("keydown", key)
     window.addEventListener("steve-open-steps", hold)
     const unfold = (e: Event) => {
       const toggle = (e.target as HTMLElement).closest?.<HTMLElement>("[data-steps-toggle]")
@@ -379,7 +420,7 @@ export const ChatView = memo(function ChatView() {
         bottom()
       }
     }); ro.observe(inner); ro.observe(el)
-    return () => { ro.disconnect(); el.removeEventListener("wheel", wheel); el.removeEventListener("pointerdown", dragScrollbar); el.removeEventListener("touchstart", touch); el.removeEventListener("touchmove", swipe); el.removeEventListener("scroll", near); el.removeEventListener("keydown", key); window.removeEventListener("steve-open-steps", hold); el.removeEventListener("click", unfold) }
+    return () => { ro.disconnect(); el.removeEventListener("wheel", wheel); el.removeEventListener("pointerdown", dragScrollbar); el.removeEventListener("touchstart", touch); el.removeEventListener("touchmove", swipe); el.removeEventListener("scroll", onScroll); el.removeEventListener("keydown", key); window.removeEventListener("steve-open-steps", hold); el.removeEventListener("click", unfold) }
   }, [])
   /* the top of the list: the conversation before what was loaded comes in (yours only) */
   useEffect(() => {
@@ -406,7 +447,7 @@ export const ChatView = memo(function ChatView() {
       const index = entryIndex.current.findIndex((row) => row.id === id)
       if (index < 0) { toast(tr("pages:chat.notInThread")); return }
       // Paging preserves the old anchor until the virtual list can resolve the new one.
-      preserving.current = null
+      stopPreserving()
       virtual.current?.scrollToIndex(index, { align: "center" })
       setBack((b) => b ?? from); setFlash(id)
     }))
@@ -419,9 +460,24 @@ export const ChatView = memo(function ChatView() {
     if (restored.current || !st.ready || !list.length) return
     restored.current = true
     const pos = saved.current
-    if (!pos || pos.bottom) return
+    if (!pos || pos.bottom || restoreCancelled.current) return
     leftAt.current = latest()
-    const show = () => { restoring.current = false; if (entryIndex.current.some((row) => row.id === pos.id)) { preserveAnchor(pos); setBack("latest") } else bottom() }
+    const show = () => {
+      const el = scroller.current
+      if (restoreCancelled.current) return
+      if (!el || (restoring.current && isExternalScroll(el))) {
+        cancelRestore()
+        return
+      }
+      restoring.current = false
+      autoScroll.current = null
+      if (entryIndex.current.some((row) => row.id === pos.id)) {
+        preserveAnchor(pos, true)
+        setBack("latest")
+      } else {
+        bottom()
+      }
+    }
     if (list.some((m) => m.id === pos.id)) requestAnimationFrame(show)
     else void fillTo(pos.created).then(() => requestAnimationFrame(() => requestAnimationFrame(show)))
   }, [st.ready, list.length])
@@ -463,7 +519,7 @@ export const ChatView = memo(function ChatView() {
           {entries.length > 0 && <ReadingPosition rows={entries}
             capture={() => !stuck.current && !restoring.current ? preserving.current ?? anchorNow() : null}
             restore={preserveAnchor}>
-            <VirtualList rows={entries} scroll={scroller} handle={virtual} estimate={estimateMessage} gap={32} startAtEnd={stuck.current} render={({ m, index }) => {
+            <VirtualList rows={entries} scroll={scroller} handle={virtual} estimate={estimateMessage} gap={32} startAtEnd={stuck.current} onScrollWrite={recordAutoScroll} render={({ m, index }) => {
             const before = entries[index - 1]?.m
             const at = m.created
             const day = !!at && (!before?.created || new Date(before.created).toDateString() !== new Date(at).toDateString())

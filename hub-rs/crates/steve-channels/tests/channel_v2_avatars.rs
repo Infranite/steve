@@ -2210,22 +2210,26 @@ async fn named_group_avatar_backfill_is_non_blocking_bounded_and_preserves_membe
     )
     .await
     .expect("sf2 member sync under avatar cooldown");
+    steve_runtime::testkit::eventually(
+        "sf2 background member sync recovers completeness",
+        || async {
+            h.spy.list_members_calls("oc_sf2_cd") == 1
+                && h.env
+                    .store()
+                    .read(|r| {
+                        Ok::<_, StoreError>(
+                            space_v2::get_meta(r, &sf2_sp)?.is_some_and(|m| m.members_complete),
+                        )
+                    })
+                    .unwrap_or(false)
+        },
+    )
+    .await;
     assert_eq!(
         h.spy.list_members_calls("oc_sf2_cd"),
         1,
         "avatar-absent cooldown must NEVER suppress run_member_sync_v2"
     );
-    h.env
-        .store()
-        .read(|r| {
-            let meta = space_v2::get_meta(r, &sf2_sp)?.unwrap();
-            assert!(
-                meta.members_complete,
-                "member sync must recover completeness"
-            );
-            Ok::<_, StoreError>(())
-        })
-        .expect("check sf2 members_complete");
 
     // When `get_space` circuit breaker is open, named-no-avatar group does not spawn background
     // `get_space` or block inline ingest.
