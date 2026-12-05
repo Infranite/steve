@@ -3970,6 +3970,9 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
         assert!(prompt.contains("\"project_needed\": true"));
         assert!(prompt.contains("is_defect_fix: set to true ONLY"));
         assert!(prompt.contains("project_needed candidates=[prj_a:alpha]"));
+        assert!(prompt.contains("Signals (always populate \"signals\" independently of \"kind\""));
+        assert!(prompt.contains("- \"lookup\":"));
+        assert!(prompt.contains("- \"change\":"));
 
         // Omitting `is_defect_fix` with high confidence MUST preserve `bug` tag.
         let omitted = parse_route(

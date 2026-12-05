@@ -129,6 +129,26 @@ pub fn range(from: Option<&str>, to: Option<&str>, tz: Tz, now: i64) -> Result<R
     Ok(Range::new(f, t, tz))
 }
 
+/// Read restriction applied to calendar queries and MCP tools.
+/// `Default` allows all of `user`'s calendars and bound contacts (standard item-session behavior).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarReadScope {
+    /// When `Some`, only calendars whose `connection_id` is in this set are visible.
+    pub allowed_connections: Option<HashSet<String>>,
+    /// When `false`, only `Mine` and `Subscribed` calendars may be read and other people's
+    /// free/busy lookups are rejected.
+    pub allow_other_people: bool,
+}
+
+impl Default for CalendarReadScope {
+    fn default() -> Self {
+        Self {
+            allowed_connections: None,
+            allow_other_people: true,
+        }
+    }
+}
+
 /// The owner's calendars that are theirs (the agenda), and all of them by id (names).
 pub struct Mine {
     pub me: Option<String>,
@@ -137,9 +157,22 @@ pub struct Mine {
 
 impl Mine {
     pub fn load(c: &mut impl Read, ws: &str, user: &str) -> ApiResult<Self> {
+        Self::load_scoped(c, ws, user, None)
+    }
+
+    pub fn load_scoped(
+        c: &mut impl Read,
+        ws: &str,
+        user: &str,
+        allowed_connections: Option<&HashSet<String>>,
+    ) -> ApiResult<Self> {
+        let mut all = CalendarRepo::new(c).of_user(ws, user)?;
+        if let Some(allowed) = allowed_connections {
+            all.retain(|cal| allowed.contains(&cal.connection_id));
+        }
         Ok(Self {
             me: Parties::new(c).active_user(ws, user)?,
-            all: CalendarRepo::new(c).of_user(ws, user)?,
+            all,
         })
     }
     /// Scope of `c` for this viewer.
@@ -251,7 +284,18 @@ fn busy_for_me(e: &EventRow, mine_ids: &HashSet<&str>) -> bool {
 /// (the shown occurrence, `also_in` the other calendars), cancelled ones left out, and overlapping
 /// personal timed events marked in `conflicts_with`.
 pub fn agenda(c: &mut impl Read, ws: &str, user: &str, r: &Range, tz: Tz) -> ApiResult<Value> {
-    let mine = Mine::load(c, ws, user)?;
+    agenda_scoped(c, ws, user, r, tz, &CalendarReadScope::default())
+}
+
+pub fn agenda_scoped(
+    c: &mut impl Read,
+    ws: &str,
+    user: &str,
+    r: &Range,
+    tz: Tz,
+    scope: &CalendarReadScope,
+) -> ApiResult<Value> {
+    let mine = Mine::load_scoped(c, ws, user, scope.allowed_connections.as_ref())?;
     let cals = mine.visible();
     let mine_ids = mine.mine_ids();
     let (fd, td) = r.dates(tz);
@@ -354,11 +398,25 @@ pub fn search(
     tz: Tz,
     limit: usize,
 ) -> ApiResult<Value> {
+    search_scoped(c, ws, user, q, r, tz, limit, &CalendarReadScope::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_scoped(
+    c: &mut impl Read,
+    ws: &str,
+    user: &str,
+    q: &str,
+    r: &Range,
+    tz: Tz,
+    limit: usize,
+    scope: &CalendarReadScope,
+) -> ApiResult<Value> {
     let q = q.trim();
     if q.is_empty() || q.chars().count() > 200 {
         return Err(ApiError::invalid("query"));
     }
-    let mine = Mine::load(c, ws, user)?;
+    let mine = Mine::load_scoped(c, ws, user, scope.allowed_connections.as_ref())?;
     let cals = mine.visible();
     let found = CalendarRepo::new(c).search(&cals, q, r.from_ms, r.to_ms, limit)?;
     Ok(
@@ -374,6 +432,18 @@ pub fn event(
     id: &str,
     tz: Tz,
 ) -> ApiResult<(EventRow, Value)> {
+    event_scoped(c, ws, user, id, tz, &CalendarReadScope::default())
+}
+
+/// One event of the owner's within `scope`, by event or meeting id, with its attendees.
+pub fn event_scoped(
+    c: &mut impl Read,
+    ws: &str,
+    user: &str,
+    id: &str,
+    tz: Tz,
+    scope: &CalendarReadScope,
+) -> ApiResult<(EventRow, Value)> {
     let id = if id.starts_with("mtg_") {
         CalendarRepo::new(c)
             .meeting_primary(ws, user, id)?
@@ -385,7 +455,15 @@ pub fn event(
         .event(&id)?
         .filter(|e| e.workspace_id == ws && e.owner_user == user)
         .ok_or_else(|| ApiError::not_found("日程"))?;
-    let mine = Mine::load(c, ws, user)?;
+    let mine = Mine::load_scoped(c, ws, user, scope.allowed_connections.as_ref())?;
+    if scope.allowed_connections.is_some() || !scope.allow_other_people {
+        let Some(cal) = mine.cal(&e.calendar_id) else {
+            return Err(ApiError::not_found("日程"));
+        };
+        if !scope.allow_other_people && !mine.scope(cal).visible_in_agenda() {
+            return Err(ApiError::not_found("日程"));
+        }
+    }
     let mut v = view(&e, &mine, tz);
     if e.deleted_ms.is_some() {
         v["deleted"] = json!(true);
@@ -395,6 +473,14 @@ pub fn event(
         let others: Vec<String> = CalendarRepo::new(c)
             .other_occurrence_calendars(m, &e.id)?
             .iter()
+            .filter(|cal_id| {
+                if scope.allowed_connections.is_none() && scope.allow_other_people {
+                    return true;
+                }
+                mine.cal(cal_id).is_some_and(|cal| {
+                    scope.allow_other_people || mine.scope(cal).visible_in_agenda()
+                })
+            })
             .map(|x| mine.name(x))
             .collect();
         if !others.is_empty() {
@@ -504,15 +590,47 @@ pub fn find_time(
     now: i64,
     s: &Settings,
 ) -> ApiResult<Value> {
+    find_time_scoped(
+        c,
+        ws,
+        user,
+        people,
+        minutes,
+        r,
+        tz,
+        now,
+        s,
+        &CalendarReadScope::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_time_scoped(
+    c: &mut impl Read,
+    ws: &str,
+    user: &str,
+    people: &[Option<String>],
+    minutes: i64,
+    r: &Range,
+    tz: Tz,
+    now: i64,
+    s: &Settings,
+    scope: &CalendarReadScope,
+) -> ApiResult<Value> {
     if !(5..=24 * 60).contains(&minutes) {
         return Err(ApiError::invalid("duration_min"));
     }
-    let mine = Mine::load(c, ws, user)?;
+    let mine = Mine::load_scoped(c, ws, user, scope.allowed_connections.as_ref())?;
     let mut all: Vec<(i64, i64)> = Vec::new();
     let (mut known, mut unknown) = (Vec::new(), Vec::new());
     let mut seen = HashSet::new();
     for p in std::iter::once(None).chain(people.iter().cloned()) {
         let p = p.filter(|p| Some(p) != mine.me.as_ref());
+        if !scope.allow_other_people && p.is_some() {
+            return Err(ApiError::rule(
+                "当前对话只能查看你本人的日程空闲时间，不能查询其他人的日历",
+            ));
+        }
         if !seen.insert(p.clone()) {
             continue;
         }

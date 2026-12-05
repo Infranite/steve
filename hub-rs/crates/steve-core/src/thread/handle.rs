@@ -1040,7 +1040,13 @@ impl Core {
                 Route::deterministic("answer", text, None, "简短寒暄或致谢，直接回复"),
                 "obvious",
             ))
-        } else if decide::without_router(text, !files.is_empty(), guest, &[]).is_some() {
+        } else if !(guest
+            && !conv.owner_only
+            && conv.hands_on
+            && conv.research
+            && !decide::needs_machine_tools(text))
+            && decide::without_router(text, !files.is_empty(), guest, &[]).is_some()
+        {
             let c = self.route_ctx_in(ws, guest)?;
             decide::without_router(text, !files.is_empty(), guest, &c.focus).map(|kind| {
                 let project = c.steve_project.clone().or_else(|| {
@@ -1140,9 +1146,16 @@ impl Core {
         if guest {
             d = decide::for_guest(d, &r, conv.research, conv.items);
         }
-        // Obvious greetings stay a single lightweight answer; owner-only chat questions use research.
+        // Obvious greetings stay a single lightweight answer; owner-only chat questions and
+        // owner `/a` turns whose router signals ask for a read-only lookup (`"lookup"` without
+        // work signals) use research.
         if det_guard != Some("obvious") {
-            d = decide::for_owner(d, conv.owner_only && conv.research);
+            let owner_research = conv.research
+                && (conv.owner_only
+                    || (conv.hands_on
+                        && !decide::needs_machine_tools(text)
+                        && decide::wants_lookup_research(&r)));
+            d = decide::for_owner(d, owner_research);
         }
         let mut r = r;
         if !guest
