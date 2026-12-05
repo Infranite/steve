@@ -1445,6 +1445,9 @@ pub(crate) async fn sync_space_members_v2_with_bound(
                         if crate::avatars::sanitize_avatar_asset_id(m.avatar_asset_id.as_ref())
                             .is_none()
                         {
+                            if is_stale() {
+                                return Ok(MemberSyncOutcome::Stale);
+                            }
                             ch.group_avatar_backfill().record_absent_if_unchanged(
                                 conn,
                                 space_ext_id,
