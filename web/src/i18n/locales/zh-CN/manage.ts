@@ -412,7 +412,7 @@ export default {
   settings: {
     title: "设置",
     catGeneral: "通用",
-    catGeneralSub: "启动页、离开期间汇报、引导",
+    catGeneralSub: "离开期间汇报、引导",
     catWorkspace: "工作空间",
     catWorkspaceSub: "名称、说明、编号前缀",
     catItems: "事项与验收",
@@ -441,11 +441,6 @@ export default {
   general: {
     assistant: "助手",
     assistantSub: "名字、性格、头像在 Bot 里修改",
-    home: "打开时进入",
-    homeSub: "之后从通知进入时，直接打开对应的事",
-    homeChat: "对话",
-    homeInbox: "待我决定",
-    homeItems: "事项",
     away: "离开期间汇报",
     awaySub: "离开超过这么久再打开对话时，Steve 先汇报",
     awayNever: "不汇报",

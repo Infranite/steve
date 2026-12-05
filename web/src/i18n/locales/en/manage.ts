@@ -417,7 +417,7 @@ export default {
   settings: {
     title: "Settings",
     catGeneral: "General",
-    catGeneralSub: "Start page, away summary, onboarding",
+    catGeneralSub: "Away summary, onboarding",
     catWorkspace: "Workspace",
     catWorkspaceSub: "Name, description, number prefix",
     catItems: "Items and acceptance",
@@ -445,11 +445,6 @@ export default {
   general: {
     assistant: "Assistant",
     assistantSub: "Change the name, personality and avatar under Bots",
-    home: "Open to",
-    homeSub: "Opening from a notification goes straight to that item",
-    homeChat: "Chat",
-    homeInbox: "Decisions",
-    homeItems: "Items",
     away: "Away summary",
     awaySub: "When you've been away this long, Steve sums up first when you open the conversation",
     awayNever: "Never",
