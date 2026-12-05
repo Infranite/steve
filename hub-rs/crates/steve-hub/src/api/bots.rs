@@ -583,16 +583,33 @@ pub async fn draft(
         .await
 }
 
+fn main_bot_model_admin_err() -> ApiError {
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "main_bot_model",
+        "reason" => "instance_owner_required"
+    )
+    .increment(1);
+    ApiError::Json(403, steve_i18n::t!("hub.bot.main_model_owner_only"))
+}
+
 fn require_main_bot_model_admin(c: &Ctx) -> Result<(), ApiError> {
-    super::misc::owner_or(c, || {
-        metrics::counter!(
-            "steve_security_refusals_total",
-            "boundary" => "main_bot_model",
-            "reason" => "instance_owner_required"
-        )
-        .increment(1);
-        steve_i18n::t!("hub.bot.main_model_owner_only")
-    })
+    if c.user.get("role").and_then(Value::as_str) == Some("owner") {
+        Ok(())
+    } else {
+        Err(main_bot_model_admin_err())
+    }
+}
+
+fn require_main_bot_model_admin_live(r: &StoreBackend, c: &Ctx) -> Result<(), ApiError> {
+    let is_admin = r
+        .raw_store()
+        .read(|db| steve_core::models::is_instance_admin(db, &c.me))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if is_admin {
+        return Ok(());
+    }
+    Err(main_bot_model_admin_err())
 }
 
 pub async fn patch_one(
@@ -631,7 +648,7 @@ pub async fn patch_one(
         if steve_core::models::is_main_bot_obj(&cur)
             && (raw_touches_model || steve_core::models::touches_main_bot_model(&p))
         {
-            require_main_bot_model_admin(&c)?;
+            require_main_bot_model_admin_live(r, &c)?;
         }
         steve_core::models::reconcile_bot_perm_mode(Some(&cur), &mut p, &harnesses)
             .map_err(|f| ApiError::Invalid(vec![f.into()]))?;
@@ -1160,6 +1177,137 @@ mod tests {
                 "missing metric workspace_bot/{reason} in:\n{text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn patch_one_requires_live_instance_admin_in_write_tx() {
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            http::Request,
+            routing::patch,
+        };
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().to_string();
+        let cfg = Arc::new(
+            crate::config::Config::from_vars(|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let store = steve_store::Store::open(
+            dir.path().join("steve.sqlite3"),
+            steve_store::FnPublisher(|_| {}),
+        )
+        .unwrap();
+        store.ensure_workspace().unwrap();
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let domain =
+            crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        domain.seed().await.unwrap();
+        let mut h = steve_core::harnesses::Harness::declared("claude-code", None);
+        h.ready = Some(true);
+        h.efforts = vec!["low".into(), "medium".into(), "high".into(), "max".into()];
+        domain
+            .core
+            .models()
+            .set_bot_harnesses(Arc::new(move |_| vec![h.clone()]));
+        let st = AppState::new(cfg, StoreBackend(store.clone()), domain, bus);
+        let app = Router::new()
+            .route("/bots/{id}", patch(patch_one))
+            .with_state(st);
+
+        let demoted_uid = store
+            .users()
+            .create("sub-demoted", "Demoted", None, "member")
+            .unwrap();
+        let owner_uid = store
+            .users()
+            .create("sub-owner", "Owner", None, "owner")
+            .unwrap();
+
+        let call = |ctx: Ctx, body: Value| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("PATCH")
+                            .uri("/bots/steve")
+                            .header("content-type", "application/json")
+                            .extension(ctx)
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, json)
+            }
+        };
+
+        let mut member_user = Obj::new();
+        member_user.insert("id".into(), json!(demoted_uid));
+        member_user.insert("role".into(), json!("member"));
+        let member_ctx = Ctx {
+            user: member_user,
+            me: demoted_uid.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        let mut stale_owner_user = Obj::new();
+        stale_owner_user.insert("id".into(), json!(demoted_uid));
+        stale_owner_user.insert("role".into(), json!("owner"));
+        let stale_ctx = Ctx {
+            user: stale_owner_user,
+            me: demoted_uid.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        // 1. Plain member and stale `Ctx` snapshot (`c.user["role"] == "owner"` while SQLite
+        //    `users.role == "member"`) must both be refused before mutating the main bot.
+        let before = store.bots().get("steve").unwrap().unwrap();
+        for (label, ctx) in [("member", member_ctx), ("stale_owner", stale_ctx.clone())] {
+            let (status, out) = call(ctx, json!({ "reasoning_effort": "high" })).await;
+            assert_eq!(
+                (status, out["error"].as_str()),
+                (403, Some(steve_i18n::t!("hub.bot.main_model_owner_only").as_str())),
+                "{label} caller must be refused live in write tx: {out}"
+            );
+            assert_eq!(
+                store.bots().get("steve").unwrap().unwrap().reasoning_effort,
+                before.reasoning_effort
+            );
+        }
+
+        // 2. Non-model patch by the same caller still succeeds.
+        let (status, out) = call(stale_ctx, json!({ "persona": "简明直接" })).await;
+        assert_eq!(status, 200, "non-model patch should succeed: {out}");
+
+        // 3. Live DB instance admin succeeds.
+        let mut live_owner_user = Obj::new();
+        live_owner_user.insert("id".into(), json!(owner_uid));
+        live_owner_user.insert("role".into(), json!("owner"));
+        let live_ctx = Ctx {
+            user: live_owner_user,
+            me: owner_uid,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        let (status, out) = call(live_ctx, json!({ "reasoning_effort": "high" })).await;
+        assert_eq!(status, 200, "live admin patch should succeed: {out}");
+        assert_eq!(out["reasoning_effort"], "high");
     }
 }
 
