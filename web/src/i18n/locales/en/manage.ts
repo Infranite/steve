@@ -444,6 +444,7 @@ export default {
     phNotify: "e.g. Quiet hours from 10 pm to 9 am",
     phLook: "e.g. Turn on reduce motion",
     phData: "e.g. Keep conversation history for a year",
+    ownerOnlyEditable: "Workspace owner only",
   },
   general: {
     assistant: "Assistant",
@@ -549,6 +550,8 @@ export default {
     sizeSteps: { sm: "Small", md: "Default", lg: "Large", xl: "XL" },
     reduceMotion: "Reduce motion",
     reduceMotionSub: "Also follows your system setting",
+    reduceMotionOn: "On",
+    reduceMotionOff: "Off",
     palette: "Colors and type",
     paletteNote: "Only affects this device, and takes effect as you choose.",
     morePlugins: "More themes can be installed as plugins",

@@ -127,6 +127,21 @@ try {
     await page.close()
   }
 
+  /* A5: Non-ws-owner member sees `awayH` current value + "工作空间主人可改" with no clickable control. */
+  {
+    const { page, calls } = await open("general", { width: 1440, role: "member" })
+    const awayNote = page.locator("[data-away-owner-only]")
+    await awayNote.waitFor()
+    const awayText = await awayNote.innerText()
+    assert.match(awayText, /4 小时/)
+    assert.match(awayText, /工作空间主人可改/)
+    assert.equal(await page.locator('[data-select="away"]').count(), 0)
+    assert.equal(await page.locator('[data-select="home"]').isDisabled(), false)
+    assert.equal(calls.filter((c) => c.method === "PATCH" && c.path === "/api/settings").length, 0)
+    if (shots) await page.screenshot({ path: `${shots}/settings-general-member-1440.png`, fullPage: true, animations: "disabled" })
+    await page.close()
+  }
+
   /* 事项与通知: no legacy handoff threshold row, and no untranslated English Choose… placeholder in zh-CN */
   {
     const { page } = await open("items")

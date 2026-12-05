@@ -2470,6 +2470,25 @@ fn require_models_workspace_owner(
     )))
 }
 
+fn require_settings_workspace_owner(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    if crate::models::is_workspace_owner(tx, ws, actor).map_err(core_err)? {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "workspace_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::forbidden(steve_i18n::t!(
+        "core.settings.owner_only"
+    )))
+}
+
 struct CoreBotPatch(Core);
 impl ChangeOp for CoreBotPatch {
     fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
@@ -2643,8 +2662,11 @@ impl ChangeOp for CoreProjectPatch {
 
 struct CoreSettingsPatch(Core);
 impl ChangeOp for CoreSettingsPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
         let patch = patch_map(op)?;
+        if crate::models::touches_workspace_owner_setting(&patch) {
+            require_settings_workspace_owner(tx, cx.ws, cx.actor)?;
+        }
         let db = self.0.store();
         let mut cur = setting_defaults();
         cur.extend(db.settings_all(cx.ws).map_err(core_err)?);
@@ -2680,12 +2702,17 @@ impl ChangeOp for CoreSettingsPatch {
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
         _op: &Value,
         before: &Value,
     ) -> ApiResult<()> {
         let (before_map, after_map) = before_after(before);
+        if crate::models::touches_workspace_owner_setting(&before_map)
+            || crate::models::touches_workspace_owner_setting(&after_map)
+        {
+            require_settings_workspace_owner(tx, cx.ws, cx.actor)?;
+        }
         let db = self.0.store();
         let mut now = setting_defaults();
         now.extend(db.settings_all(cx.ws).map_err(core_err)?);

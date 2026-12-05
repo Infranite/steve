@@ -323,6 +323,7 @@
   "core.release.timed_out": "发布步骤超过 %{limit} 时间上限，已终止整个进程组",
   "core.settings.no_category": "没有这类设置",
   "core.settings.not_found": "没有这项设置",
+  "core.settings.owner_only": "只有工作空间主人可以修改这项工作空间设置",
   "core.settings_cat.data": "数据与隐私",
   "core.settings_cat.general": "通用",
   "core.settings_cat.items": "事项与验收",

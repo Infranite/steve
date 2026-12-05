@@ -1155,3 +1155,175 @@ fn models_draft_apply_and_undo_require_workspace_owner() {
     k.core.undo(&draft_id, "usr_ws_owner", WS).unwrap();
     assert_eq!(status_of(&draft_id), "undone");
 }
+
+#[tokio::test]
+async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_a5_member",
+                "A5Member",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_member", "member", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin_member",
+                WS,
+                "sub_a5_admin_member",
+                "A5AdminMember",
+                "owner",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_admin_member", "member", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_a5_ws_owner",
+                "A5WsOwner",
+                "member",
+                3,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 3)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let seed_settings_draft = |patch: serde_json::Value| -> String {
+        k.core
+            .store()
+            .store()
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        WS,
+                        &NewChangeset {
+                            target_type: "settings".into(),
+                            target_id: Some("general".into()),
+                            target_revision: None,
+                            title: "设置 · 工作空间开关".into(),
+                            href: "#/settings/general".into(),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.settings.patch",
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "usr_ws_owner".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+    let status_of = |id: &str| -> String {
+        k.core
+            .store()
+            .store()
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    for (key, initial, next_val, overwrite_val) in [
+        ("awayH", "4", "8", "2"),
+        ("reduceMotion", "关", "开", "关"),
+        ("quiet", "23:00 – 08:00", "22:00 – 09:00", "关闭"),
+    ] {
+        let mut init_map = serde_json::Map::new();
+        init_map.insert(key.into(), json!(initial));
+        k.db().settings_set(WS, &init_map, "usr_ws_owner").unwrap();
+
+        let draft_id = seed_settings_draft(json!({ key: next_val }));
+
+        // 1. Plain member & non-ws-owner instance admin cannot apply shared setting draft.
+        for actor in ["usr_member", "usr_admin_member"] {
+            let err = k.core.apply(&draft_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "{actor} apply {key} draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&draft_id), "draft");
+            assert_eq!(k.db().setting(WS, key, initial).unwrap(), initial);
+        }
+
+        // 2. Workspace owner applies cleanly.
+        k.core.apply(&draft_id, "usr_ws_owner", WS).unwrap();
+        assert_eq!(status_of(&draft_id), "applied");
+        assert_eq!(k.db().setting(WS, key, initial).unwrap(), next_val);
+
+        // 3. Non-ws-owners cannot undo applied draft.
+        for actor in ["usr_member", "usr_admin_member"] {
+            let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "{actor} undo {key} draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&draft_id), "applied");
+        }
+
+        // 4. Even after overwrite (`still_ours` empty), non-ws-owner undo still fails with 403.
+        let mut overwrite_map = serde_json::Map::new();
+        overwrite_map.insert(key.into(), json!(overwrite_val));
+        k.db().settings_set(WS, &overwrite_map, "usr_ws_owner").unwrap();
+        for actor in ["usr_member", "usr_admin_member"] {
+            let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "{actor} undo overwritten {key} draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&draft_id), "applied");
+        }
+
+        // 5. Workspace owner can undo cleanly.
+        k.core.undo(&draft_id, "usr_ws_owner", WS).unwrap();
+        assert_eq!(status_of(&draft_id), "undone");
+    }
+
+    // 6. Auto-apply on `quiet` refuses non-ws-owner member and applies for workspace owner.
+    let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            Ok(r#"{"targets":["settings:notify"]}"#.into())
+        } else {
+            assert!(p.contains("Steve settings · notify"), "unexpected prompt: {p}");
+            Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
+        }
+    });
+    let (_, ds_member) = k
+        .core
+        .config_request(WS, "免打扰改成 22 点到 9 点", Some("usr_member"))
+        .await
+        .unwrap();
+    let applied_member = k
+        .core
+        .config_auto_apply(WS, Some("usr_member"), &ds_member)
+        .await;
+    assert!(
+        applied_member.is_empty(),
+        "non-owner quiet draft must not auto-apply: {applied_member:?}"
+    );
+    assert_eq!(k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(), quiet_before);
+
+    let (_, ds_owner) = k
+        .core
+        .config_request(WS, "免打扰改成 22 点到 9 点", Some("usr_ws_owner"))
+        .await
+        .unwrap();
+    let applied_owner = k
+        .core
+        .config_auto_apply(WS, Some("usr_ws_owner"), &ds_owner)
+        .await;
+    assert_eq!(applied_owner.len(), 1, "ws owner quiet draft must auto-apply");
+    assert_eq!(k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(), "22:00 – 09:00");
+}

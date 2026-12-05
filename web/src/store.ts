@@ -692,6 +692,9 @@ export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_eff
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
+export const WORKSPACE_OWNER_SETTINGS = new Set(["awayH", "reduceMotion", "quiet"])
+export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
+  !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
 
 export function proposalRequiresInstanceAdmin(p: {
@@ -711,7 +714,7 @@ export function proposalRequiresWorkspaceOwner(p: {
 } | null | undefined): boolean {
   if (!p) return false
   const target = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
-  return target?.kind === "models"
+  return target?.kind === "models" || (target?.kind === "settings" && touchesWorkspaceOwnerSetting(p.patch))
 }
 
 export function canDropProposal(p: {

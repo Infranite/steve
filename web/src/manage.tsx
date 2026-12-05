@@ -618,11 +618,18 @@ function Pane({ id }: { id: string }) {
       v,
       v === "0" ? t("manage:general.awayNever") : t("common:dur.hours", { count: Number(v) }),
     ])
+    const wsOwner = isWorkspaceOwner()
+    const awayVal = c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH
+    const awayLabel = awayOpts.find(([k]) => k === awayVal)?.[1] ?? awayVal
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:general.assistant")}><Panel><Row icon={<ActorAvatar actorId="steve" size={36} />} title={st.bots.steve?.n} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row></Panel></Section>
       <Panel>
         <Row title={t("manage:general.home")} sub={t("manage:general.homeSub")}><Sel label={t("manage:general.home")} testId="home" v={c.home ?? WORKSPACE_SETTING_DEFAULTS.home} o={homeOpts} on={(v) => setSetting({ home: v })} /></Row>
-        <Row title={t("manage:general.away")} sub={t("manage:general.awaySub")}><Sel label={t("manage:general.away")} testId="away" v={c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH} o={awayOpts} on={(v) => setSetting({ awayH: v })} /></Row>
+        <Row title={t("manage:general.away")} sub={t("manage:general.awaySub")}>
+          {wsOwner
+            ? <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
+            : <span className="type-callout text-muted-foreground" data-away-owner-only>{awayLabel} · {t("manage:settings.ownerOnlyEditable")}</span>}
+        </Row>
       </Panel>
       <Panel>
         <Row title={t("manage:general.onboard")} sub={t("manage:general.onboardSub")}><Button size="sm" variant="outline" onClick={() => { localStorage.removeItem("steve-onboarded"); st.onboard = 0; emit(); go("#/") }} data-restart-onboard>{t("manage:general.restart")}</Button></Row>
@@ -667,11 +674,16 @@ function Pane({ id }: { id: string }) {
   if (id === "notify") return st.workspace ? <NotificationSettingsPane key={`${currentHub()}:${st.workspace.id}`} workspace={st.workspace.id} /> : null
   if (id === "look") {
     const [motionOn, motionOff] = WORKSPACE_SETTING_VALUES.reduceMotion
+    const wsOwner = isWorkspaceOwner()
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:look.ui")}><Panel>
         <Row title={t("manage:look.theme")}><ThemeSwitch labels /></Row>
         <LanguageRow />
-        <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}><SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} /></Row>
+        <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}>
+          {wsOwner
+            ? <SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} />
+            : <span className="type-callout text-muted-foreground" data-reduce-motion-owner-only>{c.reduceMotion === motionOn ? t("manage:look.reduceMotionOn") : t("manage:look.reduceMotionOff")} · {t("manage:settings.ownerOnlyEditable")}</span>}
+        </Row>
       </Panel></Section>
       <AppearanceSection />
       {/* the Bots' avatars are set on each Bot: one row that shows them and leads there, not a gallery */}

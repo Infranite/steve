@@ -12,6 +12,7 @@ const now = Date.now()
 const params = new URLSearchParams(location.search)
 const mainScenario = params.get("main") === "1"
 const wsScopeScenario = params.get("a14") === "1"
+const sharedSettingsScenario = params.get("a5") === "1"
 const meUserId = params.get("me") ?? "usr_alice"
 const wsRole = params.get("wsRole") ?? "owner"
 const ws = { id: "default", name: "默认", description: "", item_prefix: "ST", sort: 0, created: 0, role: wsRole }
@@ -29,13 +30,25 @@ const modelsDraftByOther = { id: "chg_models_draft_other", title: "设置 · 模
 const modelsApplied = { id: "chg_models_applied", title: "设置 · 模型", target: { kind: "models" }, href: "#/settings/models", created_by: "usr_bob", changes: [{ label: "研究 · 由谁来做", from: "跟随", to: "Codex" }], patch: { purposes: { research: { harness: "codex", models: [], effort: null } } } }
 const ownDraft = { id: "chg_own_draft", title: "开发 Bot 的设置", target: { kind: "bot", id: "dev" }, href: "#/bots/dev", created_by: "usr_carol", changes: [{ label: "说话风格", from: "直接", to: "沉稳" }], patch: { persona: "沉稳" } }
 const sentinelDraft = { id: "chg_sentinel_draft", title: "开发 Bot 的设置", target: { kind: "bot", id: "dev" }, href: "#/bots/dev", created_by: "me", changes: [{ label: "备注", from: "研发", to: "前端" }], patch: { role: "前端" } }
+const awayDraftOwn = { id: "chg_away_draft", title: "设置 · 通用", target: { kind: "settings", id: "general" }, href: "#/settings/general", created_by: "usr_carol", changes: [{ label: "离开期间汇报", from: "4 小时", to: "8 小时" }], patch: { awayH: "8" } }
+const motionApplied = { id: "chg_motion_applied", title: "设置 · 外观", target: { kind: "settings", id: "look" }, href: "#/settings/look", created_by: "usr_bob", changes: [{ label: "减弱动态效果", from: "关", to: "开" }], patch: { reduceMotion: "开" } }
+const quietApplied = { id: "chg_quiet_applied", title: "设置 · 通知", target: { kind: "settings", id: "notify" }, href: "#/settings/notify", created_by: "usr_bob", changes: [{ label: "免打扰", from: "23:00 – 08:00", to: "22:00 – 09:00" }], patch: { quiet: "22:00 – 09:00" } }
+const homeDraft = { id: "chg_home_draft", title: "设置 · 通用", target: { kind: "settings", id: "general" }, href: "#/settings/general", created_by: "usr_carol", changes: [{ label: "打开时进入", from: "对话", to: "事项" }], patch: { home: "items" } }
 const raw = (id: string, text: string, meta: Record<string, unknown>): ConversationMessage => ({ id, author: "steve", text, item_id: null, created: now, meta })
 const steve: Bot = { id: "steve", main: true, n: "Steve", a: "", role: "你的助手", pers: "", pro: 1, h: "Codex", harness: "codex", m: "", model: null, on: true, acc: "manual", ws: "", project: null, perm: "", permMode: "auto", rule: "", prompt: null, routines: [], hue: "", color: "#8b9eac", round: 60, workspaces: [] }
 const devBot: Bot = { id: "dev", main: false, n: "开发", a: "", role: "研发", pers: "", pro: 1, h: "Claude Code", harness: "claude-code", m: "", model: null, on: true, acc: "manual", ws: "", project: null, perm: "", permMode: "auto", rule: "", prompt: null, routines: [], hue: "", color: "#3b82f6", round: 60, workspaces: [] }
 st.bots = { steve, dev: devBot }
 st.owner = params.get("owner") !== "0"
 seedMessages(
-  wsScopeScenario
+  sharedSettingsScenario
+    ? [
+        { id: "ask_a5", k: "me", t: "测试共享工作空间开关草稿权限", created: now - 60000 },
+        raw("cfg_a5", "这是共享设置权限卡片：", {
+          proposals: [awayDraftOwn, motionApplied, quietApplied, homeDraft],
+          cfg_state: { chg_motion_applied: "applied", chg_quiet_applied: "applied" },
+        }),
+      ]
+    : wsScopeScenario
     ? [
         { id: "ask_a14", k: "me", t: "测试模型配置和放弃草稿权限", created: now - 60000 },
         raw("cfg_a14", "这是工作空间与草稿权限卡片：", {

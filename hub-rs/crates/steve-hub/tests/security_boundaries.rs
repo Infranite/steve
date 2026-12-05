@@ -2655,3 +2655,198 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
         assert_eq!(status_of(id), "dropped");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_workspace_settings_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let hub = TestHub::start().await;
+
+    let member_token = "tok_member_settings_a5";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_settings_a5",
+        "MemberSettingsA5",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let admin_member_token = "tok_admin_member_settings_a5";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_admin_member_settings_a5",
+        "sub_admin_member_settings_a5",
+        "AdminMemberSettingsA5",
+        "owner",
+        "default",
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    let ws_owner_token = "tok_ws_owner_settings_a5";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &hub.store,
+        "usr_ws_owner_settings_a5",
+        "sub_ws_owner_settings_a5",
+        "WsOwnerSettingsA5",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    // 1. All 3 shared switches, invalid value on shared switch, and mixed patch refuse non-owners with 403.
+    let mut mixed_payloads = vec![
+        json!({ "awayH": "8" }),
+        json!({ "reduceMotion": "开" }),
+        json!({ "quiet": "22:00 – 09:00" }),
+        json!({ "awayH": "bogus_invalid" }),
+        json!({ "home": "事项", "awayH": "8" }),
+    ];
+    for cookie in [&member_cookie, &admin_member_cookie] {
+        for payload in &mixed_payloads {
+            let (s, body) = hub
+                .call_as(cookie, Some("default"), "PATCH", "/api/settings", Some(payload.clone()))
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+                "non-ws-owner PATCH /api/settings {payload} must return 403: {body}"
+            );
+        }
+    }
+    // Mixed patch must not partially update `home`.
+    let initial_home: String = hub
+        .store
+        .settings()
+        .get("default", "home", String::new())
+        .unwrap();
+    assert_ne!(initial_home, "事项");
+
+    // English localization on 403.
+    let en_resp = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header("host", "127.0.0.1:18701")
+                .header("cookie", format!("{member_cookie}; steve_ws=default"))
+                .header("origin", "http://127.0.0.1:18701")
+                .header("accept-language", "en")
+                .header("x-steve-ws", "default")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
+                .body(Body::from(json!({ "awayH": "8" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let en_status = en_resp.status().as_u16();
+    let en_bytes = to_bytes(en_resp.into_body(), 1024 * 1024).await.unwrap();
+    let en_body: Value = serde_json::from_slice(&en_bytes).unwrap();
+    assert_eq!(
+        (en_status, en_body["error"].as_str()),
+        (403, Some("Only this workspace's owner can change this workspace setting")),
+        "expected en 403: {en_body}"
+    );
+
+    // 2. Unshared workspace setting (e.g. `home`) stays writable by workspace members.
+    let (s, ok_out) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "home": "事项" })),
+        )
+        .await;
+    assert_eq!(s, 200, "member PATCH /api/settings home must still succeed: {ok_out}");
+
+    // 3. Workspace owner (users.role = member) succeeds on all 3 shared switches.
+    for payload in mixed_payloads.drain(..3) {
+        let (s, ok_out) = hub
+            .call_as(
+                &ws_owner_cookie,
+                Some("default"),
+                "PATCH",
+                "/api/settings",
+                Some(payload.clone()),
+            )
+            .await;
+        assert_eq!(s, 200, "ws owner PATCH /api/settings {payload}: {ok_out}");
+    }
+
+    // 4. Draft apply & undo over HTTP for all 3 shared switches require workspace owner.
+    for patch in [
+        json!({ "awayH": "2" }),
+        json!({ "reduceMotion": "关" }),
+        json!({ "quiet": "关闭" }),
+    ] {
+        let draft_id = hub
+            .store
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        "default",
+                        &NewChangeset {
+                            target_type: "settings".into(),
+                            target_id: Some("general".into()),
+                            target_revision: None,
+                            title: "设置 · 通用".into(),
+                            href: "#/settings/general".into(),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.settings.patch",
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "usr_ws_owner_settings_a5".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap();
+
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = hub
+                .call_as(cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/apply"), None)
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+                "non-ws-owner apply {patch}: {body}"
+            );
+        }
+
+        let (s, ok_out) = hub
+            .call_as(&ws_owner_cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/apply"), None)
+            .await;
+        assert_eq!(s, 200, "ws owner apply {patch}: {ok_out}");
+
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = hub
+                .call_as(cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/undo"), None)
+                .await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+                "non-ws-owner undo {patch}: {body}"
+            );
+        }
+
+        let (s, ok_out) = hub
+            .call_as(&ws_owner_cookie, Some("default"), "POST", &format!("/api/config/{draft_id}/undo"), None)
+            .await;
+        assert_eq!(s, 200, "ws owner undo {patch}: {ok_out}");
+    }
+}

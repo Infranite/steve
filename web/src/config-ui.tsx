@@ -26,7 +26,10 @@ export function ProposalCard({ p, inChat = false, disabled = false, settled }: {
   const adminLocked = !st.owner && proposalRequiresInstanceAdmin(p)
   const wsOwnerLocked = !isWorkspaceOwner() && proposalRequiresWorkspaceOwner(p)
   const applyUndoLocked = adminLocked || wsOwnerLocked
-  const applyUndoOwnerMsg = adminLocked ? t("shell:config.mainBotModelOwnerOnly") : t("shell:config.modelsOwnerOnly")
+  const targetObj = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
+  const applyUndoOwnerMsg = adminLocked
+    ? t("shell:config.mainBotModelOwnerOnly")
+    : t(targetObj?.kind === "settings" ? "shell:config.settingsOwnerOnly" : "shell:config.modelsOwnerOnly")
   const dropLocked = !done && !dropped && !canDropProposal(p)
   const run = async (f: () => Promise<void>) => { setBusy(true); try { await f() } finally { setBusy(false) } }
   const [open, setOpen] = useState(false)

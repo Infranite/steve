@@ -356,9 +356,11 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
         })
         .unwrap();
     k.core
-        .say(
+        .say_as(
             WS,
+            Some("usr_ws_owner"),
             "免打扰改成 22 点到 9 点，开发 Bot 思考强度调到 high",
+            &[],
             &[],
         )
         .unwrap();
@@ -389,7 +391,7 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
         k.core.apply(b, "me", WS).is_err(),
         "a dropped draft is gone"
     );
-    k.core.undo(a, "me", WS).unwrap();
+    k.core.undo(a, "usr_ws_owner", WS).unwrap();
     let m = k.db().message(&ms[1].id).unwrap().unwrap();
     assert_eq!(m.meta["cfg_state"], json!({b: "dropped"}));
     assert_eq!(k.db().setting(WS, "quiet", "x").unwrap(), "23:00 – 08:00");

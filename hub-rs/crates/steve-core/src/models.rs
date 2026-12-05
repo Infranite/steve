@@ -469,6 +469,14 @@ pub fn is_workspace_owner(
     Ok(steve_store::Members::new(c).role(ws, actor)?.as_deref() == Some("owner"))
 }
 
+/// Workspace-wide settings whose mutation requires a workspace owner (`workspace_members.role == "owner"`).
+pub const WORKSPACE_OWNER_SETTINGS: &[&str] = &["awayH", "reduceMotion", "quiet"];
+
+/// Returns `true` when `map` touches any setting listed in [`WORKSPACE_OWNER_SETTINGS`].
+pub fn touches_workspace_owner_setting(map: &Map<String, Value>) -> bool {
+    WORKSPACE_OWNER_SETTINGS.iter().any(|k| map.contains_key(*k))
+}
+
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
 /// specifying a new `perm_mode`, resets an incompatible carried-over mode to the target harness's
 /// default. Returns `Err("perm_mode")` when an explicitly provided `perm_mode` is not offered.

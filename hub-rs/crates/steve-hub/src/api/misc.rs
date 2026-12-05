@@ -1306,6 +1306,29 @@ pub async fn settings_patch(
     let Value::Object(p) = body(&b)? else {
         return Err(ApiError::Invalid(vec![String::new()]));
     };
+    let owner_only_msg = if steve_core::models::touches_workspace_owner_setting(&p) {
+        let msg = steve_i18n::t!("hub.settings.owner_only");
+        let (ws, me) = (c.ws.clone(), c.me.clone());
+        let owner = st
+            .read(move |r| {
+                r.raw_store()
+                    .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .await?;
+        if !owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "workspace_settings",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::Json(403, msg));
+        }
+        Some(msg)
+    } else {
+        None
+    };
     let mut values = Obj::new();
     for (key, val) in &p {
         let s = crate::js::string(val);
@@ -1341,6 +1364,21 @@ pub async fn settings_patch(
         }
     }
     st.write(move |r| {
+        if let Some(msg) = owner_only_msg {
+            let owner = r
+                .raw_store()
+                .read(|db| steve_core::models::is_workspace_owner(db, &c.ws, &c.me))
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            if !owner {
+                metrics::counter!(
+                    "steve_security_refusals_total",
+                    "boundary" => "workspace_settings",
+                    "reason" => "workspace_owner_required"
+                )
+                .increment(1);
+                return Err(ApiError::Json(403, msg));
+            }
+        }
         r.settings_set(&c.ws, &values, &c.me)?;
         ok_true()
     })

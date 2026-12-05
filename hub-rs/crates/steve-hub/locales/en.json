@@ -435,6 +435,7 @@
   "hub.session_open.model_mismatch": "Model did not take effect: requested %{requested}, actual %{actual}",
   "hub.session_open.unknown": "unknown",
   "hub.settings.bad_key": "Invalid setting: %{key}",
+  "hub.settings.owner_only": "Only this workspace's owner can change this workspace setting",
   "hub.stats.owner_only": "Only the space's owner can rebuild statistics",
   "hub.stats.prices_owner_only": "Only this workspace's owner can update custom pricing",
   "hub.store.kinds.seed_conflict": "Category initialization conflict: tag id=%{id}, name=%{name}, current category=%{cat} uses a reserved category name; rename it and retry. If the Hub cannot start, rename the tag offline and restart.",

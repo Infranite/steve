@@ -136,6 +136,44 @@ try {
     await page.close()
   }
 
+  /* A5: Shared settings drafts (`awayH`, `reduceMotion`, `quiet`) require workspace owner on apply/undo, while unshared settings (`home`) remain editable for members. */
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
+    page.on("pageerror", e => errors.push(e.message))
+    await page.goto(base + "/test/fixtures/config-cards.html?a5=1&wsRole=member&me=usr_carol&owner=1")
+    const cards = page.locator("[data-proposal]")
+    await cards.nth(3).waitFor()
+    // 0: awayH draft by usr_carol -> apply disabled + owner-only notice, drop still enabled for drafter
+    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), true)
+    assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), false)
+    assert.match(await cards.nth(0).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
+    // 1: reduceMotion applied -> undo disabled (collapsed and expanded)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
+    await cards.nth(1).locator("[data-proposal-open]").click()
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    // 2: quiet applied -> undo disabled
+    assert.equal(await cards.nth(2).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(2).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
+    // 3: home draft (unshared) -> apply enabled, no owner-only notice
+    assert.equal(await cards.nth(3).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(3).locator("[data-proposal-owner-only]").count(), 0)
+    await page.close()
+  }
+
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
+    page.on("pageerror", e => errors.push(e.message))
+    await page.goto(base + "/test/fixtures/config-cards.html?a5=1&wsRole=owner&me=usr_owner&owner=0")
+    const cards = page.locator("[data-proposal]")
+    await cards.nth(3).waitFor()
+    assert.equal(await page.locator("[data-proposal-owner-only]").count(), 0)
+    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
+    assert.equal(await cards.nth(2).locator("[data-undo]").isDisabled(), false)
+    await page.close()
+  }
+
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ passed: true, scenarios: ["1440/390px × light/dark", "several drafts in one reply", "applied state from meta", "drop / apply / undo call the Hub", "no horizontal overflow"] }))
 } finally { await browser.close() }

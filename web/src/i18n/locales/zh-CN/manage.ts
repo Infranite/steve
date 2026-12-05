@@ -440,6 +440,7 @@ export default {
     phNotify: "例如：免打扰改成 22 点到 9 点",
     phLook: "例如：打开减弱动态效果",
     phData: "例如：会话记录保留一年",
+    ownerOnlyEditable: "工作空间主人可改",
   },
   general: {
     assistant: "助手",
@@ -545,6 +546,8 @@ export default {
     sizeSteps: { sm: "小", md: "标准", lg: "大", xl: "特大" },
     reduceMotion: "减弱动态效果",
     reduceMotionSub: "也会跟随系统设置",
+    reduceMotionOn: "开",
+    reduceMotionOff: "关",
     palette: "配色与字体",
     paletteNote: "只影响这台设备，选了就生效。",
     morePlugins: "更多主题可以作为插件安装",

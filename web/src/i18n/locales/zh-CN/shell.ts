@@ -598,6 +598,7 @@ export default {
     apply: "应用",
     mainBotModelOwnerOnly: "仅实例管理员可以应用或撤销主 Bot 的模型修改",
     modelsOwnerOnly: "仅工作空间主人可以应用或撤销模型设置的修改",
+    settingsOwnerOnly: "仅工作空间主人可以应用或撤销这项工作空间设置的修改",
     dropOwnerOnly: "只有起草人本人或工作空间主人可以放弃这份草稿",
     noChange: "没看出要改「{{title}}」的哪一项，换个说法试试？",
     askDraft: "让 Steve 起草",

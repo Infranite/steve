@@ -323,6 +323,7 @@
   "core.release.timed_out": "The release step exceeded its %{limit} time limit and its process group was terminated",
   "core.settings.no_category": "No such settings category",
   "core.settings.not_found": "No such setting",
+  "core.settings.owner_only": "Only this workspace's owner can change this workspace setting",
   "core.settings_cat.data": "Data and privacy",
   "core.settings_cat.general": "General",
   "core.settings_cat.items": "Items and acceptance",
