@@ -6626,3 +6626,95 @@ async fn s1_shared_space_joined_without_metadata_clears_peer_avatar_cooldown() {
         Some("ast_s1_renamed_new")
     );
 }
+
+/// S2 regression: if an older `v2_session::run_v2_session` task unwinds and drops its
+/// `SessionExitGuard` AFTER a replacement `BoundDriver` has been registered for the same
+/// `connection_id`, `unregister_if` (`Arc::ptr_eq`) must preserve the replacement driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s2_stale_session_exit_guard_preserves_replacement_driver() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let (fake_old, driver_old) = setup_member_sync_group_driver();
+    let (_fake_new, driver_new) = setup_member_sync_group_driver();
+
+    let (conn_sess, _) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver_old.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_sess);
+
+    let sess_cancel = tokio_util::sync::CancellationToken::new();
+    let cfg = v2_session::V2SessionConfig {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        call_timeout: Duration::from_secs(5),
+        gap_page_limit: 50,
+        gap_max_pages: 3,
+        gap_max_spaces: 10,
+        ..v2_session::V2SessionConfig::default()
+    };
+    let sess_old = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver_old.clone(),
+        cfg,
+        sess_cancel,
+    ));
+    eventually("old v2_session registers driver and subscribes", || async {
+        h.channels.drivers().get(&conn_sess).is_some() && fake_old.subscriber_count() > 0
+    })
+    .await;
+    let old_bound = h.channels.drivers().get(&conn_sess).unwrap();
+
+    // Register a replacement driver for the same connection_id BEFORE the old session exits.
+    let new_bound = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &conn_sess,
+        driver_new.clone(),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!Arc::ptr_eq(&old_bound, &new_bound));
+    assert!(Arc::ptr_eq(
+        &h.channels.drivers().get(&conn_sess).unwrap(),
+        &new_bound
+    ));
+
+    // Aborting the old session drops its `SessionExitGuard`; it must not evict `new_bound`.
+    sess_old.abort();
+    let join_err = sess_old
+        .await
+        .expect_err("aborted task must return JoinError::Cancelled");
+    assert!(join_err.is_cancelled());
+
+    let current = h
+        .channels
+        .drivers()
+        .get(&conn_sess)
+        .expect("old SessionExitGuard::drop must not unregister newer replacement driver");
+    assert!(
+        Arc::ptr_eq(&current, &new_bound),
+        "registry slot must retain the replacement BoundDriver instance"
+    );
+
+    assert!(
+        h.channels
+            .drivers()
+            .unregister_if(&conn_sess, &old_bound)
+            .is_none(),
+        "unregister_if with stale BoundDriver pointer must leave replacement intact"
+    );
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_sess)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound))
+    );
+    let removed = h.channels.drivers().unregister_if(&conn_sess, &new_bound);
+    assert!(removed.is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound)));
+    assert!(h.channels.drivers().get(&conn_sess).is_none());
+}

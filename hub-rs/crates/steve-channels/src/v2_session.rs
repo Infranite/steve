@@ -1032,12 +1032,15 @@ pub async fn run_v2_session_with_liveness(
     struct SessionExitGuard {
         ch: Channels,
         connection_id: String,
+        bound: Arc<BoundDriver>,
         session_cancel: CancellationToken,
     }
     impl Drop for SessionExitGuard {
         fn drop(&mut self) {
             self.session_cancel.cancel();
-            self.ch.drivers().unregister(&self.connection_id);
+            self.ch
+                .drivers()
+                .unregister_if(&self.connection_id, &self.bound);
             self.ch
                 .member_sync_cache()
                 .invalidate_connection(&self.connection_id);
@@ -1049,6 +1052,7 @@ pub async fn run_v2_session_with_liveness(
     let _cleanup_on_exit = SessionExitGuard {
         ch: ch.clone(),
         connection_id: connection_id.clone(),
+        bound: Arc::clone(&bound),
         session_cancel: session_cancel.clone(),
     };
 

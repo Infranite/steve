@@ -177,6 +177,25 @@ impl DriverRegistry {
         write_lock(&self.inner).remove(connection_id)
     }
 
+    /// Removes the registered driver for `connection_id` only if the slot still points to the
+    /// exact `expected` [`BoundDriver`] instance (`Arc::ptr_eq`). Prevents a slow-unwinding
+    /// previous session from evicting a newly registered replacement session.
+    pub fn unregister_if(
+        &self,
+        connection_id: &str,
+        expected: &Arc<BoundDriver>,
+    ) -> Option<Arc<BoundDriver>> {
+        let mut map = write_lock(&self.inner);
+        if map
+            .get(connection_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+        {
+            map.remove(connection_id)
+        } else {
+            None
+        }
+    }
+
     pub fn get(&self, connection_id: &str) -> Option<Arc<BoundDriver>> {
         read_lock(&self.inner).get(connection_id).cloned()
     }
