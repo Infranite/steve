@@ -325,6 +325,17 @@ pub fn seed_thread_channel(store: &Store, space_id: &str, message_id: &str) -> R
     })
 }
 
+pub fn seed_orphan_channel_message(store: &Store, space_id: &str, message_id: &str) -> Result<()> {
+    let conv = format!("chan:{space_id}");
+    store.write(|tx| {
+        tx.conn.execute(
+            "INSERT OR IGNORE INTO messages (id, workspace_id, space, author, text, created) VALUES (?1, 'default', ?2, 'u', 'hi', 1)",
+            [message_id, conv.as_str()],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn seed_thread_group(store: &Store, item: &str) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute_batch(
