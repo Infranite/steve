@@ -101,7 +101,14 @@ async fn list(
     Extension(cx): Extension<Ctx>,
     who: Caller,
 ) -> Result<Json<Value>, Refused> {
-    p.list(&who, is_owner(&cx)).map(Json)
+    let owner = is_owner(&cx);
+    tokio::task::spawn_blocking(move || p.list(&who, owner))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "plugin list blocking task failed");
+            Refused::Rule(500, steve_i18n::t!("hub.plugins.list_failed"))
+        })?
+        .map(Json)
 }
 
 async fn themes(Extension(p): Extension<Plugins>, _who: Caller) -> Result<Json<Value>, Refused> {

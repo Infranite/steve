@@ -67,7 +67,12 @@ export type PluginStoresError = { code: PluginStoreListErrorCode; detail?: strin
 /** Category of an unsupported non-v2 leftover directory left on disk. */
 export type PluginLeftoverKind = "install" | "instance"
 /** Low-cardinality reason a disk entry failed v2 deserialization (never carries file contents or host paths). */
-export type PluginLeftoverReason = "missing_manifest" | "unreadable" | "invalid_manifest" | "invalid_id"
+export type PluginLeftoverReason =
+  | "missing_manifest"
+  | "unreadable"
+  | "temporarily_unreadable"
+  | "invalid_manifest"
+  | "invalid_id"
 export type PluginLeftover = {
   kind: PluginLeftoverKind
   key: string
@@ -75,6 +80,8 @@ export type PluginLeftover = {
   plugin?: string
   id?: string
   reason: PluginLeftoverReason
+  /** `false` when manifest probing hit a transient I/O error or the entry is still active/referenced. */
+  removable?: boolean
 }
 export type PluginLeftoverTarget =
   | { kind: "install"; store: string; plugin: string }

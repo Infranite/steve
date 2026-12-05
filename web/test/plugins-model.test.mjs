@@ -561,8 +561,40 @@ test("pluginLeftovers sorts installs before instances, builds typed removal targ
   assert.equal(m.pluginLeftoverTarget({ kind: "install", key: "broken", reason: "invalid_manifest" }), null)
   assert.equal(m.leftoverReasonKey("missing_manifest"), "pages:plugins.leftoverReason.missingManifest")
   assert.equal(m.leftoverReasonKey("unreadable"), "pages:plugins.leftoverReason.unreadable")
+  assert.equal(
+    m.leftoverReasonKey("temporarily_unreadable"),
+    "pages:plugins.leftoverReason.temporarilyUnreadable",
+  )
   assert.equal(m.leftoverReasonKey("invalid_manifest"), "pages:plugins.leftoverReason.invalidManifest")
   assert.equal(m.leftoverReasonKey("invalid_id"), "pages:plugins.leftoverReason.invalidId")
+
+  assert.equal(m.canRemoveLeftover(sorted[0], true), true)
+  assert.equal(m.canRemoveLeftover(sorted[0], false), false)
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_temp", id: "inst_temp", reason: "temporarily_unreadable", removable: false },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_temp_default", id: "inst_temp_default", reason: "temporarily_unreadable" },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_active", id: "inst_active", reason: "unreadable", removable: false },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover({ kind: "install", key: "broken", reason: "invalid_manifest", removable: true }, true),
+    false,
+  )
 
   const attn = m.collectAttentionItems(view)
   assert.equal(attn.leftovers.length, 4)

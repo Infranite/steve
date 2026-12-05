@@ -89,6 +89,7 @@ import {
   canSwitchVersion,
   canUpgradePlugin,
   capabilityRiskTone,
+  canRemoveLeftover,
   collectAttentionItems,
   connectionDetailHref,
   countTabIndicators,
@@ -426,9 +427,16 @@ export function PluginsSettingsPane() {
                 ) : undefined
               }
             >
-              {t(v.owner ? "pages:plugins.leftoversNoticeOwner" : "pages:plugins.leftoversNoticeOther", {
-                count: leftovers.length,
-              })}
+              {t(
+                v.owner
+                  ? tab === "installed"
+                    ? "pages:plugins.leftoversNoticeOwnerInTab"
+                    : "pages:plugins.leftoversNoticeOwner"
+                  : "pages:plugins.leftoversNoticeOther",
+                {
+                  count: leftovers.length,
+                },
+              )}
             </Notice>
           )}
         </div>
@@ -650,13 +658,16 @@ function LeftoversSection({
     >
       <Panel>
         {leftovers.map((item) => {
-          const canRemove = owner && pluginLeftoverTarget(item) !== null
+          const canRemove = canRemoveLeftover(item, owner)
+          const isTempUnreadable = item.reason === "temporarily_unreadable"
+          const isInUse = !isTempUnreadable && item.removable === false
           return (
             <div
               key={`${item.kind}:${item.key}`}
               data-plugin-leftover={item.key}
               data-leftover-kind={item.kind}
               data-leftover-reason={item.reason}
+              data-leftover-removable={canRemove ? "true" : "false"}
             >
               <Row
                 title={
@@ -669,8 +680,14 @@ function LeftoversSection({
                           : "pages:plugins.leftoverKindInstance",
                       )}
                     </Badge>
-                    <Badge tone="warning" size="sm">
-                      {t("pages:plugins.leftoverNotStarted")}
+                    <Badge tone={isInUse ? "info" : "warning"} size="sm">
+                      {t(
+                        isTempUnreadable
+                          ? "pages:plugins.leftoverTemporarilyUnreadable"
+                          : isInUse
+                            ? "pages:plugins.leftoverInUse"
+                            : "pages:plugins.leftoverNotStarted",
+                      )}
                     </Badge>
                   </span>
                 }

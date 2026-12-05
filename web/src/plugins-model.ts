@@ -84,6 +84,7 @@ export type TabIndicators = {
 export type PluginLeftoverReasonKey =
   | "pages:plugins.leftoverReason.missingManifest"
   | "pages:plugins.leftoverReason.unreadable"
+  | "pages:plugins.leftoverReason.temporarilyUnreadable"
   | "pages:plugins.leftoverReason.invalidManifest"
   | "pages:plugins.leftoverReason.invalidId"
 
@@ -597,6 +598,16 @@ export function pluginLeftoverTarget(item: PluginLeftover): PluginLeftoverTarget
   return item.id ? { kind: "instance", id: item.id } : null
 }
 
+/** Whether the caller may remove this leftover entry right now (fails closed on transient I/O and active entries). */
+export function canRemoveLeftover(item: PluginLeftover, owner: boolean): boolean {
+  return (
+    owner &&
+    item.reason !== "temporarily_unreadable" &&
+    item.removable !== false &&
+    pluginLeftoverTarget(item) !== null
+  )
+}
+
 /** Map a structured leftover reason code to its localized explanation key. */
 export function leftoverReasonKey(reason: PluginLeftoverReason): PluginLeftoverReasonKey {
   switch (reason) {
@@ -604,6 +615,8 @@ export function leftoverReasonKey(reason: PluginLeftoverReason): PluginLeftoverR
       return "pages:plugins.leftoverReason.missingManifest"
     case "unreadable":
       return "pages:plugins.leftoverReason.unreadable"
+    case "temporarily_unreadable":
+      return "pages:plugins.leftoverReason.temporarilyUnreadable"
     case "invalid_id":
       return "pages:plugins.leftoverReason.invalidId"
     default:

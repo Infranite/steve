@@ -1570,7 +1570,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_plugin_leftover_removals_total",
         Count,
-        "Unsupported non-v2 plugin leftover removal attempts. Labels: kind (install, instance), result (ok, error).",
+        "Unsupported non-v2 plugin leftover removal executions after input and state validation. Labels: kind (install, instance), result (ok, error).",
     ),
     MetricSpec::gauge(
         "steve_plugin_leftovers",

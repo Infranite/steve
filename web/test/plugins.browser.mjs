@@ -1042,12 +1042,14 @@ try {
   }
 
   /* Unsupported pre-v2 plugin leftovers: visible with empty installed list & with broken stores.json,
-   * owner-only single Delete action with confirmation dialog, member read-only, dual-theme screenshots. */
+   * owner-only single Delete action with confirmation dialog, temporarily unreadable rows blocked
+   * even for owner, member read-only, dual-theme 1280 + 390 screenshots. */
   {
     let leftovers = [
-      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest" },
-      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest" },
-      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest" },
+      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest", removable: true },
+      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest", removable: true },
+      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest", removable: true },
+      { kind: "instance", key: "inst_io_busy", id: "inst_io_busy", reason: "temporarily_unreadable", removable: false },
     ]
     const removedBodies = []
     const { page } = await openWithRoutes({
@@ -1076,8 +1078,15 @@ try {
     })
     await page.locator("[data-plugins-leftovers]").waitFor()
     await page.locator("[data-plugins-leftovers-notice]").waitFor()
-    assert.equal(await page.locator("[data-plugin-leftover]").count(), 3)
+    const lightOver = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    assert.ok(lightOver <= 0, `plugins leftovers light 1280: ${lightOver}px wider than the screen`)
+    assert.equal(await page.locator("[data-plugin-leftover]").count(), 4)
     assert.equal(await page.locator("[data-leftover-remove]").count(), 3)
+    assert.equal(await page.locator('[data-leftover-remove="inst_io_busy"]').count(), 0)
+    assert.equal(
+      await page.locator('[data-plugin-leftover="inst_io_busy"]').getAttribute("data-leftover-removable"),
+      "false",
+    )
     if (shots) await page.screenshot({ path: `${shots}/plugins-leftovers-light-1280.png`, fullPage: true })
 
     // Remove the legacy instance and confirm exact typed payload + row disappearance.
@@ -1096,9 +1105,10 @@ try {
   }
   {
     const mockLeftovers = [
-      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest" },
-      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest" },
-      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest" },
+      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest", removable: true },
+      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest", removable: true },
+      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest", removable: true },
+      { kind: "instance", key: "inst_io_busy", id: "inst_io_busy", reason: "temporarily_unreadable", removable: false },
     ]
     for (const [theme, width] of [["dark", 1280], ["light", 390], ["dark", 390]]) {
       const { page } = await openWithRoutes({
@@ -1114,7 +1124,7 @@ try {
       await page.locator("[data-plugins-leftovers]").waitFor()
       const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
       assert.ok(over <= 0, `plugins leftovers ${theme} ${width}: ${over}px wider than the screen`)
-      if (shots && width === 1280) {
+      if (shots) {
         await page.screenshot({ path: `${shots}/plugins-leftovers-${theme}-${width}.png`, fullPage: true })
       }
       await page.close()
@@ -1129,11 +1139,11 @@ try {
       }),
     })
     await memberPage.locator("[data-plugins-leftovers]").waitFor()
-    assert.equal(await memberPage.locator("[data-plugin-leftover]").count(), 3)
+    assert.equal(await memberPage.locator("[data-plugin-leftover]").count(), 4)
     assert.equal(await memberPage.locator("[data-leftover-remove]").count(), 0)
     await memberPage.close()
 
-    // Invalid stores.json recovery view still exposes leftovers so owners can remove them.
+    // Invalid stores.json recovery view still exposes leftovers so owners can remove deterministic entries.
     const { page: brokenPage } = await openWithRoutes({
       viewFn: () => ({
         target: "aarch64-apple-darwin",
@@ -1146,6 +1156,7 @@ try {
     await brokenPage.locator("[data-plugins-stores-invalid]").waitFor()
     await brokenPage.locator("[data-plugins-leftovers]").waitFor()
     assert.equal(await brokenPage.locator("[data-leftover-remove]").count(), 3)
+    assert.equal(await brokenPage.locator('[data-leftover-remove="inst_io_busy"]').count(), 0)
     await brokenPage.close()
   }
 

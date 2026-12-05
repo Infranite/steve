@@ -117,6 +117,13 @@ const LOCKFILE_FORMAT: u32 = 2;
 const MAX_LEFTOVER_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// Maximum UTF-8 byte length of a single directory name under `plugins/installed/` or `plugins/instances/`.
 const MAX_LEFTOVER_SEGMENT_BYTES: usize = 255;
+/// Maximum number of non-dot directory entries inspected across `plugins/installed/` and
+/// `plugins/instances/` during one leftover scan so huge directories cannot stall `GET /plugins`
+/// or startup scanning.
+const MAX_LEFTOVER_SCAN_ENTRIES: usize = 512;
+/// Maximum per-entry startup warning log lines emitted for detected plugin leftovers before
+/// collapsing the remainder into a single summary warning.
+const MAX_LEFTOVER_STARTUP_WARN_LOGS: usize = 20;
 
 /// Reserved system-vault field label anchoring a plugin instance's Vault credential item even when
 /// the plugin declares zero secret settings. Starts with `_`, so it cannot collide with any plugin
@@ -464,8 +471,12 @@ impl LeftoverKind {
 pub enum LeftoverReason {
     /// Expected v2 manifest (`installed.json` or `instance.json`) is absent.
     MissingManifest,
-    /// Directory entry or manifest is a symlink, wrong file type, or returned an I/O error.
+    /// Directory entry or manifest is a symlink, wrong file type, or denied by permissions.
     Unreadable,
+    /// Manifest or directory could not be read due to a transient/non-deterministic I/O error
+    /// (for example `EMFILE`, `ENFILE`, `EIO`, `EINTR`, `EAGAIN`, `ENOMEM`, `EBUSY`, `ETIMEDOUT`);
+    /// refused for deletion to avoid destroying an active plugin.
+    TemporarilyUnreadable,
     /// Manifest could not be deserialized as v2 `Installed` or `Instance` (or exceeded size cap).
     InvalidManifest,
     /// Directory name violates v2 identifier rules (`index::id_ok`).
@@ -477,15 +488,23 @@ impl LeftoverReason {
         match self {
             Self::MissingManifest => "missing_manifest",
             Self::Unreadable => "unreadable",
+            Self::TemporarilyUnreadable => "temporarily_unreadable",
             Self::InvalidManifest => "invalid_manifest",
             Self::InvalidId => "invalid_id",
         }
+    }
+
+    /// Whether entries with this classification are eligible for owner deletion once active
+    /// runtime/reference guards pass. Transient I/O failures fail closed (`false`).
+    pub const fn is_removable(self) -> bool {
+        !matches!(self, Self::TemporarilyUnreadable)
     }
 }
 
 /// One detected non-v2 entry under `<STEVE_HOME>/plugins/installed/` or `plugins/instances/`.
 ///
-/// Leftovers are never started by `reconcile`; the instance owner may only remove them.
+/// Leftovers are never started by `reconcile`; the instance owner may only remove entries marked
+/// `removable: true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLeftover {
     pub kind: LeftoverKind,
@@ -498,6 +517,9 @@ pub struct PluginLeftover {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub reason: LeftoverReason,
+    /// `false` when manifest probing hit a transient I/O error or the entry is still running /
+    /// referenced by a live instance or connection secret.
+    pub removable: bool,
 }
 
 /// Typed identifier accepted by `POST /plugins/leftovers/remove`.
@@ -536,40 +558,77 @@ fn safe_entry_name(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 
+/// Classifies filesystem errors while probing a leftover directory or v2 manifest.
+///
+/// Fails closed: only deterministic non-v2 conditions (`NotFound`, symlink/non-regular file OS
+/// errors, and `PermissionDenied`) stay removable; every other I/O error (`EMFILE`, `ENFILE`,
+/// `EIO`, `Interrupted`, `WouldBlock`, `OutOfMemory`, `ResourceBusy`, `TimedOut`, etc.) is mapped
+/// to [`LeftoverReason::TemporarilyUnreadable`].
+fn classify_manifest_io_error(
+    err: &std::io::Error,
+) -> (LeftoverReason, Option<std::io::ErrorKind>) {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return (LeftoverReason::MissingManifest, None);
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ELOOP | libc::EISDIR | libc::ENXIO | libc::EOPNOTSUPP)
+    ) {
+        return (LeftoverReason::Unreadable, None);
+    }
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return (
+            LeftoverReason::Unreadable,
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+    (LeftoverReason::TemporarilyUnreadable, Some(err.kind()))
+}
+
 /// Checks strictly whether `path` is a bounded regular file that deserializes as `T`.
-/// Never follows symlinks and never inspects or returns pre-v2 file contents.
+///
+/// On Unix, opens directly with `O_NOFOLLOW | O_NONBLOCK` and validates `fstat` (`file.metadata()`)
+/// so symlinks are never followed across a stat-then-open race and FIFOs/special files never block.
+/// Never inspects or returns pre-v2 file contents.
 fn probe_v2_manifest<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> std::result::Result<(), (LeftoverReason, Option<std::io::ErrorKind>)> {
     use std::io::Read as _;
 
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err((LeftoverReason::MissingManifest, None));
-        }
-        Err(e) => return Err((LeftoverReason::Unreadable, Some(e.kind()))),
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| classify_manifest_io_error(&e))?
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| classify_manifest_io_error(&e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err((LeftoverReason::Unreadable, None));
+        }
+        if meta.len() > MAX_LEFTOVER_MANIFEST_BYTES {
+            return Err((LeftoverReason::InvalidManifest, None));
+        }
+        std::fs::File::open(path).map_err(|e| classify_manifest_io_error(&e))?
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| classify_manifest_io_error(&e))?;
+    if !meta.file_type().is_file() {
         return Err((LeftoverReason::Unreadable, None));
     }
     if meta.len() > MAX_LEFTOVER_MANIFEST_BYTES {
         return Err((LeftoverReason::InvalidManifest, None));
     }
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err((LeftoverReason::MissingManifest, None));
-        }
-        Err(e) => return Err((LeftoverReason::Unreadable, Some(e.kind()))),
-    };
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_LEFTOVER_MANIFEST_BYTES) as usize);
-    if let Err(e) = file
-        .take(MAX_LEFTOVER_MANIFEST_BYTES + 1)
+    file.take(MAX_LEFTOVER_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)
-    {
-        return Err((LeftoverReason::Unreadable, Some(e.kind())));
-    }
+        .map_err(|e| classify_manifest_io_error(&e))?;
     if bytes.len() as u64 > MAX_LEFTOVER_MANIFEST_BYTES {
         return Err((LeftoverReason::InvalidManifest, None));
     }
@@ -598,7 +657,13 @@ fn check_no_symlink_ancestors(base: &Path, segments: &[&str]) -> std::result::Re
                     "hub.plugins.leftover_not_found"
                 )));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                tracing::error!(error = %e, "failed checking plugin leftover ancestor directory");
+                return Err(Refused::Rule(
+                    500,
+                    steve_i18n::t!("hub.plugins.leftover_remove_failed"),
+                ));
+            }
         }
     }
     Ok(())
@@ -1070,6 +1135,31 @@ impl Plugins {
             .get(connection_id)
             .map(|list| list.iter().filter(|r| r.conn_ws == ws).cloned().collect())
             .unwrap_or_default()
+    }
+
+    fn has_conn_secret_for_instance(&self, instance_id: &str) -> bool {
+        self.0
+            .conn_secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|list| list.iter().any(|r| r.instance_id == instance_id))
+    }
+
+    fn is_instance_active(&self, id: &str) -> bool {
+        let comp_id = companion::instance_runner_id(id);
+        !matches!(self.status(id), Status::Stopped)
+            || !matches!(self.status(&comp_id), Status::Stopped)
+            || self.has_conn_secret_for_instance(id)
+    }
+
+    fn is_install_active(&self, store: &str, plugin: &str) -> bool {
+        let shared_id = companion::shared_runner_id(store, plugin);
+        !matches!(self.status(&shared_id), Status::Stopped)
+            || self
+                .instances()
+                .iter()
+                .any(|i| i.store == store && i.plugin == plugin)
     }
 
     pub fn set_auto_sync(&self, enabled: bool) {
@@ -1865,6 +1955,19 @@ impl Plugins {
     }
 
     fn classify_install_entry(&self, store: &str, plugin: &str) -> EntryProbe {
+        self.classify_install_entry_with_active(
+            store,
+            plugin,
+            self.is_install_active(store, plugin),
+        )
+    }
+
+    fn classify_install_entry_with_active(
+        &self,
+        store: &str,
+        plugin: &str,
+        active: bool,
+    ) -> EntryProbe {
         let dir = self.plugin_dir(store, plugin);
         let key = format!("{store}/{plugin}");
         let make =
@@ -1876,13 +1979,17 @@ impl Plugins {
                     plugin: Some(plugin.to_owned()),
                     id: None,
                     reason,
+                    removable: reason.is_removable() && !active,
                 },
                 io_kind,
             };
         let meta = match std::fs::symlink_metadata(&dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntryProbe::Missing,
-            Err(e) => return make(LeftoverReason::Unreadable, Some(e.kind())),
+            Err(e) => {
+                let (reason, io_kind) = classify_manifest_io_error(&e);
+                return make(reason, io_kind);
+            }
         };
         if meta.file_type().is_symlink() {
             return make(LeftoverReason::Unreadable, None);
@@ -1900,6 +2007,7 @@ impl Plugins {
     }
 
     fn classify_instance_entry(&self, id: &str) -> EntryProbe {
+        let active = self.is_instance_active(id);
         let dir = self.instance_dir(id);
         let make =
             |reason: LeftoverReason, io_kind: Option<std::io::ErrorKind>| EntryProbe::Leftover {
@@ -1910,13 +2018,17 @@ impl Plugins {
                     plugin: None,
                     id: Some(id.to_owned()),
                     reason,
+                    removable: reason.is_removable() && !active,
                 },
                 io_kind,
             };
         let meta = match std::fs::symlink_metadata(&dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntryProbe::Missing,
-            Err(e) => return make(LeftoverReason::Unreadable, Some(e.kind())),
+            Err(e) => {
+                let (reason, io_kind) = classify_manifest_io_error(&e);
+                return make(reason, io_kind);
+            }
         };
         if meta.file_type().is_symlink() {
             return make(LeftoverReason::Unreadable, None);
@@ -1931,9 +2043,18 @@ impl Plugins {
     }
 
     /// Scans `plugins/installed/<store>/<plugin>` and `plugins/instances/<id>` with strict
-    /// per-entry error isolation: a failure reading any single entry affects only that entry.
+    /// per-entry error isolation and an upper entry bound ([`MAX_LEFTOVER_SCAN_ENTRIES`]):
+    /// a failure reading any single entry affects only that entry.
     fn scan_leftovers(&self) -> Vec<(PluginLeftover, Option<std::io::ErrorKind>)> {
         let mut out = Vec::new();
+        let mut inspected: usize = 0;
+        let mut truncated = false;
+        let referenced_installs: Vec<(String, String)> = self
+            .instances()
+            .into_iter()
+            .map(|i| (i.store, i.plugin))
+            .collect();
+
         let installed_root = self.0.dir.join("installed");
         match std::fs::symlink_metadata(&installed_root) {
             Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
@@ -1941,10 +2062,15 @@ impl Plugins {
             }
             Ok(_) => match std::fs::read_dir(&installed_root) {
                 Ok(store_entries) => {
-                    for store_res in store_entries {
+                    'stores: for store_res in store_entries {
+                        if inspected >= MAX_LEFTOVER_SCAN_ENTRIES {
+                            truncated = true;
+                            break 'stores;
+                        }
                         let store_ent = match store_res {
                             Ok(e) => e,
                             Err(e) => {
+                                inspected += 1;
                                 tracing::warn!(
                                     error = %e,
                                     "failed reading entry under plugins/installed; continuing"
@@ -1953,6 +2079,7 @@ impl Plugins {
                             }
                         };
                         let Ok(store) = store_ent.file_name().into_string() else {
+                            inspected += 1;
                             tracing::warn!(
                                 "skipping non-UTF-8 directory name under plugins/installed"
                             );
@@ -1961,6 +2088,7 @@ impl Plugins {
                         if store.starts_with('.') {
                             continue;
                         }
+                        inspected += 1;
                         if !safe_entry_name(&store) {
                             tracing::warn!(
                                 "skipping unsafe directory name under plugins/installed"
@@ -1999,9 +2127,14 @@ impl Plugins {
                             }
                         };
                         for plugin_res in plugin_entries {
+                            if inspected >= MAX_LEFTOVER_SCAN_ENTRIES {
+                                truncated = true;
+                                break 'stores;
+                            }
                             let plugin_ent = match plugin_res {
                                 Ok(e) => e,
                                 Err(e) => {
+                                    inspected += 1;
                                     tracing::warn!(
                                         store = %store,
                                         error = %e,
@@ -2011,6 +2144,7 @@ impl Plugins {
                                 }
                             };
                             let Ok(plugin) = plugin_ent.file_name().into_string() else {
+                                inspected += 1;
                                 tracing::warn!(
                                     store = %store,
                                     "skipping non-UTF-8 plugin directory name"
@@ -2020,6 +2154,7 @@ impl Plugins {
                             if plugin.starts_with('.') {
                                 continue;
                             }
+                            inspected += 1;
                             if !safe_entry_name(&plugin) {
                                 tracing::warn!(
                                     store = %store,
@@ -2027,8 +2162,13 @@ impl Plugins {
                                 );
                                 continue;
                             }
+                            let shared_id = companion::shared_runner_id(&store, &plugin);
+                            let active = !matches!(self.status(&shared_id), Status::Stopped)
+                                || referenced_installs
+                                    .iter()
+                                    .any(|(s, p)| s == &store && p == &plugin);
                             if let EntryProbe::Leftover { entry, io_kind } =
-                                self.classify_install_entry(&store, &plugin)
+                                self.classify_install_entry_with_active(&store, &plugin, active)
                             {
                                 out.push((entry, io_kind));
                             }
@@ -2047,54 +2187,71 @@ impl Plugins {
         }
 
         let instances_root = self.0.dir.join("instances");
-        match std::fs::symlink_metadata(&instances_root) {
-            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
-                tracing::warn!("plugins/instances is not a regular directory; skipping scan");
-            }
-            Ok(_) => match std::fs::read_dir(&instances_root) {
-                Ok(entries) => {
-                    for ent_res in entries {
-                        let ent = match ent_res {
-                            Ok(e) => e,
-                            Err(e) => {
+        if !truncated {
+            match std::fs::symlink_metadata(&instances_root) {
+                Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                    tracing::warn!("plugins/instances is not a regular directory; skipping scan");
+                }
+                Ok(_) => match std::fs::read_dir(&instances_root) {
+                    Ok(entries) => {
+                        for ent_res in entries {
+                            if inspected >= MAX_LEFTOVER_SCAN_ENTRIES {
+                                truncated = true;
+                                break;
+                            }
+                            let ent = match ent_res {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    inspected += 1;
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed reading entry under plugins/instances; continuing"
+                                    );
+                                    continue;
+                                }
+                            };
+                            let Ok(id) = ent.file_name().into_string() else {
+                                inspected += 1;
                                 tracing::warn!(
-                                    error = %e,
-                                    "failed reading entry under plugins/instances; continuing"
+                                    "skipping non-UTF-8 directory name under plugins/instances"
+                                );
+                                continue;
+                            };
+                            if id.starts_with('.') {
+                                continue;
+                            }
+                            inspected += 1;
+                            if !safe_entry_name(&id) {
+                                tracing::warn!(
+                                    "skipping unsafe directory name under plugins/instances"
                                 );
                                 continue;
                             }
-                        };
-                        let Ok(id) = ent.file_name().into_string() else {
-                            tracing::warn!(
-                                "skipping non-UTF-8 directory name under plugins/instances"
-                            );
-                            continue;
-                        };
-                        if id.starts_with('.') {
-                            continue;
-                        }
-                        if !safe_entry_name(&id) {
-                            tracing::warn!(
-                                "skipping unsafe directory name under plugins/instances"
-                            );
-                            continue;
-                        }
-                        if let EntryProbe::Leftover { entry, io_kind } =
-                            self.classify_instance_entry(&id)
-                        {
-                            out.push((entry, io_kind));
+                            if let EntryProbe::Leftover { entry, io_kind } =
+                                self.classify_instance_entry(&id)
+                            {
+                                out.push((entry, io_kind));
+                            }
                         }
                     }
-                }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not read plugins/instances; continuing");
+                    }
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "could not read plugins/instances; continuing");
+                    tracing::warn!(error = %e, "could not stat plugins/instances; continuing");
                 }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "could not stat plugins/instances; continuing");
             }
+        }
+
+        if truncated {
+            tracing::warn!(
+                limit = MAX_LEFTOVER_SCAN_ENTRIES,
+                found = out.len(),
+                "plugin leftover scan reached entry limit; remaining entries were skipped"
+            );
         }
 
         out.sort_by(|(a, _), (b, _)| a.kind.cmp(&b.kind).then_with(|| a.key.cmp(&b.key)));
@@ -2108,13 +2265,21 @@ impl Plugins {
                 count = scanned.len(),
                 "detected unsupported pre-v2 plugin leftovers; entries will not be started"
             );
-            for (entry, io_kind) in &scanned {
+            for (entry, io_kind) in scanned.iter().take(MAX_LEFTOVER_STARTUP_WARN_LOGS) {
                 tracing::warn!(
                     kind = entry.kind.as_str(),
                     key = %entry.key,
                     reason = entry.reason.as_str(),
+                    removable = entry.removable,
                     io_kind = ?io_kind,
                     "unsupported plugin leftover detected at startup"
+                );
+            }
+            if scanned.len() > MAX_LEFTOVER_STARTUP_WARN_LOGS {
+                tracing::warn!(
+                    omitted = scanned.len() - MAX_LEFTOVER_STARTUP_WARN_LOGS,
+                    limit = MAX_LEFTOVER_STARTUP_WARN_LOGS,
+                    "additional unsupported plugin leftovers omitted from startup log"
                 );
             }
         }
@@ -2130,11 +2295,13 @@ impl Plugins {
 
     /// Removes one unsupported non-v2 leftover install or instance entry.
     ///
-    /// Re-verifies under the lifecycle lock that the target does not deserialize as v2 (refusing
-    /// with `409 Conflict` if it does), revokes any exact-matched instance Vault credentials
-    /// BEFORE deleting the directory, removes the directory without following symlinks, cleans up
-    /// an empty parent store directory for installs, and records a `plugin.leftover.remove` audit
-    /// entry.
+    /// Under the lifecycle lock: checks ancestor directories for symlinks, refuses running or
+    /// still-referenced entries with `409 Conflict`, re-verifies the target does not deserialize
+    /// as v2 (`409 Conflict`), fails closed on transient manifest I/O errors (`503 Service
+    /// Unavailable`), revokes exact-matched instance Vault credentials BEFORE deleting the
+    /// directory, re-validates ancestor directories after the Vault `.await`, removes the entry
+    /// without following symlinks, prunes an empty parent store directory for installs, and
+    /// records a `plugin.leftover.remove` audit entry.
     pub async fn remove_leftover(
         &self,
         who: &Caller,
@@ -2168,6 +2335,32 @@ impl Plugins {
         F: FnOnce(String, String) -> Fut,
         Fut: std::future::Future<Output = Result<usize>>,
     {
+        self.remove_leftover_with_probe(
+            who,
+            target,
+            |t| match t {
+                LeftoverTarget::Install { store, plugin } => {
+                    self.classify_install_entry(store, plugin)
+                }
+                LeftoverTarget::Instance { id } => self.classify_instance_entry(id),
+            },
+            revoke_instance_vault,
+        )
+        .await
+    }
+
+    async fn remove_leftover_with_probe<P, F, Fut>(
+        &self,
+        who: &Caller,
+        target: LeftoverTarget,
+        probe: P,
+        revoke_instance_vault: F,
+    ) -> std::result::Result<RemoveLeftoverResult, Refused>
+    where
+        P: FnOnce(&LeftoverTarget) -> EntryProbe,
+        F: FnOnce(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<usize>>,
+    {
         match &target {
             LeftoverTarget::Install { store, plugin } => {
                 if !safe_entry_name(store) || !safe_entry_name(plugin) {
@@ -2186,49 +2379,66 @@ impl Plugins {
         }
 
         let _g = self.0.change.lock().await;
-        let (kind, entry, path, cleanup_parent, instance_id) = match target {
+        match &target {
             LeftoverTarget::Install { store, plugin } => {
-                check_no_symlink_ancestors(&self.0.dir, &["installed", &store])?;
-                let entry = match self.classify_install_entry(&store, &plugin) {
-                    EntryProbe::Leftover { entry, .. } => entry,
-                    EntryProbe::ValidV2 => {
-                        return Err(Refused::conflict(steve_i18n::t!(
-                            "hub.plugins.leftover_is_v2"
-                        )));
-                    }
-                    EntryProbe::Missing | EntryProbe::NotTracked => {
-                        return Err(Refused::NotFound(steve_i18n::t!(
-                            "hub.plugins.leftover_not_found"
-                        )));
-                    }
-                };
-                let store_dir = self.0.dir.join("installed").join(&store);
-                let plugin_dir = store_dir.join(&plugin);
-                (
-                    LeftoverKind::Install,
-                    entry,
-                    plugin_dir,
-                    Some(store_dir),
-                    None,
-                )
+                check_no_symlink_ancestors(&self.0.dir, &["installed", store])?;
+                if self.is_install_active(store, plugin) {
+                    return Err(Refused::conflict(steve_i18n::t!(
+                        "hub.plugins.leftover_in_use"
+                    )));
+                }
             }
             LeftoverTarget::Instance { id } => {
                 check_no_symlink_ancestors(&self.0.dir, &["instances"])?;
-                let entry = match self.classify_instance_entry(&id) {
-                    EntryProbe::Leftover { entry, .. } => entry,
-                    EntryProbe::ValidV2 => {
-                        return Err(Refused::conflict(steve_i18n::t!(
-                            "hub.plugins.leftover_is_v2"
-                        )));
-                    }
-                    EntryProbe::Missing | EntryProbe::NotTracked => {
-                        return Err(Refused::NotFound(steve_i18n::t!(
-                            "hub.plugins.leftover_not_found"
-                        )));
-                    }
-                };
+                if self.is_instance_active(id) {
+                    return Err(Refused::conflict(steve_i18n::t!(
+                        "hub.plugins.leftover_in_use"
+                    )));
+                }
+            }
+        }
+
+        let entry = match probe(&target) {
+            EntryProbe::Leftover { entry, io_kind } => {
+                let transient_unreadable = !entry.reason.is_removable()
+                    || (entry.reason == LeftoverReason::Unreadable
+                        && !matches!(io_kind, None | Some(std::io::ErrorKind::PermissionDenied)));
+                if transient_unreadable {
+                    tracing::warn!(
+                        kind = entry.kind.as_str(),
+                        key = %entry.key,
+                        reason = entry.reason.as_str(),
+                        io_kind = ?io_kind,
+                        "refusing to remove plugin leftover because manifest read failed transiently"
+                    );
+                    return Err(Refused::Rule(
+                        503,
+                        steve_i18n::t!("hub.plugins.leftover_temporarily_unreadable"),
+                    ));
+                }
+                entry
+            }
+            EntryProbe::ValidV2 => {
+                return Err(Refused::conflict(steve_i18n::t!(
+                    "hub.plugins.leftover_is_v2"
+                )));
+            }
+            EntryProbe::Missing | EntryProbe::NotTracked => {
+                return Err(Refused::NotFound(steve_i18n::t!(
+                    "hub.plugins.leftover_not_found"
+                )));
+            }
+        };
+
+        let (kind, path, cleanup_parent, instance_id) = match target {
+            LeftoverTarget::Install { store, plugin } => {
+                let store_dir = self.0.dir.join("installed").join(&store);
+                let plugin_dir = store_dir.join(&plugin);
+                (LeftoverKind::Install, plugin_dir, Some(store_dir), None)
+            }
+            LeftoverTarget::Instance { id } => {
                 let inst_dir = self.instance_dir(&id);
-                (LeftoverKind::Instance, entry, inst_dir, None, Some(id))
+                (LeftoverKind::Instance, inst_dir, None, Some(id))
             }
         };
 
@@ -2238,8 +2448,18 @@ impl Plugins {
             match revoke_instance_vault(who.me.clone(), inst_id.clone()).await {
                 Ok(n) => n,
                 Err(e) => {
+                    tracing::error!(
+                        kind = kind.as_str(),
+                        key = %entry.key,
+                        actor = %who.me,
+                        error = %format_args!("{e:#}"),
+                        "failed revoking vault credentials for plugin leftover"
+                    );
                     record_leftover_removal_metric(kind, "error");
-                    return Err(Refused::Rule(500, format!("{e:#}")));
+                    return Err(Refused::Rule(
+                        500,
+                        steve_i18n::t!("hub.plugins.leftover_vault_revoke_failed"),
+                    ));
                 }
             }
         } else {
@@ -2247,18 +2467,63 @@ impl Plugins {
         };
 
         if let Some(ref inst_id) = instance_id {
+            // Re-validate ancestor directories after the async Vault revocation boundary in case
+            // an external actor swapped `plugins/instances` to a symlink during `.await`.
+            if let Err(err) = check_no_symlink_ancestors(&self.0.dir, &["instances"]) {
+                record_leftover_removal_metric(kind, "error");
+                if revoked_vault_items > 0 {
+                    tracing::warn!(
+                        kind = kind.as_str(),
+                        key = %entry.key,
+                        revoked_vault_items,
+                        actor = %who.me,
+                        "leftover ancestor check failed after revoking vault credentials; directory was not deleted"
+                    );
+                }
+                return Err(err);
+            }
             self.forget_instance_secret(inst_id);
         }
 
         if let Err(e) = remove_leftover_path(&path) {
             record_leftover_removal_metric(kind, "error");
             if e.kind() == std::io::ErrorKind::NotFound {
+                if revoked_vault_items > 0 {
+                    tracing::warn!(
+                        kind = kind.as_str(),
+                        key = %entry.key,
+                        revoked_vault_items,
+                        actor = %who.me,
+                        "leftover directory disappeared after revoking vault credentials"
+                    );
+                }
                 self.refresh_leftovers(false);
                 return Err(Refused::NotFound(steve_i18n::t!(
                     "hub.plugins.leftover_not_found"
                 )));
             }
-            return Err(e.into());
+            if revoked_vault_items > 0 {
+                tracing::warn!(
+                    kind = kind.as_str(),
+                    key = %entry.key,
+                    revoked_vault_items,
+                    actor = %who.me,
+                    error = %e,
+                    "failed deleting leftover directory after revoking vault credentials"
+                );
+            } else {
+                tracing::error!(
+                    kind = kind.as_str(),
+                    key = %entry.key,
+                    actor = %who.me,
+                    error = %e,
+                    "failed deleting leftover directory"
+                );
+            }
+            return Err(Refused::Rule(
+                500,
+                steve_i18n::t!("hub.plugins.leftover_remove_failed"),
+            ));
         }
 
         if let Some(parent) = cleanup_parent {
