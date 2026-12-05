@@ -246,6 +246,16 @@ impl<C: Read> AuthSessions<'_, C> {
 }
 
 impl UserRows<'_, W<'_>> {
+    pub fn set_role(&mut self, id: &str, role: &str) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("users")
+                .value("role", role)
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(())
+    }
+
     pub fn insert(
         &mut self,
         id: &str,

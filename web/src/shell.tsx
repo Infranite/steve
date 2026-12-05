@@ -13,7 +13,7 @@ import { HubSwitcher } from "@/hub-ui"
 import { useT } from "@/i18n"
 import { MOBILE_TAB_KEYS, SIDEBAR_NAV, SIDEBAR_SCROLL_GROUPS, type SidebarNavKey } from "@/nav"
 import { RunningNowPill } from "@/running-pill"
-import { LOADED_WEB_VERSION, st, useDecisionBadgeCount, useShellSelector } from "@/store"
+import { currentWorkspaceRole, LOADED_WEB_VERSION, st, useDecisionBadgeCount, useShellSelector } from "@/store"
 import { memberActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { useMe } from "@/mine"
@@ -87,7 +87,7 @@ function Account({ route, meOn }: { route: string; meOn: boolean }) {
   const name = me?.name || t("core:sidebar.account")
   const actor = me ? memberActor(me, true) : { kind: "person" as const, name: "" }
   /* the role in the workspace open now (a workspace switch does not reload the page), the instance role until it is known */
-  const r = st.workspaces.find((w) => w.id === st.workspace?.id)?.role ?? me?.role ?? ""
+  const r = currentWorkspaceRole()
   const role = r === "owner" || r === "member" ? t(`core:sidebar.role.${r}`) : r
   const place = (id: string, h: string, label: string, I: any, current: boolean): ProfileMenuItem =>
     ({ id, label, icon: <I strokeWidth={1.75} />, current, onSelect: () => leave("#/" + h), data: { "data-nav": h } })

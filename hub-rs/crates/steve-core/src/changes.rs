@@ -1035,6 +1035,21 @@ pub struct Drafted {
     pub current: Vec<Current>,
 }
 
+/// A non-`applied` draft refused during auto-apply (e.g. non-owner requesting a shared setting).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigAutoApplyRefusal {
+    pub id: String,
+    pub reason: String,
+}
+
+/// Outcome of [`Core::config_auto_apply`]: ids applied right away, and drafts refused by an
+/// ownership check so conversational replies can tell the user instead of asking them to confirm.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigAutoApplyOutcome {
+    pub applied: Vec<String>,
+    pub refused: Vec<ConfigAutoApplyRefusal>,
+}
+
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
 const AUTO_SETTINGS: [&str; 6] = [
@@ -1248,8 +1263,14 @@ fn core_options() -> [&'static str; 7] {
 
 impl Core {
     /// Draft a change of `target` from a request in plain words (`kind: global` lets the model pick the target).
-    pub async fn draft(&self, ws: &str, target: Target, request: &str) -> Result<Proposal> {
-        crate::stats::tagged("draft", ws, self.draft_untagged(ws, target, request)).await
+    pub async fn draft(
+        &self,
+        ws: &str,
+        actor: &str,
+        target: Target,
+        request: &str,
+    ) -> Result<Proposal> {
+        crate::stats::tagged("draft", ws, self.draft_untagged(ws, actor, target, request)).await
     }
 
     /// The settings of category `cat` as draft fields, and their schema entries (for value labels).
@@ -1414,6 +1435,7 @@ impl Core {
     pub async fn draft_bot_text(
         &self,
         ws: &str,
+        actor: &str,
         id: &str,
         field: &str,
         base: Option<&str>,
@@ -1470,6 +1492,7 @@ impl Core {
             };
             self.store_core_draft(
                 ws,
+                actor,
                 &target,
                 steve_i18n::t!("core.draft.title.bot", bot = b.display()),
                 format!("#/bots/{}", b.id),
@@ -1481,7 +1504,13 @@ impl Core {
         .await
     }
 
-    async fn draft_untagged(&self, ws: &str, target: Target, request: &str) -> Result<Proposal> {
+    async fn draft_untagged(
+        &self,
+        ws: &str,
+        actor: &str,
+        target: Target,
+        request: &str,
+    ) -> Result<Proposal> {
         let target = if target.kind == "global" {
             self.pick_targets(ws, request, None)
                 .await?
@@ -1697,7 +1726,7 @@ impl Core {
             }
             _ => {}
         }
-        self.store_core_draft(ws, &target, title, href, changes, patch, request)
+        self.store_core_draft(ws, actor, &target, title, href, changes, patch, request)
     }
 
     /// The tags draft: new tags, and existing ones renamed, moved to another category, described anew or
@@ -1981,7 +2010,7 @@ impl Core {
         let mut first_err = None;
         for t in &picked.targets {
             let r = if CORE_KINDS.contains(&t.kind.as_str()) {
-                self.core_drafted(ws, t, request, picked.ask).await
+                self.core_drafted(ws, t, request, who, picked.ask).await
             } else {
                 self.module_drafted(ws, t, request, who, picked.ask).await
             };
@@ -2004,6 +2033,7 @@ impl Core {
         ws: &str,
         t: &Target,
         request: &str,
+        who: Option<&str>,
         ask: bool,
     ) -> Result<Drafted> {
         if ask {
@@ -2015,9 +2045,20 @@ impl Core {
                 current,
             });
         }
-        let p = self.draft(ws, t.clone(), request).await?;
+        let p = self
+            .draft(ws, who.unwrap_or(""), t.clone(), request)
+            .await?;
         if p.changes.is_empty() {
-            let _ = self.drop_draft(&p.id, ws);
+            if who.is_none_or(|actor| self.drop_draft(&p.id, actor, ws).is_err()) {
+                let _ = self.changes_modules().store.write(|tx| {
+                    if let Some(cs) = steve_store::base::changesets::ChangeSets(tx).get(&p.id)? {
+                        let _ = steve_store::base::changesets::ChangeSets(tx)
+                            .close_draft(&cs, "dropped")?;
+                    }
+                    Ok::<_, steve_store::StoreError>(())
+                });
+                self.mark_proposal(ws, &p.id, Some("dropped"));
+            }
             let (title, href, current) = self.describe(ws, t)?;
             return Ok(Drafted {
                 title,
@@ -2091,15 +2132,22 @@ impl Core {
 
     /// Drafts of a request said in the conversation that touch only L0 configuration — the settings
     /// in [`AUTO_SETTINGS`], field edits of contacts, organizations and teams — apply at once; their
-    /// card says so and offers the undo. Returns the ids applied; the rest stay cards to apply.
+    /// card says so and offers the undo. Returns applied ids plus explicit ownership refusals.
     pub async fn config_auto_apply(
         &self,
         ws: &str,
         who: Option<&str>,
         ds: &[Drafted],
-    ) -> Vec<String> {
+    ) -> ConfigAutoApplyOutcome {
+        #[derive(Debug)]
+        enum Step {
+            Applied,
+            Refused(String),
+            Skipped,
+        }
+
         let m = self.changes_modules();
-        let mut done = vec![];
+        let mut outcome = ConfigAutoApplyOutcome::default();
         for p in ds.iter().filter_map(|d| d.proposal.as_ref()) {
             let (Some(id), Some(kind)) = (p["id"].as_str(), p["target"]["kind"].as_str()) else {
                 continue;
@@ -2115,16 +2163,16 @@ impl Core {
                 me: who.unwrap_or("me").into(),
             };
             let cid = id.to_string();
-            let ok = m
+            let step = m
                 .blocking(move |m| {
                     let Some(cs) = m
                         .store
                         .read(|r| steve_store::base::changesets::ChangeSets(r).get(&cid))?
                     else {
-                        return Ok(false);
+                        return Ok(Step::Skipped);
                     };
                     if cs.ops.is_empty() {
-                        return Ok(false);
+                        return Ok(Step::Skipped);
                     }
                     let auto_settings = cs.ops.iter().all(|op| {
                         op.get("op").and_then(Value::as_str) == Some(OP_SETTINGS_PATCH)
@@ -2138,21 +2186,44 @@ impl Core {
                             .and_then(Value::as_str)
                             .is_some_and(|n| AUTO_MODULE_OPS.contains(&n))
                     });
-                    if !auto_settings && !auto_module {
-                        return Ok(false);
+                    if auto_settings || auto_module {
+                        return match steve_modules::changes::apply(m, &caller, &cid) {
+                            Ok(_) => Ok(Step::Applied),
+                            Err(e) if e.status() == 403 => Ok(Step::Refused(e.to_string())),
+                            Err(e) => Err(e),
+                        };
                     }
-                    steve_modules::changes::apply(m, &caller, &cid).map(|_| true)
+                    let owner_only_setting = cs.ops.iter().any(|op| {
+                        op.get("op").and_then(Value::as_str) == Some(OP_SETTINGS_PATCH)
+                            && op
+                                .get("patch")
+                                .and_then(Value::as_object)
+                                .is_some_and(crate::models::touches_workspace_owner_setting)
+                    });
+                    if owner_only_setting
+                        && !m.store.read(|r| {
+                            crate::models::is_workspace_owner(r, &caller.ws, &caller.me)
+                        })?
+                    {
+                        return Ok(Step::Refused(steve_i18n::t!("core.settings.owner_only")));
+                    }
+                    Ok(Step::Skipped)
                 })
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!("config auto-apply {kind}: {e}");
-                    false
+                    Step::Skipped
                 });
-            if ok {
-                done.push(id.to_string());
+            match step {
+                Step::Applied => outcome.applied.push(id.to_string()),
+                Step::Refused(reason) => outcome.refused.push(ConfigAutoApplyRefusal {
+                    id: id.to_string(),
+                    reason,
+                }),
+                Step::Skipped => {}
             }
         }
-        done
+        outcome
     }
 
     /// Registers core's conversational configuration operations (`core.*`) into `steve-modules`'s
@@ -2179,6 +2250,7 @@ impl Core {
     fn store_core_draft(
         &self,
         ws: &str,
+        actor: &str,
         target: &Target,
         title: String,
         href: String,
@@ -2189,7 +2261,7 @@ impl Core {
         let m = self.changes_modules();
         let caller = steve_modules::Caller {
             ws: ws.into(),
-            me: "me".into(),
+            me: actor.into(),
         };
         let tid = target.id.clone().unwrap_or_default();
         let ops = if changes.is_empty() {
@@ -2248,20 +2320,19 @@ impl Core {
             ws: ws.into(),
             me: actor.into(),
         };
-        let r = steve_modules::changes::apply(m, &caller, id).map_err(|e| msg(e.to_string()))?;
+        let r = steve_modules::changes::apply(m, &caller, id)?;
         self.mark_proposal(ws, id, Some("applied"));
         Ok(r)
     }
 
     /// Throws a stored draft of this workspace away; its conversation card says so.
-    pub fn drop_draft(&self, id: &str, ws: &str) -> Result<Value> {
+    pub fn drop_draft(&self, id: &str, actor: &str, ws: &str) -> Result<Value> {
         let m = self.changes_modules();
         let caller = steve_modules::Caller {
             ws: ws.into(),
-            me: "me".into(),
+            me: actor.into(),
         };
-        let r =
-            steve_modules::changes::drop_draft(m, &caller, id).map_err(|e| msg(e.to_string()))?;
+        let r = steve_modules::changes::drop_draft(m, &caller, id)?;
         self.mark_proposal(ws, id, Some("dropped"));
         Ok(r)
     }
@@ -2313,7 +2384,7 @@ impl Core {
             ws: ws.into(),
             me: actor.into(),
         };
-        let r = steve_modules::changes::undo(m, &caller, id).map_err(|e| msg(e.to_string()))?;
+        let r = steve_modules::changes::undo(m, &caller, id)?;
         self.mark_proposal(ws, id, None);
         Ok(r)
     }
@@ -2399,9 +2470,62 @@ impl ChangeOp for CoreBotCreate {
     }
 }
 
+fn require_main_bot_model_admin(tx: &mut steve_store::W<'_>, actor: &str) -> ApiResult<()> {
+    if crate::models::is_instance_admin(tx, actor).map_err(core_err)? {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "main_bot_model",
+        "reason" => "instance_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::forbidden(steve_i18n::t!(
+        "core.bot.main_model_owner_only"
+    )))
+}
+
+fn require_models_workspace_owner(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    if crate::models::is_workspace_owner(tx, ws, actor).map_err(core_err)? {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "models_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::forbidden(steve_i18n::t!(
+        "core.models.owner_only"
+    )))
+}
+
+fn require_settings_workspace_owner(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    actor: &str,
+) -> ApiResult<()> {
+    if crate::models::is_workspace_owner(tx, ws, actor).map_err(core_err)? {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "workspace_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::forbidden(steve_i18n::t!(
+        "core.settings.owner_only"
+    )))
+}
+
 struct CoreBotPatch(Core);
 impl ChangeOp for CoreBotPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
         let tid = op_id(op)?;
         let patch = patch_map(op)?;
         let db = self.0.store();
@@ -2409,6 +2533,9 @@ impl ChangeOp for CoreBotPatch {
             .bot(tid)
             .map_err(core_err)?
             .ok_or_else(|| ApiError::rule(steve_i18n::t!("core.bot.not_found")))?;
+        if cur_bot.main && crate::models::touches_main_bot_model(patch) {
+            require_main_bot_model_admin(tx, cx.actor)?;
+        }
         let mut b = serde_json::to_value(&cur_bot).map_err(core_err)?;
         if let Value::Object(ref mut obj) = b {
             obj.insert(
@@ -2424,6 +2551,9 @@ impl ChangeOp for CoreBotPatch {
         let mut bp = patch.clone();
         crate::models::reconcile_bot_perm_mode(b.as_object(), &mut bp, &hs)
             .map_err(ApiError::invalid)?;
+        if cur_bot.main && crate::models::touches_main_bot_model(&bp) {
+            require_main_bot_model_admin(tx, cx.actor)?;
+        }
         let mut before = Map::new();
         for k in bp.keys() {
             before.insert(k.clone(), b.get(k).cloned().unwrap_or(Value::Null));
@@ -2450,7 +2580,7 @@ impl ChangeOp for CoreBotPatch {
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
         op: &Value,
         before: &Value,
@@ -2458,9 +2588,17 @@ impl ChangeOp for CoreBotPatch {
         let tid = op_id(op)?;
         let (before_map, after_map) = before_after(before);
         let db = self.0.store();
-        let mut now = db
-            .bot(tid)
-            .map_err(core_err)?
+        let cur_bot = db.bot(tid).map_err(core_err)?;
+        let touches_model = crate::models::touches_main_bot_model(before_map)
+            || crate::models::touches_main_bot_model(after_map)
+            || op
+                .get("patch")
+                .and_then(Value::as_object)
+                .is_some_and(crate::models::touches_main_bot_model);
+        if cur_bot.as_ref().is_some_and(|bot| bot.main) && touches_model {
+            require_main_bot_model_admin(tx, cx.actor)?;
+        }
+        let mut now = cur_bot
             .map(serde_json::to_value)
             .transpose()
             .map_err(core_err)?
@@ -2558,8 +2696,11 @@ impl ChangeOp for CoreProjectPatch {
 
 struct CoreSettingsPatch(Core);
 impl ChangeOp for CoreSettingsPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
         let patch = patch_map(op)?;
+        if crate::models::touches_workspace_owner_setting(&patch) {
+            require_settings_workspace_owner(tx, cx.ws, cx.actor)?;
+        }
         let db = self.0.store();
         let mut cur = setting_defaults();
         cur.extend(db.settings_all(cx.ws).map_err(core_err)?);
@@ -2600,12 +2741,17 @@ impl ChangeOp for CoreSettingsPatch {
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
         _op: &Value,
         before: &Value,
     ) -> ApiResult<()> {
         let (before_map, after_map) = before_after(before);
+        if crate::models::touches_workspace_owner_setting(&before_map)
+            || crate::models::touches_workspace_owner_setting(&after_map)
+        {
+            require_settings_workspace_owner(tx, cx.ws, cx.actor)?;
+        }
         let db = self.0.store();
         let mut now = setting_defaults();
         now.extend(db.settings_all(cx.ws).map_err(core_err)?);
@@ -2744,7 +2890,8 @@ impl ChangeOp for CoreTagsApply {
 
 struct CoreModelsPatch(Core);
 impl ChangeOp for CoreModelsPatch {
-    fn apply(&self, _tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+    fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
+        require_models_workspace_owner(tx, cx.ws, cx.actor)?;
         let patch = patch_map(op)?;
         let before = self.0.models().stored(cx.ws, patch);
         self.0
@@ -2757,11 +2904,12 @@ impl ChangeOp for CoreModelsPatch {
 
     fn undo(
         &self,
-        _tx: &mut steve_store::W<'_>,
+        tx: &mut steve_store::W<'_>,
         cx: &OpCx,
         _op: &Value,
         before: &Value,
     ) -> ApiResult<()> {
+        require_models_workspace_owner(tx, cx.ws, cx.actor)?;
         let (before_map, after_map) = before_after(before);
         let now = self.0.models().stored(cx.ws, after_map);
         let harnesses = self.0.models().harnesses();

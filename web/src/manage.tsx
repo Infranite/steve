@@ -28,11 +28,11 @@ import { MemoryPanel, type Memory } from "@/components/affect/memory-panel"
 import { AutonomyChoice } from "@/components/affect/agent-permissions"
 import { PermissionPolicyPanel } from "@/approval"
 import {
-  st, botName, formatBotName, ownsBot, PRO, ACC, PERM, permModes, runtimeName, defaultHarness, saveBot, makeBot, draftBot, deleteBot, removeBotFromWorkspace, dupBot, addMem, editMem, delMem, setBotWorkspaces, tag, tagLabel, tagDesc, tagUses, TAG_CATS, KIND_CAT, DOMAIN_CATS, isKind, kindTags, makeTag, saveTag, deleteTag, mergeTag, setTags, it,
+  st, botName, formatBotName, isWorkspaceOwner, ownsBot, PRO, ACC, PERM, permModes, runtimeName, defaultHarness, saveBot, makeBot, draftBot, deleteBot, removeBotFromWorkspace, dupBot, addMem, editMem, delMem, setBotWorkspaces, tag, tagLabel, tagDesc, tagUses, TAG_CATS, KIND_CAT, DOMAIN_CATS, isKind, kindTags, makeTag, saveTag, deleteTag, mergeTag, setTags, it,
   setSetting, toast, emit, closedSt, type ExecutionSurface,
 } from "@/store"
 import { api } from "@/api"
-import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Pill, Tile, Chevron, Loading, LIFT, Blank, Strip, EASE } from "@/ui"
+import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Notice, Pill, Tile, Chevron, Loading, LIFT, Blank, Strip, EASE } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { PersonasSection } from "@/channels/persona"
 import { OwnerChip } from "@/people/owner-chip"
@@ -140,15 +140,22 @@ function BotCard({ k, teams, title, sub, meta, action, off, size = 36, as }: { k
   )
 }
 function BotMenu({ k, align = "end" }: { k: string; align?: "end" | "start" }) {
+  useShellStore()
   const t = useT()
   const b = st.bots[k]
+  const canRemove = isWorkspaceOwner() || ownsBot(b?.owner)
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("common:action.more")} className="text-muted-foreground" data-bot-menu={k} />}><MoreHorizontalIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align={align} className="min-w-40">
         <DropdownMenuItem onClick={() => { botTab = "设置"; go("#/bots/" + k) }}><PencilIcon />{t("common:action.edit")}</DropdownMenuItem>
         <DropdownMenuItem onClick={async () => { const nk = await dupBot(k); if (nk) { botTab = "设置"; go("#/bots/" + nk) } }} data-dup-bot><CopyIcon />{t("common:action.copy")}</DropdownMenuItem>
-        {!b?.main && <><DropdownMenuSeparator /><DropdownMenuItem variant="destructive" onClick={() => openSheet("deleteBot", { k })} data-del-bot={k}><TrashIcon />{t("common:action.delete")}</DropdownMenuItem></>}
+        {!b?.main && <>
+          <DropdownMenuSeparator />
+          {canRemove
+            ? <DropdownMenuItem variant="destructive" onClick={() => openSheet("deleteBot", { k })} data-del-bot={k}><TrashIcon />{t("common:action.delete")}</DropdownMenuItem>
+            : <DropdownMenuItem disabled data-del-bot-owner-only={k}><TrashIcon /><span>{t("common:action.delete")} · {t("manage:del.ownerOnlyMenu")}</span></DropdownMenuItem>}
+        </>}
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -159,18 +166,23 @@ export function DeleteBotDialog({ k }: { k: string }) {
   const memories = useBotMemories(k)
   const t = useT()
   const b = st.bots[k]
+  const wsOwner = isWorkspaceOwner()
   const canDeleteGlobally = b ? ownsBot(b.owner) : false
+  const canRemove = wsOwner || canDeleteGlobally
   const multiWorkspace = (b?.workspaces.length ?? 0) > 1
   const [scope, setScope] = useState<"workspace" | "global">(() => (canDeleteGlobally && !multiWorkspace ? "global" : "workspace"))
   const [to, setTo] = useState("steve"), [mem, setMem] = useState<"delete" | "export">("export")
   if (!b) return null
   const effectiveScope: "workspace" | "global" = canDeleteGlobally ? scope : "workspace"
+  const canDeleteMemories = effectiveScope === "global" ? canDeleteGlobally : wsOwner
+  const effectiveMem: "delete" | "export" = canDeleteMemories ? mem : "export"
   const mine = getItems().filter((i) => i.b === k && !closedSt(i.st))
   const confirm = () => {
+    if (!canRemove) return
     closeSheet()
     go("#/bots")
-    if (effectiveScope === "global") void deleteBot(k, to, mem)
-    else void removeBotFromWorkspace(k, to, mem)
+    if (effectiveScope === "global") void deleteBot(k, to, effectiveMem)
+    else void removeBotFromWorkspace(k, to, effectiveMem)
   }
   return (
     <AlertDialog open onOpenChange={(o) => !o && closeSheet()}>
@@ -178,16 +190,20 @@ export function DeleteBotDialog({ k }: { k: string }) {
         <AlertDialogHeader><AlertDialogTitle>{effectiveScope === "global" ? t("manage:del.title", { name: b.n }) : t("manage:del.removeTitle", { name: b.n })}</AlertDialogTitle>
           <AlertDialogDescription>{effectiveScope === "global" ? t("manage:del.desc", { count: mine.length }) : t("manage:del.removeDesc", { count: mine.length })}</AlertDialogDescription></AlertDialogHeader>
         <FieldGroup className="gap-4">
+          {!canRemove && <Notice tone="neutral" data-del-bot-owner-only={k}>{t("manage:del.ownerOnlyMenu")}</Notice>}
           {canDeleteGlobally && (
             <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.scope")}</FieldLabel>
               <Segmented size="sm" value={effectiveScope} onChange={setScope} options={[["workspace", t("manage:del.scopeWorkspace")], ["global", t("manage:del.scopeGlobal")]] as const} /></Field>
           )}
           <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.handTo")}</FieldLabel>
             <SetSelect testId="del-to" label={t("manage:del.handTo")} value={to} onChange={setTo} options={Object.keys(st.bots).filter((x) => x !== k && st.bots[x].on).map((x) => ({ v: x, l: botName(x) }))} /></Field>
-          <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.itsMemories", { count: memories?.length ?? 0 })}</FieldLabel><Segmented size="sm" value={mem} onChange={setMem} options={[["export", t("manage:del.export")], ["delete", t("common:action.delete")]] as const} /></Field>
+          <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("manage:del.itsMemories", { count: memories?.length ?? 0 })}</FieldLabel>
+            {canDeleteMemories
+              ? <Segmented size="sm" value={effectiveMem} onChange={setMem} options={[["export", t("manage:del.export")], ["delete", t("common:action.delete")]] as const} />
+              : <span className="type-footnote text-muted-foreground" data-del-memory-owner-only>{t("manage:del.memoryExportOnly")}</span>}</Field>
         </FieldGroup>
         <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" data-del-bot-confirm onClick={confirm}>{effectiveScope === "global" ? t("common:action.delete") : t("manage:del.removeAction")}</AlertDialogAction></AlertDialogFooter>
+          <AlertDialogAction variant="destructive" disabled={!canRemove} data-del-bot-confirm onClick={confirm}>{effectiveScope === "global" ? t("common:action.delete") : t("manage:del.removeAction")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   )
@@ -293,7 +309,7 @@ export let botTab: "概览" | "设置" | "对外身份" | "能力" | "系统提�
 /** open a bot's 设置 tab */
 export function editBot(k: string) { botTab = "设置"; lastBot = k; go("#/bots/" + k) }
 const BOT_TABS = [["概览", "tabOverview"], ["设置", "tabSettings"], ["能力", "tabCaps"], ["系统提示词", "tabPrompt"], ["记忆", "tabMemory"], ["对外身份", "tabPersona"], ["定时与流程", "tabSchedule"]] as const
-function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]; onChange: (next: ExecutionSurface[]) => void }) {
+function FallbackSurfacesEditor({ value, onChange, disabled }: { value: ExecutionSurface[]; onChange: (next: ExecutionSurface[]) => void; disabled?: boolean }) {
   const t = useT()
   const runtimes = useRuntimes()
   const updateAt = (idx: number, patch: Partial<ExecutionSurface>) =>
@@ -306,7 +322,7 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
     onChange(next)
   }
   const add = () => {
-    if (value.length >= 8) return
+    if (disabled || value.length >= 8) return
     const pick = runtimes.find((r) => r.ok)?.id ?? runtimes[0]?.id ?? defaultHarness()
     if (!pick) return
     onChange([...value, { harness: pick, model: null, reasoning_effort: "default" }])
@@ -321,21 +337,23 @@ function FallbackSurfacesEditor({ value, onChange }: { value: ExecutionSurface[]
             <div key={idx} className="flex flex-col gap-2 rounded-lg border border-border/70 p-3" data-bot-fallback-row={idx}>
               <div className="flex items-center justify-between gap-2">
                 <span className="type-footnote font-medium text-muted-foreground">#{idx + 1}</span>
-                <div className="flex items-center gap-1">
-                  <Button type="button" size="icon-xs" variant="ghost" disabled={idx === 0} aria-label={t("manage:form.fallbackSurfaceMoveUp")} onClick={() => move(idx, -1)}><ArrowUpIcon className="size-3.5" /></Button>
-                  <Button type="button" size="icon-xs" variant="ghost" disabled={idx === value.length - 1} aria-label={t("manage:form.fallbackSurfaceMoveDown")} onClick={() => move(idx, 1)}><ArrowDownIcon className="size-3.5" /></Button>
-                  <Button type="button" size="icon-xs" variant="ghost" aria-label={t("manage:form.fallbackSurfaceRemove")} onClick={() => onChange(value.filter((_, n) => n !== idx))} data-bot-fallback-remove={idx}><TrashIcon className="size-3.5" /></Button>
-                </div>
+                {!disabled && (
+                  <div className="flex items-center gap-1">
+                    <Button type="button" size="icon-xs" variant="ghost" disabled={idx === 0} aria-label={t("manage:form.fallbackSurfaceMoveUp")} onClick={() => move(idx, -1)}><ArrowUpIcon className="size-3.5" /></Button>
+                    <Button type="button" size="icon-xs" variant="ghost" disabled={idx === value.length - 1} aria-label={t("manage:form.fallbackSurfaceMoveDown")} onClick={() => move(idx, 1)}><ArrowDownIcon className="size-3.5" /></Button>
+                    <Button type="button" size="icon-xs" variant="ghost" aria-label={t("manage:form.fallbackSurfaceRemove")} onClick={() => onChange(value.filter((_, n) => n !== idx))} data-bot-fallback-remove={idx}><TrashIcon className="size-3.5" /></Button>
+                  </div>
+                )}
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
-                <RuntimeSelect testId={`bot-fallback-harness-${idx}`} value={s.harness} onChange={(h) => updateAt(idx, { harness: h, model: null })} />
-                <ModelPicker field testId={`bot-fallback-model-${idx}`} harness={s.harness} value={s.model ?? ""} allowDefault onChange={(m) => updateAt(idx, { model: m || null })} />
-                <EffortPicker wide testId={`bot-fallback-effort-${idx}`} label={t("manage:form.effort")} harness={s.harness} model={s.model} value={eff} onChange={(v) => updateAt(idx, { reasoning_effort: v })} />
+                <RuntimeSelect disabled={disabled} testId={`bot-fallback-harness-${idx}`} value={s.harness} onChange={(h) => updateAt(idx, { harness: h, model: null })} />
+                <ModelPicker disabled={disabled} field testId={`bot-fallback-model-${idx}`} harness={s.harness} value={s.model ?? ""} allowDefault onChange={(m) => updateAt(idx, { model: m || null })} />
+                <EffortPicker disabled={disabled} wide testId={`bot-fallback-effort-${idx}`} label={t("manage:form.effort")} harness={s.harness} model={s.model} value={eff} onChange={(v) => updateAt(idx, { reasoning_effort: v })} />
               </div>
             </div>
           )
         })}
-        {value.length < 8 && (
+        {!disabled && value.length < 8 && (
           <div><Button type="button" size="sm" variant="outline" onClick={add} data-bot-fallback-add><PlusIcon className="size-3.5" />{t("manage:form.fallbackSurfacesAdd")}</Button></div>
         )}
       </div>
@@ -362,8 +380,23 @@ export function BotView({ k }: { k: string }) {
   const set = (p: any) => setForm({ ...fm, reasoningEffort: effort, ...p })
   const tabs = BOT_TABS.map(([v, l]) => [v, t(`manage:detail.${l}`)] as const)
   const displayName = formatBotName(b.n, b.main)
+  const modelReadOnly = !!b.main && !st.owner
   const saveAll = async () => {
-    await saveBot(k, { n: fm.n.trim() || b.n, role: fm.role, specialties, pers: fm.pers, pro: PRO.indexOf(fm.pro), rule: fm.rule, acc: fm.acc, harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: fm.fallbackSurfaces ?? [], color: fm.color, round: fm.round, accessory: fm.accessory ?? null, project: fm.project === "none" ? null : fm.project, permMode: fm.permMode })
+    await saveBot(k, {
+      n: fm.n.trim() || b.n,
+      role: fm.role,
+      specialties,
+      pers: fm.pers,
+      pro: PRO.indexOf(fm.pro),
+      rule: fm.rule,
+      acc: fm.acc,
+      ...(modelReadOnly ? {} : { harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: fm.fallbackSurfaces ?? [] }),
+      color: fm.color,
+      round: fm.round,
+      accessory: fm.accessory ?? null,
+      project: fm.project === "none" ? null : fm.project,
+      permMode: fm.permMode,
+    })
     if (!b.main && JSON.stringify([...fm.ws].sort()) !== JSON.stringify([...b.workspaces].sort())) setBotWorkspaces(k, fm.ws)
     setForm(null); botTab = "概览"; r()
   }
@@ -423,13 +456,14 @@ export function BotView({ k }: { k: string }) {
           {settingsTab === "model" && (
             <>
               <Section label={t("manage:form.run")}><Card className="flex flex-col gap-5 p-5">
+                {modelReadOnly && <p className="type-footnote text-muted-foreground" data-main-model-owner-only>{t("manage:form.mainModelOwnerOnly")}</p>}
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <F label="Harness"><RuntimeSelect testId="bot-harness" value={fm.harness} onChange={(v) => set({ harness: v, model: "" })} /><RuntimeSetupLink /></F>
-                  <F label={t("manage:form.model")}><ModelPicker field harness={fm.harness} value={fm.model ?? ""} allowDefault testId="bot-model" onChange={(m) => set({ model: m })} /></F>
-                  <F label={t("manage:form.effort")} hint={b.main ? t("manage:form.effortHintMain") : t("manage:form.effortHint")}><EffortPicker wide testId="bot-effort" label={t("manage:form.effort")} harness={fm.harness} model={fm.model} value={effort} onChange={(v) => set({ reasoningEffort: v })} /></F>
+                  <F label="Harness"><RuntimeSelect disabled={modelReadOnly} testId="bot-harness" value={fm.harness} onChange={(v) => set({ harness: v, model: "" })} />{!modelReadOnly && <RuntimeSetupLink />}</F>
+                  <F label={t("manage:form.model")}><ModelPicker disabled={modelReadOnly} field harness={fm.harness} value={fm.model ?? ""} allowDefault testId="bot-model" onChange={(m) => set({ model: m })} /></F>
+                  <F label={t("manage:form.effort")} hint={b.main ? t("manage:form.effortHintMain") : t("manage:form.effortHint")}><EffortPicker disabled={modelReadOnly} wide testId="bot-effort" label={t("manage:form.effort")} harness={fm.harness} model={fm.model} value={effort} onChange={(v) => set({ reasoningEffort: v })} /></F>
                 </div>
                 <RuntimeAvailability harness={fm.harness} />
-                <FallbackSurfacesEditor value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} />
+                <FallbackSurfacesEditor disabled={modelReadOnly} value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} />
                 {b.main && <SteveJudges harness={fm.harness} model={fm.model ?? ""} />}
               </Card></Section>
               {!b.main && <ExecutionNodes key={`${st.workspace?.id}:${k}`} bot={k} />}
@@ -567,6 +601,7 @@ function BotSchedules({ k }: { k: string }) {
   </Section>
 }
 function Pane({ id }: { id: string }) {
+  useShellStore()
   const t = useT()
   const c = st.settings
   if (id === "tags") return <TagsPane />
@@ -581,10 +616,17 @@ function Pane({ id }: { id: string }) {
       v,
       v === "0" ? t("manage:general.awayNever") : t("common:dur.hours", { count: Number(v) }),
     ])
+    const wsOwner = isWorkspaceOwner()
+    const awayVal = c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH
+    const awayLabel = awayOpts.find(([k]) => k === awayVal)?.[1] ?? awayVal
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:general.assistant")}><Panel><Row icon={<ActorAvatar actorId="steve" size={36} />} title={st.bots.steve?.n} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row></Panel></Section>
       <Panel>
-        <Row title={t("manage:general.away")} sub={t("manage:general.awaySub")}><Sel label={t("manage:general.away")} testId="away" v={c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH} o={awayOpts} on={(v) => setSetting({ awayH: v })} /></Row>
+        <Row title={t("manage:general.away")} sub={t("manage:general.awaySub")}>
+          {wsOwner
+            ? <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
+            : <span className="type-callout text-muted-foreground" data-away-owner-only>{awayLabel} · {t("manage:settings.ownerOnlyEditable")}</span>}
+        </Row>
       </Panel>
       <Panel>
         <Row title={t("manage:general.onboard")} sub={t("manage:general.onboardSub")}><Button size="sm" variant="outline" onClick={() => { localStorage.removeItem("steve-onboarded"); st.onboard = 0; emit(); go("#/") }} data-restart-onboard>{t("manage:general.restart")}</Button></Row>
@@ -615,7 +657,7 @@ function Pane({ id }: { id: string }) {
     return <div className="flex flex-col gap-8">
       {/* the pane's title already says 事项: the first group goes without a label; the number prefix lives in 工作空间 */}
       <Panel>
-        <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.noExecutor")} sub={t("manage:items.noExecutorSub")}><SetSelect testId="settings-no-executor" label={t("manage:items.noExecutor")} value={c.noExecutor === "steve" ? "steve" : WORKSPACE_SETTING_DEFAULTS.noExecutor} disabled={!st.owner} options={noExecOpts} onChange={(v) => setSetting({ noExecutor: v })} /></Row>
+        <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.noExecutor")} sub={t("manage:items.noExecutorSub")}><SetSelect testId="settings-no-executor" label={t("manage:items.noExecutor")} value={c.noExecutor === "steve" ? "steve" : WORKSPACE_SETTING_DEFAULTS.noExecutor} disabled={!isWorkspaceOwner()} options={noExecOpts} onChange={(v) => setSetting({ noExecutor: v })} /></Row>
         <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.accDefault")} sub={t("manage:items.accDefaultSub")}><Segmented size="sm" value={c.accDefault === "manual" ? "manual" : WORKSPACE_SETTING_DEFAULTS.accDefault} onChange={(v) => setSetting({ accDefault: v })} options={accOpts} /></Row>
         <Row title={t("manage:items.depsAfter")} sub={t("manage:items.depsAfterSub")}><Sel label={t("manage:items.depsAfter")} testId="deps-after" v={c.depsAfter ?? WORKSPACE_SETTING_DEFAULTS.depsAfter} o={depsOpts} on={(v) => setSetting({ depsAfter: v })} /></Row>
         <Row title={t("manage:items.archDays")} sub={t("manage:items.archDaysSub")}><Sel label={t("manage:items.archDays")} testId="arch-days" v={c.archDays ?? WORKSPACE_SETTING_DEFAULTS.archDays} o={archOpts} on={(v) => setSetting({ archDays: v })} /></Row>
@@ -629,11 +671,16 @@ function Pane({ id }: { id: string }) {
   if (id === "notify") return st.workspace ? <NotificationSettingsPane key={`${currentHub()}:${st.workspace.id}`} workspace={st.workspace.id} /> : null
   if (id === "look") {
     const [motionOn, motionOff] = WORKSPACE_SETTING_VALUES.reduceMotion
+    const wsOwner = isWorkspaceOwner()
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:look.ui")}><Panel>
         <Row title={t("manage:look.theme")}><ThemeSwitch labels /></Row>
         <LanguageRow />
-        <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}><SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} /></Row>
+        <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}>
+          {wsOwner
+            ? <SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} />
+            : <span className="type-callout text-muted-foreground" data-reduce-motion-owner-only>{c.reduceMotion === motionOn ? t("manage:look.reduceMotionOn") : t("manage:look.reduceMotionOff")} · {t("manage:settings.ownerOnlyEditable")}</span>}
+        </Row>
       </Panel></Section>
       <AppearanceSection />
       {/* the Bots' avatars are set on each Bot: one row that shows them and leads there, not a gallery */}
@@ -644,6 +691,7 @@ function Pane({ id }: { id: string }) {
   if (id === "data") {
     const [keep90d, keep1y, keepForever] = WORKSPACE_SETTING_VALUES.keepSess
     const keepSess = c.keepSess || WORKSPACE_SETTING_DEFAULTS.keepSess
+    const wsOwner = isWorkspaceOwner()
     return <div className="flex flex-col gap-8">
       <HubData />
       <WorkspaceDisk />
@@ -652,8 +700,10 @@ function Pane({ id }: { id: string }) {
         {/* read-only: whole logs are kept for good; a shorter keepSess (set by a confirmed config draft) compacts archived sessions */}
         <Row title={t("manage:data.sessions")} sub={keepSess !== keepForever ? t("manage:data.sessionsCompact", { period: keepSess === keep1y ? t("manage:data.keepYear") : t("common:dur.days", { count: 90 }) }) : t("manage:data.sessionsForever")} data-keep-sess={keepSess}>
           <span className="type-callout text-muted-foreground">{keepSess === keep1y ? t("manage:data.keepYear") : keepSess === keep90d ? t("common:dur.days", { count: 90 }) : t("manage:data.keepForever")}</span></Row></Panel></Section>
-      <Section label={t("manage:data.danger")} data-danger-zone><Panel className="shadow-[var(--lift),0_0_0_1px_color-mix(in_srgb,var(--destructive)_18%,transparent)]">
-        <DangerRow testId="clear-mem" title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")} label={t("manage:data.clear")} what={t("manage:data.clearWhat")} onOk={() => void api.clearMemories().then(() => toast(t("manage:data.cleared")))} /></Panel></Section>
+      <Section label={t("manage:data.danger")} data-danger-zone><Panel className={wsOwner ? "shadow-[var(--lift),0_0_0_1px_color-mix(in_srgb,var(--destructive)_18%,transparent)]" : undefined}>
+        {wsOwner
+          ? <DangerRow testId="clear-mem" title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")} label={t("manage:data.clear")} what={t("manage:data.clearWhat")} onOk={() => void api.clearMemories().then(() => toast(t("manage:data.cleared")))} />
+          : <div data-danger="clear-mem"><Row title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")}><span className="type-footnote text-muted-foreground" data-clear-mem-owner-only>{t("manage:data.clearMemOwnerOnly")}</span></Row></div>}</Panel></Section>
     </div>
   }
   if (id === "about") return <AboutVersions />

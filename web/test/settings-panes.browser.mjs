@@ -11,7 +11,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
 const errors = []
-const open = async (pane, { width = 1440, theme = "light" } = {}) => {
+const open = async (pane, { width = 1440, theme = "light", role = "owner", owner = "0" } = {}) => {
   const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 }, reducedMotion: "reduce", colorScheme: theme })
   page.on("pageerror", (e) => errors.push(e.message))
   const calls = []
@@ -21,11 +21,18 @@ const open = async (pane, { width = 1440, theme = "light" } = {}) => {
     calls.push({ method: r.method(), path: u.pathname, body: r.postData() ? JSON.parse(r.postData()) : null })
     // a save's refresh never lands by itself here: the test lands it with __land when it wants to
     if (u.pathname === "/api/shell") return
+    if (u.pathname === "/api/vault/status" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ initialized: true, keychain: "locked", kek_version: 1, rotating: false }) })
+    if (u.pathname === "/api/vault/passkeys" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
     if (u.pathname === "/api/permission-policy" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
     if (["PATCH", "DELETE", "POST"].includes(r.method())) return route.fulfill({ contentType: "application/json", body: "{}" })
     return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
   })
-  await page.goto(base + `/test/fixtures/settings-panes.html${theme === "dark" ? "?theme=dark" : ""}#/settings/${pane}`)
+  const query = new URLSearchParams()
+  if (theme === "dark") query.set("theme", "dark")
+  if (role !== "owner") query.set("role", role)
+  if (owner !== "0") query.set("owner", owner)
+  const qs = query.toString()
+  await page.goto(base + `/test/fixtures/settings-panes.html${qs ? `?${qs}` : ""}#/settings/${pane}`)
   await page.locator(`[data-settings-pane="${pane}"]`).waitFor()
   return { page, calls }
 }
@@ -87,6 +94,27 @@ try {
     await page.close()
   }
 
+  /* 数据 · 危险操作 for non-owner member: read-only owner-only note, no clear action button */
+  {
+    const { page, calls } = await open("data", { width: 1440, role: "member" })
+    const note = page.locator('[data-danger="clear-mem"] [data-clear-mem-owner-only]')
+    await note.waitFor()
+    assert.match(await note.innerText(), /只有工作空间所有者可以清除/)
+    assert.equal(await page.locator('[data-danger="clear-mem"] [data-danger-open-btn]').count(), 0)
+    assert.equal(calls.filter((c) => c.method === "DELETE").length, 0)
+    await page.close()
+  }
+
+  /* S4: VaultSettingsPane uses <Row role="listitem"> for non-owner recovery notice. */
+  {
+    const { page } = await open("vault", { width: 1440, role: "member" })
+    const row = page.locator("[data-vault-recover-owner-only]")
+    await row.waitFor()
+    assert.equal(await row.getAttribute("role"), "listitem")
+    if (shots) await page.screenshot({ path: `${shots}/settings-vault-member-1440.png`, fullPage: true, animations: "disabled" })
+    await page.close()
+  }
+
   /* 通用 on a phone: retired workspace lang/home controls are gone; remaining select spans full row width */
   {
     const { page } = await open("general", { width: 390 })
@@ -103,13 +131,35 @@ try {
     await page.close()
   }
 
-  /* 事项与通知: no legacy handoff threshold row, and no untranslated English Choose… placeholder in zh-CN */
+  /* A5: Non-ws-owner member sees `awayH` current value + "工作空间主人可改" with no clickable control. */
   {
-    const { page } = await open("items")
+    const { page, calls } = await open("general", { width: 1440, role: "member" })
+    const awayNote = page.locator("[data-away-owner-only]")
+    await awayNote.waitFor()
+    const awayText = await awayNote.innerText()
+    assert.match(awayText, /4 小时/)
+    assert.match(awayText, /工作空间主人可改/)
+    assert.equal(await page.locator('[data-select="away"]').count(), 0)
+    assert.equal(await page.locator('[data-select="home"]').count(), 0)
+    assert.equal(calls.filter((c) => c.method === "PATCH" && c.path === "/api/settings").length, 0)
+    if (shots) await page.screenshot({ path: `${shots}/settings-general-member-1440.png`, fullPage: true, animations: "disabled" })
+    await page.close()
+  }
+
+  /* 事项与通知: no legacy handoff threshold row, no untranslated English Choose… placeholder in zh-CN, and noExecutor follows workspace owner rather than st.owner while non-owner setting depsAfter stays editable */
+  {
+    const { page } = await open("items", { width: 1440, role: "member", owner: "1" })
     assert.equal(await page.locator('[data-select="handoff"]').count(), 0, "legacy handoff threshold select is removed")
+    assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true, "instance admin who is workspace member cannot change noExecutor")
+    assert.equal(await page.locator('[data-select="deps-after"]').isDisabled(), false, "non-owner member can still edit non-owner setting depsAfter")
     const text = await page.locator('[data-settings-pane="items"]').innerText()
     assert.ok(!text.includes("交接阈值"), "no legacy 交接阈值 row in settings")
     assert.ok(!/Choose\s*(\.\.\.|…)/i.test(text), `no English Choose placeholder in zh-CN: ${text}`)
+    await page.close()
+  }
+  {
+    const { page } = await open("items", { width: 1440, role: "owner", owner: "0" })
+    assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), false, "workspace owner who is not instance admin can change noExecutor")
     await page.close()
   }
   assert.deepEqual(errors, [])
