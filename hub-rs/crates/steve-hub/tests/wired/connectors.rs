@@ -1869,6 +1869,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -1914,6 +1915,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -1956,6 +1958,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: Some(0),
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -2001,6 +2004,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -2043,6 +2047,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
                     registration::create(
@@ -2087,6 +2092,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
                     let _ = SpaceKind::Direct;
@@ -2657,6 +2663,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                     bot_member_count: Some(0),
                     verified_conn: Some(&conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
 
@@ -2699,6 +2706,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                     bot_member_count: Some(0),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             let _ = SpaceKind::Group;
@@ -3041,6 +3049,7 @@ async fn must_1_is_space_only_enforces_user_id_mismatch_and_missing_origin_with_
                             bot_member_count: Some(0),
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
                     Ok(sp)
@@ -3290,6 +3299,7 @@ async fn must_3_external_tool_audit_persist_failure_refuses_returning_unaudited_
                     bot_member_count: Some(0),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             Ok(sp)

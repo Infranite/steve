@@ -33,7 +33,10 @@ const integrations = { areas: [{ id: "channel", label: "聊天" }], providers, c
 const run = async ({ width, scheme }) => {
   const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 }, colorScheme: scheme, reducedMotion: "reduce" })
   page.setDefaultTimeout(10000)
-  const errors = [], writes = []; page.on("pageerror", (e) => errors.push(e.message))
+  const errors = [], writes = [], counts = { personas: 0, spaceDetail: 0, integrations: 0, channels: 0 }; page.on("pageerror", (e) => errors.push(e.message))
+  const emitEvents = (list) => page.evaluate((evs) => {
+    for (const detail of evs) window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail }))
+  }, list)
   await page.route("**/*", async (route) => {
     const u = new URL(route.request().url()); if (u.origin !== base) return route.abort(); if (!u.pathname.startsWith("/api/")) return route.continue()
     const method = route.request().method(), p = u.pathname.slice(4)
@@ -42,14 +45,14 @@ const run = async ({ width, scheme }) => {
     if (p === "/connections") data = connections
     else if (p.startsWith("/accounts/")) data = accounts[p.split("/")[2]]
     else if (p === "/spaces") data = spaces
-    else if (p === "/spaces/sp_ops") data = { ...spaces[0], recent }
-    else if (p === "/personas") data = [persona]
-    else if (p === "/connections/integrations") data = integrations
-    else if (p === "/channels") data = { accounts: [
+    else if (p === "/spaces/sp_ops") { counts.spaceDetail++; data = { ...spaces[0], recent } }
+    else if (p === "/personas") { counts.personas++; data = [persona] }
+    else if (p === "/connections/integrations") { counts.integrations++; data = integrations }
+    else if (p === "/channels") { counts.channels++; data = { accounts: [
       { connection_id: "conn_bot", mode: "bot", permissions: null, persona: { id: "per_1", name: "小运" }, rules: [{ when: { kind: "mention_or_dm" }, act: "reply" }], trigger: null, receive: null, send_delay_s: null, send_delay_default_s: 3 },
       { connection_id: "conn_me", mode: "self", permissions: null, persona: null, rules: [{ when: { kind: "dm" }, act: "draft" }], trigger: { on: false, words: ["/bot"], where: ["*"], who: ["me"], reply: "thread", mark: true }, receive: null, send_delay_s: null, send_delay_default_s: 3 },
       { connection_id: "conn_ext", mode: "self", permissions: null, persona: null, rules: [{ when: { kind: "mention" }, act: "draft" }], trigger: null, receive: null, send_delay_s: null, send_delay_default_s: 3 },
-    ] }
+    ] } }
     else if (p === "/channels/conn_bot") data = { connection_id: "conn_bot", mode: "bot", permissions: null, persona: { id: "per_1", name: "小运" }, rules: [{ when: { kind: "mention_or_dm" }, act: "reply" }], trigger: null, receive: null, send_delay_s: null, send_delay_default_s: 3 }
     else if (p === "/channels/conn_me") data = { connection_id: "conn_me", mode: "self", permissions: null, persona: null, rules: [{ when: { kind: "dm" }, act: "draft" }], trigger: { on: false, words: ["/bot"], where: ["*"], who: ["me"], reply: "thread", mark: true }, receive: null, send_delay_s: null, send_delay_default_s: 3 }
     else if (p === "/channels/conn_ext") data = { connection_id: "conn_ext", mode: "self", permissions: null, persona: null, rules: [{ when: { kind: "mention" }, act: "draft" }], trigger: null, receive: null, send_delay_s: null, send_delay_default_s: 3 }
@@ -62,7 +65,18 @@ const run = async ({ width, scheme }) => {
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}-${width}-${scheme}.png`, fullPage: true }) }
   try {
     // 群聊与私聊: what needs you in one notice; each row says what Steve does there; blocked groups wait behind their filter
+    counts.personas = 0; counts.channels = 0
     await page.goto(base + "/test/fixtures/comm-pages.html?view=list" + q); await page.locator("[data-channels-attention]").waitFor()
+    await page.waitForTimeout(100)
+    assert.equal(counts.personas, 1, "ChannelsView must fetch /personas only once on initial load (shared with PersonasSection)")
+    counts.personas = 0; counts.channels = 0; counts.integrations = 0
+    await emitEvents([{ type: "account", id: "acc_sync" }])
+    await page.waitForTimeout(350)
+    assert.equal(counts.channels, 0, "ChannelsView must ignore data-plane account event")
+    assert.equal(counts.personas, 0, "ChannelsView must not refetch /personas on data-plane account event")
+    await emitEvents([{ type: "account_config", id: "acc_bot" }])
+    await page.waitForTimeout(350)
+    assert.equal(counts.channels, 1, "ChannelsView must refresh once on account_config event")
     assert.equal(await page.locator('[data-attention-account="conn_ext"]').count(), 1)
     assert.match(await page.locator("[data-attention-new]").innerText(), /周会/)
     assert.equal(await page.locator('[data-space-row="告警推送"]').count(), 0)
@@ -70,7 +84,23 @@ const run = async ({ width, scheme }) => {
     assert.equal(await page.locator('[data-space-item="sp_ext"] [data-space-doing]').innerText(), "@你时替你起草，其余只记录 · 夜班桥")
     await fits(); await shot("chats")
     // a group: the reply waiting for you, the latest five messages, the settings you rarely change folded
+    counts.spaceDetail = 0; counts.personas = 0
     await page.goto(base + "/test/fixtures/comm-pages.html?view=space" + q); await page.locator("[data-space-waiting]").waitFor()
+    await page.waitForTimeout(100)
+    assert.equal(counts.spaceDetail, 1)
+    assert.equal(counts.personas, 1, "SpaceView must reuse shared /personas cache across initial load")
+    counts.spaceDetail = 0; counts.personas = 0
+    await emitEvents([
+      { type: "space", id: "sp_other", kind: "data" },
+      { type: "chan_message", id: "cm_other", space_id: "sp_other" },
+    ])
+    await page.waitForTimeout(350)
+    assert.equal(counts.spaceDetail, 0, "SpaceView must ignore space/chan_message events for other spaces")
+    assert.equal(counts.personas, 0, "unrelated space event must not refetch /personas from SpaceView")
+    await emitEvents([{ type: "space", id: "sp_ops", kind: "data" }])
+    await page.waitForTimeout(350)
+    assert.equal(counts.spaceDetail, 1, "SpaceView must still refresh on data-plane space events for its own space")
+    assert.equal(counts.personas, 0, "SpaceView data-plane refresh must reuse cached /personas without refetching")
     assert.match(await page.locator("[data-space-waiting]").innerText(), /1 条回复等你批准/)
     assert.equal(await page.locator("[data-recent] [data-msg]").count(), 5)
     await page.locator("[data-all-msgs]").click()
@@ -90,7 +120,26 @@ const run = async ({ width, scheme }) => {
     assert.equal(await page.locator("[data-trigger-scope]").count(), 0)
     await fits(); await shot("account")
     // the bot's account: its spaces grouped, the new one first with one action for all new ones, the blocked one folded
+    counts.integrations = 0; counts.personas = 0
     await page.goto(base + "/test/fixtures/comm-pages.html?view=account&id=conn_bot" + q); await page.locator("[data-grouped-spaces]").waitFor()
+    await page.waitForTimeout(100)
+    assert.equal(counts.integrations, 1, "AccountView must fetch /connections/integrations only once (passing ig into channelsApi.account)")
+    counts.integrations = 0; counts.personas = 0
+    await emitEvents([
+      { type: "account", id: "acc_sync" },
+      { type: "space", id: "sp_ops", kind: "data" },
+    ])
+    await page.waitForTimeout(350)
+    assert.equal(counts.integrations, 0, "AccountView must ignore data-plane account and space(data) events")
+    assert.equal(counts.personas, 0, "AccountView must not refetch /personas on data-plane space(data) events")
+    await emitEvents([{ type: "space", id: "sp_ops", kind: "config" }])
+    await page.waitForTimeout(350)
+    assert.equal(counts.integrations, 1, "AccountView must refresh once on config-plane space(config) event")
+    assert.equal(counts.personas, 1, "AccountView must refetch invalidated /personas on space(config) event")
+    counts.integrations = 0; counts.personas = 0
+    await emitEvents([{ type: "account_config", id: "acc_bot" }])
+    await page.waitForTimeout(350)
+    assert.equal(counts.integrations, 1, "AccountView must refresh once on account_config event")
     assert.equal(await page.locator('[data-spaces-group="new"] [data-space-row="周会"]').count(), 1)
     assert.equal(await page.locator("[data-spaces-batch] [data-batch]").count(), 3)
     assert.equal(await page.locator('[data-spaces-group="recent"] [data-space-row="值班群"]').count(), 1)

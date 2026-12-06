@@ -4553,7 +4553,10 @@ pub(crate) fn out_state(
         status = "blocked".into();
     }
     let open = decision
-        .filter(|d| d.status == steve_types::DecisionStatus::Open)
+        .filter(|d| {
+            d.status == steve_types::DecisionStatus::Open
+                && d.kind == steve_store::base::DecisionKind::Approve.code()
+        })
         .map(|d| d.id);
     Ok(Some(match (status.as_str(), open) {
         ("draft", Some(d)) => (status, Some(d)),
@@ -4859,6 +4862,7 @@ mod tests {
                         bot_member_count: Some(1),
                         verified_conn: Some(&bot_con),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 let empty = json!([]);

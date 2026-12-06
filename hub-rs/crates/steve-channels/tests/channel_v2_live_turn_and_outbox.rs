@@ -129,6 +129,7 @@ fn seed_store_with_space(
                     bot_member_count: Some(1),
                     verified_conn: Some(&conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             let empty = serde_json::json!([]);

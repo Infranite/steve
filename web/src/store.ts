@@ -10,7 +10,7 @@ import { isCancelledError, useQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react"
 import { toast as notify, type ToastOptions } from "./components/ui/toaster"
 import { promptNeedle, withDecisionNotes } from "./decision-notes"
-import { OPTION_IDS, optionKey } from "./decision-options"
+import { OPTION_IDS, canUndoDecisionAnswer, optionKey } from "./decision-options"
 import { blockSlots, type FeedRow } from "./feed-order"
 import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type OfferActionReq, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type DecisionAnswer } from "./api"
 import { cue } from "./bus"
@@ -932,7 +932,7 @@ export async function loadItem(id: string, force = false) {
 }
 /* The module SSE types (steve-modules `sse::MODULE_TYPES`, plus `kb`): ids only, scoped to the workspace; the module
  * pages refetch what they show. */
-export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "mail", "calendar", "kb", "approval_policy", "stats"] as const
+export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "vault_config", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "gh_config", "mail", "mail_config", "calendar", "kb", "approval_policy", "delegated_approval_policy", "stats"] as const
 export type ModuleEvent = Extract<HubEvent, { type: (typeof MODULE_EVENTS)[number] }> | { type: "resync"; id: string }
 const moduleTypes = new Set<string>(MODULE_EVENTS)
 /** every stream event, for pages that keep their own data (contacts, knowledge, accounts, vault, signals, flows, GitHub …) */
@@ -1609,8 +1609,20 @@ export async function discardOut(decision: string) {
 export async function dismiss(id: string, decision?: string) {
   const { w } = cardOf(id, decision); if (!w) return
   const view = decisionView(w.decision); if (!view) return
-  const d = await decisionCall(dismissed(w.decision, view.revision))
-  if (d) toast(t(w.subject === "tool_call" ? "core:toast.dismissedTool" : w.subject === "chan_message" && w.type === "approve" ? "core:toast.dismissedReply" : "core:toast.dismissed"), w.subject === "tool_call" ? undefined : { action: { label: t("core:toast.undo"), onClick: () => void decisionCall(undone(w.decision, d.revision), id ? t("core:toast.backToPending", { id }) : t("core:toast.backToPendingIt")) } })
+  const key = "decision:" + w.decision
+  if (st.pendingActions.has(key)) return
+  st.pendingActions.add(key); emit()
+  try {
+    const d = await decisionCall(dismissed(w.decision, view.revision))
+    unlockClosed()
+    if (!d) return
+    const isRejectedChannelReply = w.subject === "chan_message" && (w.type === "approve" || (w.type === "fail" && d.result?.choice === "discard"))
+    const msgKey = w.subject === "tool_call" ? "core:toast.dismissedTool" : isRejectedChannelReply ? "core:toast.dismissedReply" : "core:toast.dismissed"
+    const undoable = w.subject !== "tool_call" && canUndoDecisionAnswer(d, decisionView(w.decision))
+    toast(t(msgKey), undoable ? { action: { label: t("core:toast.undo"), onClick: () => void decisionCall(undone(w.decision, d.revision), id ? t("core:toast.backToPending", { id }) : t("core:toast.backToPendingIt")) } } : undefined)
+  } finally {
+    st.pendingActions.delete(key); emit()
+  }
 }
 export function undoDecision(decision: string) {
   const d = done().find((x) => x.decision === decision); if (!d?.canUndo) return

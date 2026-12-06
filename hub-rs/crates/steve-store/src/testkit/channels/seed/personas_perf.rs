@@ -387,6 +387,18 @@ pub fn seed_bot_edge_workspace(store: &Store, case: BotEdgeCase) -> Result<()> {
     })
 }
 
+/// Seeds `call_external` and per-persona `call_ext_scope` attributes on the owner's `me` party (`pty_2`).
+pub fn seed_owner_call_attrs(store: &Store) -> Result<()> {
+    fixture_write(store, |c| {
+        c.execute_batch(
+            "INSERT INTO attr_values (id, workspace_id, party_id, key, label, value, source, status, level, updated, created) VALUES
+              ('av_ext', 'default', 'pty_2', 'call_external', '对外称呼', 'Base Owner', 'me', 'confirmed', 'public', 10, 10),
+              ('av_scope', 'default', 'pty_2', 'call_ext_scope', '范围称呼', '{\"kind\":\"persona\",\"id\":\"per_oncall\",\"name\":\"Oncall Boss\"}', 'me', 'confirmed', 'public', 20, 20);",
+        )?;
+        Ok(())
+    })
+}
+
 /// Bumps `parties.updated` on `rows` rows inside a single write tx so WAL frames hold hot pages
 /// (caller can hold a concurrent `store.read` snapshot to keep WAL frames uncheckpointed).
 pub fn dirty_parties_wal(store: &Store, rows: usize) -> Result<()> {

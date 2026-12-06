@@ -3,7 +3,12 @@ import "../../src/index.css"
 import { ChannelsRoute } from "../../src/channels/channels"
 import { IntegrationsRoute } from "../../src/integrations/index"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
-import { useStore } from "../../src/store"
+import { hubSubs, st, useStore } from "../../src/store"
+
+window.addEventListener("fixture-hub-event", (e) => {
+  const ev = (e as CustomEvent<Record<string, unknown>>).detail
+  hubSubs.forEach((f) => f({ rev: 1, ws: st.workspace?.id ?? "default", ...ev } as never))
+})
 
 /* `?view=list|space|account|integrations|provider` (`&id=` the account, default conn_me, or the provider, default mail; and `&dark`): the real pages over the mocked API of comm-pages.browser.mjs */
 document.documentElement.classList.toggle("dark", location.search.includes("dark"))

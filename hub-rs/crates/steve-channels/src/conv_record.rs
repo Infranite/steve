@@ -428,7 +428,10 @@ pub(crate) fn out_error(
 
 fn open_fail(r: &mut impl steve_store::Read, ws: &str, id: &str) -> ChannelResult<Option<String>> {
     Ok(linked_decision(r, ws, id)?
-        .filter(|decision| decision.status == steve_types::DecisionStatus::Open)
+        .filter(|decision| {
+            decision.status == steve_types::DecisionStatus::Open
+                && decision.kind == steve_store::base::DecisionKind::Fail.code()
+        })
         .map(|decision| decision.id))
 }
 

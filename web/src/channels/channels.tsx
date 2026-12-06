@@ -37,9 +37,9 @@ const ALL = "__all"
 function ChannelsView() {
   const t = useT()
   const L = useHubQuery(["channels", "list"], async () => {
-    const [accounts, personas] = await Promise.all([channelsApi.accounts(), channelsApi.personas()])
-    return { accounts, personas }
-  }, { events: ["connection", "account", "space", "persona", "channel"] })
+    const accounts = await channelsApi.accounts()
+    return { accounts }
+  }, { events: ["connection", "account_config", "space", "space_cleanup", "persona", "channel"] })
   const [acc, setAcc] = useState(ALL), [showBlocked, setShowBlocked] = useState(false)
   const [busy, act] = useBusy()
   const data = L.data ?? null
