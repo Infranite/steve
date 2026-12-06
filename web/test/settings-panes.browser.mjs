@@ -23,6 +23,8 @@ const open = async (pane, { width = 1440, theme = "light", role = "owner", owner
     if (u.pathname === "/api/shell") return
     if (u.pathname === "/api/vault/status" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ initialized: true, keychain: "locked", kek_version: 1, rotating: false }) })
     if (u.pathname === "/api/vault/passkeys" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
+    if (u.pathname === "/api/vault/items" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
+    if (u.pathname === "/api/vault/uses" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
     if (u.pathname === "/api/permission-policy" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
     if (["PATCH", "DELETE", "POST"].includes(r.method())) return route.fulfill({ contentType: "application/json", body: "{}" })
     return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
@@ -30,7 +32,7 @@ const open = async (pane, { width = 1440, theme = "light", role = "owner", owner
   const query = new URLSearchParams()
   if (theme === "dark") query.set("theme", "dark")
   if (role !== "owner") query.set("role", role)
-  if (owner !== "0") query.set("owner", owner)
+  query.set("owner", owner)
   const qs = query.toString()
   await page.goto(base + `/test/fixtures/settings-panes.html${qs ? `?${qs}` : ""}#/settings/${pane}`)
   await page.locator(`[data-settings-pane="${pane}"]`).waitFor()
@@ -61,9 +63,9 @@ try {
     await page.close()
   }
 
-  /* 数据 · 危险操作: the confirm opens in place on Cancel */
+  /* 数据保留 · 危险操作: the confirm opens in place on Cancel */
   for (const width of [1440, 390]) {
-    const { page, calls } = await open("data", { width })
+    const { page, calls } = await open("retention", { width })
     const opener = page.locator("[data-danger-open-btn]")
     await opener.focus()
     await page.keyboard.press("Enter")
@@ -94,9 +96,9 @@ try {
     await page.close()
   }
 
-  /* 数据 · 危险操作 for non-owner member: read-only owner-only note, no clear action button */
+  /* 数据保留 · 危险操作 for non-owner member: read-only owner-only note, no clear action button */
   {
-    const { page, calls } = await open("data", { width: 1440, role: "member" })
+    const { page, calls } = await open("retention", { width: 1440, role: "member" })
     const note = page.locator('[data-danger="clear-mem"] [data-clear-mem-owner-only]')
     await note.waitFor()
     assert.match(await note.innerText(), /只有工作空间所有者可以清除/)

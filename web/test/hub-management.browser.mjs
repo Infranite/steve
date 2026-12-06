@@ -196,7 +196,7 @@ try {
   assert.equal(await page.locator("[data-hub-cancel]").isDisabled(), true)
   await page.locator("[data-hub-save]").evaluate((el) => el.click())
   await page.evaluate(() => { location.hash = "#/devices/clients" })
-  await page.waitForFunction(() => location.hash === "#/devices/hub")
+  await page.waitForFunction(() => location.hash === "#/settings/devices")
   await page.getByText("读回的最新值与本次草稿一致。请核对更新记录；未将超时当作保存成功。", { exact: true }).waitFor()
   const afterTimeout = await read()
   assert.equal(afterTimeout.metadata.purpose_note, "Committed but receipt lost")
@@ -234,7 +234,7 @@ try {
   check("Role revocation returns HTTP 403, disables writes and preserves the copyable browser draft")
   await edit(); await page.locator("#hub-name").fill("Navigation draft")
   await withDialog("nav-decline", () => page.evaluate(() => { location.hash = "#/devices/clients" }), "dismiss")
-  await page.waitForFunction(() => location.hash === "#/devices/hub")
+  await page.waitForFunction(() => location.hash === "#/settings/devices")
   assert.equal(await page.locator("#hub-name").inputValue(), "Navigation draft")
   await withDialog("nav-accept", () => page.evaluate(() => { location.hash = "#/devices/clients" }), "accept")
   await page.locator("[data-access-pane]").waitFor()
@@ -245,7 +245,7 @@ try {
   for (const width of [1440, 320]) {
     await page.setViewportSize({ width, height: 1000 })
     await page.goto(base + "/#/more")
-    if (width === 320) { await page.locator("[data-more-devices]").click(); await page.locator('[data-seg="hub"]').click(); await waitReady(page) }
+    if (width === 320) { await page.locator('[data-more-nav="settings"]').click(); await page.locator('[data-settings-cat="devices"]').click(); await waitReady(page) }
     else { await page.goto(base + "/#/devices/hub"); await waitReady(page) }
     await edit()
     await page.locator("#hub-name").fill("长名称😀".repeat(10))

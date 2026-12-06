@@ -74,6 +74,22 @@ function workSummaryVersion(): number {
 const onWorkViews = (cb: () => void) => onViewKinds(["item", "session", "decision"], cb)
 export const useWorkSummary = () => useSyncExternalStore(onWorkViews, workSummaryVersion)
 
+/** Whole-workspace counts for the sidebar's 事项 gray count and tooltip (same classifier as ItemsView and RunningNowPill). */
+export function useItemRunCounts(): { running: number; waiting: number } {
+  const work = useWorkSummary()
+  return useMemo(() => {
+    let running = 0
+    let waiting = 0
+    for (const i of getItems()) {
+      if (i.arch) continue
+      const state = runStateOf(itemDisplayState(i))
+      if (state === "running") running++
+      else if (state === "needs-you") waiting++
+    }
+    return { running, waiting }
+  }, [work])
+}
+
 /** `quiet`: nothing at all when no item is open (a phone's page header has no room to say so) */
 export function RunningNowPill({ className, align = "start", quiet = false }: { className?: string; align?: "start" | "end"; quiet?: boolean }) {
   const t = useT()

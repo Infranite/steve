@@ -24,7 +24,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sortTags, type Rel } from "@/store"
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
-import { RunningNowPill } from "@/running-pill"
+import { nativeBridge } from "@/hub"
+import { isMacNativeApp } from "@/native-shell"
+import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import { getRouteHash, go, replaceRoute, setRouteNotifier, subscribeRoute } from "@/route"
 
@@ -499,9 +501,6 @@ export function Page({ title, sub, back, actions, toolbar, toolbarTop = false, c
         ) : <MineButton className="-ml-0.5" />}
         {bar ?? (!back && <span className={cn("min-w-0 truncate type-headline transition-opacity duration-180", scrolled || noTitle ? "opacity-100" : "opacity-0")}>{title}</span>)}
         <span className="flex-1" />
-        {/* on a phone the sidebar is away: the running-status pill sits in a top-level page's header instead (a page
-          * with a way back is one thing already open, and its bar keeps to that) */}
-        {!back && <span className="md:hidden"><RunningNowPill className="steve-rn-head" align="end" quiet /></span>}
         <div className="flex shrink-0 items-center gap-1.5">{actions}</div>
       </header>
       <PageScroll scrollRef={scrollRef ?? own} onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 36)} virtual={virtual}>
@@ -583,14 +582,46 @@ let sheet: SheetState = null
 export const openSheet = (kind: string, payload?: any) => { sheet = { kind, payload }; emit() }
 export const closeSheet = () => { sheet = null; emit() }
 export const getSheet = () => sheet
+const SETTINGS_CHORD_WINDOW_MS = 800
+
 export function useCommandShortcut(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return
+    let gAt = 0
     const keydown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return
-      event.preventDefault()
-      if (getSheet()?.kind === "command") closeSheet()
-      else openSheet("command")
+      if (event.defaultPrevented || event.isComposing || event.altKey) return
+      const key = event.key.toLowerCase()
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
+        gAt = 0
+        if (key === "k") {
+          event.preventDefault()
+          if (getSheet()?.kind === "command") closeSheet()
+          else openSheet("command")
+          return
+        }
+        if (key === "," && !isMacNativeApp(nativeBridge()) && !isEditableKeyboardTarget(event.target)) {
+          event.preventDefault()
+          if (getSheet()) closeSheet()
+          go("#/settings")
+        }
+        return
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey || getSheet() || isEditableKeyboardTarget(event.target)) {
+        gAt = 0
+        return
+      }
+      const now = Date.now()
+      if (key === "g") {
+        gAt = now
+        return
+      }
+      if (key === "s" && gAt && now - gAt <= SETTINGS_CHORD_WINDOW_MS) {
+        gAt = 0
+        event.preventDefault()
+        go("#/settings")
+        return
+      }
+      gAt = 0
     }
     window.addEventListener("keydown", keydown)
     return () => window.removeEventListener("keydown", keydown)

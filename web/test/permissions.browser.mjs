@@ -102,7 +102,7 @@ async function openWorkspace({ lang = "zh-CN", editable = true, breakerTripped =
     }
     return route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
   })
-  await page.goto(base + "/test/fixtures/settings-panes.html#/settings/workspace")
+  await page.goto(base + "/test/fixtures/settings-panes.html#/settings/permissions")
   await page.locator('[data-permission-policy]').waitFor()
   await page.locator('[data-delegated-approval]').waitFor()
   return { page, puts, delegatedPuts, getBreakerResets: () => breakerResets }

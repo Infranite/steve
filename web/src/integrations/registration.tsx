@@ -73,7 +73,7 @@ export function FeishuRegistrationPanel() {
     <div className="type-headline">{t("integrations:reg.title")}</div>
     <p className="-mt-1.5 type-callout text-muted-foreground">{t("integrations:reg.intro")}</p>
     <p className="type-footnote text-muted-foreground">{t("integrations:reg.fit")}</p>
-    {vaultReady === false && <div role="status" className="flex flex-wrap items-center gap-2 type-callout">{t("integrations:reg.vaultFirst")}<Button variant="outline" onClick={() => go("#/vault")}>{t("integrations:feishu.vaultGo")}</Button></div>}
+    {vaultReady === false && <div role="status" className="flex flex-wrap items-center gap-2 type-callout">{t("integrations:reg.vaultFirst")}<Button variant="outline" onClick={() => go("#/settings/vault")}>{t("integrations:feishu.vaultGo")}</Button></div>}
     {loading ? <div role="status" className="flex items-center gap-2 type-callout"><Spinner />{t("integrations:reg.restoring")}</div> : r && <div className="flex flex-col items-start gap-2 rounded-xl bg-muted/60 p-4 anim-in" data-registration-state={r.state}>
       <div role="status" className="flex items-center gap-2 type-callout font-medium">{pending && <Spinner />}{registrationLabel(r)}</div>
       {r.state === "pending" && <>

@@ -126,7 +126,7 @@ try {
   await page.locator("h1").waitFor()
   assert.equal((await page.locator("h1").innerText()).trim(), "后端 Bot")
   assert.doesNotMatch(await page.locator("body").innerText(), /Bot\s+Bot/)
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator("[data-bot-settings-tabs]").waitFor()
   const bodyText = await page.locator("body").innerText()
   assert.doesNotMatch(bodyText, /Agent Robot Avatar|Choose\.\.\.|Choose…/, "no English UI leak in zh-CN Bot Settings")

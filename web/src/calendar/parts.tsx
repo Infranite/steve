@@ -871,7 +871,7 @@ export function SourcesRail({
         </section>
       )}
 
-      <a href="#/integrations" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
+      <a href="#/settings/connections" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
     </div>
   )
 }

@@ -22,14 +22,15 @@ const open = async (width, theme, query = "") => {
 }
 try {
   for (const theme of ["dark", "light"]) {
-    /* a laptop: the pill is a row in the sidebar, and the page header has none */
+    /* a laptop: the pill sits beside the Items page title (never in the sidebar or mobile header) */
     const { page, posts } = await open(1440, theme)
-    const side = page.locator("[data-sidebar-running] .ui-rnc__trigger")
+    assert.equal(await page.locator("[data-sidebar-running]").count(), 0, "sidebar no longer hosts the running pill")
+    const side = page.locator("[data-items-activity] .ui-rnc__trigger")
     await side.waitFor()
-    assert.equal(await page.locator(".steve-rn-head:visible").count(), 0, "no second pill in the header beside the sidebar")
+    assert.equal(await page.locator(".steve-rn-head:visible").count(), 0, "no second pill in the header beside the desktop toolbar")
     // running pill trigger shows only active progress (waiting count belongs solely to sidebar 待我决定)
     assert.equal((await side.innerText()).replace(/\s+/g, " ").trim(), "1 进行中")
-    const pill = page.locator("[data-sidebar-running]"), rows = pill.locator(".ui-rnc__row")
+    const pill = page.locator("[data-items-activity]"), rows = pill.locator(".ui-rnc__row")
     assert.equal(await page.locator(".ui-rnc__row").count(), 0, "closed panels do not mount rows in either layout")
     await side.click()
     assert.deepEqual(await rows.evaluateAll((rs) => rs.map((r) => [r.dataset.id, r.dataset.state])), [["ST-53", "needs-you"], ["ST-48", "running"], ["ST-7", "paused"], ["ST-10", "paused"]], "what needs you, then what runs, then what is paused; nothing done")
@@ -68,8 +69,8 @@ try {
     await pill.locator(".ui-rnc__all").click()
     assert.equal(new URL(page.url()).hash, "#/items")
     assert.equal(await page.locator(".ui-rnc__panel:visible").count(), 0)
-    // the sidebar's 事项 carries no count of its own (the pill says what runs); 待处理 keeps its count of open cards
-    assert.equal(await page.locator('[data-nav="items"]').locator("xpath=..").locator('[data-sidebar="menu-badge"]').count(), 0)
+    // the sidebar's 事项 carries the gray in-progress count (1 running, excluding waiting-on-you); 待我决定 keeps its orange badge
+    assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "1")
     assert.equal((await page.locator('[data-nav="inbox"]').locator("xpath=..").locator('[data-sidebar="menu-badge"]').innerText()).trim(), "1")
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     await page.close()

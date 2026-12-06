@@ -59,7 +59,7 @@ export function DirectoryNotes({ ds }: { ds?: DirectoryStatus[] }) {
   if (!xs.length) return null
   return <div className="mb-3 flex flex-col gap-1.5" role="note" data-directory-notes>{xs.map((d) => (
     <div key={d.connection_id} className="rounded-lg bg-attention/10 px-3 py-2 type-footnote text-foreground/80">
-      <span className="font-medium">{d.label}</span>{t("people:teams.colon")}{d.note}{d.missing_scopes.length > 0 && <> · <a href="#/integrations" className="underline hover:text-foreground">{t("people:teams.openScopes")}</a></>}
+      <span className="font-medium">{d.label}</span>{t("people:teams.colon")}{d.note}{d.missing_scopes.length > 0 && <> · <a href="#/settings/connections" className="underline hover:text-foreground">{t("people:teams.openScopes")}</a></>}
     </div>))}</div>
 }
 

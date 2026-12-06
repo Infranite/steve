@@ -109,7 +109,7 @@ export default {
       busy: "Steve 正在回答，请等当前回合结束后重试。",
       retryHint: "将重新发送原消息及附件，已完成的操作可能再次执行。",
     },
-    cat: { title: "模型", desc: "Steve 用哪个 harness 和模型做判断、新会话默认" },
+    cat: { title: "模型与用量", desc: "Steve 用哪个模型、轻量模型和逐项覆盖；价格表、按哪个时区切天、重建统计" },
     effort: { default: "默认", low: "低", medium: "中", high: "高", max: "最高" },
     followModel: "跟随模型默认",
     defaultModel: "默认模型",

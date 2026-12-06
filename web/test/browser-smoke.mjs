@@ -98,6 +98,7 @@ export const SMOKE = Object.freeze([
   "runtime-evidence",
   "session-panel",
   "sessions-cost",
+  "settings-ia",
   "settings-panes",
   "sidebar-versions",
   "sign-in",
