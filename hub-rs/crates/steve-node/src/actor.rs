@@ -1841,7 +1841,9 @@ impl Actor {
         else {
             return; // from a process that is gone
         };
-        if !self.attributed(generation, token) || self.run.as_ref().is_some_and(|r| r.cancel) {
+        if !self.attributed(generation, token)
+            || self.run.as_ref().is_some_and(|r| r.cancel.is_some())
+        {
             conn.respond(rpc_id, cancelled);
             return;
         }

@@ -524,7 +524,7 @@ fn cancel_attempt_with_mode_is_monotonic_and_persists_after_prompt() {
         })
         .unwrap();
     t.store
-        .fixture_read(|c| {
+        .fixture_write(|c| {
             let err = c
                 .execute(
                     "UPDATE runtime_attempts SET cancel_after_prompt=2 WHERE attempt_id='a'",
