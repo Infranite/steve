@@ -1485,11 +1485,7 @@ impl Core {
         Ok(serde_json::from_value(m.meta["files"].clone()).unwrap_or_default())
     }
 
-    pub(crate) fn phase(&self, ws: &str, phase: &str) {
-        self.phase_in(ws, None, phase);
-    }
-
-    pub(crate) fn phase_in(&self, ws: &str, space: Option<&str>, phase: &str) {
+    pub(crate) fn phase_in(&self, ws: &str, space: Option<&str>, mid: Option<&str>, phase: &str) {
         let at = now();
         let started_at = if space.is_none() {
             let mut live = lock(&self.0.thread.live_main);
@@ -1520,6 +1516,7 @@ impl Core {
                 on: true,
                 ws: ws.to_owned().into(),
                 space: space.map(str::to_owned),
+                mid: mid.map(|m| m.to_owned().into()),
                 phase: Some(phase.into()),
                 started_at,
                 at: Some(steve_types::Millis(at)),

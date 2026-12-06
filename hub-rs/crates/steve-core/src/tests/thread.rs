@@ -111,6 +111,7 @@ async fn an_explicit_target_supplements_the_item() {
                     on: true,
                     ws,
                     space: None,
+                    mid: Some(_),
                     phase: Some(phase),
                     started_at: Some(_),
                     at: Some(_),

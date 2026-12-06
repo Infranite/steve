@@ -38,6 +38,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             on: true,
             ws: ws.into(),
             space: None,
+            mid: None,
             phase: None,
             started_at: None,
             at: None,

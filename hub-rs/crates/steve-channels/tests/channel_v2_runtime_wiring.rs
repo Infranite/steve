@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use digest_env::TestEnv;
 use steve_channel_api::{
-    ACTION_TURN_STOP, ActionId, ActorOrigin, AssetId, AuthState, AuthStateEvent,
+    ACTION_TURN_STOP, ActionId, ActivityStatus, ActorOrigin, AssetId, AuthState, AuthStateEvent,
     CapabilityGapReason, CapabilityState, ChannelDriver, CommandEvent, ContentBlock, DeleteReason,
     EmojiRef, EventId, ExternalBoundary, GapScope, IdempotencyKey, InboundEnvelope, InboundEvent,
     InlineNode, InteractionAck, InteractionEvent, InteractionId, MemberRole, MembershipChangeKind,
@@ -28,7 +28,8 @@ use steve_channel_api::{
     ReactionChangedEvent, ReactionOp, ReadUpdatedEvent, RemoteSpaceId, SpaceChangeKind,
     SpaceKind as V2SpaceKind, SpaceMember, SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent,
     StreamGapReason, SystemNoticeEvent, SystemNoticeKind, TextStyleFlags, ThreadId,
-    ThreadUpdatedEvent, TimestampMs, TurnId, TurnTerminalStatus, TypingEvent, WritePolicy,
+    ThreadUpdatedEvent, TimestampMs, ToolCategory, TurnEvent, TurnId, TurnTerminalStatus,
+    TypingEvent, WritePolicy,
 };
 use steve_channels::conversations::{Thread, Turn};
 use steve_channels::fake::channel::FakeChannel;
@@ -1152,6 +1153,200 @@ async fn turn_router_v2_routes_space_live_events_and_stop_conversation_cancels_b
         driver.live_turn(&turn_id).and_then(|t| t.terminal_status),
         Some(TurnTerminalStatus::Cancelled)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns_silent() {
+    let h = setup();
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("register");
+    let now = h.ch.now();
+
+    let dm_remote = RemoteSpaceId::new(DEFAULT_DIRECT_SPACE);
+    let dm_space_id =
+        seed_verified_private_dm(h.env.store(), &h.con, DEFAULT_DIRECT_SPACE, now + 1);
+    let turn_id = TurnId::new("turn_thinking_phase_1");
+    h.ch.live_turns()
+        .open_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            OpenBotTurnParams {
+                turn_id: turn_id.clone(),
+                idempotency_key: IdempotencyKey::new("open_thinking_1"),
+                workspace_id: WS.to_owned(),
+                connection_id: h.con.clone(),
+                hub_space_id: dm_space_id.clone(),
+                remote_space_id: dm_remote,
+                space_kind: V2SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now + 2,
+        )
+        .await
+        .expect("open turn");
+
+    let chan_space = format!("chan:{dm_space_id}");
+    h.ch.live_turns().register_origin(&turn_id, "origin_A");
+
+    // 1. Space-scoped SteveThinking route phase opens the "phase" activity on the matching Bot card.
+    let route_ev = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_A".to_owned())),
+        phase: Some("route".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    let forwarded = turn_router_v2::route_work_live_event(&h.ch, &route_ev).await;
+    assert_eq!(forwarded, 1, "SteveThinking(route) must forward to active Bot live turn");
+
+    // Mismatched `mid` must NOT leak into turn_thinking_phase_1!
+    let mismatch_ev = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_OTHER".to_owned())),
+        phase: Some("research".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &mismatch_ev).await, 0);
+
+    // 2. Subsequent research phase updates the same activity; identical repeat coalesces.
+    let research_ev = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_A".to_owned())),
+        phase: Some("research".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &research_ev).await, 1);
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &research_ev).await, 0);
+
+    // 3. `on: true, phase: None` produces no redundant update; `on: false` finishes the phase activity.
+    let bare_on_ev = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_A".to_owned())),
+        phase: None,
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &bare_on_ev).await, 0);
+
+    let off_ev = WorkLiveEvent::SteveThinking {
+        on: false,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_A".to_owned())),
+        phase: None,
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &off_ev).await, 1);
+
+    let stored = driver.live_turn(&turn_id).expect("live turn exists");
+    assert!(stored.events.iter().any(|(_, ev)| matches!(
+        ev,
+        TurnEvent::ActivityStarted { activity_id, category: ToolCategory::Other, name, detail: Some(detail), .. }
+            if activity_id == "phase" && name == "处理进度" && detail == "正在理解消息"
+    )), "expected zh-CN route activity started, got {:?}", stored.events);
+    assert!(stored.events.iter().any(|(_, ev)| matches!(
+        ev,
+        TurnEvent::ActivityUpdated { activity_id, detail }
+            if activity_id == "phase" && detail == "正在查阅资料"
+    )), "expected zh-CN research activity updated, got {:?}", stored.events);
+    assert!(stored.events.iter().any(|(_, ev)| matches!(
+        ev,
+        TurnEvent::ActivityFinished { activity_id, status: ActivityStatus::Succeeded, .. }
+            if activity_id == "phase"
+    )));
+
+    // 3b. English turn locale emits English labels.
+    let turn_en = TurnId::new("turn_thinking_phase_en");
+    h.ch.live_turns()
+        .open_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            OpenBotTurnParams {
+                turn_id: turn_en.clone(),
+                idempotency_key: IdempotencyKey::new("open_thinking_en"),
+                workspace_id: WS.to_owned(),
+                connection_id: h.con.clone(),
+                hub_space_id: dm_space_id.clone(),
+                remote_space_id: RemoteSpaceId::new(DEFAULT_DIRECT_SPACE),
+                space_kind: V2SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("en-US".to_owned()),
+            },
+            now + 3,
+        )
+        .await
+        .expect("open en turn");
+    h.ch.live_turns().register_origin(&turn_en, "origin_EN");
+    let route_en = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_EN".to_owned())),
+        phase: Some("route".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &route_en).await, 1);
+    let stored_en = driver.live_turn(&turn_en).expect("en live turn exists");
+    assert!(stored_en.events.iter().any(|(_, ev)| matches!(
+        ev,
+        TurnEvent::ActivityStarted { activity_id, name, detail: Some(detail), .. }
+            if activity_id == "phase" && name == "Status" && detail == "Understanding message"
+    )), "expected en-US route activity started, got {:?}", stored_en.events);
+
+    // 4. Main web chat (`space: None`) and spaces with no open Bot live turn (`/a` DelegatedUser) emit 0 events.
+    let main_ev = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: None,
+        mid: Some(MessageId::from("origin_MAIN".to_owned())),
+        phase: Some("route".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &main_ev).await, 0);
+
+    let no_turn_ev = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some("chan:spc_delegated_only".to_owned()),
+        mid: Some(MessageId::from("origin_DELEGATED".to_owned())),
+        phase: Some("route".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &no_turn_ev).await, 0);
 }
 
 fn seed_verified_private_dm(

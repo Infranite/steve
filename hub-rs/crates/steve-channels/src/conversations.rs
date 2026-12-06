@@ -970,6 +970,13 @@ impl Channels {
         if plan.mode != Mode::Bot || plan.act != Act::Reply {
             return;
         }
+        if self
+            .live_turns()
+            .find_turn_for_origin(&plan.space_id, origin_msg_id)
+            .is_some()
+        {
+            return;
+        }
         if !self.can_stream_bot_live_turn(&plan.ws, &plan.connection_id, &plan.space_id) {
             return;
         }
