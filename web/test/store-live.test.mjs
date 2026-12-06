@@ -17,6 +17,7 @@ import * as itemState from "../src/item-state.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
 import * as settingsAccess from "../src/settings-access.ts"
+import * as settingsSchema from "../src/gen/settings-schema.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
 
@@ -130,6 +131,7 @@ function harness(local = { getItem: () => "1" }) {
       if (id === "./notify-cursor") return notifyCursor
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
+      if (id === "./gen/settings-schema" || id === "@/gen/settings-schema") return settingsSchema
       if (id === "@tanstack/react-query") return { isCancelledError }
       if (id === "react") return { useSyncExternalStore: (subscribe, read) => ({ subscribe, read }), useCallback: (fn) => fn, useRef: (v) => ({ current: v }) }
       throw new Error(id)
@@ -1020,4 +1022,39 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     { id: "ST-77", text: "只重跑 rust-test", preserveUntrusted: true },
     { id: "ST-78", text: "改成 Python 脚本", preserveUntrusted: undefined },
   ])
+})
+
+test("member-scoped settings proposals lock apply/undo to the drafter and derive keys from schema", () => {
+  const h = harness()
+  const s = h.store
+  const schemaMemberKeys = new Set(
+    Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA)
+      .flat()
+      .filter((spec) => spec.scope === "member")
+      .map((spec) => spec.key),
+  )
+  assert.deepEqual([...s.MEMBER_SCOPED_SETTINGS], [...schemaMemberKeys])
+
+  s.st.me = { user_id: "usr_owner", name: "Owner", login: "owner", role: "member" }
+  s.st.workspace = { id: "ws_1", name: "Default", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
+  s.st.workspaces = [s.st.workspace]
+  s.st.owner = false
+
+  const bobAwayDraft = { target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, created_by: "usr_bob" }
+  const ownerAwayDraft = { targetRef: { kind: "settings", id: "general" }, patch: { awayH: "8" }, createdBy: "usr_owner" }
+  const quietDraft = { target: { kind: "settings", id: "notify" }, patch: { quiet: "22:00 – 09:00" }, created_by: "usr_bob" }
+  const depsAfterDraft = { target: { kind: "settings", id: "items" }, patch: { depsAfter: "提醒我开始" }, created_by: "usr_bob" }
+
+  assert.equal(s.proposalMemberSettingLocked(bobAwayDraft), true)
+  assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+
+  for (const creator of ["", "  ", "me", "steve", "Steve"]) {
+    assert.equal(
+      s.proposalMemberSettingLocked({ target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, createdBy: creator }),
+      true,
+      `creator ${JSON.stringify(creator)} must stay locked`,
+    )
+  }
 })

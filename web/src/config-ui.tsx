@@ -6,7 +6,7 @@ import { SparklesIcon, ArrowRightIcon, CheckIcon, ArrowUpIcon } from "lucide-rea
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Spinner } from "@/components/ui/spinner"
-import { canDropProposal, isWorkspaceOwner, proposalOf, proposalRequiresInstanceAdmin, proposalRequiresWorkspaceOwner, st, toast, useShellStore } from "@/store"
+import { canDropProposal, isWorkspaceOwner, proposalMemberSettingLocked, proposalOf, proposalRequiresInstanceAdmin, proposalRequiresWorkspaceOwner, st, toast, useShellStore } from "@/store"
 import { api } from "@/api"
 import { go } from "@/ui"
 import { diffWords } from "@/components/affect/inline-diff-clean"
@@ -25,11 +25,14 @@ export function ProposalCard({ p, inChat = false, disabled = false, settled }: {
   const done = p.state === "applied", dropped = p.state === "dropped"
   const adminLocked = !st.owner && proposalRequiresInstanceAdmin(p)
   const wsOwnerLocked = !isWorkspaceOwner() && proposalRequiresWorkspaceOwner(p)
-  const applyUndoLocked = adminLocked || wsOwnerLocked
+  const memberSelfLocked = proposalMemberSettingLocked(p)
+  const applyUndoLocked = adminLocked || wsOwnerLocked || memberSelfLocked
   const targetObj = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
   const applyUndoOwnerMsg = adminLocked
     ? t("shell:config.mainBotModelOwnerOnly")
-    : t(targetObj?.kind === "settings" ? "shell:config.settingsOwnerOnly" : "shell:config.modelsOwnerOnly")
+    : wsOwnerLocked
+      ? t(targetObj?.kind === "settings" ? "shell:config.settingsOwnerOnly" : "shell:config.modelsOwnerOnly")
+      : t("shell:config.memberSettingSelfOnly")
   const dropLocked = !done && !dropped && !canDropProposal(p)
   const run = async (f: () => Promise<void>) => { setBusy(true); try { await f() } finally { setBusy(false) } }
   const [open, setOpen] = useState(false)

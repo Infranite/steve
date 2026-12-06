@@ -2738,7 +2738,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
     let hub = TestHub::start().await;
 
     let member_token = "tok_member_settings_a5";
-    steve_store::testkit::hub::api::seed_member_session(
+    let member_user_id = steve_store::testkit::hub::api::seed_member_session(
         &hub.store,
         "sub_member_settings_a5",
         "MemberSettingsA5",
@@ -2783,6 +2783,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
         json!({ "quiet": "bogus_invalid" }),
         json!({ "depsAfter": "提醒我开始", "quiet": "22:00 – 09:00" }),
         json!({ "depsAfter": "提醒我开始", "noExecutor": "steve" }),
+        json!({ "awayH": "8", "quiet": "22:00 – 09:00" }),
     ];
     for cookie in [&member_cookie, &admin_member_cookie] {
         for payload in &mixed_payloads {
@@ -2809,6 +2810,20 @@ async fn shared_workspace_settings_require_workspace_owner() {
         .get("default", "depsAfter", String::new())
         .unwrap();
     assert_ne!(initial_deps_after, "提醒我开始");
+    assert_eq!(
+        hub.store
+            .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| {
+                steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+            })
+            .unwrap(),
+        None
+    );
 
     // English localization on 403.
     let en_resp = hub
@@ -2868,6 +2883,33 @@ async fn shared_workspace_settings_require_workspace_owner() {
     assert_eq!(
         s, 200,
         "member PATCH /api/settings awayH must succeed per-member: {ok_away}"
+    );
+    let member_away = hub
+        .store
+        .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+        .unwrap();
+    assert_eq!(member_away.as_deref(), Some("2"));
+    let (s, mixed_member_body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8", "quiet": "22:00 – 09:00" })),
+        )
+        .await;
+    assert_eq!(
+        (s, mixed_member_body["error"].as_str()),
+        (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+        "mixed awayH + owner setting PATCH must return 403: {mixed_member_body}"
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+            .unwrap()
+            .as_deref(),
+        Some("2"),
+        "rejected mixed PATCH must keep member's existing awayH unchanged"
     );
     assert_eq!(
         hub.store
