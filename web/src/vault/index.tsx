@@ -19,7 +19,7 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { NewVaultDialog } from "@/vault/new-item"
 import { useReveal, Countdown } from "@/vault/reveal"
 import { VaultMasterKeySections } from "@/vault/settings"
-import { SettingsFrame } from "@/settings-shell"
+import { ScopeHint, SettingsFrame } from "@/settings-shell"
 import { t as tr, useT } from "@/i18n"
 import { date } from "@/i18n/format"
 
@@ -83,7 +83,12 @@ export function EnableVault({ onDone }: { onDone: () => void }) {
       <div className="type-callout text-muted-foreground">{t("vault:enable.note")}</div>
       {wsOwner
         ? <Button className="self-start" disabled={busy} onClick={() => void act(() => vaultApi.init()).then((r) => r && setCode(r.recovery_code))} data-vault-init>{busy && <Spinner />}{t("vault:enable.title")}</Button>
-        : <p className="type-footnote text-muted-foreground" data-vault-owner-only>{t("vault:enable.ownerOnly")}</p>}
+        : (
+          <div className="flex flex-wrap items-center gap-3">
+            <Button className="self-start" disabled title={t("vault:enable.ownerOnly")} data-vault-init>{t("vault:enable.title")}</Button>
+            <ScopeHint kind="owner" data-vault-owner-only>{t("vault:enable.ownerOnly")}</ScopeHint>
+          </div>
+        )}
     </div>
   )
 }

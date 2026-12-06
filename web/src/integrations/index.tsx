@@ -20,7 +20,13 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Badge } from "@/components/affect/badge-clean"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
-import { SettingsFrame } from "@/settings-shell"
+import { cn } from "cn"
+import { Trans } from "react-i18next"
+import { ScopeHint, SettingsFrame } from "@/settings-shell"
+import { SetSelect } from "@/settings-controls"
+import { settingEditAccess } from "@/settings-access"
+import { WORKSPACE_SETTING_DEFAULTS, WORKSPACE_SETTING_VALUES } from "@/gen/settings-schema"
+import { isWorkspaceOwner, setSetting, st, useShellStore } from "@/store"
 import { lang, t as tr, useT } from "@/i18n"
 import { hubQueryKey, useHubQuery } from "@/data/use-hub-query"
 import { qc } from "@/data/sync"
@@ -61,6 +67,7 @@ import {
   connectionSubline,
   filterAccountConnections,
   filterDomainSections,
+  feishuQuietInsertIndex,
   providersMissingBot,
   shouldShowBrowseControls,
   type ConnectionScope,
@@ -419,6 +426,7 @@ function ConnectionsOverview({
     />
   ) : undefined
   const repoInActive = filteredDomains.active.some((s) => s.id === "repo")
+  const imInActive = filteredDomains.active.some((s) => s.id === "im")
 
   const overviewBody = (
     <>
@@ -515,6 +523,8 @@ function ConnectionsOverview({
               const missingBots = scope !== "mine" && !onlyAttention && !query.trim()
                 ? providersMissingBot(sec.connectableProviders, sec.id)
                 : []
+              const showQuietRow = scope === "mine" && sec.id === "im" && !onlyAttention && !query.trim()
+              const quietIdx = showQuietRow ? feishuQuietInsertIndex(sec.entries) : -1
               return (
                 <section key={sec.id} data-domain-section={sec.id}>
                   <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
@@ -533,10 +543,10 @@ function ConnectionsOverview({
                     )}
                   </div>
                   <Group>
-                    {sec.entries.map(({ resolved, linked, attention }) => {
+                    {sec.entries.flatMap(({ resolved, linked, attention }, idx) => {
                       const c = resolved.connection
                       const name = c.name || c.handle
-                      return (
+                      const row = (
                         <Row
                           key={c.id}
                           controls
@@ -569,7 +579,11 @@ function ConnectionsOverview({
                           </div>
                         </Row>
                       )
+                      return idx === quietIdx
+                        ? [row, <FeishuPullQuietRow key="feishu-pull-quiet" indented />]
+                        : [row]
                     })}
+                    {showQuietRow && quietIdx < 0 && <FeishuPullQuietRow key="feishu-pull-quiet" />}
                     {missingBots.map((provider) => {
                       const href = `${baseHref}/${encodeURIComponent(provider.id)}`
                       return (
@@ -603,6 +617,21 @@ function ConnectionsOverview({
               )
             })}
             {!repoInActive && !hasFilter && repoExtra}
+            {scope === "mine" && !imInActive && !hasFilter && (
+              <section data-domain-section="im" data-feishu-quiet-section>
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+                  <SectionLabel className="mb-0">
+                    <span className="inline-flex items-center gap-1.5">
+                      <DomainGlyph domain="im" className="size-3.5" />
+                      <span>{domainLabel("im")}</span>
+                    </span>
+                  </SectionLabel>
+                </div>
+                <Group>
+                  <FeishuPullQuietRow />
+                </Group>
+              </section>
+            )}
 
             {visiblePlugins.length > 0 && (
               <InstalledPluginsSection
@@ -724,6 +753,54 @@ function ConnectionsOverview({
     <Page title={title} sub={subNode} toolbar={toolbarNode}>
       {overviewBody}
     </Page>
+  )
+}
+
+function FeishuPullQuietRow({ indented = false }: { indented?: boolean }) {
+  useShellStore()
+  const t = useT()
+  const access = settingEditAccess("quiet", { wsOwner: isWorkspaceOwner() })
+  const values = WORKSPACE_SETTING_VALUES.quiet as readonly string[]
+  const raw = st.settings?.quiet
+  const quietVal = raw && values.includes(raw) ? raw : WORKSPACE_SETTING_DEFAULTS.quiet
+  const [, , quietOff] = WORKSPACE_SETTING_VALUES.quiet
+  const opts: [string, string][] = WORKSPACE_SETTING_VALUES.quiet.map((v) => [
+    v,
+    v === quietOff ? t("manage:connections.pullQuietOff") : v,
+  ])
+  return (
+    <Row
+      className={cn("max-sm:flex-col max-sm:items-stretch max-sm:gap-2", indented && "sm:pl-14!")}
+      title={t("manage:connections.pullQuietTitle")}
+      sub={
+        <span className="flex flex-col gap-1">
+          <span>
+            <Trans
+              t={t}
+              i18nKey="manage:connections.pullQuietSub"
+              components={{ a: <a href="#/settings/notify" className="steve-link" /> }}
+            />
+          </span>
+          <ScopeHint
+            kind={access.editable ? "ws" : "owner"}
+            data-pull-quiet-owner-only={!access.editable ? "" : undefined}
+          >
+            {t(access.editable ? "manage:connections.pullQuietScope" : "manage:connections.pullQuietScopeOwnerOnly")}
+          </ScopeHint>
+        </span>
+      }
+      data-row="pull-quiet"
+    >
+      <SetSelect
+        testId="settings-feishu-quiet"
+        label={t("manage:connections.pullQuietTitle")}
+        value={quietVal}
+        disabled={!access.editable}
+        title={!access.editable ? t("manage:settings.scopeWsOwnerOnly") : undefined}
+        options={opts}
+        onChange={(v) => { if (access.editable) setSetting({ quiet: v }) }}
+      />
+    </Row>
   )
 }
 

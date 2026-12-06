@@ -16,6 +16,7 @@ import * as runtimeStatus from "../src/runtime-status.ts"
 import * as itemState from "../src/item-state.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
+import * as settingsAccess from "../src/settings-access.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
 
@@ -108,6 +109,7 @@ function harness(local = { getItem: () => "1" }) {
   const env = {
     require: (id) => {
       if (id === "@/thread/chat-progress") return chatProgress
+      if (id === "@/settings-access") return settingsAccess
       if (id === "@/channels/live-state" || id === "./channels/live-state") return channelLive
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat

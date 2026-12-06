@@ -17,6 +17,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { FormField } from "@/components/affect/form-field-clean"
 import { Blank, Chevron, Panel, Row, Section, Tile, go } from "@/ui"
 import { Select } from "@/view-shared"
+import { shouldShowUpdateIndicator } from "@/settings-access"
 import { deviceWorkEvidence, st, toast, useStore } from "@/store"
 import { api, HubError, type RTailcat, type RUpgradePolicy } from "@/api"
 import { access, type Oidc } from "@/api/access"
@@ -216,7 +217,7 @@ export function HubCard({ readOnly = false, route = null }: { readOnly?: boolean
         {!editing && !editable && status !== "loading" && <p className="type-footnote text-muted-foreground" data-hub-readonly>{t(readOnly ? "hub:recoveryReadOnly" : status === "online" && !st.down ? "hub:ownerOnly" : "hub:offlineDraft")}</p>}
         <dl className="grid gap-x-6 gap-y-2.5 sm:grid-cols-[9rem_minmax(0,1fr)]">
           <Fact label={t("devices:hub.version")}><span className="tabular-nums" data-hub-version>{version || t("hub:unread")}</span>
-            {st.update && <> · <a className="steve-link" href="#/settings/about" data-hub-update>{t("devices:hub.updateAvailable", { version: st.update.version })}</a></>}</Fact>
+            {shouldShowUpdateIndicator(st.update) && st.update && <> · <a className="steve-link" href="#/settings/about" data-hub-update>{t("devices:hub.updateAvailable", { version: st.update.version })}</a></>}</Fact>
           <Fact label={t("devices:hub.address")}>{info?.addresses.length
             /* every address the Hub answers on, as it reports them (public first); not read yet: the one this client uses */
             ? <span className="flex flex-col gap-1.5">{info.addresses.map(a => <span key={a.url} className="inline-flex flex-wrap items-center gap-2" data-hub-addresses={a.kind}><span className="type-code">{a.url}</span><Chip>{routeLabel(a.kind)}</Chip></span>)}</span>

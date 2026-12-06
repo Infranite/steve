@@ -16,6 +16,7 @@ import { num } from "@/i18n/format"
 import { HoverCard } from "@/components/affect/hover-card-clean"
 import { Checkbox } from "@/components/ui/checkbox"
 import { go, openSheet } from "@/ui"
+import { shouldShowUpdateIndicator } from "@/settings-access"
 import { deviceWorkEvidence, st, useStore } from "@/store"
 import type { AccessClient } from "@/api/access"
 import { agoText, clientKind, hostLine, hostOf, linkRoute, loadPct, memPct, nodeStatus, offlineReason, one, routeLabel, rttOf, statusText, CLIENT_STALE_MS, LOCAL_NODE, type ClientKind, type NodeView } from "@/device-model"
@@ -218,7 +219,7 @@ export function DeviceMap() {
                   <span className="truncate">{[machineName, machine?.cpus ? t("devices:hub.cores", { n: machine.cpus }) : "", machine?.memGb ? t("devices:vitals.gb", { n: machine.memGb }) : ""].filter(Boolean).join(" · ") || t("devices:map.thisComputer")}</span></span>
                 {card("hub", "is-hub", () => go("#/devices/hub"),
                   <><span className="dmap-l1"><span className="dmap-hub-mark" aria-hidden><NetworkIcon /></span><span className="dmap-name">Hub</span><StatusBadge status={{ kind: "online", tone: "ok" }} /></span>
-                    <span className="dmap-l2"><span>{[t("devices:map.hubRole"), hubVersion].filter(Boolean).join(" · ")}{st.update && <> · <span className="text-blue">{t("devices:hub.updateAvailable", { version: st.update.version })}</span></>}</span></span>
+                    <span className="dmap-l2"><span>{[t("devices:map.hubRole"), hubVersion].filter(Boolean).join(" · ")}{shouldShowUpdateIndicator(st.update) && st.update && <> · <span className="text-blue">{t("devices:hub.updateAvailable", { version: st.update.version })}</span></>}</span></span>
                     {hubFacts}</>,
                   <HubHover nodesOff={nodesOff} policy={upgradeDefault?.policy} />, {})}
                 {local && <LocalCard v={local} card={card} />}

@@ -489,3 +489,11 @@ export function buildProviderIdentityLayout<P>(
     selfPlugins,
   }
 }
+
+/** Index of the last Feishu connection in an IM domain entry list (`-1` when absent). Uses structured `providerId`. */
+export function feishuQuietInsertIndex(entries: readonly DomainEntry[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].resolved.providerId === "feishu") return i
+  }
+  return -1
+}

@@ -1,5 +1,6 @@
 import { isResearchSnapshot, liveRunFromSnapshot, researchEvent, researchProgressEvent } from "@/thread/chat-progress"
 export type { LiveRun } from "@/thread/chat-progress"
+import { WORKSPACE_OWNER_SETTING_KEYS } from "@/settings-access"
 import type { ThreadLiveThought, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { debounceMax } from "./live-utils"
 import { appendTranscript, getTranscript, recoverTranscripts, resetTranscripts, useTranscripts } from "./data/transcript"
@@ -693,7 +694,7 @@ export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_eff
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
-export const WORKSPACE_OWNER_SETTINGS = new Set(["quiet", "noExecutor"])
+export const WORKSPACE_OWNER_SETTINGS: ReadonlySet<string> = WORKSPACE_OWNER_SETTING_KEYS
 export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])

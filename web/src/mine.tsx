@@ -7,6 +7,7 @@ import { memberActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import type { MemberIdentity } from "@/gen"
 import { useT } from "@/i18n"
+import { shouldShowUpdateIndicator } from "@/settings-access"
 import { st, useStoreSelector } from "@/store"
 
 type RawMeUser = {
@@ -71,7 +72,7 @@ export function MineButton({ className }: { className?: string }) {
   return (
     <a href="#/more" aria-label={t("core:nav.mine")} className={cn("relative flex size-8 shrink-0 items-center justify-center rounded-full md:hidden", className)} data-mine>
       <ActorAvatar actor={actor} size={28} tooltip={false} account />
-      {st.update && <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-attention ring-2 ring-background" data-mine-update-dot />}
+      {shouldShowUpdateIndicator(st.update) && <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-blue ring-2 ring-background" aria-label={t("core:sidebar.updateDotAria")} data-mine-update-dot />}
     </a>
   )
 }
