@@ -474,6 +474,21 @@ async fn wait_for_completed_get_space(drv: &AliasTestDriver, space_ext: &str, ex
     }
 }
 
+async fn wait_for_member_sync_idle(ch: &steve_channels::Channels, conn: &str, space_ext: &str) {
+    let deadline = tokio::time::Instant::now() + BG_GET_SPACE_POLL_TIMEOUT;
+    loop {
+        if !steve_channels::inbound_v2::member_sync_is_inflight(ch, conn, space_ext) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out after {:?} waiting for member sync idle on {space_ext}",
+            BG_GET_SPACE_POLL_TIMEOUT
+        );
+        tokio::time::sleep(BG_GET_SPACE_POLL_INTERVAL).await;
+    }
+}
+
 async fn assert_get_space_stays<F>(drv: &AliasTestDriver, label: &str, mut predicate: F)
 where
     F: FnMut(&[String]) -> bool,
@@ -737,6 +752,8 @@ async fn history_sync_resolves_canonical_space_aliases_and_fails_closed_otherwis
     )
     .await
     .expect("seed canonical live msg");
+    wait_for_completed_get_space(&drv, "ext_canon_1", 1).await;
+    wait_for_member_sync_idle(&h.ch, &h.con, "ext_canon_1").await;
     let calls_before = drv.get_space_calls().len();
 
     let cancel = CancellationToken::new();
