@@ -100,7 +100,7 @@ pub(crate) fn add_grant(
         &json!({"grant": id, "bot": bot, "scope": scope, "hours": hours, "decision": decision_id}),
     )?;
     tx.emit(steve_types::DomainEvent::from(
-        steve_types::VaultEvent::Vault {
+        steve_types::VaultEvent::VaultConfig {
             id: {
                 let value: String = item.id.clone();
                 steve_types::VaultItemId::from(value)
@@ -183,7 +183,7 @@ impl Vault {
                     &json!({"grant": grant_id, "bot": g.subject_id}),
                 )?;
                 tx.emit(steve_types::DomainEvent::from(
-                    steve_types::VaultEvent::Vault {
+                    steve_types::VaultEvent::VaultConfig {
                         id: {
                             let value: String = g.resource_id.clone();
                             steve_types::VaultItemId::from(value)

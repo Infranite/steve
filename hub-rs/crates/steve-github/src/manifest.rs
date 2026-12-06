@@ -377,7 +377,7 @@ impl GitHub {
                 &json!({"app_id": row.app_id, "slug": row.slug, "owner": row.owner}),
             )
             .map_err(ApiError::from)?;
-            crate::events::emit(tx, ws, &row.id);
+            crate::events::emit_config(tx, ws, &row.id);
             Ok::<_, VaultError>(())
         });
         if r.is_err() {

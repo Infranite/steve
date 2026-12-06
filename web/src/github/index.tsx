@@ -36,8 +36,10 @@ function mergeLinkedRepo(repos: GhRepo[], repo: GhRepo): GhRepo[] {
 }
 export type Load<T> = { s: "loading" } | { s: "error"; msg: string } | { s: "ok"; v: T }
 export const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-/** GET /github, re-read on the `gh` / `connection` stream notices and when the tab comes back into view */
-export function useOverview(events: readonly string[] = ["gh", "connection"]) {
+export const GH_CONFIG_EVENTS = ["gh_config", "connection"] as const
+
+/** GET /github, re-read on config-plane `gh_config` / `connection` stream notices and when the tab comes back into view */
+export function useOverview(events: readonly string[] = GH_CONFIG_EVENTS) {
   const [ov, setOv] = useState<Load<GhOverview>>({ s: "loading" })
   const load = useCallback(() => gh.overview().then((v) => setOv({ s: "ok", v })).catch((e) => {
     if (e instanceof Unauthenticated) { location.reload(); return }

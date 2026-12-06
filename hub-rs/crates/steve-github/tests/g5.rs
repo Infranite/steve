@@ -811,3 +811,108 @@ async fn repo_patch_op_enforces_connection_ownership_and_revoked_guards_on_apply
         .expect("repo");
     assert!(!row.enabled);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_config_emits_gh_config_while_webhook_sync_emits_gh() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    let types = |evs: &[steve_store::BusEvent]| -> Vec<String> {
+        evs.iter()
+            .filter_map(|e| {
+                serde_json::to_value(e)
+                    .ok()?
+                    .get("type")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+
+    // Setup created the app (1 gh_config), linked the repo (1 gh_config), and ran the first poll (data-plane gh).
+    let setup_types = types(&h.env.take_events());
+    assert_eq!(
+        setup_types.iter().filter(|t| *t == "gh_config").count(),
+        2,
+        "app create and repo link must emit 2 gh_config events, got {setup_types:?}"
+    );
+    let last_cfg = setup_types.iter().rposition(|t| t == "gh_config").unwrap();
+    let first_poll = setup_types.iter().position(|t| t == "gh");
+    assert!(
+        first_poll.is_none_or(|idx| idx > last_cfg),
+        "config setup ops must emit gh_config before initial poll emits gh, got {setup_types:?}"
+    );
+
+    // Explicit PATCH /github/repos/:id emits ONLY "gh_config", and repeat no-op PATCH emits [].
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo),
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(types(&h.env.take_events()), vec!["gh_config".to_string()]);
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo),
+        Some(&json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(types(&h.env.take_events()), vec!["gh_config".to_string()]);
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo),
+        Some(&json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(types(&h.env.take_events()).is_empty());
+
+    // Webhook PR event emits data-plane "gh" (never "gh_config").
+    let hook_router: Router = steve_github::hooks::routes(h.gh.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hook_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, hook_router).await;
+    });
+    h.fake
+        .set_webhook_target(&format!("http://{addr}/hooks/github"));
+    let d = h
+        .fake
+        .emit_fixture("pull_request.opened")
+        .await
+        .expect("emit pr");
+    assert_eq!(d.status, 202);
+    h.gh.settle().await;
+    hook_server.abort();
+    let hook_types = types(&h.env.take_events());
+    assert!(
+        hook_types.iter().any(|t| t == "gh"),
+        "webhook sync must emit data-plane gh, got {hook_types:?}"
+    );
+    assert!(
+        !hook_types.iter().any(|t| t == "gh_config"),
+        "webhook sync must not emit gh_config, got {hook_types:?}"
+    );
+
+    // Explicit DELETE /github/repos/:id (unlink) emits ONLY "gh_config".
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/github/repos/{}", h.repo),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let unlink_types = types(&h.env.take_events());
+    assert_eq!(unlink_types, vec!["gh_config".to_string()]);
+}

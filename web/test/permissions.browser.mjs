@@ -224,6 +224,43 @@ try {
     await page.close()
   }
 
+  // 4. DelegatedApprovalPanel ignores data-plane `decision` events and refreshes once on `delegated_approval_policy`
+  {
+    let delegatedGets = 0
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" })
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
+    await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const req = route.request(), u = new URL(req.url())
+      if (u.pathname === "/api/shell") return
+      if (u.pathname === "/api/permission-policy") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
+      if (u.pathname === "/api/permission-policy/delegated") {
+        delegatedGets += 1
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ policy: { enabled: false, min_confidence_pct: 80, categories: { tool_call: true, question: true, action: false, stall: true, acceptance: true }, revision: 0, actor: null }, editable: true, breaker: { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null }, stats: { approved: 0, rejected: 0, escalated: 0, blocked_red_line: 0, errors: 0 }, recent: [] }) })
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
+    })
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/permissions")
+    await page.locator('[data-delegated-approval]').waitFor()
+    await page.waitForTimeout(100)
+    delegatedGets = 0
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "decision", id: "dec_1" } }))
+    })
+    await page.waitForTimeout(550)
+    assert.equal(delegatedGets, 0, `DelegatedApprovalPanel must ignore data-plane decision events, got ${delegatedGets}`)
+    const [delegatedRefresh] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
+      page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "delegated_approval_policy" } }))
+      }),
+    ])
+    assert.equal(delegatedRefresh.status(), 200)
+    await page.waitForTimeout(150)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refresh once on delegated_approval_policy, got ${delegatedGets}`)
+    await page.close()
+  }
+
   assert.deepEqual(errors, [])
   console.log("permissions browser: ok")
 } finally {

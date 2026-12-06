@@ -25,8 +25,8 @@ use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::base::Viewer;
 use steve_store::testkit::channels::seed::personas_perf::{
-    BotEdgeCase, ScaledWorkspaceOpts, seed_bot_edge_workspace, seed_parity_workspace,
-    seed_scaled_workspace,
+    BotEdgeCase, ScaledWorkspaceOpts, seed_bot_edge_workspace, seed_owner_call_attrs,
+    seed_parity_workspace, seed_scaled_workspace,
 };
 use steve_store::testkit::count_read_queries;
 use steve_store::{BusEvent, NoPublisher, Store};
@@ -73,6 +73,14 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
         with_bots: true,
     });
 
+    let many = open_scaled(ScaledWorkspaceOpts {
+        account_count: 1_200,
+        active_spaces: 40,
+        inactive_spaces: 20,
+        extra_personas: 0,
+        with_bots: true,
+    });
+
     let (small_out, small_counts) = count_read_queries(|| {
         small
             .store
@@ -85,11 +93,21 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
             .read(|r| personas::list_out(r, &large.viewer))
             .expect("large list_out")
     });
+    let (many_out, many_counts) = count_read_queries(|| {
+        many.store
+            .read(|r| personas::list_out(r, &many.viewer))
+            .expect("many spaces list_out")
+    });
     assert_eq!(small_out.len(), 3);
     assert_eq!(large_out.len(), 3);
+    assert_eq!(many_out.len(), 3);
     assert_eq!(
         small_counts.statements, large_counts.statements,
         "list_out statement count must stay O(1) w.r.t. account count at fixed active space count (small={small_counts:?}, large={large_counts:?})"
+    );
+    assert_eq!(
+        small_counts.statements, many_counts.statements,
+        "list_out statement count must stay O(1) w.r.t. active/inactive space count (small={small_counts:?}, many={many_counts:?})"
     );
     assert!(
         large_counts.rows <= small_counts.rows + MAX_ACCOUNT_SCALE_ROW_DRIFT,
@@ -113,13 +131,75 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
             .read(|r| bindings::used_by(r, &large.viewer, &p_row))
             .expect("large used_by")
     });
+    let (_, many_single) = count_read_queries(|| {
+        many.store
+            .read(|r| bindings::used_by(r, &many.viewer, &p_row))
+            .expect("many spaces used_by")
+    });
     assert_eq!(
         small_single.statements, large_single.statements,
         "used_by statement count must stay O(1) w.r.t. account count at fixed active space count (small={small_single:?}, large={large_single:?})"
     );
+    assert_eq!(
+        small_single.statements, many_single.statements,
+        "used_by statement count must stay O(1) w.r.t. active/inactive space count (small={small_single:?}, many={many_single:?})"
+    );
     assert!(
         large_single.rows <= small_single.rows + MAX_ACCOUNT_SCALE_ROW_DRIFT,
         "used_by rows visited must not scan 1,200 accounts (small={small_single:?}, large={large_single:?})"
+    );
+}
+
+#[test]
+fn personas_list_out_loads_owner_profile_once_and_preserves_call_ext_scope() {
+    let one_ws = open_scaled(ScaledWorkspaceOpts {
+        account_count: 20,
+        active_spaces: 4,
+        inactive_spaces: 0,
+        extra_personas: 0,
+        with_bots: true,
+    });
+    let six_ws = open_scaled(ScaledWorkspaceOpts {
+        account_count: 20,
+        active_spaces: 4,
+        inactive_spaces: 0,
+        extra_personas: 5,
+        with_bots: true,
+    });
+    for w in [&one_ws, &six_ws] {
+        seed_owner_call_attrs(&w.store).expect("owner call attrs");
+    }
+
+    let (one_res, one_counts) = count_read_queries(|| {
+        one_ws
+            .store
+            .read(|r| personas::list_out(r, &one_ws.viewer))
+            .expect("3 personas")
+    });
+    let (six_res, six_counts) = count_read_queries(|| {
+        six_ws
+            .store
+            .read(|r| personas::list_out(r, &six_ws.viewer))
+            .expect("8 personas")
+    });
+    assert_eq!(one_res.len(), 3);
+    assert_eq!(six_res.len(), 8);
+    assert_eq!(
+        one_counts.statements, six_counts.statements,
+        "list_out must execute the same number of SQL queries regardless of persona count (3 vs 8): one={one_counts:?}, six={six_counts:?}"
+    );
+
+    let steve = six_res.iter().find(|p| p.id == "per_default").unwrap();
+    let oncall = six_res.iter().find(|p| p.id == "per_oncall").unwrap();
+    assert!(
+        steve.intro_preview.contains("归 Base Owner 管理"),
+        "expected Base Owner in {}",
+        steve.intro_preview
+    );
+    assert!(
+        oncall.intro_preview.contains("归 Oncall Boss 管理"),
+        "expected per-persona call_ext_scope override Oncall Boss in {}",
+        oncall.intro_preview
     );
 }
 

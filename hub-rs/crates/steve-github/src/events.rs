@@ -64,6 +64,15 @@ pub(crate) fn emit(w: &mut steve_store::W<'_>, ws: &str, id: &str) {
     ));
 }
 
+pub(crate) fn emit_config(w: &mut steve_store::W<'_>, ws: &str, id: &str) {
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::IntegrationsEvent::GhConfig {
+            id: id.to_owned(),
+            ws: ws.into(),
+        },
+    ));
+}
+
 /// Drops everything (until the integrator wires the real ones).
 pub struct NoSink;
 

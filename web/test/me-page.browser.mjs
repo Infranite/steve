@@ -6,6 +6,7 @@ const base = process.env.STEVE_TEST_WEB || 'http://127.0.0.1:5195'
 const page = await browser.newPage({ locale: 'zh-CN' })
 const errors = []; page.on('pageerror', e => errors.push(e.message))
 const puts = []
+let personasGets = 0, spacesGets = 0, holdingsGets = 0
 let png
 const attr = (id, key, value, source = 'me', status = 'confirmed') => ({id, key, label:key, value, source, source_label: source === 'me' ? '你确认' : 'Hub 用户资料', status, level:'public'})
 let contact = {id:'me1', name:'Morgan', is_me:true, kind:'real', aliases:[], rels:['me'], tags:[], org:null, avatar:null, note:'Long original note remains verbatim. '.repeat(30), status:'active', visibility:'private', profile:{checked:1,next_check:null,source:null,fields:{}},jobs:[],attrs:[attr('a1','call','Morgan'),attr('a2','call_external','Morgan Smith'),attr('a3','email','morgan@example.test','profile'),attr('a4','role','Engineer','agent','candidate'),attr('a5','project','Portable tools','agent','candidate')],teams:[],merges:[],reports_to:[]}
@@ -24,8 +25,9 @@ await page.route('**/api/**', async route => {
   contact={...contact, attrs:contact.attrs.map(a=>a.id===id?{...a,...body,source:body.status==='confirmed'?'me':a.source,source_label:body.status==='confirmed'?'你确认':a.source_label}:a)};data={ok:true}
  } else if (u.pathname === '/api/parties/me1/attrs' && method === 'POST') {
   const body=route.request().postDataJSON();contact={...contact,attrs:[...contact.attrs,attr('scope1',body.key,body.value)]};data={ok:true}
- } else if(u.pathname==='/api/personas') data=[{id:'persona1',name:'Project helper'}]
- else if(u.pathname==='/api/spaces') data=[{id:'space1',name:'Project room',status:'active'}]
+ } else if(u.pathname==='/api/personas') { personasGets++; data=[{id:'persona1',name:'Project helper'}] }
+ else if(u.pathname==='/api/spaces') { spacesGets++; data=[{id:'space1',name:'Project room',status:'active'}] }
+ else if(u.pathname==='/api/people/me1/holdings') { holdingsGets++; data={accounts:[],responsible:[{role:'owner',role_label:'负责人',source:'manual',status:'confirmed',decision_id:null,others:[],object:{object_type:'connection',object_id:'con_1',type_label:'Connection',name:'飞书 Bot',kind:null,detail:'',party_id:null}}]} }
  else if(u.pathname==='/api/accounts') data=[
   {id:'mail1', system:{id:'mail',name:'Email'},handle:'morgan@example.test',handle_opaque:false,source_label:'Connected',source:'manual'},
   {id:'mail2',system:{id:'mail',name:'Email'},handle:'work@example.test',handle_opaque:false,source_label:'Connected',source:'manual'},
@@ -39,6 +41,47 @@ await page.route('**/api/**', async route => {
 const fits = async () => assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,'no horizontal overflow')
 try {
  await page.goto(base+'/test/fixtures/people-management.html?me')
+ await page.locator('[data-me-facts]').waitFor()
+ await page.waitForTimeout(100)
+ personasGets = 0; spacesGets = 0; holdingsGets = 0
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'patch', ops: [] } }))
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'pty_other' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(personasGets, 0, 'MeFacts targets must not refetch /personas on patch events')
+ assert.equal(spacesGets, 0, 'MeFacts targets must not refetch /spaces on patch events')
+ assert.equal(holdingsGets, 0, 'ResponsibleSection must ignore patch and unrelated party events')
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'persona', id: 'persona1' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(personasGets, 1, 'MeFacts targets must refetch /personas on persona event')
+ assert.equal(spacesGets, 1, 'MeFacts targets must refetch /spaces on persona event')
+ holdingsGets = 0
+ await page.locator('[data-contact-tabs]').getByText('关联账号与资产').click()
+ await page.locator('[data-contact-tab="assets"]').waitFor()
+ await page.locator('[data-holdings]').waitFor()
+ await page.waitForTimeout(100)
+ holdingsGets = 0
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'patch', ops: [] } }))
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'pty_other' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(holdingsGets, 0, 'ResponsibleSection must ignore patch and unrelated party events on assets tab')
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'steward', object_type: 'connection', id: 'con_1' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(holdingsGets, 1, 'ResponsibleSection must refresh once on steward event')
+ holdingsGets = 0
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'me1' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(holdingsGets, 1, 'ResponsibleSection must refresh once on own party event')
+ await page.locator('[data-contact-tabs]').getByText('概览与资料').click()
  await page.locator('[data-me-facts]').waitFor()
  await page.locator('[data-platform-account="mail1"]').waitFor()
  assert.equal(await page.getByText('morgan@example.test',{exact:true}).count(),1,'matching account and fact share one address row')

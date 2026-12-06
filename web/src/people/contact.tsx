@@ -19,6 +19,7 @@ import { go, Page, Row, Meta, Empty, Tags, ItemNo, Status, Panel, Segmented } fr
 import { AskSteve, type Ctx } from "@/config-ui"
 import { nameOf, people, type AccountBrief, type Attr, type Contact, type Level, type Mem, type ProfileField } from "@/api/people"
 import { channelsApi } from "@/api/channels"
+import { fetchSharedPersonas } from "@/data/personas"
 import { useHubQuery } from "@/data/use-hub-query"
 import { LevelSel, Loading, PEOPLE_EVENTS, Section, act, codes, day, joinList, label, orgLine, relLabel, visLabel } from "@/people/common"
 import { disambiguateActors, formatActorName, partyActor } from "@/actor"
@@ -238,6 +239,8 @@ function Facts({ c, accounts, emails, onJob, onInspectIdentity, reload }: { c: C
   )
 }
 
+const ME_TARGET_EVENTS = ["persona", "space"] as const
+
 /** Structured facts, not a heuristic parser of a person's prose. Unknown custom facts stay visible.
  * Accounts/jobs are read from their owning modules; the Hub never probes the browser host or git. */
 function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact; accounts?: AccountBrief[] | null; onJob: () => void; onInspectIdentity: (key: string) => void; reload: () => void }) {
@@ -245,9 +248,9 @@ function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact
   const [adding, setAdding] = useState<string | null>(null)
   const [scope, setScope] = useState("persona"), [scopeId, setScopeId] = useState(""), [scopeName, setScopeName] = useState("")
   const targets = useHubQuery(["people", "me-targets"], async () => {
-    const [personas, spaces] = await Promise.all([channelsApi.personas(), channelsApi.spaces()])
+    const [personas, spaces] = await Promise.all([fetchSharedPersonas(), channelsApi.spaces()])
     return { persona: personas.map(p => ({ v: p.id, l: p.name })), space: spaces.filter(s => s.status === "active").map(s => ({ v: s.id, l: s.title || s.name })) }
-  }, { events: PEOPLE_EVENTS })
+  }, { events: ME_TARGET_EVENTS })
   const options = targets.data?.[scope as "persona" | "space"] ?? []
   // Preferences (starting with Timezone) sits directly below Address on the first screen so
   // the single timezone setting is immediately visible whenever "我" opens.

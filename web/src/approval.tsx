@@ -198,7 +198,7 @@ function DelegatedApprovalPanel() {
     queryKey: key,
     queryFn: ({ signal }) => approvalApi.getDelegated(signal),
   }, qc)
-  useHubEvents(["delegated_approval_policy", "decision"], () => void delegated.refetch(), 400)
+  useHubEvents(["delegated_approval_policy"], () => void delegated.refetch(), 400)
 
   const save = useMutation({
     mutationFn: (body: {

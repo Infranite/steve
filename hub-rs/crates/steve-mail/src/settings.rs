@@ -159,6 +159,7 @@ pub(crate) fn write_tx(
         connection_id,
         &json!({"fields": changed(before, after)}),
     )?;
+    crate::events::emit_config(tx, ws, connection_id);
     Ok(())
 }
 

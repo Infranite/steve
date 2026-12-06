@@ -15,7 +15,9 @@ import { go, Page, Group, Row, SectionLabel, Segmented, Meta, Empty, Panel, Sect
 import { Select } from "@/view-shared"
 import { botName, st, tm } from "@/store"
 import { useBusy, report } from "@/accounts/load"
+import { fetchSharedPersonas } from "@/data/personas"
 import { useHubQuery } from "@/data/use-hub-query"
+import { matchesSpaceViewEvent } from "@/channels/space-events"
 import { channelsApi, ATTENTION, BOT_NOTICES, LEVEL, MSG_STATUS, REPLY_AS_YOU, ROLE, attentionOf, spaceTitle, type Attention, type BotNotices, type ChanMessage, type Level, type ReplyAsYou, type Rule, type SpacePatch } from "@/api/channels"
 import { Conflicts, SpaceAvatar, kindLine } from "@/channels/space-bits"
 import { Rules, ruleText, ruleOk } from "@/channels/rules"
@@ -29,13 +31,15 @@ import { useT } from "@/i18n"
 /** how many recent messages the page shows before “全部 N 条” */
 const MSG_PREVIEW = 5
 
+export { matchesSpaceViewEvent }
+
 export function SpaceView({ id }: { id: string }) {
   const t = useT()
   const L = useHubQuery(["channels", "space", id], async () => {
     const s = await channelsApi.space(id)
-    const [acc, personas] = await Promise.all([channelsApi.account(s.connection_id), channelsApi.personas()])
+    const [acc, personas] = await Promise.all([channelsApi.account(s.connection_id), fetchSharedPersonas()])
     return { s, acc, personas }
-  }, { events: ["space", "chan_message", "persona", "channel"] })
+  }, { events: ["space", "chan_message", "persona", "channel"], filter: (e) => matchesSpaceViewEvent(e, id) })
   const [busy, act] = useBusy()
   const [duty, setDuty] = useState<string | null>(null), [rules, setRules] = useState<Rule[] | null>(null)
   const [older, setOlder] = useState<ChanMessage[]>([]), [more, setMore] = useState<"idle" | "loading" | "end">("idle"), [allMsgs, setAllMsgs] = useState(false)

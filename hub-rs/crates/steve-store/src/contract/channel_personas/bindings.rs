@@ -1,5 +1,7 @@
 //! Bindings of personas to accounts and spaces.
 
+use std::collections::HashMap;
+
 use sea_query::{Expr, ExprTrait, OnConflict, Order, Query};
 use serde::Serialize;
 
@@ -16,6 +18,29 @@ pub fn bound_id(r: &mut impl Read, ws: &str, account: &str, space: &str) -> Resu
             .and_where(Expr::col("space_id").eq(space)),
         |row| row.get(0),
     )
+}
+
+/// Loads all `(account_id, space_id) -> persona_id` bindings of `ws` in a single pass.
+pub fn list_map(r: &mut impl Read, ws: &str) -> Result<HashMap<String, HashMap<String, String>>> {
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (account_id, space_id, persona_id) in r.all(
+        Query::select()
+            .columns(["account_id", "space_id", "persona_id"])
+            .from("persona_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws)),
+        |row| {
+            Ok((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+            ))
+        },
+    )? {
+        out.entry(account_id)
+            .or_default()
+            .insert(space_id, persona_id);
+    }
+    Ok(out)
 }
 
 pub fn bind(
