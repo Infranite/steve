@@ -521,25 +521,49 @@ async fn a_dropped_call_cancels_its_job_and_the_process_dies() {
 }
 
 /// A timed-out Node job returns its phase and reaps its harness.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn an_execution_timeout_stops_the_job_without_a_retry() {
+    // Bounds cold Python startup before `GatewayPhase::Responding`; never waited in wall clock.
+    const EXECUTION_TIMEOUT_BUDGET: Duration = Duration::from_secs(30);
+
     let h = Local::new().await;
-    let call = h
-        .node(&["m1", "m2"])
-        .attempt(
-            "@hang",
-            Tier::Smart,
-            Duration::from_millis(1_500),
-            &ThinkTools::None,
-            None,
-        )
-        .await;
-    assert!(matches!(
-        call.result,
-        Err(steve_core::CoreError::Gateway(
-            steve_core::gateway::GatewayError::Timeout(TimeoutPhase::Execution)
-        ))
-    ));
+    let gw = h.node(&["m1", "m2"]);
+    let responding = Arc::new(tokio::sync::Notify::new());
+    let responded = responding.clone();
+    let on_text = move |text: &str| {
+        if text.contains("写到一半") {
+            responded.notify_one();
+        }
+    };
+    let call_fut = gw.attempt(
+        "@hang",
+        Tier::Smart,
+        EXECUTION_TIMEOUT_BUDGET,
+        &ThinkTools::None,
+        Some(&on_text),
+    );
+    let trigger_timeout = async {
+        tokio::time::timeout(EXECUTION_TIMEOUT_BUDGET, responding.notified())
+            .await
+            .expect("adapter emitted first chunk while hanging");
+        // `steve-acp/src/oneshot.rs:311-314` advances to `GatewayPhase::Responding` before
+        // emitting text events, so once `on_text` notifies on `"写到一半"`, `phase` is already `Responding`.
+        tokio::time::pause();
+        tokio::time::advance(EXECUTION_TIMEOUT_BUDGET).await;
+    };
+    let (call, ()) = tokio::join!(call_fut, trigger_timeout);
+    tokio::time::resume();
+
+    assert!(
+        matches!(
+            call.result,
+            Err(steve_core::CoreError::Gateway(
+                steve_core::gateway::GatewayError::Timeout(TimeoutPhase::Execution)
+            ))
+        ),
+        "unexpected execution timeout result: {:?}",
+        call.result
+    );
     assert_eq!(call.attempts, 1);
     assert_eq!(call.failures, ["m1: 网关在 execution 阶段超时"]);
     let pid: i32 = h.read("pid").trim().parse().unwrap();
