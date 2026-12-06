@@ -13,18 +13,25 @@ const me = { name: "我", party_id: "p_me" }, lei = { name: "李雷", party_id: 
 const rec = (id, at, direction, sender, text, more = {}) => ({ id, space_id: "sp_states", direction, sender, persona_id: null, on_behalf: "none", text, attachments: [], mentions: [], status: direction === "in" ? "received" : "sent", thread_key: null, reply_to: null, event_id: null, work_item_id: null, decision_id: null, created: now - at * min, sent: null, purged: null, basis: null, history: null, open_url: null, turn: null, ...more })
 const h = (state, more = {}) => ({ state, label: "", reason: "", error: null, item: null, decision: null, ...more })
 const records = [
-  rec("in_skip_mine", 16, "in", me, "/bot synthetic skip", { handling: h("skipped", { label: "不需要回复：没有明确的请求", reason: "起草器：没有明确的请求" }) }),
-  rec("in_skip_other", 15, "in", lei, "好的，收到", { handling: h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" }) }),
-  rec("in_video", 14, "in", lei, "[video]", { attachments: [{ type: "video", key: "v1" }] }),
-  rec("in_audio", 13, "in", lei, "[语音]", { attachments: [{ type: "audio", key: "a1" }] }),
-  rec("in_ok_img", 12, "in", lei, "[OK]", { attachments: [{ type: "image", name: "ok.png", url: "/api/chan-messages/in_ok_img/resources/0" }] }),
-  rec("in_todo_file", 11, "in", lei, "[TODO]", { attachments: [{ type: "file", name: "todo.txt", url: "/api/chan-messages/in_todo_file/resources/0" }] }),
-  rec("in_img_placeholder", 10, "in", lei, "[image]", { attachments: [{ type: "image", name: "photo.png", url: "/api/chan-messages/in_img_placeholder/resources/0" }] }),
-  rec("in_draft", 9, "in", me, "/bot draft synthetic answer", { decision_id: "dec_draft", handling: h("drafted", { decision: "dec_draft" }) }),
-  rec("in_esc_draft", 8, "in", lei, "下午变更窗口确认一下？", { decision_id: "dec_esc", handling: h("drafted", { decision: "dec_esc", out_message_id: "out_esc_draft" }) }),
-  rec("out_esc_draft", 7, "out", me, "确认，定在 15:00。", { on_behalf: "proxy", status: "draft", decision_id: "dec_esc", out: { status: "draft", decision: "dec_esc", error: null } }),
-  rec("out_blocked", 6, "out", me, "这条发不出去", { on_behalf: "proxy", out: { status: "blocked", decision: "dec_blk", error: refusal } }),
-  rec("out_unknown", 5, "out", me, "这条可能发出去了", { on_behalf: "proxy", out: { status: "unknown", decision: "dec_unk", error: null } }),
+  rec("in_skip_mine", 26, "in", me, "/bot synthetic skip", { handling: h("skipped", { label: "不需要回复：没有明确的请求", reason: "起草器：没有明确的请求" }) }),
+  rec("in_skip_other", 25, "in", lei, "好的，收到", { handling: h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" }) }),
+  rec("in_video", 24, "in", lei, "[video]", { attachments: [{ type: "video", key: "v1" }] }),
+  rec("in_audio", 23, "in", lei, "[语音]", { attachments: [{ type: "audio", key: "a1" }] }),
+  rec("in_ok_img", 22, "in", lei, "[OK]", { attachments: [{ type: "image", name: "ok.png", url: "/api/chan-messages/in_ok_img/resources/0" }] }),
+  rec("in_todo_file", 21, "in", lei, "[TODO]", { attachments: [{ type: "file", name: "todo.txt", url: "/api/chan-messages/in_todo_file/resources/0" }] }),
+  rec("in_img_placeholder", 20, "in", lei, "[image]", { attachments: [{ type: "image", name: "photo.png", url: "/api/chan-messages/in_img_placeholder/resources/0" }] }),
+  rec("in_draft", 19, "in", me, "/bot draft synthetic answer", { decision_id: "dec_draft", handling: h("drafted", { decision: "dec_draft" }) }),
+  rec("in_esc_draft", 18, "in", lei, "下午变更窗口确认一下？", { decision_id: "dec_esc", handling: h("drafted", { decision: "dec_esc", out_message_id: "out_esc_draft" }) }),
+  rec("out_esc_draft", 17, "out", me, "确认，定在 15:00。", { on_behalf: "proxy", status: "draft", decision_id: "dec_esc", out: { status: "draft", decision: "dec_esc", error: null } }),
+  rec("out_blocked", 16, "out", me, "这条发不出去", { on_behalf: "proxy", out: { status: "blocked", decision: "dec_blk", error: refusal } }),
+  rec("out_unknown", 15, "out", me, "这条可能发出去了", { on_behalf: "proxy", out: { status: "unknown", decision: "dec_unk", error: null } }),
+  rec("in_orphan_fail", 11, "in", lei, "账号移除前的回复", { handling: h("failed", { error: "账号已移除", out_message_id: "out_orphan_fail" }) }),
+  rec("out_orphan_fail", 10, "out", me, "孤立失败消息", { on_behalf: "proxy", status: "failed", out: { status: "failed", decision: null, error: null } }),
+  rec("in_orphan_blocked", 9, "in", lei, "退群前的回复", { handling: h("blocked", { error: "无法发送", out_message_id: "out_orphan_blocked" }) }),
+  rec("out_orphan_blocked", 8, "out", me, "孤立拦截消息", { on_behalf: "proxy", status: "failed", out: { status: "blocked", decision: null, error: null } }),
+  rec("in_orphan_unknown", 7, "in", lei, "未知结果孤立回复", { handling: h("unknown", { error: "超时未确认", out_message_id: "out_orphan_unknown" }) }),
+  rec("out_orphan_unknown", 6, "out", me, "孤立未知消息", { on_behalf: "proxy", status: "unknown", out: { status: "unknown", decision: null, error: null } }),
+  rec("in_unshown_fail", 5, "in", lei, "外发记录已分页移走", { handling: h("failed", { error: "网络超时", out_message_id: "out_paged_out" }) }),
   rec("out_sent", 4, "out", me, "这条发出去了", { on_behalf: "proxy", out: { status: "sent", decision: null, error: null } }),
 ]
 const channels = [{ connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 1, unread: 0 }]
@@ -82,6 +89,18 @@ try {
     assert.match(await msg("out_unknown").locator('[data-chan-out="unknown"]').innerText(), /可能已经发出，正在核对/)
     await msg("out_unknown").locator('[data-chan-out-decision="dec_unk"] [data-chan-out-review]').waitFor()
     assert.equal(await msg("out_unknown").locator("[data-im-as-you]").count(), 0)
+    // orphaned outbound fail/blocked/unknown rows with decision=null, error=null still hide the source message HandlingLine
+    assert.equal(await msg("in_orphan_fail").locator("[data-handling]").count(), 0)
+    assert.match(await msg("out_orphan_fail").locator('[data-chan-out="failed"]').innerText(), /没有发出去/)
+    assert.equal(await msg("out_orphan_fail").locator("[data-chan-out-decision]").count(), 0)
+    assert.equal(await msg("in_orphan_blocked").locator("[data-handling]").count(), 0)
+    assert.match(await msg("out_orphan_blocked").locator('[data-chan-out="blocked"]').innerText(), /渠道限制，未发送/)
+    assert.equal(await msg("out_orphan_blocked").locator("[data-chan-out-decision]").count(), 0)
+    assert.equal(await msg("in_orphan_unknown").locator("[data-handling]").count(), 0)
+    assert.match(await msg("out_orphan_unknown").locator('[data-chan-out="unknown"]').innerText(), /可能已经发出，正在核对/)
+    assert.equal(await msg("out_orphan_unknown").locator("[data-chan-out-decision]").count(), 0)
+    // when the outbound row is not in the visible window, the source message HandlingLine stays visible
+    assert.equal(await msg("in_unshown_fail").locator('[data-handling="failed"]').count(), 1)
     assert.equal(await msg("out_sent").locator("[data-chan-out]").count(), 0)
     await msg("out_sent").locator("[data-im-as-you]").waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))

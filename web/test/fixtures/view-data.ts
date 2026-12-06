@@ -103,6 +103,9 @@ export function fixtureCoverage(overrides: Partial<UsageCoverage> = {}): UsageCo
   }
 }
 
+/** Default age (5 minutes) for fixture decision cards so elapsed timers stay realistic. */
+const FIXTURE_DECISION_AGE_MS = 5 * 60_000
+
 export function decisionFixture(w: Wait): DecisionView {
   return decisionView({
     id: w.decision,
@@ -114,7 +117,7 @@ export function decisionFixture(w: Wait): DecisionView {
     draft: w.draft ?? "",
     options: w.options,
     requested_by: w.by,
-    created: 1,
+    created: Date.now() - FIXTURE_DECISION_AGE_MS,
     result: w.recovery ? { recovery: w.recovery } : null,
     space_id: w.space ?? null,
     tier: w.tier ?? "decide",

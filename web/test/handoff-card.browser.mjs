@@ -25,20 +25,24 @@ try {
         recordReads++
         if (readError) return route.fulfill({ status: 503, json: { error: "fixture readback failed" } })
         if (paged && !u.searchParams.has("before")) return route.fulfill({ json: { records: [{ id: "other", status: "sent", text: "别的消息" }], has_more: true, next: { before: 100, before_id: "older" } } })
+        const activeDecision = ["failed", "blocked", "unknown"].includes(status) ? "dec_f" : null
         return route.fulfill({ json: { records: [{ id: "cm_out", status, text: await page.evaluate(() => window.__body), sent: status === "sent" ? 1800000000000 : null,
-          open_url: "https://applink.feishu.cn/client/chat/open?openChatId=fixture", out: { status, decision: "dec_f", error: ["failed", "unknown"].includes(status) ? "渠道服务拒绝：target_forbidden (-32016)" : null } }], has_more: false, next: null } })
+          open_url: "https://applink.feishu.cn/client/chat/open?openChatId=fixture", out: { status, decision: activeDecision, error: activeDecision ? "渠道服务拒绝：target_forbidden (-32016)" : null } }], has_more: false, next: null } })
       }
       if (u.pathname.startsWith("/api/")) return route.fulfill({ status: 503, json: { error: "fixture" } })
       return route.continue()
     })
     const open = async (q = "") => {
-      readError = false; paged = false; recordReads = 0; status = q.includes("unknown") ? "unknown" : "failed"
+      readError = false; paged = false; recordReads = 0
+      status = q.includes("unknown") ? "unknown" : (q.includes("blocked") && !q.includes("blocked-legacy")) ? "blocked" : "failed"
       await page.goto(base + "/test/fixtures/handoff-card.html" + q)
       await page.locator("[data-decision-id]").first().waitFor()
       if (q.includes("en")) await page.waitForFunction(() => document.documentElement.lang === "en")
       if (q.includes("blocked") || q.includes("fail") || q.includes("unknown")) await page.locator(`[data-send-status="${status}"]`).waitFor()
     }
     const calls = () => page.evaluate(() => JSON.parse(JSON.stringify(window.__calls)))
+    const dismissCalls = () => page.evaluate(() => JSON.parse(JSON.stringify(window.__dismissCalls)))
+    const undoCalls = () => page.evaluate(() => JSON.parse(JSON.stringify(window.__undoCalls)))
     const card = page.locator("[data-decision-id]").first()
     const words = async () => card.evaluate((e) => [e.textContent, ...[...e.querySelectorAll("input,textarea")].map((x) => x.placeholder)].join(" ").replace(/\s+/g, " "))
     const noOverflow = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `no horizontal overflow at ${width}`)
@@ -121,7 +125,29 @@ try {
     assert.ok((await card.locator("[data-send-block]").innerText()).includes("不会授予外部权限"))
     assert.ok((await card.locator("[data-send-reason]").innerText()).includes("-32016"))
     assert.ok((await card.locator("[data-send-source]").innerText()).includes("cm_out"))
+    assert.equal(await card.locator("[data-send-stale]").count(), 0, "active blocked card is not stale")
+    assert.ok((await card.locator("[data-send-status=\"blocked\"]").innerText()).includes("渠道限制，未发送"))
+    assert.notEqual(await card.locator('[data-fail="retry"]').locator("xpath=ancestor::button").getAttribute("aria-disabled"), "true")
+    assert.notEqual(await card.locator('[data-fail="discard"]').locator("xpath=ancestor::button").getAttribute("aria-disabled"), "true")
+    assert.equal(await card.locator('[data-fail="rewrite"]').isDisabled(), false)
     if (shots) await page.screenshot({ path: `${shots}/blocked-${width}.png`, fullPage: true })
+
+    // Active blocked fail card dismiss: clickable in "…" menu, discards via Hub with undoable toast, Undo reopens.
+    await page.evaluate(() => { window.__dismissUndoable = true; window.__dismissCalls.length = 0; window.__undoCalls.length = 0 })
+    await card.locator("[data-decision-more]").click()
+    await page.locator("[data-dismiss]").waitFor({ state: "visible" })
+    assert.equal(await page.locator("[data-dismiss]").getAttribute("aria-disabled"), null)
+    await page.locator("[data-dismiss]").click()
+    await page.waitForFunction(() => window.__dismissCalls.length === 1)
+    assert.equal((await dismissCalls())[0].id, "dec_f")
+    await page.locator("[data-closed]").waitFor()
+    const activeToast = page.locator("[data-toast-id]").filter({ hasText: "已撤回，这条回复不发出" }).first()
+    await activeToast.waitFor({ state: "visible" })
+    await activeToast.locator(".ui-tsc__action", { hasText: "撤销" }).waitFor({ state: "visible" })
+    await activeToast.locator(".ui-tsc__action", { hasText: "撤销" }).click()
+    await page.waitForFunction(() => window.__undoCalls.length === 1)
+    assert.equal((await undoCalls())[0].id, "dec_f")
+    await page.locator('[data-decision-id="dec_f"]').waitFor({ state: "visible" })
 
     // The review input is prefilled, multiline, and an unsuccessful submission retains edits.
     await card.locator('[data-fail="rewrite"]').click()
@@ -195,6 +221,29 @@ try {
     await click('[data-fail="discard"]')
     assert.deepEqual(await calls(), [{ id: "dec_f", choice: "discard" }])
 
+    // Already sent elsewhere (`out.decision === null`): send actions stay locked, yet Withdraw remains enabled without a broken Undo button.
+    await open("?blocked")
+    status = "sent"
+    await page.evaluate(() => { window.__calls.length = 0; window.__dismissCalls.length = 0; window.__dismissUndoable = false; window.__reload() })
+    await card.locator('[data-send-status="sent"]').waitFor()
+    await card.locator("[data-send-stale]").waitFor()
+    assert.equal(await card.locator('[data-fail="retry"]').locator("xpath=ancestor::button").getAttribute("aria-disabled"), "true", "sent elsewhere locks retry")
+    assert.equal(await card.locator('[data-fail="discard"]').locator("xpath=ancestor::button").getAttribute("aria-disabled"), "true", "sent elsewhere locks discard")
+    assert.equal(await card.locator('[data-fail="rewrite"]').isDisabled(), true, "sent elsewhere locks rewrite")
+    await card.locator('[data-fail="retry"]').click({ force: true })
+    await card.locator('[data-fail="discard"]').click({ force: true })
+    assert.deepEqual(await calls(), [], "locked send actions send no decide calls")
+    await card.locator("[data-decision-more]").click()
+    await page.locator("[data-dismiss]").waitFor({ state: "visible" })
+    assert.equal(await page.locator("[data-dismiss]").getAttribute("aria-disabled"), null, "Withdraw must stay enabled when card is stale")
+    await page.locator("[data-dismiss]").click()
+    await page.waitForFunction(() => window.__dismissCalls.length === 1)
+    assert.equal((await dismissCalls())[0].id, "dec_f")
+    await page.locator("[data-closed]").waitFor()
+    const staleToast = page.locator("[data-toast-id]").filter({ hasText: "已撤回，不再提醒" }).first()
+    await staleToast.waitFor({ state: "visible" })
+    assert.equal(await staleToast.locator(".ui-tsc__action").count(), 0, "non-undoable dismiss must not show Undo button")
+
     // Status failures are visible; older records are paged by their own id, then manual refresh recovers.
     await open("?blocked-legacy")
     readError = true
@@ -211,7 +260,7 @@ try {
 
     await open("?blocked&en")
     text = await words()
-    for (const word of ["Full proposed message", "Retry after restoring access", "Edit reply", "Don't send it", "does not grant external permissions"]) assert.ok(text.includes(word), word)
+    for (const word of ["Full proposed message", "Channel restricted; not sent", "Retry after restoring access", "Edit reply", "Don't send it", "does not grant external permissions"]) assert.ok(text.includes(word), word)
     await noOverflow()
     assert.deepEqual(errors, [])
     await page.close()
