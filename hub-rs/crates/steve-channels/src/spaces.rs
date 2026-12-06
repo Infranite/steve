@@ -663,6 +663,7 @@ fn locate_or_create_inner(
             w.emit(steve_types::ChannelsEvent::Space {
                 ws: n.ws.into(),
                 id: s.id.clone().into(),
+                kind: steve_types::SpaceEventKind::Config,
             });
         }
         let space = if saw || attached || reactivated || reset_counts {
@@ -1620,6 +1621,7 @@ pub fn patch(
     w.emit(steve_types::ChannelsEvent::Space {
         id: id.into(),
         ws: ws.as_str().into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(s)
 }

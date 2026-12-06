@@ -1466,7 +1466,12 @@ fn set_flow(
         space,
         &json!({ "flow_id": flow.or(before.flow_id.as_deref()) }),
     )?;
-    steve_store::channel_spaces::registration::emit(w, &viewer.ws, space);
+    steve_store::channel_spaces::registration::emit(
+        w,
+        &viewer.ws,
+        space,
+        steve_types::SpaceEventKind::Config,
+    );
     Ok(())
 }
 

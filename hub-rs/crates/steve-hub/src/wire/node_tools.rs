@@ -2000,6 +2000,7 @@ pub(crate) mod tests {
                         bot_member_count: None,
                         verified_conn: None,
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok((conn_id, me_party.id, dm_id))
@@ -2364,6 +2365,7 @@ pub(crate) mod tests {
                         bot_member_count: Some(0),
                         verified_conn: None,
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok((conn_id, me_party.id, sp))
@@ -2677,6 +2679,7 @@ pub(crate) mod tests {
                         bot_member_count: Some(0),
                         verified_conn: Some(&conn_id),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok((conn_id, me_party.id, sp))
@@ -2869,6 +2872,7 @@ pub(crate) mod tests {
                         bot_member_count: Some(0),
                         verified_conn: None,
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok::<_, steve_store::StoreError>(())
@@ -3033,6 +3037,7 @@ pub(crate) mod tests {
                         bot_member_count: Some(0),
                         verified_conn: Some(&conn_id),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok((conn_id, me_party.id, sp))
@@ -3334,6 +3339,7 @@ pub(crate) mod tests {
                         bot_member_count: Some(0),
                         verified_conn: Some(&conn_id),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok::<_, steve_store::StoreError>(other_acc.id)
@@ -3382,6 +3388,7 @@ pub(crate) mod tests {
                         bot_member_count: Some(0),
                         verified_conn: Some(&conn_id),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok::<_, steve_store::StoreError>(())

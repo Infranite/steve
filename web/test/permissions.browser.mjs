@@ -226,6 +226,83 @@ try {
     await page.close()
   }
 
+  // 4. DelegatedApprovalPanel ignores `decision`, refreshes once on `delegated_approval_policy`,
+  //    refreshes when tab becomes visible after cooldown, and refetches on remount (`staleTimeMs: 0`).
+  {
+    const PERMISSIONS_CLOCK_START_MS = Date.UTC(2030, 0, 1, 12, 0, 0)
+    // Exceeds DELEGATED_POLICY_DEBOUNCE_MS (400ms) so any unintended debounced refetch would fire.
+    const DELEGATED_DEBOUNCE_FLUSH_MS = 550
+    // Exceeds VISIBLE_REFETCH_COOLDOWN_MS (30_000ms) so the visibility transition passes cooldown.
+    const VISIBLE_REFETCH_COOLDOWN_ADVANCE_MS = 31_000
+
+    let delegatedGets = 0
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" })
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.clock.install({ time: PERMISSIONS_CLOCK_START_MS })
+    await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
+    await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const req = route.request(), u = new URL(req.url())
+      if (u.pathname === "/api/shell") return
+      if (u.pathname === "/api/permission-policy") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
+      if (u.pathname === "/api/permission-policy/delegated") {
+        delegatedGets += 1
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ policy: { enabled: false, min_confidence_pct: 80, categories: { tool_call: true, question: true, action: false, stall: true, acceptance: true }, revision: 0, actor: null }, editable: true, breaker: { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null }, stats: { approved: 0, rejected: 0, escalated: 0, blocked_red_line: 0, errors: 0 }, recent: [] }) })
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
+    })
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/permissions")
+    await page.locator('[data-delegated-approval]').waitFor()
+    await page.clock.runFor(50)
+    delegatedGets = 0
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "decision", id: "dec_1" } }))
+    })
+    await page.clock.runFor(DELEGATED_DEBOUNCE_FLUSH_MS)
+    assert.equal(delegatedGets, 0, `DelegatedApprovalPanel must ignore data-plane decision events, got ${delegatedGets}`)
+
+    const [delegatedRefresh] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
+      (async () => {
+        await page.evaluate(() => {
+          window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "delegated_approval_policy" } }))
+        })
+        await page.clock.runFor(DELEGATED_DEBOUNCE_FLUSH_MS)
+      })(),
+    ])
+    assert.equal(delegatedRefresh.status(), 200)
+    await page.clock.runFor(50)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refresh once on delegated_approval_policy, got ${delegatedGets}`)
+
+    delegatedGets = 0
+    await page.clock.fastForward(VISIBLE_REFETCH_COOLDOWN_ADVANCE_MS)
+    const [visibleRefresh] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
+      page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true })
+        document.dispatchEvent(new Event("visibilitychange"))
+        Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
+        document.dispatchEvent(new Event("visibilitychange"))
+      }),
+    ])
+    assert.equal(visibleRefresh.status(), 200)
+    await page.clock.runFor(50)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refresh once when tab becomes visible, got ${delegatedGets}`)
+
+    delegatedGets = 0
+    await page.evaluate(() => { location.hash = "#/settings/look" })
+    await page.locator('[data-delegated-approval]').waitFor({ state: "detached" })
+    const [remountRefresh] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
+      page.evaluate(() => { location.hash = "#/settings/permissions" }),
+    ])
+    assert.equal(remountRefresh.status(), 200)
+    await page.locator('[data-delegated-approval]').waitFor()
+    await page.clock.runFor(50)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refetch on remount (staleTimeMs: 0), got ${delegatedGets}`)
+    await page.close()
+  }
+
   assert.deepEqual(errors, [])
   console.log("permissions browser: ok")
 } finally {

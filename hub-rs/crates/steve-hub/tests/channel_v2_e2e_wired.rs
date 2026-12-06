@@ -778,6 +778,7 @@ impl IsolatedHubEnv {
                         bot_member_count: Some(1),
                         verified_conn: Some(conn_id),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now_ms,
                 )?;
                 if let Some(mark) = ai_mark {

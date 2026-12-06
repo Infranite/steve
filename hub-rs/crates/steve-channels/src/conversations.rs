@@ -4862,6 +4862,7 @@ mod tests {
                         bot_member_count: Some(1),
                         verified_conn: Some(&bot_con),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 let empty = json!([]);

@@ -453,6 +453,7 @@ async fn utf7_folder_names_and_settings() {
     };
     let e = h.mail.patch_settings(&me(), &conn, &bad).unwrap_err();
     assert_eq!(e.to_string(), "参数不对：send_delay_s、sync_days");
+    h.env.take_events();
     let ok = steve_mail::settings::SettingsPatch {
         signature: Some("— Peng".into()),
         send_delay_s: Some(30),
@@ -462,6 +463,19 @@ async fn utf7_folder_names_and_settings() {
     assert_eq!(
         (s.signature.as_str(), s.send_delay_s, s.revision),
         ("— Peng", 30, 2)
+    );
+    let cfg_evs = h.env.take_events();
+    assert!(
+        cfg_evs.iter().any(|ev| {
+            let v = serde_json::to_value(ev).unwrap();
+            v["type"] == "mail_config" && v["id"] == conn && v["ws"] == steve_modules::testkit::WS
+        }),
+        "changing mail settings must emit mail_config, got {cfg_evs:?}"
+    );
+    let _ = h.mail.patch_settings(&me(), &conn, &ok).unwrap();
+    assert!(
+        h.env.take_events().is_empty(),
+        "unchanged mail settings patch must emit 0 events"
     );
     assert_eq!(db::mail_account_revisions(h.env.store(), &conn), 1);
     let other = steve_modules::testkit::caller(steve_modules::testkit::WS2, ME);

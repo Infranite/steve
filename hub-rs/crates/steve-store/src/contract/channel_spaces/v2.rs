@@ -80,6 +80,7 @@ pub fn update_meta(
     ws: &str,
     space_id: &str,
     u: &SpaceV2MetaUpdate<'_>,
+    kind: steve_types::SpaceEventKind,
     updated_at: i64,
 ) -> Result<bool> {
     let effective_boundary =
@@ -184,6 +185,7 @@ pub fn update_meta(
     w.emit(steve_types::ChannelsEvent::Space {
         id: space_id.into(),
         ws: ws.into(),
+        kind,
     });
     Ok(true)
 }
@@ -196,6 +198,7 @@ pub fn update_presentation_meta(
     space_id: &str,
     avatar_asset_id: Option<&str>,
     native_url: Option<&str>,
+    kind: steve_types::SpaceEventKind,
     updated_at: i64,
 ) -> Result<bool> {
     let d = w.db().dialect();
@@ -219,6 +222,7 @@ pub fn update_presentation_meta(
     w.emit(steve_types::ChannelsEvent::Space {
         id: space_id.into(),
         ws: ws.into(),
+        kind,
     });
     Ok(true)
 }

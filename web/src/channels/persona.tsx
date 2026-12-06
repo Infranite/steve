@@ -14,6 +14,7 @@ import { go, Page, Group, Row, SectionLabel, Empty, Panel, Chevron, Blank } from
 import { Select } from "@/view-shared"
 import { st, botName } from "@/store"
 import { useBusy } from "@/accounts/load"
+import { usePersonas } from "@/data/personas"
 import { useHubQuery } from "@/data/use-hub-query"
 import { channelsApi, type Persona, type Reveal } from "@/api/channels"
 import { ActorAvatar } from "@/components/actor-avatar"
@@ -30,7 +31,7 @@ const usedText = (p: Persona) => {
  *  configuration pages lay them out */
 export function PersonasSection({ bot, panel = false }: { bot?: string; panel?: boolean }) {
   const t = useT()
-  const L = useHubQuery(["channels", "personas"], () => channelsApi.personas(), { events: ["persona", "space", "channel"] })
+  const L = usePersonas()
   const [busy, act] = useBusy()
   if (L.loading) return <div className="flex justify-center py-10"><Spinner className="size-5 text-muted-foreground" /></div>
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
