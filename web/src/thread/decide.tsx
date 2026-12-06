@@ -44,7 +44,8 @@ const toolOptions = (w: Wait) => {
   return { always: opts.find((o) => o.kind === "allow_always"), once: opts.find((o) => o.kind === "allow_once") }
 }
 const kindLabel = (w: Wait) => (w.subject === "tool_call" ? tr("core:wait.tool") : w.subject === "release" ? tr("core:wait.release") : w.subject === "no_executor" ? tr("core:wait.noExecutor") : w.subject === GITHUB_PR_MERGE ? tr("core:wait.prMerge") : WT[w.type])
-export const busyOf = (w: Wait) => st.pendingActions.has("decision:" + w.decision) || st.submittedChannelDecisions.has(w.decision) || st.inactiveChannelDecisions.has(w.decision) || !!channelAnswer(w)
+export const submittingOf = (w: Wait) => st.pendingActions.has("decision:" + w.decision) || st.submittedChannelDecisions.has(w.decision) || !!channelAnswer(w)
+export const busyOf = (w: Wait) => submittingOf(w) || st.inactiveChannelDecisions.has(w.decision)
 
 /** the card's labels in the UI language ("later" folds the card here; above the composer it reads Hide, next to the Hub's remind-me-later) */
 export const dcLabels = (): Partial<DecisionCardLabels> => ({
@@ -64,7 +65,7 @@ function TaskLink({ i, w }: { i: Item; w: Wait }) {
 
 /** the head's own controls: who waits since when, remind me later, withdraw the card or give up the item */
 export function CardTools({ i, w }: { i: Item; w: Wait }) {
-  const t = useT(), busy = busyOf(w)
+  const t = useT(), busy = busyOf(w), dismissBusy = submittingOf(w)
   const [confirmDrop, setConfirmDrop] = useState<ItemConfirmAction | null>(null)
   return <span className="flex min-w-0 items-center gap-0.5 type-footnote text-muted-foreground">
     <span className="mr-1 max-w-48 truncate max-sm:hidden">{t("core:card.waited", { bot: botName(w.by === "steve" ? "steve" : w.by), since: w.since })}</span>
@@ -77,7 +78,7 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("common:action.more")} className="text-muted-foreground" data-decision-more={i.id} />}><EllipsisIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52">
-        {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={busy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : "core:card.dismiss")}</DropdownMenuItem>}
+        {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={dismissBusy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : "core:card.dismiss")}</DropdownMenuItem>}
         {i.id && <><DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" disabled={busy} onClick={() => setConfirmDrop({ kind: "drop", itemId: i.id })} data-drop-item={i.id}><BanIcon />{t("core:card.dropItem")}</DropdownMenuItem></>}
       </DropdownMenuContent>
