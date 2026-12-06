@@ -1,102 +1,16 @@
-//! 174: close open legacy item-less failure notices without a causal_key (#1125).
-
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+//! 174: close open unkeyed item-less failure notices (#1125).
 
 use rusqlite::{Connection, params};
 use serde_json::json;
 use steve_store::{NoPublisher, Store, Views, WS, db};
 
-type CounterKey = (String, BTreeMap<String, String>);
-
-#[derive(Default)]
-struct CounterRecorder(Mutex<BTreeMap<CounterKey, u64>>);
-
-struct LocalRecorder(Arc<CounterRecorder>);
-
-struct CounterHandle(CounterKey, Arc<CounterRecorder>);
-
-impl metrics::CounterFn for CounterHandle {
-    fn increment(&self, value: u64) {
-        *self.1.0.lock().unwrap().entry(self.0.clone()).or_default() += value;
-    }
-
-    fn absolute(&self, value: u64) {
-        self.1.0.lock().unwrap().insert(self.0.clone(), value);
-    }
-}
-
-impl metrics::Recorder for LocalRecorder {
-    fn describe_counter(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn describe_gauge(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn describe_histogram(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn register_counter(
-        &self,
-        key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Counter {
-        let labels = key
-            .labels()
-            .map(|l| (l.key().to_owned(), l.value().to_owned()))
-            .collect();
-        metrics::Counter::from_arc(Arc::new(CounterHandle(
-            (key.name().to_owned(), labels),
-            self.0.clone(),
-        )))
-    }
-    fn register_gauge(
-        &self,
-        _key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Gauge {
-        metrics::Gauge::noop()
-    }
-    fn register_histogram(
-        &self,
-        _key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        metrics::Histogram::noop()
-    }
-}
-
 #[test]
-fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
-    let matches: Vec<usize> = db::MIGRATIONS
+fn migration_174_closes_unkeyed_itemless_failures_idempotently() {
+    let migration_sql = include_str!("../migrations/174.sql");
+    let before = db::MIGRATIONS
         .iter()
-        .enumerate()
-        .filter(|(_, sql)| {
-            sql.contains("closed_by = 'cleanup'")
-                && sql.contains("causal_key")
-                && sql.contains("RETURNING")
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-    assert_eq!(matches.len(), 1, "expected exactly one cleanup migration");
-    let before = matches[0];
-    assert_eq!(
-        before,
-        db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX,
-        "update db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX when renumbering migration 174"
-    );
+        .position(|sql| *sql == migration_sql)
+        .expect("174.sql registered in db::MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve_174.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
@@ -114,14 +28,14 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
             "notice": {
                 "kind": "system",
                 "level": "fail",
-                "ref": "n_legacy_coded",
+                "ref": "n_unkeyed_coded",
                 "code": "hub.notice.outbox_dead"
             }
         })
         .to_string();
         c.execute(
             "INSERT INTO messages(id,workspace_id,space,author,text,meta,created)
-             VALUES('m_host_coded','default','steve','steve','legacy dead outbox',?1,100)",
+             VALUES('m_host_coded','default','steve','steve','unkeyed dead outbox',?1,100)",
             params![host_meta],
         )
         .unwrap();
@@ -130,17 +44,17 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
             (id,workspace_id,causal_key,host_message_id,kind,level,item_id,text,code,params,closed_at,closed_by,created)
             VALUES(?1,'default',?2,?3,?4,?5,?6,?7,?8,NULL,?9,?10,?11)";
 
-        // (a) Open legacy unkeyed item-less fail (coded, with main-thread host line) -> closed='cleanup'
+        // (a) Open unkeyed item-less fail (coded, with main-thread host line) -> closed='cleanup'
         c.execute(
             insert_notice,
             params![
-                "n_legacy_coded",
+                "n_unkeyed_coded",
                 Option::<&str>::None,
                 Some("m_host_coded"),
                 "system",
                 "fail",
                 Option::<&str>::None,
-                "legacy dead outbox",
+                "unkeyed dead outbox",
                 Some("hub.notice.outbox_dead"),
                 Option::<i64>::None,
                 Option::<&str>::None,
@@ -149,17 +63,17 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
         )
         .unwrap();
 
-        // (b) Open legacy unkeyed item-less fail (uncoded, blank item_id and whitespace causal_key) -> closed='cleanup'
+        // (b) Open unkeyed item-less fail (uncoded, blank item_id and whitespace causal_key) -> closed='cleanup'
         c.execute(
             insert_notice,
             params![
-                "n_legacy_uncoded",
+                "n_unkeyed_uncoded",
                 Some("   "),
                 Option::<&str>::None,
                 "security",
                 "fail",
                 Some(""),
-                "legacy uncoded alert",
+                "unkeyed uncoded alert",
                 Option::<&str>::None,
                 Option::<i64>::None,
                 Option::<&str>::None,
@@ -225,7 +139,7 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
         )
         .unwrap();
 
-        // (e) Already-closed legacy unkeyed fail notice -> closed_at & closed_by untouched
+        // (e) Already-closed unkeyed fail notice -> closed_at & closed_by untouched
         c.execute(
             insert_notice,
             params![
@@ -245,9 +159,7 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
         .unwrap();
     }
 
-    let rec = Arc::new(CounterRecorder::default());
-    let local = LocalRecorder(rec.clone());
-    let store = metrics::with_local_recorder(&local, || Store::open(&path, NoPublisher).unwrap());
+    let store = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
     let row_state = |id: &str| -> (Option<i64>, Option<String>) {
@@ -267,11 +179,11 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
         .unwrap();
     assert_eq!(total_rows, 6);
 
-    let (coded_closed_at, coded_closed_by) = row_state("n_legacy_coded");
+    let (coded_closed_at, coded_closed_by) = row_state("n_unkeyed_coded");
     assert!(coded_closed_at.is_some());
     assert_eq!(coded_closed_by.as_deref(), Some("cleanup"));
 
-    let (uncoded_closed_at, uncoded_closed_by) = row_state("n_legacy_uncoded");
+    let (uncoded_closed_at, uncoded_closed_by) = row_state("n_unkeyed_uncoded");
     assert!(uncoded_closed_at.is_some());
     assert_eq!(uncoded_closed_by.as_deref(), Some("cleanup"));
 
@@ -290,39 +202,16 @@ fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
     let host_meta_out: serde_json::Value = serde_json::to_value(&host_view[0].meta).unwrap();
     assert_eq!(host_meta_out["notice"]["closed"], json!(true));
 
-    // Metrics captured exact post-commit migration-closed counts by code.
-    {
-        let counts = rec.0.lock().unwrap();
-        let closed_metric = |code: &str| -> u64 {
-            let mut labels = BTreeMap::new();
-            labels.insert("code".into(), code.into());
-            labels.insert("outcome".into(), "closed_migration".into());
-            counts
-                .get(&("steve_thread_notices_total".into(), labels))
-                .copied()
-                .unwrap_or(0)
-        };
-        assert_eq!(closed_metric("hub.notice.outbox_dead"), 1);
-        assert_eq!(closed_metric("uncoded"), 1);
-    }
-
     // Re-running migration SQL is idempotent (touches 0 rows and preserves timestamps).
     let c = Connection::open(&path).unwrap();
-    let returned: Vec<String> = c
-        .prepare(db::MIGRATIONS[before])
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert!(returned.is_empty());
+    c.execute_batch(db::MIGRATIONS[before]).unwrap();
     assert_eq!(c.changes(), 0);
     assert_eq!(
-        row_state("n_legacy_coded"),
+        row_state("n_unkeyed_coded"),
         (coded_closed_at, coded_closed_by)
     );
     assert_eq!(
-        row_state("n_legacy_uncoded"),
+        row_state("n_unkeyed_uncoded"),
         (uncoded_closed_at, uncoded_closed_by)
     );
     assert_eq!(

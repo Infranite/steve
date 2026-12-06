@@ -331,7 +331,7 @@ impl Channels {
         excerpt: &str,
         why: &str,
     ) {
-        let (class, fallback) = match verdict {
+        let (class, default_text) = match verdict {
             steve_store::notify::TriggerGuardVerdict::Probe => {
                 let sender_id = plan
                     .sender_party_id
@@ -376,7 +376,7 @@ impl Channels {
             &plan.ws,
             "security",
             class,
-            &fallback,
+            &default_text,
             verdict.code(),
             &params,
         ) {

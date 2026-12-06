@@ -469,7 +469,7 @@ mod tests {
             "default",
             "system",
             NoticeClass::itemless_fail(NoticeCause::OutboxDead {
-                consumer_id: "test_legacy_system",
+                consumer_id: "test_uncoded_system",
             }),
             "自定义系统提醒",
         )
@@ -525,7 +525,7 @@ mod tests {
             let probe = render_notice(
                 Some("hub.notice.trigger_guard_probe"),
                 Some(&probe_params),
-                "fallback",
+                "default_text",
             );
             assert!(
                 probe.contains("Alice") && probe.contains("Ops") && probe.contains("declined"),
@@ -534,7 +534,7 @@ mod tests {
             let unsure = render_notice(
                 Some("hub.notice.trigger_guard_unsure"),
                 Some(&unsure_params),
-                "fallback",
+                "default_text",
             );
             assert!(
                 unsure.contains("Bob") && unsure.contains("Support") && unsure.contains("review"),
@@ -546,7 +546,7 @@ mod tests {
             let probe = render_notice(
                 Some("hub.notice.trigger_guard_probe"),
                 Some(&probe_params),
-                "fallback",
+                "default_text",
             );
             assert!(
                 probe.contains("Alice") && probe.contains("尝试获取 Steve 的信息"),
@@ -555,7 +555,7 @@ mod tests {
             let unsure = render_notice(
                 Some("hub.notice.trigger_guard_unsure"),
                 Some(&unsure_params),
-                "fallback",
+                "default_text",
             );
             assert!(
                 unsure.contains("Bob") && unsure.contains("拿不准能不能回答"),

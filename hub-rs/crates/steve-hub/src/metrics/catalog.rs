@@ -2015,7 +2015,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_thread_notices_total",
         Count,
-        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered, closed_migration).",
+        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered).",
     ),
     MetricSpec::counter(
         "steve_thread_persisted_steps_total",

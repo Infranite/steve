@@ -7,11 +7,6 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 
 use crate::{Result, StoreError};
 
-/// 0-based index in [`MIGRATIONS`] of the one-time legacy item-less failure cleanup migration (#1125).
-pub const LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX: usize = 173;
-const LEGACY_ITEMLESS_FAIL_CLEANUP_MARKER: &str = "closed_by = 'cleanup'";
-const LEGACY_ITEMLESS_FAIL_CLEANUP_RETURNING: &str = "RETURNING";
-
 /// The migrations, in order. Index `i` brings the schema from version `i` to `i + 1`. A released one is
 /// frozen (`migrations/LOCK`); a change goes into a new migration, with its columns added to the row
 /// types (`row_types_follow_column_order` fails until they match).
@@ -365,7 +360,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/172.sql"),
     // 173: typed failure facts of Hub-run Node upgrades; `error` stays the plain English diagnostic.
     include_str!("../migrations/173.sql"),
-    // 174: close open legacy item-less failure notices without a causal_key (#1125).
+    // 174: close open unkeyed item-less failure notices (#1125).
     include_str!("../migrations/174.sql"),
 ];
 
@@ -1533,34 +1528,11 @@ fn converge_ext_ws_caps_migration_161(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Run the single-statement legacy item-less failure cleanup (`UPDATE ... RETURNING`) and count
-/// closed rows per structured notice code.
-fn run_legacy_itemless_fail_cleanup_migration(
-    tx: &Connection,
-    sql: &str,
-) -> Result<Vec<(String, u64)>> {
-    if !sql.contains(LEGACY_ITEMLESS_FAIL_CLEANUP_MARKER)
-        || !sql.contains(LEGACY_ITEMLESS_FAIL_CLEANUP_RETURNING)
-    {
-        return Err(StoreError::Migration(format!(
-            "LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX ({LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX}) does not point to the legacy item-less fail cleanup migration"
-        )));
-    }
-    let mut counts = std::collections::BTreeMap::<String, u64>::new();
-    let mut stmt = tx.prepare(sql)?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        *counts.entry(row?).or_default() += 1;
-    }
-    Ok(counts.into_iter().collect())
-}
-
 /// The migrations after `cur` and the version row, in one transaction. IMMEDIATE: another process
 /// (the upgrade supervisor) may open the same file, and the write lock is taken up front, where the
 /// busy timeout applies, instead of at the first write.
 fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>) -> Result<()> {
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
-    let mut legacy_fail_cleanup_closed: Vec<(String, u64)> = Vec::new();
     for (i, m) in MIGRATIONS.iter().enumerate().skip(cur.max(0) as usize) {
         if let Some(progress) = progress {
             progress.report((i + 1) as u32, false);
@@ -1587,10 +1559,6 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
         if i == 160 {
             tx.execute_batch(m)?;
             converge_ext_ws_caps_migration_161(&tx)?;
-            continue;
-        }
-        if i == LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX {
-            legacy_fail_cleanup_closed = run_legacy_itemless_fail_cleanup_migration(&tx, m)?;
             continue;
         }
         tx.execute_batch(m)?;
@@ -1623,14 +1591,6 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
     tx.execute("DELETE FROM schema_compat", [])?;
     tx.execute("INSERT INTO schema_compat (min_reader) VALUES (?)", [stamp])?;
     tx.commit()?;
-    for (code, count) in legacy_fail_cleanup_closed {
-        metrics::counter!(
-            "steve_thread_notices_total",
-            "code" => code,
-            "outcome" => "closed_migration",
-        )
-        .increment(count);
-    }
     Ok(())
 }
 
