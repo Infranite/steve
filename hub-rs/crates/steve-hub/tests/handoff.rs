@@ -492,7 +492,7 @@ async fn manual_handoff_same_and_cross_harness_preserves_work_and_blocks_invalid
 
     eventually("session #1 completed", || async {
         fixtures::acp_turns(&e.db, &s1)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -537,7 +537,7 @@ async fn manual_handoff_same_and_cross_harness_preserves_work_and_blocks_invalid
     let s2 = hv2["session"].as_str().expect("s2 id").to_string();
     eventually("session #2 completed", || async {
         fixtures::acp_turns(&e.db, &s2)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -573,7 +573,7 @@ async fn manual_handoff_same_and_cross_harness_preserves_work_and_blocks_invalid
 
     eventually("session #3 completed", || async {
         fixtures::acp_turns(&e.db, &s3)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -730,7 +730,7 @@ async fn quota_exhausted_waits_when_near_and_auto_handoffs_fallback_when_far() {
                 return false;
             }
             fixtures::acp_turns(&e.db, &sessions[1].id)
-                .map(|t| !t.is_empty() && t[0].0.is_some())
+                .map(|t| !t.is_empty() && t[0].ended())
                 .unwrap_or(false)
         },
     )
@@ -832,7 +832,7 @@ async fn provider_error_switches_fallback_surface_and_escalates_card_when_all_un
                 return false;
             }
             fixtures::acp_turns(&e.db, &sessions[1].id)
-                .map(|t| !t.is_empty() && t[0].0.is_some())
+                .map(|t| !t.is_empty() && t[0].ended())
                 .unwrap_or(false)
         },
     )
@@ -964,7 +964,7 @@ async fn provider_error_switches_fallback_surface_and_escalates_card_when_all_un
                 .iter()
                 .find(|s| s.bot_id.as_deref() == Some(peer.as_str()))
                 .and_then(|s| fixtures::acp_turns(&e.db, &s.id).ok())
-                .is_some_and(|t| !t.is_empty() && t[0].0.is_some())
+                .is_some_and(|t| !t.is_empty() && t[0].ended())
         },
     )
     .await;
@@ -1045,7 +1045,7 @@ async fn handoff_main_bot_default_requires_instance_admin() {
         .await;
     eventually("steve session #1 settled", || async {
         fixtures::acp_turns(&e.db, &steve_s1)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -1056,7 +1056,7 @@ async fn handoff_main_bot_default_requires_instance_admin() {
         .await;
     eventually("other session #1 settled", || async {
         fixtures::acp_turns(&e.db, &other_s1)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -1157,7 +1157,7 @@ async fn handoff_main_bot_default_requires_instance_admin() {
     let steve_s2 = same_v["session"].as_str().unwrap().to_string();
     eventually("steve session #2 settled", || async {
         fixtures::acp_turns(&e.db, &steve_s2)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -1186,7 +1186,7 @@ async fn handoff_main_bot_default_requires_instance_admin() {
     let steve_s3 = one_off_v["session"].as_str().unwrap().to_string();
     eventually("steve session #3 settled", || async {
         fixtures::acp_turns(&e.db, &steve_s3)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;

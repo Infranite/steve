@@ -51,7 +51,7 @@ fn origin_href(m: &Mem, cand: Option<&(String, String, String)>) -> String {
     let id = m.source_id.clone().unwrap_or_default();
     if let Some((origin, oid, _)) = cand {
         match origin.as_str() {
-            "mail" if !oid.is_empty() => return format!("#/mail/t/{oid}"),
+            "mail" if !oid.is_empty() => return steve_types::routes::mail_thread_href(oid),
             "space" if !oid.is_empty() => return format!("#/channels/space/{oid}"),
             _ => {}
         }
