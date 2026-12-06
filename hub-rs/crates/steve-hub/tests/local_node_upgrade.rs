@@ -187,8 +187,10 @@ async fn attach_legacy_service_node(
             .install(local_service::NODE_ID, generation, hub_conn.clone())
     );
     let remote = svc.fleet.remote(&node_id);
-    assert!(remote.attach(hub_conn.clone(), false));
-    svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+    assert!(
+        svc.fleet
+            .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+    );
 
     // Populate the cached capability view (as listener::learn_capabilities does on attach).
     let caps = remote
@@ -597,8 +599,10 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
                 .install(local_service::NODE_ID, 2, hub_conn.clone())
         );
         let remote = svc.fleet.remote(&node_id);
-        assert!(remote.attach(hub_conn.clone(), false));
-        svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+        assert!(
+            svc.fleet
+                .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+        );
         let caps = remote
             .probe(false)
             .await
