@@ -47,8 +47,13 @@ export const TIMELINE_EVENT_COMPACT_HEIGHT_PX = 36
 export const TIMELINE_EVENT_MARKER_CLEARANCE_PX = 2
 /** Percentage of the timeline track width allocated to meetings when sharing a row with a marker. */
 export const TIMELINE_EVENT_SHARE_WITH_MARKER_PCT = 50
+/** Fixed width (px) of a compact icon+time marker chip beside multi-column (cols >= 2) meetings. */
+export const TIMELINE_COMPACT_MARKER_WIDTH_PX = 72
 /** Horizontal pixel gap between shared meeting column and beside-meeting marker pill. */
 export const TIMELINE_MARKER_BESIDE_EVENT_GAP_PX = 4
+
+export type TimelineEventMarkerReserve = "none" | "half" | "compact"
+export type TimelineMarkerLayout = "full" | "half" | "compact"
 /** Edge padding (in minutes) so markers anchored near start/end of day stay inside the grid. */
 export const DONE_MARKER_EDGE_PAD_MIN = Math.ceil(DONE_MARKER_HEIGHT_PX / 2 / TIMELINE_PX_PER_MIN)
 export const ACTION_ROW_HEIGHT_PX = 24
@@ -511,6 +516,7 @@ export type TodayTimedBlock = {
   heightPx: number
   bottomPx: number
   besideMarker: boolean
+  markerReserve: TimelineEventMarkerReserve
   col: number
   cols: number
   span: number
@@ -532,6 +538,7 @@ export type TodayDoneMarker = {
   topPx: number
   bottomPx: number
   hasEventNear: boolean
+  layout: TimelineMarkerLayout
   firstHm: string
   lastHm: string
   entries: TodayDoneEntry[]
@@ -635,6 +642,7 @@ export function buildTodayTimelineModel(input: {
       heightPx,
       bottomPx,
       besideMarker: false,
+      markerReserve: "none" as TimelineEventMarkerReserve,
       col: p.col,
       cols: p.cols,
       span: p.span,
@@ -698,6 +706,7 @@ export function buildTodayTimelineModel(input: {
       topPx,
       bottomPx,
       hasEventNear,
+      layout: hasEventNear ? ("half" as TimelineMarkerLayout) : ("full" as TimelineMarkerLayout),
       firstHm: g.firstHm,
       lastHm: g.lastHm,
       entries: g.entries,
@@ -736,10 +745,28 @@ export function buildTodayTimelineModel(input: {
       }
     }
     if (componentNear) {
-      for (const idx of component) rawEvents[idx].besideMarker = true
+      const hasMultiCol = component.some((idx) => rawEvents[idx].cols >= 2)
+      const reserve: TimelineEventMarkerReserve = hasMultiCol ? "compact" : "half"
+      for (const idx of component) {
+        rawEvents[idx].besideMarker = true
+        rawEvents[idx].markerReserve = reserve
+      }
     }
   }
   const timedEvents: TodayTimedBlock[] = rawEvents
+  for (const m of doneMarkers) {
+    if (!m.hasEventNear) {
+      m.layout = "full"
+      continue
+    }
+    const usesCompact = timedEvents.some(
+      (ev) =>
+        ev.markerReserve === "compact" &&
+        m.bottomPx > ev.topPx - TIMELINE_EVENT_MARKER_CLEARANCE_PX &&
+        m.topPx < ev.bottomPx + TIMELINE_EVENT_MARKER_CLEARANCE_PX,
+    )
+    m.layout = usesCompact ? "compact" : "half"
+  }
   const totalReportCount = rawDone.filter(({ row }) => Boolean(row.analysisReport)).length
   const totalDoneCount = rawDone.length - totalReportCount
 

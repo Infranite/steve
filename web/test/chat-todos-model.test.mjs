@@ -475,3 +475,36 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
     savedAt: null,
   })
 })
+
+test("applyProjectFilterAndCap counts doneToday items separately from analysis reports", () => {
+  const items = [
+    item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
+    item({
+      id: "ST-RPT-1",
+      t: "PR 评审 #1",
+      st: "done",
+      updated: NOW - 10 * MIN,
+      analysisReport: { kind: "pr_review", state: "available" },
+    }),
+    item({
+      id: "ST-RPT-2",
+      t: "PR 评审 #2",
+      st: "done",
+      updated: NOW - 5 * MIN,
+      analysisReport: { kind: "pr_review", state: "done", url: "https://example.test/pr/2" },
+    }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items,
+    sessions: [],
+    todos: [],
+  })
+  const snap = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
+  assert.equal(snap.doneToday.length, 3)
+  assert.equal(snap.doneTodayCount, 1, "doneTodayCount must exclude analysis reports")
+  assert.equal(snap.doneTodayReportCount, 2, "doneTodayReportCount must count analysis reports")
+})

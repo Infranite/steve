@@ -1269,10 +1269,15 @@ try {
         const trackRect = track ? track.getBoundingClientRect() : null
         const markers = [...document.querySelectorAll('[data-chat-right-done-marker], [data-chat-right-done-cluster]')].map((el) => {
           const r = el.getBoundingClientRect()
+          const iconEl = el.querySelector('svg')
+          const iconRect = iconEl ? iconEl.getBoundingClientRect() : null
           const titleEl = el.querySelector('span.truncate')
-          const titleRect = titleEl ? titleEl.getBoundingClientRect() : r
+          const titleRect = titleEl ? titleEl.getBoundingClientRect() : null
+          const timeEl = el.querySelector('.font-mono')
+          const timeRect = timeEl ? timeEl.getBoundingClientRect() : r
           return {
             key: el.getAttribute("data-chat-right-done-marker") || el.getAttribute("data-chat-right-done-cluster"),
+            layout: el.getAttribute("data-marker-layout") || "full",
             top: r.top,
             bottom: r.bottom,
             left: r.left,
@@ -1280,19 +1285,39 @@ try {
             width: r.width,
             scrollWidth: el.scrollWidth,
             clientWidth: el.clientWidth,
-            titleWidth: titleRect.width,
+            iconWidth: iconRect ? iconRect.width : 0,
+            titleWidth: titleRect ? titleRect.width : 0,
+            timeWidth: timeRect.width,
             hasPopup: el.getAttribute("aria-haspopup"),
             isCluster: el.hasAttribute("data-chat-right-done-cluster"),
           }
         }).sort((a, b) => a.top - b.top)
         const events = [...document.querySelectorAll('[data-chat-right-today-event]')].map((el) => {
           const r = el.getBoundingClientRect()
+          const titleEl =
+            el.querySelector('[data-chat-right-event-title]') ||
+            el.querySelector('.truncate > span.truncate') ||
+            el.querySelector('div.truncate')
+          const titleRect = titleEl ? titleEl.getBoundingClientRect() : r
+          const timeEl = el.querySelector('[data-chat-right-event-time]') || el.querySelector('.font-mono') || [...el.querySelectorAll('span')].find((s) => /\d{2}:\d{2}/.test(s.textContent || ""))
+          const timeRect = timeEl ? timeEl.getBoundingClientRect() : null
+          const rowEl = el.querySelector('div.truncate')
+          const timeClippedByRow = Boolean(
+            rowEl && timeRect && timeRect.right > rowEl.getBoundingClientRect().right + 1,
+          )
           return {
             id: el.getAttribute("data-chat-right-today-event"),
             top: r.top,
             bottom: r.bottom,
             left: r.left,
             right: r.right,
+            titleText: titleEl ? titleEl.textContent.trim() : "",
+            titleWidth: titleRect.width,
+            timeText: timeEl ? timeEl.textContent.trim() : "",
+            timeWidth: timeRect ? timeRect.width : 0,
+            timeOverflow:
+              timeClippedByRow ||
+              (timeEl ? timeEl.scrollWidth > timeEl.clientWidth + 1 : true),
           }
         })
         return {
@@ -1319,9 +1344,15 @@ try {
           `${label}: marker ${m.key} overflows horizontally (scrollWidth=${m.scrollWidth}, clientWidth=${m.clientWidth}, right=${m.right}, trackRight=${layout.trackRight})`,
         )
         assert.ok(
-          m.titleWidth >= 20,
-          `${label}: marker ${m.key} title too narrow (titleWidth=${m.titleWidth})`,
+          m.iconWidth >= 10 && m.timeWidth >= 20,
+          `${label}: marker ${m.key} must show icon and time cleanly (iconWidth=${m.iconWidth}, timeWidth=${m.timeWidth})`,
         )
+        if (m.layout !== "compact") {
+          assert.ok(
+            m.titleWidth >= 20,
+            `${label}: marker ${m.key} title too narrow (titleWidth=${m.titleWidth})`,
+          )
+        }
         if (m.isCluster) {
           assert.equal(m.hasPopup, "dialog", `${label}: cluster ${m.key} must expose aria-haspopup="dialog"`)
         }
@@ -1332,6 +1363,16 @@ try {
             `${label}: marker ${m.key} (${JSON.stringify(m)}) overlaps meeting ${ev.id} (${JSON.stringify(ev)})`,
           )
         }
+      }
+      for (const ev of layout.events) {
+        assert.ok(
+          ev.titleWidth >= 24 && ev.titleText.length > 0 && !/^\d{2}:\d{2}/.test(ev.titleText),
+          `${label}: meeting ${ev.id} title squeezed or replaced by timestamp (titleWidth=${ev.titleWidth}, titleText=${JSON.stringify(ev.titleText)})`,
+        )
+        assert.ok(
+          ev.timeWidth >= 24 && !ev.timeOverflow,
+          `${label}: meeting ${ev.id} start time clipped or missing (timeWidth=${ev.timeWidth}, timeText=${JSON.stringify(ev.timeText)}, overflow=${ev.timeOverflow})`,
+        )
       }
       for (let i = 0; i < layout.events.length; i += 1) {
         for (let j = i + 1; j < layout.events.length; j += 1) {
@@ -1358,14 +1399,37 @@ try {
       await page.locator('[data-chat-right-done-marker="done:item:ST-410"]').waitFor()
       await page.evaluate(() => document.fonts.ready)
 
-      // Pairwise non-overlapping geometry & zero overflow at 1440px AND 1280px
+      // Pairwise non-overlapping geometry, readable meeting/marker titles, and done/report parity at 1440px AND 1280px
       await assertMarkersDisjoint(page, "1440-today")
       const headerText = await page.locator('[data-rail-head]').innerText()
       assert.ok(headerText.includes("5 项已办") && headerText.includes("12 份报告"), `header must separate done vs report counts, got: ${headerText}`)
+      const assertFooterCounts = async (vpLabel) => {
+        const footer = await page.evaluate(() => {
+          const foot = document.querySelector('[data-chat-todos-footer]')
+          const doneBtn = foot?.querySelector('[data-chat-todos-done-toggle]')
+          const allLink = foot?.querySelector('[data-chat-todos-all-items]')
+          const doneNum = foot?.querySelector('[data-chat-todos-done-count]')?.textContent?.trim() ?? ""
+          const reportText = foot?.querySelector('[data-chat-todos-report-count]')?.textContent?.trim() ?? ""
+          const dr = doneBtn?.getBoundingClientRect()
+          const ar = allLink?.getBoundingClientRect()
+          return {
+            doneNum,
+            reportText,
+            scrollWidth: foot ? foot.scrollWidth : 0,
+            clientWidth: foot ? foot.clientWidth : 0,
+            overlap: Boolean(dr && ar && dr.right > ar.left + 1),
+          }
+        })
+        assert.equal(footer.doneNum, "5", `${vpLabel}: footer done count must exclude reports, got ${JSON.stringify(footer)}`)
+        assert.ok(footer.reportText.includes("12 份报告"), `${vpLabel}: footer must show report count separately, got ${JSON.stringify(footer)}`)
+        assert.ok(footer.scrollWidth <= footer.clientWidth + 1 && !footer.overlap, `${vpLabel}: footer overflows or collides: ${JSON.stringify(footer)}`)
+      }
+      await assertFooterCounts("1440-footer")
 
       await page.setViewportSize({ width: 1280, height: 800 })
       await page.locator('[data-chat-right-panel="today"]').waitFor()
       await assertMarkersDisjoint(page, "1280-today")
+      await assertFooterCounts("1280-footer")
       await page.setViewportSize({ width: 1440, height: 900 })
 
       // Truthful report vs ordinary item text
@@ -1445,12 +1509,24 @@ try {
       assert.equal(openStageTitle.includes("评审报告已生成"), false, `open item stage must not say report status, got: ${openStageTitle}`)
       assert.equal(await page.locator('[data-analysis-prepare-comment]').count(), 0, "open item stage must not offer Prepare Comment")
 
-      // Mobile 390x844: sheet recent deliveries, items list & item page have no horizontal overflow and truthful report status
+      // Mobile 390x844: sheet recent deliveries, items list & item page have no horizontal overflow and readable two-line titles
       await page.setViewportSize({ width: 390, height: 844 })
       await page.goto(`${base}/#/`)
       await page.locator('[data-rail-toggle]').click()
       await page.locator('[data-rail="sheet"] [data-rail-row="done-ST-415"]').waitFor()
       await noHorizontalOverflow(page, "390-dense-rail")
+      const mobileRow = await page.evaluate(() => {
+        const row = document.querySelector('[data-rail="sheet"] [data-rail-row="done-ST-415"]')
+        const titleEl = row?.querySelector('[data-rail-item-title]')
+        const statusEl = row?.querySelector('[data-analysis-report-state]')
+        const tr = titleEl?.getBoundingClientRect()
+        const sr = statusEl?.getBoundingClientRect()
+        return {
+          titleWidth: tr ? tr.width : 0,
+          stacked: Boolean(tr && sr && sr.top >= tr.bottom - 2),
+        }
+      })
+      assert.ok(mobileRow.titleWidth >= 110 && mobileRow.stacked, `mobile sheet report row must stack status below legible title: ${JSON.stringify(mobileRow)}`)
       await page.goto(`${base}/#/items/ST-410`)
       await page.locator('[data-analysis-prepare-comment]').waitFor()
       await noHorizontalOverflow(page, "390-dense-item-report")

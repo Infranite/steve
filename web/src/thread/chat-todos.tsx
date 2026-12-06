@@ -903,12 +903,20 @@ export function ChatTodosPane({
           className="flex min-w-0 items-center gap-1.5 rounded-md py-1 pr-1 text-left transition-colors hover:text-foreground"
         >
           <CircleCheckIcon className="size-3.5 shrink-0 text-success" strokeWidth={2} aria-hidden />
-          <span>{t("pages:chatTodos.group.done")}</span>
-          <span className="tabular-nums text-tertiary" data-chat-todos-done-count>
-            {snapshot.doneToday.length}
+          <span className="shrink-0 whitespace-nowrap">{t("pages:chatTodos.group.done")}</span>
+          <span className="shrink-0 tabular-nums text-tertiary" data-chat-todos-done-count>
+            {snapshot.doneTodayCount}
           </span>
+          {snapshot.doneTodayReportCount > 0 && (
+            <span
+              className="truncate whitespace-nowrap tabular-nums text-tertiary"
+              data-chat-todos-report-count
+            >
+              {`· ${t("pages:chatRight.today.reportCount", { count: snapshot.doneTodayReportCount })}`}
+            </span>
+          )}
           <ChevronRightIcon
-            className={cn("size-3 text-tertiary transition-transform duration-150", doneOpen && "-rotate-90")}
+            className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", doneOpen && "-rotate-90")}
           />
         </button>
 

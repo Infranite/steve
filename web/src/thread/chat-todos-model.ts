@@ -120,6 +120,8 @@ export type FilteredGroup = {
 export type ChatTodosSnapshot = {
   groups: FilteredGroup[]
   doneToday: ChatTodoRow[]
+  doneTodayCount: number
+  doneTodayReportCount: number
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -752,9 +754,14 @@ export function applyProjectFilterAndCap(
     }
   })
 
+  const doneTodayReportCount = built.doneToday.filter((row) => Boolean(row.analysisReport)).length
+  const doneTodayCount = built.doneToday.length - doneTodayReportCount
+
   return {
     groups,
     doneToday: built.doneToday,
+    doneTodayCount,
+    doneTodayReportCount,
     projects: built.projects,
     unattachedOpenCount: built.unattachedOpenCount,
     totalOpenCount: built.totalOpenCount,

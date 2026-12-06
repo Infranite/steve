@@ -88,6 +88,7 @@ import {
   MAX_VISIBLE_ACTIONS,
   MIN_VISIBLE_ACTIONS,
   NOW_LABEL_COLLISION_MIN,
+  TIMELINE_COMPACT_MARKER_WIDTH_PX,
   TIMELINE_EVENT_COMPACT_HEIGHT_PX,
   TIMELINE_EVENT_SHARE_WITH_MARKER_PCT,
   TIMELINE_HOUR_HEIGHT_PX,
@@ -1503,17 +1504,35 @@ function TodayRightView({
               <div className="absolute inset-y-0 left-11 right-0">
                 {/* Meetings */}
                 {preModel.timedEvents.map((ev) => {
-                  const trackPct = ev.besideMarker ? TIMELINE_EVENT_SHARE_WITH_MARKER_PCT : 100
-                  const widthPct = (ev.span / ev.cols) * trackPct
-                  const leftPct = (ev.col / ev.cols) * trackPct
                   const compactInline = ev.heightPx < TIMELINE_EVENT_COMPACT_HEIGHT_PX
+                  const reservePx = TIMELINE_COMPACT_MARKER_WIDTH_PX + TIMELINE_MARKER_BESIDE_EVENT_GAP_PX
+                  const trackPct =
+                    ev.markerReserve === "half" ? TIMELINE_EVENT_SHARE_WITH_MARKER_PCT : 100
+                  const leftStyle =
+                    ev.markerReserve === "compact"
+                      ? `calc((100% - ${reservePx}px) * ${ev.col} / ${ev.cols})`
+                      : `${(ev.col / ev.cols) * trackPct}%`
+                  const widthStyle =
+                    ev.markerReserve === "compact"
+                      ? `calc((100% - ${reservePx}px) * ${ev.span} / ${ev.cols} - 2px)`
+                      : ev.markerReserve === "none" && ev.col + ev.span === ev.cols
+                        ? `${(ev.span / ev.cols) * trackPct}%`
+                        : `calc(${(ev.span / ev.cols) * trackPct}% - 2px)`
+                  const fullRange = `${ev.startHm}–${ev.endHm}`
+                  const showStartOnly = ev.cols >= 2 || (compactInline && ev.besideMarker)
+                  const timeText = showStartOnly ? ev.startHm : fullRange
+                  const eventTitleTip = ev.location
+                    ? `${ev.title} · ${fullRange} · ${ev.location}`
+                    : `${ev.title} · ${fullRange}`
                   return (
                     <div
                       key={ev.id}
                       data-chat-right-today-event={ev.id}
                       data-status={ev.status}
+                      title={eventTitleTip}
                       className={cn(
-                        "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border px-2 py-0.5",
+                        "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border py-0.5",
+                        ev.cols >= 2 ? "px-1.5" : "px-2",
                         ev.status === "past" && "border-border/55 bg-sidebar",
                         ev.status === "upcoming" && "border-border/70 bg-card",
                         ev.status === "current" &&
@@ -1522,30 +1541,37 @@ function TodayRightView({
                       style={{
                         top: `${ev.topPx}px`,
                         height: `${ev.heightPx}px`,
-                        left: `${leftPct}%`,
-                        width:
-                          !ev.besideMarker && ev.col + ev.span === ev.cols
-                            ? `${widthPct}%`
-                            : `calc(${widthPct}% - 2px)`,
+                        left: leftStyle,
+                        width: widthStyle,
                       }}
                     >
                       {compactInline ? (
-                        <div className="flex min-w-0 items-center gap-1.5 truncate type-footnote">
+                        <div
+                          className={cn(
+                            "flex min-w-0 items-center truncate type-footnote",
+                            ev.cols >= 2 ? "gap-1" : "gap-1.5",
+                          )}
+                        >
                           <span
+                            data-chat-right-event-title
                             className={cn(
-                              "min-w-0 truncate font-medium",
+                              "min-w-[1.5rem] flex-1 truncate font-medium",
                               ev.status === "past" ? "text-muted-foreground" : "text-foreground",
                             )}
                           >
                             {ev.title}
                           </span>
-                          <span className="shrink-0 font-mono type-label tabular-nums text-tertiary">
-                            {`${ev.startHm}–${ev.endHm}`}
+                          <span
+                            data-chat-right-event-time
+                            className="shrink-0 font-mono type-label tabular-nums text-tertiary"
+                          >
+                            {timeText}
                           </span>
                         </div>
                       ) : (
                         <>
                           <div
+                            data-chat-right-event-title
                             className={cn(
                               "truncate type-footnote font-medium",
                               ev.status === "past" ? "text-muted-foreground" : "text-foreground",
@@ -1553,9 +1579,11 @@ function TodayRightView({
                           >
                             {ev.title}
                           </div>
-                          <div className="flex items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
-                            <span>{`${ev.startHm}–${ev.endHm}`}</span>
-                            {ev.location && (
+                          <div className="flex min-w-0 items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
+                            <span data-chat-right-event-time className="shrink-0 font-mono">
+                              {timeText}
+                            </span>
+                            {ev.location && ev.cols === 1 && (
                               <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
                                 <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
                                 <span className="truncate">{ev.location}</span>
@@ -1570,14 +1598,23 @@ function TodayRightView({
 
                 {/* Steve completed & report markers without vertical or horizontal overlap */}
                 {preModel.doneMarkers.map((m) => {
-                  const markerBoxStyle: CSSProperties = {
-                    top: `${m.topPx}px`,
-                    height: `${DONE_MARKER_HEIGHT_PX}px`,
-                    left: m.hasEventNear
-                      ? `calc(${TIMELINE_EVENT_SHARE_WITH_MARKER_PCT}% + ${TIMELINE_MARKER_BESIDE_EVENT_GAP_PX}px)`
-                      : "0px",
-                    right: "0px",
-                  }
+                  const isCompactMarker = m.layout === "compact"
+                  const markerBoxStyle: CSSProperties = isCompactMarker
+                    ? {
+                        top: `${m.topPx}px`,
+                        height: `${DONE_MARKER_HEIGHT_PX}px`,
+                        width: `${TIMELINE_COMPACT_MARKER_WIDTH_PX}px`,
+                        right: "0px",
+                      }
+                    : {
+                        top: `${m.topPx}px`,
+                        height: `${DONE_MARKER_HEIGHT_PX}px`,
+                        left:
+                          m.layout === "half"
+                            ? `calc(${TIMELINE_EVENT_SHARE_WITH_MARKER_PCT}% + ${TIMELINE_MARKER_BESIDE_EVENT_GAP_PX}px)`
+                            : "0px",
+                        right: "0px",
+                      }
 
                   if (m.entries.length === 1) {
                     const entry = m.entries[0]
@@ -1586,7 +1623,7 @@ function TodayRightView({
                     const fullStatusShort = report
                       ? `${entry.hm} ${t(analysisReportShortKey(report.state))}`
                       : t("pages:chatRight.today.doneAt", { time: entry.hm })
-                    const statusText = m.hasEventNear ? entry.hm : fullStatusShort
+                    const statusText = m.layout === "full" ? fullStatusShort : entry.hm
                     const hoverTitle = report
                       ? `${entry.hm} ${entry.title} · ${t(analysisReportLabelKey(report))}`
                       : `${entry.hm} ${entry.title}`
@@ -1600,42 +1637,75 @@ function TodayRightView({
                           type="button"
                           onClick={() => onSelectRow(entry.row)}
                           data-chat-right-done-marker={entry.key}
+                          data-marker-layout={m.layout}
                           data-analysis-report-state={report?.state}
                           className={cn(
-                            "flex h-full w-full items-center justify-between overflow-hidden rounded-md border border-border/55 bg-sidebar/95 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                            m.hasEventNear ? "gap-1 px-1.5" : "gap-1.5 px-2",
+                            "flex h-full w-full items-center overflow-hidden rounded-md border border-border/55 bg-sidebar/95 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            isCompactMarker
+                              ? "justify-center gap-1 px-1.5"
+                              : m.layout === "half"
+                                ? "justify-between gap-1 px-1.5"
+                                : "justify-between gap-1.5 px-2",
                             !report || isPostedReport ? "hover:border-success/50" : "hover:border-border",
                           )}
                           title={hoverTitle}
                           aria-label={hoverTitle}
                         >
-                          <span className="flex min-w-0 flex-1 items-center gap-1">
-                            {report && !isPostedReport ? (
-                              <FileTextIcon
-                                className="size-3 shrink-0 text-muted-foreground"
-                                strokeWidth={2}
-                                aria-hidden
-                              />
-                            ) : (
-                              <CircleCheckIcon
-                                className="size-3 shrink-0 text-success"
-                                strokeWidth={2}
-                                aria-hidden
-                              />
-                            )}
-                            <span className="min-w-[2.5rem] flex-1 truncate text-foreground">
-                              {entry.title}
-                            </span>
-                          </span>
-                          <span
-                            className={cn(
-                              "font-mono tabular-nums",
-                              m.hasEventNear ? "shrink-0" : "min-w-0 shrink truncate",
-                              !report || isPostedReport ? "text-success" : "text-muted-foreground",
-                            )}
-                          >
-                            {statusText}
-                          </span>
+                          {isCompactMarker ? (
+                            <>
+                              {report && !isPostedReport ? (
+                                <FileTextIcon
+                                  className="size-3 shrink-0 text-muted-foreground"
+                                  strokeWidth={2}
+                                  aria-hidden
+                                />
+                              ) : (
+                                <CircleCheckIcon
+                                  className="size-3 shrink-0 text-success"
+                                  strokeWidth={2}
+                                  aria-hidden
+                                />
+                              )}
+                              <span
+                                className={cn(
+                                  "shrink-0 font-mono tabular-nums",
+                                  !report || isPostedReport ? "text-success" : "text-muted-foreground",
+                                )}
+                              >
+                                {entry.hm}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="flex min-w-0 flex-1 items-center gap-1">
+                                {report && !isPostedReport ? (
+                                  <FileTextIcon
+                                    className="size-3 shrink-0 text-muted-foreground"
+                                    strokeWidth={2}
+                                    aria-hidden
+                                  />
+                                ) : (
+                                  <CircleCheckIcon
+                                    className="size-3 shrink-0 text-success"
+                                    strokeWidth={2}
+                                    aria-hidden
+                                  />
+                                )}
+                                <span className="min-w-[2.5rem] flex-1 truncate text-foreground">
+                                  {entry.title}
+                                </span>
+                              </span>
+                              <span
+                                className={cn(
+                                  "font-mono tabular-nums",
+                                  m.layout === "half" ? "shrink-0" : "min-w-0 shrink truncate",
+                                  !report || isPostedReport ? "text-success" : "text-muted-foreground",
+                                )}
+                              >
+                                {statusText}
+                              </span>
+                            </>
+                          )}
                         </button>
                       </div>
                     )
@@ -1651,7 +1721,7 @@ function TodayRightView({
                     : reportCount === 0
                       ? t("pages:chatRight.today.clusterDone", { count: m.entries.length })
                       : t("pages:chatRight.today.clusterMixed", { count: m.entries.length, reportLabel })
-                  const clusterTime = m.hasEventNear ? m.firstHm : timeRange
+                  const clusterTime = m.layout === "full" ? timeRange : m.firstHm
                   return (
                     <div
                       key={m.key}
@@ -1663,26 +1733,47 @@ function TodayRightView({
                         aria-haspopup="dialog"
                         aria-expanded={isOpen}
                         data-chat-right-done-cluster={m.key}
+                        data-marker-layout={m.layout}
                         onClick={() => setOpenClusterKey((cur) => (cur === m.key ? null : m.key))}
                         className={cn(
-                          "flex h-full w-full items-center justify-between overflow-hidden rounded-md border border-border/65 bg-sidebar/95 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          m.hasEventNear ? "gap-1 px-1.5" : "gap-1.5 px-2",
+                          "flex h-full w-full items-center overflow-hidden rounded-md border border-border/65 bg-sidebar/95 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          isCompactMarker
+                            ? "justify-center gap-0.5 px-1"
+                            : m.layout === "half"
+                              ? "justify-between gap-1 px-1.5"
+                              : "justify-between gap-1.5 px-2",
                         )}
                         title={`${timeRange} · ${clusterLabel}`}
                         aria-label={`${timeRange} · ${clusterLabel}`}
                       >
-                        <span className="flex min-w-0 flex-1 items-center gap-1">
-                          {reportCount > 0 ? (
-                            <FileTextIcon className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
-                          ) : (
-                            <CircleCheckIcon className="size-3 shrink-0 text-success" strokeWidth={2} aria-hidden />
-                          )}
-                          <span className="min-w-[2.5rem] flex-1 truncate font-medium text-foreground">{clusterLabel}</span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1 font-mono tabular-nums text-muted-foreground">
-                          <span>{clusterTime}</span>
-                          <ChevronDownIcon className={cn("size-3 transition-transform", isOpen && "rotate-180")} aria-hidden />
-                        </span>
+                        {isCompactMarker ? (
+                          <>
+                            {reportCount > 0 ? (
+                              <FileTextIcon className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
+                            ) : (
+                              <CircleCheckIcon className="size-3 shrink-0 text-success" strokeWidth={2} aria-hidden />
+                            )}
+                            <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                              {clusterTime}
+                            </span>
+                            <ChevronDownIcon className={cn("size-2.5 shrink-0 transition-transform", isOpen && "rotate-180")} aria-hidden />
+                          </>
+                        ) : (
+                          <>
+                            <span className="flex min-w-0 flex-1 items-center gap-1">
+                              {reportCount > 0 ? (
+                                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
+                              ) : (
+                                <CircleCheckIcon className="size-3 shrink-0 text-success" strokeWidth={2} aria-hidden />
+                              )}
+                              <span className="min-w-[2.5rem] flex-1 truncate font-medium text-foreground">{clusterLabel}</span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1 font-mono tabular-nums text-muted-foreground">
+                              <span>{clusterTime}</span>
+                              <ChevronDownIcon className={cn("size-3 transition-transform", isOpen && "rotate-180")} aria-hidden />
+                            </span>
+                          </>
+                        )}
                       </button>
                       <Popover
                         open={isOpen}

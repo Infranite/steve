@@ -717,13 +717,26 @@ test("today timeline handles short min-height meetings, cols=2 clusters, stable 
 
   const mShort = m.doneMarkers.find((x) => x.key === "done:item:ST-51")
   assert.equal(mShort?.hasEventNear, true, "short 13:00-13:15 min-height meeting must mark 13:42 marker as hasEventNear")
+  assert.equal(mShort?.layout, "half", "marker beside single-column meeting must use half layout")
+
+  const mCompact = m.doneMarkers.find((x) => x.key === "done:item:ST-50")
+  assert.equal(mCompact?.hasEventNear, true)
+  assert.equal(mCompact?.layout, "compact", "marker beside cols=2 meetings must collapse to compact icon+time layout")
 
   const evColShort = m.timedEvents.find((x) => x.id === "ev_col_short")
   const evColLong = m.timedEvents.find((x) => x.id === "ev_col_long")
   assert.equal(evColLong?.besideMarker, true, "10:00-11:00 must share row beside 10:45 marker")
+  assert.equal(evColLong?.markerReserve, "compact", "cols=2 meeting beside marker must reserve compact marker width")
   assert.equal(evColShort?.besideMarker, true, "sibling cols=2 event in same overlap group must share tracked width cleanly")
+  assert.equal(evColShort?.markerReserve, "compact", "sibling cols=2 event must also use compact marker reserve")
+  assert.equal(
+    m.timedEvents.find((x) => x.id === "ev_short_15")?.markerReserve,
+    "half",
+    "single-column meeting sharing row with marker must use half reserve",
+  )
 
   const cluster = m.doneMarkers.find((x) => x.entries.length === 2)
+  assert.equal(cluster?.layout, "full", "standalone cluster must use full layout")
   const mGrown = buildTodayTimelineModel({
     events,
     todos: [],

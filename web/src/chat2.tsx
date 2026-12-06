@@ -7,9 +7,9 @@ import { useWorkSummary } from "@/running-pill"
  * compact summary in a right rail (a sheet on narrow screens); failures also leave one short line in the conversation.
  * Also: the open cards a session waits on, shown inside the session page. */
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
-import { itemDisplayStatus } from "@/store"
+import { itemDisplayState, itemDisplayStatus } from "@/store"
 import { cn } from "cn"
-import { analysisReportShortKey } from "@/analysis-report"
+import { analysisReportShortKey, closedAnalysisReport } from "@/analysis-report"
 import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, FileTextIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import { type TrailItem } from "@/components/work-trail"
@@ -419,17 +419,25 @@ function RecentDeliveries() {
   if (!items.length) return null
   return <section data-rail-done><SectionLabel>{t("shell:chat.recentDone")}</SectionLabel>
     {items.map((i) => {
-      const report = i.analysisReport
+      const report = closedAnalysisReport(itemDisplayState(i).kind, i.analysisReport)
       const isPostedReport = report?.state === "done"
       return (
         <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}>
           {report && !isPostedReport
-            ? <FileTextIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
-            : <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} />}
-          <ItemNo id={i.id} />
-          <span className="min-w-0 flex-1 truncate type-callout">{i.t}</span>
-          {report && <span className="shrink-0 type-footnote text-muted-foreground" data-analysis-report-state={report.state}>{t(analysisReportShortKey(report.state))}</span>}
-          <span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span>
+            ? <FileTextIcon className="mt-0.5 size-4 shrink-0 self-start text-muted-foreground" strokeWidth={1.75} />
+            : <CircleCheckIcon className={cn("size-4 shrink-0 text-success", report && "mt-0.5 self-start")} strokeWidth={1.75} />}
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 items-baseline gap-1.5">
+              <ItemNo id={i.id} />
+              <span className="min-w-0 flex-1 truncate type-callout" data-rail-item-title>{i.t}</span>
+              <span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span>
+            </span>
+            {report && (
+              <span className="mt-0.5 block truncate type-footnote text-muted-foreground" data-analysis-report-state={report.state}>
+                {t(analysisReportShortKey(report.state))}
+              </span>
+            )}
+          </span>
         </Line>
       )
     })}
