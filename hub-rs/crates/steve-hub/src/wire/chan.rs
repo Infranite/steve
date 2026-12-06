@@ -117,7 +117,11 @@ async fn draft_skipped(
 pub struct CoreThread(pub steve_core::Core);
 
 impl steve_channels::conversations::Thread for CoreThread {
-    fn say(&self, ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        ws: &str,
+        turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         let conv = steve_core::thread::Conv {
             space: turn.space,
             research: turn.research,
@@ -126,9 +130,22 @@ impl steve_channels::conversations::Thread for CoreThread {
             start: turn.start,
             hands_on: turn.hands_on,
         };
-        self.0
-            .say_in_as(ws, conv, &turn.text, &turn.meta, turn.user.as_deref())
-            .map_err(|e| e.to_string())
+        let receipt = self
+            .0
+            .say_in_as(
+                ws,
+                conv,
+                &turn.text,
+                &turn.meta,
+                turn.user.as_deref(),
+                turn.dedup_in_flight,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(steve_channels::conversations::SayReceipt {
+            message_id: receipt.message_id,
+            duplicate: receipt.duplicate,
+            in_flight_duplicate: receipt.in_flight_duplicate,
+        })
     }
 
     fn stop_space(&self, ws: &str, space: &str) -> Result<bool, String> {
