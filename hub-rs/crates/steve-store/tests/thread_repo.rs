@@ -72,6 +72,7 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -111,6 +112,7 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -149,6 +151,7 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -192,6 +195,7 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -234,6 +238,7 @@ fn claim_head_serial_fenced_commit_and_boot_recovery() {
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
@@ -527,6 +532,7 @@ fn receipt_dispatch_contract_enforces_real_refs() {
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
@@ -713,6 +719,7 @@ fn claiming_a_held_message_places_it_after_the_preceding_reply() {
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
@@ -892,6 +899,7 @@ fn submit_message_dedups_inflight_same_digest_and_releases_after_terminal() {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task,
+                    dedup_in_flight: true,
                     validate_refs: false,
                 },
             )
@@ -1096,4 +1104,114 @@ fn submit_message_dedups_inflight_same_digest_and_releases_after_terminal() {
             reason: "withdrawn"
         }
     );
+}
+
+#[test]
+fn submit_message_skips_inflight_dedup_when_actor_key_empty() {
+    let t = with_steve();
+    let s = &t.store;
+    let submit_anon = |submit_key: &str, text: &str, dedup_in_flight: bool| {
+        s.write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: "chan:sp_anon",
+                    actor_key: "",
+                    submit_key,
+                    payload_digest: "d_same",
+                    text,
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: None,
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap()
+    };
+
+    let SubmitOutcome::Accepted {
+        message_id: m1,
+        task_id: t1,
+        ..
+    } = submit_anon("k_anon_1", "在吗", true)
+    else {
+        panic!("expected first anonymous submit to be accepted");
+    };
+    let m2_outcome = submit_anon("k_anon_2", "在吗", true);
+    assert!(
+        matches!(&m2_outcome, SubmitOutcome::Accepted { message_id, .. } if message_id != &m1),
+        "empty actor_key must fail open without cross-user in-flight dedup, got {m2_outcome:?}"
+    );
+    let _ = t1;
+
+    // Step 1 exact same submit_key replay still stays idempotent (`in_flight: false`).
+    let replay = submit_anon("k_anon_1", "在吗", true);
+    assert!(
+        matches!(
+            &replay,
+            SubmitOutcome::Duplicate {
+                message_id,
+                in_flight: false,
+                ..
+            } if message_id == &m1
+        ),
+        "exact same submit_key must remain idempotent even with empty actor_key, got {replay:?}"
+    );
+
+    // Explicitly passing `dedup_in_flight: false` skips Step 2b even for identified actors,
+    // while keeping Step 1 same-key idempotency intact.
+    let submit_identified = |submit_key: &str, dedup_in_flight: bool| {
+        s.write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: "chan:sp_anon",
+                    actor_key: "party:pty_rich",
+                    submit_key,
+                    payload_digest: "d_rich_same",
+                    text: "[消息]",
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: None,
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap()
+    };
+    let SubmitOutcome::Accepted { message_id: r1, .. } = submit_identified("k_rich_1", false)
+    else {
+        panic!("expected accepted");
+    };
+    let r2 = submit_identified("k_rich_2", false);
+    assert!(
+        matches!(&r2, SubmitOutcome::Accepted { message_id, .. } if message_id != &r1),
+        "dedup_in_flight=false must bypass Step 2b for rich/quoted turns, got {r2:?}"
+    );
+    let r1_replay = submit_identified("k_rich_1", false);
+    assert!(matches!(
+        &r1_replay,
+        SubmitOutcome::Duplicate { message_id, in_flight: false, .. } if message_id == &r1
+    ));
 }

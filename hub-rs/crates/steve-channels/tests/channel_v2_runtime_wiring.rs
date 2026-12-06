@@ -31,14 +31,16 @@ use steve_channel_api::{
     ThreadUpdatedEvent, TimestampMs, ToolCategory, TurnEvent, TurnId, TurnTerminalStatus,
     TypingEvent, WritePolicy,
 };
-use steve_channels::conversations::{Thread, Turn};
+use steve_channels::conversations::{SayReceipt, Thread, Turn};
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::fake::v2::{
     CapabilityProfile, DEFAULT_DIRECT_SPACE, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID,
     FakeChannelDriver,
 };
 use steve_channels::inbound_v2::{self, InboundV2Outcome};
-use steve_channels::live_turn::{BotPlacementPolicy, HandledInteraction, OpenBotTurnParams};
+use steve_channels::live_turn::{
+    BotPlacementPolicy, CloseBotTurnParams, HandledInteraction, OpenBotTurnParams,
+};
 use steve_channels::turn_router_v2;
 use steve_channels::v2_session::{self, V2_CURSOR_CONTAINER, V2SessionConfig, V2SessionError};
 use steve_channels::{Channels, messages};
@@ -58,17 +60,23 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct RecordingThread {
     stopped_spaces: Mutex<Vec<String>>,
+    turns: Mutex<Vec<Turn>>,
 }
 
 impl RecordingThread {
     fn stopped(&self) -> Vec<String> {
         self.stopped_spaces.lock().unwrap().clone()
     }
+
+    fn turns(&self) -> Vec<Turn> {
+        self.turns.lock().unwrap().clone()
+    }
 }
 
 impl Thread for RecordingThread {
-    fn say(&self, _ws: &str, _turn: Turn) -> Result<String, String> {
-        Ok("m_fake_turn".to_owned())
+    fn say(&self, _ws: &str, turn: Turn) -> Result<SayReceipt, String> {
+        self.turns.lock().unwrap().push(turn);
+        Ok(SayReceipt::accepted("m_fake_turn"))
     }
 
     fn stop_space(&self, _ws: &str, space: &str) -> Result<bool, String> {
@@ -1875,4 +1883,431 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
         .unwrap();
     assert_eq!(eval_dm_unknown.scope, AudienceScope::SpaceOnly);
     assert_eq!(eval_dm_unknown.reason, AudienceReason::MembershipUnverified);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_bot_turn_finishes_open_phase_activity_without_thinking_off() {
+    let h = setup();
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.con, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("register");
+    let now = h.ch.now();
+    let dm_remote = RemoteSpaceId::new(DEFAULT_DIRECT_SPACE);
+    let dm_space_id =
+        seed_verified_private_dm(h.env.store(), &h.con, DEFAULT_DIRECT_SPACE, now + 1);
+    let chan_space = format!("chan:{dm_space_id}");
+
+    // 1. Open phase ("research"), then close_bot_turn(Completed) WITHOUT sending SteveThinking(on: false).
+    let turn_1 = TurnId::new("turn_phase_close_1");
+    h.ch.live_turns()
+        .open_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            OpenBotTurnParams {
+                turn_id: turn_1.clone(),
+                idempotency_key: IdempotencyKey::new("open_phase_close_1"),
+                workspace_id: WS.to_owned(),
+                connection_id: h.con.clone(),
+                hub_space_id: dm_space_id.clone(),
+                remote_space_id: dm_remote.clone(),
+                space_kind: V2SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now + 2,
+        )
+        .await
+        .expect("open turn_1");
+    h.ch.live_turns().register_origin(&turn_1, "origin_P1");
+    let ev_on = WorkLiveEvent::SteveThinking {
+        on: true,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_P1".to_owned())),
+        phase: Some("research".to_owned()),
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &ev_on).await,
+        1
+    );
+
+    h.ch.live_turns()
+        .close_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            &turn_1,
+            CloseBotTurnParams {
+                idempotency_key: IdempotencyKey::new("close_phase_close_1"),
+                status: TurnTerminalStatus::Completed,
+                final_markdown: Some("查完了。".to_owned()),
+                error: None,
+                usage: None,
+                footer: None,
+            },
+            now + 3,
+        )
+        .await
+        .expect("close turn_1");
+
+    let stored_1 = driver.live_turn(&turn_1).expect("stored turn_1");
+    let phase_finishes_1: Vec<_> = stored_1
+        .events
+        .iter()
+        .filter(|(_, ev)| {
+            matches!(
+                ev,
+                TurnEvent::ActivityFinished { activity_id, .. } if activity_id == "phase"
+            )
+        })
+        .collect();
+    assert_eq!(
+        phase_finishes_1.len(),
+        1,
+        "close_bot_turn must explicitly emit ActivityFinished for still-open phase, got {:?}",
+        stored_1.events
+    );
+    assert!(matches!(
+        &phase_finishes_1[0].1,
+        TurnEvent::ActivityFinished {
+            status: ActivityStatus::Succeeded,
+            ..
+        }
+    ));
+
+    // Late Thinking(on: false) after turn removal is a harmless 0-event no-op.
+    let ev_off_late = WorkLiveEvent::SteveThinking {
+        on: false,
+        ws: WorkspaceId::from(WS.to_owned()),
+        space: Some(chan_space.clone()),
+        mid: Some(MessageId::from("origin_P1".to_owned())),
+        phase: None,
+        started_at: None,
+        at: None,
+    };
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &ev_off_late).await,
+        0
+    );
+
+    // 2. When Thinking(on: false) already closed the phase, close_bot_turn must NOT emit a duplicate.
+    let turn_2 = TurnId::new("turn_phase_close_2");
+    h.ch.live_turns()
+        .open_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            OpenBotTurnParams {
+                turn_id: turn_2.clone(),
+                idempotency_key: IdempotencyKey::new("open_phase_close_2"),
+                workspace_id: WS.to_owned(),
+                connection_id: h.con.clone(),
+                hub_space_id: dm_space_id.clone(),
+                remote_space_id: dm_remote.clone(),
+                space_kind: V2SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("en-US".to_owned()),
+            },
+            now + 4,
+        )
+        .await
+        .expect("open turn_2");
+    h.ch.live_turns().register_origin(&turn_2, "origin_P2");
+    assert_eq!(
+        turn_router_v2::route_work_live_event(
+            &h.ch,
+            &WorkLiveEvent::SteveThinking {
+                on: true,
+                ws: WorkspaceId::from(WS.to_owned()),
+                space: Some(chan_space.clone()),
+                mid: Some(MessageId::from("origin_P2".to_owned())),
+                phase: Some("answer".to_owned()),
+                started_at: None,
+                at: None,
+            }
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        turn_router_v2::route_work_live_event(
+            &h.ch,
+            &WorkLiveEvent::SteveThinking {
+                on: false,
+                ws: WorkspaceId::from(WS.to_owned()),
+                space: Some(chan_space.clone()),
+                mid: Some(MessageId::from("origin_P2".to_owned())),
+                phase: None,
+                started_at: None,
+                at: None,
+            }
+        )
+        .await,
+        1
+    );
+    h.ch.live_turns()
+        .close_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            &turn_2,
+            CloseBotTurnParams {
+                idempotency_key: IdempotencyKey::new("close_phase_close_2"),
+                status: TurnTerminalStatus::Completed,
+                final_markdown: Some("Done.".to_owned()),
+                error: None,
+                usage: None,
+                footer: None,
+            },
+            now + 5,
+        )
+        .await
+        .expect("close turn_2");
+    let stored_2 = driver.live_turn(&turn_2).expect("stored turn_2");
+    let phase_finishes_2: usize = stored_2
+        .events
+        .iter()
+        .filter(|(_, ev)| {
+            matches!(
+                ev,
+                TurnEvent::ActivityFinished { activity_id, .. } if activity_id == "phase"
+            )
+        })
+        .count();
+    assert_eq!(phase_finishes_2, 1, "must not duplicate ActivityFinished");
+
+    // 3. Failed turn with open phase emits ActivityFinished { status: Failed }.
+    let turn_3 = TurnId::new("turn_phase_close_3");
+    h.ch.live_turns()
+        .open_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            OpenBotTurnParams {
+                turn_id: turn_3.clone(),
+                idempotency_key: IdempotencyKey::new("open_phase_close_3"),
+                workspace_id: WS.to_owned(),
+                connection_id: h.con.clone(),
+                hub_space_id: dm_space_id,
+                remote_space_id: dm_remote,
+                space_kind: V2SpaceKind::Direct,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: None,
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("en-US".to_owned()),
+            },
+            now + 6,
+        )
+        .await
+        .expect("open turn_3");
+    h.ch.live_turns().register_origin(&turn_3, "origin_P3");
+    assert_eq!(
+        turn_router_v2::route_work_live_event(
+            &h.ch,
+            &WorkLiveEvent::SteveThinking {
+                on: true,
+                ws: WorkspaceId::from(WS.to_owned()),
+                space: Some(chan_space),
+                mid: Some(MessageId::from("origin_P3".to_owned())),
+                phase: Some("route".to_owned()),
+                started_at: None,
+                at: None,
+            }
+        )
+        .await,
+        1
+    );
+    h.ch.live_turns()
+        .close_bot_turn(
+            &bound,
+            Some(h.env.store()),
+            &turn_3,
+            CloseBotTurnParams {
+                idempotency_key: IdempotencyKey::new("close_phase_close_3"),
+                status: TurnTerminalStatus::Failed,
+                final_markdown: None,
+                error: Some("boom".to_owned()),
+                usage: None,
+                footer: None,
+            },
+            now + 7,
+        )
+        .await
+        .expect("close turn_3");
+    let stored_3 = driver.live_turn(&turn_3).expect("stored turn_3");
+    assert!(
+        stored_3.events.iter().any(|(_, ev)| matches!(
+            ev,
+            TurnEvent::ActivityFinished {
+                activity_id,
+                status: ActivityStatus::Failed,
+                ..
+            } if activity_id == "phase"
+        )),
+        "failed turn must close open phase as Failed: {:?}",
+        stored_3.events
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_mode_own_trigger_does_not_open_live_turn() {
+    use steve_store::testkit::channels::seed;
+
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake)
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    let thread = Arc::new(RecordingThread::default());
+    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+        .thread(thread.clone())
+        .build();
+    let (own_con, _) =
+        FakeChannel::seed_connection(env.store(), &caller(WS, ME), Some(DEFAULT_OWNER_ID))
+            .expect("own connection");
+    let now = ch.now();
+    env.store()
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &own_con,
+                steve_channels::spaces::Mode::Own,
+                now,
+            )
+        })
+        .expect("ensure own channel_settings");
+    seed::connections::set_channel_trigger(
+        env.store(),
+        &serde_json::json!({
+            "on": true, "words": ["/a"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+        })
+        .to_string(),
+        &own_con,
+    )
+    .expect("set channel_trigger");
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let bound =
+        v2_session::register_v2_driver(&ch, WS, &own_con, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("register delegated driver");
+    let dm_remote = RemoteSpaceId::new(DEFAULT_DIRECT_SPACE);
+    let dm_space_id =
+        seed_verified_private_dm(env.store(), &own_con, DEFAULT_DIRECT_SPACE, now + 1);
+
+    let msg_loc =
+        MessageLocator::from_platform(dm_remote, PlatformMessageId::new("om_own_trigger_1"));
+    let out = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_own_trigger_1",
+            now + 2,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: msg_loc,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 总结今天的待办"),
+                created_at: TimestampMs::new(now + 2),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("handle_envelope");
+
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id,
+        duplicate,
+    } = out
+    else {
+        panic!("expected StoredMessage, got {out:?}");
+    };
+    assert_eq!(space_id, dm_space_id);
+    assert!(!duplicate);
+
+    let recorded_turns = thread.turns();
+    assert_eq!(
+        recorded_turns.len(),
+        1,
+        "owner /a command must be handed to Thread::say"
+    );
+    assert_eq!(recorded_turns[0].space, format!("chan:{dm_space_id}"));
+    assert!(
+        driver.live_turns().is_empty(),
+        "/a Mode::Own must NEVER open a Bot live turn card, got {:?}",
+        driver.live_turns()
+    );
+    let rx = env
+        .store()
+        .read(|r| steve_store::channel_message_repo::reactions::get(r, &message_id))
+        .unwrap()
+        .expect("/a Mode::Own must place ack reaction instead of live turn card");
+    assert_eq!(rx.state, "ack", "{rx:?}");
+
+    let forwarded = turn_router_v2::route_work_live_event(
+        &ch,
+        &WorkLiveEvent::SteveThinking {
+            on: true,
+            ws: WorkspaceId::from(WS.to_owned()),
+            space: Some(format!("chan:{dm_space_id}")),
+            mid: Some(MessageId::from("m_fake_turn".to_owned())),
+            phase: Some("route".to_owned()),
+            started_at: None,
+            at: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        forwarded, 0,
+        "/a space without live turn must drop WorkLiveEvent"
+    );
 }

@@ -1267,6 +1267,7 @@ impl LiveTurnBridge {
                 if !turn.driver_turn_unopened
                     && check_driver_writable(WriteGatePath::LiveTurnClose, &hello).is_ok()
                 {
+                    finish_open_phase_activity(bound, &turn, TurnTerminalStatus::Blocked).await;
                     let _ = bound
                         .driver()
                         .close_turn(CloseTurnReq {
@@ -1314,6 +1315,7 @@ impl LiveTurnBridge {
                 .await?;
             (rcpt, cm_id)
         } else {
+            finish_open_phase_activity(bound, &turn, params.status).await;
             let req = CloseTurnReq {
                 turn_id: turn_id.clone(),
                 idempotency_key: params.idempotency_key.clone(),
@@ -2857,6 +2859,53 @@ fn persist_turn_receipt(
         }
     }
     primary_persisted
+}
+
+async fn finish_open_phase_activity(
+    bound: &BoundDriver,
+    turn: &ActiveTurn,
+    status: TurnTerminalStatus,
+) {
+    if turn.driver_turn_unopened || lock(&turn.active_phase).take().is_none() {
+        return;
+    }
+    lock(&turn.started_activities).remove(THINKING_PHASE_ACTIVITY_ID);
+    let phase_status = match status {
+        TurnTerminalStatus::Completed => ActivityStatus::Succeeded,
+        TurnTerminalStatus::Cancelled => ActivityStatus::Cancelled,
+        TurnTerminalStatus::Failed | TurnTerminalStatus::Blocked | TurnTerminalStatus::Limited => {
+            ActivityStatus::Failed
+        }
+    };
+    let seq = turn.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let ev = TurnEvent::ActivityFinished {
+        activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+        status: phase_status,
+        duration_ms: None,
+        detail: None,
+        error: None,
+    };
+    let kind_label = turn_event_label(&ev);
+    let res = bound
+        .driver()
+        .push_turn_event(TurnEventReq {
+            turn_id: turn.turn_id.clone(),
+            seq,
+            event: ev,
+        })
+        .await;
+    metrics::counter!(
+        "steve_channel_live_turn_events_total",
+        "kind" => kind_label,
+        "result" => if res.is_ok() { "ok" } else { "error" }
+    )
+    .increment(1);
+    if let Err(err) = res {
+        tracing::debug!(
+            turn_id = %turn.turn_id,
+            "best-effort close of open phase activity failed: {err}"
+        );
+    }
 }
 
 fn turn_event_label(ev: &TurnEvent) -> &'static str {

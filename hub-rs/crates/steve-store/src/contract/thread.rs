@@ -40,6 +40,7 @@ pub struct SubmitInput<'a> {
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
     pub enqueue_task: bool,
+    pub dedup_in_flight: bool,
     pub validate_refs: bool,
 }
 
@@ -788,10 +789,15 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
         }
     }
 
-    // 2b. Exact-digest in-flight deduplication: if the same actor in the same space already has a
-    //     queued or claimed reply task with an identical payload_digest, reuse it rather than
-    //     creating a duplicate message/item.
-    if input.enqueue_task && !input.payload_digest.is_empty() {
+    // 2b. Exact-digest in-flight deduplication: if the same identified actor in the same space
+    //     already has a queued or claimed reply task with an identical payload_digest, reuse it
+    //     rather than creating a duplicate message/item. Fails open when `dedup_in_flight` is
+    //     false, `actor_key` is empty (unidentified sender), or `payload_digest` is empty.
+    if input.enqueue_task
+        && input.dedup_in_flight
+        && !input.actor_key.is_empty()
+        && !input.payload_digest.is_empty()
+    {
         let inflight: Option<(String, String, i64)> = w.one(
             Query::select()
                 .columns([("t", "origin_message_id"), ("t", "id")])

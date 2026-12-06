@@ -362,17 +362,60 @@ pub const TRIGGER_FAILED_FOR_OTHERS: &str = "抱歉，这次没能自动答上�
 
 /// What a trigger word's turn says in its conversation: the instruction without the trigger word
 /// (the reply skill reaches the composer and research as context, never the routing); any other
-/// turn, its message.
-fn turn_text(plan: &Plan, command: bool) -> String {
+/// turn, its message. Returns `(text, used_placeholder)` where `used_placeholder` is `true` when
+/// raw text was empty/whitespace and replaced by `"[消息]"`.
+fn turn_text(plan: &Plan, command: bool) -> (String, bool) {
     let text = match (&plan.trigger, command) {
         (Some(i), true) if !i.trim().is_empty() => i.clone(),
         _ => plan.text.clone(),
     };
     if text.trim().is_empty() {
-        "[消息]".to_string()
+        ("[消息]".to_string(), true)
     } else {
-        text
+        (text, false)
     }
+}
+
+/// Returns `true` only when the inbound turn is eligible for in-flight exact-digest
+/// deduplication. Textless placeholder turns (`used_placeholder`), messages carrying
+/// attachments, and explicit quote-replies (`reply_to` / `reply_to_message_id`) fail open so
+/// distinct images/files or replies targeting different parent messages are never merged by
+/// placeholder or identical short text.
+fn in_flight_dedup_eligible(
+    r: &mut impl steve_store::Read,
+    plan: &Plan,
+    used_placeholder: bool,
+) -> ChannelResult<bool> {
+    if used_placeholder {
+        return Ok(false);
+    }
+    let single = [plan.message_id.clone()];
+    let message_ids = if plan.burst_message_ids.is_empty() {
+        &single[..]
+    } else {
+        &plan.burst_message_ids[..]
+    };
+    for msg_id in message_ids {
+        if let Some(stored) = steve_store::channel_message_repo::ingress::stored(r, msg_id)?
+            && (stored.is_quote_reply()
+                || stored
+                    .attachments
+                    .as_array()
+                    .is_some_and(|atts| !atts.is_empty()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn duplicate_in_flight_note(origin_message_id: &str) -> (String, String) {
+    let label = steve_i18n::t!("channels.reply.duplicate_in_flight_label");
+    let reason = steve_i18n::t!(
+        "channels.reply.duplicate_in_flight_reason",
+        origin = origin_message_id
+    );
+    (label, reason)
 }
 
 /// What research in a channel conversation is told about its chat read tools
@@ -626,6 +669,29 @@ pub struct Turn {
     /// The owner's own trigger word on their account: an answer that needs tools is handed on to
     /// an item (where `items` allows one). Any other turn's answer says why and stays an answer.
     pub hands_on: bool,
+    /// Whether Hub-side exact-digest in-flight deduplication may merge this turn into an active
+    /// `queued`/`claimed` task from the same identified sender in the same space. Set `false` for
+    /// placeholder text, attachment-bearing turns, or explicit quote-replies.
+    pub dedup_in_flight: bool,
+}
+
+/// Receipt returned by [`Thread::say`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SayReceipt {
+    pub message_id: String,
+    pub duplicate: bool,
+    pub in_flight_duplicate: bool,
+}
+
+impl SayReceipt {
+    /// Helper for tests/fakes constructing a newly accepted receipt.
+    pub fn accepted(message_id: impl Into<String>) -> Self {
+        Self {
+            message_id: message_id.into(),
+            duplicate: false,
+            in_flight_duplicate: false,
+        }
+    }
 }
 
 /// The sender (`party`) is the workspace's owner: a contact linked to the user who owns it. A sender
@@ -646,8 +712,8 @@ pub fn sender_is_owner(
 
 /// Steve's conversation, as the channel module needs it (the hub implements it over steve-core).
 pub trait Thread: Send + Sync {
-    /// Stores the turn and queues it on the conversation's lane; the message id.
-    fn say(&self, ws: &str, turn: Turn) -> Result<String, String>;
+    /// Stores the turn and queues it on the conversation's lane; the submission receipt.
+    fn say(&self, ws: &str, turn: Turn) -> Result<SayReceipt, String>;
 
     /// Stops any active turn running in conversation `space` (`chan:<space_id>`).
     /// Returns `true` when an in-flight turn was signalled to stop.
@@ -1399,13 +1465,81 @@ fn chan_meta(ch: &Channels, plan: &Plan, command: bool) -> ChannelResult<Value> 
 }
 
 impl Channels {
+    async fn handle_in_flight_duplicate(
+        &self,
+        plan: &Plan,
+        origin_message_id: &str,
+        allow_bot_notice: bool,
+    ) {
+        tracing::info!(
+            space = %plan.space_id,
+            message = %plan.message_id,
+            origin = %origin_message_id,
+            mode = plan.mode.code(),
+            "channel turn merged into in-flight duplicate"
+        );
+        self.react_finish(&plan.message_id, Finish::Clear).await;
+        let (label, reason) = duplicate_in_flight_note(origin_message_id);
+        if let Err(err) = self.store().write(|tx| {
+            crate::respond::note_message_event(
+                tx,
+                &plan.message_id,
+                "recorded",
+                &label,
+                &reason,
+                None,
+            )
+        }) {
+            tracing::warn!(
+                space = %plan.space_id,
+                message = %plan.message_id,
+                "failed to record in-flight duplicate event: {err}"
+            );
+        }
+        // Only direct Bot replies send a light IM notice via the standard write-gated/disclosure
+        // outbox; `/a` (`Mode::Own`) must remain silent on the owner's behalf (#49), and muted or
+        // draft-only turns stay silent while still clearing 👀 and recording the audit event.
+        if allow_bot_notice
+            && plan.mode == Mode::Bot
+            && plan.act == Act::Reply
+            && !plan.muted
+            && let Some(out) = self.responder().outbound()
+        {
+            let notice = steve_i18n::t!("channels.reply.duplicate_in_flight_notice");
+            if let Err(err) = out
+                .deliver(
+                    self,
+                    &OutRequest {
+                        target: OutTarget::reply(plan),
+                        text: notice,
+                        purpose: Purpose::HandoffAck,
+                        approve: false,
+                        generation: None,
+                        auth: Auth::Rule {
+                            source: plan.message_id.clone(),
+                            act: Act::Reply,
+                        },
+                        operation_id: Some(format!("dedup:{}", plan.message_id)),
+                    },
+                )
+                .await
+            {
+                tracing::warn!(
+                    space = %plan.space_id,
+                    message = %plan.message_id,
+                    "failed to send Bot in-flight duplicate notice: {err}"
+                );
+            }
+        }
+    }
+
     /// Hands a `reply` / `draft` (or your `/bot` command, `command`) to the conversation of its
     /// space. `None` without a conversation port (the C4 responder then composes directly).
     pub(crate) async fn converse(
         &self,
         plan: &Plan,
         command: bool,
-    ) -> ChannelResult<Option<String>> {
+    ) -> ChannelResult<Option<SayReceipt>> {
         let Some(thread) = self.thread().cloned() else {
             return Ok(None);
         };
@@ -1416,34 +1550,41 @@ impl Channels {
             return Ok(None);
         }
         let now = self.now();
-        let (open, owner_only, start, user) = self.store().read(|r| -> ChannelResult<_> {
-            let space =
-                steve_store::channel_spaces::rows::get_in_workspace(r, &plan.ws, &plan.space_id)?;
-            let boundary = space_boundary(r, space.as_ref())?;
-            let open = !boundary.external_or_unknown && (plan.mode == Mode::Bot || command);
-            let owner_only = match &space {
-                Some(space) if open => owner_only(r, &plan.ws, space, &plan.connection_id, now)?,
-                _ => false,
-            };
-            // work starts only when the owner sent it, a /bot command too (any workspace user may send one)
-            let start = sender_is_owner(r, &plan.ws, plan.sender_party_id.as_deref())?;
-            // the owner's own command: what it starts is theirs
-            let user = if command && start {
-                match plan.sender_party_id.as_deref() {
-                    Some(party) => steve_store::parties::linked_user(r, &plan.ws, party)?,
-                    None => None,
-                }
-            } else {
-                None
-            };
-            Ok((open, owner_only, start, user))
-        })?;
+        // a trigger word: what is routed is the instruction alone
+        let (text, used_placeholder) = turn_text(plan, command);
+        let (open, owner_only, start, user, dedup_in_flight) =
+            self.store().read(|r| -> ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get_in_workspace(
+                    r,
+                    &plan.ws,
+                    &plan.space_id,
+                )?;
+                let boundary = space_boundary(r, space.as_ref())?;
+                let open = !boundary.external_or_unknown && (plan.mode == Mode::Bot || command);
+                let owner_only = match &space {
+                    Some(space) if open => {
+                        owner_only(r, &plan.ws, space, &plan.connection_id, now)?
+                    }
+                    _ => false,
+                };
+                // work starts only when the owner sent it, a /bot command too (any workspace user may send one)
+                let start = sender_is_owner(r, &plan.ws, plan.sender_party_id.as_deref())?;
+                // the owner's own command: what it starts is theirs
+                let user = if command && start {
+                    match plan.sender_party_id.as_deref() {
+                        Some(party) => steve_store::parties::linked_user(r, &plan.ws, party)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let dedup_in_flight = in_flight_dedup_eligible(r, plan, used_placeholder)?;
+                Ok((open, owner_only, start, user, dedup_in_flight))
+            })?;
         let owner_self_command = command && plan.mode == Mode::Own && start;
         let mut meta = json!({ "chan": chan_meta(self, plan, command)? });
         meta["chan"]["owner_only"] = json!(owner_only);
         meta["chan"]["start"] = json!(start);
-        // a trigger word: what is routed is the instruction alone
-        let text = turn_text(plan, command);
         let turn = Turn {
             space: conv_space(&plan.space_id),
             text,
@@ -1460,16 +1601,21 @@ impl Channels {
             user,
             // only the owner's own trigger word: anyone else's still says why it got no answer
             hands_on: owner_self_command,
+            dedup_in_flight,
         };
         let ws = plan.ws.clone();
-        let id = tokio::task::spawn_blocking(move || thread.say(&ws, turn))
+        let receipt = tokio::task::spawn_blocking(move || thread.say(&ws, turn))
             .await
             .map_err(|e| steve_modules::ApiError::Internal(e.to_string()))?
             .map_err(steve_modules::ApiError::Internal)?;
-        if plan.mode == Mode::Bot && plan.act == Act::Reply {
-            self.maybe_open_bot_live_turn(plan, &id).await;
+        if receipt.in_flight_duplicate {
+            self.handle_in_flight_duplicate(plan, &receipt.message_id, true)
+                .await;
+        } else {
+            self.maybe_open_bot_live_turn(plan, &receipt.message_id)
+                .await;
         }
-        Ok(Some(id))
+        Ok(Some(receipt))
     }
 
     /// Your `/bot` command when no identity speaks in its space: into your web conversation.
@@ -1477,7 +1623,7 @@ impl Channels {
         &self,
         plan: &Plan,
         instruction: &str,
-    ) -> ChannelResult<Option<String>> {
+    ) -> ChannelResult<Option<SayReceipt>> {
         let Some(thread) = self.thread().cloned() else {
             return Ok(None);
         };
@@ -1491,15 +1637,24 @@ impl Channels {
                 "只有你本人的 /bot 指令会转到你的网页对话",
             ));
         }
+        let raw_text = if instruction.trim().is_empty() {
+            plan.text.as_str()
+        } else {
+            instruction
+        };
+        let (text, used_placeholder) = if raw_text.trim().is_empty() {
+            ("[消息]".to_string(), true)
+        } else {
+            (raw_text.to_string(), false)
+        };
+        let dedup_in_flight = self
+            .store()
+            .read(|r| in_flight_dedup_eligible(r, plan, used_placeholder))?;
         let mut meta = chan_meta(self, plan, true)?;
         meta["web"] = json!(true);
         let turn = Turn {
             space: MAIN_CONV.into(),
-            text: if instruction.trim().is_empty() {
-                plan.text.clone()
-            } else {
-                instruction.to_string()
-            },
+            text,
             meta: json!({ "chan": meta }),
             research: true,
             items: true,
@@ -1508,13 +1663,18 @@ impl Channels {
             user: None,
             // the owner's own trigger word, answered here because the account may not send
             hands_on: true,
+            dedup_in_flight,
         };
         let ws = plan.ws.clone();
-        let id = tokio::task::spawn_blocking(move || thread.say(&ws, turn))
+        let receipt = tokio::task::spawn_blocking(move || thread.say(&ws, turn))
             .await
             .map_err(|e| steve_modules::ApiError::Internal(e.to_string()))?
             .map_err(steve_modules::ApiError::Internal)?;
-        Ok(Some(id))
+        if receipt.in_flight_duplicate {
+            self.handle_in_flight_duplicate(plan, &receipt.message_id, false)
+                .await;
+        }
+        Ok(Some(receipt))
     }
 
     /// The source of a conversation turn: the turn's `meta.chan`, the plan for its inbound message
@@ -3300,7 +3460,7 @@ impl Channels {
                 None => {
                     let conv = conv_space(&plan.space_id);
                     let meta = json!({ "chan": chan_meta(self, plan, command)? });
-                    let text = turn_text(plan, command);
+                    let (text, _) = turn_text(plan, command);
                     (msgs.add(&plan.ws, "me", &text, None, &meta, &conv)?, conv)
                 }
             };
@@ -4539,5 +4699,239 @@ mod tests {
         let m = json!({"ask": {"options": ["前端", "后端"]}});
         assert_eq!(said_text("哪个？", &m), "哪个？\n（可以回复：前端 / 后端）");
         assert_eq!(said_text(" 好 ", &json!({})), "好");
+    }
+
+    #[cfg(feature = "fake")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn converse_mode_own_never_opens_live_turn_even_with_streaming_bot_driver() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use steve_channel_api::{ExternalBoundary, RemoteSpaceId};
+        use steve_flow::testkit::FakeCore;
+        use steve_flow::{FlowSetup, LinearExecutor};
+        use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+        use steve_modules::testkit::{ME, TestEnv, WS, caller};
+        use steve_modules::vault::Vault;
+        use steve_modules::vault::keystore::FileKeyStore;
+        use steve_store::channel_spaces::{
+            members as space_members, registration, rows, v2 as space_v2,
+        };
+
+        struct VecThread(Mutex<Vec<Turn>>);
+        impl Thread for VecThread {
+            fn say(&self, _ws: &str, turn: Turn) -> Result<SayReceipt, String> {
+                let mut g = self.0.lock().unwrap();
+                let id = format!("msg_gate_{}", g.len() + 1);
+                g.push(turn);
+                Ok(SayReceipt::accepted(id))
+            }
+        }
+
+        let core = Arc::new(FakeCore::default());
+        let flow_setup = FlowSetup::new(core);
+        let env = TestEnv::new(|r| {
+            flow_setup.register(r);
+            connections::register(r);
+        });
+        let keys = tempfile::tempdir().unwrap();
+        let vault = Vault::new(
+            env.store().clone(),
+            Arc::new(FileKeyStore::open(keys.path()).unwrap()),
+        );
+        let fake = Arc::new(crate::fake::channel::FakeChannel::new());
+        let conns = Connections::builder(
+            env.modules.clone(),
+            vault,
+            ConnectionsConfig::new(Vec::new(), true, |_| None),
+        )
+        .provider(fake)
+        .build();
+        let flow = flow_setup
+            .connections(conns.clone())
+            .build(env.modules.clone(), Arc::new(LinearExecutor));
+        let thread = Arc::new(VecThread(Mutex::new(Vec::new())));
+        let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+            .thread(thread)
+            .build();
+        let (bot_con, _acc) =
+            crate::fake::channel::FakeChannel::seed_connection(env.store(), &caller(WS, ME), None)
+                .unwrap();
+        let driver = Arc::new(crate::fake::v2::FakeChannelDriver::new(
+            crate::fake::v2::CapabilityProfile::FullBot,
+        ));
+        crate::v2_session::register_v2_driver(
+            &ch,
+            WS,
+            &bot_con,
+            driver.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("register FullBot driver");
+
+        let now = ch.now();
+        let remote_dm = crate::fake::v2::DEFAULT_DIRECT_SPACE;
+        let loc_own = driver.inject_message(
+            remote_dm,
+            steve_channel_api::PrincipalRef::human(crate::fake::v2::DEFAULT_OWNER_ID, "Owner"),
+            steve_channel_api::ActorOrigin::Peer,
+            steve_channel_api::MessageContent::plain("/a 总结一下"),
+            None,
+            None,
+        );
+        let loc_bot = driver.inject_message(
+            remote_dm,
+            steve_channel_api::PrincipalRef::human(crate::fake::v2::DEFAULT_OWNER_ID, "Owner"),
+            steve_channel_api::ActorOrigin::Peer,
+            steve_channel_api::MessageContent::plain("总结一下"),
+            None,
+            None,
+        );
+        let ext_own = loc_own.platform_id.expect("loc_own platform_id");
+        let ext_bot = loc_bot.platform_id.expect("loc_bot platform_id");
+        let owner_handle = format!("fake-realm-1:id:{}", crate::fake::v2::DEFAULT_OWNER_ID);
+        let (_space_id, cm_own, cm_bot) = env
+            .store()
+            .write(|w| -> steve_store::Result<(String, String, String)> {
+                let me_party = steve_store::Contacts::new(w).me(WS, ME)?.expect("me party");
+                let owner_acc_id = match steve_store::Accounts(w).by_handle(
+                    WS,
+                    crate::fake::channel::FakeChannel::SYSTEM,
+                    &owner_handle,
+                )? {
+                    Some(id) => id,
+                    None => {
+                        steve_store::Accounts(w)
+                            .insert(
+                                WS,
+                                &steve_store::account_rows::NewAccount {
+                                    system_id: crate::fake::channel::FakeChannel::SYSTEM.into(),
+                                    family: "im".into(),
+                                    party_id: me_party.id.clone(),
+                                    kind: "user".into(),
+                                    handle: owner_handle,
+                                    handle_display: "Owner".into(),
+                                    display_name: "Owner".into(),
+                                    verified: true,
+                                    confidence: 1.0,
+                                    source: "test".into(),
+                                    source_label: "test".into(),
+                                },
+                            )?
+                            .id
+                    }
+                };
+                registration::create(
+                    w,
+                    &registration::Space {
+                        ws: WS,
+                        system: crate::fake::channel::FakeChannel::SYSTEM,
+                        connection: &bot_con,
+                        kind: "dm",
+                        external: remote_dm,
+                        name: "Owner Private DM",
+                        member_count: 1,
+                        bot_count: Some(1),
+                        membership_verified_conn: Some(&bot_con),
+                        has_external: false,
+                        disclosure: "private",
+                        muted: false,
+                        platform: Some("example"),
+                        now,
+                    },
+                )?;
+                let sp = rows::by_chat(w, WS, remote_dm)?
+                    .into_iter()
+                    .find(|s| s.connection_id == bot_con)
+                    .expect("private DM");
+                space_members::add(w, WS, &sp.id, &owner_acc_id, "member", now)?;
+                space_v2::update_meta(
+                    w,
+                    WS,
+                    &sp.id,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(1),
+                        human_member_count: Some(1),
+                        bot_member_count: Some(1),
+                        verified_conn: Some(&bot_con),
+                    },
+                    now,
+                )?;
+                let empty = json!([]);
+                let cm_own = steve_store::channel_message_repo::ingress::insert(
+                    w,
+                    &steve_store::channel_message_repo::ingress::NewInbound {
+                        ws: WS,
+                        space_id: &sp.id,
+                        external_id: ext_own.as_str(),
+                        thread_key: None,
+                        reply_to: None,
+                        sender_account_id: Some(&owner_acc_id),
+                        sender_party_id: Some(&me_party.id),
+                        text: "/a 总结一下",
+                        attachments: &empty,
+                        mentions: &empty,
+                        created: now,
+                        content_key: None,
+                        fallback_from: None,
+                        history: None,
+                        seen_by: 1,
+                    },
+                )?
+                .expect("cm_own inserted");
+                let cm_bot = steve_store::channel_message_repo::ingress::insert(
+                    w,
+                    &steve_store::channel_message_repo::ingress::NewInbound {
+                        ws: WS,
+                        space_id: &sp.id,
+                        external_id: ext_bot.as_str(),
+                        thread_key: None,
+                        reply_to: None,
+                        sender_account_id: Some(&owner_acc_id),
+                        sender_party_id: Some(&me_party.id),
+                        text: "总结一下",
+                        attachments: &empty,
+                        mentions: &empty,
+                        created: now + 1,
+                        content_key: None,
+                        fallback_from: None,
+                        history: None,
+                        seen_by: 1,
+                    },
+                )?
+                .expect("cm_bot inserted");
+                Ok((sp.id, cm_own, cm_bot))
+            })
+            .expect("seed private DM and messages");
+
+        let mut own_plan = plan_of(env.store(), WS, &cm_own).expect("own plan");
+        own_plan.mode = Mode::Own;
+        own_plan.act = Act::Reply;
+        own_plan.trigger = Some("总结一下".into());
+        ch.converse(&own_plan, true)
+            .await
+            .expect("converse own plan");
+        assert!(
+            driver.live_turns().is_empty(),
+            "Mode::Own must never open a Bot live turn even on a streaming Bot driver: {:?}",
+            driver.live_turns()
+        );
+
+        let mut bot_plan = plan_of(env.store(), WS, &cm_bot).expect("bot plan");
+        bot_plan.mode = Mode::Bot;
+        bot_plan.act = Act::Reply;
+        ch.converse(&bot_plan, false)
+            .await
+            .expect("converse bot plan");
+        assert_eq!(
+            driver.live_turns().len(),
+            1,
+            "positive control: Mode::Bot Act::Reply must open 1 Bot live turn in verified private DM"
+        );
+        let _ = RemoteSpaceId::new(remote_dm);
     }
 }

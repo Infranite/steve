@@ -567,7 +567,8 @@ impl Core {
 
     /// A turn in conversation `conv` (guest / channel space).
     pub fn say_in(&self, ws: &str, conv: Conv, text: &str, meta: &Value) -> Result<String> {
-        self.say_in_as(ws, conv, text, meta, None)
+        self.say_in_as(ws, conv, text, meta, None, true)
+            .map(|r| r.message_id)
     }
 
     pub fn say_in_as(
@@ -577,7 +578,8 @@ impl Core {
         text: &str,
         meta: &Value,
         user: Option<&str>,
-    ) -> Result<String> {
+        dedup_in_flight: bool,
+    ) -> Result<SayReceipt> {
         if text.trim().is_empty() {
             return Err(CoreError::Status(
                 400,
@@ -622,6 +624,7 @@ impl Core {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight,
                     validate_refs: true,
                 },
             )
@@ -629,9 +632,21 @@ impl Core {
         match outcome {
             SubmitOutcome::Accepted { message_id, .. } => {
                 self.wake_space(ws, &conv.space);
-                Ok(message_id)
+                Ok(SayReceipt {
+                    message_id,
+                    duplicate: false,
+                    in_flight_duplicate: false,
+                })
             }
-            SubmitOutcome::Duplicate { message_id, .. } => Ok(message_id),
+            SubmitOutcome::Duplicate {
+                message_id,
+                in_flight,
+                ..
+            } => Ok(SayReceipt {
+                message_id,
+                duplicate: true,
+                in_flight_duplicate: in_flight,
+            }),
             SubmitOutcome::Conflict { reason } => Err(conflict_err(reason)),
         }
     }
@@ -720,6 +735,7 @@ impl Core {
                     files_json: files_json.as_deref(),
                     mentions_json: mentions_json.as_deref(),
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )

@@ -1356,6 +1356,7 @@ async fn say_receipt_reports_inflight_duplicate_and_channel_party_isolation() {
             "在吗",
             &json!({"chan": {"message": "cm_a1", "party": "pty_alice"}}),
             None,
+            true,
         )
         .unwrap();
     let alice_2 = k
@@ -1366,6 +1367,18 @@ async fn say_receipt_reports_inflight_duplicate_and_channel_party_isolation() {
             "在吗",
             &json!({"chan": {"message": "cm_a2", "party": "pty_alice"}}),
             None,
+            true,
+        )
+        .unwrap();
+    let alice_rich = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "[消息]",
+            &json!({"chan": {"message": "cm_a_img", "party": "pty_alice"}}),
+            None,
+            false,
         )
         .unwrap();
     let bob_1 = k
@@ -1376,14 +1389,75 @@ async fn say_receipt_reports_inflight_duplicate_and_channel_party_isolation() {
             "在吗",
             &json!({"chan": {"message": "cm_b1", "party": "pty_bob"}}),
             None,
+            true,
         )
         .unwrap();
+    assert!(!alice_1.duplicate);
+    assert!(!alice_1.in_flight_duplicate);
     assert_eq!(
-        alice_2, alice_1,
+        alice_2.message_id, alice_1.message_id,
         "same IM party in-flight resend must dedup"
     );
+    assert!(alice_2.duplicate);
+    assert!(alice_2.in_flight_duplicate);
+    assert!(!alice_rich.duplicate);
     assert_ne!(
-        bob_1, alice_1,
+        bob_1.message_id, alice_1.message_id,
         "different IM party in same space must not be deduplicated"
     );
+}
+
+#[test]
+fn say_in_as_skips_inflight_dedup_when_actor_key_empty() {
+    let k = Kit::new();
+    let conv = crate::thread::Conv {
+        space: "chan:sp_anon_group".into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: false,
+        hands_on: false,
+    };
+
+    let anon_null_1 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_anon_1", "party": null}}),
+            None,
+            true,
+        )
+        .unwrap();
+    let anon_null_2 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_anon_2", "party": null}}),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_ne!(
+        anon_null_2.message_id, anon_null_1.message_id,
+        "distinct unidentified senders with party=null must NOT in-flight dedup"
+    );
+    assert!(!anon_null_2.duplicate);
+
+    let anon_omitted_3 = k
+        .core
+        .say_in_as(
+            WS,
+            conv,
+            "在吗",
+            &json!({"chan": {"message": "cm_anon_3"}}),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_ne!(anon_omitted_3.message_id, anon_null_1.message_id);
+    assert_ne!(anon_omitted_3.message_id, anon_null_2.message_id);
 }

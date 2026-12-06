@@ -103,9 +103,15 @@ impl CapturingThread {
 }
 
 impl Thread for CapturingThread {
-    fn say(&self, _ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        _ws: &str,
+        turn: Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.turns.lock().unwrap().push(turn);
-        Ok(format!("m_turn_{}", self.turns.lock().unwrap().len()))
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            format!("m_turn_{}", self.turns.lock().unwrap().len()),
+        ))
     }
 }
 
@@ -2764,14 +2770,18 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
         turns: Mutex<Vec<(String, Turn)>>,
     }
     impl Thread for StoreRecordingThread {
-        fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+        fn say(
+            &self,
+            ws: &str,
+            turn: Turn,
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
             let id = self
                 .store
                 .messages()
                 .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
                 .map_err(|e| e.to_string())?;
             self.turns.lock().unwrap().push((id.clone(), turn));
-            Ok(id)
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
         }
     }
     let thread = Arc::new(StoreRecordingThread {
@@ -3968,14 +3978,14 @@ async fn command_im_history_e2e_pages_1050_remote_messages_backfill_and_forwards
             &self,
             ws: &str,
             turn: steve_channels::conversations::Turn,
-        ) -> Result<String, String> {
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
             let id = self
                 .store
                 .messages()
                 .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
                 .map_err(|e| e.to_string())?;
             self.turns.lock().unwrap().push(id.clone());
-            Ok(id)
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
         }
     }
 
