@@ -1211,7 +1211,10 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         at: None,
     };
     let forwarded = turn_router_v2::route_work_live_event(&h.ch, &route_ev).await;
-    assert_eq!(forwarded, 1, "SteveThinking(route) must forward to active Bot live turn");
+    assert_eq!(
+        forwarded, 1,
+        "SteveThinking(route) must forward to active Bot live turn"
+    );
 
     // Mismatched `mid` must NOT leak into turn_thinking_phase_1!
     let mismatch_ev = WorkLiveEvent::SteveThinking {
@@ -1223,7 +1226,10 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &mismatch_ev).await, 0);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &mismatch_ev).await,
+        0
+    );
 
     // 2. Subsequent research phase updates the same activity; identical repeat coalesces.
     let research_ev = WorkLiveEvent::SteveThinking {
@@ -1235,8 +1241,14 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &research_ev).await, 1);
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &research_ev).await, 0);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &research_ev).await,
+        1
+    );
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &research_ev).await,
+        0
+    );
 
     // 3. `on: true, phase: None` produces no redundant update; `on: false` finishes the phase activity.
     let bare_on_ev = WorkLiveEvent::SteveThinking {
@@ -1248,7 +1260,10 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &bare_on_ev).await, 0);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &bare_on_ev).await,
+        0
+    );
 
     let off_ev = WorkLiveEvent::SteveThinking {
         on: false,
@@ -1259,7 +1274,10 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &off_ev).await, 1);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &off_ev).await,
+        1
+    );
 
     let stored = driver.live_turn(&turn_id).expect("live turn exists");
     assert!(stored.events.iter().any(|(_, ev)| matches!(
@@ -1267,11 +1285,15 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         TurnEvent::ActivityStarted { activity_id, category: ToolCategory::Other, name, detail: Some(detail), .. }
             if activity_id == "phase" && name == "处理进度" && detail == "正在理解消息"
     )), "expected zh-CN route activity started, got {:?}", stored.events);
-    assert!(stored.events.iter().any(|(_, ev)| matches!(
-        ev,
-        TurnEvent::ActivityUpdated { activity_id, detail }
-            if activity_id == "phase" && detail == "正在查阅资料"
-    )), "expected zh-CN research activity updated, got {:?}", stored.events);
+    assert!(
+        stored.events.iter().any(|(_, ev)| matches!(
+            ev,
+            TurnEvent::ActivityUpdated { activity_id, detail }
+                if activity_id == "phase" && detail == "正在查阅资料"
+        )),
+        "expected zh-CN research activity updated, got {:?}",
+        stored.events
+    );
     assert!(stored.events.iter().any(|(_, ev)| matches!(
         ev,
         TurnEvent::ActivityFinished { activity_id, status: ActivityStatus::Succeeded, .. }
@@ -1317,13 +1339,20 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &route_en).await, 1);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &route_en).await,
+        1
+    );
     let stored_en = driver.live_turn(&turn_en).expect("en live turn exists");
-    assert!(stored_en.events.iter().any(|(_, ev)| matches!(
-        ev,
-        TurnEvent::ActivityStarted { activity_id, name, detail: Some(detail), .. }
-            if activity_id == "phase" && name == "Status" && detail == "Understanding message"
-    )), "expected en-US route activity started, got {:?}", stored_en.events);
+    assert!(
+        stored_en.events.iter().any(|(_, ev)| matches!(
+            ev,
+            TurnEvent::ActivityStarted { activity_id, name, detail: Some(detail), .. }
+                if activity_id == "phase" && name == "Status" && detail == "Understanding message"
+        )),
+        "expected en-US route activity started, got {:?}",
+        stored_en.events
+    );
 
     // 4. Main web chat (`space: None`) and spaces with no open Bot live turn (`/a` DelegatedUser) emit 0 events.
     let main_ev = WorkLiveEvent::SteveThinking {
@@ -1335,7 +1364,10 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &main_ev).await, 0);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &main_ev).await,
+        0
+    );
 
     let no_turn_ev = WorkLiveEvent::SteveThinking {
         on: true,
@@ -1346,7 +1378,10 @@ async fn v2_turn_router_forwards_steve_thinking_phases_and_keeps_delegated_turns
         started_at: None,
         at: None,
     };
-    assert_eq!(turn_router_v2::route_work_live_event(&h.ch, &no_turn_ev).await, 0);
+    assert_eq!(
+        turn_router_v2::route_work_live_event(&h.ch, &no_turn_ev).await,
+        0
+    );
 }
 
 fn seed_verified_private_dm(

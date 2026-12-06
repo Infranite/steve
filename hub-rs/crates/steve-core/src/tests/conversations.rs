@@ -1301,9 +1301,11 @@ async fn guest_channel_turn_emits_route_and_answer_thinking_phases() {
     let host = Arc::new(Host::default());
     assert!(k.core.set_conv_host(host.clone()));
     let routed = Arc::new(Mutex::new(vec![]));
-    router(&k, routed.clone(), |_| {
-        json!({"kind": "answer", "confidence": 0.9})
-    });
+    router(
+        &k,
+        routed.clone(),
+        |_| json!({"kind": "answer", "confidence": 0.9}),
+    );
 
     let origin = turn(
         &k,
@@ -1327,23 +1329,23 @@ async fn guest_channel_turn_emits_route_and_answer_thinking_phases() {
                     phase,
                     ..
                 },
-            )) if ws.as_str() == WS && s == SPACE => Some((
-                mid.as_ref().map(|m| m.as_str().to_owned()),
-                phase.clone(),
-            )),
+            )) if ws.as_str() == WS && s == SPACE => {
+                Some((mid.as_ref().map(|m| m.as_str().to_owned()), phase.clone()))
+            }
             _ => None,
         })
         .collect();
     assert!(
-        phases
-            .iter()
-            .any(|(mid, p)| mid.as_deref() == Some(origin.as_str()) && p.as_deref() == Some("route")),
+        phases.iter().any(
+            |(mid, p)| mid.as_deref() == Some(origin.as_str()) && p.as_deref() == Some("route")
+        ),
         "guest channel turn must emit route thinking phase with mid for {origin}, got {phases:?}"
     );
     assert!(
         phases
             .iter()
-            .any(|(mid, p)| mid.as_deref() == Some(origin.as_str()) && p.as_deref() == Some("answer")),
+            .any(|(mid, p)| mid.as_deref() == Some(origin.as_str())
+                && p.as_deref() == Some("answer")),
         "guest_answer must emit answer thinking phase with mid for {origin}, got {phases:?}"
     );
 }

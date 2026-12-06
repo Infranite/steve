@@ -937,7 +937,13 @@ fn submit_message_dedups_inflight_same_digest_and_releases_after_terminal() {
         ),
         "same submit_key retry must report in_flight: false, got {dup_same_key:?}"
     );
-    assert_eq!(s.messages().list(WS, thread::MAIN_SPACE, 200).unwrap().len(), 1);
+    assert_eq!(
+        s.messages()
+            .list(WS, thread::MAIN_SPACE, 200)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 3. Claim task (now claimed) and resend with another submit_key -> still Duplicate.
     let claimed = s
@@ -961,7 +967,14 @@ fn submit_message_dedups_inflight_same_digest_and_releases_after_terminal() {
 
     // 4. Isolation axes while claimed: different actor / different space / different digest / enqueue_task=false.
     assert!(matches!(
-        submit_one(thread::MAIN_SPACE, "u2", "k_u2", "d_same", "查一下磁盘", true),
+        submit_one(
+            thread::MAIN_SPACE,
+            "u2",
+            "k_u2",
+            "d_same",
+            "查一下磁盘",
+            true
+        ),
         SubmitOutcome::Accepted { .. }
     ));
     assert!(matches!(
@@ -969,11 +982,25 @@ fn submit_message_dedups_inflight_same_digest_and_releases_after_terminal() {
         SubmitOutcome::Accepted { .. }
     ));
     assert!(matches!(
-        submit_one(thread::MAIN_SPACE, "u1", "k_diff", "d_other", "看下日志", true),
+        submit_one(
+            thread::MAIN_SPACE,
+            "u1",
+            "k_diff",
+            "d_other",
+            "看下日志",
+            true
+        ),
         SubmitOutcome::Accepted { .. }
     ));
     assert!(matches!(
-        submit_one(thread::MAIN_SPACE, "u1", "k_notask", "d_same", "查一下磁盘", false),
+        submit_one(
+            thread::MAIN_SPACE,
+            "u1",
+            "k_notask",
+            "d_same",
+            "查一下磁盘",
+            false
+        ),
         SubmitOutcome::Accepted { .. }
     ));
 

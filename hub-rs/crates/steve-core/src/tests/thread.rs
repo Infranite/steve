@@ -1378,7 +1378,10 @@ async fn say_receipt_reports_inflight_duplicate_and_channel_party_isolation() {
             None,
         )
         .unwrap();
-    assert_eq!(alice_2, alice_1, "same IM party in-flight resend must dedup");
+    assert_eq!(
+        alice_2, alice_1,
+        "same IM party in-flight resend must dedup"
+    );
     assert_ne!(
         bob_1, alice_1,
         "different IM party in same space must not be deduplicated"
