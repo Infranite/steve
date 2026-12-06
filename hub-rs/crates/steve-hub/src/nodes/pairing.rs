@@ -22,7 +22,7 @@ use steve_modules::Caller;
 use steve_node_api::{FileAccessReport, HostInfo, NodeId};
 use steve_node_wire::identity;
 use steve_store::StoreError;
-use steve_types::devices::{NodeLinkMode, NodeOffline, NodeOfflineReason};
+use steve_types::devices::{NodeOffline, NodeOfflineReason};
 
 use super::{NodeService, Peer, now};
 use crate::error::json_response;
@@ -362,26 +362,13 @@ fn hub_version(up: Option<&super::upgrade::Upgrades>) -> String {
         })
 }
 
-/// The Node's protocol and typed link mode (`normal` | `upgrade_only`); returns whether it is
-/// currently upgrade-only.
-fn protocol_view(svc: &NodeService, node: &str, v: &mut Value) -> bool {
-    let upgrade_only = svc
-        .registry
-        .conn(node)
-        .is_some_and(|c| !c.is_closed() && c.is_upgrade());
-    let link_mode = if upgrade_only {
-        NodeLinkMode::UpgradeOnly
-    } else {
-        NodeLinkMode::Normal
-    };
-    v["link_mode"] = json!(link_mode);
-    v["protocol"] = json!(svc.fleet.protocol(node));
-    v["protocol_older"] = json!(
-        upgrade_only
-            .then(|| svc.fleet.protocol_older(node))
-            .flatten()
-    );
-    upgrade_only
+/// Writes the Node's protocol and typed link mode (`normal` | `upgrade_only`) from a single
+/// [`LinkSnapshot`]; returns whether it is currently upgrade-only.
+fn protocol_view(snap: &super::LinkSnapshot, v: &mut Value) -> bool {
+    v["link_mode"] = json!(snap.link_mode);
+    v["protocol"] = json!(snap.protocol);
+    v["protocol_older"] = json!(snap.protocol_older);
+    snap.upgrade_only()
 }
 
 fn offline(n: &steve_store::nodes::NodeRow, failure: Option<&str>, now: i64) -> NodeOffline {
@@ -468,7 +455,8 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
     let items: Vec<Value> = rows
         .into_iter()
         .map(|(room, n, latest, requester, removal)| {
-            let linked = svc.registry.current(&n.node_id).is_some();
+            let snap = svc.fleet.link_snapshot(&n.node_id);
+            let linked = snap.linked();
             let mut v = serde_json::to_value(&n).unwrap_or(Value::Null);
             v["linked"] = json!(linked);
             v["running"] = json!(room.running);
@@ -487,21 +475,14 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 }
                 Some(host)
             }));
-            let failure = if linked {
-                None
-            } else {
-                svc.fleet.link_failure(&n.node_id)
-            };
-            v["offline"] = json!((!linked).then(|| offline(
-                &n,
-                failure.as_ref().map(|(_, why)| why.as_str()),
-                now()
-            )));
+            let failure = snap.link_failure.as_ref();
+            v["offline"] =
+                json!((!linked).then(|| offline(&n, failure.map(|(_, why)| why.as_str()), now())));
             if let Some((at, why)) = failure {
-                let error = super::NodeFleet::link_failure_diagnostic(&why);
+                let error = super::NodeFleet::link_failure_diagnostic(why);
                 v["link_error"] = json!({ "at": at, "error": error });
             }
-            let upgrade_only = protocol_view(&svc, &n.node_id, &mut v);
+            let upgrade_only = protocol_view(&snap, &mut v);
             let node_version = if n.local {
                 local_node_version
                     .clone()
@@ -529,7 +510,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 }
             }
             if let Some(up) = &up {
-                v["upgrade"] = up.view(&n, &default, latest.as_ref(), requester.as_ref());
+                v["upgrade"] = up.view(&n, &default, latest.as_ref(), requester.as_ref(), &snap);
                 // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
                 if linked && !n.local && up.seen(&n.node_id).is_none() {
                     up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());

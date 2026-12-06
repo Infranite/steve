@@ -169,6 +169,23 @@ pub trait Fleet: Send + Sync {
     fn protocol_older(&self, _node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
         None
     }
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
+        let generation = self.link_generation(node);
+        let upgrade_only = generation.is_some() && self.upgrade_only(node);
+        let link_mode = if upgrade_only {
+            steve_types::devices::NodeLinkMode::UpgradeOnly
+        } else {
+            steve_types::devices::NodeLinkMode::Normal
+        };
+        let protocol_older = upgrade_only.then(|| self.protocol_older(node)).flatten();
+        super::LinkSnapshot {
+            generation,
+            link_mode,
+            protocol: None,
+            protocol_older,
+            link_failure: None,
+        }
+    }
     /// Stop (or start again) giving the Node new turns.
     fn hold(&self, node: &str, on: bool);
     /// Shared transfer progress & HTTP stream cancellation board (when backed by [`LiveFleet`]).
@@ -180,26 +197,26 @@ pub trait Fleet: Send + Sync {
 /// The real fleet: each Node's link and coordinator.
 pub struct LiveFleet {
     pub fleet: Arc<super::NodeFleet>,
-    pub registry: Arc<super::NodeRegistry>,
 }
 
 impl Fleet for LiveFleet {
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
+        self.fleet.link_snapshot(node)
+    }
     fn upgrade_only(&self, node: &str) -> bool {
-        self.registry
-            .conn(node)
-            .is_some_and(|connection| !connection.is_closed() && connection.is_upgrade())
+        self.fleet.link_snapshot(node).upgrade_only()
     }
     fn protocol_older(&self, node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-        self.fleet.protocol_older(node)
+        self.fleet.link_snapshot(node).protocol_older
     }
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery> {
         self.fleet.remote(node)
     }
     fn linked(&self, node: &str) -> bool {
-        self.registry.current(node).is_some()
+        self.fleet.link_snapshot(node).linked()
     }
     fn link_generation(&self, node: &str) -> Option<u64> {
-        self.registry.current(node)
+        self.fleet.link_snapshot(node).generation
     }
     fn hold(&self, node: &str, on: bool) {
         if let Some(rt) = self.fleet.runtime_for(node) {
@@ -1425,17 +1442,19 @@ impl Upgrades {
         }
     }
 
-    /// What Devices shows for a Node.
+    /// What Devices shows for a Node, evaluated against `link` so callers combine
+    /// `linked`, `link_mode`, and `protocol_older` from one atomic snapshot.
     pub fn view(
         &self,
         node: &steve_store::nodes::NodeRow,
         default: &str,
         latest: Option<&UpgradeRow>,
         requester: Option<&UpgradeRequester>,
+        link: &super::LinkSnapshot,
     ) -> Value {
         let seen = self.seen(&node.node_id);
-        let current_gen = self.fleet.link_generation(&node.node_id);
-        let linked = current_gen.is_some();
+        let current_gen = link.generation;
+        let linked = link.linked();
         let probe_failed = current_gen.is_some_and(|g| {
             self.stale
                 .lock()
@@ -1447,15 +1466,8 @@ impl Upgrades {
             !linked || probe_failed || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
         });
         let (can, why) = self.assess(seen.as_ref());
-        let upgrade_only = self.fleet.upgrade_only(&node.node_id);
-        let link_mode = if upgrade_only {
-            steve_types::devices::NodeLinkMode::UpgradeOnly
-        } else {
-            steve_types::devices::NodeLinkMode::Normal
-        };
-        let protocol_older = upgrade_only
-            .then(|| self.fleet.protocol_older(&node.node_id))
-            .flatten();
+        let link_mode = link.link_mode;
+        let protocol_older = link.protocol_older;
         let transfer = latest
             .filter(|r| r.phase == "staging")
             .and_then(|r| self.transfers.snapshot(&r.operation_id));
@@ -2643,7 +2655,13 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let view = f.up.view(&row, "notify", None, None);
+        let view = f.up.view(
+            &row,
+            "notify",
+            None,
+            None,
+            &f.fleet.link_snapshot(&row.node_id),
+        );
         assert_eq!(view["link_mode"], "upgrade_only");
         assert_eq!(view["protocol_older"], "node");
         assert_eq!(view["reason"], "outdated");
@@ -3183,7 +3201,13 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let view = f.up.view(&row, "notify", None, None);
+        let view = f.up.view(
+            &row,
+            "notify",
+            None,
+            None,
+            &f.fleet.link_snapshot(&row.node_id),
+        );
         assert_eq!(view["reason"], "manual");
         assert_eq!(view["can"], false);
         assert_eq!(view["link_mode"], "upgrade_only");
@@ -3455,7 +3479,13 @@ mod tests {
             .into_iter()
             .find(|n| n.node_id == "n_a")
             .expect("node row");
-        let fresh_view = f.up.view(&node_row, "manual", None, None);
+        let fresh_view = f.up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &f.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(fresh_view["stale"], false);
         assert_eq!(fresh_view["checked_at"], first.at);
         assert_eq!(fresh_view["build"]["version"], "1.0.0");
@@ -3465,7 +3495,13 @@ mod tests {
         let detached = steve_node_wire::RemoteNode::new(NodeId::new("n_a").unwrap());
         *f.fleet.remote.lock().unwrap() = Some(detached);
         assert!(f.up.look("n_a").await.is_none());
-        let stale_view = f.up.view(&node_row, "manual", None, None);
+        let stale_view = f.up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &f.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(stale_view["stale"], true);
         assert_eq!(stale_view["checked_at"], first.at);
         assert_eq!(stale_view["build"]["version"], "1.0.0");
@@ -3473,7 +3509,13 @@ mod tests {
         // Recovery clears the stale flag.
         *f.fleet.remote.lock().unwrap() = None;
         let recovered = f.up.look("n_a").await.expect("recovered build probe");
-        let recovered_view = f.up.view(&node_row, "manual", None, None);
+        let recovered_view = f.up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &f.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(recovered_view["stale"], false);
         assert_eq!(recovered_view["checked_at"], recovered.at);
     }
@@ -3628,7 +3670,13 @@ mod tests {
                 .is_some_and(|b| b.version == "2.0.0")
         })
         .await;
-        let view_gen2 = up.view(&node_row, "manual", None, None);
+        let view_gen2 = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &up.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(view_gen2["stale"], false);
         assert_eq!(view_gen2["build"]["version"], "2.0.0");
 
@@ -3637,7 +3685,13 @@ mod tests {
             .unwrap();
         done.notified().await;
         tokio::task::yield_now().await;
-        let view_after_late_err = up.view(&node_row, "manual", None, None);
+        let view_after_late_err = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &up.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(view_after_late_err["stale"], false);
         assert_eq!(view_after_late_err["build"]["version"], "2.0.0");
 
@@ -3666,7 +3720,13 @@ mod tests {
         .unwrap();
         done.notified().await;
         tokio::task::yield_now().await;
-        let view_after_late_ok = up.view(&node_row, "manual", None, None);
+        let view_after_late_ok = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &up.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(view_after_late_ok["stale"], false);
         assert_eq!(view_after_late_ok["build"]["version"], "3.0.0");
     }
@@ -4434,7 +4494,13 @@ mod tests {
             is_self: true,
             name: Some("Alice".into()),
         };
-        let viewed = up.view(&node, "notify", Some(&ended_row), Some(&req));
+        let viewed = up.view(
+            &node,
+            "notify",
+            Some(&ended_row),
+            Some(&req),
+            &up.fleet.link_snapshot(&node.node_id),
+        );
         assert_eq!(viewed["latest"]["error"], plain);
         assert_eq!(viewed["latest"]["failure"]["code"], "stage_stall");
         assert_eq!(viewed["latest"]["failure"]["switched"], false);
@@ -4588,7 +4654,13 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let v = f.up.view(&node, "notify", Some(&row), None);
+        let v = f.up.view(
+            &node,
+            "notify",
+            Some(&row),
+            None,
+            &f.fleet.link_snapshot(&node.node_id),
+        );
         assert_eq!(v["transfer"]["done"], 400);
         assert_eq!(v["transfer"]["total"], 1000);
         assert_eq!(v["transfer"]["path"], "http");
@@ -4597,7 +4669,13 @@ mod tests {
 
         f.up.phase("nup_view", "staged", None, None).await;
         let updated = f.up.row("nup_view").await.unwrap();
-        let v_after = f.up.view(&node, "notify", Some(&updated), None);
+        let v_after = f.up.view(
+            &node,
+            "notify",
+            Some(&updated),
+            None,
+            &f.fleet.link_snapshot(&node.node_id),
+        );
         assert!(v_after["transfer"].is_null());
     }
 
@@ -4710,7 +4788,13 @@ mod tests {
             is_self: false,
             name: Some("Bob".into()),
         };
-        let v_sha = f.up.view(&node, "notify", Some(&row), Some(&req));
+        let v_sha = f.up.view(
+            &node,
+            "notify",
+            Some(&row),
+            Some(&req),
+            &f.fleet.link_snapshot(&node.node_id),
+        );
         assert_eq!(v_sha["latest"]["error"], "sha256 mismatch on archive");
         assert_eq!(v_sha["latest"]["failure"]["code"], "checksum_mismatch");
         assert_eq!(v_sha["latest"]["failure"]["switched"], false);
@@ -4718,14 +4802,20 @@ mod tests {
         assert_eq!(v_sha["latest"]["requested_by_name"], "Bob");
 
         // A row without structured failure metadata keeps raw error untouched and failure: null in `view()`.
-        let mut legacy = row.clone();
-        legacy.error = Some(raw_json_like.into());
-        legacy.failure = None;
-        let v_legacy = f.up.view(&node, "notify", Some(&legacy), None);
-        assert_eq!(v_legacy["latest"]["error"], raw_json_like);
-        assert!(v_legacy["latest"]["failure"].is_null());
-        assert_eq!(v_legacy["latest"]["requested_by_self"], false);
-        assert!(v_legacy["latest"]["requested_by_name"].is_null());
+        let mut without_failure = row.clone();
+        without_failure.error = Some(raw_json_like.into());
+        without_failure.failure = None;
+        let v_without_failure = f.up.view(
+            &node,
+            "notify",
+            Some(&without_failure),
+            None,
+            &f.fleet.link_snapshot(&node.node_id),
+        );
+        assert_eq!(v_without_failure["latest"]["error"], raw_json_like);
+        assert!(v_without_failure["latest"]["failure"].is_null());
+        assert_eq!(v_without_failure["latest"]["requested_by_self"], false);
+        assert!(v_without_failure["latest"]["requested_by_name"].is_null());
     }
 
     #[tokio::test]

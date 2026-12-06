@@ -430,3 +430,275 @@ async fn every_change_of_a_node_tells_its_owner() {
         _ => true,
     }));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use steve_node_api::PROTOCOL;
+    use steve_node_api::upgrade_v1::Mode;
+    use steve_node_wire::{Conn, ConnOptions, NodeServer, close};
+    use tokio::sync::Barrier;
+
+    const DEVICES_INTERLEAVE_ROUNDS: u64 = 12;
+    const MAX_HTTP_POLLS_PER_ROUND: usize = 256;
+
+    fn spawn_pair(node_name: &str, generation: u64, proto: u32) -> (Arc<Conn>, Arc<Conn>) {
+        let (h_end, n_end) = steve_node_wire::testkit::pair();
+        let opts = |side| ConnOptions {
+            side,
+            mode: Mode::between(PROTOCOL, proto),
+            ..Default::default()
+        };
+        let node_conn = Conn::spawn(
+            n_end.sink,
+            n_end.stream,
+            generation,
+            NodeServer::new(FakeNode::new(node_name)),
+            opts("n"),
+        );
+        let hub_conn = Conn::spawn(
+            h_end.sink,
+            h_end.stream,
+            generation,
+            NodeServer::new(FakeNode::new("hub")),
+            opts("h"),
+        );
+        (hub_conn, node_conn)
+    }
+
+    fn device_inconsistency(device: &Value, expected_if_linked: Option<u32>) -> Option<String> {
+        let Some(linked) = device["linked"].as_bool() else {
+            return Some(format!("missing boolean linked: {device}"));
+        };
+        if linked {
+            let Some(proto) = device["protocol"].as_u64().map(|p| p as u32) else {
+                return Some(format!("linked device missing protocol: {device}"));
+            };
+            if let Some(expected_proto) = expected_if_linked
+                && proto != expected_proto
+            {
+                return Some(format!(
+                    "observed linked=true with protocol {proto} instead of {expected_proto}: {device}"
+                ));
+            }
+            let (exp_mode, exp_older) = match proto.cmp(&PROTOCOL) {
+                std::cmp::Ordering::Less => (json!("upgrade_only"), json!("node")),
+                std::cmp::Ordering::Greater => (json!("upgrade_only"), json!("hub")),
+                std::cmp::Ordering::Equal => (json!("normal"), Value::Null),
+            };
+            if device["link_mode"] != exp_mode || device["protocol_older"] != exp_older {
+                return Some(format!(
+                    "protocol/mode mismatch (expected mode={exp_mode}, older={exp_older}): {device}"
+                ));
+            }
+            if !device["link_error"].is_null() || !device["offline"].is_null() {
+                return Some(format!("linked device kept link_error/offline: {device}"));
+            }
+        } else if device["link_mode"] != json!("normal") || !device["protocol_older"].is_null() {
+            return Some(format!(
+                "offline device exposed upgrade mode/protocol_older: {device}"
+            ));
+        }
+        if device["upgrade"].is_object()
+            && (device["upgrade"]["link_mode"] != device["link_mode"]
+                || device["upgrade"]["protocol_older"] != device["protocol_older"])
+        {
+            return Some(format!(
+                "upgrade view disagreed with top-level device link state: {device}"
+            ));
+        }
+        None
+    }
+
+    fn assert_device_consistent(device: &Value, expected_if_linked: Option<u32>) {
+        if let Some(msg) = device_inconsistency(device, expected_if_linked) {
+            panic!("{msg}");
+        }
+    }
+
+    let h = Hub::start().await;
+    let (_, node) = h.paired("u1").await;
+    let n = node.as_str();
+    let mut conns = Vec::new();
+
+    // 1. Explicit window between `registry.install` and `fleet.attach_link` during replacement:
+    // old conn is closed by registry.install, so GET /api/nodes must NOT report linked=true with old proto.
+    let (c1_h, c1_n) = spawn_pair(n, 1, PROTOCOL - 1);
+    assert!(h.svc.registry.install(n, 1, c1_h.clone()));
+    assert!(
+        h.svc
+            .fleet
+            .attach_link(&node, c1_h.clone(), false, PROTOCOL - 1)
+    );
+    conns.push((c1_h.clone(), c1_n));
+
+    let d1 = row(&h, n).await;
+    assert_eq!(d1["linked"], true);
+    assert_device_consistent(&d1, Some(PROTOCOL - 1));
+
+    let (c2_h, c2_n) = spawn_pair(n, 2, PROTOCOL);
+    assert!(h.svc.registry.install(n, 2, c2_h.clone()));
+    conns.push((c2_h.clone(), c2_n));
+
+    let d_mid = row(&h, n).await;
+    assert_eq!(
+        d_mid["linked"], false,
+        "registry installed before fleet.attach_link must not mix linked=true with old proto: {d_mid}"
+    );
+    assert_eq!(d_mid["protocol"], PROTOCOL - 1);
+    assert_device_consistent(&d_mid, None);
+
+    assert!(
+        h.svc
+            .fleet
+            .attach_link(&node, c2_h.clone(), false, PROTOCOL)
+    );
+    let d2 = row(&h, n).await;
+    assert_eq!(d2["linked"], true);
+    assert_device_consistent(&d2, Some(PROTOCOL));
+
+    // 2. Explicit window from offline failure before `fleet.attach_link`:
+    h.svc.registry.remove(n, 2);
+    h.svc.fleet.remote(&node).detach(2);
+    c2_h.close(None, close::GOODBYE, "done");
+    let attempt = h.svc.fleet.begin_link_attempt();
+    assert_eq!(
+        h.svc
+            .fleet
+            .link_failed(&node, 20, "invalid: handshake retry", attempt),
+        Ok(())
+    );
+    let (c3_h, c3_n) = spawn_pair(n, 3, PROTOCOL + 1);
+    assert!(h.svc.registry.install(n, 3, c3_h.clone()));
+    conns.push((c3_h.clone(), c3_n));
+
+    let d_pre = row(&h, n).await;
+    assert_eq!(d_pre["linked"], false);
+    assert_eq!(d_pre["protocol"], PROTOCOL);
+    assert_eq!(d_pre["link_error"]["error"], "invalid: handshake retry");
+    assert_device_consistent(&d_pre, None);
+
+    assert!(
+        h.svc
+            .fleet
+            .attach_link(&node, c3_h.clone(), false, PROTOCOL + 1)
+    );
+    let d3 = row(&h, n).await;
+    assert_eq!(d3["linked"], true);
+    assert_device_consistent(&d3, Some(PROTOCOL + 1));
+
+    h.svc.registry.remove(n, 3);
+    h.svc.fleet.remote(&node).detach(3);
+    c3_h.close(None, close::GOODBYE, "done");
+
+    // 3. Interleave HTTP GET /api/nodes polls with concurrent reconnects across protocols.
+    let protos = [PROTOCOL - 1, PROTOCOL, PROTOCOL + 1];
+    let round_conns: Vec<_> = (0..DEVICES_INTERLEAVE_ROUNDS)
+        .map(|i| {
+            let generation = 10 + i;
+            let proto = protos[(i as usize) % protos.len()];
+            let (hc, nc) = spawn_pair(n, generation, proto);
+            (generation, proto, hc, nc)
+        })
+        .collect();
+
+    let start_barrier = Arc::new(Barrier::new(2));
+    let done_barrier = Arc::new(Barrier::new(2));
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let target_proto = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+    let b_start_r = Arc::clone(&start_barrier);
+    let b_done_r = Arc::clone(&done_barrier);
+    let stop_r = Arc::clone(&reader_stop);
+    let proto_r = Arc::clone(&target_proto);
+    let svc = h.svc.clone();
+    let url = h.url();
+    let node_id_str = n.to_string();
+    let client = reqwest::Client::new();
+
+    let poller = tokio::spawn(async move {
+        let mut failures = Vec::new();
+        loop {
+            b_start_r.wait().await;
+            if stop_r.load(Ordering::Acquire) {
+                break;
+            }
+            let want_proto = proto_r.load(Ordering::Acquire);
+            let mut saw_target = false;
+            for _ in 0..MAX_HTTP_POLLS_PER_ROUND {
+                let body: Value = client
+                    .get(format!("{url}/api/nodes"))
+                    .header("x-test-user", "u1")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let Some(device) = body["nodes"]
+                    .as_array()
+                    .and_then(|nodes| nodes.iter().find(|d| d["node_id"] == node_id_str))
+                    .cloned()
+                else {
+                    failures.push(format!("paired node missing in GET /api/nodes: {body}"));
+                    break;
+                };
+                if let Some(err) = device_inconsistency(&device, Some(want_proto)) {
+                    failures.push(err);
+                    break;
+                }
+                if device["linked"] == true && device["protocol"] == want_proto {
+                    saw_target = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            if !saw_target && failures.is_empty() {
+                failures.push(format!(
+                    "poller exceeded {MAX_HTTP_POLLS_PER_ROUND} requests waiting for protocol {want_proto}"
+                ));
+            }
+            b_done_r.wait().await;
+        }
+        drop(svc);
+        failures
+    });
+
+    for (generation, proto, hc, _) in &round_conns {
+        if *generation > 10 {
+            h.svc.registry.remove(n, generation - 1);
+            h.svc.fleet.remote(&node).detach(generation - 1);
+        }
+        let a = h.svc.fleet.begin_link_attempt();
+        assert_eq!(
+            h.svc
+                .fleet
+                .link_failed(&node, *generation as i64, "offline: retry", a),
+            Ok(())
+        );
+        target_proto.store(*proto, Ordering::Release);
+        start_barrier.wait().await;
+        assert!(h.svc.registry.install(n, *generation, hc.clone()));
+        tokio::task::yield_now().await;
+        assert!(h.svc.fleet.attach_link(&node, hc.clone(), false, *proto));
+        done_barrier.wait().await;
+    }
+
+    reader_stop.store(true, Ordering::Release);
+    start_barrier.wait().await;
+    let failures = poller.await.unwrap();
+    assert!(
+        failures.is_empty(),
+        "GET /api/nodes reconnect interleaving invariants failed:\n{}",
+        failures.join("\n")
+    );
+
+    for (hc, nc) in conns {
+        hc.close(None, close::GOODBYE, "done");
+        nc.close(None, close::GOODBYE, "done");
+    }
+    for (_, _, hc, nc) in round_conns {
+        hc.close(None, close::GOODBYE, "done");
+        nc.close(None, close::GOODBYE, "done");
+    }
+}

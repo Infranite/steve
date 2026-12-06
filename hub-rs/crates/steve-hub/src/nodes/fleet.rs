@@ -47,6 +47,40 @@ impl LinkFailureDiscardReason {
     }
 }
 
+/// Atomic snapshot of a Node's live link state, negotiated protocol, and latest failure,
+/// read in a single [`NodeFleet::nodes`] critical section so callers never mix two links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSnapshot {
+    /// Active (not yet closed) link generation on `RemoteNode`, if linked.
+    pub generation: Option<u64>,
+    /// Active link mode (`UpgradeOnly` only while linked on a mismatched protocol).
+    pub link_mode: steve_types::devices::NodeLinkMode,
+    /// Protocol of the Node's latest accepted link since the Hub started (`None`: not linked yet).
+    pub protocol: Option<u32>,
+    /// Which peer runs the older application protocol, populated only when `link_mode` is `UpgradeOnly`.
+    pub protocol_older: Option<steve_types::devices::NodeProtocolOlder>,
+    /// Latest unrecovered handshake failure `(at_ms, raw_reason)`, populated only while offline.
+    pub link_failure: Option<(i64, String)>,
+}
+
+impl LinkSnapshot {
+    pub fn linked(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    pub fn upgrade_only(&self) -> bool {
+        self.link_mode == steve_types::devices::NodeLinkMode::UpgradeOnly
+    }
+}
+
+fn protocol_older_for(proto: u32) -> Option<steve_types::devices::NodeProtocolOlder> {
+    match proto.cmp(&steve_node_api::PROTOCOL) {
+        std::cmp::Ordering::Less => Some(steve_types::devices::NodeProtocolOlder::Node),
+        std::cmp::Ordering::Greater => Some(steve_types::devices::NodeProtocolOlder::Hub),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 struct Entry {
     remote: Arc<RemoteNode>,
     runtime: Option<Arc<NodeRuntime>>,
@@ -252,15 +286,6 @@ impl NodeFleet {
         })
     }
 
-    /// Which peer runs the older application protocol, based on the authenticated handshake.
-    pub fn protocol_older(&self, node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-        match self.protocol(node)?.cmp(&steve_node_api::PROTOCOL) {
-            std::cmp::Ordering::Less => Some(steve_types::devices::NodeProtocolOlder::Node),
-            std::cmp::Ordering::Greater => Some(steve_types::devices::NodeProtocolOlder::Hub),
-            std::cmp::Ordering::Equal => None,
-        }
-    }
-
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
@@ -269,12 +294,77 @@ impl NodeFleet {
         self.upgrade_transfers.clone()
     }
 
+    fn local_link_failure(&self) -> Option<(i64, String)> {
+        let bytes = std::fs::read(
+            self.data_dir
+                .join("node")
+                .join(steve_node_wire::LINK_STATUS),
+        )
+        .ok()?;
+        steve_node_wire::parse_link_status(&bytes)
+    }
+
+    /// Reads live link state, mode, protocol, and any unrecovered failure from a single
+    /// [`NodeFleet::nodes`] critical section so views never combine two connections.
+    pub fn link_snapshot(&self, node: &str) -> LinkSnapshot {
+        let (generation, link_mode, protocol, protocol_older, remote_failure) = {
+            let nodes = self.nodes.lock().unwrap();
+            match nodes.get(node) {
+                Some(entry) => {
+                    let live = entry.remote.live_link();
+                    let generation = live.map(|(g, _)| g);
+                    let protocol = entry.proto;
+                    let upgrade_only = match (live, protocol) {
+                        (Some(_), Some(proto)) => proto != steve_node_api::PROTOCOL,
+                        (Some((_, mode)), None) => {
+                            mode == steve_node_api::upgrade_v1::Mode::Upgrade
+                        }
+                        (None, _) => false,
+                    };
+                    let link_mode = if upgrade_only {
+                        steve_types::devices::NodeLinkMode::UpgradeOnly
+                    } else {
+                        steve_types::devices::NodeLinkMode::Normal
+                    };
+                    let protocol_older = if upgrade_only {
+                        protocol.and_then(protocol_older_for)
+                    } else {
+                        None
+                    };
+                    let failure = if generation.is_some() {
+                        None
+                    } else {
+                        entry.link_failure.clone()
+                    };
+                    (generation, link_mode, protocol, protocol_older, failure)
+                }
+                None => (
+                    None,
+                    steve_types::devices::NodeLinkMode::Normal,
+                    None,
+                    None,
+                    None,
+                ),
+            }
+        };
+        let link_failure = if generation.is_some() {
+            None
+        } else if node == crate::wire::local_service::NODE_ID {
+            self.local_link_failure()
+        } else {
+            remote_failure
+        };
+        LinkSnapshot {
+            generation,
+            link_mode,
+            protocol,
+            protocol_older,
+            link_failure,
+        }
+    }
+
     pub fn protocol(&self, node: &str) -> Option<u32> {
-        self.nodes
-            .lock()
-            .unwrap()
-            .get(node)
-            .and_then(|entry| entry.proto)
+        self.link_snapshot(node).protocol
     }
 
     /// A remote Node said why it could not link (a handshake `report`): shown until it links.
@@ -368,17 +458,7 @@ impl NodeFleet {
     /// notes it in its home, a remote Node reports it in place of a hello ([`Self::link_failed`];
     /// kept in memory, so a Hub restart forgets it until the Node reports again).
     pub fn link_failure(&self, node: &str) -> Option<(i64, String)> {
-        if node == crate::wire::local_service::NODE_ID {
-            let bytes = std::fs::read(
-                self.data_dir
-                    .join("node")
-                    .join(steve_node_wire::LINK_STATUS),
-            )
-            .ok()?;
-            return steve_node_wire::parse_link_status(&bytes);
-        }
-        let nodes = self.nodes.lock().unwrap();
-        nodes.get(node).and_then(|e| e.link_failure.clone())
+        self.link_snapshot(node).link_failure
     }
 
     // Older clients and turn errors still expect the display text. Keep the
@@ -393,24 +473,11 @@ impl NodeFleet {
 
     /// `node` has no live link: why, as far as the Hub knows. `None`: it is linked.
     pub fn offline(&self, node: &NodeId) -> Option<String> {
-        if node.as_str() == crate::wire::local_service::NODE_ID {
-            if self.remote(node).generation().is_some() {
-                return None;
-            }
-            return Some(match self.link_failure(node.as_str()) {
-                Some((_, why)) => Self::link_failure_diagnostic(&why).into(),
-                None => "未连接".into(),
-            });
+        let snap = self.link_snapshot(node.as_str());
+        if snap.linked() {
+            return None;
         }
-        let failure = {
-            let nodes = self.nodes.lock().unwrap();
-            match nodes.get(node.as_str()) {
-                Some(e) if e.remote.generation().is_some() => return None,
-                Some(e) => e.link_failure.clone(),
-                None => None,
-            }
-        };
-        Some(match failure {
+        Some(match snap.link_failure {
             Some((_, why)) => Self::link_failure_diagnostic(&why).into(),
             None => "未连接".into(),
         })
@@ -492,23 +559,36 @@ mod tests {
         (dir, fleet)
     }
 
-    fn spawn_conn(generation: u64) -> (Arc<Conn>, Arc<Conn>) {
+    fn spawn_conn_mode(
+        generation: u64,
+        mode: steve_node_api::upgrade_v1::Mode,
+    ) -> (Arc<Conn>, Arc<Conn>) {
         let (h_end, n_end) = steve_node_wire::testkit::pair();
         let node_conn = Conn::spawn(
             n_end.sink,
             n_end.stream,
             generation,
             NodeServer::new(FakeNode::new("n")),
-            Default::default(),
+            steve_node_wire::ConnOptions {
+                mode,
+                ..Default::default()
+            },
         );
         let hub_conn = Conn::spawn(
             h_end.sink,
             h_end.stream,
             generation,
             NodeServer::new(FakeNode::new("hub")),
-            Default::default(),
+            steve_node_wire::ConnOptions {
+                mode,
+                ..Default::default()
+            },
         );
         (hub_conn, node_conn)
+    }
+
+    fn spawn_conn(generation: u64) -> (Arc<Conn>, Arc<Conn>) {
+        spawn_conn_mode(generation, steve_node_api::upgrade_v1::Mode::Normal)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,5 +814,211 @@ mod tests {
         assert_eq!(count_for("recorded"), 2, "\n{text}");
         assert_eq!(count_for("stale_attempt"), 3, "\n{text}");
         assert_eq!(count_for("live_link"), 1, "\n{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_snapshot_is_atomic_across_concurrent_reconnects() {
+        use steve_node_api::upgrade_v1::Mode;
+        use steve_types::devices::{NodeLinkMode, NodeProtocolOlder};
+
+        const CONCURRENT_SNAPSHOT_ROUNDS: u64 = 48;
+        // Bounded spin budget so a missing generation update fails cleanly instead of hanging.
+        const READER_SPIN_LIMIT: usize = 1_000_000;
+
+        fn expected_mode_and_older(proto: u32) -> (NodeLinkMode, Option<NodeProtocolOlder>) {
+            match proto.cmp(&PROTOCOL) {
+                std::cmp::Ordering::Less => {
+                    (NodeLinkMode::UpgradeOnly, Some(NodeProtocolOlder::Node))
+                }
+                std::cmp::Ordering::Greater => {
+                    (NodeLinkMode::UpgradeOnly, Some(NodeProtocolOlder::Hub))
+                }
+                std::cmp::Ordering::Equal => (NodeLinkMode::Normal, None),
+            }
+        }
+
+        let (_dir, fleet) = test_fleet();
+        let node = NodeId::new("n_snapshot").unwrap();
+        let protos = [PROTOCOL - 1, PROTOCOL, PROTOCOL + 1];
+        let conns: Vec<_> = (0..CONCURRENT_SNAPSHOT_ROUNDS)
+            .map(|i| {
+                let generation = 100 + i;
+                let proto = protos[(i as usize) % protos.len()];
+                let (hc, nc) = spawn_conn_mode(generation, Mode::between(PROTOCOL, proto));
+                (generation, proto, hc, nc)
+            })
+            .collect();
+
+        let prev_gen = Arc::new(AtomicU64::new(0));
+        let prev_proto = Arc::new(AtomicU32::new(0));
+        let want_gen = Arc::new(AtomicU64::new(0));
+        let want_proto = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let round_aborted = Arc::new(AtomicBool::new(false));
+        let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+        let b_start = Arc::new(Barrier::new(2));
+        let b_end = Arc::new(Barrier::new(2));
+
+        let fleet_r = fleet.clone();
+        let node_r = node.clone();
+        let prev_gen_r = prev_gen.clone();
+        let prev_proto_r = prev_proto.clone();
+        let want_gen_r = want_gen.clone();
+        let want_proto_r = want_proto.clone();
+        let stop_r = stop.clone();
+        let round_aborted_r = round_aborted.clone();
+        let failures_r = failures.clone();
+        let b_start_r = b_start.clone();
+        let b_end_r = b_end.clone();
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while {
+                    b_start_r.wait();
+                    !stop_r.load(Ordering::Acquire)
+                } {
+                    let old_gen = prev_gen_r.load(Ordering::Acquire);
+                    let old_proto = prev_proto_r.load(Ordering::Acquire);
+                    let new_gen = want_gen_r.load(Ordering::Acquire);
+                    let new_proto = want_proto_r.load(Ordering::Acquire);
+                    let mut spins = 0usize;
+                    loop {
+                        let snap = fleet_r.link_snapshot(node_r.as_str());
+                        if snap.linked() && snap.link_failure.is_some() {
+                            failures_r.lock().unwrap().push(format!(
+                                "round gen={new_gen}: snapshot linked while holding link_failure={:?}",
+                                snap.link_failure
+                            ));
+                            break;
+                        }
+                        if snap.generation == Some(new_gen) {
+                            let (exp_mode, exp_older) = expected_mode_and_older(new_proto);
+                            if snap.protocol != Some(new_proto)
+                                || snap.link_mode != exp_mode
+                                || snap.protocol_older != exp_older
+                            {
+                                failures_r.lock().unwrap().push(format!(
+                                    "round gen={new_gen}: mismatch on new generation: got {snap:?}, expected proto={new_proto} mode={exp_mode:?} older={exp_older:?}"
+                                ));
+                            }
+                            break;
+                        }
+                        if old_gen != 0 && snap.generation == Some(old_gen) {
+                            let (exp_mode, exp_older) = expected_mode_and_older(old_proto);
+                            if snap.protocol != Some(old_proto)
+                                || snap.link_mode != exp_mode
+                                || snap.protocol_older != exp_older
+                            {
+                                failures_r.lock().unwrap().push(format!(
+                                    "round gen={new_gen}: mixed previous generation {old_gen} with wrong fields: got {snap:?}"
+                                ));
+                                break;
+                            }
+                        } else if snap.linked() {
+                            failures_r.lock().unwrap().push(format!(
+                                "round gen={new_gen}: unexpected live generation {:?}",
+                                snap.generation
+                            ));
+                            break;
+                        }
+                        if round_aborted_r.load(Ordering::Acquire) {
+                            break;
+                        }
+                        spins += 1;
+                        if spins >= READER_SPIN_LIMIT {
+                            failures_r.lock().unwrap().push(format!(
+                                "reader exceeded {READER_SPIN_LIMIT} spins waiting for generation {new_gen}"
+                            ));
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    b_end_r.wait();
+                }
+            });
+
+            let mut cur_gen = 0u64;
+            let mut cur_proto = 0u32;
+            for (idx, (generation, proto, hc, _)) in conns.iter().enumerate() {
+                // Alternate detached failure states (even rounds) and live takeovers (odd rounds).
+                if idx % 2 == 0 {
+                    if cur_gen != 0 {
+                        fleet.remote(&node).detach(cur_gen);
+                        cur_gen = 0;
+                    }
+                    let attempt = fleet.begin_link_attempt();
+                    if let Err(reason) = fleet.link_failed(
+                        &node,
+                        *generation as i64,
+                        &format!("fault-{generation}"),
+                        attempt,
+                    ) {
+                        failures.lock().unwrap().push(format!(
+                            "generation {generation}: expected link_failed Ok, got {reason:?}"
+                        ));
+                        break;
+                    }
+                }
+                prev_gen.store(cur_gen, Ordering::Release);
+                prev_proto.store(cur_proto, Ordering::Release);
+                want_gen.store(*generation, Ordering::Release);
+                want_proto.store(*proto, Ordering::Release);
+                round_aborted.store(false, Ordering::Release);
+                b_start.wait();
+                if !fleet.attach_link(&node, hc.clone(), false, *proto) {
+                    failures.lock().unwrap().push(format!(
+                        "generation {generation}: attach_link returned false"
+                    ));
+                    round_aborted.store(true, Ordering::Release);
+                    b_end.wait();
+                    break;
+                }
+                b_end.wait();
+                cur_gen = *generation;
+                cur_proto = *proto;
+            }
+            stop.store(true, Ordering::Release);
+            b_start.wait();
+        });
+
+        for (_, _, hc, nc) in conns {
+            hc.close(None, close::GOODBYE, "done");
+            nc.close(None, close::GOODBYE, "done");
+        }
+        let recorded = failures.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "concurrent link_snapshot invariants failed:\n{}",
+            recorded.join("\n")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_snapshot_reports_closed_connection_offline_before_detach() {
+        use steve_node_api::upgrade_v1::Mode;
+        use steve_types::devices::{NodeLinkMode, NodeProtocolOlder};
+
+        let (_dir, fleet) = test_fleet();
+        let node = NodeId::new("n_closed_snap").unwrap();
+        let (hc, nc) = spawn_conn_mode(1, Mode::Upgrade);
+        assert!(fleet.attach_link(&node, hc.clone(), false, PROTOCOL - 1));
+
+        let live = fleet.link_snapshot(node.as_str());
+        assert_eq!(live.generation, Some(1));
+        assert!(live.linked());
+        assert_eq!(live.link_mode, NodeLinkMode::UpgradeOnly);
+        assert_eq!(live.protocol, Some(PROTOCOL - 1));
+        assert_eq!(live.protocol_older, Some(NodeProtocolOlder::Node));
+        assert_eq!(live.link_failure, None);
+
+        hc.close(None, close::GOODBYE, "drop");
+        let after_close = fleet.link_snapshot(node.as_str());
+        assert!(!after_close.linked());
+        assert_eq!(after_close.generation, None);
+        assert_eq!(after_close.link_mode, NodeLinkMode::Normal);
+        assert_eq!(after_close.protocol_older, None);
+        assert_eq!(after_close.protocol, Some(PROTOCOL - 1));
+
+        nc.close(None, close::GOODBYE, "done");
     }
 }
